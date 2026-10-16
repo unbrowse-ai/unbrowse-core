@@ -1,0 +1,51 @@
+# Unbrowse fork of agent-browser
+
+The Unbrowse node's browser sidecar. Upstream: `vercel-labs/agent-browser` (remote `upstream`), forked at `dac13bb` (0.39.1).
+
+The fork stays a thin patch so upstream updates rebase cleanly. Upstream code is left in place and refused where it would take effect.
+
+## What the fork refuses (`cli/src/unbrowse_policy.rs`)
+
+| Feature | Why | Checked in |
+| --- | --- | --- |
+| Obscura engine | Disguises itself as Chrome on Windows and fakes its fingerprint; doesn't report request headers or bodies | `native/browser.rs` launch |
+| Remote browser providers (Browserbase, Browserless, Browser Use, Kernel, AgentCore, plugin providers) | The user's sessions and traffic would leave their machine | `native/providers.rs` |
+| `launch.mutate` plugins | How stealth and captcha plugins attach | `plugins.rs` |
+| `human` input mode | Moves the pointer along eased curves to look like a person | `native/actions.rs` `execute_command` |
+
+Engines allowed: Chrome (default) and Lightpanda. Lightpanda always launches with `LIGHTPANDA_DISABLE_TELEMETRY=true` (`native/cdp/lightpanda.rs`).
+
+Why: the Unbrowse client identifies itself to websites and ships nothing that defeats a site's defences (Phase 1 spec §12), and browsing stays on the user's machine (Node app PRD FR-4).
+
+## What the fork adds
+
+| Change | Where | Why |
+| --- | --- | --- |
+| HAR includes the headers actually sent and received, including `Cookie` and `Set-Cookie`, from Chrome's `Network.*ExtraInfo` events, whichever order they arrive in | `native/actions.rs` | Route learning has to trace session state; the main network events leave cookies out |
+| Passive capture: with `UNBROWSE_CAPTURE_DIR` set, each session appends `<dir>/<session>.jsonl`: every finished request (a HAR entry, with cookies and text bodies) and every page-driving action with what was typed. A value typed into a password, one-time-code or card field is marked secret. | `native/capture.rs`, hooks in `native/actions.rs` | "Map while browsing": the node learns routes from what the agent already does, with no recording commands |
+
+Each request is stamped with the daemon's own clock when first seen (`HarEntry::seen_at`), the same clock actions use, because engines differ in timestamp precision (Lightpanda reports whole seconds). A finished request is written about 0.75 s after it finishes, because Chrome can report the cookies a request sent after its response has finished. Everything left is written when the session closes.
+
+## Upstream tests that fail by design
+
+These 16 tests exercise refused features. Each fails because the policy refuses the feature first.
+
+- `native::browser::tests::test_obscura_rejects_unsupported_options_before_spawn`
+- `native::e2e_tests::e2e_obscura_auto_launch_can_open_page`
+- `native::e2e_tests::test_obscura_e2e_unlaunchable_binary_does_not_attach_to_inherited_cdp`
+- `native::e2e_tests::test_obscura_launch_uses_request_proxy_bypass`
+- `tests/obscura_cli.rs`: all four `obscura_existing_daemon_*` tests
+- `native::providers::tests::test_connect_provider_unknown`
+- `native::providers::tests::test_connect_provider_with_supplied_registry_does_not_fallback_to_env_plugins`
+- `native::providers::tests::test_plugin_provider_falsey_headed_env_is_false`
+- `native::providers::tests::test_plugin_provider_receives_command_launch_options`
+- `native::actions::tests::test_allowed_domains_reject_direct_page_provider_plugins`
+- `native::actions::tests::test_allowed_domains_reject_plugin_profile_args`
+- `native::actions::tests::test_browser_use_canceled_setup_and_stop_preserve_state`
+- `plugins::tests::launch_mutator_plugin_returns_launch_changes`
+
+Everything else passes: 1,459 passed and 150 ignored (most need a live browser).
+
+## Licences
+
+agent-browser is Apache-2.0. Lightpanda is AGPL-3.0: ship its unmodified binary as a separate process with its licence and source offer, and never link it into the node.

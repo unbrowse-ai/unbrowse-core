@@ -1,0 +1,10 @@
+//! The Unbrowse node's core. Everything that touches key material lives here; the UI only
+//! ever receives public values such as the wallet address.
+
+pub mod approval;
+pub mod identity;
+pub mod keystore;
+
+pub use approval::{Action, ApprovalPolicy, UsdCents};
+pub use identity::{load_or_create, Address, Identity, IdentityError};
+pub use keystore::{KeyStore, KeychainStore, KeystoreError, MemoryStore};

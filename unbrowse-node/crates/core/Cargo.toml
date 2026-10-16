@@ -1,0 +1,14 @@
+[package]
+name = "unbrowse-core"
+description = "The node's core: keys, and later the vault, route learner, body store and relay"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+hex = "0.4"
+k256 = "0.13"
+keyring = { version = "3", features = ["apple-native"] }
+sha3 = "0.10"
+thiserror = "2"
+zeroize = "1"

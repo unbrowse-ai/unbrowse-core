@@ -1,0 +1,14 @@
+[package]
+name = "unbrowse-node-app"
+description = "The Unbrowse desktop app: a thin window over the node's core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+unbrowse-core = { path = "../crates/core" }
