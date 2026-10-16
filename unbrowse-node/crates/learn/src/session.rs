@@ -1,0 +1,155 @@
+//! A passively captured browsing session: the log the browser sidecar writes while the agent
+//! browses, with "Map while browsing" on. One JSON object per line, either an agent action or
+//! a finished request (a HAR 1.2 entry).
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::trace::{Exchange, HarEntry, Input, Trace, TraceError};
+
+/// Something the agent did to the page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Action {
+    /// Seconds since the Unix epoch.
+    pub t: f64,
+    /// `navigate`, `click`, `fill`, `type`, `press`, `select`, ...
+    pub kind: String,
+    pub selector: Option<String>,
+    /// What was typed, selected, pressed or navigated to.
+    pub value: Option<String>,
+    /// Typed into a password or one-time-code field.
+    pub secret: bool,
+}
+
+/// The requests one action set off, until the next action.
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub action: Action,
+    /// Indexes into the session's trace.
+    pub exchanges: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub actions: Vec<Action>,
+    /// Requests in the order they started.
+    pub trace: Trace,
+    /// Start time of each request in `trace`, and its CDP resource type.
+    times: Vec<f64>,
+    resource_types: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Line {
+    Action { t: f64, action: String, selector: Option<String>, value: Option<Value>, #[serde(default)] secret: bool },
+    Exchange { t: f64, #[serde(rename = "resourceType", default)] resource_type: String, entry: HarEntry },
+}
+
+impl Session {
+    pub fn from_log(log: &str) -> Result<Self, TraceError> {
+        let mut actions = Vec::new();
+        let mut exchanges: Vec<(f64, String, Exchange)> = Vec::new();
+        for line in log.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str::<Line>(line)? {
+                Line::Action { t, action, selector, value, secret } => {
+                    let value = value.and_then(|v| match v {
+                        Value::String(s) => Some(s),
+                        Value::Null => None,
+                        Value::Array(items) => Some(items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")),
+                        other => Some(other.to_string()),
+                    });
+                    actions.push(Action { t, kind: action, selector, value, secret });
+                }
+                Line::Exchange { t, resource_type, entry } => {
+                    if let Some(ex) = entry.into_exchange() {
+                        exchanges.push((t, resource_type, ex));
+                    }
+                }
+            }
+        }
+        actions.sort_by(|a, b| a.t.total_cmp(&b.t));
+        exchanges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut inputs: Vec<Input> = Vec::new();
+        for a in &actions {
+            match a.kind.as_str() {
+                // What the agent typed: a field the caller supplies, named after the field.
+                "fill" | "type" | "select" => {
+                    if let (Some(name), Some(value)) = (a.selector.clone(), a.value.clone()) {
+                        push_input(&mut inputs, Input { name, value, secret: a.secret });
+                    }
+                }
+                // Where the agent navigated: the URL is the agent's own choice, so every
+                // path segment and query value is a parameter, named like the template
+                // slot it fills (`path[2]`, `adults`). Structural segments it repeats
+                // across sightings stay constants when the two traces align.
+                "navigate" => {
+                    let Some(url) = a.value.as_deref() else { continue };
+                    let Ok(u) = url::Url::parse(url) else { continue };
+                    for (i, seg) in u.path_segments().into_iter().flatten().enumerate() {
+                        if !seg.is_empty() {
+                            push_input(&mut inputs, Input {
+                                name: format!("path[{i}]"),
+                                value: seg.to_string(),
+                                secret: false,
+                            });
+                        }
+                    }
+                    for (k, v) in u.query_pairs() {
+                        push_input(&mut inputs, Input {
+                            name: k.to_string(),
+                            value: v.to_string(),
+                            secret: false,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let times = exchanges.iter().map(|e| e.0).collect();
+        let resource_types = exchanges.iter().map(|e| e.1.clone()).collect();
+        let trace = Trace { exchanges: exchanges.into_iter().map(|e| e.2).collect(), inputs };
+        Ok(Self { actions, trace, times, resource_types })
+    }
+
+    /// Each action with the requests that started after it and before the next action.
+    pub fn segments(&self) -> Vec<Segment> {
+        let mut segments: Vec<Segment> =
+            self.actions.iter().map(|a| Segment { action: a.clone(), exchanges: Vec::new() }).collect();
+        for (i, t) in self.times.iter().enumerate() {
+            if let Some(owner) = self.actions.iter().rposition(|a| a.t <= *t) {
+                segments[owner].exchanges.push(i);
+            }
+        }
+        segments
+    }
+
+    /// Requests that are candidate routes: API calls (fetch or XHR) the page made in response
+    /// to an action.
+    pub fn candidates(&self) -> Vec<usize> {
+        self.segments()
+            .into_iter()
+            .flat_map(|s| s.exchanges)
+            .filter(|&i| matches!(self.resource_types[i].as_str(), "Fetch" | "XHR"))
+            .collect()
+    }
+
+    /// The API calls one action set off, such as clicking "Place order".
+    pub fn triggered_by(&self, kind: &str, selector: &str) -> Vec<usize> {
+        let candidates = self.candidates();
+        self.segments()
+            .into_iter()
+            .filter(|s| s.action.kind == kind && s.action.selector.as_deref() == Some(selector))
+            .flat_map(|s| s.exchanges)
+            .filter(|i| candidates.contains(i))
+            .collect()
+    }
+}
+
+/// Adds an input unless the same name and value is already there: a repeated
+/// navigation to the same shape of URL must not duplicate its segments.
+fn push_input(inputs: &mut Vec<Input>, input: Input) {
+    if !inputs.iter().any(|i| i.name == input.name && i.value == input.value) {
+        inputs.push(input);
+    }
+}

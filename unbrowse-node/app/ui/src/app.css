@@ -1,0 +1,4 @@
+/* The quartz class sits on <body>, so its own styles do not reach the body element itself. */
+body {
+  margin: 0;
+}
