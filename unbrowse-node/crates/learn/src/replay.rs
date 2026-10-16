@@ -1,0 +1,469 @@
+//! The clean re-run (Phase 1 spec §4): run a learned route again in a fresh session with new
+//! inputs, before it is published.
+//!
+//! [`replay_http`] runs the graph with plain HTTP: every derived value is taken from the new
+//! responses, never from the recording, and the target must answer with the recorded shape.
+//! A graph with an unconfirmed or page-computed value is refused; it is settled by a second
+//! passive sighting instead.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::graph::{shape, Body, Class, Graph, Step};
+use crate::provenance::extract;
+use crate::slots::Loc;
+use crate::trace::Exchange;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReplayError {
+    #[error("step {step} ({url}) needs a browser: the page computes {loc}")]
+    NeedsBrowser { step: usize, url: String, loc: Loc },
+    #[error("step {step} ({url}) has an unconfirmed value at {loc}; it needs a second sighting first")]
+    Unconfirmed { step: usize, url: String, loc: Loc },
+    #[error("no value given for input `{0}`")]
+    MissingInput(String),
+    #[error("no browser-minted value for `{0}`; the node's session must supply it")]
+    MissingMinted(String),
+    #[error("step {step} ({url}): {loc} should come from an earlier response, but it wasn't there")]
+    SourceMissing { step: usize, url: String, loc: Loc },
+    #[error("step {step} ({url}) has a body that can't be replayed yet")]
+    UnsupportedBody { step: usize, url: String },
+    #[error("step {step} ({url}) answered {status}: {body}")]
+    Failed { step: usize, url: String, status: u16, body: String },
+    #[error("the target answered, but not in the recorded shape")]
+    ShapeMismatch { expected: Value, got: Value },
+    #[error("request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("bad URL template {0}")]
+    BadUrl(String),
+}
+
+impl ReplayError {
+    /// The answers say the session or the site changed since the route was learned —
+    /// a blocked step, a source that isn't where it was, or a response in a new
+    /// shape. Re-running the route's root step (the node re-minting its session in
+    /// the browser) may fix it, so a caller can retry after reseeding.
+    pub fn is_stale(&self) -> bool {
+        match self {
+            ReplayError::Failed { status, .. } => *status == 403 || *status == 401,
+            ReplayError::SourceMissing { .. } => true,
+            ReplayError::ShapeMismatch { .. } => true,
+            ReplayError::MissingMinted(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// A request the replay is about to make, described so a runner other than plain HTTP
+/// (such as the node's browser tab) can make it instead.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub method: String,
+    pub url: url::Url,
+    /// The recorded exchange this step replays, so a mixed runner can tell which
+    /// steps are its to make in a browser.
+    pub exchange: usize,
+    /// Headers, including a joined `cookie` header for the session's cookies.
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+/// Runs one step's request. Plain HTTP is the default; the node can run a site's
+/// front-door step in a browser tab so it is seen by the session the browser minted.
+pub trait Fetch {
+    fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError>;
+
+    /// The node's browser-minted session value for a cookie, if this runner holds one.
+    /// A browser runner answers from its live cookie jar; plain HTTP holds none.
+    fn minted(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Re-mints the runner's session by running the route's root step (given as the
+    /// request the replay is about to make of it) somewhere stronger than plain HTTP,
+    /// such as the node's browser: the site's front door sees a real session again,
+    /// the minted values refresh, and the root's response is what `fetch` returns
+    /// for it from now on. Plain HTTP has nothing to re-mint, so the default is a
+    /// no-op.
+    fn reseed(&mut self, _root: &Request) -> Result<(), ReplayError> {
+        Ok(())
+    }
+}
+
+/// The default runner: plain HTTP, redirects not followed.
+pub struct HttpFetch {
+    client: reqwest::blocking::Client,
+}
+
+impl HttpFetch {
+    pub fn new() -> Result<Self, ReplayError> {
+        Ok(Self { client: reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build()? })
+    }
+}
+
+impl Default for HttpFetch {
+    fn default() -> Self {
+        Self::new().expect("building the plain HTTP client")
+    }
+}
+
+impl Fetch for HttpFetch {
+    fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        let mut r = self.client.request(req.method.parse().unwrap_or(reqwest::Method::GET), req.url.as_str());
+        for (name, value) in &req.headers {
+            r = r.header(name.as_str(), value.as_str());
+        }
+        if let Some(body) = &req.body {
+            r = r.body(body.clone());
+        }
+        let res = r.send()?;
+        let status = res.status().as_u16();
+        let response_headers: Vec<(String, String)> =
+            res.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string())).collect();
+        let response_mime = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let body = res.text()?;
+        Ok(Exchange {
+            method: req.method.clone(),
+            url: req.url.clone(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers,
+            response_body: Some(body),
+            response_mime,
+        })
+    }
+}
+
+/// What a successful HTTP replay did.
+#[derive(Debug)]
+pub struct HttpReplay {
+    /// Each step's request URL and status, in order.
+    pub steps: Vec<(String, u16)>,
+    /// The target's response.
+    pub target: Exchange,
+}
+
+/// Runs `graph` with plain HTTP; browser-minted session values come from the runner.
+pub fn replay_http(graph: &Graph, inputs: &HashMap<String, String>) -> Result<HttpReplay, ReplayError> {
+    replay(graph, inputs, &mut HttpFetch::new()?)
+}
+
+/// Runs `graph` browserless, and when the answers say the session or the site has
+/// gone stale ([`ReplayError::is_stale`]), re-runs the route's root step once —
+/// `Fetch::reseed` re-mints the session, e.g. in the node's browser — then tries
+/// the plain run again. `root` is the root step's 1-based number.
+pub fn replay_reseeded(
+    graph: &Graph,
+    inputs: &HashMap<String, String>,
+    fetch: &mut impl Fetch,
+    root: usize,
+) -> Result<HttpReplay, ReplayError> {
+    match replay(graph, inputs, fetch) {
+        Ok(r) => Ok(r),
+        Err(e) if e.is_stale() && root >= 1 && root <= graph.steps.len() => {
+            let step = &graph.steps[root - 1];
+            let values = realize(root, step, inputs, fetch, &HashMap::new())?;
+            let url = request_url(step, &values)?;
+            let mut headers: Vec<(String, String)> = Vec::new();
+            let mut cookies = Vec::new();
+            for (loc, value) in &values {
+                match loc {
+                    Loc::Header(name) => headers.push((name.clone(), value.clone())),
+                    Loc::Cookie(name) => cookies.push(format!("{name}={value}")),
+                    _ => {}
+                }
+            }
+            if !cookies.is_empty() {
+                headers.push(("cookie".into(), cookies.join("; ")));
+            }
+            let body = request_body(root, step, &values)?;
+            let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+            fetch.reseed(&req)?;
+            replay(graph, inputs, fetch)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Runs `graph` step by step over `fetch`. Every derived value is taken from the new
+/// responses, never from the recording; inputs come from the caller, and browser-minted
+/// session values from the runner (`Fetch::minted`).
+pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl Fetch) -> Result<HttpReplay, ReplayError> {
+    let mut responses: HashMap<usize, Exchange> = HashMap::new();
+    let mut steps = Vec::new();
+    for (n, step) in graph.steps.iter().enumerate() {
+        let n = n + 1;
+        let values = realize(n, step, inputs, fetch, &responses)?;
+        let url = request_url(step, &values)?;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut cookies = Vec::new();
+        for (loc, value) in &values {
+            match loc {
+                Loc::Header(name) => headers.push((name.clone(), value.clone())),
+                Loc::Cookie(name) => cookies.push(format!("{name}={value}")),
+                _ => {}
+            }
+        }
+        if !cookies.is_empty() {
+            headers.push(("cookie".into(), cookies.join("; ")));
+        }
+        let body = request_body(n, step, &values)?;
+        let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+        let ex = fetch.fetch(&req)?;
+        if !(200..400).contains(&ex.status) {
+            return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
+        }
+        steps.push((req.url.to_string(), ex.status));
+        responses.insert(step.exchange, ex);
+    }
+
+    let last = graph.steps.last().expect("a graph has its target");
+    let target = responses.remove(&last.exchange).expect("the target ran");
+    if let Some(expected) = &last.response_shape {
+        let got = target.response_body.as_deref().and_then(|b| serde_json::from_str::<Value>(b).ok()).map(|v| shape(&v));
+        if got.as_ref() != Some(expected) {
+            return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
+        }
+    }
+    Ok(HttpReplay { steps, target })
+}
+
+/// Every field's value for this run.
+fn realize(
+    n: usize,
+    step: &Step,
+    inputs: &HashMap<String, String>,
+    fetch: &impl Fetch,
+    responses: &HashMap<usize, Exchange>,
+) -> Result<Vec<(Loc, String)>, ReplayError> {
+    step.fields
+        .iter()
+        .map(|f| {
+            let value = match &f.class {
+                Class::Input { name, .. } => inputs.get(name).cloned().ok_or_else(|| ReplayError::MissingInput(name.clone()))?,
+                Class::Minted { name } => fetch
+                    .minted(name)
+                    .ok_or_else(|| ReplayError::MissingMinted(name.clone()))?,
+                Class::Constant { value, .. } => value.clone(),
+                Class::Derived { origin } => {
+                    let missing = || ReplayError::SourceMissing { step: n, url: step.url.clone(), loc: f.loc.clone() };
+                    let source = responses.get(&origin.exchange).ok_or_else(missing)?;
+                    let v = extract(source, &origin.at).ok_or_else(missing)?;
+                    match &origin.wrap {
+                        Some((before, after)) => format!("{before}{v}{after}"),
+                        None => v,
+                    }
+                }
+                Class::Computed => return Err(ReplayError::NeedsBrowser { step: n, url: step.url.clone(), loc: f.loc.clone() }),
+                Class::Unconfirmed => return Err(ReplayError::Unconfirmed { step: n, url: step.url.clone(), loc: f.loc.clone() }),
+            };
+            Ok((f.loc.clone(), value))
+        })
+        .collect()
+}
+
+fn request_url(step: &Step, values: &[(Loc, String)]) -> Result<url::Url, ReplayError> {
+    let path_part = step.url.split('?').next().unwrap_or_default();
+    let mut url = path_part.to_string();
+    for (loc, value) in values {
+        if let Loc::Path(i) = loc {
+            let seg = percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string();
+            url = url.replace(&format!("{{path[{i}]}}"), &seg);
+        }
+    }
+    let mut url = url::Url::parse(&url).map_err(|e| ReplayError::BadUrl(format!("{}: {e}", step.url)))?;
+    let query: Vec<(&str, &str)> = values
+        .iter()
+        .filter_map(|(loc, v)| if let Loc::Query(k) = loc { Some((k.as_str(), v.as_str())) } else { None })
+        .collect();
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    Ok(url)
+}
+
+fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Option<String>, ReplayError> {
+    match &step.body {
+        None => Ok(None),
+        Some(Body::Other) => Err(ReplayError::UnsupportedBody { step: n, url: step.url.clone() }),
+        Some(Body::Form { fields }) => {
+            let mut out = url::form_urlencoded::Serializer::new(String::new());
+            for (name, constant) in fields {
+                let value = constant
+                    .clone()
+                    .or_else(|| values.iter().find(|(l, _)| l == &Loc::Form(name.clone())).map(|(_, v)| v.clone()))
+                    .unwrap_or_default();
+                out.append_pair(name, &value);
+            }
+            Ok(Some(out.finish()))
+        }
+        Some(Body::Json { template, types }) => {
+            let mut body = template.clone();
+            for (loc, value) in values {
+                let Loc::Json(pointer) = loc else { continue };
+                if let Some(slot) = body.pointer_mut(pointer) {
+                    // Constants keep their typed leaf in the template (a bool stays a
+                    // bool); only the blanked slots take a value.
+                    if slot.is_null() {
+                        *slot = match types.get(pointer.as_str()).copied() {
+                            Some("number") => serde_json::from_str(value).unwrap_or(Value::String(value.clone())),
+                            Some("bool") => Value::Bool(value == "true"),
+                            _ => Value::String(value.clone()),
+                        };
+                    }
+                }
+            }
+            Ok(Some(body.to_string()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::build;
+    use std::cell::RefCell;
+
+    fn traces() -> Vec<crate::trace::Trace> {
+        let page = Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/app".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("<html>shop</html>".into()),
+            response_mime: "text/html".into(),
+        };
+        let api = |pxhd: &str| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/api/p/list".parse().unwrap(),
+            request_headers: vec![("cookie".into(), format!("_pxhd={pxhd}"))],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[]}"#.into()),
+            response_mime: "application/json".into(),
+        };
+        vec![
+            crate::trace::Trace { exchanges: vec![page.clone(), api("px_aaa_111111")], inputs: vec![] },
+            crate::trace::Trace { exchanges: vec![page, api("px_bbb_222222")], inputs: vec![] },
+        ]
+    }
+
+    /// Answers from canned responses and hands out a browser-minted session cookie,
+    /// remembering the requests it ran so the test can see what the replay sent.
+    struct Stub {
+        seen: RefCell<Vec<Request>>,
+    }
+
+    impl Fetch for Stub {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.seen.borrow_mut().push(req.clone());
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: vec![],
+                response_body: Some(r#"{"items":[]}"#.into()),
+                response_mime: "application/json".into(),
+            })
+        }
+
+        fn minted(&self, name: &str) -> Option<String> {
+            (name == "_pxhd").then(|| "px_ccc_333333".into())
+        }
+    }
+
+    #[test]
+    fn replay_takes_minted_cookies_from_the_runner() {
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        // A minted cookie needs no earlier step: the page that issued it isn't part of
+        // the route, so the graph is the target alone.
+        assert_eq!(g.steps.len(), 1);
+        let mut stub = Stub { seen: RefCell::new(vec![]) };
+        let run = replay(&g, &HashMap::new(), &mut stub).unwrap();
+        assert_eq!(run.steps.len(), 1);
+        let api = stub.seen.borrow().last().unwrap().clone();
+        let cookie = api.headers.iter().find(|(k, _)| k == "cookie").unwrap();
+        assert_eq!(cookie.1, "_pxhd=px_ccc_333333");
+    }
+}
+
+#[cfg(test)]
+mod reseed_tests {
+    use super::*;
+    use crate::graph::build;
+    use std::cell::Cell;
+
+    fn traces() -> Vec<crate::trace::Trace> {
+        let page = Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/app".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("<html>shop</html>".into()),
+            response_mime: "text/html".into(),
+        };
+        let api = |pxhd: &str| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/api/p/list".parse().unwrap(),
+            request_headers: vec![("cookie".into(), format!("_pxhd={pxhd}"))],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[]}"#.into()),
+            response_mime: "application/json".into(),
+        };
+        vec![
+            crate::trace::Trace { exchanges: vec![page, api("px_aaa_111111")], inputs: vec![] },
+            crate::trace::Trace { exchanges: vec![api("px_bbb_222222")], inputs: vec![] },
+        ]
+    }
+
+    /// The first plain run is blocked; the runner re-mints its session from the root,
+    /// and the retry goes through browserless.
+    struct Flap {
+        reseeded: Cell<bool>,
+    }
+
+    impl Fetch for Flap {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            let status = if req.url.path() == "/api/p/list" && !self.reseeded.get() { 403 } else { 200 };
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status,
+                response_headers: vec![],
+                response_body: Some(r#"{"items":[]}"#.into()),
+                response_mime: "application/json".into(),
+            })
+        }
+
+        fn minted(&self, name: &str) -> Option<String> {
+            (name == "_pxhd").then(|| "px_ccc_333333".into())
+        }
+
+        fn reseed(&mut self, _root: &Request) -> Result<(), ReplayError> {
+            self.reseeded.set(true);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stale_session_reseeds_from_the_root_and_retries() {
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let mut runner = Flap { reseeded: Cell::new(false) };
+        let run = replay_reseeded(&g, &HashMap::new(), &mut runner, 1).unwrap();
+        assert!(runner.reseeded.get(), "the blocked run must re-mint the session");
+        assert_eq!(run.steps.len(), 1);
+    }
+}

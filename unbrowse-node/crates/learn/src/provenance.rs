@@ -1,0 +1,339 @@
+//! Where a request value came from: an earlier response's JSON, header, `Set-Cookie`, or
+//! text (HTML or JS).
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::slots::json_leaves;
+use crate::trace::Trace;
+
+/// Values shorter than this are too common to trace ("1", "en", "true") and are not searched.
+pub const MIN_TRACEABLE: usize = 6;
+
+/// How many characters before a value in text are kept to find it again.
+const TEXT_CONTEXT: usize = 32;
+
+/// Response headers that describe the response itself. A request value that matches one,
+/// such as `content-type: application/json`, is a coincidence, not a source.
+const DESCRIPTIVE_HEADERS: &[&str] = &[
+    "age", "cache-control", "connection", "content-encoding", "content-language", "content-length",
+    "content-type", "date", "etag", "expires", "keep-alive", "last-modified", "server",
+    "transfer-encoding", "vary",
+];
+
+/// Where in a response a value is found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum At {
+    Json { pointer: String },
+    Header { name: String },
+    SetCookie { name: String },
+    /// Text such as HTML or JS: the value follows the `nth` occurrence of `before`
+    /// (0-based) and ends at `after`. A page lists many files after the same pattern,
+    /// so which occurrence matters.
+    Text { before: String, after: String, #[serde(default)] nth: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Origin {
+    /// Index of the exchange whose response holds the value.
+    pub exchange: usize,
+    /// That exchange's URL, for people reading the graph.
+    pub url: String,
+    pub at: At,
+    /// Text around the found value in the request, as in `Bearer {value}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<(String, String)>,
+}
+
+/// Finds the response before exchange `before` that holds `value`, either exactly or
+/// wrapped in surrounding text (`Bearer g_123` from a response holding `g_123`).
+///
+/// Structured values (`Set-Cookie`, headers, JSON) prefer the latest issuer, so a
+/// rotating cookie re-fetches from where it was last set. Text prefers the earliest
+/// response: a page's own HTML (`src="/…"`) outlives the minified assets it
+/// references, whose content changes on every deploy.
+pub fn find_origin(trace: &Trace, before: usize, value: &str) -> Option<Origin> {
+    if value.len() < MIN_TRACEABLE {
+        return None;
+    }
+    let n = before.min(trace.exchanges.len());
+    for i in (0..n).rev() {
+        if let Some(at) = find_structured(trace, i, value) {
+            return Some(origin(trace, i, at, None));
+        }
+    }
+    for i in 0..n {
+        if let Some(at) = find_in_text(trace, i, value) {
+            return Some(origin(trace, i, at, None));
+        }
+    }
+    // Not found whole: look for an earlier response value inside it.
+    for i in (0..n).rev() {
+        for (candidate, at) in response_values(trace, i) {
+            if candidate.len() < MIN_TRACEABLE || candidate == value {
+                continue;
+            }
+            if let Some(pos) = value.find(&candidate) {
+                let wrap = (value[..pos].to_string(), value[pos + candidate.len()..].to_string());
+                return Some(origin(trace, i, at, Some(wrap)));
+            }
+        }
+    }
+    None
+}
+
+fn origin(trace: &Trace, i: usize, at: At, wrap: Option<(String, String)>) -> Origin {
+    Origin { exchange: i, url: without_query(&trace.exchanges[i].url), at, wrap }
+}
+
+fn find_structured(trace: &Trace, i: usize, value: &str) -> Option<At> {
+    response_values(trace, i).into_iter().find(|(v, _)| v == value).map(|(_, at)| at)
+}
+
+fn find_in_text(trace: &Trace, i: usize, value: &str) -> Option<At> {
+    let body = trace.exchanges[i].response_body.as_deref()?;
+    let pos = find_delimited(body, value)?;
+    let start = floor_char_boundary(body, pos.saturating_sub(TEXT_CONTEXT));
+    let mut before = body[start..pos].rsplit('\n').next().unwrap_or_default().to_string();
+    // The value's context is the tail of `before` itself; count the occurrences of
+    // the context that come strictly before the value's own, so `extract` can pick
+    // the same one when the pattern repeats (a page listing many files).
+    let mut nth = 0;
+    if let Some(at) = pos.checked_sub(before.len()) {
+        nth = body[..at].match_indices(before.as_str()).count();
+    } else {
+        // The context starts mid-line at the very beginning of the body.
+        before = body[..pos].to_string();
+    }
+    let after = body[pos + value.len()..].chars().next().map(String::from).unwrap_or_default();
+    Some(At::Text { before, after, nth })
+}
+
+/// Structured values in a response: `Set-Cookie` values, other headers, and JSON leaves.
+fn response_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
+    let ex = &trace.exchanges[i];
+    let mut out: Vec<(String, At)> = ex
+        .set_cookies()
+        .into_iter()
+        .map(|(name, v)| (v, At::SetCookie { name }))
+        .collect();
+    for (name, v) in &ex.response_headers {
+        let name_lc = name.to_ascii_lowercase();
+        if name_lc != "set-cookie" && !DESCRIPTIVE_HEADERS.contains(&name_lc.as_str()) && !name_lc.starts_with("access-control-") {
+            out.push((v.clone(), At::Header { name: name.to_ascii_lowercase() }));
+        }
+    }
+    if let Some(json) = ex.response_body.as_deref().and_then(|b| serde_json::from_str::<Value>(b).ok()) {
+        for (pointer, v) in json_leaves(&json) {
+            out.push((v, At::Json { pointer }));
+        }
+    }
+    out
+}
+
+/// A URL without its query, which can hold what the agent typed.
+fn without_query(url: &url::Url) -> String {
+    let mut url = url.clone();
+    url.set_query(None);
+    url.to_string()
+}
+
+/// Reads the value at `at` from a response: how replay takes a derived value from a fresh
+/// response.
+pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
+    match at {
+        At::SetCookie { name } => ex.set_cookies().into_iter().find(|(k, _)| k == name).map(|(_, v)| v),
+        At::Header { name } => ex.response_header(name).map(str::to_string),
+        At::Json { pointer } => {
+            let json: Value = serde_json::from_str(ex.response_body.as_deref()?).ok()?;
+            match json.pointer(pointer)? {
+                Value::String(s) => Some(s.clone()),
+                Value::Null | Value::Object(_) | Value::Array(_) => None,
+                other => Some(other.to_string()),
+            }
+        }
+        At::Text { before, after, nth } => {
+            let body = ex.response_body.as_deref()?;
+            // The `nth` occurrence of the context (0-based) is the one the value
+            // followed when the route was learned: a page lists many files after the
+            // same pattern, so which occurrence matters.
+            let occurrences: Vec<usize> = body.match_indices(before.as_str()).map(|(at, _)| at).collect();
+            if let Some(&at) = occurrences.get(*nth) {
+                let start = at + before.len();
+                let rest = &body[start..];
+                let end = if after.is_empty() {
+                    rest.find(['\n', '\r']).unwrap_or(rest.len())
+                } else {
+                    rest.find(after.as_str()).unwrap_or(rest.len())
+                };
+                return Some(rest[..end].to_string());
+            }
+            // The context can rot: minified bundles change on every deploy around a
+            // stable pattern such as `fetch("/g/`. Try progressively shorter
+            // suffixes of it at the first occurrence.
+            let mut suffix_len = before.len();
+            while suffix_len >= 4 {
+                let ctx = &before[before.len() - suffix_len..];
+                if let Some(at) = body.find(ctx) {
+                    let start = at + suffix_len;
+                    let rest = &body[start..];
+                    let end = if after.is_empty() {
+                        rest.find(['\n', '\r']).unwrap_or(rest.len())
+                    } else {
+                        rest.find(after.as_str()).unwrap_or(rest.len())
+                    };
+                    return Some(rest[..end].to_string());
+                }
+                suffix_len -= 1;
+                while suffix_len > 4 && !before.is_char_boundary(before.len() - suffix_len) {
+                    suffix_len -= 1;
+                }
+            }
+            None
+        }
+    }
+}
+
+/// The first occurrence of `needle` in `hay` that isn't part of a longer word.
+fn find_delimited(hay: &str, needle: &str) -> Option<usize> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(needle) {
+        let pos = from + rel;
+        let before_ok = hay[..pos].chars().next_back().is_none_or(|c| !word(c));
+        let after_ok = hay[pos + needle.len()..].chars().next().is_none_or(|c| !word(c));
+        if before_ok && after_ok {
+            return Some(pos);
+        }
+        from = pos + needle.len();
+    }
+    None
+}
+
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::Exchange;
+
+    fn ex(body: &str, headers: &[(&str, &str)]) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/x".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            response_body: Some(body.into()),
+            response_mime: String::new(),
+        }
+    }
+
+    fn trace(exchanges: Vec<Exchange>) -> Trace {
+        Trace { exchanges, inputs: vec![] }
+    }
+
+    #[test]
+    fn finds_a_json_leaf() {
+        let t = trace(vec![ex(r#"{"results":[{"id":"p_123456"}]}"#, &[])]);
+        let o = find_origin(&t, 1, "p_123456").unwrap();
+        assert_eq!(o.at, At::Json { pointer: "/results/0/id".into() });
+    }
+
+    #[test]
+    fn finds_a_set_cookie_before_a_header() {
+        let t = trace(vec![ex("", &[("Set-Cookie", "sid=s_abcdef; Path=/; HttpOnly")])]);
+        assert_eq!(find_origin(&t, 1, "s_abcdef").unwrap().at, At::SetCookie { name: "sid".into() });
+    }
+
+    #[test]
+    fn finds_text_with_its_context() {
+        let t = trace(vec![ex(r#"<meta name="csrf" content="csrf_998877">"#, &[])]);
+        let o = find_origin(&t, 1, "csrf_998877").unwrap();
+        assert_eq!(o.at, At::Text { before: r#"<meta name="csrf" content=""#.into(), after: "\"".into(), nth: 0 });
+    }
+
+    #[test]
+    fn finds_a_wrapped_value() {
+        let t = trace(vec![ex(r#"{"guestToken":"g_424242"}"#, &[])]);
+        let o = find_origin(&t, 1, "Bearer g_424242").unwrap();
+        assert_eq!(o.wrap, Some(("Bearer ".into(), String::new())));
+    }
+
+    #[test]
+    fn prefers_the_latest_response_and_ignores_later_ones() {
+        let t = trace(vec![ex(r#"{"a":"tok_111111"}"#, &[]), ex(r#"{"b":"tok_111111"}"#, &[]), ex(r#"{"c":"tok_111111"}"#, &[])]);
+        assert_eq!(find_origin(&t, 2, "tok_111111").unwrap().exchange, 1);
+    }
+
+    #[test]
+    fn extract_reads_back_what_find_origin_found() {
+        let t = trace(vec![
+            ex(r#"<meta name="csrf" content="csrf_123456">"#, &[("Set-Cookie", "sid=s_abcdef; Path=/")]),
+            ex(r#"{"results":[{"id":"p_998877"}]}"#, &[("X-Token", "rt_445566")]),
+        ]);
+        for (value, i) in [("csrf_123456", 0), ("s_abcdef", 0), ("p_998877", 1), ("rt_445566", 1)] {
+            let o = find_origin(&t, 2, value).unwrap();
+            assert_eq!(extract(&t.exchanges[i], &o.at).as_deref(), Some(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn origin_urls_drop_the_query() {
+        let mut e = ex(r#"{"id":"p_998877"}"#, &[]);
+        e.url = "https://shop.example/api/search?q=secret+words".parse().unwrap();
+        assert_eq!(find_origin(&trace(vec![e]), 1, "p_998877").unwrap().url, "https://shop.example/api/search");
+    }
+
+    #[test]
+    fn descriptive_response_headers_are_not_sources() {
+        let t = trace(vec![ex("", &[("Content-Type", "application/json"), ("X-Request-Token", "rt_778899")])]);
+        assert!(find_origin(&t, 1, "application/json").is_none());
+        assert_eq!(find_origin(&t, 1, "rt_778899").unwrap().at, At::Header { name: "x-request-token".into() });
+    }
+
+    #[test]
+    fn short_values_and_partial_words_are_not_traced() {
+        let t = trace(vec![ex(r#"{"a":"1"} abc_tok_111111x"#, &[])]);
+        assert!(find_origin(&t, 1, "1").is_none());
+        assert!(find_origin(&t, 1, "tok_111111").is_none());
+    }
+
+    #[test]
+    fn prefers_the_pages_text_over_a_later_assets() {
+        // The page references the asset; the asset's own text changes on every deploy,
+        // so the page is the origin that survives.
+        let page = ex(r#"<script src="/sttc/main.abc123.js"></script>"#, &[]);
+        let css = ex("body{margin:0 1rem;padding-bottom:1rem}.abc123{}", &[]);
+        let t = trace(vec![page, css]);
+        let o = find_origin(&t, 2, "abc123").unwrap();
+        assert_eq!(o.exchange, 0, "the page's reference outlives the asset's content");
+        assert!(matches!(o.at, At::Text { .. }));
+    }
+
+    #[test]
+    fn structured_issuers_still_prefer_the_latest() {
+        let t = trace(vec![
+            ex("", &[("Set-Cookie", "sid=s_abcdef; Path=/")]),
+            ex("", &[("Set-Cookie", "sid=s_abcdef; Path=/")]),
+        ]);
+        assert_eq!(find_origin(&t, 2, "s_abcdef").unwrap().exchange, 1);
+    }
+
+    #[test]
+    fn a_rotated_context_still_extracts_by_its_suffix() {
+        // Learned against one bundle, re-run against a redeployed one: the code
+        // around `fetch("/g/` changed, the pattern itself didn't.
+        let learned = ex(r#"X};try{const e=await fetch("/g/search-intent/v1/x","#, &[]);
+        let o = find_origin(&trace(vec![learned]), 1, "search-intent").unwrap();
+        let fresh = ex(r#"Qy!;const k=await fetch("/g/search-intent/v1/x","#, &[]);
+        assert_eq!(extract(&fresh, &o.at).as_deref(), Some("search-intent"));
+    }
+}
