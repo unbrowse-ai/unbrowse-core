@@ -98,7 +98,14 @@ pub struct HttpFetch {
 
 impl HttpFetch {
     pub fn new() -> Result<Self, ReplayError> {
-        Ok(Self { client: reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build()? })
+        Ok(Self {
+            client: reqwest::blocking::Client::builder()
+                // The client identifies itself (Phase 1 spec §12): sites such as
+                // Wikimedia answer 403 to callers with no user-agent at all.
+                .user_agent(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+        })
     }
 }
 
@@ -223,11 +230,28 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
     let target = responses.remove(&last.exchange).expect("the target ran");
     if let Some(expected) = &last.response_shape {
         let got = target.response_body.as_deref().and_then(|b| serde_json::from_str::<Value>(b).ok()).map(|v| shape(&v));
-        if got.as_ref() != Some(expected) {
+        if !got.as_ref().is_some_and(|g| shape_matches(expected, g)) {
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }
     }
     Ok(HttpReplay { steps, target })
+}
+
+/// A recorded shape accepts the answer: same keys, same types — except a field
+/// recorded as `null`, which was absent when the route was learned and may
+/// arrive with a type (`matched_title` is null for some results and a string
+/// for others).
+fn shape_matches(expected: &Value, got: &Value) -> bool {
+    match (expected, got) {
+        (Value::String(e), _) if e == "null" => true,
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, va), (kb, vb))| ka == kb && shape_matches(va, vb))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(va, vb)| shape_matches(va, vb))
+        }
+        _ => expected == got,
+    }
 }
 
 /// Every field's value for this run.

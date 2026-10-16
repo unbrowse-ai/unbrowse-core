@@ -305,15 +305,45 @@ fn body_template(ex: &Exchange, fields: &[Field]) -> Option<Body> {
     Some(Body::Json { template, types })
 }
 
-/// Keys and value types of a JSON value, without the values. Arrays keep their first item's shape.
+/// Keys and value types of a JSON value, without the values. Arrays keep the
+/// union of their items' shapes: entries can carry optional keys (`description`,
+/// `thumbnail`), so the first item alone would fail honest answers.
 pub fn shape(v: &Value) -> Value {
     match v {
         Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), shape(v))).collect()),
-        Value::Array(items) => Value::Array(items.first().map(shape).into_iter().collect()),
+        Value::Array(items) => {
+            let mut merged: Option<Value> = None;
+            for item in items.iter().take(20) {
+                let s = shape(item);
+                merged = Some(match merged {
+                    None => s,
+                    Some(acc) => merge_shapes(acc, &s),
+                });
+            }
+            Value::Array(merged.into_iter().collect())
+        }
         Value::String(_) => "string".into(),
         Value::Number(_) => "number".into(),
         Value::Bool(_) => "bool".into(),
         Value::Null => "null".into(),
+    }
+}
+
+/// Two shapes of the same kind of thing: keys either had, and nested objects
+/// merge the same way.
+fn merge_shapes(a: Value, b: &Value) -> Value {
+    match (a, b) {
+        (Value::Object(mut ma), Value::Object(mb)) => {
+            for (k, v) in mb {
+                let kept = ma.remove(k);
+                ma.insert(k.clone(), match kept {
+                    Some(av) => merge_shapes(av, v),
+                    None => v.clone(),
+                });
+            }
+            Value::Object(ma)
+        }
+        (a, _) => a,
     }
 }
 
