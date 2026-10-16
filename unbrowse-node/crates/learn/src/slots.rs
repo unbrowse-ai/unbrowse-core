@@ -51,6 +51,29 @@ fn is_browser_header(name: &str) -> bool {
     BROWSER_HEADERS.contains(&name) || name.starts_with("sec-")
 }
 
+/// What a request body is, decided by its content: a site may label a JSON body
+/// `application/x-www-form-urlencoded` (Algolia's client does) and its server
+/// still parses the JSON, so the declared type alone can't be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyKind {
+    Json,
+    Form,
+    Other,
+}
+
+pub fn body_kind(ex: &Exchange) -> BodyKind {
+    let Some(body) = &ex.request_body else { return BodyKind::Other };
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if v.is_object() || v.is_array() {
+            return BodyKind::Json;
+        }
+    }
+    if ex.request_header("content-type").is_some_and(|t| t.starts_with("application/x-www-form-urlencoded")) {
+        return BodyKind::Form;
+    }
+    BodyKind::Other
+}
+
 pub fn slots(ex: &Exchange) -> Vec<Slot> {
     let mut out = Vec::new();
     if let Some(segments) = ex.url.path_segments() {
@@ -72,17 +95,20 @@ pub fn slots(ex: &Exchange) -> Vec<Slot> {
         out.push(Slot { loc: Loc::Cookie(k), value: v });
     }
     if let Some(body) = &ex.request_body {
-        let form = ex
-            .request_header("content-type")
-            .is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"));
-        if form {
-            for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
-                out.push(Slot { loc: Loc::Form(k.into_owned()), value: v.into_owned() });
+        match crate::slots::body_kind(ex) {
+            crate::slots::BodyKind::Form => {
+                for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+                    out.push(Slot { loc: Loc::Form(k.into_owned()), value: v.into_owned() });
+                }
             }
-        } else if let Ok(json) = serde_json::from_str::<Value>(body) {
-            for (pointer, value) in json_leaves(&json) {
-                out.push(Slot { loc: Loc::Json(pointer), value });
+            crate::slots::BodyKind::Json => {
+                if let Ok(json) = serde_json::from_str::<Value>(body) {
+                    for (pointer, value) in json_leaves(&json) {
+                        out.push(Slot { loc: Loc::Json(pointer), value });
+                    }
+                }
             }
+            crate::slots::BodyKind::Other => {}
         }
     }
     out
