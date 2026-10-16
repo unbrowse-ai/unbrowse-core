@@ -276,15 +276,20 @@ fn is_constant(fields: &[Field], loc: &Loc) -> bool {
 
 fn body_template(ex: &Exchange, fields: &[Field]) -> Option<Body> {
     let body = ex.request_body.as_deref()?;
-    let form = ex.request_header("content-type").is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"));
-    if form {
-        let fields = url::form_urlencoded::parse(body.as_bytes())
-            .map(|(k, v)| {
-                let keep = is_constant(fields, &Loc::Form(k.to_string()));
-                (k.into_owned(), keep.then(|| v.into_owned()))
-            })
-            .collect();
-        return Some(Body::Form { fields });
+    // By content, not the declared type: a JSON body labelled as a form must stay
+    // JSON, or the replay would send the server an encoded blob.
+    match crate::slots::body_kind(ex) {
+        crate::slots::BodyKind::Form => {
+            let fields = url::form_urlencoded::parse(body.as_bytes())
+                .map(|(k, v)| {
+                    let keep = is_constant(fields, &Loc::Form(k.to_string()));
+                    (k.into_owned(), keep.then(|| v.into_owned()))
+                })
+                .collect();
+            return Some(Body::Form { fields });
+        }
+        crate::slots::BodyKind::Json => {}
+        crate::slots::BodyKind::Other => return Some(Body::Other),
     }
     let Ok(mut template) = serde_json::from_str::<Value>(body) else { return Some(Body::Other) };
     let mut types = BTreeMap::new();
