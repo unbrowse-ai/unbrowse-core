@@ -535,12 +535,15 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         args.push(format!("--user-data-dir={}", expanded));
         (dir, None)
     } else {
-        let dir =
-            std::env::temp_dir().join(format!("agent-browser-chrome-{}", uuid::Uuid::new_v4()));
+        // A fixed runtime dir, not a random temp one: when a daemon dies, the
+        // Chrome it launched survives with its pages, cookies and capture, and
+        // the next daemon reattaches via the DevToolsActivePort file that
+        // lives here. A temp dir would orphan both.
+        let dir = runtime_dir_for_mode(effectively_headless);
         std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("Failed to create temp profile dir: {}", e))?;
+            .map_err(|e| format!("Failed to create runtime profile dir: {}", e))?;
         args.push(format!("--user-data-dir={}", dir.display()));
-        (dir.clone(), Some(dir))
+        (dir, None)
     };
 
     if options.ignore_https_errors {
@@ -708,6 +711,40 @@ fn terminate_launched_chrome(child: &mut Child) {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     let _ = child.wait();
+}
+
+
+/// The fixed Chrome runtime dir for a launch mode. One Chrome per mode
+/// machine-wide: headed and headless cannot share a user-data-dir, and a
+/// second launch while one is alive is prevented by reattach-first.
+/// `AGENT_BROWSER_RUNTIME_DIR` isolates concurrent runs if ever needed.
+pub fn runtime_dir_for_mode(headless: bool) -> PathBuf {
+    if let Ok(dir) = std::env::var("AGENT_BROWSER_RUNTIME_DIR") {
+        return PathBuf::from(dir);
+    }
+    let mode = if headless { "headless" } else { "headed" };
+    dirs::home_dir()
+        .map(|h| h.join(".agent-browser").join(format!("chrome-runtime-{mode}")))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("agent-browser-chrome-runtime-{mode}"))
+        })
+}
+
+/// Reattaches to a surviving runtime Chrome, if one is alive: reads the
+/// `DevToolsActivePort` file the fixed runtime dir holds and verifies the
+/// WebSocket endpoint answers. Ok(None): no live Chrome (stale or absent
+/// file), so the caller launches fresh.
+pub async fn reattach_runtime_chrome(headless: bool) -> Option<String> {
+    let file = runtime_dir_for_mode(headless).join("DevToolsActivePort");
+    let content = std::fs::read_to_string(&file).ok()?;
+    let mut lines = content.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let ws_path = lines.next().unwrap_or("").trim();
+    let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
+    match verify_ws_endpoint(&ws_url, Duration::from_secs(2)).await {
+        WsVerify::Live => Some(ws_url),
+        _ => None,
+    }
 }
 
 pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
@@ -1871,12 +1908,17 @@ exec sleep 60
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The runtime dir is where the fake chrome writes DevToolsActivePort:
+        // point it at this test's own dir so the launch is hermetic.
+        let runtime = tempfile::tempdir().unwrap();
+        std::env::set_var("AGENT_BROWSER_RUNTIME_DIR", runtime.path());
         let options = LaunchOptions {
             headless: true,
             ..Default::default()
         };
         let mut chrome = try_launch_chrome(&executable, &options).unwrap();
-        let profile = chrome.temp_user_data_dir.clone().unwrap();
+        std::env::remove_var("AGENT_BROWSER_RUNTIME_DIR");
+        let profile = runtime.path().to_path_buf();
         assert_eq!(
             chrome.ws_url,
             "ws://127.0.0.1:9222/devtools/browser/stderr-test"
@@ -1899,7 +1941,9 @@ exec sleep 60
             assert!(!chrome.has_exited());
         }
         drop(chrome);
-        assert!(!profile.exists());
+        // The runtime dir survives the process: it is the fixed reattach
+        // point for the next daemon, not a temp dir to clean up.
+        assert!(profile.exists());
     }
 
     fn prepared_nss_home() -> PreparedNssHome {
@@ -2068,11 +2112,15 @@ exec sleep 60
             .iter()
             .any(|a| a == "--enable-unsafe-swiftshader"));
         assert!(result.args.iter().any(|a| a == "--window-size=1280,720"));
-        // Temp dir created when no profile
-        assert!(result.temp_user_data_dir.is_some());
-        let dir = result.temp_user_data_dir.unwrap();
-        assert!(dir.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        // The fixed runtime dir is used when no profile: the user-data-dir
+        // points at it and no temp dir is tracked (the runtime survives
+        // daemon deaths for reattach).
+        assert!(result.temp_user_data_dir.is_none());
+        assert!(result
+            .args
+            .iter()
+            .any(|a| a.starts_with("--user-data-dir=")
+                && a.contains("chrome-runtime-headless")));
     }
 
     #[test]
@@ -2089,24 +2137,28 @@ exec sleep 60
             .iter()
             .any(|a| a == "--enable-unsafe-swiftshader"));
         assert!(!result.args.iter().any(|a| a.starts_with("--window-size=")));
-        // Temp dir created when no profile
-        assert!(result.temp_user_data_dir.is_some());
-        let dir = result.temp_user_data_dir.unwrap();
-        assert!(dir.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_build_args_temp_user_data_dir_created() {
-        let opts = LaunchOptions::default();
-        let result = build_chrome_args(&opts).unwrap();
-        let dir = result.temp_user_data_dir.as_ref().unwrap();
-        assert!(dir.exists());
+        // The fixed runtime dir is used when no profile: the user-data-dir
+        // points at it and no temp dir is tracked (the runtime survives
+        // daemon deaths for reattach).
+        assert!(result.temp_user_data_dir.is_none());
         assert!(result
             .args
             .iter()
-            .any(|a| a.starts_with("--user-data-dir=")));
-        let _ = std::fs::remove_dir_all(dir);
+            .any(|a| a.starts_with("--user-data-dir=")
+                && a.contains("chrome-runtime-headed")));
+    }
+
+    #[test]
+    fn test_build_args_headless_uses_runtime_dir() {
+        let opts = LaunchOptions::default();
+        let result = build_chrome_args(&opts).unwrap();
+        // No profile: the fixed headless runtime dir, never a temp dir.
+        assert!(result.temp_user_data_dir.is_none());
+        assert!(result
+            .args
+            .iter()
+            .any(|a| a.starts_with("--user-data-dir=")
+                && a.contains("chrome-runtime-headless")));
     }
 
     #[test]

@@ -26,6 +26,15 @@ Why: the Unbrowse client identifies itself to websites and ships nothing that de
 
 Each request is stamped with the daemon's own clock when first seen (`HarEntry::seen_at`), the same clock actions use, because engines differ in timestamp precision (Lightpanda reports whole seconds). A finished request is written about 0.75 s after it finishes, because Chrome can report the cookies a request sent after its response has finished. Everything left is written when the session closes.
 
+## Fixed runtime dir and daemon-crash reattach
+
+A no-profile Chrome launch uses a fixed runtime dir, `~/.agent-browser/chrome-runtime-{headless,headed}`, instead of a random temp dir (`AGENT_BROWSER_RUNTIME_DIR` overrides). When a daemon dies without cleanup — a crash, exactly what orphaned the SISTIC purchase sessions to a manufactured `about:blank` — the Chrome it launched survives with its pages, cookies and capture, and the next daemon reattaches through the `DevToolsActivePort` file that lives in the runtime dir, instead of launching a fresh Chrome and manufacturing a blank page. A deliberate `close --all` still shuts the browser down.
+
+Consequences worth knowing:
+- the runtime Chrome outlives any one daemon; `agent-browser close --all` is the explicit cleanup;
+- launch flags apply when the runtime Chrome first starts — a later daemon reusing it inherits those flags (isolate with `AGENT_BROWSER_RUNTIME_DIR`);
+- profile launches (`--profile`) are unchanged: copied to a temp dir as before.
+
 ## Upstream tests that fail by design
 
 These 16 tests exercise refused features. Each fails because the policy refuses the feature first.
