@@ -27,15 +27,79 @@ pub enum MintError {
     Http(#[from] reqwest::Error),
 }
 
-/// A minted session: the cookie values a site's front door issued.
+/// A minted session: the cookie values a site's front door issued, and the
+/// widget tokens the browser submitted while passing it (a Turnstile answer in
+/// a form field, for instance).
 #[derive(Clone, Debug, Default)]
 pub struct MintedSession {
     pub cookies: HashMap<String, String>,
+    /// Widget tokens by their field name (`cf-turnstile-response`, …), taken
+    /// from the request bodies and queries the browser sent.
+    pub tokens: HashMap<String, String>,
 }
 
-/// Passes a site's front door, returning the session it mints.
-pub trait Mint {
-    fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError>;
+/// Field names a widget answers under. Grows as widgets are met.
+const WIDGET_FIELDS: &[&str] = &[
+    "cf-turnstile-response",
+    "g-recaptcha-response",
+    "h-captcha-response",
+    "cf_chl_opt",
+];
+
+fn is_widget_field(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    WIDGET_FIELDS.contains(&k.as_str()) || k.contains("turnstile")
+}
+
+/// Reads a sidecar capture log into a session: every `Set-Cookie` the site
+/// issued, and every widget token the browser submitted — a form field, a JSON
+/// leaf or a query parameter under a widget's name.
+pub fn harvest_capture(raw: &str) -> MintedSession {
+    let mut session = MintedSession::default();
+    for line in raw.lines() {
+        let Ok(o) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if o.get("type").and_then(|t| t.as_str()) != Some("exchange") {
+            continue;
+        }
+        for h in o.pointer("/entry/response/headers").and_then(|h| h.as_array()).into_iter().flatten() {
+            if h.get("name").and_then(|n| n.as_str()).map(|n| n.eq_ignore_ascii_case("set-cookie")).unwrap_or(false) {
+                if let Some(value) = h.get("value").and_then(|v| v.as_str()) {
+                    if let Some((name, val)) = value.split_once('=') {
+                        if let Some(end) = val.find(';') {
+                            session.cookies.insert(name.trim().to_string(), val[..end].to_string());
+                        }
+                    }
+                }
+            }
+        }
+        // Widget tokens the browser submitted: in a form body, a JSON leaf or a
+        // query parameter, under the widget's field name.
+        let url = o.pointer("/entry/request/url").and_then(|u| u.as_str()).unwrap_or("");
+        for (k, v) in url::form_urlencoded::parse(url.split_once('?').map(|(_, q)| q).unwrap_or("").as_bytes()) {
+            if is_widget_field(&k) {
+                session.tokens.insert(k.to_string(), v.to_string());
+            }
+        }
+        let body = o.pointer("/entry/request/postData/text").and_then(|b| b.as_str()).unwrap_or("");
+        if body.trim_start().starts_with('{') {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+                for (pointer, v) in crate::slots::json_leaves(&json) {
+                    if let Some(key) = pointer.rsplit('/').next() {
+                        if is_widget_field(key) {
+                            session.tokens.insert(key.to_string(), v);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+                if is_widget_field(&k) {
+                    session.tokens.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+    session
 }
 
 /// The fork's browser as the door-passer: it opens `url` (challenge included,
@@ -50,6 +114,11 @@ pub struct BrowserMint {
     /// Where the sidecar writes its passive capture, which is how the jar is
     /// read back: `<dir>/<session>.jsonl` holds the exchanges.
     pub capture_dir: std::path::PathBuf,
+}
+
+/// Passes a site's front door, returning the session it mints.
+pub trait Mint {
+    fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError>;
 }
 
 impl Mint for BrowserMint {
@@ -88,25 +157,7 @@ impl Mint for BrowserMint {
         ab(&["get", "url"])?;
         let raw = std::fs::read_to_string(self.capture_dir.join(format!("{}.jsonl", self.session)))
             .unwrap_or_default();
-        let mut cookies = HashMap::new();
-        for line in raw.lines() {
-            let Ok(o) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            if o.get("type").and_then(|t| t.as_str()) != Some("exchange") {
-                continue;
-            }
-            for h in o.pointer("/entry/response/headers").and_then(|h| h.as_array()).into_iter().flatten() {
-                if h.get("name").and_then(|n| n.as_str()).map(|n| n.eq_ignore_ascii_case("set-cookie")).unwrap_or(false) {
-                    if let Some(value) = h.get("value").and_then(|v| v.as_str()) {
-                        if let Some((name, val)) = value.split_once('=') {
-                            if let Some(end) = val.find(';') {
-                                cookies.insert(name.trim().to_string(), val[..end].to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(MintedSession { cookies })
+        Ok(harvest_capture(&raw))
     }
 }
 
@@ -166,9 +217,9 @@ impl Mint for SolverMint {
                         .pointer("/solution/token")
                         .and_then(|t| t.as_str())
                         .ok_or_else(|| MintError::Solver(format!("solved but no token: {result}")))?;
-                    let mut cookies = HashMap::new();
-                    cookies.insert("cf-turnstile-response".to_string(), token.to_string());
-                    return Ok(MintedSession { cookies });
+                    let mut tokens = HashMap::new();
+                    tokens.insert("cf-turnstile-response".to_string(), token.to_string());
+                    return Ok(MintedSession { cookies: HashMap::new(), tokens });
                 }
                 Some("failed") => return Err(MintError::Solver(format!("task failed: {result}"))),
                 _ => {}
@@ -224,6 +275,26 @@ mod tests {
         mint.api_base = format!("http://{addr}");
         let url: url::Url = "https://www.example.com/checkout".parse().unwrap();
         let minted = mint.mint(&url).expect("the fake service solves it");
-        assert_eq!(minted.cookies.get("cf-turnstile-response").map(String::as_str), Some("tok_0123456789"));
+        assert_eq!(
+            minted.tokens.get("cf-turnstile-response").map(String::as_str),
+            Some("tok_0123456789")
+        );
+    }
+
+    /// The capture log of a passing visit: the site sets a cookie, and the
+    /// browser submits a Turnstile answer in a form body and a JSON leaf.
+    #[test]
+    fn harvest_capture_reads_cookies_and_widget_tokens() {
+        let log = [
+            r#"{"type":"exchange","entry":{"request":{"url":"https://x.example/door","method":"GET","headers":[]},"response":{"status":200,"headers":[{"name":"set-cookie","value":"door=ok_123456789; Path=/"}]}}}"#,
+            r#"{"type":"exchange","entry":{"request":{"url":"https://x.example/submit?cf-turnstile-response=qry_987654321","method":"GET","headers":[],"postData":{"text":"note=plain"}},"response":{"status":200,"headers":[]}}}"#,
+            r#"{"type":"exchange","entry":{"request":{"url":"https://x.example/api","method":"POST","headers":[],"postData":{"text":"{\"cf-turnstile-response\":\"json_555444333\",\"keep\":\"yes\"}"}},"response":{"status":200,"headers":[]}}}"#,
+        ]
+        .join("\n");
+        let session = harvest_capture(&log);
+        assert_eq!(session.cookies.get("door").map(String::as_str), Some("ok_123456789"));
+        assert_eq!(session.tokens.get("cf-turnstile-response").map(String::as_str), Some("json_555444333"));
+        // A later submission in the log wins: the freshest answer is kept.
+        assert_ne!(session.tokens.get("cf-turnstile-response").map(String::as_str), Some("qry_987654321"));
     }
 }
