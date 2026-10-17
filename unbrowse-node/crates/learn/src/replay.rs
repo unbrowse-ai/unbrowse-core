@@ -139,6 +139,7 @@ impl Fetch for HttpFetch {
             response_headers,
             response_body: Some(body),
             response_mime,
+            resource_type: None,
         })
     }
 }
@@ -250,8 +251,14 @@ fn shape_matches(expected: &Value, got: &Value) -> bool {
         // A field recorded as absent may have a type now (matched_title is null
         // for some results and a string for others).
         (Value::String(e), _) if e == "null" => true,
+        // Shared keys must keep their types, and most of the recording's keys
+        // must be present. A server-rendered page's state blob legitimately
+        // varies per fetch: lazy slices appear only with data, experiments
+        // add keys. A wrong page still fails — it shares too few keys with
+        // the recording to reach the half.
         (Value::Object(a), Value::Object(b)) => {
-            b.iter().all(|(kb, vb)| a.get(kb).is_some_and(|va| shape_matches(va, vb)))
+            a.iter().all(|(ka, va)| b.get(ka).is_none_or(|vb| shape_matches(va, vb)))
+                && a.keys().filter(|k| b.contains_key(k.as_str())).count() * 2 >= a.len()
         }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(va, vb)| shape_matches(va, vb))
@@ -272,7 +279,11 @@ fn realize(
         .iter()
         .map(|f| {
             let value = match &f.class {
-                Class::Input { name, .. } => inputs.get(name).cloned().ok_or_else(|| ReplayError::MissingInput(name.clone()))?,
+                Class::Input { name, default, .. } => inputs
+                    .get(name)
+                    .cloned()
+                    .or_else(|| default.clone())
+                    .ok_or_else(|| ReplayError::MissingInput(name.clone()))?,
                 Class::Minted { name } => fetch
                     .minted(name)
                     .ok_or_else(|| ReplayError::MissingMinted(name.clone()))?,
@@ -287,7 +298,7 @@ fn realize(
                     }
                 }
                 Class::Computed => return Err(ReplayError::NeedsBrowser { step: n, url: step.url.clone(), loc: f.loc.clone() }),
-                Class::Unconfirmed => return Err(ReplayError::Unconfirmed { step: n, url: step.url.clone(), loc: f.loc.clone() }),
+                Class::Unconfirmed { value } => value.clone(),
             };
             Ok((f.loc.clone(), value))
         })
@@ -366,6 +377,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
         };
         let api = |pxhd: &str| Exchange {
             method: "GET".into(),
@@ -376,6 +388,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
+            resource_type: None,
         };
         vec![
             crate::trace::Trace { exchanges: vec![page.clone(), api("px_aaa_111111")], inputs: vec![] },
@@ -401,6 +414,7 @@ mod tests {
                 response_headers: vec![],
                 response_body: Some(r#"{"items":[]}"#.into()),
                 response_mime: "application/json".into(),
+                resource_type: None,
             })
         }
 
@@ -440,6 +454,7 @@ mod reseed_tests {
             response_headers: vec![],
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
         };
         let api = |pxhd: &str| Exchange {
             method: "GET".into(),
@@ -450,6 +465,7 @@ mod reseed_tests {
             response_headers: vec![],
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
+            resource_type: None,
         };
         vec![
             crate::trace::Trace { exchanges: vec![page, api("px_aaa_111111")], inputs: vec![] },
@@ -475,6 +491,7 @@ mod reseed_tests {
                 response_headers: vec![],
                 response_body: Some(r#"{"items":[]}"#.into()),
                 response_mime: "application/json".into(),
+                resource_type: None,
             })
         }
 
