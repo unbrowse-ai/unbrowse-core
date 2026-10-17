@@ -13,6 +13,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 url = "2"
+dirs = "5"
 
 [dev-dependencies]
 axum = "0.8"
