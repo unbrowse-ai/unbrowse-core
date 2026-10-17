@@ -54,6 +54,7 @@ impl RouteClient {
             browser: browser.to_string(),
             session: "route-client".into(),
             capture_dir: std::env::temp_dir().join("route-client-capture"),
+            profile: dirs::home_dir().map(|h| h.join(".unbrowse/profiles").join(&host).to_string_lossy().into_owned()),
             _host: host,
         });
         self
