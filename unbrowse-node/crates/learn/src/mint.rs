@@ -222,13 +222,90 @@ impl BrowserMint {
             request_body: None,
             status,
             response_headers,
-            response_body: if body.is_empty() { None } else { Some(body) },
+            response_body: if body.is_empty() {
+                None
+            } else if body.trim_start().starts_with('<') {
+                crate::trace::embedded_json(&body).or(Some(body))
+            } else {
+                Some(body)
+            },
             response_mime: mime,
+            resource_type: None,
         })
     }
 }
 
 fn self_last_cookie(_mint: &BrowserMint, _k: String, _v: String) {}
+
+/// One fresh passive walk of a page: the exchange trace it produced, plus the
+/// session values (cookies, tokens) it minted. What a route heals from when
+/// the site has drifted: the current truth, root to target.
+pub struct Sighting {
+    pub trace: crate::trace::Trace,
+    pub session: MintedSession,
+}
+
+impl BrowserMint {
+    /// Walks `root` in the browser with passive capture on, and returns what
+    /// the visit saw: the full exchange trace and the session it minted. The
+    /// warm profile opens the front door; the capture is the site's current
+    /// state, which a drifted route is recomputed from.
+    pub fn sight(&mut self, root: &str) -> Result<Sighting, MintError> {
+        let _ = std::fs::remove_dir_all(&self.capture_dir);
+        let profile = self.profile.clone();
+        let ab = |args: &[&str]| -> Result<String, MintError> {
+            let mut cmd = Command::new(&self.browser);
+            cmd.args(["--session", &self.session]);
+            if let Some(p) = &profile {
+                if args.first().is_some_and(|a| *a == "open") {
+                    cmd.args(["--profile", p]);
+                }
+            }
+            let out = cmd
+                .args(args)
+                .env("UNBROWSE_CAPTURE_DIR", &self.capture_dir)
+                .output()
+                .map_err(|e| MintError::Browser(format!("{e}")))?;
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        };
+        ab(&["close", "--all"])?;
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        // Pass one opens the front door: headed (a door challenges headless
+        // clients far more readily), letting any challenge pass and the capture
+        // sidecar attach. The door pass may start before the sidecar records,
+        // losing the first requests — so the page is opened once more below.
+        ab(&["open", root, "--headed"])?;
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        if ab(&["get", "url"])?.contains("captcha") {
+            ab(&["open", root])?;
+            std::thread::sleep(std::time::Duration::from_secs(8));
+        }
+        // Pass two: with the door open (session cookies set) and the sidecar
+        // attached, the walk is captured whole, document and APIs included.
+        ab(&["open", root, "--headed"])?;
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        // Let finished requests settle and flush to the capture log.
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        ab(&["get", "url"])?;
+        let raw = std::fs::read_to_string(self.capture_dir.join(format!("{}.jsonl", self.session)))
+            .unwrap_or_default();
+        let trace = crate::session::Session::from_log(&raw)
+            .map_err(|e| MintError::Browser(format!("parse sighting: {e:?}")))?
+            .trace;
+        let mut session = harvest_capture(&raw);
+        // Cookies the walk *sent* (persisted in the profile from earlier mints)
+        // are as much the session as the ones it set: the recomputed chain's
+        // Minted fields draw from either.
+        if let Ok(jar) = ab(&["cookies", "get"]) {
+            for line in jar.lines() {
+                if let Some((k, v)) = line.trim().split_once('=') {
+                    session.cookies.entry(k.trim().to_string()).or_insert(v.trim().to_string());
+                }
+            }
+        }
+        Ok(Sighting { trace, session })
+    }
+}
 
 impl Mint for BrowserMint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {

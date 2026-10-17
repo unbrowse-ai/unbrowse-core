@@ -31,11 +31,28 @@ pub struct RouteClient {
     browser: Option<BrowserMint>,
     /// Loaded minted values, by name (cookie or header).
     jar: HashMap<String, String>,
+    /// The page where the flow starts. When a call fails because the site has
+    /// drifted, the browser walks this root again, the chain is recomputed
+    /// from the fresh sighting, and the call is retried: a route works across
+    /// time by tracing back to the root, not by going stale.
+    root: Option<String>,
+    /// The target's method and a distinctive path fragment, so the recomputed
+    /// chain can find it in the fresh trace.
+    target: Option<(String, String)>,
 }
 
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
-        Self { graph, store: None, browser: None, jar: HashMap::new() }
+        Self { graph, store: None, browser: None, jar: HashMap::new(), root: None, target: None }
+    }
+
+    /// Teaches the client where the flow starts: on a failed call, the browser
+    /// walks `root` once more, the graph is rebuilt from that sighting (root to
+    /// `target_path`), and the call is retried with the recomputed chain.
+    pub fn with_root(mut self, root: &str, target_method: &str, target_path: &str) -> Self {
+        self.root = Some(root.to_string());
+        self.target = Some((target_method.to_string(), target_path.to_string()));
+        self
     }
 
     /// Persists minted session values under `dir`, one JSON file per host, loaded
@@ -84,6 +101,52 @@ impl RouteClient {
 
     /// Calls the route with `inputs` and returns the target's parsed JSON body.
     pub fn call(&mut self, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
+        let first = self.run(inputs);
+        if first.is_ok() {
+            return first;
+        }
+        // The call failed. If the site has drifted — a step now answers 422, a
+        // field the site renamed — the recorded chain is no longer the site's
+        // truth. Trace to the root: one fresh browser sighting, the chain
+        // recomputed from it, and one retry.
+        let (Some(root), Some((method, frag))) = (self.root.clone(), self.target.clone()) else {
+            return first;
+        };
+        let Some(mint) = self.browser.as_mut() else { return first };
+        let sighting = match mint.sight(&root) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("   [heal] root sighting failed: {e}");
+                return first;
+            }
+        };
+        // The fresh walk's session values join the jar: the recomputed chain's
+        // Minted fields draw from the session that just minted them.
+        for (k, v) in sighting.session.cookies.into_iter().chain(sighting.session.tokens) {
+            self.jar.insert(k, v);
+        }
+        let g = match crate::graph::build(
+            &[sighting.trace],
+            |ex| ex.method == method && ex.url.path().contains(&frag),
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("   [heal] rebuild failed: {e}");
+                return first;
+            }
+        };
+        eprintln!("   [heal] route drifted; chain recomputed from a fresh root sighting ({} steps)", g.steps.len());
+        self.graph = g;
+        match self.run(inputs) {
+            ok @ Ok(_) => ok,
+            Err(e) => {
+                eprintln!("   [heal] retry: {e}");
+                first
+            }
+        }
+    }
+
+    fn run(&mut self, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
         // A step exists only to carry the session when everything downstream
         // takes from its response is a cookie: then the store serves those
         // values (fresh from the last mint) and the step never touches the
@@ -123,9 +186,12 @@ impl RouteClient {
         self.save_jar();
         let run = run?;
         let body = run.target.response_body.as_deref().unwrap_or_default();
-        serde_json::from_str(body).map_err(|_| ReplayError::ShapeMismatch {
-            expected: Value::Null,
-            got: Value::String(body.chars().take(120).collect()),
+        serde_json::from_str(body).map_err(|_| {
+            eprintln!("   [debug] target body not JSON: {} bytes, head: {}", body.len(), &body.chars().take(100).collect::<String>());
+            ReplayError::ShapeMismatch {
+                expected: Value::Null,
+                got: Value::String(body.chars().take(120).collect()),
+            }
         })
     }
 }
@@ -167,6 +233,7 @@ impl Fetch for Runner {
                 response_headers: headers,
                 response_body: Some(String::new()),
                 response_mime: "application/octet-stream".into(),
+                resource_type: Some("XHR".into()),
             });
         }
         let plain = self.http.fetch(req)?;
@@ -208,6 +275,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
         };
         let api = |tok: &str| Exchange {
             method: "GET".into(),
@@ -218,6 +286,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some(r#"{"items":[{"id":7}]}"#.into()),
             response_mime: "application/json".into(),
+            resource_type: None,
         };
         vec![
             Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] },
@@ -255,6 +324,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
         };
         let api = |tok: &str| Exchange {
             method: "GET".into(),
@@ -265,6 +335,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some(r#"{"items":[{"id":7}]}"#.into()),
             response_mime: "application/json".into(),
+            resource_type: None,
         };
         let g = build(
             &[Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] },

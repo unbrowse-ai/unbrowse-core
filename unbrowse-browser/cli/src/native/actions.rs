@@ -151,9 +151,9 @@ impl HarContentMode {
 
 /// Bodies larger than this are not embedded in the HAR (the entry keeps its
 /// size/MIME metadata either way).
-const HAR_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const HAR_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Total budget for embedded bodies across one recording session.
-const HAR_MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
+const HAR_MAX_TOTAL_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 pub struct RouteEntry {
     pub url_pattern: String,

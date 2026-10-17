@@ -6,6 +6,29 @@ use std::collections::HashMap;
 
 use unbrowse_learn::{build, RouteClient, Session};
 
+/// Walks the embedded state for the first array whose items carry a
+/// `listingCard`, which is the search results.
+fn find_results(v: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    if let Some(obj) = v.as_object() {
+        for (_, val) in obj {
+            if let Some(found) = find_results(val) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(arr) = v.as_array() {
+        if arr.iter().any(|x| x.get("listingCard").is_some()) {
+            return Some(arr.clone());
+        }
+        for val in arr {
+            if let Some(found) = find_results(val) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     let s1 = std::fs::read_to_string("/tmp/carou-capture/c1.jsonl").expect("c1 capture");
     let s3 = std::fs::read_to_string("/tmp/carou-capture/c3.jsonl").expect("c3 capture");
@@ -16,7 +39,14 @@ fn main() {
 
     let mut client = RouteClient::new(g)
         .with_session_store("/tmp/unbrowse-jar")
-        .with_browser("~/unbrowse/unbrowse-browser/cli/target/debug/agent-browser");
+        .with_browser("~/unbrowse/unbrowse-browser/cli/target/debug/agent-browser")
+        // If the site has drifted since the captures, the browser walks the root
+        // again, the chain is recomputed from that sighting, and the call retries.
+        .with_root(
+            "https://www.carousell.sg/macbook/q/",
+            "GET",
+            "/q/",
+        );
 
     let mut inputs = HashMap::new();
     for a in std::env::args().skip(1) {
@@ -26,7 +56,9 @@ fn main() {
     }
     match client.call(&inputs) {
         Ok(v) => {
-            let items = v["data"]["results"].as_array().cloned().unwrap_or_default();
+            // The SSR route's value is the page's embedded state; the results
+            // array sits somewhere inside it, so walk for it.
+            let items = find_results(&v).unwrap_or_default();
             println!("== harness works: {} listings", items.len());
             for it in items.iter().take(10) {
                 let c = &it["listingCard"];

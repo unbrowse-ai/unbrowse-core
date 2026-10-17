@@ -71,7 +71,7 @@ pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&s
             return Some(origin(trace, i, at, None));
         }
     }
-    for i in (0..n).filter(|&i| preferred(i)) {
+    for i in (0..n).filter(|&i| preferred(i) && !trace.exchanges[i].is_asset()) {
         if let Some(at) = find_in_text(trace, i, value) {
             return Some(origin(trace, i, at, None));
         }
@@ -80,7 +80,7 @@ pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&s
         return find_origin_on(trace, before, value, None);
     }
     // Not found whole: look for an earlier response value inside it.
-    for i in (0..n).rev() {
+    for i in (0..n).rev().filter(|&i| !trace.exchanges[i].is_asset()) {
         for (candidate, at) in response_values(trace, i) {
             if candidate.len() < MIN_TRACEABLE || candidate == value {
                 continue;
@@ -244,6 +244,7 @@ mod tests {
             response_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             response_body: Some(body.into()),
             response_mime: String::new(),
+            resource_type: None,
         }
     }
 
