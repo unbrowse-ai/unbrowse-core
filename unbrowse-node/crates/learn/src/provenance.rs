@@ -54,19 +54,30 @@ pub struct Origin {
 /// response: a page's own HTML (`src="/…"`) outlives the minified assets it
 /// references, whose content changes on every deploy.
 pub fn find_origin(trace: &Trace, before: usize, value: &str) -> Option<Origin> {
+    find_origin_on(trace, before, value, None)
+}
+
+/// As [`find_origin`], but a route's own site is preferred: a value seen on both
+/// the route's host and a third party's (ad tech, metrics) takes the route's
+/// host, so the dependency graph doesn't grow steps on other sites.
+pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&str>) -> Option<Origin> {
     if value.len() < MIN_TRACEABLE {
         return None;
     }
     let n = before.min(trace.exchanges.len());
-    for i in (0..n).rev() {
+    let preferred = |i: usize| host.is_none_or(|h| trace.exchanges[i].url.host_str() == Some(h));
+    for i in (0..n).rev().filter(|&i| preferred(i)) {
         if let Some(at) = find_structured(trace, i, value) {
             return Some(origin(trace, i, at, None));
         }
     }
-    for i in 0..n {
+    for i in (0..n).filter(|&i| preferred(i)) {
         if let Some(at) = find_in_text(trace, i, value) {
             return Some(origin(trace, i, at, None));
         }
+    }
+    if host.is_some() {
+        return find_origin_on(trace, before, value, None);
     }
     // Not found whole: look for an earlier response value inside it.
     for i in (0..n).rev() {

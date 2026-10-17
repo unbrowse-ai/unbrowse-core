@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::provenance::{find_origin, At, Origin, MIN_TRACEABLE};
+use crate::provenance::{find_origin_on, At, Origin, MIN_TRACEABLE};
 use crate::slots::{slots, Loc, Slot};
 use crate::trace::{Exchange, Trace};
 
@@ -103,13 +103,16 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
     let a = traces.first().ok_or(GraphError::NoTrace)?;
     let b = traces.get(1);
     let target = a.exchanges.iter().rposition(is_target).ok_or(GraphError::NoTarget)?;
+    // The route's own site: a value seen on both it and a third party's (ad tech,
+    // metrics) derives from the site, so the graph doesn't grow steps elsewhere.
+    let host = a.exchanges[target].url.host_str();
     let pairs = b.map(|b| align(a, b)).unwrap_or_default();
 
     let mut needed = BTreeSet::from([target]);
     let mut queue = vec![target];
     let mut fields_by_step = HashMap::new();
     while let Some(i) = queue.pop() {
-        let fields = classify(a, b, i, pairs.get(&i).copied());
+        let fields = classify(a, b, i, pairs.get(&i).copied(), host);
         for f in &fields {
             if let Class::Derived { origin } = &f.class {
                 if needed.insert(origin.exchange) {
@@ -140,7 +143,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
     Ok(Graph { steps, provisional })
 }
 
-fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>) -> Vec<Field> {
+fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>) -> Vec<Field> {
     let b_slots: Option<Vec<Slot>> = b.map(|b| j.map(|j| slots(&b.exchanges[j])).unwrap_or_default());
     slots(&a.exchanges[i])
         .into_iter()
@@ -149,11 +152,11 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>) -> Vec<Fie
             let other = b_slots.as_ref().map(|b| b.iter().find(|s| s.loc == slot.loc).map(|s| s.value.as_str()));
             // A path segment that doesn't change is part of the route's address, not a value.
             let address = matches!(slot.loc, Loc::Path(_))
-                && (other == Some(Some(slot.value.as_str())) || (other.is_none() && find_origin(a, i, &slot.value).is_none()));
+                && (other == Some(Some(slot.value.as_str())) || (other.is_none() && find_origin_on(a, i, &slot.value, host).is_none()));
             let class = if address {
                 Class::Constant { value: slot.value.clone(), origin: None }
             } else {
-                classify_value(a, i, &slot.value, other)
+                classify_value(a, i, &slot.value, other, host)
             };
             Field { class, loc: slot.loc }
         })
@@ -161,13 +164,13 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>) -> Vec<Fie
 }
 
 /// `in_b` is `None` with a single trace, else the value in the second trace if it has one.
-fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>) -> Class {
+fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, host: Option<&str>) -> Class {
     if let Some(input) = a.inputs.iter().find(|inp| inp.value == value) {
         return Class::Input { name: input.name.clone(), secret: input.secret };
     }
-    let Some(in_b) = in_b else { return classify_single(a, i, value) };
+    let Some(in_b) = in_b else { return classify_single(a, i, value, host) };
     let same = in_b == Some(value);
-    match find_origin(a, i, value) {
+    match find_origin_on(a, i, value, host) {
         // A value from an API response is re-fetched at call time even if it didn't change.
         Some(origin) if !same || !matches!(origin.at, At::Text { .. }) => Class::Derived { origin },
         Some(origin) => Class::Constant { value: value.into(), origin: Some(origin) },
@@ -191,8 +194,8 @@ fn minted_or_computed(a: &Trace, i: usize, value: &str) -> Class {
 /// From one sighting: a value found in static JS or CSS is constant; found anywhere else it is
 /// re-fetched each time; found nowhere, a cookie is minted by an earlier visit and anything
 /// else is unconfirmed.
-fn classify_single(a: &Trace, i: usize, value: &str) -> Class {
-    match find_origin(a, i, value) {
+fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Class {
+    match find_origin_on(a, i, value, host) {
         Some(origin) if matches!(origin.at, At::Text { .. }) && is_static_asset(&a.exchanges[origin.exchange]) => {
             Class::Constant { value: value.into(), origin: Some(origin) }
         }
