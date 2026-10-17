@@ -92,6 +92,9 @@ pub struct HarEntry {
     pub url: String,
     pub request_headers: Vec<(String, String)>,
     pub post_data: Option<String>,
+    /// Unbrowse fork: Chrome reported a body (`hasPostData`) but did not send it
+    /// inline; `Network.getRequestPostData` fetches it before the entry is used.
+    pub har_needs_post_data: bool,
     pub request_body_size: i64,
     pub resource_type: String,
     // Response fields — populated by `Network.responseReceived`
@@ -1243,6 +1246,58 @@ impl DaemonState {
         self.apply_drained_events(drained).await
     }
 
+    /// Fetches the bodies Chrome held back: for each recorded entry flagged
+    /// `hasPostData` without inline data, `Network.getRequestPostData` returns
+    /// it while the browser still retains the request.
+    async fn fetch_pending_post_bodies(&mut self) {
+        if !self.har_recording {
+            return;
+        }
+        let pending: Vec<String> = self
+            .har_entries
+            .iter()
+            .filter(|e| e.har_needs_post_data)
+            .map(|e| e.request_id.clone())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let Some(ref browser) = self.browser else { return };
+        let client = browser.client.clone();
+        // Network is enabled per session; the fetch must go to the page's own.
+        let Ok(session_id) = browser.active_session_id() else { return };
+        let session_id = session_id.to_string();
+        for request_id in pending {
+            let Ok(response) = client
+                .send_command(
+                    "Network.getRequestPostData",
+                    Some(serde_json::json!({ "requestId": request_id })),
+                    Some(&session_id),
+                )
+                .await
+            else {
+                continue;
+            };
+            let Some(post_data) = response
+                .get("result")
+                .and_then(|r| r.get("postData"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+            else {
+                continue;
+            };
+            if let Some(entry) = self
+                .har_entries
+                .iter_mut()
+                .find(|e| e.request_id == request_id)
+            {
+                entry.request_body_size = post_data.len() as i64;
+                entry.post_data = Some(post_data);
+                entry.har_needs_post_data = false;
+            }
+        }
+    }
+
     async fn refresh_active_iframe_sessions(&mut self) {
         let Some(ref browser) = self.browser else {
             self.active_iframe_sessions.clear();
@@ -1969,6 +2024,7 @@ impl DaemonState {
                                         .get("postData")
                                         .and_then(|v| v.as_str())
                                         .map(String::from);
+
                                     let request_body_size =
                                         post_data.as_ref().map(|s| s.len() as i64).unwrap_or(0);
                                     let resource_type = event
@@ -1983,8 +2039,13 @@ impl DaemonState {
                                         method: method.clone(),
                                         url: url.clone(),
                                         request_headers,
-                                        post_data,
+                                        post_data: post_data.clone(),
                                         request_body_size,
+                                        har_needs_post_data: request
+                                            .get("hasPostData")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false)
+                                            && post_data.is_none(),
                                         resource_type,
                                         status: None,
                                         status_text: String::new(),
@@ -17620,6 +17681,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 ("Cookie".to_string(), "session=abc; theme=dark".to_string()),
             ],
             post_data: Some(r#"{"x":1}"#.to_string()),
+            har_needs_post_data: false,
             request_body_size: 7,
             resource_type: "XHR".to_string(),
             status: Some(201),
@@ -17681,6 +17743,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             url: "https://example.com/api/items".to_string(),
             request_headers: vec![],
             post_data: None,
+            har_needs_post_data: false,
             request_body_size: 0,
             resource_type: "XHR".to_string(),
             status: Some(200),
@@ -17775,6 +17838,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             url: "https://example.com/".to_string(),
             request_headers: vec![],
             post_data: None,
+            har_needs_post_data: false,
             request_body_size: 0,
             resource_type: "Document".to_string(),
             status: Some(200),
@@ -17836,6 +17900,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             url: "https://example.com/".to_string(),
             request_headers: vec![("Accept".to_string(), "text/html".to_string())],
             post_data: None,
+            har_needs_post_data: false,
             request_body_size: 0,
             resource_type: "Document".to_string(),
             status: Some(200),
@@ -17886,6 +17951,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             url: "https://example.com/".to_string(),
             request_headers: vec![],
             post_data: None,
+            har_needs_post_data: false,
             request_body_size: 0,
             resource_type: "Document".to_string(),
             status: Some(200),
