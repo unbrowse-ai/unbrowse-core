@@ -3,6 +3,7 @@
 //! secrets.
 
 pub mod graph;
+pub mod mint;
 pub mod provenance;
 pub mod replay;
 pub mod session;
@@ -10,6 +11,7 @@ pub mod slots;
 pub mod trace;
 
 pub use graph::{build, Body, Class, Field, Graph, GraphError, Step};
+pub use mint::{BrowserMint, Mint, MintError, MintedSession, SolverMint};
 pub use replay::{replay_http, HttpReplay, ReplayError};
 pub use session::{Action, Segment, Session};
 pub use slots::Loc;
