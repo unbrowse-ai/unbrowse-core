@@ -348,7 +348,8 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
                     // Constants keep their typed leaf in the template (a bool stays a
                     // bool); only the blanked slots take a value.
                     if slot.is_null() {
-                        *slot = match types.get(pointer.as_str()).copied() {
+                        let ty = types.get(pointer.as_str()).map(String::as_str);
+                        *slot = match ty {
                             Some("number") => serde_json::from_str(value).unwrap_or(Value::String(value.clone())),
                             Some("bool") => Value::Bool(value == "true"),
                             _ => Value::String(value.clone()),

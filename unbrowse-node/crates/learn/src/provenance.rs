@@ -1,7 +1,7 @@
 //! Where a request value came from: an earlier response's JSON, header, `Set-Cookie`, or
 //! text (HTML or JS).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::slots::json_leaves;
@@ -22,7 +22,7 @@ const DESCRIPTIVE_HEADERS: &[&str] = &[
 ];
 
 /// Where in a response a value is found.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "from", rename_all = "snake_case")]
 pub enum At {
     Json { pointer: String },
@@ -34,7 +34,7 @@ pub enum At {
     Text { before: String, after: String, #[serde(default)] nth: usize },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     /// Index of the exchange whose response holds the value.
     pub exchange: usize,

@@ -77,6 +77,25 @@ impl RouteClient {
         self
     }
 
+    /// Persists the learned graph beside the session store, so a later call
+    /// doesn't re-parse the captures it was learned from: a healed route is
+    /// paid for once, not per process.
+    fn save_graph(&self) {
+        let Some(dir) = &self.store else { return };
+        let Some(host) = self.host() else { return };
+        let path = dir.join(format!("{host}.graph.json"));
+        if let Ok(json) = serde_json::to_string(&self.graph) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    /// Loads a previously saved graph for a host, if one exists.
+    pub fn load_graph(dir: &std::path::Path, host: &str) -> Option<Graph> {
+        let path = dir.join(format!("{host}.graph.json"));
+        let json = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
     fn load_jar(&mut self) {
         if let (Some(dir), Some(host)) = (&self.store, self.host()) {
             let path = dir.join(format!("{host}.json"));
@@ -137,6 +156,7 @@ impl RouteClient {
         };
         eprintln!("   [heal] route drifted; chain recomputed from a fresh root sighting ({} steps)", g.steps.len());
         self.graph = g;
+        self.save_graph();
         match self.run(inputs) {
             ok @ Ok(_) => ok,
             Err(e) => {
