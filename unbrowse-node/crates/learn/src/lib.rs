@@ -2,6 +2,7 @@
 //! comes from, and build the dependency graph that reproduces the route without recorded
 //! secrets.
 
+pub mod client;
 pub mod graph;
 pub mod mint;
 pub mod provenance;
@@ -11,6 +12,7 @@ pub mod slots;
 pub mod trace;
 
 pub use graph::{build, Body, Class, Field, Graph, GraphError, Step};
+pub use client::RouteClient;
 pub use mint::{BrowserMint, Mint, MintError, MintedSession, SolverMint};
 pub use replay::{replay_http, HttpReplay, ReplayError};
 pub use session::{Action, Segment, Session};
