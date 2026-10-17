@@ -582,6 +582,19 @@ impl BrowserManager {
                 (url, BrowserProcess::Obscura(ob))
             }
             _ => {
+                // A previous daemon's Chrome may still be alive on the fixed
+                // runtime dir: reattach instead of launching, so a daemon
+                // restart keeps the pages, cookies and capture a random temp
+                // dir would have orphaned (the manufactured about:blank bug).
+                if options.profile.is_none() {
+                    if let Some(ws) = super::cdp::chrome::reattach_runtime_chrome(
+                        options.effectively_headless(),
+                    )
+                    .await
+                    {
+                        return Self::connect_runtime_chrome(ws, &options, download_path, ignore_https_errors).await;
+                    }
+                }
                 let chrome = tokio::task::spawn_blocking(move || launch_chrome(&options))
                     .await
                     .map_err(|e| format!("Chrome launch task failed: {}", e))??;
@@ -687,6 +700,44 @@ impl BrowserManager {
     /// Skips browser-level Target.* commands that most proxies don't support.
     pub async fn connect_cdp_direct(url: &str) -> Result<Self, String> {
         Self::connect_cdp_inner(url, true, None).await
+    }
+
+
+    /// Connects to the surviving runtime Chrome as an external browser: the
+    /// manager owns no process, so its exit leaves the runtime alive for the
+    /// next daemon to reattach. Discovery registers the existing pages.
+    async fn connect_runtime_chrome(
+        ws: String,
+        options: &LaunchOptions,
+        download_path: Option<String>,
+        ignore_https_errors: bool,
+    ) -> Result<Self, String> {
+        let client = Arc::new(CdpClient::connect(&ws).await?);
+        let mut manager = Self {
+            client,
+            browser_process: None,
+            ws_url: ws,
+            pages: Vec::new(),
+            active_page_index: 0,
+            default_timeout_ms: 25_000,
+            download_path,
+            ignore_https_errors,
+            visited_origins: HashSet::new(),
+            next_tab_id: 1,
+            direct_page: false,
+            pin_tab: false,
+            bound_target_id: None,
+            bound_target_gone: None,
+            headless: options.effectively_headless(),
+        };
+        if let Err(error) = manager.discover_and_attach_targets().await {
+            let _ = manager
+                .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
+                .await;
+            return Err(error);
+        }
+        manager.ensure_page().await?;
+        Ok(manager)
     }
 
     pub async fn connect_cdp_with_headers(
