@@ -85,10 +85,10 @@ fn learns_the_checkout_route_from_two_browsing_sessions() {
     // Typed input; the password is a secret.
     // Inputs are named by the field the agent typed into; the password field was recognised
     // as secret from the page itself.
-    assert_eq!(class(login, Loc::Json("/user".into())), &Class::Input { name: "#user".into(), secret: false });
-    assert_eq!(class(login, Loc::Json("/password".into())), &Class::Input { name: "#pass".into(), secret: true });
-    assert_eq!(class(search, Loc::Query("q".into())), &Class::Input { name: "#q".into(), secret: false });
-    assert_eq!(class(checkout, Loc::Json("/note".into())), &Class::Input { name: "#note".into(), secret: false });
+    assert_eq!(class(login, Loc::Json("/user".into())), &Class::Input { name: "user".into(), secret: false });
+    assert_eq!(class(login, Loc::Json("/password".into())), &Class::Input { name: "pass".into(), secret: true });
+    assert_eq!(class(search, Loc::Query("q".into())), &Class::Input { name: "q".into(), secret: false });
+    assert_eq!(class(checkout, Loc::Json("/note".into())), &Class::Input { name: "note".into(), secret: false });
 
     // A constant from the page's JS, with where it was seen.
     let Class::Constant { value, origin: Some(o) } = class(guest, Loc::Header("x-api-key".into())) else {

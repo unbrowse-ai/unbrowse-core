@@ -15,6 +15,10 @@ pub struct Action {
     /// `navigate`, `click`, `fill`, `type`, `press`, `select`, ...
     pub kind: String,
     pub selector: Option<String>,
+    /// The field's own identity (its name, id, aria-label, label or placeholder),
+    /// as the sidecar read it from the page. Preferred over `selector` for naming
+    /// an input: routes say "Search Wikipedia", not "#e29".
+    pub field: Option<String>,
     /// What was typed, selected, pressed or navigated to.
     pub value: Option<String>,
     /// Typed into a password or one-time-code field.
@@ -42,7 +46,7 @@ pub struct Session {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Line {
-    Action { t: f64, action: String, selector: Option<String>, value: Option<Value>, #[serde(default)] secret: bool },
+    Action { t: f64, action: String, selector: Option<String>, #[serde(default)] field: Option<String>, value: Option<Value>, #[serde(default)] secret: bool },
     Exchange { t: f64, #[serde(rename = "resourceType", default)] resource_type: String, entry: HarEntry },
 }
 
@@ -52,14 +56,14 @@ impl Session {
         let mut exchanges: Vec<(f64, String, Exchange)> = Vec::new();
         for line in log.lines().filter(|l| !l.trim().is_empty()) {
             match serde_json::from_str::<Line>(line)? {
-                Line::Action { t, action, selector, value, secret } => {
+                Line::Action { t, action, selector, field, value, secret } => {
                     let value = value.and_then(|v| match v {
                         Value::String(s) => Some(s),
                         Value::Null => None,
                         Value::Array(items) => Some(items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")),
                         other => Some(other.to_string()),
                     });
-                    actions.push(Action { t, kind: action, selector, value, secret });
+                    actions.push(Action { t, kind: action, selector, field, value, secret });
                 }
                 Line::Exchange { t, resource_type, entry } => {
                     if let Some(ex) = entry.into_exchange() {
@@ -73,10 +77,14 @@ impl Session {
         let mut inputs: Vec<Input> = Vec::new();
         for a in &actions {
             match a.kind.as_str() {
-                // What the agent typed: a field the caller supplies, named after the field.
+                // What the agent typed: a field the caller supplies, named after
+                // the field itself when the sidecar could read it, else its selector.
                 "fill" | "type" | "select" => {
-                    if let (Some(name), Some(value)) = (a.selector.clone(), a.value.clone()) {
-                        push_input(&mut inputs, Input { name, value, secret: a.secret });
+                    if let Some(value) = a.value.clone() {
+                        let name = a.field.clone().or_else(|| a.selector.clone());
+                        if let Some(name) = name {
+                            push_input(&mut inputs, Input { name, value, secret: a.secret });
+                        }
                     }
                 }
                 // Where the agent navigated: the URL is the agent's own choice, so every
