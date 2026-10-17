@@ -11,4 +11,6 @@ k256 = "0.13"
 keyring = { version = "3", features = ["apple-native"] }
 sha3 = "0.10"
 thiserror = "2"
-zeroize = "1"
+zeroize = { version = "1", features = ["zeroize_derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
