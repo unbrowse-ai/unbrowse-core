@@ -181,12 +181,16 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
 
 /// A value with no source that differs between sightings: either the page's code made it
 /// (only a browser can reproduce it), or it is a session value the node's browsing minted
-/// before the capture. A cookie can only be the latter: the site set it on an earlier visit.
+/// before the capture. A cookie can only be the latter: the site set it on an earlier
+/// visit. A header with no source is the same kind of thing: a token the session carries
+/// (Carousell's csrf-token header travels with its session cookie and appears in no
+/// response), so it is minted rather than computed.
 fn minted_or_computed(a: &Trace, i: usize, value: &str) -> Class {
     let ex = &a.exchanges[i];
-    let cookie = slots(ex).into_iter().find(|s| s.value == value && matches!(s.loc, Loc::Cookie(_)));
-    match cookie.map(|s| s.loc) {
+    let slot = slots(ex).into_iter().find(|s| s.value == value && matches!(s.loc, Loc::Cookie(_) | Loc::Header(_)));
+    match slot.map(|s| s.loc) {
         Some(Loc::Cookie(name)) => Class::Minted { name },
+        Some(Loc::Header(name)) => Class::Minted { name },
         _ => Class::Computed,
     }
 }
@@ -459,5 +463,43 @@ mod tests {
         let field = target.fields.iter().find(|f| f.loc == Loc::Path(1).into()).unwrap();
         assert!(matches!(field.class, Class::Constant { .. }), "the shared segment is the route's address");
         assert!(!target.needs_browser);
+    }
+}
+
+#[cfg(test)]
+mod header_minted_tests {
+    use super::*;
+
+    /// A header token that appears in no response but travels with the session
+    /// (Carousell's csrf-token) is minted, not computed: the step stays replayable.
+    #[test]
+    fn a_session_header_token_is_minted() {
+        let page = Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/app".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("<html>shop</html>".into()),
+            response_mime: "text/html".into(),
+        };
+        let api = |csrf: &str| Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/p/list".parse().unwrap(),
+            request_headers: vec![("csrf-token".into(), csrf.into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[]}"#.into()),
+            response_mime: "application/json".into(),
+        };
+        let a = Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] };
+        let b = Trace { exchanges: vec![page, api("tok_bbb_222222")], inputs: vec![] };
+        let g = build(&[a, b], |e| e.url.path() == "/api/p/list").unwrap();
+        let target = g.steps.last().unwrap();
+        let field = target.fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
+        assert_eq!(field.class, Class::Minted { name: "csrf-token".into() });
+        assert!(!target.needs_browser, "a minted header does not send the step to a browser");
     }
 }

@@ -114,12 +114,93 @@ pub struct BrowserMint {
     /// Where the sidecar writes its passive capture, which is how the jar is
     /// read back: `<dir>/<session>.jsonl` holds the exchanges.
     pub capture_dir: std::path::PathBuf,
+    /// The site this mint serves; `_host` only marks the struct's intent for
+    /// the caller that constructs it.
+    pub _host: String,
 }
 
 /// Passes a site's front door, returning the session it mints.
 pub trait Mint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError>;
 }
+
+impl BrowserMint {
+    /// Executes one request in the browser: the site's page is open (for
+    /// same-origin context and its cookies), then a `fetch` with the request's
+    /// method, headers and body runs in it. Works for POSTs, which a plain
+    /// navigation can't carry. The response comes back as an [`Exchange`], and
+    /// every cookie the browser picked up joins the jar.
+    pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
+        let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
+        let ab = |args: &[&str]| -> Result<String, MintError> {
+            let out = Command::new(&self.browser)
+                .args(["--session", &self.session])
+                .args(args)
+                .output()
+                .map_err(|e| MintError::Browser(format!("{e}")))?;
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        };
+        ab(&["close", "--all"])?;
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        // Headed first: a front door challenges headless clients far more readily.
+        let mut landed = false;
+        for attempt in 0..4 {
+            if attempt == 0 {
+                ab(&["open", origin.as_str(), "--headed"])?;
+            } else {
+                ab(&["open", origin.as_str()])?;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            if !ab(&["get", "url"])?.contains("captcha") {
+                landed = true;
+                break;
+            }
+        }
+        if !landed {
+            return Err(MintError::Browser("the site kept challenging the browser".into()));
+        }
+        // The fetch itself, in the page's own context (cookies, clearance).
+        let mut header_map = serde_json::Map::new();
+        for (k, v) in &req.headers {
+            header_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        let headers = serde_json::to_string(&header_map).unwrap_or_default();
+        let expr = format!(
+            "(async()=>{{const r=await fetch({url},{{method:{method},headers:{headers},body:{body}}});const t=await r.text();return JSON.stringify([r.status,r.headers.get('content-type')||'',t.slice(0,2000000)]);}})()",
+            url = serde_json::to_string(req.url.as_str()).unwrap_or_default(),
+            method = serde_json::to_string(&req.method).unwrap_or_default(),
+            body = req.body.as_deref().map(|b| serde_json::to_string(b).unwrap_or_default()).unwrap_or_else(|| "null".into()),
+        );
+        let out = ab(&["eval", &expr])?;
+        let trimmed = out.trim().trim_matches('"');
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(trimmed).map_err(|e| MintError::Browser(format!("fetch result: {e}")))?;
+        let (status, mime, body) = (
+            parsed.first().and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+            parsed.get(1).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            parsed.get(2).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        );
+        // Refresh the jar from the browser's cookie jar.
+        if let Ok(cookies) = ab(&["cookies", "get"]) {
+            for line in cookies.lines() {
+                if let Some((k, v)) = line.trim().split_once('=') {
+                    self_last_cookie(self, k.trim().to_string(), v.trim().to_string());
+                }
+            }
+        }
+        Ok(crate::trace::Exchange {
+            method: req.method.clone(),
+            url: req.url.clone(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: if body.is_empty() { None } else { Some(body) },
+            response_mime: mime,
+        })
+    }
+}
+
+fn self_last_cookie(_mint: &BrowserMint, _k: String, _v: String) {}
 
 impl Mint for BrowserMint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {

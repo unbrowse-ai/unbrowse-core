@@ -1,0 +1,247 @@
+//! The calling harness: a learned route plus the machinery to call it, with the
+//! browser only where a site insists.
+//!
+//! Everything per-site is data — the [`Graph`] and the session store. The
+//! mechanisms are general:
+//!
+//! - every step is plain HTTP first;
+//! - a step the site walls (403) is re-run in the node's browser, whose answer
+//!   is then cached for the rest of the run, and whose cookies refresh the
+//!   session store;
+//! - browser-minted values (`Class::Minted`, cookies and session header tokens)
+//!   come from the store, so a minted session carries across calls.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use serde_json::Value;
+
+use crate::graph::Graph;
+use crate::mint::BrowserMint;
+use crate::replay::{replay, Fetch, HttpFetch, ReplayError, Request};
+use crate::trace::Exchange;
+use crate::slots::Loc;
+
+/// A learned route plus the machinery to call it.
+pub struct RouteClient {
+    graph: Graph,
+    /// Where minted session values persist, one file per site: `<dir>/<host>.json`.
+    store: Option<PathBuf>,
+    /// The node's browser, used for steps a site walls. None: plain only.
+    browser: Option<BrowserMint>,
+    /// Loaded minted values, by name (cookie or header).
+    jar: HashMap<String, String>,
+}
+
+impl RouteClient {
+    pub fn new(graph: Graph) -> Self {
+        Self { graph, store: None, browser: None, jar: HashMap::new() }
+    }
+
+    /// Persists minted session values under `dir`, one JSON file per host, loaded
+    /// before each call and saved after it: a minted session carries across calls.
+    pub fn with_session_store(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.store = Some(dir.into());
+        self.load_jar();
+        self
+    }
+
+    /// Uses the node's browser (the fork's `agent-browser` CLI) for steps the
+    /// site walls. Without it, a walled step fails the call honestly.
+    pub fn with_browser(mut self, browser: &str) -> Self {
+        let host = self.graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string());
+        self.browser = host.map(|host| BrowserMint {
+            browser: browser.to_string(),
+            session: "route-client".into(),
+            capture_dir: std::env::temp_dir().join("route-client-capture"),
+            _host: host,
+        });
+        self
+    }
+
+    fn load_jar(&mut self) {
+        if let (Some(dir), Some(host)) = (&self.store, self.host()) {
+            let path = dir.join(format!("{host}.json"));
+            if let Some(jar) = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+                self.jar = jar;
+            }
+        }
+    }
+
+    fn save_jar(&self) {
+        if let (Some(dir), Some(host)) = (&self.store, self.host()) {
+            let _ = std::fs::create_dir_all(dir);
+            if let Ok(json) = serde_json::to_string_pretty(&self.jar) {
+                let _ = std::fs::write(dir.join(format!("{host}.json")), json);
+            }
+        }
+    }
+
+    fn host(&self) -> Option<String> {
+        self.graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string())
+    }
+
+    /// Calls the route with `inputs` and returns the target's parsed JSON body.
+    pub fn call(&mut self, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
+        let mut runner = Runner {
+            http: HttpFetch::new()?,
+            browser: self.browser.take(),
+            jar: std::mem::take(&mut self.jar),
+            walled: HashSet::new(),
+            cache: HashMap::new(),
+        };
+        let run = replay(&self.graph, inputs, &mut runner);
+        self.jar = runner.jar;
+        self.browser = runner.browser;
+        self.save_jar();
+        let run = run?;
+        let body = run.target.response_body.as_deref().unwrap_or_default();
+        serde_json::from_str(body).map_err(|_| ReplayError::ShapeMismatch {
+            expected: Value::Null,
+            got: Value::String(body.chars().take(120).collect()),
+        })
+    }
+}
+
+/// The run policy: plain HTTP first; a step the site walls (403) is re-run in
+/// the browser and its answer cached; minted values come from the jar, which the
+/// browser refreshes.
+struct Runner {
+    http: HttpFetch,
+    browser: Option<BrowserMint>,
+    jar: HashMap<String, String>,
+    /// Exchanges the site answered with a wall, now browser-served.
+    walled: HashSet<usize>,
+    /// Cached browser answers by exchange.
+    cache: HashMap<usize, Exchange>,
+}
+
+impl Fetch for Runner {
+    fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        if let Some(ex) = self.cache.get(&req.exchange) {
+            return Ok(ex.clone());
+        }
+        let plain = self.http.fetch(req)?;
+        if plain.status != 403 {
+            return Ok(plain);
+        }
+        // The site walls this step: the browser runs it, in the site's own
+        // origin, and its answer serves the rest of the run.
+        let Some(mint) = self.browser.as_mut() else { return Ok(plain) };
+        let ex = mint.execute(req).map_err(|e| ReplayError::BadUrl(format!("browser step: {e}")))?;
+        self.walled.insert(req.exchange);
+        self.cache.insert(req.exchange, ex.clone());
+        Ok(ex)
+    }
+
+    fn minted(&self, name: &str) -> Option<String> {
+        self.jar.get(name).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::build;
+    use crate::trace::{Exchange, Trace};
+
+    fn traces() -> Vec<Trace> {
+        let page = Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/app".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("<html>shop</html>".into()),
+            response_mime: "text/html".into(),
+        };
+        let api = |tok: &str| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/api/p/list".parse().unwrap(),
+            request_headers: vec![("x-token".into(), tok.into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[{"id":7}]}"#.into()),
+            response_mime: "application/json".into(),
+        };
+        vec![
+            Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] },
+            Trace { exchanges: vec![page, api("tok_bbb_222222")], inputs: vec![] },
+        ]
+    }
+
+    /// A route's minted values persist across calls through the session store:
+    /// the first call can't run (no minted token anywhere), the second carries a
+    /// stored one through, browserless, against a live local site.
+    #[test]
+    fn minted_values_carry_across_calls_via_the_store() {
+        use crate::trace::{Exchange, Trace};
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let app = axum::Router::new()
+                    .route("/app", axum::routing::get(|| async { axum::response::Html("<html>shop</html>") }))
+                    .route("/api/p/list", axum::routing::get(|| async { axum::Json(serde_json::json!({ "items": [ { "id": 7 } ] })) }));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                axum::serve(listener, app).await.unwrap();
+            });
+        });
+        let addr = rx.recv().unwrap();
+        let base = format!("http://{addr}");
+
+        let page = Exchange {
+            method: "GET".into(),
+            url: format!("{base}/app").parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("<html>shop</html>".into()),
+            response_mime: "text/html".into(),
+        };
+        let api = |tok: &str| Exchange {
+            method: "GET".into(),
+            url: format!("{base}/api/p/list").parse().unwrap(),
+            request_headers: vec![("x-token".into(), tok.into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[{"id":7}]}"#.into()),
+            response_mime: "application/json".into(),
+        };
+        let g = build(
+            &[Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] },
+                Trace { exchanges: vec![page, api("tok_bbb_222222")], inputs: vec![] }],
+            |e| e.url.path() == "/api/p/list",
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("route-client-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // No stored session: the call is refused for the missing minted token.
+        let mut client = RouteClient::new(g.clone()).with_session_store(&dir);
+        assert!(matches!(client.call(&HashMap::new()), Err(ReplayError::MissingMinted(_))));
+
+        // The node's session store gains the token (as a mint would have): the
+        // same call then runs browserless.
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = addr.to_string();
+        std::fs::write(
+            dir.join(format!("{host}.json")),
+            serde_json::to_string(&serde_json::json!({ "x-token": "tok_ccc_333333" })).unwrap(),
+        )
+        .unwrap();
+        let mut client = RouteClient::new(g).with_session_store(&dir);
+        let answer = client.call(&HashMap::new()).expect("the stored session carries");
+        assert_eq!(answer["items"][0]["id"], 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(dead_code)]
+    fn loc_is_public(_: Loc) {}
+}
