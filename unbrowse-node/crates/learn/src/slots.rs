@@ -1,12 +1,12 @@
 //! Every value a request carries, and where in the request it sits.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::trace::Exchange;
 
 /// Where a value sits in a request.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "in", content = "key", rename_all = "snake_case")]
 pub enum Loc {
     /// A path segment, by position (0 is the first segment after the host).
