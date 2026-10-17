@@ -237,15 +237,21 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
     Ok(HttpReplay { steps, target })
 }
 
-/// A recorded shape accepts the answer: same keys, same types — except a field
-/// recorded as `null`, which was absent when the route was learned and may
-/// arrive with a type (`matched_title` is null for some results and a string
-/// for others).
+/// A recorded shape accepts the answer: every key the answer has, the recording
+/// had with the same type — no new keys, no type changes. Keys the recording saw
+/// that the answer omits are fine (optional fields are absent for some items),
+/// and a field recorded as `null` may arrive with a type (`matched_title` is
+/// null for some results and a string for others).
 fn shape_matches(expected: &Value, got: &Value) -> bool {
     match (expected, got) {
+        // A field may be absent: the shape says "null" (a result with no
+        // thumbnail), on either side.
+        (_, Value::String(g)) if g == "null" => true,
+        // A field recorded as absent may have a type now (matched_title is null
+        // for some results and a string for others).
         (Value::String(e), _) if e == "null" => true,
         (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, va), (kb, vb))| ka == kb && shape_matches(va, vb))
+            b.iter().all(|(kb, vb)| a.get(kb).is_some_and(|va| shape_matches(va, vb)))
         }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(va, vb)| shape_matches(va, vb))

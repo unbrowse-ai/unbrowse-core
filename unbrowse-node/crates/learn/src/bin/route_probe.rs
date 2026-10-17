@@ -34,6 +34,7 @@ fn main() -> ExitCode {
     let mut inputs: Vec<(String, String)> = Vec::new();
     let mut browser: Option<String> = std::env::var("UNBROWSE_BROWSER").ok();
     let mut browser_steps: Vec<usize> = Vec::new();
+    let mut jar: Option<String> = None;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -55,6 +56,10 @@ fn main() -> ExitCode {
             "--browser-step" => match args.next().and_then(|v| v.parse().ok()) {
                 Some(v) => browser_steps.push(v),
                 None => return usage("--browser-step needs a 1-based step number"),
+            },
+            "--jar" => match args.next() {
+                Some(v) => jar = Some(v),
+                None => return usage("--jar needs a directory path"),
             },
             other if other.starts_with("--") => return usage(&format!("unknown flag {other}")),
             other => logs.push(other.to_string()),
@@ -117,9 +122,23 @@ fn main() -> ExitCode {
         Ok(h) => h,
         Err(e) => return fail(&format!("building the HTTP client: {e}")),
     };
+    // The node's session store: browser-minted values from a live mint (the jar)
+    // outrank the capture's recorded ones, which may be stale by days.
+    let host = g.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string());
+    let jar_file = jar.as_ref().and_then(|dir| host.as_ref().map(|h| std::path::Path::new(dir).join(format!("{h}.json"))));
+    let stored: HashMap<String, String> = jar_file
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if !stored.is_empty() {
+        println!("== minted session loaded from {}", jar_file.as_ref().unwrap().display());
+    }
+    let mut jar_all = recorded_minted(&g, first);
+    jar_all.extend(stored);
     let mut runner = Runner {
         http,
-        jar: recorded_minted(&g, first),
+        jar: jar_all,
         browser,
         browser_exchanges,
         seeded: None,
@@ -133,6 +152,7 @@ fn main() -> ExitCode {
             }
             let body = r.target.response_body.as_deref().unwrap_or("");
             println!("   target answered {} bytes", body.len());
+            save_jar(jar_file.as_ref(), &runner.jar);
             ExitCode::SUCCESS
         }
         Err(ReplayError::NeedsBrowser { step, url, loc }) => {
@@ -141,8 +161,26 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             println!("== direct call failed: {e}");
+            if let ReplayError::ShapeMismatch { expected, got } = &e {
+                println!("   expected: {}", serde_json::to_string(expected).unwrap_or_default());
+                println!("   got     : {}", serde_json::to_string(got).unwrap_or_default());
+            }
+            save_jar(jar_file.as_ref(), &runner.jar);
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Persists the node's browser-minted session values, so later calls run
+/// browserless from them: click once, then never again.
+fn save_jar(path: Option<&std::path::PathBuf>, jar: &HashMap<String, String>) {
+    let Some(path) = path else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(jar) {
+        let _ = std::fs::write(path, json);
+        println!("== minted session saved to {} ({} values)", path.display(), jar.len());
     }
 }
 
