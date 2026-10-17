@@ -116,9 +116,46 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) {
         _ => false,
     };
     let t = now_secs();
+    // The field's own name for the learner: its name attribute, id, aria-label,
+    // label text or placeholder, so routes name inputs the way a person would
+    // ("Search Wikipedia") instead of by CSS selector.
+    let field = match (action, selector) {
+        ("fill" | "type", Some(sel)) => field_name(state, sel).await,
+        _ => None,
+    };
     if let Some(log) = state.capture.as_mut() {
-        log.write(json!({ "type": "action", "t": t, "action": action, "selector": selector, "value": value, "secret": secret }));
+        log.write(json!({ "type": "action", "t": t, "action": action, "selector": selector, "field": field, "value": value, "secret": secret }));
     }
+}
+
+/// The field's identity, in the order a person would read it: `name`, then `id`,
+/// then `aria-label`, then its label's text, then its placeholder. None if the
+/// element can't be resolved.
+async fn field_name(state: &DaemonState, selector: &str) -> Option<String> {
+    let mgr = state.browser.as_ref()?;
+    let session_id = mgr.active_session_id().ok()?;
+    let (object_id, sid) = super::element::resolve_element_object_id(
+        &mgr.client,
+        session_id,
+        &state.ref_map,
+        selector,
+        &state.iframe_sessions,
+    )
+    .await
+    .ok()?;
+    let read = "function() { const read = (s) => (s || '').trim().slice(0, 80); \
+        const label = (this.labels && this.labels[0]) ? this.labels[0].innerText : ''; \
+        return read(this.name) || read(this.id) || read(this.getAttribute('aria-label')) || read(label) || read(this.placeholder); }";
+    mgr.client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(json!({ "objectId": object_id, "functionDeclaration": read, "returnByValue": true })),
+            Some(&sid),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.get("result")?.get("value")?.as_str().map(String::from))
+        .filter(|s| !s.is_empty())
 }
 
 async fn field_is_secret(state: &DaemonState, selector: &str) -> bool {

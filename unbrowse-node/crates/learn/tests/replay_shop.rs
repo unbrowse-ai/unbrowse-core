@@ -14,11 +14,11 @@ use unbrowse_learn::{build, replay_http, Class, Loc, ReplayError};
 
 fn inputs(user: &str, query: &str, note: &str) -> HashMap<String, String> {
     HashMap::from([
-        ("#user".into(), user.into()),
+        ("user".into(), user.into()),
         // A secret: in the node this comes from the user's vault, never from the graph.
-        ("#pass".into(), format!("pw-{user}")),
-        ("#q".into(), query.into()),
-        ("#note".into(), note.into()),
+        ("pass".into(), format!("pw-{user}")),
+        ("q".into(), query.into()),
+        ("note".into(), note.into()),
     ])
 }
 
