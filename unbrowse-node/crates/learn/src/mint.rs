@@ -129,6 +129,46 @@ pub trait Mint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError>;
 }
 
+/// Waits until the capture log stops growing: poll the line count and return
+/// once two consecutive checks half a second apart see no change, or the budget
+/// runs out. Returns whether it settled inside the budget, so a slow page can
+/// fall through to a second pass.
+fn wait_settled(
+    ab: &dyn Fn(&[&str]) -> Result<String, MintError>,
+    dir: &std::path::Path,
+    budget_secs: u64,
+) -> Result<bool, MintError> {
+    let _ = ab; // the daemon holds the capture open; the dir is read directly
+    let mut last = 0usize;
+    let mut stable = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(budget_secs);
+    loop {
+        let mut count = 0usize;
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if e.path().extension().is_some_and(|x| x == "jsonl") {
+                    if let Ok(meta) = e.metadata() {
+                        count += meta.len() as usize;
+                    }
+                }
+            }
+        }
+        if count == last && last > 0 {
+            stable += 1;
+            if stable >= 2 {
+                return Ok(std::time::Instant::now() < deadline);
+            }
+        } else {
+            stable = 0;
+        }
+        last = count;
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 impl BrowserMint {
     /// Executes one request in the browser: the site's page is open (for
     /// same-origin context and its cookies), then a `fetch` with the request's
@@ -145,24 +185,33 @@ impl BrowserMint {
                 .map_err(|e| MintError::Browser(format!("{e}")))?;
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
-        ab(&["close", "--all"])?;
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        // Headed first: a front door challenges headless clients far more readily.
-        let mut landed = false;
-        for attempt in 0..4 {
-            if attempt == 0 {
-                ab(&["open", origin.as_str(), "--headed"])?;
-            } else {
-                ab(&["open", origin.as_str()])?;
+        // Keep-alive: a page already open on this origin is a warm context —
+        // the site's cookies and clearance are already in it, and a fetch from
+        // it is as good as the page's own XHR. Opening costs seconds; reusing
+        // costs nothing. Only a challenge (the page left the origin, or a
+        // block page sits on it) re-opens.
+        let current = ab(&["get", "url"]).unwrap_or_default();
+        let warm = current.starts_with(&origin) && !current.contains("captcha");
+        if !warm {
+            ab(&["close", "--all"])?;
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            // Headed first: a front door challenges headless clients far more readily.
+            let mut landed = false;
+            for attempt in 0..4 {
+                if attempt == 0 {
+                    ab(&["open", origin.as_str(), "--headed"])?;
+                } else {
+                    ab(&["open", origin.as_str()])?;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                if !ab(&["get", "url"])?.contains("captcha") {
+                    landed = true;
+                    break;
+                }
             }
-            std::thread::sleep(std::time::Duration::from_secs(6));
-            if !ab(&["get", "url"])?.contains("captcha") {
-                landed = true;
-                break;
+            if !landed {
+                return Err(MintError::Browser("the site kept challenging the browser".into()));
             }
-        }
-        if !landed {
-            return Err(MintError::Browser("the site kept challenging the browser".into()));
         }
         // The fetch itself, in the page's own context (cookies, clearance).
         let mut header_map = serde_json::Map::new();
@@ -275,35 +324,45 @@ impl BrowserMint {
         // sidecar attach. The door pass may start before the sidecar records,
         // losing the first requests — so the page is opened once more below.
         ab(&["open", root, "--headed"])?;
-        std::thread::sleep(std::time::Duration::from_secs(10));
+        if wait_settled(&ab, &self.capture_dir, 12)? {
+            // The walk settled inside the poll budget: the sidecar was attached
+            // from the start, so this pass already captured the page whole and
+            // no second pass is needed.
+            return Ok(Self::finish_sighting(self, &ab));
+        }
         if ab(&["get", "url"])?.contains("captcha") {
             ab(&["open", root])?;
-            std::thread::sleep(std::time::Duration::from_secs(8));
+            wait_settled(&ab, &self.capture_dir, 10)?;
         }
         // Pass two: with the door open (session cookies set) and the sidecar
         // attached, the walk is captured whole, document and APIs included.
         ab(&["open", root, "--headed"])?;
-        std::thread::sleep(std::time::Duration::from_secs(10));
-        // Let finished requests settle and flush to the capture log.
-        std::thread::sleep(std::time::Duration::from_secs(4));
+        wait_settled(&ab, &self.capture_dir, 12)?;
         ab(&["get", "url"])?;
+        Ok(Self::finish_sighting(self, &ab))
+    }
+
+    /// Reads the capture back as a sighting: the trace plus the session values.
+    fn finish_sighting(&self, _ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Sighting {
         let raw = std::fs::read_to_string(self.capture_dir.join(format!("{}.jsonl", self.session)))
             .unwrap_or_default();
         let trace = crate::session::Session::from_log(&raw)
-            .map_err(|e| MintError::Browser(format!("parse sighting: {e:?}")))?
-            .trace;
+            .map_err(|e| MintError::Browser(format!("parse sighting: {e:?}")))
+            .map(|s| s.trace);
         let mut session = harvest_capture(&raw);
-        // Cookies the walk *sent* (persisted in the profile from earlier mints)
-        // are as much the session as the ones it set: the recomputed chain's
-        // Minted fields draw from either.
-        if let Ok(jar) = ab(&["cookies", "get"]) {
+        if let Ok(jar) = _ab(&["cookies", "get"]) {
             for line in jar.lines() {
                 if let Some((k, v)) = line.trim().split_once('=') {
                     session.cookies.entry(k.trim().to_string()).or_insert(v.trim().to_string());
                 }
             }
         }
-        Ok(Sighting { trace, session })
+        match trace {
+            Ok(trace) => Sighting { trace, session },
+            // An unparseable capture still yields the session; the caller's
+            // rebuild reports the missing target.
+            Err(_) => Sighting { trace: crate::trace::Trace { exchanges: Vec::new(), inputs: Vec::new() }, session },
+        }
     }
 }
 

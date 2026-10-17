@@ -30,12 +30,24 @@ fn find_results(v: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
 }
 
 fn main() {
-    let s1 = std::fs::read_to_string("/tmp/carou-capture/c1.jsonl").expect("c1 capture");
-    let s3 = std::fs::read_to_string("/tmp/carou-capture/c3.jsonl").expect("c3 capture");
-    let t1 = Session::from_log(&s1).unwrap().trace;
-    let t3 = Session::from_log(&s3).unwrap().trace;
-    let g = build(&[t1, t3], |e| e.url.path().contains("/ds/filter/cf/4.0/search/")).unwrap();
-    println!("{}", g.describe());
+    // A previously healed graph is loaded instead of re-parsing the captures
+    // it came from (tens of seconds of CPU): the heal is paid for once.
+    let store = std::path::Path::new("/tmp/unbrowse-jar");
+    let g = match unbrowse_learn::RouteClient::load_graph(store, "www.carousell.sg") {
+        Some(g) => {
+            println!("== stored graph: {} steps", g.steps.len());
+            g
+        }
+        None => {
+            let s1 = std::fs::read_to_string("/tmp/carou-capture/c1.jsonl").expect("c1 capture");
+            let s3 = std::fs::read_to_string("/tmp/carou-capture/c3.jsonl").expect("c3 capture");
+            let t1 = Session::from_log(&s1).unwrap().trace;
+            let t3 = Session::from_log(&s3).unwrap().trace;
+            let g = build(&[t1, t3], |e| e.url.path().contains("/ds/filter/cf/4.0/search/")).unwrap();
+            println!("{}", g.describe());
+            g
+        }
+    };
 
     let mut client = RouteClient::new(g)
         .with_session_store("/tmp/unbrowse-jar")

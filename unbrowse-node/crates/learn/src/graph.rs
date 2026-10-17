@@ -18,14 +18,14 @@ use std::collections::{BTreeSet, HashMap};
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::provenance::{find_origin_on, At, Origin, MIN_TRACEABLE};
 use crate::slots::{slots, Loc, Slot};
 use crate::trace::{Exchange, Trace};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "class", rename_all = "snake_case")]
 pub enum Class {
     /// Typed by the agent. A secret becomes a vault parameter and is never published.
@@ -49,14 +49,14 @@ pub enum Class {
     Unconfirmed { value: String },
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Field {
     pub loc: Loc,
     #[serde(flatten)]
     pub class: Class,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Step {
     /// Index of the exchange in the first trace.
     pub exchange: usize,
@@ -75,18 +75,18 @@ pub struct Step {
     pub needs_browser: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Body {
     /// Non-constant leaves are `null`; `types` keeps each one's JSON type by pointer.
-    Json { template: Value, types: BTreeMap<String, &'static str> },
+    Json { template: Value, types: BTreeMap<String, String> },
     /// Field names in order, with the value only where it is constant.
     Form { fields: Vec<(String, Option<String>)> },
     /// A body that is neither JSON nor a form; not replayable yet.
     Other,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Graph {
     /// Steps in the order they must run; the target is last.
     pub steps: Vec<Step>,
@@ -310,7 +310,7 @@ fn body_template(ex: &Exchange, fields: &[Field]) -> Option<Body> {
             continue;
         }
         if let Some(leaf) = template.pointer_mut(&pointer) {
-            types.insert(pointer, match leaf { Value::Number(_) => "number", Value::Bool(_) => "bool", _ => "string" });
+            types.insert(pointer, match leaf { Value::Number(_) => "number", Value::Bool(_) => "bool", _ => "string" }.to_string());
             *leaf = Value::Null;
         }
     }
