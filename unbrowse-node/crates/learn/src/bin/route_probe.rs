@@ -200,6 +200,13 @@ impl Fetch for Runner {
                 return Ok(ex.clone());
             }
         }
+        // A step marked `--browser-step` always runs in the browser, whose raw
+        // response is then cached for retries.
+        if self.browser.is_some() && self.browser_exchanges.contains(&req.exchange) {
+            let ex = self.run_in_browser(req)?;
+            self.seeded = Some((req.exchange, ex.clone()));
+            return Ok(ex);
+        }
         let ex = self.http.fetch(req)?;
         println!("   step {} {} {} -> {}", req.exchange, req.method, req.url, ex.status);
         if let Some(body) = &req.body {
@@ -279,25 +286,29 @@ impl Runner {
         ab(&["get", "url"]);
         let raw = std::fs::read_to_string(cap_dir.join(format!("{}.jsonl", self.session)))
             .unwrap_or_default();
-        for line in raw.lines().rev() {
-            let Ok(o) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            if o.get("type").and_then(|t| t.as_str()) != Some("exchange") {
-                continue;
-            }
-            let entry_url = o.pointer("/entry/request/url").and_then(|u| u.as_str()).unwrap_or("");
-            // The site may normalize the URL (extra query parameters) on redirect,
-            // so compare the address, not the full URL.
-            let address = |u: &str| u.split('?').next().unwrap_or(u).to_string();
-            if address(entry_url) != address(&url) {
-                continue;
-            }
-            let har = serde_json::json!({ "log": { "entries": [o["entry"].clone()] } });
-            if let Ok(t) = Trace::from_har(&har.to_string(), vec![]) {
-                if let Some(ex) = t.exchanges.into_iter().next() {
-                    for (name, value) in ex.set_cookies() {
-                        self.jar.insert(name, value);
+        // Prefer the entry for this exact URL (a step that varies, such as a fresh
+        // ?chal_t, must read its own response); fall back to the first entry with
+        // the same address, for sites that normalize the URL on redirect.
+        let address = |u: &str| u.split('?').next().unwrap_or(u).to_string();
+        for exact in [true, false] {
+            for line in raw.lines() {
+                let Ok(o) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+                if o.get("type").and_then(|t| t.as_str()) != Some("exchange") {
+                    continue;
+                }
+                let entry_url = o.pointer("/entry/request/url").and_then(|u| u.as_str()).unwrap_or("");
+                let hit = if exact { entry_url == url } else { address(entry_url) == address(&url) };
+                if !hit {
+                    continue;
+                }
+                let har = serde_json::json!({ "log": { "entries": [o["entry"].clone()] } });
+                if let Ok(t) = Trace::from_har(&har.to_string(), vec![]) {
+                    if let Some(ex) = t.exchanges.into_iter().next() {
+                        for (name, value) in ex.set_cookies() {
+                            self.jar.insert(name, value);
+                        }
+                        return Ok(ex);
                     }
-                    return Ok(ex);
                 }
             }
         }
