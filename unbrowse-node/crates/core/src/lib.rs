@@ -4,7 +4,9 @@
 pub mod approval;
 pub mod identity;
 pub mod keystore;
+pub mod vault;
 
 pub use approval::{Action, ApprovalPolicy, UsdCents};
 pub use identity::{load_or_create, Address, Identity, IdentityError};
 pub use keystore::{KeyStore, KeychainStore, KeystoreError, MemoryStore};
+pub use vault::{Card, CardVault, KeychainVault, MemoryVault, VaultError};
