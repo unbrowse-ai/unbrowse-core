@@ -83,10 +83,36 @@ impl RouteClient {
 
     /// Calls the route with `inputs` and returns the target's parsed JSON body.
     pub fn call(&mut self, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
+        // A step exists only to carry the session when everything downstream
+        // takes from its response is a cookie: then the store serves those
+        // values (fresh from the last mint) and the step never touches the
+        // network — an ads endpoint whose body the capture lost can't break
+        // the route.
+        let mut session_steps: HashMap<usize, Vec<String>> = HashMap::new();
+        for (n, step) in self.graph.steps.iter().enumerate() {
+            let mut serves: Vec<String> = Vec::new();
+            let mut only_session = true;
+            for later in self.graph.steps.iter().skip(n + 1) {
+                for f in &later.fields {
+                    if let crate::graph::Class::Derived { origin } = &f.class {
+                        if origin.exchange == step.exchange {
+                            match (&f.loc, &origin.at) {
+                                (crate::slots::Loc::Cookie(name), crate::provenance::At::SetCookie { .. }) => serves.push(name.clone()),
+                                _ => only_session = false,
+                            }
+                        }
+                    }
+                }
+            }
+            if only_session && !serves.is_empty() {
+                session_steps.insert(step.exchange, serves);
+            }
+        }
         let mut runner = Runner {
             http: HttpFetch::new()?,
             browser: self.browser.take(),
             jar: std::mem::take(&mut self.jar),
+            session_steps,
             walled: HashSet::new(),
             cache: HashMap::new(),
         };
@@ -110,6 +136,9 @@ struct Runner {
     http: HttpFetch,
     browser: Option<BrowserMint>,
     jar: HashMap<String, String>,
+    /// Steps that only carry session values, by exchange, with the names they
+    /// serve: answered from the store, never the network.
+    session_steps: HashMap<usize, Vec<String>>,
     /// Exchanges the site answered with a wall, now browser-served.
     walled: HashSet<usize>,
     /// Cached browser answers by exchange.
@@ -121,8 +150,31 @@ impl Fetch for Runner {
         if let Some(ex) = self.cache.get(&req.exchange) {
             return Ok(ex.clone());
         }
+        if let Some(names) = self.session_steps.get(&req.exchange) {
+            // A session step: the values it issues are the store's, fresh from
+            // the last mint, so no request is made at all.
+            let headers: Vec<(String, String)> = names
+                .iter()
+                .filter_map(|n| self.jar.get(n).map(|v| ("set-cookie".to_string(), format!("{n}={v}; Path=/"))))
+                .collect();
+            return Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: headers,
+                response_body: Some(String::new()),
+                response_mime: "application/octet-stream".into(),
+            });
+        }
         let plain = self.http.fetch(req)?;
         if plain.status != 403 {
+            if plain.status >= 400 {
+                eprintln!("   [debug] step {} {} -> {} body: {}",
+                    req.exchange, req.url.path(), plain.status,
+                    req.body.as_deref().unwrap_or(""));
+            }
             return Ok(plain);
         }
         // The site walls this step: the browser runs it, in the site's own
