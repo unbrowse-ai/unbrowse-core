@@ -117,6 +117,11 @@ pub struct BrowserMint {
     /// The site this mint serves; `_host` only marks the struct's intent for
     /// the caller that constructs it.
     pub _host: String,
+    /// A persistent Chrome profile for the site, so each mint runs in a
+    /// browser that remembers: cookies, history and the reputation a challenge
+    /// scores accumulate across runs. The difference between a fresh profile
+    /// (challenged every time) and a warm one (passes without a click).
+    pub profile: Option<String>,
 }
 
 /// Passes a site's front door, returning the session it mints.
@@ -228,9 +233,18 @@ fn self_last_cookie(_mint: &BrowserMint, _k: String, _v: String) {}
 impl Mint for BrowserMint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
         let _ = std::fs::remove_dir_all(&self.capture_dir);
+        let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let out = Command::new(&self.browser)
-                .args(["--session", &self.session])
+            let mut cmd = Command::new(&self.browser);
+            cmd.args(["--session", &self.session]);
+            // A persistent profile accumulates the site's cookies, history and
+            // reputation, so a later mint's front door opens easier.
+            if let Some(p) = &profile {
+                if args.first().is_some_and(|a| *a == "open") {
+                    cmd.args(["--profile", p]);
+                }
+            }
+            let out = cmd
                 .args(args)
                 .env("UNBROWSE_CAPTURE_DIR", &self.capture_dir)
                 .output()
