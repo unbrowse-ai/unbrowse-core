@@ -85,10 +85,10 @@ fn learns_the_checkout_route_from_two_browsing_sessions() {
     // Typed input; the password is a secret.
     // Inputs are named by the field the agent typed into; the password field was recognised
     // as secret from the page itself.
-    assert_eq!(class(login, Loc::Json("/user".into())), &Class::Input { name: "user".into(), secret: false });
-    assert_eq!(class(login, Loc::Json("/password".into())), &Class::Input { name: "pass".into(), secret: true });
-    assert_eq!(class(search, Loc::Query("q".into())), &Class::Input { name: "q".into(), secret: false });
-    assert_eq!(class(checkout, Loc::Json("/note".into())), &Class::Input { name: "note".into(), secret: false });
+    assert_eq!(class(login, Loc::Json("/user".into())), &Class::Input { name: "user".into(), secret: false, default: Some("alice".into()) });
+    assert_eq!(class(login, Loc::Json("/password".into())), &Class::Input { name: "pass".into(), secret: true, default: Some("pw-alice".into()) });
+    assert_eq!(class(search, Loc::Query("q".into())), &Class::Input { name: "q".into(), secret: false, default: Some("red shoes".into()) });
+    assert_eq!(class(checkout, Loc::Json("/note".into())), &Class::Input { name: "note".into(), secret: false, default: Some("leave at door".into()) });
 
     // A constant from the page's JS, with where it was seen.
     let Class::Constant { value, origin: Some(o) } = class(guest, Loc::Header("x-api-key".into())) else {
@@ -159,8 +159,10 @@ fn one_sighting_gives_a_provisional_graph() {
     println!("{}", g.describe());
     assert!(g.provisional, "a value with no source can't be settled from one sighting");
     let checkout = g.steps.last().unwrap();
-    assert_eq!(class(checkout, Loc::Header("x-sig".into())), &Class::Unconfirmed);
-    assert_eq!(class(checkout, Loc::Header("x-ts".into())), &Class::Unconfirmed);
+    let sig = class(checkout, Loc::Header("x-sig".into()));
+    assert!(matches!(sig, Class::Unconfirmed { .. }), "x-sig unconfirmed: {sig:?}");
+    let ts = class(checkout, Loc::Header("x-ts".into()));
+    assert!(matches!(ts, Class::Unconfirmed { .. }), "x-ts unconfirmed: {ts:?}");
     // Sourced values don't need a second sighting.
     let guest = step(&g, "POST", "api/guest");
     assert!(matches!(class(guest, Loc::Header("x-api-key".into())), Class::Constant { .. }), "a key in static JS is constant");

@@ -29,7 +29,9 @@ use crate::trace::{Exchange, Trace};
 #[serde(tag = "class", rename_all = "snake_case")]
 pub enum Class {
     /// Typed by the agent. A secret becomes a vault parameter and is never published.
-    Input { name: String, secret: bool },
+    /// The sighting's own value rides along as the default, so a retry runs
+    /// unchanged and a caller can always override.
+    Input { name: String, secret: bool, default: Option<String> },
     /// The same for everyone. `origin` says where it was seen, so it can be refreshed.
     Constant { value: String, origin: Option<Origin> },
     /// Taken from an earlier response at call time.
@@ -40,8 +42,11 @@ pub enum Class {
     /// a cookie the site set on an earlier visit. The caller can't re-derive it from
     /// responses; the node supplies it from its live session or vault.
     Minted { name: String },
-    /// Seen once with no source: constant or computed, to be settled by a second sighting.
-    Unconfirmed,
+    /// Seen once with no source: the seen value rides along as a provisional
+    /// constant, and a second sighting settles what it really is. A replay may
+    /// use the provisional value (the graph is marked provisional); a published
+    /// route is not allowed to stay in this state.
+    Unconfirmed { value: String },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -139,7 +144,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
             }
         })
         .collect();
-    let provisional = steps.iter().flat_map(|s| &s.fields).any(|f| f.class == Class::Unconfirmed);
+    let provisional = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
     Ok(Graph { steps, provisional })
 }
 
@@ -166,7 +171,7 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
 /// `in_b` is `None` with a single trace, else the value in the second trace if it has one.
 fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, host: Option<&str>) -> Class {
     if let Some(input) = a.inputs.iter().find(|inp| inp.value == value) {
-        return Class::Input { name: input.name.clone(), secret: input.secret };
+        return Class::Input { name: input.name.clone(), secret: input.secret, default: Some(input.value.clone()) };
     }
     let Some(in_b) = in_b else { return classify_single(a, i, value, host) };
     let same = in_b == Some(value);
@@ -211,7 +216,7 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
             let ex = &a.exchanges[i];
             match slots(ex).into_iter().find(|s| s.value == value && matches!(s.loc, Loc::Cookie(_))).map(|s| s.loc) {
                 Some(Loc::Cookie(name)) => Class::Minted { name },
-                _ => Class::Unconfirmed,
+                _ => Class::Unconfirmed { value: value.into() },
             }
         }
     }
@@ -363,7 +368,7 @@ impl Graph {
             out.push_str(&format!("{}. {} {}{}\n", n + 1, step.method, step.url, browser));
             for f in step.fields.iter().filter(|f| !(matches!(f.loc, Loc::Path(_)) && matches!(f.class, Class::Constant { .. }))) {
                 let what = match &f.class {
-                    Class::Input { name, secret: true } => format!("input `{name}` (secret: from the vault)"),
+                    Class::Input { name, secret: true, .. } => format!("input `{name}` (secret: from the vault)"),
                     Class::Input { name, .. } => format!("input `{name}`"),
                     Class::Constant { origin: Some(o), .. } => format!("constant, seen in {}", o.url),
                     Class::Constant { .. } => "constant".into(),
@@ -380,7 +385,7 @@ impl Graph {
                     }
                     Class::Computed => "computed by the page".into(),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
-                    Class::Unconfirmed => "unconfirmed: no source, needs a second sighting".into(),
+                    Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),
                 };
                 out.push_str(&format!("     {:<22} {what}\n", f.loc.to_string()));
             }
@@ -403,6 +408,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
+            resource_type: None,
         };
         let api = Exchange {
             method: "GET".into(),
@@ -413,6 +419,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
+            resource_type: None,
         };
         Trace { exchanges: vec![page, api], inputs: vec![] }
     }
@@ -445,6 +452,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
+            resource_type: None,
         };
         let api = Exchange {
             method: "GET".into(),
@@ -455,6 +463,7 @@ mod tests {
             response_headers: vec![],
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
+            resource_type: None,
         };
         let a = Trace { exchanges: vec![page("AAA"), api.clone()], inputs: vec![] };
         let b = Trace { exchanges: vec![api, page("BBB")], inputs: vec![] };
@@ -483,6 +492,7 @@ mod header_minted_tests {
             response_headers: vec![],
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
+            resource_type: None,
         };
         let api = |csrf: &str| Exchange {
             method: "POST".into(),
@@ -493,6 +503,7 @@ mod header_minted_tests {
             response_headers: vec![],
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
+            resource_type: None,
         };
         let a = Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] };
         let b = Trace { exchanges: vec![page, api("tok_bbb_222222")], inputs: vec![] };

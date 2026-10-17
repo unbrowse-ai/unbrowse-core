@@ -19,6 +19,8 @@ pub struct Exchange {
     pub response_headers: Vec<(String, String)>,
     pub response_body: Option<String>,
     pub response_mime: String,
+    /// The HAR `_resourceType` (e.g. `Document`, `XHR`, `Stylesheet`), when recorded.
+    pub resource_type: Option<String>,
 }
 
 impl Exchange {
@@ -43,6 +45,25 @@ impl Exchange {
             .collect()
     }
 
+    /// Whether this exchange is a static asset (stylesheet, script, font, image, media).
+    /// Asset bodies carry incidental text, so they are not value origins; a `Document`
+    /// (the page itself) and API responses (`XHR`/`Fetch`) are not assets.
+    pub fn is_asset(&self) -> bool {
+        if let Some(rt) = &self.resource_type {
+            return matches!(
+                rt.as_str(),
+                "Stylesheet" | "Script" | "Font" | "Image" | "Media" | "Manifest" | "Prefetch" | "Ping"
+            );
+        }
+        matches!(
+            self.response_mime.split(';').next().unwrap_or_default().trim(),
+            "text/css" | "application/javascript" | "text/javascript" | "image/svg+xml"
+        ) || self.response_mime.starts_with("image/")
+            || self.response_mime.starts_with("font/")
+            || self.response_mime.starts_with("audio/")
+            || self.response_mime.starts_with("video/")
+    }
+
     /// Cookies the response set: the name and value of each `Set-Cookie`.
     pub fn set_cookies(&self) -> Vec<(String, String)> {
         self.response_headers
@@ -55,6 +76,29 @@ impl Exchange {
             })
             .collect()
     }
+}
+
+/// Pulls the data out of a server-side-rendered page: many sites embed the
+/// page's state as JSON inside `<script type="application/json">` tags (with
+/// `/` escaped as `\u002F` so the blob stays script-safe). The largest such
+/// blob is the page's data; a learned route's response is that JSON, not the
+/// surrounding HTML.
+pub fn embedded_json(body: &str) -> Option<String> {
+    const OPEN: &str = r#"<script type="application/json">"#;
+    let mut best: Option<String> = None;
+    let mut from = 0;
+    while let Some(start) = body[from..].find(OPEN) {
+        let content_start = from + start + OPEN.len();
+        let Some(rel_end) = body[content_start..].find("</script>") else { break };
+        let candidate = &body[content_start..content_start + rel_end];
+        if serde_json::from_str::<serde_json::Value>(candidate).is_ok()
+            && best.as_deref().is_none_or(|b| candidate.len() > b.len())
+        {
+            best = Some(candidate.to_string());
+        }
+        from = content_start + rel_end;
+    }
+    best
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -104,8 +148,17 @@ impl HarEntry {
             request_body: self.request.post_data.and_then(|p| p.text),
             status: self.response.status,
             response_headers: self.response.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-            response_body: self.response.content.text.filter(|_| self.response.content.encoding.is_none()),
+            response_body: self
+                .response
+                .content
+                .text
+                .filter(|_| self.response.content.encoding.is_none())
+                .map(|b| match embedded_json(&b) {
+                    Some(json) if b.trim_start().starts_with('<') => json,
+                    _ => b,
+                }),
             response_mime: self.response.content.mime_type.unwrap_or_default(),
+            resource_type: self.resource_type,
         })
     }
 }
@@ -126,6 +179,9 @@ struct HarLog {
 pub(crate) struct HarEntry {
     request: HarRequest,
     response: HarResponse,
+    /// Chrome's `_resourceType`; `None` when the HAR omits it.
+    #[serde(rename = "_resourceType", default)]
+    resource_type: Option<String>,
 }
 
 #[derive(Deserialize)]
