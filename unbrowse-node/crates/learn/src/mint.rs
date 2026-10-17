@@ -166,24 +166,47 @@ impl BrowserMint {
         }
         let headers = serde_json::to_string(&header_map).unwrap_or_default();
         let expr = format!(
-            "(async()=>{{const r=await fetch({url},{{method:{method},headers:{headers},body:{body}}});const t=await r.text();return JSON.stringify([r.status,r.headers.get('content-type')||'',t.slice(0,2000000)]);}})()",
+            "(async()=>{{const r=await fetch({url},{{method:{method},headers:{headers},body:{body}}});const t=await r.text();const sc=(r.headers.getSetCookie?r.headers.getSetCookie():[]).map(c=>c.split(';')[0]);return JSON.stringify([r.status,r.headers.get('content-type')||'',sc,t.slice(0,2000000)]);}})()",
             url = serde_json::to_string(req.url.as_str()).unwrap_or_default(),
             method = serde_json::to_string(&req.method).unwrap_or_default(),
             body = req.body.as_deref().map(|b| serde_json::to_string(b).unwrap_or_default()).unwrap_or_else(|| "null".into()),
         );
+        if std::env::var("UNBROWSE_MINT_DEBUG").is_ok() {
+            eprintln!("   [mint] {} {} body: {}", req.method, req.url.path(), req.body.as_deref().unwrap_or(""));
+        }
         let out = ab(&["eval", &expr])?;
-        let trimmed = out.trim().trim_matches('"');
-        let parsed: Vec<serde_json::Value> = serde_json::from_str(trimmed).map_err(|e| MintError::Browser(format!("fetch result: {e}")))?;
+        // The daemon prints the value as JSON: a string here, holding the array
+        // we returned. Unescape once, then parse it.
+        let as_string = match serde_json::from_str::<String>(out.trim()) {
+            Ok(s) => s,
+            Err(_) => out.trim().trim_matches('"').to_string(),
+        };
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&as_string).map_err(|e| MintError::Browser(format!("fetch result: {e}: {}", &as_string[..as_string.len().min(120)])))?;
         let (status, mime, body) = (
             parsed.first().and_then(|v| v.as_u64()).unwrap_or(0) as u16,
             parsed.get(1).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-            parsed.get(2).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            parsed.get(3).and_then(|v| v.as_str()).unwrap_or_default().to_string(),
         );
-        // Refresh the jar from the browser's cookie jar.
+        // The cookies the response set, as Set-Cookie headers, so derived values
+        // (a csrf cookie a later header wraps) extract from a browser step too.
+        let mut response_headers = Vec::new();
+        if let Some(cookies) = parsed.get(2).and_then(|v| v.as_array()) {
+            for c in cookies {
+                if let Some(c) = c.as_str() {
+                    response_headers.push(("set-cookie".to_string(), format!("{c}; Path=/")));
+                }
+            }
+        }
+        // The site's whole cookie jar joins the response headers: a cookie set
+        // on the page's first load (not re-issued by this fetch) is still a
+        // value later steps derive from, such as a csrf cookie a header wraps.
         if let Ok(cookies) = ab(&["cookies", "get"]) {
             for line in cookies.lines() {
                 if let Some((k, v)) = line.trim().split_once('=') {
-                    self_last_cookie(self, k.trim().to_string(), v.trim().to_string());
+                    let (k, v) = (k.trim().to_string(), v.trim().to_string());
+                    if !response_headers.iter().any(|(n, val)| n == "set-cookie" && val.starts_with(&format!("{k}="))) {
+                        response_headers.push(("set-cookie".to_string(), format!("{k}={v}; Path=/")));
+                    }
                 }
             }
         }
@@ -193,7 +216,7 @@ impl BrowserMint {
             request_headers: vec![],
             request_body: None,
             status,
-            response_headers: vec![],
+            response_headers,
             response_body: if body.is_empty() { None } else { Some(body) },
             response_mime: mime,
         })
