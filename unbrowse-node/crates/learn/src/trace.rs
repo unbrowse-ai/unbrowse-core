@@ -24,6 +24,18 @@ pub struct Exchange {
 }
 
 impl Exchange {
+    /// The response as JSON: the body itself when it is JSON, else the page's
+    /// embedded state blob (`<script type="application/json">`). One stored
+    /// body serves both text-marker extraction and structured reads.
+    pub fn json_body(&self) -> Option<serde_json::Value> {
+        let body = self.response_body.as_deref()?;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+            return Some(v);
+        }
+        let embedded = embedded_json(body)?;
+        serde_json::from_str(&embedded).ok()
+    }
+
     pub fn request_header(&self, name: &str) -> Option<&str> {
         header(&self.request_headers, name)
     }
@@ -130,7 +142,32 @@ pub struct Trace {
     pub inputs: Vec<Input>,
 }
 
+impl Exchange {
+    /// Whether this exchange belongs to the site's front door rather than its
+    /// API surface: a queue provider's pages, Cloudflare's challenge platform
+    /// and its probes. The browser passes these once at mint time; a call must
+    /// never replay them, so the learner drops them before building a route.
+    /// Their cookies then classify as `Minted`, which the jar supplies.
+    pub fn is_browser_world(&self) -> bool {
+        let host = self.url.host_str().unwrap_or_default();
+        let path = self.url.path();
+        host.starts_with("queue.")
+            || host.contains("challenges.cloudflare.com")
+            || host.contains("challenge-platform")
+            || path.contains("/cdn-cgi/")
+    }
+}
+
 impl Trace {
+    /// The trace without its front-door exchanges: what a route may contain.
+    /// Indices shift, so this runs before anything else looks at exchanges.
+    pub fn without_browser_world(&self) -> Trace {
+        Trace {
+            exchanges: self.exchanges.iter().filter(|e| !e.is_browser_world()).cloned().collect(),
+            inputs: self.inputs.clone(),
+        }
+    }
+
     pub fn from_har(har: &str, inputs: Vec<Input>) -> Result<Self, TraceError> {
         let har: Har = serde_json::from_str(har)?;
         let exchanges = har.log.entries.into_iter().filter_map(HarEntry::into_exchange).collect();
@@ -148,15 +185,11 @@ impl HarEntry {
             request_body: self.request.post_data.and_then(|p| p.text),
             status: self.response.status,
             response_headers: self.response.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-            response_body: self
-                .response
-                .content
-                .text
-                .filter(|_| self.response.content.encoding.is_none())
-                .map(|b| match embedded_json(&b) {
-                    Some(json) if b.trim_start().starts_with('<') => json,
-                    _ => b,
-                }),
+            // The body stays exactly as recorded: text markers in a page need
+            // the raw HTML (their escaped quotes only exist there), while JSON
+            // readers fall back to the page's embedded state blob through
+            // `json_body`.
+            response_body: self.response.content.text.filter(|_| self.response.content.encoding.is_none()),
             response_mime: self.response.content.mime_type.unwrap_or_default(),
             resource_type: self.resource_type,
         })

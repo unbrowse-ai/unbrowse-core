@@ -74,6 +74,14 @@ pub struct Request {
 pub trait Fetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError>;
 
+    /// The session values this step exists to carry, if the runner can serve
+    /// them from its store. A step answered here never touches the network and
+    /// never needs a replayable body: a challenge-platform request whose only
+    /// product is `cf_clearance` is the store's business, not the wire's.
+    fn session_values(&mut self, _exchange: usize) -> Option<Vec<(String, String)>> {
+        None
+    }
+
     /// The node's browser-minted session value for a cookie, if this runner holds one.
     /// A browser runner answers from its live cookie jar; plain HTTP holds none.
     fn minted(&self, _name: &str) -> Option<String> {
@@ -203,6 +211,25 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
     let mut steps = Vec::new();
     for (n, step) in graph.steps.iter().enumerate() {
         let n = n + 1;
+        // A session-only step is answered from the store before anything is
+        // realized: its request body may be unreplayable (a challenge probe),
+        // and it must not touch the network.
+        if let Some(headers) = fetch.session_values(step.exchange) {
+            let ex = Exchange {
+                method: step.method.clone(),
+                url: url::Url::parse(&step.url).unwrap_or_else(|_| url::Url::parse("https://invalid.local/").unwrap()),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: headers,
+                response_body: Some(String::new()),
+                response_mime: "application/octet-stream".into(),
+                resource_type: Some("XHR".into()),
+            };
+            steps.push((step.url.clone(), 200));
+            responses.insert(step.exchange, ex);
+            continue;
+        }
         let values = realize(n, step, inputs, fetch, &responses)?;
         let url = request_url(step, &values)?;
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -220,7 +247,10 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
         let body = request_body(n, step, &values)?;
         let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
         let ex = fetch.fetch(&req)?;
-        if !(200..400).contains(&ex.status) {
+        // The recorded status is the expected one: a route learned through a
+        // guest probe that answers 401 does the same on every call.
+        let expected = (200..400).contains(&ex.status) || ex.status == step.status;
+        if !expected {
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
         }
         steps.push((req.url.to_string(), ex.status));
@@ -275,34 +305,52 @@ fn realize(
     fetch: &impl Fetch,
     responses: &HashMap<usize, Exchange>,
 ) -> Result<Vec<(Loc, String)>, ReplayError> {
-    step.fields
-        .iter()
-        .map(|f| {
-            let value = match &f.class {
-                Class::Input { name, default, .. } => inputs
-                    .get(name)
-                    .cloned()
-                    .or_else(|| default.clone())
-                    .ok_or_else(|| ReplayError::MissingInput(name.clone()))?,
-                Class::Minted { name } => fetch
-                    .minted(name)
-                    .ok_or_else(|| ReplayError::MissingMinted(name.clone()))?,
-                Class::Constant { value, .. } => value.clone(),
-                Class::Derived { origin } => {
-                    let missing = || ReplayError::SourceMissing { step: n, url: step.url.clone(), loc: f.loc.clone() };
-                    let source = responses.get(&origin.exchange).ok_or_else(missing)?;
-                    let v = extract(source, &origin.at).ok_or_else(missing)?;
-                    match &origin.wrap {
+    let mut out = Vec::new();
+    for f in &step.fields {
+        let value = match &f.class {
+            Class::Input { name, default, .. } => inputs
+                .get(name)
+                .cloned()
+                .or_else(|| default.clone())
+                .ok_or_else(|| ReplayError::MissingInput(name.clone()))?,
+            // A session value the store lacks is simply not sent, the way a
+            // browser omits a cookie it does not hold. If the site truly needs
+            // it, the call fails and the heal re-mints.
+            Class::Minted { name } => match fetch.minted(name) {
+                Some(v) => v,
+                None => continue,
+            },
+            Class::Constant { value, .. } => value.clone(),
+            Class::Derived { origin } => {
+                let missing = || ReplayError::SourceMissing { step: n, url: step.url.clone(), loc: f.loc.clone() };
+                // A cookie is session state: the browser keeps it across
+                // responses that do not re-set it. When the recorded source
+                // no longer sets it, the store's copy is the right value — and
+                // if the store has none either, it is simply not sent.
+                let from_source = responses
+                    .get(&origin.exchange)
+                    .and_then(|source| extract(source, &origin.at));
+                let v = match from_source {
+                    Some(v) => match &origin.wrap {
                         Some((before, after)) => format!("{before}{v}{after}"),
                         None => v,
-                    }
-                }
-                Class::Computed => return Err(ReplayError::NeedsBrowser { step: n, url: step.url.clone(), loc: f.loc.clone() }),
-                Class::Unconfirmed { value } => value.clone(),
-            };
-            Ok((f.loc.clone(), value))
-        })
-        .collect()
+                    },
+                    None => match &f.loc {
+                        Loc::Cookie(name) => match fetch.minted(name) {
+                            Some(v) => v,
+                            None => continue,
+                        },
+                        _ => return Err(missing()),
+                    },
+                };
+                v
+            }
+            Class::Computed => return Err(ReplayError::NeedsBrowser { step: n, url: step.url.clone(), loc: f.loc.clone() }),
+            Class::Unconfirmed { value } => value.clone(),
+        };
+        out.push((f.loc.clone(), value));
+    }
+    Ok(out)
 }
 
 fn request_url(step: &Step, values: &[(Loc, String)]) -> Result<url::Url, ReplayError> {
