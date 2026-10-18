@@ -61,6 +61,10 @@ pub struct Step {
     /// Index of the exchange in the first trace.
     pub exchange: usize,
     pub method: String,
+    /// The status the site answered with when the route was learned. A step
+    /// whose recorded answer was a refusal (a guest probe that 401s before
+    /// login) expects that refusal again; only an unexpected status fails.
+    pub status: u16,
     /// The URL with every non-constant path segment and query value as `{loc}`.
     pub url: String,
     pub fields: Vec<Field>,
@@ -105,6 +109,27 @@ pub enum GraphError {
 /// Builds the graph for the last request in `traces[0]` that `is_target` accepts. A second
 /// trace of the same flow, if given, settles which values are constant and which computed.
 pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, GraphError> {
+    // A route is the site's own API surface: the front door (queue providers,
+    // Cloudflare challenge probes) was passed by the browser at mint time and
+    // must never be replayed. Dropping those exchanges first lets their
+    // cookies classify as Minted — supplied by the session store.
+    let cleaned: Vec<Trace> = traces.iter().map(Trace::without_browser_world).collect();
+    let first = cleaned.first().ok_or(GraphError::NoTrace)?;
+    // Pages are the browser's job too: a route is the site's API calls. Keep
+    // the goal page only when the goal itself is one (a server-rendered search
+    // page); every other document is minted, never replayed.
+    let goal = first.exchanges.iter().rposition(|e| is_target(e)).ok_or(GraphError::NoTarget)?;
+    let kept: Vec<usize> = (0..first.exchanges.len())
+        .filter(|&i| i == goal || !is_document(&first.exchanges[i]))
+        .collect();
+    let remap = |i: usize| kept.iter().position(|&k| k == i).unwrap_or(usize::MAX);
+    let reduce = |t: &Trace| Trace {
+        exchanges: kept.iter().filter_map(|&i| t.exchanges.get(i).cloned()).collect(),
+        inputs: t.inputs.clone(),
+    };
+    let cleaned: Vec<Trace> = cleaned.iter().map(reduce).collect();
+    let traces = cleaned.as_slice();
+    let _ = (goal, remap);
     let a = traces.first().ok_or(GraphError::NoTrace)?;
     let b = traces.get(1);
     let target = a.exchanges.iter().rposition(is_target).ok_or(GraphError::NoTarget)?;
@@ -136,9 +161,10 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
             Step {
                 exchange: i,
                 method: ex.method.clone(),
+                status: ex.status,
                 url: url_template(ex, &fields),
                 body: body_template(ex, &fields),
-                response_shape: ex.response_body.as_deref().and_then(|b| serde_json::from_str(b).ok()).map(|v| shape(&v)),
+                response_shape: ex.json_body().map(|v| shape(&v)),
                 needs_browser: fields.iter().any(|f| f.class == Class::Computed),
                 fields,
             }
@@ -146,6 +172,12 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
         .collect();
     let provisional = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
     Ok(Graph { steps, provisional })
+}
+
+/// A page: the browser's material, not a call.
+fn is_document(e: &Exchange) -> bool {
+    e.resource_type.as_deref() == Some("Document")
+        || e.response_mime.starts_with("text/html")
 }
 
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>) -> Vec<Field> {
@@ -162,6 +194,25 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
                 Class::Constant { value: slot.value.clone(), origin: None }
             } else {
                 classify_value(a, i, &slot.value, other, host)
+            };
+            // A URL path segment traced to page text is an address component,
+            // not page data: the segment spells the route ("sistic", "api"),
+            // and a page's phrasing drifts where the address does not. Keep it
+            // constant, with the origin retained so a refresh can still see it,
+            // unless a second sighting shows the segment changing.
+            let class = match (&slot.loc, &class) {
+                (Loc::Path(_), Class::Derived { origin })
+                    if matches!(origin.at, At::Text { .. }) && other.is_none() =>
+                {
+                    Class::Constant { value: slot.value.clone(), origin: Some(origin.clone()) }
+                }
+                // A request's content type is route data: it describes how the
+                // call is made, not what a page said, so it stays constant even
+                // when the trace shows the same string in an earlier response.
+                (Loc::Header(name), _) if name.eq_ignore_ascii_case("content-type") => {
+                    Class::Constant { value: slot.value.clone(), origin: None }
+                }
+                _ => class,
             };
             Field { class, loc: slot.loc }
         })

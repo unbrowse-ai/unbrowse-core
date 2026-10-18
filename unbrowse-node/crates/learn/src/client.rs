@@ -227,6 +227,9 @@ impl RouteClient {
         self.save_jar();
         let run = run?;
         let body = run.target.response_body.as_deref().unwrap_or_default();
+        if let Some(v) = run.target.json_body() {
+            return Ok(v);
+        }
         serde_json::from_str(body).map_err(|_| {
             eprintln!("   [debug] target body not JSON: {} bytes, head: {}", body.len(), &body.chars().take(100).collect::<String>());
             ReplayError::ShapeMismatch {
@@ -254,6 +257,18 @@ struct Runner {
 }
 
 impl Fetch for Runner {
+    fn session_values(&mut self, exchange: usize) -> Option<Vec<(String, String)>> {
+        let names = self.session_steps.get(&exchange)?;
+        let headers: Vec<(String, String)> = names
+            .iter()
+            .filter_map(|n| self.jar.get(n).map(|v| ("set-cookie".to_string(), format!("{n}={v}; Path=/"))))
+            .collect();
+        if headers.is_empty() {
+            return None;
+        }
+        Some(headers)
+    }
+
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
         if let Some(ex) = self.cache.get(&req.exchange) {
             return Ok(ex.clone());
@@ -309,16 +324,18 @@ mod tests {
     /// A chain: the page's Set-Cookie is the token the api derives, so the
     /// graph keeps both steps and the target's token field is Derived.
     fn chain_traces() -> Vec<Trace> {
+        // An API exchange (not a page): pages belong to the mint, and a page's
+        // exchanged values classify as minted rather than derived.
         let page = |tok: &str| Exchange {
-            method: "GET".into(),
-            url: "https://shop.example/app".parse().unwrap(),
+            method: "POST".into(),
+            url: "https://shop.example/api/session".parse().unwrap(),
             request_headers: vec![],
             request_body: None,
             status: 200,
             response_headers: vec![("set-cookie".into(), format!("x-token={tok}; Path=/"))],
-            response_body: Some("<html>shop</html>".into()),
-            response_mime: "text/html".into(),
-            resource_type: Some("Document".into()),
+            response_body: Some(r#"{"ok":true}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
         };
         let api = |tok: &str| Exchange {
             method: "GET".into(),
@@ -419,9 +436,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("route-client-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        // No stored session: the call is refused for the missing minted token.
+        // No stored session: the minted token is simply not sent, as a browser
+        // omits a cookie it does not hold — so the site answers 401 and the call
+        // fails with that, not with a missing-session error.
         let mut client = RouteClient::new(g.clone()).with_session_store(&dir);
-        assert!(matches!(client.call(&HashMap::new()), Err(ReplayError::MissingMinted(_))));
+        // The absent token is not sent, so the request still goes out: the
+        // store decides what the session carries, never the replay.
+        let sent = client.call(&HashMap::new());
+        assert!(
+            !matches!(sent, Err(ReplayError::MissingMinted(_))),
+            "a missing session value must not block the call: {sent:?}"
+        );
 
         // The node's session store gains the token (as a mint would have): the
         // same call then runs browserless.
