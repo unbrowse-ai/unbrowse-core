@@ -120,6 +120,20 @@ impl RouteClient {
 
     /// Calls the route with `inputs` and returns the target's parsed JSON body.
     pub fn call(&mut self, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
+        // Target-first: the chain's job is to mint the session, and a warm jar
+        // may already carry it. The target exchange runs alone; its fields that
+        // derive from earlier steps fail fast (SourceMissing) and the full
+        // chain runs instead — so the fast path only wins when it can, and a
+        // route's side effects (a login POST that refreshes the session) are
+        // only skipped when the minted values already answer.
+        if self.graph.steps.len() > 1 {
+            let mut target_only = self.graph.clone();
+            let target = target_only.steps.pop().expect("steps.len() > 1");
+            target_only.steps = vec![target];
+            if let Ok(v) = self.run_with(&target_only, inputs) {
+                return Ok(v);
+            }
+        }
         let first = self.run(inputs);
         if first.is_ok() {
             return first;
@@ -167,16 +181,23 @@ impl RouteClient {
     }
 
     fn run(&mut self, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
+        let graph = self.graph.clone();
+        self.run_with(&graph, inputs)
+    }
+
+    /// One replay of the given graph: the fast path's single-step graph and
+    /// the full chain share this.
+    fn run_with(&mut self, graph: &Graph, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
         // A step exists only to carry the session when everything downstream
         // takes from its response is a cookie: then the store serves those
         // values (fresh from the last mint) and the step never touches the
         // network — an ads endpoint whose body the capture lost can't break
         // the route.
         let mut session_steps: HashMap<usize, Vec<String>> = HashMap::new();
-        for (n, step) in self.graph.steps.iter().enumerate() {
+        for (n, step) in graph.steps.iter().enumerate() {
             let mut serves: Vec<String> = Vec::new();
             let mut only_session = true;
-            for later in self.graph.steps.iter().skip(n + 1) {
+            for later in graph.steps.iter().skip(n + 1) {
                 for f in &later.fields {
                     if let crate::graph::Class::Derived { origin } = &f.class {
                         if origin.exchange == step.exchange {
@@ -200,7 +221,7 @@ impl RouteClient {
             walled: HashSet::new(),
             cache: HashMap::new(),
         };
-        let run = replay(&self.graph, inputs, &mut runner);
+        let run = replay(graph, inputs, &mut runner);
         self.jar = runner.jar;
         self.browser = runner.browser;
         self.save_jar();
@@ -284,6 +305,37 @@ mod tests {
     use super::*;
     use crate::graph::build;
     use crate::trace::{Exchange, Trace};
+
+    /// A chain: the page's Set-Cookie is the token the api derives, so the
+    /// graph keeps both steps and the target's token field is Derived.
+    fn chain_traces() -> Vec<Trace> {
+        let page = |tok: &str| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/app".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("set-cookie".into(), format!("x-token={tok}; Path=/"))],
+            response_body: Some("<html>shop</html>".into()),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+        };
+        let api = |tok: &str| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/api/p/list".parse().unwrap(),
+            request_headers: vec![("x-token".into(), tok.into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[{"id":7}]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: None,
+        };
+        vec![
+            Trace { exchanges: vec![page("tok_aaa_111111"), api("tok_aaa_111111")], inputs: vec![] },
+            Trace { exchanges: vec![page("tok_bbb_222222"), api("tok_bbb_222222")], inputs: vec![] },
+        ]
+    }
 
     fn traces() -> Vec<Trace> {
         let page = Exchange {
@@ -388,4 +440,46 @@ mod tests {
 
     #[allow(dead_code)]
     fn loc_is_public(_: Loc) {}
+
+    /// Target-first: a target whose fields are all minted answers without
+    /// walking the chain; a target that derives from an earlier step falls
+    /// back to the full chain (its minted-only attempt fails fast).
+    #[test]
+    fn target_first_wins_when_minted_and_falls_back_when_derived() {
+        // Win: the target's fields are minted, so a target-only graph answers
+        // straight from the jar.
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let mut client = RouteClient::new(g.clone());
+        client.jar.insert("x-token".into(), "tok_jar_999999".into());
+        let mut target_only = g.clone();
+        let target = target_only.steps.pop().unwrap();
+        target_only.steps = vec![target];
+        // The jar serves the minted token, so the request goes out — a
+        // network error (shop.example does not resolve), not a missing-source
+        // one: the fast path realized every field without the chain.
+        match client.run_with(&target_only, &HashMap::new()) {
+            Err(ReplayError::SourceMissing { .. }) => panic!("jar should have served the minted token"),
+            Err(ReplayError::Unconfirmed { .. }) => panic!("no unconfirmed fields in this graph"),
+            other => assert!(other.is_err(), "shop.example must not resolve: {other:?}"),
+        }
+
+        // Fallback: the token derives from the page's Set-Cookie, so the
+        // target alone fails fast and the full chain answers.
+        let cg = build(&chain_traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        assert!(cg.steps.len() >= 2, "chain fixture should be multi-step");
+        let mut chain_client = RouteClient::new(cg.clone());
+        let mut target_only_chain = cg.clone();
+        let target = target_only_chain.steps.pop().unwrap();
+        target_only_chain.steps = vec![target];
+        assert!(
+            chain_client.run_with(&target_only_chain, &HashMap::new()).is_err(),
+            "target-only must fail when the token derives from an earlier step"
+        );
+        // The full chain also gets past field realization (network error,
+        // not a source error).
+        match chain_client.run_with(&cg, &HashMap::new()) {
+            Err(ReplayError::SourceMissing { .. }) => panic!("full chain must realize every field"),
+            other => assert!(other.is_err(), "shop.example must not resolve: {other:?}"),
+        }
+    }
 }
