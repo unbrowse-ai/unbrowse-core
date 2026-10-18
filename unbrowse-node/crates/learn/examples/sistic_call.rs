@@ -90,6 +90,11 @@ fn main() {
         }
     }
 
+    for (n, step) in g.steps.iter().enumerate().take(10) {
+        println!("  step {} [{}] {} {} (recorded {})", n, step.exchange, step.method, step.url.chars().take(60).collect::<String>(), step.status);
+    }
+    let login = g.steps.iter().position(|s| s.url.contains("/login"));
+    println!("  guest-login step in chain: {:?}", login);
     // Dangling origins: a Derived field whose source exchange is not itself a
     // step means the chain can never satisfy it.
     {
@@ -122,6 +127,7 @@ fn main() {
     }
 
     let mut client = RouteClient::new(g)
+        .with_chrome_transport()
         .with_session_store("/tmp/unbrowse-jar")
         .with_browser("~/unbrowse/unbrowse-browser/cli/target/debug/agent-browser")
         .with_root("https://ticketing.sistic.com.sg/sistic/booking/ke0327", "POST", "confirmorder");
