@@ -31,6 +31,8 @@ pub struct RouteClient {
     browser: Option<BrowserMint>,
     /// Loaded minted values, by name (cookie or header).
     jar: HashMap<String, String>,
+    /// Chrome-shaped transport for the plain side of every call.
+    chrome: bool,
     /// The page where the flow starts. When a call fails because the site has
     /// drifted, the browser walks this root again, the chain is recomputed
     /// from the fresh sighting, and the call is retried: a route works across
@@ -43,7 +45,7 @@ pub struct RouteClient {
 
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
-        Self { graph, store: None, browser: None, jar: HashMap::new(), root: None, target: None }
+        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None }
     }
 
     /// Teaches the client where the flow starts: on a failed call, the browser
@@ -57,6 +59,14 @@ impl RouteClient {
 
     /// Persists minted session values under `dir`, one JSON file per host, loaded
     /// before each call and saved after it: a minted session carries across calls.
+    /// Chrome-shaped transport: the wire speaks as a browser does while the
+    /// client stays itself. For walls that judge the transport before any
+    /// challenge runs.
+    pub fn with_chrome_transport(mut self) -> Self {
+        self.chrome = true;
+        self
+    }
+
     pub fn with_session_store(mut self, dir: impl Into<PathBuf>) -> Self {
         self.store = Some(dir.into());
         self.load_jar();
@@ -213,8 +223,13 @@ impl RouteClient {
                 session_steps.insert(step.exchange, serves);
             }
         }
+        let transport: Box<dyn Fetch> = if self.chrome {
+            Box::new(crate::http::ChromeFetch::new()?)
+        } else {
+            Box::new(HttpFetch::new()?)
+        };
         let mut runner = Runner {
-            http: HttpFetch::new()?,
+            transport,
             browser: self.browser.take(),
             jar: std::mem::take(&mut self.jar),
             session_steps,
@@ -244,7 +259,7 @@ impl RouteClient {
 /// the browser and its answer cached; minted values come from the jar, which the
 /// browser refreshes.
 struct Runner {
-    http: HttpFetch,
+    transport: Box<dyn Fetch>,
     browser: Option<BrowserMint>,
     jar: HashMap<String, String>,
     /// Steps that only carry session values, by exchange, with the names they
@@ -292,7 +307,7 @@ impl Fetch for Runner {
                 resource_type: Some("XHR".into()),
             });
         }
-        let plain = self.http.fetch(req)?;
+        let plain = self.transport.fetch(req)?;
         if plain.status != 403 {
             if plain.status >= 400 {
                 eprintln!("   [debug] step {} {} -> {} body: {}",
