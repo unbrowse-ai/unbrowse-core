@@ -989,6 +989,30 @@ fn remove_dashboard_sidecars() {
     let _ = fs::remove_file(get_dashboard_config_path());
 }
 
+
+/// The daemon's stderr sink: `~/.agent-browser/logs/daemon-<date>.log`,
+/// created on demand. Panics from a daemon that dies without cleanup land here
+/// so the crash cause is triageable after the fact.
+fn daemon_stderr_log() -> std::fs::File {
+    use std::io::Write;
+    let dir = dirs::home_dir()
+        .map(|h| h.join(".agent-browser").join("logs"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let date = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0);
+    let path = dir.join(format!("daemon-{date}.log"));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|_| std::fs::File::create(std::env::temp_dir().join("agent-browser-daemon.log")).expect("a stderr sink"));
+    let _ = writeln!(file, "--- daemon spawn {} ---", std::process::id());
+    file
+}
+
 fn write_dashboard_config(config: &DashboardConfig) -> std::io::Result<()> {
     let contents = serde_json::to_vec(config).map_err(std::io::Error::other)?;
     let path = get_dashboard_config_path();
@@ -1167,7 +1191,10 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
     match cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        // A daemon crash is survivable (the runtime Chrome reattaches), but its
+        // cause is only triageable if the panic was kept: stderr goes to a
+        // rotating log instead of the void.
+        .stderr(std::process::Stdio::from(daemon_stderr_log()))
         .spawn()
     {
         Ok(mut child) => {
