@@ -111,8 +111,8 @@ impl TypesafeJudge {
     pub fn new(api_key: &str) -> Self {
         Self {
             api_base: std::env::var("TYPESAFE_API_BASE")
-                .unwrap_or_else(|_| "https://api.typesafe.ai".into()),
-            model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "jev-1.13".into()),
+                .unwrap_or_else(|_| "https://gateway.codegraff.com".into()),
+            model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "clef".into()),
             api_key: Some(api_key.to_string()),
             client: reqwest::blocking::Client::new(),
             probability_bar: 0.7,
@@ -125,100 +125,253 @@ impl TypesafeJudge {
 struct SystemOneRequest {
     model: String,
     state: serde_json::Value,
-    questions: Vec<serde_json::Value>,
+    questions: serde_json::Value,
 }
 
 #[derive(Deserialize)]
 struct SystemOneResult {
-    answers: Vec<AnswerJson>,
+    answers: HashMap<String, AnswerJson>,
 }
 
 #[derive(Deserialize)]
 struct AnswerJson {
     #[serde(rename = "type")]
     kind: String,
-    selected: Option<serde_json::Value>,
-    probability: Option<f32>,
-    probability_by_option: Option<HashMap<String, f32>>,
-    confidence: Option<f32>,
+    choice: Option<String>,
+    probabilities: Option<HashMap<String, serde_json::Value>>,
+    confidence: Option<f64>,
+    noul: Option<f64>,
+}
+
+impl TypesafeJudge {
+    /// A goal request among many candidates: probabilities spread thin over a
+    /// wide Choice, so confidence reads low even when the pick is right. The
+    /// two-stage pattern (skill-suggestion cookbook): one Noul fan-out asks
+    /// each candidate "is this plausibly the goal?", the top eight go to a
+    /// tight Choice whose confidence means something.
+    fn ask_goal_two_stage(&self, goal: &str, candidates: &[ExchangeRow]) -> Option<Answer> {
+        // The gateway refuses very wide fan-outs (a 130+ question request
+        // 503s while 50 answers fine), so the noul stage runs in chunks of
+        // fifty and the scores merge: three requests cover a full capture.
+        let mut scored: Vec<(usize, f64)> = Vec::new();
+        for chunk in candidates.chunks(50) {
+            let state = serde_json::json!({ "exchanges": chunk, "goal": goal });
+            let mut qmap = serde_json::Map::new();
+            for c in chunk {
+                qmap.insert(
+                    format!("p{}", c.index),
+                    serde_json::json!({
+                        "type": "noul",
+                        "instructions": format!("Could exchange #{} {} {} on {} be the goal request for: {}?", c.index, c.method, c.path, c.host, goal),
+                    }),
+                );
+            }
+            let req = SystemOneRequest {
+                model: self.model.clone(),
+                state,
+                questions: serde_json::Value::Object(qmap),
+            };
+            let mut builder = self
+                .client
+                .post(format!("{}/v1/systemone", self.api_base))
+                .json(&req);
+            if let Some(key) = &self.api_key {
+                builder = builder.bearer_auth(key);
+            }
+            let res: SystemOneResult = builder.send().ok()?.json().ok()?;
+            for (id, a) in res.answers {
+                if let Some(idx) = id.trim_start_matches('p').parse::<usize>().ok() {
+                    scored.push((idx, a.noul.unwrap_or(0.0)));
+                }
+            }
+        }
+        // Rank by p(yes), keep the top eight for the re-check.
+        scored.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let shortlist: Vec<&ExchangeRow> = scored
+            .iter()
+            .take(8)
+            .filter_map(|(idx, _)| candidates.iter().find(|c| c.index == *idx))
+            .collect();
+        if shortlist.is_empty() {
+            return None;
+        }
+        let criteria: serde_json::Map<String, serde_json::Value> = shortlist
+            .iter()
+            .map(|c| {
+                (
+                    c.index.to_string(),
+                    serde_json::json!(format!("#{} {} {} on {} answers with {}", c.index, c.method, c.path, c.host, c.answers.join(", "))),
+                )
+            })
+            .collect();
+        let req = SystemOneRequest {
+            model: self.model.clone(),
+            state: serde_json::json!({ "exchanges": shortlist, "goal": goal }),
+            questions: serde_json::Value::Object(serde_json::Map::from_iter([(
+                "goal".to_string(),
+                serde_json::json!({
+                    "type": "choice",
+                    "instructions": format!("Which exchange is the goal request for: {goal}?"),
+                    "criteria": criteria,
+                }),
+            )])),
+        };
+        let mut builder = self
+            .client
+            .post(format!("{}/v1/systemone", self.api_base))
+            .json(&req);
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+        let res: SystemOneResult = builder.send().ok()?.json().ok()?;
+        let a = res.answers.get("goal")?;
+        let picked = a.choice.as_ref()?;
+        let picked_idx = picked.parse::<usize>().ok()?;
+        // Duplicate sightings of the same route split the Choice's probability
+        // mass (the same endpoint walked three times scores 0.34+0.29+0.16).
+        // What "trusted" means is the mass on the picked route: sum every
+        // shortlist entry that shares its method and path.
+        let picked_route = shortlist
+            .iter()
+            .find(|c| c.index == picked_idx)
+            .map(|c| (c.method.clone(), c.path.clone()));
+        // The Choice's per-run probabilities jitter (the same route scored
+        // 0.73 one run, 0.48 the next); the fan-out's per-exchange nouls are
+        // the stable signal (the goal route's sightings score 0.8-0.95 every
+        // run). Trust rides on the fan-out: the picked route's mean noul is
+        // the probability, and its margin over the best other route's mean is
+        // the confidence. The Choice's own answer stays as the argmax pick.
+        let fanout: std::collections::HashMap<usize, f64> = scored.iter().cloned().collect();
+        let route_mean = |route: &(String, String)| -> f64 {
+            let hits: Vec<f64> = shortlist
+                .iter()
+                .filter(|c| &(c.method.clone(), c.path.clone()) == route)
+                .filter_map(|c| fanout.get(&c.index).copied())
+                .collect();
+            if hits.is_empty() { 0.0 } else { hits.iter().sum::<f64>() / hits.len() as f64 }
+        };
+        let picked_mean = picked_route.as_ref().map(|r| route_mean(r)).unwrap_or(0.0) as f32;
+        let best_other = shortlist
+            .iter()
+            .map(|c| (c.method.clone(), c.path.clone()))
+            .filter(|r| picked_route.as_ref() != Some(r))
+            .map(|r| route_mean(&r))
+            .fold(0.0_f64, f64::max) as f32;
+        Some(Answer {
+            picked: Some(picked_idx),
+            yes: None,
+            probability: picked_mean,
+            confidence: picked_mean - best_other,
+        })
+    }
 }
 
 impl Judge for TypesafeJudge {
     fn ask(&self, judgment: Judgment<'_>) -> Option<Answer> {
+        // The Codegraff System One dialect: questions are a map keyed by id,
+        // each {type, instructions, criteria}; the answer's `choice` names the
+        // criteria key and `probabilities` carries one per option.
+        if let Judgment::GoalRequest { goal, candidates } = &judgment {
+            if candidates.len() > 12 {
+                return self.ask_goal_two_stage(goal, candidates);
+            }
+        }
         let (state, questions) = match judgment {
             Judgment::GoalRequest { goal, candidates } => {
                 let state = serde_json::json!({ "exchanges": candidates });
-                let opts: Vec<String> =
-                    candidates.iter().map(|c| format!("#{} {} {}", c.index, c.method, c.path)).collect();
+                let criteria: serde_json::Map<String, serde_json::Value> = candidates
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.index.to_string(),
+                            serde_json::json!(format!("#{} {} {} answers with {}", c.index, c.method, c.path, c.answers.join(", "))),
+                        )
+                    })
+                    .collect();
                 (
                     state,
-                    vec![serde_json::json!({
+                    vec![("goal".to_string(), serde_json::json!({
                         "type": "choice",
-                        "id": "goal",
-                        "question": format!("Which exchange is the goal request for: {goal}?"),
-                        "options": opts,
-                    })],
+                        "instructions": format!("Which exchange is the goal request for: {goal}?"),
+                        "criteria": criteria,
+                    }))],
                 )
             }
             Judgment::Relevant { rows } => {
                 let state = serde_json::json!({ "exchanges": rows });
-                let qs: Vec<serde_json::Value> = rows
+                let qs: Vec<(String, serde_json::Value)> = rows
                     .iter()
                     .map(|r| {
-                        serde_json::json!({
-                            "type": "noul",
-                            "id": format!("rel-{}", r.index),
-                            "question": format!("Is exchange #{} {} {} part of the website's own route (not analytics, telemetry, consent, or an asset)?", r.index, r.method, r.path),
-                        })
+                        (
+                            format!("rel-{}", r.index),
+                            serde_json::json!({
+                                "type": "noul",
+                                "instructions": format!("Is exchange #{} {} {} part of the website's own route (not analytics, telemetry, consent, or an asset)?", r.index, r.method, r.path),
+                            }),
+                        )
                     })
                     .collect();
                 (state, qs)
             }
             Judgment::Origin { value, candidates } => (
                 serde_json::json!({ "value": value, "candidates": candidates }),
-                vec![serde_json::json!({
+                vec![("origin".to_string(), serde_json::json!({
                     "type": "choice",
-                    "id": "origin",
-                    "question": "Which candidate response really produced this value?",
-                    "options": candidates,
-                })],
+                    "instructions": "Which candidate response really produced this value?",
+                    "criteria": candidates.iter().enumerate().map(|(i, c)| (i.to_string(), serde_json::json!(c))).collect::<serde_json::Map<String, serde_json::Value>>(),
+                }))],
             ),
             Judgment::RealContent { status, body_head } => (
                 serde_json::json!({ "status": status, "body_head": body_head }),
-                vec![serde_json::json!({
+                vec![("real".to_string(), serde_json::json!({
                     "type": "noul",
-                    "id": "real",
-                    "question": "Is this the site's real answer for the request (not a block, captcha, or error page)?",
-                })],
+                    "instructions": "Is this the site's real answer for the request (not a block, captcha, or error page)?",
+                }))],
             ),
         };
+        let mut qmap = serde_json::Map::new();
+        for (id, q) in questions {
+            qmap.insert(id, q);
+        }
         let req = SystemOneRequest {
             model: self.model.clone(),
             state,
-            questions,
+            questions: serde_json::Value::Object(qmap),
         };
         let mut builder = self
             .client
-            .post(format!("{}/v1/evaluate", self.api_base))
+            .post(format!("{}/v1/systemone", self.api_base))
             .json(&req);
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
         let res: SystemOneResult = builder.send().ok()?.json().ok()?;
-        let a = res.answers.first()?;
-        Some(Answer {
-            picked: match (&a.selected, &a.probability_by_option) {
-                (Some(sel), _) => sel.as_u64().map(|u| u as usize),
-                (None, Some(by_option)) => by_option
-                    .iter()
-                    .max_by(|x, y| x.1.total_cmp(y.1))
-                    .and_then(|(k, _)| k.parse::<usize>().ok()),
-                _ => None,
-            },
-            yes: if a.kind == "noul" { Some(a.probability.unwrap_or(0.0) > 0.5) } else { None },
-            probability: a.probability.unwrap_or_else(|| a.confidence.unwrap_or(0.0)),
-            confidence: a.confidence.unwrap_or(0.0),
-        })
+        let (kind, a) = match judgment {
+            Judgment::GoalRequest { .. } | Judgment::Origin { .. } => ("choice", res.answers.get("goal").or_else(|| res.answers.get("origin"))?),
+            _ => ("noul", res.answers.values().next()?),
+        };
+        if kind == "choice" {
+            let picked = a.choice.as_ref()?;
+            let probability = a
+                .probabilities
+                .as_ref()
+                .and_then(|p| p.get(picked).and_then(|v| v.as_f64()))
+                .unwrap_or(0.0) as f32;
+            Some(Answer {
+                picked: picked.parse::<usize>().ok(),
+                yes: None,
+                probability,
+                confidence: a.confidence.unwrap_or(0.0) as f32,
+            })
+        } else {
+            let p_yes = a.noul.unwrap_or(0.0) as f32;
+            Some(Answer {
+                picked: None,
+                yes: Some(p_yes > 0.5),
+                probability: p_yes,
+                confidence: (p_yes - 0.5).abs() * 2.0,
+            })
+        }
     }
 }
 
