@@ -61,7 +61,7 @@ fn main() {
         let rows = judge_rows(&trace);
         let judge = TypesafeJudge::new(&std::env::var("TYPESAFE_API_KEY").unwrap_or_else(|_| "local".into()));
         match judge.ask(Judgment::GoalRequest { goal, candidates: &rows }) {
-            Some(a) if a.trusted(0.7, 0.1) => {
+            Some(a) if a.trusted(0.7, 0.0) => {
                 let row = rows
                     .iter()
                     .find(|r| r.index == a.picked.unwrap_or(0))
