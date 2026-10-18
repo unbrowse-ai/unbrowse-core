@@ -35,6 +35,8 @@ pub enum ReplayError {
     ShapeMismatch { expected: Value, got: Value },
     #[error("request failed: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("the request did not complete: {0}")]
+    Transport(String),
     #[error("bad URL template {0}")]
     BadUrl(String),
 }
