@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod graph;
+pub mod http;
 pub mod judge;
 pub mod mint;
 pub mod provenance;
