@@ -201,6 +201,37 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             Ok(Ok(msg)) => {
                 if let Some(log) = log.as_mut() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                        // Responses too: the route DAG is built from the whole
+                        // walk — requests and what they answered — not just the
+                        // requests. A trace without responses cannot be learned.
+                        if v.get("method").and_then(|m| m.as_str()) == Some("Network.responseReceived") {
+                            let resp = v.pointer("/params/response").cloned().unwrap_or_default();
+                            let request_id = v
+                                .pointer("/params/requestId")
+                                .and_then(|r| r.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            // The body, while Chrome still holds it.
+                            let body = client
+                                .send_command(
+                                    "Network.getResponseBody",
+                                    Some(serde_json::json!({ "requestId": request_id })),
+                                    Some(&session_id),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|b| b.get("body").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                                .unwrap_or_default();
+                            log.write(serde_json::json!({
+                                "type": "response",
+                                "t": now_secs(),
+                                "url": resp.get("url").cloned().unwrap_or_default(),
+                                "status": resp.get("status").cloned().unwrap_or_default(),
+                                "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
+                                "headers": resp.get("headers").cloned().unwrap_or_default(),
+                                "body": body.chars().take(200_000).collect::<String>(),
+                            }));
+                        }
                         if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
                             let req = v.pointer("/params/request").cloned().unwrap_or_default();
                             let headers: serde_json::Map<String, serde_json::Value> = req
