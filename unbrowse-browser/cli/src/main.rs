@@ -1,4 +1,4 @@
-mod ca_bundle;
+use agent_browser_core::ca_bundle;
 mod chat;
 mod color;
 mod commands;
@@ -13,7 +13,8 @@ mod plugins;
 mod read;
 mod skills;
 #[cfg(test)]
-mod test_utils;
+#[cfg(test)]
+use agent_browser_core::test_utils;
 mod tls;
 mod unbrowse_policy;
 mod upgrade;

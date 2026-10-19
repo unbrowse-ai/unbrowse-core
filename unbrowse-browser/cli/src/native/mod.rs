@@ -9,7 +9,8 @@ pub mod browser;
 #[allow(dead_code)]
 pub mod capture;
 #[allow(dead_code)]
-pub mod cdp;
+// The CDP engine lives in agent-browser-core: one implementation, two consumers.
+pub use agent_browser_core::cdp;
 #[allow(dead_code)]
 pub mod cookies;
 #[allow(dead_code)]
