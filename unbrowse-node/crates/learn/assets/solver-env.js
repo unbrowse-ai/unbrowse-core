@@ -67,7 +67,7 @@ const nav = {
   getGamepads: () => [],
   connection: { effectiveType: '4g', rtt: 50, downlink: 10, saveData: false },
 };
-defGlobal('navigator', nav);
+defGlobal('navigator', track(nav, 'navigator'));
 
 const storage = (() => {
   const m = new Map();
@@ -84,32 +84,142 @@ defGlobal('localStorage', storage);
 defGlobal('sessionStorage', storage);
 
 const doc = {
+  readyState: 'complete',
+  currentScript: null,
+  head: { appendChild: (c) => c, removeChild: () => {}, insertBefore: (c) => c, setAttribute: () => {}, firstChild: null },
+  body: { appendChild: (c) => c, removeChild: () => {}, insertBefore: (c) => c, setAttribute: () => {}, firstChild: null, style: {} },
+  compatMode: 'CSS1Compat',
+  title: '',
+  domain: 'queue.sistic.com.sg',
+  hasFocus: () => true,
+  elementFromPoint: () => null,
+  addEventListener: () => {},
+  removeEventListener: () => {},
   cookie: '',
   referrer: 'https://queue.sistic.com.sg/',
   visibilityState: 'visible',
   hidden: false,
-  documentElement: { style: {} },
+  documentElement: { style: {}, appendChild: (c) => c, removeChild: () => {}, setAttribute: () => {}, getAttribute: () => null, insertBefore: (c) => c, firstChild: null, childNodes: [] },
   createElement: (tag) => makeElement(String(tag)),
   createElementNS: (_ns, tag) => makeElement(String(tag)),
-  querySelector: () => null,
-  querySelectorAll: () => [],
+  querySelector: () => makeElement('div'),
+  querySelectorAll: () => [makeElement('div')],
   addEventListener: () => {},
   removeEventListener: () => {},
 };
+const probeLog = [];
+defGlobal('__probes', probeLog);
+function track(obj, label) {
+  return new Proxy(obj, {
+    get(t, k, r) {
+      const v = Reflect.get(t, k, r);
+      if (v === undefined && typeof k === 'string') {
+        probeLog.push(label + '.' + k);
+        return (...a) => track({ __noop: true }, label + '.' + k + '()');
+      }
+      return v;
+    },
+    apply(t, thisArg, args) {
+      return Reflect.apply(t, thisArg, args);
+    },
+  });
+}
 function makeElement(tag) {
-  return {
-    tagName: tag.toUpperCase(),
+  // contentWindow/contentDocument must be inherited accessors (a real
+  // browser's are on the prototype); the integrity check is
+  // getOwnPropertyDescriptor(...) === undefined.
+  const proto = {
     style: {},
     setAttribute() {},
     getAttribute: () => null,
     appendChild: (c) => c,
+    removeChild: () => {},
     remove: () => {},
+    insertBefore: (c) => c,
     addEventListener: () => {},
-    getContext: () => fakeContext(tag),
-    toDataURL: () => 'data:image/png;base64,OURSTABLECANVAS',
+    removeEventListener: () => {},
     getBoundingClientRect: () => ({ x: 0, y: 0, width: 1, height: 1, top: 0, left: 0 }),
+    firstChild: null,
+    childNodes: [],
+    querySelector: () => makeElement('div'),
+    querySelectorAll: () => [],
+    firstElementChild: null,
+    children: [],
+    classList: { add: () => {}, remove: () => {}, contains: () => false, toggle: () => false },
+    className: '',
+    id: '',
+    dataset: {},
+    value: '',
+    checked: false,
+    focus: () => {},
+    blur: () => {},
+    click: () => {},
+    matches: () => false,
+    closest: () => null,
+    contains: () => false,
+    cloneNode: () => makeElement('div'),
+    sandbox: { add: () => {}, contains: () => false },
   };
+  if (tag === 'iframe') {
+    Object.defineProperty(proto, 'contentWindow', {
+      get() { return this.__win; },
+      configurable: true,
+    });
+    Object.defineProperty(proto, 'contentDocument', {
+      get() { return this.__doc; },
+      configurable: true,
+    });
+  }
+  const el = Object.create(proto);
+  el.tagName = tag.toUpperCase();
+  if (tag === 'iframe') {
+    const win = { location: { href: 'about:blank' }, navigator: nav, top: null, parent: null };
+    // The frame's realm: the code does `new frame.<Ctor>` and cross-realm
+    // identity checks, so the frame window exposes the standard constructors.
+    for (const k of [
+      'Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'Symbol',
+      'Promise', 'Map', 'Set', 'WeakMap', 'WeakSet', 'JSON', 'Math', 'Date',
+      'Reflect', 'Proxy', 'Error', 'TypeError', 'RangeError', 'RegExp',
+      'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Int8Array', 'Uint8Array',
+      'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+      'Float32Array', 'Float64Array', 'BigInt', 'TextEncoder', 'TextDecoder',
+      'URL', 'URLSearchParams', 'Headers', 'Request', 'Response', 'Blob',
+      'FileReader', 'FormData', 'AbortController', 'Event', 'EventTarget',
+      'MessageChannel', 'MessagePort', 'structuredClone', 'atob', 'btoa',
+    ]) {
+      if (globalThis[k] !== undefined) win[k] = globalThis[k];
+    }
+    win.setTimeout = setTimeout;
+    win.clearTimeout = clearTimeout;
+    win.performance = globalThis.performance;
+    win.crypto = cryptoShim;
+    win.console = console;
+    win.fetch = globalThis.fetch;
+    win.XMLHttpRequest = FakeXHR;
+    win.Worker = globalThis.Worker;
+    const idoc = Object.create(doc);
+    idoc.defaultView = win;
+    win.document = idoc;
+    win.frameElement = el;
+    win.top = win;
+    win.parent = win;
+    el.__win = win;
+    el.__doc = idoc;
+    el.srcdoc = '';
+  }
+  el.getContext = () => track(fakeContext(tag), 'ctx');
+  el.toDataURL = () => 'data:image/png;base64,OURSTABLECANVAS';
+  const wrapped = track(el, 'el.' + tag);
+  if (tag === 'iframe') {
+    // The integrity check compares identity through the references: link the
+    // window's frameElement to the same object the caller holds.
+    el.__win.frameElement = wrapped;
+    el.__win.document = el.__doc;
+    el.__doc.defaultView = el.__win;
+  }
+  return wrapped;
 }
+
 function fakeContext(tag) {
   if (tag === 'canvas') {
     return {
@@ -120,7 +230,7 @@ function fakeContext(tag) {
   }
   return { fillStyle: '', fillRect: () => {}, readPixels: () => {}, getParameter: (p) => (p === 0x9245 ? 'Google Inc. (Apple)' : p === 0x9246 ? 'ANGLE (Apple, ANGLE Metal Renderer: Apple M5, Unspecified Version)' : 'stable'), getExtension: () => ({}) };
 }
-defGlobal('document', doc);
+defGlobal('document', track(doc, 'document'));
 
 // --- WebRTC: the SDP the live frame held.
 defGlobal('RTCPeerConnection', function () {
@@ -135,13 +245,17 @@ defGlobal('RTCPeerConnection', function () {
 
 // --- timing/crypto, stable per identity.
 const t0 = Date.now();
-defGlobal('performance', {
+defGlobal('performance', track({
   now: () => Date.now() - t0,
   timeOrigin: t0,
+  getEntries: () => [],
   getEntriesByType: () => [],
   getEntriesByName: () => [],
+  markResourceTiming: () => {},
+  clearResourceTimings: () => {},
+  setResourceTimingBufferSize: () => {},
   mark: () => {}, measure: () => {}, clearMarks: () => {},
-});
+}, 'performance'));
 defGlobal('PerformanceObserver', class { observe() {} disconnect() {} });
 const cryptoShim = globalThis.crypto || {
   getRandomValues: (a) => { for (let i = 0; i < a.length; i++) a[i] = (i * 1103515245 + 12345) & 0xff; return a; },
@@ -167,8 +281,8 @@ defGlobal('MutationObserver', class { observe() {} disconnect() {} takeRecords()
 defGlobal('IntersectionObserver', class { observe() {} unobserve() {} disconnect() {} });
 defGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 defGlobal('location', new URL('https://queue.sistic.com.sg/?c=sistic&e=sisticsafetynet2'));
-defGlobal('history', { pushState: () => {}, replaceState: () => {}, back: () => {} });
-defGlobal('screen', { width: 2400, height: 1374, availWidth: 2400, availHeight: 1332, colorDepth: 30, pixelDepth: 30, orientation: { type: 'landscape-primary', angle: 0 } });
+defGlobal('history', track({ pushState: () => {}, replaceState: () => {}, back: () => {} }, 'history'));
+defGlobal('screen', track({ width: 2400, height: 1374, availWidth: 2400, availHeight: 1332, colorDepth: 30, pixelDepth: 30, orientation: { type: 'landscape-primary', angle: 0 } }, 'screen'));
 defGlobal('innerWidth', 1200);
 defGlobal('innerHeight', 687);
 defGlobal('outerWidth', 1200);
