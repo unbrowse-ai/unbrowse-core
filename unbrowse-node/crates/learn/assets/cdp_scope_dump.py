@@ -59,6 +59,35 @@ frames = paused.get("callFrames", [])[:4]
 print("paused at:", frames[0].get("functionName"), frames[0].get("location"), flush=True)
 for fi, f in enumerate(frames):
     print(f"--- frame {fi}: {f.get('functionName')} @ {f.get('location',{}).get('lineNumber')}:{f.get('location',{}).get('columnNumber')}")
+    # The sender's own arguments: the payload handed to it.
+    try:
+        r = send("Debugger.evaluateOnCallFrame", {
+            "callFrameId": f["callFrameId"],
+            "expression": "(function(){try{return JSON.stringify(Array.from(arguments||[]).map(function(a){return typeof a==='string'?a.slice(0,400):(a&&a.constructor?a.constructor.name:typeof a)}))}catch(e){return 'err '+e}})()",
+            "returnByValue": True,
+        })
+        v = r.get("result", {}).get("value")
+        if v:
+            print(f"    ARGS: {str(v)[:500]}")
+    except Exception:
+        pass
+
+    # Long strings anywhere in scope: the payload before it is encoded.
+    for scope in f.get("scopeChain", []):
+        obj = scope.get("object", {})
+        oid = obj.get("objectId")
+        if not oid:
+            continue
+        props = send("Runtime.getProperties", {"objectId": oid, "ownProperties": True})
+        for pr in props.get("result", []):
+            if not pr.get("enumerable"):
+                continue
+            v = pr.get("value", {})
+            if v.get("type") == "string":
+                val = v.get("value") or ""
+                if len(val) > 80:
+                    print(f"    LONG {pr.get('name')} len={len(val)}: {val[:180]!r}")
+
     # Object-typed scope values: the payload under construction, field by field.
     for scope in f.get("scopeChain", []):
         obj = scope.get("object", {})
