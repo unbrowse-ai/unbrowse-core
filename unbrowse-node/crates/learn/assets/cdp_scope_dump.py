@@ -36,7 +36,7 @@ send("Runtime.enable")
 bp = send("Debugger.setBreakpointByUrl", {
     "lineNumber": 1,
     "urlRegex": ".*orchestrate/chl_page.*",
-    "columnNumber": 166424,
+    "columnNumber": 1,
 })
 print("breakpoint:", bp, flush=True)
 send("Page.enable")
@@ -181,7 +181,7 @@ for fi, f in enumerate(frames):
                 n = int(desc.split("(")[1].rstrip(")"))
             except Exception:
                 continue
-            if n < 20 or n > 6000:
+            if n > 6000:
                 continue
             # Dump the whole table: these are the build's vocabulary.
             inner = send("Runtime.getProperties", {"objectId": v["objectId"], "ownProperties": True, "generatePreview": True})
@@ -193,6 +193,9 @@ for fi, f in enumerate(frames):
                 iv = ip.get("value", {})
                 if iv.get("type") == "string":
                     elems[int(nm)] = iv.get("value")
+            if elems and n < 20:
+                shown = "; ".join(f"{i}:{str(t)[:70]!r}" for i, t in sorted(elems.items())[:12])
+                print(f"    SMALL {pr.get('name')} len={n}: {shown}")
             if elems:
                 out = f"/tmp/table_{pr.get('name')}_{n}.json"
                 with open(out, "w") as fh:
@@ -216,7 +219,7 @@ hook = r"""(function(){
   // The pre-encode seam: a $-join or a $-concat is the payload assembly.
   var origJoin = Array.prototype.join;
   Array.prototype.join = function(sep){
-    if (sep === '$' && this.length > 1) {
+    if ((sep === '$' || (this.length > 1 && String(this[0]).indexOf('$') >= 0)) && this.length > 1) {
       try { window.__joins = window.__joins || []; window.__joins.push(this.map(function(x){ return String(x).slice(0, 120); })); } catch (e) {}
     }
     return origJoin.apply(this, arguments);
