@@ -56,6 +56,8 @@ pub fn capture_path(dir: &Path, session: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    // mint() is exercised through the CLI paths; the unit surface is the
+    // session shape and the capture reader.
     use super::*;
 
     #[test]
@@ -84,4 +86,140 @@ mod tests {
         assert_eq!(lines[0]["type"], "exchange");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The mint's settings: where to walk and where the walk's log lands.
+#[derive(Clone, Debug, Default)]
+pub struct MintOptions {
+    /// The door to walk through.
+    pub url: String,
+    /// The session name whose capture log records the walk.
+    pub session: String,
+    /// Where the passive log goes; None: no capture.
+    pub capture_dir: Option<std::path::PathBuf>,
+    /// A persistent profile dir: it accumulates the site's cookies and
+    /// reputation, so later walks open easier.
+    pub profile: Option<String>,
+    /// Show the browser (front doors challenge headless far more readily).
+    pub headed: bool,
+    /// Extra Chrome arguments.
+    pub args: Vec<String>,
+    /// How long to let the walk settle before harvesting.
+    pub settle_ms: u64,
+}
+
+/// Mint a session: walk one URL in a real browser and hand back everything the
+/// walk issued — cookies and widget tokens — for plain HTTP to carry.
+///
+/// This is the whole browser dependency in one call: launch, navigate, wait,
+/// harvest. The caller never sees CDP.
+pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
+    use crate::cdp::chrome::{launch_chrome, LaunchOptions};
+    use crate::cdp::client::CdpClient;
+
+    let mut launch = LaunchOptions::default();
+    launch.headless = !opts.headed;
+    launch.profile = opts.profile.clone();
+    launch.args = opts.args.clone();
+
+    let mut chrome = launch_chrome(&launch)?;
+    let client = CdpClient::connect(&chrome.ws_url).await?;
+
+    // Find the page target and attach to it.
+    let targets = client
+        .send_command("Target.getTargets", Some(serde_json::json!({})), None)
+        .await?;
+    let page_id = targets
+        .pointer("/targetInfos")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|t| t.get("type").and_then(|x| x.as_str()) == Some("page"))
+                .and_then(|t| t.get("targetId").and_then(|x| x.as_str()).map(String::from))
+        })
+        .ok_or("no page target")?;
+    let attached = client
+        .send_command(
+            "Target.attachToTarget",
+            Some(serde_json::json!({ "targetId": page_id, "flatten": true })),
+            None,
+        )
+        .await?;
+    let session_id = attached
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .ok_or("no session")?
+        .to_string();
+
+    let _ = client
+        .send_command(
+            "Network.enable",
+            Some(serde_json::json!({})),
+            Some(&session_id),
+        )
+        .await;
+    client
+        .send_command(
+            "Page.enable",
+            Some(serde_json::json!({})),
+            Some(&session_id),
+        )
+        .await?;
+    client
+        .send_command(
+            "Page.navigate",
+            Some(serde_json::json!({ "url": opts.url })),
+            Some(&session_id),
+        )
+        .await?;
+
+    // The walk: let the page load, run its scripts, and settle.
+    tokio::time::sleep(std::time::Duration::from_millis(opts.settle_ms.max(3_000))).await;
+
+    // Harvest: the cookies the browser would send are the session.
+    let cookies = client
+        .send_command("Network.getAllCookies", Some(serde_json::json!({})), None)
+        .await
+        .map_err(|e| format!("cookies: {e}"))?;
+    let mut session = MintedSession::default();
+    if let Some(list) = cookies.pointer("/cookies").and_then(|v| v.as_array()) {
+        for c in list {
+            if let (Some(n), Some(v)) = (
+                c.get("name").and_then(|x| x.as_str()),
+                c.get("value").and_then(|x| x.as_str()),
+            ) {
+                session.cookies.insert(n.to_string(), v.to_string());
+            }
+        }
+    }
+
+    // The walk's own log, if the caller wants it.
+    if let Some(dir) = &opts.capture_dir {
+        let path = capture_path(dir, &opts.session);
+        for line in read_capture(&path) {
+            if line.get("type").and_then(|v| v.as_str()) == Some("exchange") {
+                if let Some(headers) = line
+                    .pointer("/entry/response/headers")
+                    .and_then(|v| v.as_array())
+                {
+                    for h in headers {
+                        if h.get("name").and_then(|v| v.as_str()) == Some("set-cookie") {
+                            if let Some(raw) = h.get("value").and_then(|v| v.as_str()) {
+                                if let Some((pair, _)) = raw.split_once(';') {
+                                    if let Some((n, v)) = pair.split_once('=') {
+                                        session
+                                            .cookies
+                                            .insert(n.trim().to_string(), v.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    chrome.kill();
+    Ok(session)
 }
