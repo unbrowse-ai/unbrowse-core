@@ -99,6 +99,22 @@ fn main() {
     }
     println!("== learned {} request headers from the walk", learned_headers.len());
 
+    // Gates from the walk: what the site actually calls.
+    if let Ok(raw) = std::fs::read_to_string(&capture) {
+        let mut gates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for line in raw.lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Some(u) = v.get("url").and_then(|u| u.as_str()) {
+                    if let Ok(parsed) = url::Url::parse(u) {
+                        if let Some(h) = parsed.host_str() {
+                            if unbrowse_learn::walk::is_gatekeeper(h) { gates.insert(h.to_string()); }
+                        }
+                    }
+                }
+            }
+        }
+        if !gates.is_empty() { println!("== gates from the walk: {}", gates.into_iter().collect::<Vec<_>>().join(", ")); }
+    }
     let mut chrome = ChromeFetch::new().unwrap().with_identity("unbrowse-node/0.1.0");
     let targets = if calls.is_empty() { vec![mint_url.clone()] } else { calls };
     for target in targets {
