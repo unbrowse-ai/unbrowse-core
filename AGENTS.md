@@ -1,0 +1,108 @@
+# AGENTS.md — the strategy and the pattern
+
+How this project turns a site someone browses into calls an agent can make
+without a browser. Written for agents working in this repository.
+
+## The shape of the thing
+
+One engine, three consumers:
+
+```
+agent-browser-core            the engine, as a library
+├── cdp/                      transport, Chrome launch, discovery, protocol types
+├── capture                   the passive JSON-lines log of a walk
+├── session                   MintedSession and mint(): the walk as one call
+├── connection, paths, CA     timeouts, browser cache, TLS roots
+
+cli/                          thin front end over the engine
+unbrowse-learn/ (the node)    links the engine; routes, replay, solver
+```
+
+The node never drives a daemon over a socket. That boundary was the bug
+family: stale daemons, environment captured at launch, sessions that survive
+their own relaunch, frame targets that miss their setup. Linking the engine
+removes the class rather than patching instances.
+
+## The pipeline
+
+```
+mint   -> walk   -> trace   -> route        -> call
+(browser          (requests   (the graph     (plain HTTP,
+ once, in         + responses  rooted at      Chrome-shaped
+ process)         + bodies)    the site)      transport)
+```
+
+1. **mint** — `agent_browser_core::session::mint()` launches Chrome, attaches,
+   navigates, settles, and returns a `MintedSession` (cookies plus widget
+   tokens). One call, no CLI, no daemon. A persistent profile per site makes
+   later mints cheaper.
+2. **walk** — the same call records every request and response (status,
+   headers, body) into the capture log. Subscribing before navigation matters:
+   the walk's first exchange is the page itself.
+3. **trace** — `walk_har()` pairs those lines into HAR 1.2; the node reads it
+   as a `Trace`.
+4. **route** — `build()` keeps the site's own calls, dropping front-door
+   probes and pages (their values classify as minted, supplied by the jar).
+   `build_full()` instead keeps the browser's whole sequence up to the goal —
+   the same calls in the same order — for sites whose door lives inside the
+   flow.
+5. **call** — `RouteClient` replays the route over a Chrome-shaped transport,
+   drawing session values from the jar.
+
+## The pattern, learned the hard way
+
+**The door checks three things, in order of how often they matter:**
+
+| Layer | What the site reads | What passes it |
+|---|---|---|
+| request shape | headers: `accept`, `accept-language`, `sec-fetch-*`, referer | send what a navigation sends, not what a script sends |
+| session | cookies: clearance, vendor tokens | the mint's jar, harvested from the browser's own jar |
+| handshake | TLS ClientHello (JA4), HTTP/2 settings, header casing | a browser-shaped transport, measured against the browser |
+
+The first is the cheapest and the one that bites most often: the same jar and
+the same transport draw an interstitial without a browser-shaped `accept`
+header, and pass with it.
+
+**Gates are named from the site's own traffic, never guessed.** The walk
+records the vendors' hosts (`px-cloud.net`, `awswaf`, `queue-it`, and kin);
+`walk::is_gatekeeper` recognises them; the route's goal is the site's own
+page, never a gate's frame.
+
+**Measure, do not infer.** Every claim in this repository came from an
+instrument, and each has a cheap verifier:
+
+- the client's fingerprint, read from the browser itself (load a TLS echo page
+  in the minting browser and compare JA4 strings character for character);
+- the door's identity, from the walk's own hosts and the challenge page's
+  parameters;
+- the route's correctness, by replaying it and reading the status.
+
+**The capture is the asset.** A walk is worth more than any heuristic: it is
+the site's own account of what it does, in order, with the values it issued.
+Learn from it; do not reconstruct it.
+
+## Operating rules
+
+- **One identity end to end.** The browser mints under the same user agent the
+  browserless client presents, so a clearance is bound to a name the stack
+  owns and can honestly carry.
+- **Session values are optional at call time.** A cookie the store lacks is
+  not sent, the way a browser omits what it does not hold; if the site needs
+  it, the call fails and the route is re-minted.
+- **Recorded statuses are expected statuses.** A step learned through a guest
+  probe that answered 401 is expected to answer 401 again; only an unexpected
+  status fails a call.
+- **Order by dependency, then by state.** Value dependencies first; among
+  steps that are ready, session-establishing steps (logins, registrations)
+  go before the calls whose answers assume that state.
+- **Pages are the browser's job; calls are the node's.** A route is the site's
+  API surface. The goal page is kept only when the goal is a page.
+
+## Anti-patterns
+
+- Driving a daemon when a library call will do.
+- Reading a fingerprint instead of measuring it.
+- Treating a gate as noise to skip rather than a step to satisfy.
+- Replaying one bare request at a page that expects a sequence.
+- Hard-coding a site's shape into the engine: site knowledge belongs in the
+  walk, the jar and the route, never in the transport.
