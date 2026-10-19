@@ -12,6 +12,7 @@ pub mod ca_bundle;
 pub mod capture;
 pub mod connection;
 pub mod paths;
+pub mod session;
 pub mod cdp;
 
 #[cfg(test)]

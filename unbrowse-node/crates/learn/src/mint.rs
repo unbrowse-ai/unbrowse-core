@@ -29,14 +29,10 @@ pub enum MintError {
 
 /// A minted session: the cookie values a site's front door issued, and the
 /// widget tokens the browser submitted while passing it (a Turnstile answer in
-/// a form field, for instance).
-#[derive(Clone, Debug, Default)]
-pub struct MintedSession {
-    pub cookies: HashMap<String, String>,
-    /// Widget tokens by their field name (`cf-turnstile-response`, …), taken
-    /// from the request bodies and queries the browser sent.
-    pub tokens: HashMap<String, String>,
-}
+/// a form field, for instance). The shape is shared with the engine
+/// (`agent-browser-core::session`) so the CLI, the node and the library agree
+/// on what a mint produces.
+pub use agent_browser_core::session::MintedSession;
 
 /// Field names a widget answers under. Grows as widgets are met.
 const WIDGET_FIELDS: &[&str] = &[
