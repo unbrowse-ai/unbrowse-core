@@ -415,9 +415,14 @@ pub fn walk_response(
         if body.is_empty() {
             continue;
         }
-        best = Some((status, mime, body));
-        if exact {
-            break;
+        // Several responses can share a URL (a redirect chain, a re-render);
+        // the largest is the page, not the stub.
+        let better = match &best {
+            Some((_, _, b)) => body.len() > b.len(),
+            None => true,
+        };
+        if better || exact && best.is_none() {
+            best = Some((status, mime, body));
         }
     }
     best

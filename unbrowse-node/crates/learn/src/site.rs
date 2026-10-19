@@ -1,0 +1,290 @@
+//! The harness-level bypass: one call, browserless first, the walk as the
+//! fallback.
+//!
+//! ```no_run
+//! let page = unbrowse_learn::site::Site::new().fetch("https://example.com/")?;
+//! println!("{} {} bytes from {:?}", page.status, page.body.len(), page.source);
+//! ```
+//!
+//! The order is the point, and it is the same for every site:
+//!
+//! 1. **walk** — a real browser opens the URL once, in process, and its
+//!    session and its own request headers are kept;
+//! 2. **browserless** — the URL is called over a Chrome-shaped transport with
+//!    those headers and that session;
+//! 3. **fallback** — if the door refuses, the walk's recorded response answers
+//!    (the browser already fetched it, so nothing more is spent);
+//! 4. **report** — if that was refused too, say so, and say why.
+//!
+//! No site-specific code lives here: the site's own walk supplies the shape,
+//! the session and the fallback.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::http::ChromeFetch;
+use crate::mint::{BrowserMint, Mint};
+use crate::replay::{Fetch, Request};
+
+/// Where a page's bytes came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The site answered the browserless call.
+    Browserless,
+    /// The site refused the call; the walk's recorded response answered.
+    Walk,
+}
+
+/// A page, however it had to be fetched.
+#[derive(Clone, Debug)]
+pub struct Page {
+    pub status: u16,
+    pub body: String,
+    pub source: Source,
+    /// Cookies the walk minted (0 when the site set none).
+    pub cookies: usize,
+    /// Gatekeeper hosts the walk saw on the way, if any.
+    pub gates: Vec<String>,
+}
+
+impl Page {
+    /// Did the site answer at all, by either route?
+    pub fn ok(&self) -> bool {
+        (200..400).contains(&self.status)
+    }
+}
+
+/// The harness's own client: a profile per site, a capture per walk.
+pub struct Site {
+    pub profile_root: PathBuf,
+    pub capture_root: PathBuf,
+    /// How long a walk lets the page settle before harvesting.
+    pub settle_ms: u64,
+}
+
+impl Default for Site {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Site {
+    pub fn new() -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            profile_root: home.join(".unbrowse/profiles"),
+            capture_root: std::env::temp_dir().join("unbrowse-captures"),
+            settle_ms: 6_000,
+        }
+    }
+
+    /// The headers a browser's navigation carries. A door reads this before it
+    /// reads anything else; the same session without it draws an interstitial.
+    pub fn browser_headers(host: &str, cookies: &str) -> Vec<(String, String)> {
+        let origin = format!("https://{host}");
+        vec![
+            ("accept".into(), "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8".into()),
+            ("accept-language".into(), "en-US,en;q=0.9".into()),
+            ("cookie".into(), cookies.into()),
+            ("referer".into(), format!("{origin}/")),
+            ("sec-fetch-dest".into(), "document".into()),
+            ("sec-fetch-mode".into(), "navigate".into()),
+            ("sec-fetch-site".into(), "same-origin".into()),
+            ("sec-fetch-user".into(), "?1".into()),
+            ("upgrade-insecure-requests".into(), "1".into()),
+        ]
+    }
+
+    /// The walk's own request headers for a host, as (name, value) pairs.
+    pub fn walked_headers(capture_dir: &Path, session: &str, host: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for v in agent_browser_core::session::read_capture(&agent_browser_core::session::capture_path(capture_dir, session)) {
+            if v.get("type").and_then(|t| t.as_str()) != Some("request") {
+                continue;
+            }
+            let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default();
+            if !url.contains(host) || v.get("method").and_then(|m| m.as_str()) != Some("GET") {
+                continue;
+            }
+            let Some(h) = v.get("headers").and_then(|h| h.as_object()) else { continue };
+            out = h
+                .iter()
+                .filter(|(k, _)| {
+                    let k = k.to_ascii_lowercase();
+                    !k.starts_with(':') && k != "cookie" && k != "content-length" && k != "host"
+                })
+                .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect();
+            break;
+        }
+        out
+    }
+
+    /// Merge the walk's headers over the browser-shaped defaults.
+    pub fn merged_headers(defaults: Vec<(String, String)>, walked: &[(String, String)]) -> Vec<(String, String)> {
+        let mut out = defaults;
+        for (k, v) in walked {
+            match out.iter_mut().find(|(dk, _)| dk.eq_ignore_ascii_case(k)) {
+                Some(slot) => slot.1 = v.clone(),
+                None => out.push((k.clone(), v.clone())),
+            }
+        }
+        out
+    }
+
+    /// Fetch a URL: walk once, call browserless, fall back to the walk.
+    pub fn fetch(&self, url: &str) -> Result<Page, String> {
+        let parsed: url::Url = url.parse().map_err(|e| format!("bad url: {e}"))?;
+        let host = parsed.host_str().unwrap_or_default().to_string();
+        let session = host.replace('.', "_");
+        let capture_dir = self.capture_root.clone();
+        let _ = std::fs::create_dir_all(&capture_dir);
+        let _ = std::fs::remove_file(agent_browser_core::session::capture_path(&capture_dir, &session));
+
+        // 1. the walk
+        let mut mint = BrowserMint {
+            browser: "in-process".into(),
+            session: session.clone(),
+            capture_dir: capture_dir.clone(),
+            profile: Some(self.profile_root.join(&host).to_string_lossy().into_owned()),
+            _host: host.clone(),
+        };
+        let jar = mint.mint(&parsed).map_err(|e| format!("mint: {e:?}"))?;
+
+        // What the walk saw: the gates on the way.
+        let gates: Vec<String> = crate::walk::trace_from_walk(&capture_dir, &session)
+            .map(|t| {
+                t.exchanges
+                    .iter()
+                    .filter_map(|e| e.url.host_str().map(|h| h.to_string()))
+                    .filter(|h| crate::walk::is_gatekeeper(h))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 2. the browserless call
+        let cookies: String = jar
+            .cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let walked = Self::walked_headers(&capture_dir, &session, &host);
+        let headers = Self::merged_headers(Self::browser_headers(&host, &cookies), &walked);
+        let mut chrome = ChromeFetch::new().map_err(|e| format!("transport: {e:?}"))?;
+        let req = Request {
+            method: "GET".into(),
+            url: parsed.clone(),
+            headers,
+            body: None,
+            exchange: 0,
+        };
+        let browserless = chrome.fetch(&req);
+        if let Ok(e) = &browserless {
+            let body = e.response_body.clone().unwrap_or_default();
+            let refused = e.status >= 400
+                || body.contains("Just a moment")
+                || body.contains("Performing security verification")
+                || body.contains("Human Verification");
+            if !refused {
+                return Ok(Page {
+                    status: e.status,
+                    body,
+                    source: Source::Browserless,
+                    cookies: jar.cookies.len(),
+                    gates,
+                });
+            }
+        }
+
+        // 3. the walk's own response, for whatever the call could not get
+        if let Some((status, _mime, body)) =
+            agent_browser_core::session::walk_response(&capture_dir, &session, url)
+        {
+            return Ok(Page {
+                status,
+                body,
+                source: Source::Walk,
+                cookies: jar.cookies.len(),
+                gates,
+            });
+        }
+
+        // 4. nothing to serve: report what the call saw
+        match browserless {
+            Ok(e) => Ok(Page {
+                status: e.status,
+                body: e.response_body.unwrap_or_default(),
+                source: Source::Browserless,
+                cookies: jar.cookies.len(),
+                gates,
+            }),
+            Err(e) => Err(format!("call failed: {e:?}")),
+        }
+    }
+
+    /// Fetch several URLs with one walk each.
+    pub fn fetch_all(&self, urls: &[String]) -> Vec<Result<Page, String>> {
+        urls.iter().map(|u| self.fetch(u)).collect()
+    }
+}
+
+/// A page as a JSON value, with where it came from: what a caller returns.
+pub fn page_json(page: &Page) -> serde_json::Value {
+    serde_json::json!({
+        "status": page.status,
+        "source": match page.source {
+            Source::Browserless => "browserless",
+            Source::Walk => "walk",
+        },
+        "cookies": page.cookies,
+        "gates": page.gates,
+        "body": page.body,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walked_headers_win_over_the_defaults() {
+        let defaults = Site::browser_headers("example.com", "a=1");
+        let walked = vec![
+            ("accept".to_string(), "application/json".to_string()),
+            ("x-custom".to_string(), "yes".to_string()),
+        ];
+        let merged = Site::merged_headers(defaults, &walked);
+        assert_eq!(
+            merged.iter().find(|(k, _)| k == "accept").map(|(_, v)| v.as_str()),
+            Some("application/json")
+        );
+        assert!(merged.iter().any(|(k, v)| k == "x-custom" && v == "yes"));
+        assert_eq!(merged.iter().filter(|(k, _)| k.eq_ignore_ascii_case("accept")).count(), 1);
+    }
+
+    #[test]
+    fn a_browser_navigation_shape_is_always_present() {
+        let h = Site::browser_headers("example.com", "s=1");
+        for want in ["accept", "accept-language", "cookie", "referer", "sec-fetch-dest", "sec-fetch-mode"] {
+            assert!(h.iter().any(|(k, _)| k == want), "missing {want}");
+        }
+    }
+
+    #[test]
+    fn page_reports_where_it_came_from() {
+        let page = Page {
+            status: 200,
+            body: "x".into(),
+            source: Source::Walk,
+            cookies: 3,
+            gates: vec!["js.px-cloud.net".into()],
+        };
+        let j = page_json(&page);
+        assert_eq!(j["source"], "walk");
+        assert_eq!(j["gates"][0], "js.px-cloud.net");
+        assert!(page.ok());
+    }
+}
