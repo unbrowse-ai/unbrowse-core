@@ -392,7 +392,17 @@ impl BrowserMint {
             capture_dir: Some(self.capture_dir.clone()),
             profile: self.profile.clone(),
             headed: true,
-            args: vec!["--disable-blink-features=AutomationControlled".to_string()],
+            args: {
+                // The browser presents the node's own identity: the clearance
+                // it earns is bound to that name, and the browserless client
+                // can then present the same name honestly.
+                let ua = std::env::var("UNBROWSE_MINT_UA")
+                    .unwrap_or_else(|_| "unbrowse-node/0.1.0".to_string());
+                vec![
+                    "--disable-blink-features=AutomationControlled".to_string(),
+                    format!("--user-agent={ua}"),
+                ]
+            },
             settle_ms: 6_000,
         };
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {

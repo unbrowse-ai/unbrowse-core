@@ -110,3 +110,34 @@ a session UUID, and a 64-char token with the wire's `$` suffix — the same
 Next: with plaintext names in hand, the payload object (`qP`/`dE` in the
 paused frame) reads as named fields; Stage 2 (keys) becomes ordinary
 reversing against the 3191-byte fo pair.
+
+## The browserless gap, measured (2026-10-19)
+
+The in-process mint works: `agent_browser_core::session::mint()` returns 233
+cookies in ~8 s with no CLI and no daemon (Carousell, live). But the
+browserless call still meets the interstitial, and the reason is now measured
+rather than guessed.
+
+Ground truth: load `https://tls.peet.ws/api/all` **in the minting browser** and
+read its own fingerprint. For this machine's Chrome 155:
+
+    ja4   t13d1518h2_8daaf6152771_4980c97edce0     (18 extensions)
+    ja3   7719f2a5b08a6c5955a49f420b3d7388
+
+Our ChromeFetch (wreq, Chrome-149 profile):
+
+    ja4   t13d1516h2_8daaf6152771_d8a2da3f94cd     (16 extensions)
+
+The cipher hash matches exactly (`8daaf6152771`), the extension count and its
+hash do not: 18 vs 16. A clearance is bound to the client that earned it, so a
+two-extension difference is enough to fail validation.
+
+Next: align the client's extension list to the browser's — either a newer wreq
+emulation profile (155) or an explicit extension list matching the 18 the
+browser sends, in order. The verifier is the same page: the two JA4 strings
+must match character for character, then the clearance should validate and the
+Carousell call should answer.
+
+Also measured, same session: the IP the door sees, the HTTP version (h2), and
+the UA — all available from the browser itself, which makes this environment's
+ground truth cheap to re-check whenever the browser updates.
