@@ -10,8 +10,13 @@ use unbrowse_learn::walk::{graph_from_walk, landed_site, site_page, trace_from_w
 use unbrowse_learn::RouteClient;
 
 fn main() {
-    let url: url::Url = std::env::args()
-        .nth(1)
+    // --full: replay the walk's whole sequence, gate steps included.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let full = args.iter().any(|a| a == "--full");
+    let url: url::Url = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .cloned()
         .unwrap_or_else(|| "https://www.carousell.sg/toys/q/".into())
         .parse()
         .expect("url");
@@ -62,9 +67,19 @@ fn main() {
     // The goal is the page asked for; if the walk landed elsewhere (a redirect
     // or a country domain), the site's own last document is the goal.
     let asked_path = url.path().to_string();
-    let g = match graph_from_walk(&capture_dir, &session, |e| {
-        e.url.path() == asked_path || site_page(&site)(e)
-    }) {
+    let is_goal = |e: &unbrowse_learn::trace::Exchange| {
+        // The goal is the page asked for — its path AND the site's own host
+        // (a gate's own / is not it) — or the site's page by default.
+        let h = e.url.host_str().unwrap_or_default();
+        (e.url.path() == asked_path && (h.ends_with(&site) || h == host.as_str()))
+            || site_page(&site)(e)
+    };
+    let built = if full {
+        unbrowse_learn::walk::graph_from_walk_full(&capture_dir, &session, is_goal)
+    } else {
+        graph_from_walk(&capture_dir, &session, is_goal)
+    };
+    let g = match built {
         Ok(g) => g,
         Err(e) => {
             println!("== graph error: {e:?}");
