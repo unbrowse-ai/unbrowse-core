@@ -59,6 +59,17 @@ frames = paused.get("callFrames", [])[:4]
 print("paused at:", frames[0].get("functionName"), frames[0].get("location"), flush=True)
 for fi, f in enumerate(frames):
     print(f"--- frame {fi}: {f.get('functionName')} @ {f.get('location',{}).get('lineNumber')}:{f.get('location',{}).get('columnNumber')}")
+    # The code at the pause: the send call's argument expression.
+    try:
+        loc = f.get("location", {})
+        src = send("Debugger.getScriptSource", {"scriptId": loc.get("scriptId")})
+        source = src.get("scriptSource", "")
+        col = loc.get("columnNumber", 0)
+        window = source[max(0, col - 500):col + 300]
+        print(f"    SOURCE@{col}: ...{window!r}...")
+    except Exception:
+        pass
+
     # The sender's own arguments: the payload handed to it.
     try:
         r = send("Debugger.evaluateOnCallFrame", {
