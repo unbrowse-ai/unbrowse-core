@@ -1351,9 +1351,36 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            // An out-of-process frame is its own document: the init scripts
+            // must play here too, before its first script runs.
+            let init_scripts: Vec<(usize, String)> = self
+                .session_setup
+                .init_scripts
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.source.clone()))
+                .collect();
             let setup_result = if let Some(ref mgr) = self.browser {
                 async {
                     mgr.prepare_domains_pub(iframe_sid).await?;
+                    for (index, source) in &init_scripts {
+                        if let Ok(res) = mgr
+                            .client
+                            .send_command(
+                                "Page.addScriptToEvaluateOnNewDocument",
+                                Some(json!({ "source": source })),
+                                Some(iframe_sid.as_str()),
+                            )
+                            .await
+                        {
+                            let identifier = res
+                                .get("identifier")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let _ = (index, identifier);
+                        }
+                    }
                     let _ = mgr
                         .client
                         .send_command_no_params("DOM.enable", Some(iframe_sid.as_str()))
@@ -1394,8 +1421,37 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            // Init scripts belong to every browsing context, not just the
+            // page's own: an out-of-process frame (the challenge widgets live
+            // in one) has its own document, and `Page.addScriptToEvaluateOnNew
+            // Document` must reach it before its first script runs.
+            let init_scripts: Vec<(usize, String)> = self
+                .session_setup
+                .init_scripts
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.source.clone()))
+                .collect();
             let setup_result = if let Some(ref mut mgr) = self.browser {
                 async {
+                    // Init scripts first: `prepare_domains_pub` resumes the
+                    // target, and the first document's script runs from then.
+                    for (index, source) in &init_scripts {
+                        if let Ok(res) = mgr
+                            .client
+                            .send_command(
+                                "Page.addScriptToEvaluateOnNewDocument",
+                                Some(json!({ "source": source })),
+                                Some(page_sid),
+                            )
+                            .await
+                        {
+                            let _ = (
+                                index,
+                                res.get("identifier").and_then(Value::as_str).unwrap_or_default().to_string(),
+                            );
+                        }
+                    }
                     mgr.prepare_domains_pub(page_sid).await?;
                     if controls_active {
                         install_network_controls_for_session(
@@ -1405,6 +1461,24 @@ impl DaemonState {
                             has_proxy_creds,
                         )
                         .await?;
+                    }
+                    for (index, source) in &init_scripts {
+                        if let Ok(res) = mgr
+                            .client
+                            .send_command(
+                                "Page.addScriptToEvaluateOnNewDocument",
+                                Some(json!({ "source": source })),
+                                Some(page_sid),
+                            )
+                            .await
+                        {
+                            let identifier = res
+                                .get("identifier")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let _ = (index, identifier);
+                        }
                     }
 
                     let mut page_url = target_info.url.clone();
