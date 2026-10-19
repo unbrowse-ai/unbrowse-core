@@ -102,10 +102,43 @@ fn main() {
         println!("   {} {} {}", e.method, e.status, e.url.as_str().chars().take(70).collect::<String>());
     }
     // Rooted at the site's entry: the target is the last document for the host.
-    // The target is the last document the walk landed on — after any redirect
-    // to a country domain, which is the page a browser would be showing.
+    // The target is the site's own page: the last document whose host belongs
+    // to the site we asked for (a redirect may land on a country domain), not
+    // a challenge vendor's frame — the gate is a step on the way, not the goal.
+    // Where the walk actually landed (a redirect may cross domains): the site
+    // is whatever host served the last non-gatekeeper document.
+    let site_suffix = trace
+        .exchanges
+        .iter()
+        .filter(|e| e.resource_type.as_deref() == Some("Document"))
+        .filter_map(|e| e.url.host_str().map(|h| h.to_string()))
+        .filter(|h| {
+            !["px-cloud.net", "perimeterx", "datadome", "kasada", "queue-it", "cloudflare",
+              "akamai", "hcaptcha", "recaptcha", "cloudfront"]
+                .iter()
+                .any(|g| h.contains(g))
+        })
+        .next_back()
+        .map(|h| {
+            let parts: Vec<&str> = h.rsplitn(3, '.').collect();
+            if parts.len() >= 2 { format!("{}.{}", parts[1], parts[0]) } else { h }
+        })
+        .unwrap_or_else(|| host.clone());
+    println!("== site: {site_suffix}");
+    let gatekeeper = |h: &str| {
+        ["px-cloud.net", "perimeterx", "datadome", "kasada", "queue-it", "cloudflare",
+         "akamai", "hcaptcha", "recaptcha", "cloudfront"]
+            .iter()
+            .any(|g| h.contains(g))
+    };
+    for e in trace.exchanges.iter().filter(|e| e.resource_type.as_deref() == Some("Document")).take(6) {
+        println!("   doc: {} {}", e.url.host_str().unwrap_or("?"), e.url.as_str().chars().take(60).collect::<String>());
+    }
     let g = match build(std::slice::from_ref(&trace), |e| {
+        let h = e.url.host_str().unwrap_or_default();
         e.resource_type.as_deref() == Some("Document")
+            && (h.ends_with(&site_suffix) || h.ends_with(host.as_str()))
+            && !gatekeeper(h)
     }) {
         Ok(g) => g,
         Err(e) => {
