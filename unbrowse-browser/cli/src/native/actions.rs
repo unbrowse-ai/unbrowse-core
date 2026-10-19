@@ -1539,8 +1539,24 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            let init_scripts: Vec<String> = self
+                .session_setup
+                .init_scripts
+                .iter()
+                .map(|s| s.source.clone())
+                .collect();
             let setup_result = if let Some(ref mgr) = self.browser {
                 async {
+                    for source in &init_scripts {
+                        let _ = mgr
+                            .client
+                            .send_command(
+                                "Page.addScriptToEvaluateOnNewDocument",
+                                Some(json!({ "source": source })),
+                                Some(worker_sid.as_str()),
+                            )
+                            .await;
+                    }
                     prepare_network_control_target_session(&mgr.client, worker_sid, target_info)
                         .await?;
                     if controls_active {
@@ -1580,6 +1596,24 @@ impl DaemonState {
 
         for sid in &drained.attached_other_sessions {
             if let Some(ref mgr) = self.browser {
+                // "other" targets can be documents too (the challenge widgets
+                // hide in one): give them the init scripts before resuming.
+                let init_scripts: Vec<String> = self
+                    .session_setup
+                    .init_scripts
+                    .iter()
+                    .map(|s| s.source.clone())
+                    .collect();
+                for source in &init_scripts {
+                    let _ = mgr
+                        .client
+                        .send_command(
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            Some(json!({ "source": source })),
+                            Some(sid.as_str()),
+                        )
+                        .await;
+                }
                 let _ = mgr.resume_if_waiting_pub(sid).await;
             }
         }
@@ -1689,7 +1723,12 @@ impl DaemonState {
                 }
                 let wanted = match mode {
                     HarContentMode::None => false,
-                    HarContentMode::Text => har_mime_is_text(&entry.mime_type),
+                    // The challenge platform smuggles its per-session payloads
+                    // as image bytes; those are data, not decoration, so they
+                    // are fetched even in text mode.
+                    HarContentMode::Text => {
+                        har_mime_is_text(&entry.mime_type) || is_challenge_channel(&entry.url)
+                    }
                     HarContentMode::All => true,
                 };
                 if wanted {
@@ -11735,6 +11774,12 @@ fn har_extract_headers(headers_val: Option<&Value>) -> Vec<(String, String)> {
 
 /// Whether a MIME type is text-like enough to embed as HAR `content.text`
 /// under [`HarContentMode::Text`].
+/// The challenge platform's covert channel: payloads served as images under
+/// `/cdn-cgi/challenge-platform/…/ci/`. Small, and their bytes are the data.
+fn is_challenge_channel(url: &str) -> bool {
+    url.contains("/cdn-cgi/challenge-platform/") && url.contains("/ci/")
+}
+
 fn har_mime_is_text(mime: &str) -> bool {
     let mime = mime
         .split(';')
