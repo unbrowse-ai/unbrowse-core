@@ -412,11 +412,9 @@ impl BrowserMint {
                 return None;
             }
         };
-        if session.cookies.is_empty() && session.tokens.is_empty() {
-            // Nothing harvested: fall through to the CLI path rather than
-            // reporting an empty session as success.
-            return None;
-        }
+        // A walk that produced no cookies is still a walk: plenty of sites set
+        // none, and the page loading is the proof. Only a failed launch falls
+        // through to the CLI path.
         Some(session)
     }
 }

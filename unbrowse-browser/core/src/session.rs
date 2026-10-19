@@ -127,31 +127,49 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     let mut chrome = launch_chrome(&launch)?;
     let client = CdpClient::connect(&chrome.ws_url).await?;
 
-    // Find the page target and attach to it.
-    let targets = client
-        .send_command("Target.getTargets", Some(serde_json::json!({})), None)
-        .await?;
-    let page_id = targets
-        .pointer("/targetInfos")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|t| t.get("type").and_then(|x| x.as_str()) == Some("page"))
-                .and_then(|t| t.get("targetId").and_then(|x| x.as_str()).map(String::from))
-        })
-        .ok_or("no page target")?;
-    let attached = client
-        .send_command(
-            "Target.attachToTarget",
-            Some(serde_json::json!({ "targetId": page_id, "flatten": true })),
-            None,
-        )
-        .await?;
-    let session_id = attached
-        .get("sessionId")
-        .and_then(|v| v.as_str())
-        .ok_or("no session")?
-        .to_string();
+    // Attach to a page target. Chrome replaces its initial about:blank target
+    // as the browser starts, so a target listed a moment ago can be gone by
+    // the time we attach: list and attach together, and retry.
+    let mut session_id = String::new();
+    for attempt in 0..5 {
+        let targets = client
+            .send_command("Target.getTargets", Some(serde_json::json!({})), None)
+            .await?;
+        let page_ids: Vec<String> = targets
+            .pointer("/targetInfos")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|t| t.get("type").and_then(|x| x.as_str()) == Some("page"))
+                    .filter_map(|t| t.get("targetId").and_then(|x| x.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for page_id in page_ids {
+            if let Ok(attached) = client
+                .send_command(
+                    "Target.attachToTarget",
+                    Some(serde_json::json!({ "targetId": page_id, "flatten": true })),
+                    None,
+                )
+                .await
+            {
+                if let Some(id) = attached.get("sessionId").and_then(|v| v.as_str()) {
+                    session_id = id.to_string();
+                    break;
+                }
+            }
+        }
+        if !session_id.is_empty() {
+            break;
+        }
+        // No attachable page yet: give the browser a moment to settle.
+        tokio::time::sleep(std::time::Duration::from_millis(300 * (attempt + 1))).await;
+    }
+    if session_id.is_empty() {
+        chrome.kill();
+        return Err("no attachable page target".to_string());
+    }
 
     let _ = client
         .send_command(

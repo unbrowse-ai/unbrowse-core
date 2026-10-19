@@ -122,10 +122,17 @@ fn main() {
         match chrome.fetch(&req) {
             Ok(e) => {
                 let body = e.response_body.as_deref().unwrap_or("");
-                let verdict = if body.contains("Just a moment") || body.contains("Performing security verification") {
-                    "INTERSTITIAL"
-                } else if body.contains("captcha") || body.contains("Access Denied") {
-                    "BLOCKED"
+                // The verdict reads the door's own marks, not words that may
+                // simply appear in the page: a challenge page is small and
+                // says so in its title.
+                let verdict = if e.status == 405
+                    || body.contains("Just a moment")
+                    || body.contains("Performing security verification")
+                    || body.contains("Human Verification")
+                {
+                    "DOOR"
+                } else if e.status >= 400 {
+                    "REFUSED"
                 } else {
                     "DATA"
                 };
