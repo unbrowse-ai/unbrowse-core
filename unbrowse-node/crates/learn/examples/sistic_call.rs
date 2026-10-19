@@ -61,6 +61,7 @@ fn main() {
     // from. The old SESSION is long expired; without this the chain 401s.
     let mut mint = BrowserMint {
         browser: "/Users/lewistham/unbrowse/unbrowse-browser/cli/target/debug/agent-browser".into(),
+        user_agent: Some("unbrowse-node/0.1.0".to_string()),
         session: "sistic-call".into(),
         capture_dir: std::env::temp_dir().join("sistic-call-capture"),
         profile: dirs::home_dir().map(|h| h.join(".unbrowse/profiles/ticketing.sistic.com.sg").to_string_lossy().into_owned()),

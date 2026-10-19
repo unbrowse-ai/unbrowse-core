@@ -26,6 +26,9 @@ use crate::http::ChromeFetch;
 use crate::mint::{BrowserMint, Mint};
 use crate::replay::{Fetch, Request};
 
+/// The node's own identity, presented by default.
+pub const NODE_USER_AGENT: &str = "unbrowse-node/0.1.0";
+
 /// Where a page's bytes came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -132,11 +135,34 @@ impl Site {
         out
     }
 
-    /// Fetch a URL: walk once, call browserless, fall back to the walk.
+    /// Fetch a URL: walk, call browserless, fall back to the walk, and if the
+    /// site refuses our own identity, walk again presenting the browser's.
+    ///
+    /// Identity negotiation is the last general lever: a bot manager can
+    /// refuse an unknown user agent outright (a 403 from the site's own edge,
+    /// no vendor host in the walk), and the same walk with a browser's agent
+    /// passes. Starting honest and adapting on refusal keeps the stack's name
+    /// on every site that accepts it.
     pub fn fetch(&self, url: &str) -> Result<Page, String> {
+        let first = self.attempt(url, Some(NODE_USER_AGENT), "self");
+        match &first {
+            Ok(page) if page.status < 400 => return first,
+            _ => {}
+        }
+        let second = self.attempt(url, None, "browser");
+        match (&first, &second) {
+            (_, Ok(page)) if page.status < 400 => Ok(page.clone()),
+            (Ok(a), Ok(b)) if b.body.len() > a.body.len() => Ok(b.clone()),
+            (Ok(a), _) => Ok(a.clone()),
+            (Err(_), Ok(b)) => Ok(b.clone()),
+            (Err(e), Err(_)) => Err(e.clone()),
+        }
+    }
+
+    fn attempt(&self, url: &str, user_agent: Option<&str>, tag: &str) -> Result<Page, String> {
         let parsed: url::Url = url.parse().map_err(|e| format!("bad url: {e}"))?;
         let host = parsed.host_str().unwrap_or_default().to_string();
-        let session = host.replace('.', "_");
+        let session = format!("{}_{}", host.replace('.', "_"), tag);
         let capture_dir = self.capture_root.clone();
         let _ = std::fs::create_dir_all(&capture_dir);
         let _ = std::fs::remove_file(agent_browser_core::session::capture_path(&capture_dir, &session));
@@ -148,6 +174,7 @@ impl Site {
             capture_dir: capture_dir.clone(),
             profile: Some(self.profile_root.join(&host).to_string_lossy().into_owned()),
             _host: host.clone(),
+            user_agent: user_agent.map(|u| u.to_string()),
         };
         let jar = mint.mint(&parsed).map_err(|e| format!("mint: {e:?}"))?;
 
@@ -173,7 +200,19 @@ impl Site {
             .join("; ");
         let walked = Self::walked_headers(&capture_dir, &session, &host);
         let headers = Self::merged_headers(Self::browser_headers(&host, &cookies), &walked);
-        let mut chrome = ChromeFetch::new().map_err(|e| format!("transport: {e:?}"))?;
+        // The call presents what the walk presented: the node's own name, or
+        // the browser's when the site refused ours.
+        let identity = match user_agent {
+            Some(ua) => ua.to_string(),
+            None => walked
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| NODE_USER_AGENT.to_string()),
+        };
+        let mut chrome = ChromeFetch::new()
+            .map_err(|e| format!("transport: {e:?}"))?
+            .with_identity(&identity);
         let req = Request {
             method: "GET".into(),
             url: parsed.clone(),
