@@ -36,7 +36,7 @@ send("Runtime.enable")
 bp = send("Debugger.setBreakpointByUrl", {
     "lineNumber": 1,
     "urlRegex": ".*orchestrate/chl_page.*",
-    "columnNumber": 1,
+    "columnNumber": 166424,
 })
 print("breakpoint:", bp, flush=True)
 send("Page.enable")
