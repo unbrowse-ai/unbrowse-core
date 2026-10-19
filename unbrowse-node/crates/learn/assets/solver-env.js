@@ -85,6 +85,8 @@ defGlobal('sessionStorage', storage);
 
 const doc = {
   readyState: 'complete',
+  location: new URL('https://queue.sistic.com.sg/?c=sistic&e=sisticsafetynet2'),
+  defaultView: null,
   currentScript: null,
   head: { appendChild: (c) => c, removeChild: () => {}, insertBefore: (c) => c, setAttribute: () => {}, firstChild: null },
   body: { appendChild: (c) => c, removeChild: () => {}, insertBefore: (c) => c, setAttribute: () => {}, firstChild: null, style: {} },
@@ -132,8 +134,15 @@ function makeElement(tag) {
     style: {},
     setAttribute() {},
     getAttribute: () => null,
-    appendChild: (c) => c,
+    appendChild: function (c) {
+      try { if (c) { c.parentNode = this; c.parentElement = this; } } catch (e) {}
+      return c;
+    },
     removeChild: () => {},
+    insertBefore: function (c) {
+      try { if (c) { c.parentNode = this; c.parentElement = this; } } catch (e) {}
+      return c;
+    },
     remove: () => {},
     insertBefore: (c) => c,
     addEventListener: () => {},
@@ -143,7 +152,28 @@ function makeElement(tag) {
     childNodes: [],
     querySelector: () => makeElement('div'),
     querySelectorAll: () => [],
+    getElementsByTagName: () => [],
+    getElementsByClassName: () => [],
+    getElementById: () => null,
     firstElementChild: null,
+    lastElementChild: null,
+    nextElementSibling: null,
+    previousElementSibling: null,
+    parentNode: { insertBefore: (c) => c, appendChild: (c) => c, removeChild: () => {} },
+    parentElement: { insertBefore: (c) => c, appendChild: (c) => c, removeChild: () => {} },
+    nextSibling: null,
+    previousSibling: null,
+    childElementCount: 0,
+    innerHTML: '',
+    outerHTML: '',
+    textContent: '',
+    innerText: '',
+    nodeType: 1,
+    nodeName: 'DIV',
+    isConnected: true,
+    ownerDocument: null,
+    attachShadow: () => makeElement('div'),
+    shadowRoot: null,
     children: [],
     classList: { add: () => {}, remove: () => {}, contains: () => false, toggle: () => false },
     className: '',
