@@ -43,14 +43,18 @@ send("Page.enable")
 # Re-enter through the site's front door until the challenge runs again: the
 # orchestrate's first request (the fo upload) hits the breakpoint.
 paused = None
-for attempt, url in enumerate([
+urls = [
     page["url"],
     "https://ticketing.sistic.com.sg/sistic/booking/ke0327",
+    page["url"] + "&r=" + str(int(time.time())),
+    "https://ticketing.sistic.com.sg/sistic/booking/ke0327?r=" + str(int(time.time())),
     page["url"],
-]):
+    "https://ticketing.sistic.com.sg/sistic/booking/ke0327",
+]
+for attempt, url in enumerate(urls):
     send("Page.navigate", {"url": url})
     print(f"attempt {attempt+1}: navigated", flush=True)
-    paused = wait_event("Debugger.paused", timeout=40)
+    paused = wait_event("Debugger.paused", timeout=35)
     if paused:
         break
 if not paused:
@@ -71,17 +75,22 @@ for fi, f in enumerate(frames):
         pass
 
     # The sender's own arguments: the payload handed to it.
-    try:
-        r = send("Debugger.evaluateOnCallFrame", {
-            "callFrameId": f["callFrameId"],
-            "expression": "(function(){try{return JSON.stringify(Array.from(arguments||[]).map(function(a){return typeof a==='string'?a.slice(0,400):(a&&a.constructor?a.constructor.name:typeof a)}))}catch(e){return 'err '+e}})()",
-            "returnByValue": True,
-        })
-        v = r.get("result", {}).get("value")
-        if v:
-            print(f"    ARGS: {str(v)[:500]}")
-    except Exception:
-        pass
+    for expr in [
+        "arguments.length",
+        "typeof arguments[0]==='string' ? arguments[0].slice(0,300) : typeof arguments[0]",
+        "typeof arguments[1]==='string' ? arguments[1].slice(0,300) : typeof arguments[1]",
+    ]:
+        try:
+            r = send("Debugger.evaluateOnCallFrame", {
+                "callFrameId": f["callFrameId"],
+                "expression": expr,
+                "returnByValue": True,
+            })
+            v = r.get("result", {}).get("value")
+            exc = r.get("exceptionDetails", {}).get("text", "")
+            print(f"    ARG[{expr[:24]}]: {str(v)[:300]!r} {exc}")
+        except Exception:
+            pass
 
     # Long strings anywhere in scope: the payload before it is encoded.
     for scope in f.get("scopeChain", []):
@@ -189,5 +198,47 @@ for fi, f in enumerate(frames):
                 with open(out, "w") as fh:
                     json.dump(elems, fh)
                 print(f"    TABLE {pr.get('name')} len={n} -> {out} ({len(elems)} read)")
+# At the pause, install the send hook with the frame's own evaluate: the code
+# continues and its next send lands in window.__sent.
+hook = r"""(function(){
+  if (window.__sent) return 'already';
+  window.__sent = [];
+  var orig = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function(b){
+    try {
+      var t = (typeof b === 'string') ? b : (b ? ('<' + (b.constructor && b.constructor.name) + ' ' + (b.byteLength || b.length || 0) + '>') : 'null');
+      window.__sent.push({ url: (this.__u || (this._url || '')).slice(0, 90), body: t.slice(0, 1500) });
+    } catch (e) {}
+    return orig.apply(this, arguments);
+  };
+  var origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(m, u){ this.__u = String(u); return origOpen.apply(this, arguments); };
+  // The pre-encode seam: a $-join or a $-concat is the payload assembly.
+  var origJoin = Array.prototype.join;
+  Array.prototype.join = function(sep){
+    if (sep === '$' && this.length > 1) {
+      try { window.__joins = window.__joins || []; window.__joins.push(this.map(function(x){ return String(x).slice(0, 120); })); } catch (e) {}
+    }
+    return origJoin.apply(this, arguments);
+  };
+  var origConcat = String.prototype.concat;
+  String.prototype.concat = function(){
+    for (var i = 0; i < arguments.length; i++) {
+      if (arguments[i] === '$') {
+        try { window.__joins = window.__joins || []; window.__joins.push(['CONCAT', String(this).slice(0, 120)]); } catch (e) {}
+        break;
+      }
+    }
+    return origConcat.apply(this, arguments);
+  };
+  return 'hooked';
+})()"""
+r = send("Debugger.evaluateOnCallFrame", {"callFrameId": frames[0]["callFrameId"], "expression": hook, "returnByValue": True})
+print("hook:", r.get("result", {}).get("value"), flush=True)
 send("Debugger.resume")
+time.sleep(8)
+got = send("Runtime.evaluate", {"expression": "JSON.stringify(window.__sent || [])", "returnByValue": True})
+print("SENT:", str(got.get("result", {}).get("value"))[:1200])
+joins = send("Runtime.evaluate", {"expression": "JSON.stringify((window.__joins||[]).slice(0,12))", "returnByValue": True})
+print("JOINS:", str(joins.get("result", {}).get("value"))[:1400])
 ws.close()
