@@ -13,6 +13,7 @@ pub mod session;
 pub mod solver;
 pub mod slots;
 pub mod trace;
+pub mod walk;
 
 pub use graph::{build, Body, Class, Field, Graph, GraphError, Step};
 pub use client::RouteClient;
