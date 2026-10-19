@@ -10,6 +10,7 @@ pub mod mint;
 pub mod provenance;
 pub mod replay;
 pub mod session;
+pub mod site;
 pub mod solver;
 pub mod slots;
 pub mod trace;
