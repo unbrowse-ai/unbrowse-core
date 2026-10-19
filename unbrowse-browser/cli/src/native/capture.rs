@@ -8,53 +8,15 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use super::actions::{har_entry_to_json, DaemonState, HarContentMode};
 
-pub const CAPTURE_DIR_ENV: &str = "UNBROWSE_CAPTURE_DIR";
-
-/// A finished request waits this long before it is written: Chrome can report the headers a
-/// request sent (its cookies) after the response has already finished.
-const SETTLE: Duration = Duration::from_millis(750);
-
-/// Actions worth logging: the ones that drive a page.
-const LOGGED_ACTIONS: &[&str] = &[
-    "navigate", "click", "dblclick", "fill", "type", "press", "keyboard", "select", "check", "uncheck",
-];
-
-pub struct CaptureLog {
-    file: File,
-    /// Finished requests waiting to settle, by request ID.
-    pending: Vec<(String, Instant)>,
-}
-
-impl CaptureLog {
-    fn open(session: &str) -> Option<Self> {
-        let dir = PathBuf::from(std::env::var_os(CAPTURE_DIR_ENV)?);
-        std::fs::create_dir_all(&dir).ok()?;
-        let name: String =
-            session.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        let file = OpenOptions::new().create(true).append(true).open(dir.join(format!("{name}.jsonl"))).ok()?;
-        Some(Self { file, pending: Vec::new() })
-    }
-
-    fn write(&mut self, line: Value) {
-        let _ = writeln!(self.file, "{line}");
-    }
-
-    pub fn queue(&mut self, request_id: &str) {
-        if !self.pending.iter().any(|(id, _)| id == request_id) {
-            self.pending.push((request_id.to_string(), Instant::now()));
-        }
-    }
-}
-
-fn now_secs() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
+// The engine's capture primitives live in agent-browser-core: the node links
+// the same library instead of driving a daemon over a socket.
+pub use agent_browser_core::capture::{now_secs, CaptureLog, CAPTURE_DIR_ENV, LOGGED_ACTIONS, SETTLE};
 
 /// Opens the session's log on the first command when capture is configured, and keeps request
 /// recording on, with text bodies, for as long as it is.
@@ -74,11 +36,8 @@ pub fn ensure(state: &mut DaemonState) {
 /// closing). Written requests leave memory unless a HAR recording is also running.
 pub fn flush(state: &mut DaemonState, all: bool) {
     let Some(log) = state.capture.as_mut() else { return };
-    let now = Instant::now();
-    let (due, waiting): (Vec<_>, Vec<_>) =
-        log.pending.drain(..).partition(|(_, at)| all || now.duration_since(*at) >= SETTLE);
-    log.pending = waiting;
-    for (request_id, _) in due {
+    let due = if all { log.drain_pending() } else { log.settled() };
+    for request_id in due {
         let Some(pos) = state.har_entries.iter().rposition(|e| e.request_id == request_id) else { continue };
         let entry = if state.har_explicit {
             state.har_entries[pos].clone()
