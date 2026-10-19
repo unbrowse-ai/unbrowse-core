@@ -27,6 +27,7 @@ fn main() {
 
     let mut mint = BrowserMint {
         browser: "in-process".into(),
+        user_agent: Some("unbrowse-node/0.1.0".to_string()),
         session: session.clone(),
         capture_dir: capture_dir.clone(),
         profile: dirs::home_dir()
