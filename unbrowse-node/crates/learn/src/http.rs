@@ -39,7 +39,7 @@ impl ChromeFetch {
             tls.enable_ech_grease = true;
             // Chrome sends both ALPS codepoints while the new one rolls out;
             // the profile defaults to one, which leaves it an extension short.
-            tls.alps_use_new_codepoint = true;
+            tls.alps_use_new_codepoint = std::env::var("UNBROWSE_ALPS_OLD").is_err();
             if tls.alps_protocols.is_none() {
                 tls.alps_protocols = Some(std::borrow::Cow::Borrowed(&[
                     wreq::tls::AlpsProtocol::HTTP2,
