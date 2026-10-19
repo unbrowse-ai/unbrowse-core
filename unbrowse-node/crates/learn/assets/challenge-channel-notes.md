@@ -168,3 +168,23 @@ Next: emit those two (a patched btls profile, or a client that composes the
 ClientHello directly), then re-check both the JA4 string and the Carousell
 call — the verifier is already in the loop (`tls_probe` prints our list beside
 the browser's).
+
+## The knob space, exhausted (2026-10-19)
+
+wreq-util's newest release (3.0.0-rc.14) ships profiles up to Chrome 149 — no
+155. Its TlsOptions exposes exactly: alpn_protocols, alps_protocols,
+alps_use_new_codepoint, session_ticket, min/max_tls_version, pre_shared_key,
+enable_ech_grease, permute_extensions. All of them are now set and verified in
+the built emulation, and the extension COUNT does not move: 18 entries / 16
+counted in both ALPS-codepoint modes (the flag only swaps which codepoint is
+sent, changing the JA4's second hash: d8a2da3f94cd vs 02713d6af862).
+
+So the browser's extra two — 51764 (0xCA34) and 4832 (0x12E0), both labelled
+"Unknown extension" by the fingerprint page — are not reachable through this
+client's TLS layer. Emitting them means either patching btls (BoringSSL) or
+composing the ClientHello in a client we own.
+
+Practical reading: until that lands, challenge-walled sites are served by the
+in-process mint (the browser, which already passes) and the browserless path
+carries everything else. The door is not closed to us — it is closed to a
+ClientHello that is two extensions short of the one that earned the clearance.
