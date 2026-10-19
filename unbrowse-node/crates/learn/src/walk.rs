@@ -93,6 +93,17 @@ pub fn graph_from_walk(
     build(std::slice::from_ref(&trace), is_target)
 }
 
+/// The route as the browser walked it: every exchange, gate steps included.
+pub fn graph_from_walk_full(
+    capture_dir: &Path,
+    session: &str,
+    is_target: impl Fn(&Exchange) -> bool,
+) -> Result<Graph, GraphError> {
+    let har = agent_browser_core::session::walk_har(capture_dir, session);
+    let trace = Trace::from_har(&har.to_string(), vec![]).map_err(|_| GraphError::NoTrace)?;
+    crate::graph::build_full(std::slice::from_ref(&trace), is_target)
+}
+
 /// The walk's trace, for callers that want to inspect it first.
 pub fn trace_from_walk(capture_dir: &Path, session: &str) -> Option<Trace> {
     let har = agent_browser_core::session::walk_har(capture_dir, session);

@@ -109,19 +109,48 @@ pub enum GraphError {
 /// Builds the graph for the last request in `traces[0]` that `is_target` accepts. A second
 /// trace of the same flow, if given, settles which values are constant and which computed.
 pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, GraphError> {
+    build_with(traces, is_target, false)
+}
+
+/// The route as the browser actually walked it: every exchange, gate steps and
+/// pages included, in order. A site whose door lives in the flow (a challenge
+/// vendor's endpoints, a session handoff page) may only answer a client that
+/// makes the same calls in the same order — this is that client's route.
+pub fn build_full(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, GraphError> {
+    build_with(traces, is_target, true)
+}
+
+fn build_with(
+    traces: &[Trace],
+    is_target: impl Fn(&Exchange) -> bool,
+    full: bool,
+) -> Result<Graph, GraphError> {
     // A route is the site's own API surface: the front door (queue providers,
     // Cloudflare challenge probes) was passed by the browser at mint time and
     // must never be replayed. Dropping those exchanges first lets their
-    // cookies classify as Minted — supplied by the session store.
-    let cleaned: Vec<Trace> = traces.iter().map(Trace::without_browser_world).collect();
+    // cookies classify as Minted — supplied by the session store. In `full`
+    // mode nothing is dropped: the walk's own sequence is the route.
+    let cleaned: Vec<Trace> = if full {
+        traces.to_vec()
+    } else {
+        traces.iter().map(Trace::without_browser_world).collect()
+    };
     let first = cleaned.first().ok_or(GraphError::NoTrace)?;
     // Pages are the browser's job too: a route is the site's API calls. Keep
     // the goal page only when the goal itself is one (a server-rendered search
     // page); every other document is minted, never replayed.
     let goal = first.exchanges.iter().rposition(|e| is_target(e)).ok_or(GraphError::NoTarget)?;
-    let kept: Vec<usize> = (0..first.exchanges.len())
-        .filter(|&i| i == goal || !is_document(&first.exchanges[i]))
-        .collect();
+    let kept: Vec<usize> = if full {
+        // The browser's own sequence: everything it did, in order, up to and
+        // including the goal — assets aside. This is what "trace from the
+        // root" means: the same calls in the same order, not a dependency
+        // closure that discards the steps a door lives in.
+        (0..=goal).filter(|&i| !first.exchanges[i].is_asset()).collect()
+    } else {
+        (0..first.exchanges.len())
+            .filter(|&i| i == goal || !is_document(&first.exchanges[i]))
+            .collect()
+    };
     let remap = |i: usize| kept.iter().position(|&k| k == i).unwrap_or(usize::MAX);
     let reduce = |t: &Trace| Trace {
         exchanges: kept.iter().filter_map(|&i| t.exchanges.get(i).cloned()).collect(),
