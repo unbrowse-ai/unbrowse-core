@@ -153,7 +153,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
         fields_by_step.insert(i, fields);
     }
 
-    let steps: Vec<Step> = needed
+    let mut steps: Vec<Step> = needed
         .into_iter()
         .map(|i| {
             let fields = fields_by_step.remove(&i).unwrap_or_default();
@@ -170,6 +170,63 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
             }
         })
         .collect();
+    // State dependencies: a step that establishes session state (a login, a
+    // guest registration — visible as setting the site's session cookie or
+    // being an auth-ish call) must run before the steps whose session cookies
+    // the state lives behind. Values alone cannot see this: the login changes
+    // what the server thinks of the session, not any captured value, so the
+    // closure's value edges leave the establishing call stranded downstream.
+    let sets_session = |st: &Step| {
+        // The auth calls themselves, not every response that rotates a
+        // session cookie: a site may issue JSESSIONID from half its endpoints,
+        // while the state that matters changes only at login/registration.
+        st.url.contains("/login") || st.url.contains("guest")
+    };
+    let pos_of_exchange: HashMap<usize, usize> =
+        steps.iter().enumerate().map(|(pos, s)| (s.exchange, pos)).collect();
+    // Ordering: value dependencies first (a step runs after everything it
+    // takes values from), and among the ready steps the establishers go first —
+    // a login changes what the server believes about the session, so it must
+    // play before the calls whose recorded answers assume that belief.
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for (pos, st) in steps.iter().enumerate() {
+        for f in &st.fields {
+            if let Class::Derived { origin } = &f.class {
+                if let Some(&from) = pos_of_exchange.get(&origin.exchange) {
+                    edges.push((from, pos));
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = Vec::with_capacity(steps.len());
+    let mut done = vec![false; steps.len()];
+    while order.len() < steps.len() {
+        let ready: Vec<usize> = (0..steps.len())
+            .filter(|&p| !done[p] && edges.iter().filter(|(_, to)| *to == p).all(|(from, _)| done[*from]))
+            .collect();
+        let pick = ready
+            .iter()
+            .copied()
+            .find(|&p| sets_session(&steps[p]))
+            .or_else(|| ready.first().copied());
+        match pick {
+            Some(p) => {
+                done[p] = true;
+                order.push(p);
+            }
+            None => {
+                for p in 0..steps.len() {
+                    if !done[p] {
+                        done[p] = true;
+                        order.push(p);
+                    }
+                }
+            }
+        }
+    }
+    let reordered: Vec<Step> = order.iter().map(|&p| steps[p].clone()).collect();
+    steps = reordered;
+
     let provisional = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
     Ok(Graph { steps, provisional })
 }
