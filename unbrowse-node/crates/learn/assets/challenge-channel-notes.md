@@ -188,3 +188,37 @@ Practical reading: until that lands, challenge-walled sites are served by the
 in-process mint (the browser, which already passes) and the browserless path
 carries everything else. The door is not closed to us — it is closed to a
 ClientHello that is two extensions short of the one that earned the clearance.
+
+## The sweep: what unbrowses today (2026-10-19)
+
+Same harness, five sites, mint once per host then call browserlessly:
+
+| site | mint | browserless call |
+|---|---|---|
+| en.wikipedia.org | 7 cookies | 200, 2.33 MB |
+| news.ycombinator.com | 0 cookies (sets none) | 200, 34 KB |
+| www.carousell.sg/toys/q/ | 233 cookies | 200, 1.49 MB |
+| www.skyscanner.net | 13 cookies | 405 — AWS WAF challenge page |
+| www.uniqlo.com/sg/en/ | 2 cookies | 403 — Akamai 'Access Denied' |
+
+Reading it: sites without a door need no mint at all; a site with a door the
+browser passed (Carousell, Cloudflare) answers browserlessly once the jar and
+the request shape are right; and the refusals are the vendors' own pages.
+
+**Two kinds of gate, and only one is nameable from the walk:**
+
+- host-based gates — PerimeterX, AWS WAF, Cloudflare, Queue-it — appear in the
+  walk as their own hosts, so `walk::is_gatekeeper` names them before any
+  attempt (Skyscanner showed js/ift.px-cloud.net and the awswaf captcha);
+- edge-based gates — Akamai's, as at Uniqlo — never appear as a host: the
+  refusal arrives from the site's own URL as a plain 403 with
+  `Server: AkamaiGHost`. Nothing in the walk distinguishes it from a normal
+  response except the status and the body's wording.
+
+So a general rule for the harness: the walk names what it can, the status and
+body name the rest, and a 403 from the site's own host with a tiny body is an
+edge gate rather than a site refusal.
+
+Also fixed from this sweep: the mint's target race (Chrome replaces its
+initial about:blank target, so list-and-attach with retries) and the
+empty-session false negative (a walk with no cookies is still a walk).
