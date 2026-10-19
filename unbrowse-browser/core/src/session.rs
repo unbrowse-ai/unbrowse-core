@@ -210,6 +210,43 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             "t": now_secs(),
         }));
     }
+    // Wait for the door, not for the clock: a challenge page runs its own
+    // script and reloads when it passes, so a fixed wait harvests the
+    // challenge. Poll the document until it is no longer a challenge (or the
+    // caller's settle time runs out), and only then harvest.
+    let pass_deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
+    loop {
+        if tokio::time::Instant::now() >= pass_deadline {
+            break;
+        }
+        let probe = client
+            .send_command(
+                "Runtime.evaluate",
+                Some(serde_json::json!({
+                    "expression": "document.title + '|' + location.href",
+                    "returnByValue": true,
+                })),
+                Some(&session_id),
+            )
+            .await
+            .ok();
+        let seen = probe
+            .as_ref()
+            .and_then(|p| p.pointer("/result/value").and_then(|v| v.as_str()))
+            .unwrap_or_default()
+            .to_string();
+        let still_a_door = seen.contains("Just a moment")
+            || seen.contains("Human Verification")
+            || seen.contains("Performing security verification")
+            || seen.contains("Access Denied")
+            || seen.contains("captcha");
+        if !still_a_door && !seen.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
     loop {
@@ -424,6 +461,46 @@ pub fn walk_response(
         if better || exact && best.is_none() {
             best = Some((status, mime, body));
         }
+    }
+    best
+}
+
+/// The page the walk ended on: the last http(s) document a non-gatekeeper host
+/// served. A redirect makes this the right fallback when the requested URL is
+/// not what the browser ended up at.
+pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, String)> {
+    let lines = read_capture(&capture_path(capture_dir, session));
+    let mut best: Option<(u16, String, String)> = None;
+    for v in lines {
+        if v.get("type").and_then(|t| t.as_str()) != Some("response") {
+            continue;
+        }
+        let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default();
+        let Ok(parsed) = url::Url::parse(url) else { continue };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            continue;
+        }
+        let host = parsed.host_str().unwrap_or_default();
+        if host.contains("px-cloud")
+            || host.contains("cloudflare")
+            || host.contains("awswaf")
+            || host.contains("akamai")
+            || host.contains("queue-it")
+        {
+            continue;
+        }
+        let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
+        if !mime.starts_with("text/html") {
+            continue;
+        }
+        let body = v.get("body").and_then(|b| b.as_str()).unwrap_or_default().to_string();
+        if body.is_empty() {
+            continue;
+        }
+        let status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(200) as u16;
+        // Later documents win: the browser navigates forward, and the last
+        // page it settled on is the answer.
+        best = Some((status, mime.to_string(), body));
     }
     best
 }

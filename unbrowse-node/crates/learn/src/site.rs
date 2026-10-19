@@ -239,8 +239,11 @@ impl Site {
         }
 
         // 3. the walk's own response, for whatever the call could not get
-        if let Some((status, _mime, body)) =
-            agent_browser_core::session::walk_response(&capture_dir, &session, url)
+        // The walk's own response for the URL; failing that (a redirect means
+        // the browser ended somewhere else), the page it ended on.
+        let walked_page = agent_browser_core::session::walk_response(&capture_dir, &session, url)
+            .or_else(|| agent_browser_core::session::walk_page(&capture_dir, &session));
+        if let Some((status, _mime, body)) = walked_page
         {
             return Ok(Page {
                 status,
