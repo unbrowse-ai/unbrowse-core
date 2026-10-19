@@ -386,3 +386,39 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     }
     serde_json::json!({ "log": { "entries": entries } })
 }
+
+/// What the walk recorded for a URL: status, mime and body. The browser
+/// fetched it during the mint, so a browserless call that a door refuses can
+/// still be answered — with the page the browser itself received.
+pub fn walk_response(
+    capture_dir: &Path,
+    session: &str,
+    url: &str,
+) -> Option<(u16, String, String)> {
+    let lines = read_capture(&capture_path(capture_dir, session));
+    let mut best: Option<(u16, String, String)> = None;
+    for v in lines {
+        if v.get("type").and_then(|t| t.as_str()) != Some("response") {
+            continue;
+        }
+        let recorded = v.get("url").and_then(|u| u.as_str()).unwrap_or_default();
+        // Exact URL first; a query-less match is the next best thing, since
+        // sites append tracking parameters to the same page.
+        let exact = recorded == url;
+        let loose = recorded.split('?').next() == url.split('?').next();
+        if !exact && !loose {
+            continue;
+        }
+        let status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(200) as u16;
+        let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let body = v.get("body").and_then(|b| b.as_str()).unwrap_or_default().to_string();
+        if body.is_empty() {
+            continue;
+        }
+        best = Some((status, mime, body));
+        if exact {
+            break;
+        }
+    }
+    best
+}
