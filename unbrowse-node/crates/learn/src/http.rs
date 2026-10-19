@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 
+use wreq::IntoEmulation;
+
 use crate::replay::{Fetch, Request, ReplayError};
 use crate::trace::Exchange;
 
@@ -23,10 +25,33 @@ pub struct ChromeFetch {
 impl ChromeFetch {
     pub fn new() -> Result<Self, ReplayError> {
         let rt = tokio::runtime::Runtime::new().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
+        // The latest Chrome profile the crate ships, then aligned with the
+        // browser actually minting our sessions: measured against the minting
+        // Chrome 155 (tls.peet.ws, in-browser), its ClientHello carries 18
+        // counted extensions against the profile's 16 — the two it adds are
+        // ECH GREASE and ALPS. A clearance is bound to the client that earned
+        // it, so the set has to match, not merely resemble.
+        let mut emulation = wreq_util::emulate::Emulation::Chrome149.into_emulation();
+        if std::env::var("UNBROWSE_TLS_DEBUG").is_ok() {
+            eprintln!("[tls] tls_options present: {}", emulation.tls_options.is_some());
+        }
+        if let Some(mut tls) = emulation.tls_options.take() {
+            tls.enable_ech_grease = true;
+            // Chrome sends both ALPS codepoints while the new one rolls out;
+            // the profile defaults to one, which leaves it an extension short.
+            tls.alps_use_new_codepoint = true;
+            if tls.alps_protocols.is_none() {
+                tls.alps_protocols = Some(std::borrow::Cow::Borrowed(&[
+                    wreq::tls::AlpsProtocol::HTTP2,
+                ]));
+            }
+            if std::env::var("UNBROWSE_TLS_DEBUG").is_ok() {
+                eprintln!("[tls] ech_grease={} alps={}", tls.enable_ech_grease, tls.alps_protocols.is_some());
+            }
+            emulation.tls_options = Some(tls);
+        }
         let client = wreq::Client::builder()
-            // The latest Chrome profile the crate ships: TLS extensions, ALPN,
-            // HTTP/2 SETTINGS order and header casing all as Chrome sends them.
-            .emulation(wreq_util::emulate::Emulation::Chrome149)
+            .emulation(emulation)
             .build()
             .map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         Ok(Self { client, rt, user_agent: None })
