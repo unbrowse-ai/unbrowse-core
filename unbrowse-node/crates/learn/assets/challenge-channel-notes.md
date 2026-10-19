@@ -75,3 +75,38 @@ Why the JS hooks cannot do this: the encoder is hand-rolled end to end — no
 `btoa`, no `TextEncoder`, no `crypto.subtle`, no `JSON.stringify` at payload
 scale, and the alphabet (`$`, `-`, `_`) is their own base64. Breakpoints read
 the state the code itself holds, so none of that matters.
+
+## Stage 1 complete: the vocabulary is reversed strings (2026-10-19)
+
+Attach recipe verified end to end (`cdp_scope_dump.py`):
+
+1. find the port (`lsof` on the Chrome pid), `GET /json/list`, pick the
+   queue page target
+2. `Debugger.enable`, `setBreakpointByUrl` on `.*orchestrate/chl_page.*`
+   line 2 column ~166424 (function `e`, the fo sender)
+3. navigate through the front door until the challenge re-runs (retry: the
+   challenge does not re-issue on every navigation)
+4. on `Debugger.paused`, walk `callFrames[i].scopeChain` with
+   `Runtime.getProperties`; arrays >20 elements are the string tables
+
+**The obfuscation is trivial: every string is stored reversed.**
+
+```
+'thgieh' -> height      'emarfi' -> iframe     'kcilc' -> click
+'nioj'   -> join        'tnemucod' -> document 'tpo_lhc_fc_' -> _cf_chl_opt
+'evitcaretni' -> interactive   'deganam' -> managed
+```
+
+Two tables per build (this build: 1452 + 1442 entries; earlier builds
+1633/1621 and 1386/1376 — they rotate). Decoded and saved as
+`challenge-vocabulary.json` (2894 entries; 1408 identifier-like, including
+real JS/DOM names and the per-build `_cf_chl_opt` keys such as cFPWv, cRay,
+cITimeS, cUPMDTk).
+
+Also read live at the breakpoint: the turnstile sitekey (`d2d3316b729e`),
+a session UUID, and a 64-char token with the wire's `$` suffix — the same
+`$`-format as the payload segments, i.e. the token is itself a field.
+
+Next: with plaintext names in hand, the payload object (`qP`/`dE` in the
+paused frame) reads as named fields; Stage 2 (keys) becomes ordinary
+reversing against the 3191-byte fo pair.
