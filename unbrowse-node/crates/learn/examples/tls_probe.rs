@@ -47,24 +47,12 @@ fn main() {
     let r2 = chrome.fetch(&req(url)).unwrap();
     let body = r2.response_body.as_deref().unwrap_or("");
     show("chrome ", body);
-    // The extension diff against the browser: names, in order.
+    // What the door reads, side by side with the browser's own numbers:
+    // JA4 (TLS), the extension count, and the HTTP/2 fingerprint.
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(exts) = v.pointer("/tls/extensions").and_then(|e| e.as_array()) {
-            let names: Vec<String> = exts
-                .iter()
-                .map(|e| e.get("name").and_then(|n| n.as_str()).unwrap_or("?").to_string())
-                .collect();
-            println!("chrome extensions ({}): {}", names.len(), names.join(", "));
-        }
+        let ja4 = v.pointer("/tls/ja4").and_then(|x| x.as_str()).unwrap_or("?");
+        let exts = v.pointer("/tls/extensions").and_then(|e| e.as_array()).map(|a| a.len()).unwrap_or(0);
+        let akamai = v.pointer("/http2/akamai_fingerprint").and_then(|x| x.as_str()).unwrap_or("?");
+        println!("chrome fingerprint: ja4={ja4} extensions={exts} h2_akamai={akamai}");
     }
-
-    // The wall that judges the transport: Carousell's dynamic block.
-    let car = req("https://www.carousell.sg/macbook/q/");
-    let r3 = plain.fetch(&car).unwrap();
-    let r4 = chrome.fetch(&car).unwrap();
-    let head = |e: &unbrowse_learn::trace::Exchange| {
-        e.response_body.as_deref().unwrap_or("").chars().take(70).collect::<String>()
-    };
-    println!("carousell plain  -> {} {}", r3.status, head(&r3));
-    println!("carousell chrome -> {} {}", r4.status, head(&r4));
 }
