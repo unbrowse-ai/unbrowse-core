@@ -135,7 +135,7 @@ fn response_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
             out.push((v.clone(), At::Header { name: name.to_ascii_lowercase() }));
         }
     }
-    if let Some(json) = ex.response_body.as_deref().and_then(|b| serde_json::from_str::<Value>(b).ok()) {
+    if let Some(json) = ex.json_body() {
         for (pointer, v) in json_leaves(&json) {
             out.push((v, At::Json { pointer }));
         }
@@ -157,7 +157,7 @@ pub fn extract(ex: &crate::trace::Exchange, at: &At) -> Option<String> {
         At::SetCookie { name } => ex.set_cookies().into_iter().find(|(k, _)| k == name).map(|(_, v)| v),
         At::Header { name } => ex.response_header(name).map(str::to_string),
         At::Json { pointer } => {
-            let json: Value = serde_json::from_str(ex.response_body.as_deref()?).ok()?;
+            let json: Value = ex.json_body()?;
             match json.pointer(pointer)? {
                 Value::String(s) => Some(s.clone()),
                 Value::Null | Value::Object(_) | Value::Array(_) => None,
