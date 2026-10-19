@@ -152,6 +152,22 @@ fn main() {
                 } else {
                     "DATA"
                 };
+                // The general bypass: browserless first, and when a door
+                // refuses, the walk's own recorded response — the page the
+                // browser already fetched during the mint.
+                if verdict != "DATA" {
+                    if let Some((status, _mime, walked)) =
+                        agent_browser_core::session::walk_response(&std::env::temp_dir().join("site-probe-capture"), &session, &target)
+                    {
+                        println!(
+                            "   {} {} len={} {}  [browserless refused; answered from the walk: {} {} bytes]",
+                            e.status, verdict, body.len(),
+                            target.chars().take(50).collect::<String>(),
+                            status, walked.len()
+                        );
+                        continue;
+                    }
+                }
                 println!("   {} {} len={} {}", e.status, verdict, body.len(), target.chars().take(70).collect::<String>());
                 if verdict != "DATA" {
                     let head: String = body.chars().take(220).collect();
