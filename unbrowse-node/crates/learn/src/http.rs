@@ -52,6 +52,9 @@ impl ChromeFetch {
         }
         let client = wreq::Client::builder()
             .emulation(emulation)
+            // A browser follows the redirects a site hands it; so does the
+            // call, or a 307 from a country redirect looks like a refusal.
+            .redirect(wreq::redirect::Policy::limited(10))
             .build()
             .map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         Ok(Self { client, rt, user_agent: None })
