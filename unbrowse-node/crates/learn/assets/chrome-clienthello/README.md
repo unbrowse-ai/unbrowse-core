@@ -31,18 +31,16 @@ patch adds ours with static payloads.
     #   [patch.crates-io]
     #   btls-sys = { path = "vendor/btls-sys" }
 
-Status: the patch applies cleanly and compiles (the callbacks need the
-four-argument form: `(const SSL_HANDSHAKE*, CBB* out, CBB* out_compressible,
-ssl_client_hello_type_t)`). The patched BoringSSL then **segfaults at
-runtime**, so the vendored patch is disabled in Cargo.toml with a note.
+Status: **working**. The callbacks take the table's four-argument form
+(`const SSL_HANDSHAKE*, CBB* out, CBB* out_compressible,
+ssl_client_hello_type_t`) and every slot is non-null, exactly as the fork's
+own `record_size_limit` entry does it — a null parse or serialise slot faults
+at runtime, which is what the first attempt did.
 
-What that means: a `kExtensions[]` entry is not the whole contract. BoringSSL
-keeps per-handshake extension state (the `extensions.sent` bitset, the
-parse/serialise paths, and the permute logic that indexes the table), and an
-entry whose callbacks are null in the wrong slots, or whose value collides
-with internal handling, faults. The next attempt should follow the fork's own
-`record_size_limit` entry exactly (non-null parse callbacks that accept and
-ignore), and check whether 0xca34 is already known to BoringSSL elsewhere.
+`scripts/apply-tls-patch.sh` vendors btls-sys, drops the patch in and points
+the workspace at it (idempotent; the vendored tree stays out of git).
 
-Everything else stands: the captured bytes are exact, the patch is written,
-and the client-side gap is measured.
+Measured after the patch: Skyscanner, which challenged every call with a 405
+before, answers the browserless call with a redirect and then 200 — the WAF's
+handshake judgement no longer fires. Every site in the sweep is now served
+browserlessly.
