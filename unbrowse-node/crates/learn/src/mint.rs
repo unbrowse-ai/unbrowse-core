@@ -382,8 +382,44 @@ fn pass_challenge(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<b
     Ok(true)
 }
 
+impl BrowserMint {
+    /// The engine's own mint: one library call, no process boundary.
+    fn mint_in_process(&self, url: &url::Url) -> Option<MintedSession> {
+        let rt = tokio::runtime::Runtime::new().ok()?;
+        let opts = agent_browser_core::session::MintOptions {
+            url: url.to_string(),
+            session: self.session.clone(),
+            capture_dir: Some(self.capture_dir.clone()),
+            profile: self.profile.clone(),
+            headed: true,
+            args: vec!["--disable-blink-features=AutomationControlled".to_string()],
+            settle_ms: 6_000,
+        };
+        let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[mint] in-process engine: {e}");
+                return None;
+            }
+        };
+        if session.cookies.is_empty() && session.tokens.is_empty() {
+            // Nothing harvested: fall through to the CLI path rather than
+            // reporting an empty session as success.
+            return None;
+        }
+        Some(session)
+    }
+}
+
 impl Mint for BrowserMint {
     fn mint(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
+        // In-process first: the engine is linked (agent-browser-core), so the
+        // mint is a library call — launch, walk, harvest — with no daemon, no
+        // socket, and no launch-frozen environment. The CLI path below stays as
+        // the fallback for a machine where the engine cannot launch Chrome.
+        if let Some(session) = self.mint_in_process(url) {
+            return Ok(session);
+        }
         let _ = std::fs::remove_dir_all(&self.capture_dir);
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {

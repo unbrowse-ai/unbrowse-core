@@ -178,7 +178,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
 
     // Harvest: the cookies the browser would send are the session.
     let cookies = client
-        .send_command("Network.getAllCookies", Some(serde_json::json!({})), None)
+        .send_command("Network.getAllCookies", Some(serde_json::json!({})), Some(&session_id))
         .await
         .map_err(|e| format!("cookies: {e}"))?;
     let mut session = MintedSession::default();
