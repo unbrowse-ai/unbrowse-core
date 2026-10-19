@@ -113,6 +113,9 @@ pub struct BrowserMint {
     /// The site this mint serves; `_host` only marks the struct's intent for
     /// the caller that constructs it.
     pub _host: String,
+    /// The user agent the walk presents. `None` leaves Chrome's own: a site
+    /// that refuses an unknown agent is passed by presenting a browser's.
+    pub user_agent: Option<String>,
     /// A persistent Chrome profile for the site, so each mint runs in a
     /// browser that remembers: cookies, history and the reputation a challenge
     /// scores accumulate across runs. The difference between a fresh profile
@@ -393,15 +396,15 @@ impl BrowserMint {
             profile: self.profile.clone(),
             headed: true,
             args: {
-                // The browser presents the node's own identity: the clearance
-                // it earns is bound to that name, and the browserless client
-                // can then present the same name honestly.
-                let ua = std::env::var("UNBROWSE_MINT_UA")
-                    .unwrap_or_else(|_| "unbrowse-node/0.1.0".to_string());
-                vec![
-                    "--disable-blink-features=AutomationControlled".to_string(),
-                    format!("--user-agent={ua}"),
-                ]
+                // The browser presents the identity the caller chose: by
+                // default the node's own, so a clearance is bound to a name
+                // the stack owns; `None` leaves Chrome's, for sites that
+                // refuse an unknown agent.
+                let mut args = vec!["--disable-blink-features=AutomationControlled".to_string()];
+                if let Some(ua) = &self.user_agent {
+                    args.push(format!("--user-agent={ua}"));
+                }
+                args
             },
             settle_ms: 6_000,
         };
