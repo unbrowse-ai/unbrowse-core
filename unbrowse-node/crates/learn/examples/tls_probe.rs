@@ -45,7 +45,18 @@ fn main() {
 
     let mut chrome = ChromeFetch::new().unwrap().with_identity(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")));
     let r2 = chrome.fetch(&req(url)).unwrap();
-    show("chrome ", r2.response_body.as_deref().unwrap_or(""));
+    let body = r2.response_body.as_deref().unwrap_or("");
+    show("chrome ", body);
+    // The extension diff against the browser: names, in order.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(exts) = v.pointer("/tls/extensions").and_then(|e| e.as_array()) {
+            let names: Vec<String> = exts
+                .iter()
+                .map(|e| e.get("name").and_then(|n| n.as_str()).unwrap_or("?").to_string())
+                .collect();
+            println!("chrome extensions ({}): {}", names.len(), names.join(", "));
+        }
+    }
 
     // The wall that judges the transport: Carousell's dynamic block.
     let car = req("https://www.carousell.sg/macbook/q/");

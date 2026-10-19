@@ -141,3 +141,30 @@ Carousell call should answer.
 Also measured, same session: the IP the door sees, the HTTP version (h2), and
 the UA — all available from the browser itself, which makes this environment's
 ground truth cheap to re-check whenever the browser updates.
+
+## The two extensions, named (2026-10-19, continued)
+
+Extension lists, both sides, same instrument (tls.peet.ws):
+
+- browser (Chrome 155): 20 entries, 2 GREASE → **18 counted**
+- our client: 18 entries, 2 GREASE → **16 counted**
+
+The diff is exactly two, and both are Chrome's transition-era extensions:
+
+| extension | ours | browser |
+|---|---|---|
+| `application_settings` new codepoint (17613) | ✓ | ✓ |
+| `application_settings` old codepoint (51764, 0xCA34) | ✗ | ✓ |
+| unknown 4832 (0x12E0) | ✗ | ✓ |
+
+wreq exposes `alps_use_new_codepoint`, `alps_protocols` and `enable_ech_grease`
+and we set all three (verified in the built emulation), which brought the
+client from 16 to its current set — but the old ALPS codepoint and 4832 are
+not emitted by the profile's TLS layer, so the JA4 stays
+`t13d1516h2_8daaf6152771_d8a2da3f94cd` against the browser's
+`t13d1518h2_8daaf6152771_4980c97edce0`.
+
+Next: emit those two (a patched btls profile, or a client that composes the
+ClientHello directly), then re-check both the JA4 string and the Carousell
+call — the verifier is already in the loop (`tls_probe` prints our list beside
+the browser's).
