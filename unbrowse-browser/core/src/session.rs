@@ -160,6 +160,9 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             Some(&session_id),
         )
         .await;
+    // Subscribe before navigating: the walk's first exchange is the page
+    // itself, and a subscription made after the navigation misses it.
+    let mut events = client.subscribe_raw();
     client
         .send_command(
             "Page.enable",
@@ -189,7 +192,6 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             "t": now_secs(),
         }));
     }
-    let mut events = client.subscribe_raw();
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
     loop {
