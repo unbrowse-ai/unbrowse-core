@@ -59,7 +59,12 @@ fn main() {
         println!("== gates on the way: {}", gates.join(", "));
     }
 
-    let g = match graph_from_walk(&capture_dir, &session, site_page(&site)) {
+    // The goal is the page asked for; if the walk landed elsewhere (a redirect
+    // or a country domain), the site's own last document is the goal.
+    let asked_path = url.path().to_string();
+    let g = match graph_from_walk(&capture_dir, &session, |e| {
+        e.url.path() == asked_path || site_page(&site)(e)
+    }) {
         Ok(g) => g,
         Err(e) => {
             println!("== graph error: {e:?}");
@@ -72,6 +77,21 @@ fn main() {
         g.steps.last().map(|s| s.url.clone()).unwrap_or_default()
     );
 
+    // What the route will send: the walk's own headers, field by field.
+    if let Some(step) = g.steps.last() {
+        let mut shown = 0;
+        for f in &step.fields {
+            if let unbrowse_learn::Loc::Header(name) = &f.loc {
+                if shown < 12 {
+                    println!("   header {name}: {:?}", f.class);
+                    shown += 1;
+                }
+            }
+        }
+        if shown == 0 {
+            println!("   (no header fields on the target step)");
+        }
+    }
     let store = std::env::temp_dir().join("dag-call-jar");
     let _ = std::fs::create_dir_all(&store);
     let _ = std::fs::write(store.join(format!("{host}.json")), serde_json::to_string(&jar).unwrap_or_default());
