@@ -307,3 +307,64 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     chrome.kill();
     Ok(session)
 }
+
+/// The walk as HAR 1.2: the capture's request/response lines paired into
+/// entries. This is the harness-level hand-off — a mint produces a trace that
+/// route learning can build a graph from, with no CLI and no daemon involved.
+pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
+    let lines = read_capture(&capture_path(capture_dir, session));
+    let mut pending: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for v in lines {
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("request") => {
+                let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
+                if url.starts_with("data:") || url.starts_with("blob:") {
+                    continue;
+                }
+                pending.insert(url, v);
+            }
+            Some("response") => {
+                let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
+                let Some(req) = pending.remove(&url) else { continue };
+                let pairs = |o: Option<&serde_json::Value>| -> Vec<serde_json::Value> {
+                    o.and_then(|h| h.as_object())
+                        .map(|h| {
+                            h.iter()
+                                .map(|(k, val)| serde_json::json!({ "name": k, "value": val }))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("").to_string();
+                let resource_type = if mime.contains("html") {
+                    "Document"
+                } else if mime.contains("json") {
+                    "XHR"
+                } else if mime.contains("css") {
+                    "Stylesheet"
+                } else if mime.contains("javascript") {
+                    "Script"
+                } else {
+                    "Other"
+                };
+                entries.push(serde_json::json!({
+                    "_resourceType": resource_type,
+                    "request": {
+                        "method": req.get("method").cloned().unwrap_or_default(),
+                        "url": url,
+                        "headers": pairs(req.get("headers")),
+                    },
+                    "response": {
+                        "status": v.get("status").cloned().unwrap_or(serde_json::json!(200)),
+                        "headers": pairs(v.get("headers")),
+                        "content": { "mimeType": mime, "text": v.get("body").cloned().unwrap_or_default() },
+                    },
+                }));
+            }
+            _ => {}
+        }
+    }
+    serde_json::json!({ "log": { "entries": entries } })
+}
