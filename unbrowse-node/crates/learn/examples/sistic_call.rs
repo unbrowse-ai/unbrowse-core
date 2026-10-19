@@ -93,7 +93,47 @@ fn main() {
     for (n, step) in g.steps.iter().enumerate().take(10) {
         println!("  step {} [{}] {} {} (recorded {})", n, step.exchange, step.method, step.url.chars().take(60).collect::<String>(), step.status);
     }
+    for f in &g.steps[3].fields {
+        if let unbrowse_learn::Loc::Cookie(_) = f.loc {
+            println!("  step3 {:?}: {:?}", f.loc, f.class);
+        }
+    }
+    // every step that sets a cookie in the capture, with its exchange
+    for (n, step) in g.steps.iter().enumerate() {
+        let sets: Vec<String> = step.fields.iter().filter_map(|f| match (&f.loc, &f.class) {
+            (unbrowse_learn::Loc::Cookie(name), unbrowse_learn::Class::Derived { origin })
+                if matches!(origin.at, unbrowse_learn::provenance::At::SetCookie { .. }) => Some(name.clone()),
+            _ => None,
+        }).collect();
+        if !sets.is_empty() {
+            println!("  issuer step {} [{}] {} sets {:?}", n, step.exchange, step.url.chars().take(45).collect::<String>(), sets);
+        }
+    }
     let login = g.steps.iter().position(|s| s.url.contains("/login"));
+    if let Some(l) = login {
+        // Is the checkcart that recorded 200 a value ancestor of the login?
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![l];
+        let mut hits_423 = false;
+        while let Some(p) = stack.pop() {
+            for f in &g.steps[p].fields {
+                if let unbrowse_learn::Class::Derived { origin } = &f.class {
+                    if origin.exchange == 423 { hits_423 = true; }
+                    if let Some(q) = g.steps.iter().position(|s| s.exchange == origin.exchange) {
+                        if seen.insert(q) { stack.push(q); }
+                    }
+                }
+            }
+        }
+        println!("  login ancestor-of-423: {} (ancestors: {})", hits_423, seen.len());
+        println!("  login step {}: url={:?}", l, g.steps[l].url);
+        for f in &g.steps[l].fields {
+            match &f.class {
+                unbrowse_learn::Class::Derived { origin } => println!("    login {:?} <- ex {} {:?}", f.loc, origin.exchange, origin.at),
+                c => println!("    login {:?} class {:?}", f.loc, c),
+            }
+        }
+    }
     println!("  guest-login step in chain: {:?}", login);
     // Dangling origins: a Derived field whose source exchange is not itself a
     // step means the chain can never satisfy it.
