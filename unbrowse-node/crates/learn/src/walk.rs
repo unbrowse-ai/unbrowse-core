@@ -67,13 +67,17 @@ pub fn site_page(site: &str) -> impl Fn(&Exchange) -> bool + '_ {
 /// Where the walk actually landed: the site suffix of the last document that
 /// is not a gatekeeper's.
 pub fn landed_site(trace: &Trace) -> Option<String> {
+    // The FIRST document is the navigation the walk performed (after any
+    // redirect). Later documents are third-party iframes — ads, consent
+    // frames — which are not where the walk landed.
     trace
         .exchanges
         .iter()
+        .filter(|e| matches!(e.url.scheme(), "http" | "https"))
         .filter(|e| e.resource_type.as_deref() == Some("Document"))
         .filter_map(|e| e.url.host_str().map(|h| h.to_string()))
         .filter(|h| !is_gatekeeper(h))
-        .next_back()
+        .next()
         .map(|h| site_suffix(&h))
 }
 
