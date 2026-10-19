@@ -48,3 +48,30 @@ the tracer appends per session name, so counts from mixed runs lie).
 - The tracer skips image bodies in text mode; `is_challenge_channel` keeps
   the `ci` channel's bytes.
 - Cross-origin frames exfil via `postMessage` to the top collector.
+
+## Stage 2's unlock: a second CDP client (2026-10-19)
+
+The fork launches Chrome with `--remote-debugging-port=0`; the ephemeral port
+is discoverable and the endpoint answers:
+
+```
+lsof -nP -iTCP -sTCP:LISTEN -a -p <chrome-pid>   # -> 127.0.0.1:<port>
+curl http://127.0.0.1:<port>/json/version        # -> Browser: Chrome/155…
+```
+
+So a debugger can attach alongside the daemon:
+
+1. `GET /json/list` → the page target's `webSocketDebuggerUrl`
+2. `Debugger.enable`; `Debugger.setBreakpointByUrl` on the orchestrate script
+   (line 2, column ≈166424 — function `e`, the `fo` sender found from the
+   stack trace)
+3. On `Debugger.paused`, walk `callFrames[1].scopeChain` and
+   `Runtime.getProperties` the caller's locals: that frame built the payload,
+   so its scope holds the **plaintext fields** before the hand-rolled encoder
+   ran. One pause gives the schema; repeated pauses give plaintext/ciphertext
+   pairs.
+
+Why the JS hooks cannot do this: the encoder is hand-rolled end to end — no
+`btoa`, no `TextEncoder`, no `crypto.subtle`, no `JSON.stringify` at payload
+scale, and the alphabet (`$`, `-`, `_`) is their own base64. Breakpoints read
+the state the code itself holds, so none of that matters.
