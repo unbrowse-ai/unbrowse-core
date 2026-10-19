@@ -220,7 +220,28 @@ impl Site {
             body: None,
             exchange: 0,
         };
-        let browserless = chrome.fetch(&req);
+        // Some doors judge the client's shape probabilistically: the same
+        // call passes one moment and is challenged the next. Retrying costs
+        // nothing but a moment — the walk, the jar and the headers are already
+        // in hand — and turns a flaky door into a reliable one.
+        let mut browserless = chrome.fetch(&req);
+        for _ in 0..3 {
+            let refused = match &browserless {
+                Ok(e) => {
+                    let body = e.response_body.as_deref().unwrap_or("");
+                    e.status >= 400
+                        || body.contains("Just a moment")
+                        || body.contains("Human Verification")
+                        || body.contains("Performing security verification")
+                }
+                Err(_) => true,
+            };
+            if !refused {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            browserless = chrome.fetch(&req);
+        }
         if let Ok(e) = &browserless {
             let body = e.response_body.clone().unwrap_or_default();
             let refused = e.status >= 400
