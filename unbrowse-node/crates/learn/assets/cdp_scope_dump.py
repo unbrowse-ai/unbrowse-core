@@ -59,6 +59,35 @@ frames = paused.get("callFrames", [])[:4]
 print("paused at:", frames[0].get("functionName"), frames[0].get("location"), flush=True)
 for fi, f in enumerate(frames):
     print(f"--- frame {fi}: {f.get('functionName')} @ {f.get('location',{}).get('lineNumber')}:{f.get('location',{}).get('columnNumber')}")
+    # Object-typed scope values: the payload under construction, field by field.
+    for scope in f.get("scopeChain", []):
+        obj = scope.get("object", {})
+        oid = obj.get("objectId")
+        if not oid:
+            continue
+        props = send("Runtime.getProperties", {"objectId": oid, "ownProperties": True})
+        for pr in props.get("result", []):
+            if not pr.get("enumerable"):
+                continue
+            v = pr.get("value", {})
+            if v.get("type") != "object" or v.get("description") != "Object":
+                continue
+            inner = send("Runtime.getProperties", {"objectId": v["objectId"], "ownProperties": True})
+            fields = []
+            for ip in inner.get("result", []):
+                if not ip.get("enumerable"):
+                    continue
+                nm = ip.get("name", "")
+                iv = ip.get("value", {})
+                t = iv.get("type")
+                if t == "string":
+                    fields.append(f"{nm}={str(iv.get('value'))[:60]!r}")
+                elif t in ("number", "boolean"):
+                    fields.append(f"{nm}={iv.get('value')}")
+                elif t == "object":
+                    fields.append(f"{nm}=<{iv.get('description','')[:30]}>")
+            if len(fields) >= 3:
+                print(f"    OBJECT {pr.get('name')} ({len(fields)}): " + "; ".join(fields[:20]))
     for scope in f.get("scopeChain", []):
         obj = scope.get("object", {})
         oid = obj.get("objectId")
