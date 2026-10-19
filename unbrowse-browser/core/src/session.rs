@@ -12,6 +12,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::capture::{now_secs, CaptureLog};
+
 /// What a browser walk hands to the next caller: cookies and derived tokens.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MintedSession {
@@ -173,8 +175,57 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         )
         .await?;
 
-    // The walk: let the page load, run its scripts, and settle.
-    tokio::time::sleep(std::time::Duration::from_millis(opts.settle_ms.max(3_000))).await;
+    // The walk: let the page load, run its scripts, and settle — recording the
+    // requests the browser makes, so a caller can replay the exact shape the
+    // site's door expects (its headers, not merely its cookies).
+    let mut log = opts
+        .capture_dir
+        .as_ref()
+        .and_then(|dir| CaptureLog::open_in(dir, &opts.session));
+    if let Some(log) = log.as_mut() {
+        log.write(serde_json::json!({
+            "type": "mint",
+            "url": opts.url,
+            "t": now_secs(),
+        }));
+    }
+    let mut events = client.subscribe_raw();
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, events.recv()).await {
+            Ok(Ok(msg)) => {
+                if let Some(log) = log.as_mut() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                        if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
+                            let req = v.pointer("/params/request").cloned().unwrap_or_default();
+                            let headers: serde_json::Map<String, serde_json::Value> = req
+                                .get("headers")
+                                .and_then(|h| h.as_object())
+                                .map(|h| {
+                                    h.iter()
+                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            log.write(serde_json::json!({
+                                "type": "request",
+                                "t": now_secs(),
+                                "method": req.get("method").cloned().unwrap_or_default(),
+                                "url": req.get("url").cloned().unwrap_or_default(),
+                                "headers": headers,
+                            }));
+                        }
+                    }
+                }
+            }
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
 
     // Harvest: the cookies the browser would send are the session.
     let cookies = client
