@@ -7,6 +7,5 @@ edition = "2021"
 license = "Apache-2.0"
 version = "0.1.0"
 
-# btls-sys patch disabled: the chrome-ext patch applies and compiles, but the
-# patched BoringSSL segfaults at runtime. Artifacts and the finding live in
-# crates/learn/assets/chrome-clienthello/ and vendor/btls-sys/patches/.
+[patch.crates-io]
+btls-sys = { path = "vendor/btls-sys" }

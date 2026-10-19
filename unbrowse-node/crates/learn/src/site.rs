@@ -249,6 +249,25 @@ impl Site {
                 || body.contains("Performing security verification")
                 || body.contains("Human Verification");
             if !refused {
+                // A browserless answer can still be a shell the page hydrates
+                // in JavaScript. When the walk's own page is far larger, it is
+                // the hydrated one: serve that, and say so.
+                let walked_size = agent_browser_core::session::walk_page(&capture_dir, &session)
+                    .map(|(_, _, b)| b.len())
+                    .unwrap_or(0);
+                if walked_size > body.len() * 4 && walked_size > 20_000 {
+                    if let Some((status, _mime, walked)) =
+                        agent_browser_core::session::walk_page(&capture_dir, &session)
+                    {
+                        return Ok(Page {
+                            status,
+                            body: walked,
+                            source: Source::Walk,
+                            cookies: jar.cookies.len(),
+                            gates,
+                        });
+                    }
+                }
                 return Ok(Page {
                     status: e.status,
                     body,
