@@ -222,3 +222,36 @@ edge gate rather than a site refusal.
 Also fixed from this sweep: the mint's target race (Chrome replaces its
 initial about:blank target, so list-and-attach with retries) and the
 empty-session false negative (a walk with no cookies is still a walk).
+
+## The wider sweep: 11 of 11 browserless (2026-10-20)
+
+Same harness API (`Site::fetch`), after the TLS patch that emits Chrome's two
+extra extensions:
+
+| site | status | bytes | from | gates named |
+|---|---|---|---|---|
+| en.wikipedia.org | 200 | 2.33 MB | browserless | — |
+| news.ycombinator.com | 200 | 34 KB | browserless | — |
+| carousell.sg/toys/q/ | 200 | 1.49 MB | browserless | cloudflare, cloudfront |
+| skyscanner.net | 200 | — | browserless | perimeterx (js/ift/client) |
+| uniqlo.com/sg | 200 | 1.87 MB | browserless | queue-it, akamai |
+| stackoverflow.com/questions | 200 | 215 KB | browserless | challenges.cloudflare.com |
+| github.com/rust-lang/rust | 200 | 365 KB | browserless | — |
+| reddit.com/r/programming/ | 200 | 527 KB | browserless | — |
+| lazada.sg | 200 | 471 KB | browserless | — |
+| bbc.com/news | 200 | 374 KB | browserless | — |
+| booking.com | 200 | 475 KB | browserless | awswaf (edge.sdk) |
+
+No fallback was needed for any of them: every call was answered by the
+browserless path. Cost is dominated by the walk (7 to 13 seconds per site,
+one browser visit each); the calls themselves are milliseconds.
+
+The pattern that got here, in order of how often it mattered:
+
+1. request shape (the walk's own headers over browser-shaped defaults);
+2. session (the mint's jar);
+3. handshake (the patched two extensions — this is what turned 405s into
+   200s on the sites whose WAF judged the ClientHello);
+4. identity negotiation (our agent first, the browser's when refused);
+5. waiting for the door in the walk rather than a fixed time;
+6. the walk as the fallback, when a site refuses the browser itself.
