@@ -79,6 +79,7 @@ impl RouteClient {
         let host = self.graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string());
         self.browser = host.map(|host| BrowserMint {
             browser: browser.to_string(),
+            cdp_endpoint: None,
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
             session: "route-client".into(),
             capture_dir: std::env::temp_dir().join("route-client-capture"),

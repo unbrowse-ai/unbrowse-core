@@ -8,6 +8,7 @@ fn main() {
         .unwrap_or_else(|| "https://www.carousell.sg/toys/q/".to_string());
     let mut mint = BrowserMint {
         browser: "unused-in-process".into(),
+        cdp_endpoint: None,
         user_agent: Some("unbrowse-node/0.1.0".to_string()),
         session: "mintprobe".into(),
         capture_dir: std::env::temp_dir().join("mintprobe-capture"),
