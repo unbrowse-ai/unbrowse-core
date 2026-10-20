@@ -61,6 +61,10 @@ impl Page {
 pub struct Site {
     pub profile_root: PathBuf,
     pub capture_root: PathBuf,
+    /// Where minted sessions persist, one file per host. A jar that still
+    /// works skips the walk entirely: the first call to a site pays for the
+    /// browser, every call after it is plain HTTP.
+    pub jar_root: PathBuf,
     /// How long a walk lets the page settle before harvesting.
     pub settle_ms: u64,
 }
@@ -77,6 +81,7 @@ impl Site {
         Self {
             profile_root: home.join(".unbrowse/profiles"),
             capture_root: std::env::temp_dir().join("unbrowse-captures"),
+            jar_root: home.join(".unbrowse/jars"),
             settle_ms: 6_000,
         }
     }
@@ -144,6 +149,11 @@ impl Site {
     /// passes. Starting honest and adapting on refusal keeps the stack's name
     /// on every site that accepts it.
     pub fn fetch(&self, url: &str) -> Result<Page, String> {
+        // Fast path: a jar that still works means no browser at all. This is
+        // what makes repeated unbrowsing cheap — the walk is paid once.
+        if let Some(page) = self.cached_call(url) {
+            return Ok(page);
+        }
         let first = self.attempt(url, Some(NODE_USER_AGENT), "self");
         match &first {
             Ok(page) if page.status < 400 => return first,
@@ -157,6 +167,61 @@ impl Site {
             (Err(_), Ok(b)) => Ok(b.clone()),
             (Err(e), Err(_)) => Err(e.clone()),
         }
+    }
+
+    /// The host's jar file, if one was minted before.
+    fn jar_path(&self, host: &str) -> PathBuf {
+        self.jar_root.join(format!("{host}.json"))
+    }
+
+    fn read_jar(&self, host: &str) -> HashMap<String, String> {
+        std::fs::read_to_string(self.jar_path(host))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_jar(&self, host: &str, jar: &HashMap<String, String>) {
+        let _ = std::fs::create_dir_all(&self.jar_root);
+        if let Ok(s) = serde_json::to_string(jar) {
+            let _ = std::fs::write(self.jar_path(host), s);
+        }
+    }
+
+    /// Call the URL with the stored session, no browser: the fast path.
+    fn cached_call(&self, url: &str) -> Option<Page> {
+        let parsed: url::Url = url.parse().ok()?;
+        let host = parsed.host_str()?.to_string();
+        let jar = self.read_jar(&host);
+        if jar.is_empty() {
+            return None;
+        }
+        let cookies: String = jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+        let headers = Self::browser_headers(&host, &cookies);
+        let mut chrome = ChromeFetch::new().ok()?.with_identity(NODE_USER_AGENT);
+        let req = Request {
+            method: "GET".into(),
+            url: parsed,
+            headers,
+            body: None,
+            exchange: 0,
+        };
+        let e = chrome.fetch(&req).ok()?;
+        let body = e.response_body.clone().unwrap_or_default();
+        let refused = e.status >= 400
+            || body.contains("Just a moment")
+            || body.contains("Human Verification")
+            || body.contains("Performing security verification");
+        if refused {
+            return None;
+        }
+        Some(Page {
+            status: e.status,
+            body,
+            source: Source::Browserless,
+            cookies: jar.len(),
+            gates: Vec::new(),
+        })
     }
 
     fn attempt(&self, url: &str, user_agent: Option<&str>, tag: &str) -> Result<Page, String> {
@@ -177,6 +242,9 @@ impl Site {
             user_agent: user_agent.map(|u| u.to_string()),
         };
         let jar = mint.mint(&parsed).map_err(|e| format!("mint: {e:?}"))?;
+        if !jar.cookies.is_empty() {
+            self.write_jar(&host, &jar.cookies);
+        }
 
         // What the walk saw: the gates on the way.
         let gates: Vec<String> = crate::walk::trace_from_walk(&capture_dir, &session)
