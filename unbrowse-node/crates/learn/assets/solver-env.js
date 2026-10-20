@@ -49,6 +49,41 @@ FakeXHR.prototype.send = function (body) {
 defGlobal('XMLHttpRequest', FakeXHR);
 
 // --- the identity layer.
+// Chrome's plugin surface: 5 PDF-viewer plugins and 2 mime types, indexable
+// like the real PluginArray/MimeTypeArray (plugins[i] must be a Plugin).
+function makeMimeType(type, suffixes, description) {
+  const t = { type, suffixes, description, enabledPlugin: null };
+  return t;
+}
+function makePlugin(name, filename, description, mimes) {
+  const p = { name, filename, description, length: mimes.length, version: '' };
+  mimes.forEach((mt, i) => { p[i] = mt; mt.enabledPlugin = p; });
+  p.item = (i) => (i == null ? undefined : p[i] || null);
+  p.namedItem = (n) => mimes.find((mt) => mt.type === n) || null;
+  return p;
+}
+function makePluginArray() {
+  const pdf = () => makeMimeType('application/pdf', 'pdf', 'Portable Document Format');
+  const textPdf = () => makeMimeType('text/pdf', 'pdf', 'Portable Document Format');
+  const list = [
+    makePlugin('PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format', [pdf(), textPdf()]),
+    makePlugin('Chrome PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format', [pdf(), textPdf()]),
+    makePlugin('Chromium PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format', [pdf(), textPdf()]),
+    makePlugin('Microsoft Edge PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format', [pdf(), textPdf()]),
+    makePlugin('WebKit built-in PDF', 'internal-pdf-viewer', 'Portable Document Format', [pdf(), textPdf()]),
+  ];
+  const arr = { length: list.length, item: (i) => (i == null ? undefined : list[i] || null), namedItem: (n) => list.find((p) => p.name === n) || null, refresh: () => {} };
+  list.forEach((p, i) => { arr[i] = p; });
+  return arr;
+}
+function makeMimeTypeArray() {
+  const plugins = makePluginArray();
+  const list = [makeMimeType('application/pdf', 'pdf', 'Portable Document Format'), makeMimeType('text/pdf', 'pdf', 'Portable Document Format')];
+  list.forEach((mt, i) => { mt.enabledPlugin = plugins[i % plugins.length]; });
+  const arr = { length: list.length, item: (i) => (i == null ? undefined : list[i] || null), namedItem: (n) => list.find((m) => m.type === n) || null };
+  list.forEach((m, i) => { arr[i] = m; });
+  return arr;
+}
 const nav = {
   userAgent: identity.userAgent,
   appVersion: identity.userAgent.slice(8),
@@ -62,8 +97,11 @@ const nav = {
   webdriver: undefined,
   getBattery: () => Promise.resolve({ charging: true, chargingTime: 0, dischargingTime: Infinity, level: 1 }),
   permissions: { query: (d) => Promise.resolve({ state: d && d.name === 'notifications' ? 'default' : 'granted', status: d && d.name === 'notifications' ? 'default' : 'granted' }) },
-  plugins: Object.freeze({ length: 5, item: () => ({}), namedItem: () => ({}) }),
-  mimeTypes: Object.freeze({ length: 2, item: () => ({}), namedItem: () => ({}) }),
+  // PluginArray/MimeTypeArray must be indexable: the encoder reads
+  // navigator.plugins[i].toString(). A bare { length } stub yields undefined
+  // there, the VM falls back to the bare name, and the type cast throws.
+  plugins: makePluginArray(),
+  mimeTypes: makeMimeTypeArray(),
   getGamepads: () => [],
   connection: { effectiveType: '4g', rtt: 50, downlink: 10, saveData: false },
 };
@@ -80,8 +118,8 @@ const storage = (() => {
     get length() { return m.size; },
   };
 })();
-defGlobal('localStorage', storage);
-defGlobal('sessionStorage', storage);
+defGlobal('localStorage', track(storage, 'localStorage'));
+defGlobal('sessionStorage', track(storage, 'sessionStorage'));
 
 const doc = {
   readyState: 'complete',
@@ -111,13 +149,31 @@ const doc = {
 };
 const probeLog = [];
 defGlobal('__probes', probeLog);
+// Any unknown value: a callable proxy that answers every property and every
+// call with another one. The orchestrate walks namespaces of arbitrary depth
+// (`K[a][b][c]()`), so a one-level stub is not enough — and a plain function
+// breaks at depth 2 because its properties are undefined.
+function anyValue(label) {
+  return new Proxy(function () {}, {
+    get(t, k) {
+      if (k === Symbol.toPrimitive || k === 'valueOf' || k === 'toString') {
+        return () => '';
+      }
+      if (typeof k === 'string') probeLog.push(label + '.' + k);
+      return anyValue(label + '.' + String(k));
+    },
+    apply() { return anyValue(label + '()'); },
+    construct() { return anyValue(label + '()'); },
+    has() { return true; },
+  });
+}
 function track(obj, label) {
   return new Proxy(obj, {
     get(t, k, r) {
       const v = Reflect.get(t, k, r);
       if (v === undefined && typeof k === 'string') {
         probeLog.push(label + '.' + k);
-        return (...a) => track({ __noop: true }, label + '.' + k + '()');
+        return anyValue(label + '.' + k);
       }
       return v;
     },
@@ -202,6 +258,27 @@ function makeElement(tag) {
   }
   const el = Object.create(proto);
   el.tagName = tag.toUpperCase();
+  // href/src must resolve like a browser's. The integrity check sets an
+  // anchor's href to https://www.cloudflare.com/privacypolicy/ and reads
+  // host/protocol/pathname back; an unresolving stub reads undefined and the
+  // flow aborts before it ever sends anything.
+  let resolved = null;
+  const resolve = (v) => {
+    try { return new URL(String(v), (globalThis.location && globalThis.location.href) || 'https://queue.sistic.com.sg/'); } catch (e) { return null; }
+  };
+  for (const prop of ['href', 'src', 'action']) {
+    Object.defineProperty(el, prop, {
+      get() { return resolved ? resolved.href : ''; },
+      set(v) { resolved = resolve(v); },
+      configurable: true,
+    });
+  }
+  for (const p of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password']) {
+    Object.defineProperty(el, p, { get() { return resolved ? resolved[p] : ''; }, configurable: true });
+  }
+  if (tag === 'img' || tag === 'image') {
+    el.naturalWidth = 16; el.naturalHeight = 16; el.complete = true; el.width = 16; el.height = 16;
+  }
   if (tag === 'iframe') {
     const win = { location: { href: 'about:blank' }, navigator: nav, top: null, parent: null };
     // The frame's realm: the code does `new frame.<Ctor>` and cross-realm
@@ -233,7 +310,7 @@ function makeElement(tag) {
     win.frameElement = el;
     win.top = win;
     win.parent = win;
-    el.__win = win;
+    el.__win = track(win, 'win');
     el.__doc = idoc;
     el.srcdoc = '';
   }
@@ -293,14 +370,41 @@ const cryptoShim = globalThis.crypto || {
 };
 defGlobal('crypto', cryptoShim);
 
-defGlobal('addEventListener', () => {});
-defGlobal('removeEventListener', () => {});
-defGlobal('dispatchEvent', () => true);
-defGlobal('getComputedStyle', () => ({ getPropertyValue: () => '', setProperty: () => {} }));
+// --- events: a real registry, and the page lifecycle fires once the script
+// has evaluated. The flow waits for DOMContentLoaded/load; a no-op
+// addEventListener leaves it waiting forever and the sandbox reports silence.
+const listeners = new Map();
+function addL(name, fn) { if (typeof fn !== 'function') return; if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(fn); }
+function remL(name, fn) { const a = listeners.get(name) || []; const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); }
+function fireL(name, extra) {
+  const ev = Object.assign({
+    type: name, target: globalThis, currentTarget: globalThis, srcElement: globalThis,
+    isTrusted: true, timeStamp: Date.now(), eventPhase: 2, bubbles: true, cancelable: true,
+    button: 0, buttons: 1, clientX: 120, clientY: 300, screenX: 120, screenY: 300,
+    pageX: 120, pageY: 300, detail: 1, which: 1, keyCode: 13, key: 'Enter', code: 'Enter',
+    preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {},
+  }, extra || {});
+  for (const fn of [...(listeners.get(name) || [])]) { try { fn.call(globalThis, ev); } catch (e) {} }
+}
+defGlobal('__fire', fireL);
+// The flow's trigger is a user gesture: the challenge waits for a click before
+// it runs the encoder. Without one the sandbox evaluates the orchestrate and
+// then sits silent.
+function gesture() {
+  for (const n of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'keydown', 'keyup', 'input', 'change', 'touchstart', 'touchend', 'visibilitychange', 'focus', 'resize', 'scroll']) fireL(n);
+}
+defGlobal('__gesture', gesture);
+if (doc) { doc.addEventListener = addL; doc.removeEventListener = remL; doc.dispatchEvent = (ev) => { fireL(ev && ev.type ? ev.type : String(ev)); return true; }; }
+defGlobal('addEventListener', addL);
+defGlobal('removeEventListener', remL);
+defGlobal('dispatchEvent', (ev) => { fireL(ev && ev.type ? ev.type : String(ev)); return true; });
+// The page lifecycle: after the evaluated script has had a chance to bind.
+setTimeout(() => { fireL('DOMContentLoaded'); setTimeout(() => { fireL('load'); setTimeout(gesture, 20); }, 20); }, 10);
+defGlobal('getComputedStyle', () => track({ getPropertyValue: () => '', setProperty: () => {} }, 'computedStyle'));
 defGlobal('requestAnimationFrame', (cb) => setTimeout(cb, 16));
 defGlobal('cancelAnimationFrame', (id) => clearTimeout(id));
 defGlobal('requestIdleCallback', (cb) => setTimeout(cb, 1));
-defGlobal('matchMedia', () => ({ matches: false, addListener: () => {}, removeListener: () => {}, addEventListener: () => {} }));
+defGlobal('matchMedia', () => track({ matches: false, addListener: () => {}, removeListener: () => {}, addEventListener: () => {} }, 'matchMedia'));
 defGlobal('setTimeout', globalThis.setTimeout);
 defGlobal('clearTimeout', globalThis.clearTimeout);
 defGlobal('setInterval', globalThis.setInterval);
@@ -326,7 +430,53 @@ defGlobal('close', () => {});
 defGlobal('postMessage', () => {});
 defGlobal('atob', (s) => Buffer.from(s, 'base64').toString('binary'));
 defGlobal('btoa', (s) => Buffer.from(s, 'binary').toString('base64'));
-defGlobal('fetch', (u) => Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '', headers: { get: () => null } }));
+// fetch and sendBeacon carry the encoder's payloads too — the same capture
+// layer as XHR, or the sandbox would report silence while the browserless
+// call has nothing to send.
+defGlobal('fetch', (u, opts) => {
+  const o = opts || {};
+  sent.push({ method: String(o.method || 'GET'), url: String(u), body: o.body == null ? '' : (typeof o.body === 'string' ? o.body : String(o.body)) });
+  return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '', headers: { get: () => null } });
+});
+nav.sendBeacon = (u, body) => { sent.push({ method: 'POST', url: String(u), body: body == null ? '' : String(body) }); return true; };
+// The browser surface a fingerprint walks: window.screen/history/visualViewport
+// and the viewport fields. Any of these reading undefined hands the encoder a
+// missing receiver and the type cast throws.
+defGlobal('screen', track({
+  width: 1728, height: 1117, availWidth: 1728, availHeight: 1085,
+  colorDepth: 30, pixelDepth: 30, orientation: { type: 'landscape-primary', angle: 0 },
+}, 'screen'));
+defGlobal('history', track({
+  length: 2, state: null, scrollRestoration: 'auto',
+  pushState: () => {}, replaceState: () => {}, back: () => {}, forward: () => {}, go: () => {},
+}, 'history'));
+defGlobal('visualViewport', track({
+  width: 1728, height: 1033, scale: 1, offsetLeft: 0, offsetTop: 0,
+  pageLeft: 0, pageTop: 0, resize: () => {}, scroll: () => {},
+}, 'visualViewport'));
+defGlobal('innerWidth', 1728);
+defGlobal('innerHeight', 1033);
+defGlobal('outerWidth', 1728);
+defGlobal('outerHeight', 1117);
+defGlobal('devicePixelRatio', 2);
+defGlobal('screenX', 0);
+defGlobal('screenY', 0);
+defGlobal('pageXOffset', 0);
+defGlobal('pageYOffset', 0);
+defGlobal('scrollX', 0);
+defGlobal('scrollY', 0);
+defGlobal('isSecureContext', true);
+defGlobal('crossOriginIsolated', false);
+defGlobal('clientInformation', nav);
+defGlobal('frameElement', null);
+defGlobal('closed', false);
+defGlobal('length', 0);
+defGlobal('name', '');
+defGlobal('status', '');
+defGlobal('defaultStatus', '');
+defGlobal('customElements', { define: () => {}, get: () => undefined, whenDefined: () => Promise.resolve() });
+defGlobal('chrome', { app: { isInstalled: false, InstallState: { INSTALLED: 'installed', NOT_INSTALLED: 'not_installed', DISABLED: 'disabled' }, RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' } }, runtime: { OnInstalledReason: {}, OnRestartRequiredReason: {}, PlatformArch: {}, PlatformNaclArch: {}, PlatformOs: {}, RequestUpdateCheckStatus: {} } });
+
 defGlobal('window', globalThis);
 defGlobal('self', globalThis);
 defGlobal('top', globalThis);
