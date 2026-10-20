@@ -116,6 +116,9 @@ pub struct BrowserMint {
     /// The user agent the walk presents. `None` leaves Chrome's own: a site
     /// that refuses an unknown agent is passed by presenting a browser's.
     pub user_agent: Option<String>,
+    /// An existing browser to mint through, as a CDP endpoint: with it the
+    /// node launches nothing at all.
+    pub cdp_endpoint: Option<String>,
     /// A persistent Chrome profile for the site, so each mint runs in a
     /// browser that remembers: cookies, history and the reputation a challenge
     /// scores accumulate across runs. The difference between a fresh profile
@@ -407,6 +410,7 @@ impl BrowserMint {
                 args
             },
             settle_ms: 6_000,
+            cdp_endpoint: self.cdp_endpoint.clone(),
         };
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,

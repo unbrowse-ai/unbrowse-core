@@ -65,6 +65,10 @@ pub struct Site {
     /// works skips the walk entirely: the first call to a site pays for the
     /// browser, every call after it is plain HTTP.
     pub jar_root: PathBuf,
+    /// A browser that already exists, as a CDP endpoint. With this set the
+    /// node launches nothing: it opens a tab in the browser you point it at —
+    /// your own, or any Chrome with a debug port — and mints through that.
+    pub cdp_endpoint: Option<String>,
     /// How long a walk lets the page settle before harvesting.
     pub settle_ms: u64,
 }
@@ -82,6 +86,7 @@ impl Site {
             profile_root: home.join(".unbrowse/profiles"),
             capture_root: std::env::temp_dir().join("unbrowse-captures"),
             jar_root: home.join(".unbrowse/jars"),
+            cdp_endpoint: std::env::var("UNBROWSE_CDP").ok(),
             settle_ms: 6_000,
         }
     }
@@ -240,6 +245,7 @@ impl Site {
             profile: Some(self.profile_root.join(&host).to_string_lossy().into_owned()),
             _host: host.clone(),
             user_agent: user_agent.map(|u| u.to_string()),
+            cdp_endpoint: self.cdp_endpoint.clone(),
         };
         let jar = mint.mint(&parsed).map_err(|e| format!("mint: {e:?}"))?;
         if !jar.cookies.is_empty() {

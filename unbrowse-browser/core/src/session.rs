@@ -108,6 +108,12 @@ pub struct MintOptions {
     pub args: Vec<String>,
     /// How long to let the walk settle before harvesting.
     pub settle_ms: u64,
+    /// A browser that already exists, as a CDP endpoint
+    /// (`http://127.0.0.1:PORT` or `ws://...`). When set, the mint attaches to
+    /// it and opens a tab there instead of launching Chrome — the node then
+    /// owns no browser at all, and the session is the one the human already
+    /// has open.
+    pub cdp_endpoint: Option<String>,
 }
 
 /// Mint a session: walk one URL in a real browser and hand back everything the
@@ -119,19 +125,72 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     use crate::cdp::chrome::{launch_chrome, LaunchOptions};
     use crate::cdp::client::CdpClient;
 
-    let mut launch = LaunchOptions::default();
-    launch.headless = !opts.headed;
-    launch.profile = opts.profile.clone();
-    launch.args = opts.args.clone();
+    // Attach when the caller names a browser, launch only when it does not.
+    let (client, launched) = match &opts.cdp_endpoint {
+        Some(endpoint) => {
+            let ws = if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
+                endpoint.clone()
+            } else {
+                // An http endpoint: ask it for its browser websocket.
+                let base = endpoint.trim_end_matches('/');
+                let body = reqwest::get(format!("{base}/json/version"))
+                    .await
+                    .map_err(|e| format!("cdp endpoint: {e}"))?
+                    .text()
+                    .await
+                    .map_err(|e| format!("cdp endpoint: {e}"))?;
+                serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("webSocketDebuggerUrl").and_then(|u| u.as_str()).map(String::from))
+                    .ok_or("cdp endpoint has no webSocketDebuggerUrl")?
+            };
+            (CdpClient::connect(&ws).await?, None)
+        }
+        None => {
+            let mut launch = LaunchOptions::default();
+            launch.headless = !opts.headed;
+            launch.profile = opts.profile.clone();
+            launch.args = opts.args.clone();
+            let chrome = launch_chrome(&launch)?;
+            (CdpClient::connect(&chrome.ws_url).await?, Some(chrome))
+        }
+    };
+    let mut chrome = launched;
 
-    let mut chrome = launch_chrome(&launch)?;
-    let client = CdpClient::connect(&chrome.ws_url).await?;
-
-    // Attach to a page target. Chrome replaces its initial about:blank target
-    // as the browser starts, so a target listed a moment ago can be gone by
-    // the time we attach: list and attach together, and retry.
+    // Which page session to walk: when attaching, open our own tab so the
+    // human's open tabs are untouched; when launching, the browser's first
+    // page (Chrome replaces its initial about:blank target as it starts, so
+    // list and attach together, and retry).
     let mut session_id = String::new();
+    if opts.cdp_endpoint.is_some() {
+        if let Ok(created) = client
+            .send_command(
+                "Target.createTarget",
+                Some(serde_json::json!({ "url": "about:blank" })),
+                None,
+            )
+            .await
+        {
+            if let Some(id) = created.get("targetId").and_then(|v| v.as_str()) {
+                if let Ok(attached) = client
+                    .send_command(
+                        "Target.attachToTarget",
+                        Some(serde_json::json!({ "targetId": id, "flatten": true })),
+                        None,
+                    )
+                    .await
+                {
+                    if let Some(sid) = attached.get("sessionId").and_then(|v| v.as_str()) {
+                        session_id = sid.to_string();
+                    }
+                }
+            }
+        }
+    }
     for attempt in 0..5 {
+        if !session_id.is_empty() {
+            break;
+        }
         let targets = client
             .send_command("Target.getTargets", Some(serde_json::json!({})), None)
             .await?;
@@ -160,14 +219,15 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
                 }
             }
         }
-        if !session_id.is_empty() {
-            break;
+        if session_id.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(300 * (attempt + 1))).await;
         }
-        // No attachable page yet: give the browser a moment to settle.
-        tokio::time::sleep(std::time::Duration::from_millis(300 * (attempt + 1))).await;
     }
+
     if session_id.is_empty() {
-        chrome.kill();
+        if let Some(c) = chrome.as_mut() {
+            c.kill();
+        }
         return Err("no attachable page target".to_string());
     }
 
@@ -359,7 +419,9 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         }
     }
 
-    chrome.kill();
+    if let Some(c) = chrome.as_mut() {
+        c.kill();
+    }
     Ok(session)
 }
 
