@@ -5,7 +5,7 @@ import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, Pa
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { CallResult, Candidate, Route, RouteChain, WalkView } from "../core";
+import type { CallResult, Route, RouteChain } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
@@ -31,14 +31,14 @@ export function Routes() {
             <PageHeaderTitle className="max-sm:type-heading">My routes</PageHeaderTitle>
             <PageHeaderDescription>
               {list.length === 0
-                ? "No routes yet. Walk a page below and keep the call that carries its data."
+                ? "No routes yet. Connect an agent: it learns the routes it needs as it works."
                 : `${list.length} route${list.length === 1 ? "" : "s"} learned, ${live.length} listed for other agents to pay for.`}
             </PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
 
-      <Learn onKept={routes.reload} />
+      <HowRoutesArrive />
 
       <Table title="Routes" count={count(list.length)} status={routes.error ? "fail" : undefined}>
         <TableHeader>
@@ -102,7 +102,7 @@ export function Routes() {
                   </TableCell>
                   <TableCell className="text-end">
                     <div className="flex justify-end gap-1.5">
-                      <Button size="xs" variant="secondary" onClick={() => setRunning(r)}>Run</Button>
+                      <Button size="xs" variant="secondary" onClick={() => setRunning(r)}>Try it</Button>
                       <Button size="xs" variant="secondary" onClick={() => setListing(r)} disabled={!node.chain.data?.up}>{c?.live ? "Price" : "List"}</Button>
                       <Button size="xs" variant="ghost" onClick={() => setRemoving(r)}>Delete</Button>
                     </div>
@@ -144,115 +144,31 @@ export function Routes() {
   );
 }
 
-/** US-005: walk a page in the node's browser, see the calls it made, keep the one that carries the data. */
-function Learn({ onKept }: { onKept: () => void }) {
-  const [url, setUrl] = useState("");
-  const [walk, setWalk] = useState<WalkView | null>(null);
-  const [keeping, setKeeping] = useState<Candidate | null>(null);
-  const act = useAction();
-
-  async function go() {
-    setWalk(null);
-    const w = await act.run<WalkView>("walk", "learn_walk", { url: url.trim() });
-    if (w) setWalk(w);
-  }
-
+/** Routes arrive from agents: an agent asks the node to learn a page with a goal, the node's browser walks it and
+ *  keeps the call that answers. The owner sees how to connect an agent, not a form to fill. */
+function HowRoutesArrive() {
+  const node = useNode();
+  const agents = useLive<{ revoked: boolean }[]>("agents_list");
+  const live = (agents.data ?? []).filter((a) => !a.revoked).length;
+  const port = node.info.api_port;
   return (
     <Panel>
       <PanelHeader>
-        <PanelTitle>Learn a site</PanelTitle>
-        <PanelMeta>The node's browser walks the page once</PanelMeta>
+        <PanelTitle>Your agents learn routes</PanelTitle>
+        <PanelMeta>{live ? `${live} agent${live === 1 ? "" : "s"} connected` : "No agent connected yet"}</PanelMeta>
       </PanelHeader>
-      <PanelBody className="gap-4 p-4">
-        <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => { e.preventDefault(); if (url.trim()) go(); }}>
-          <Field
-            className="min-w-0 flex-1"
-            label="Page to learn from"
-            placeholder="https://hn.algolia.com/?q=rust"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            hint="Put what you'd search for in the address: the page's query becomes the route's input."
-          />
-          <Button type="submit" pending={act.busy === "walk"} pendingLabel="Walking the page" disabled={!url.trim()}>Walk the page</Button>
-        </form>
-        {act.error && <p className="type-body text-fail-text">{act.error}</p>}
-        {walk && (
-          <div className="flex flex-col gap-2">
-            <p className="type-body text-text-2">
-              Saw {count(walk.exchanges)} requests on {walk.site}
-              {walk.gates.length ? `, passing ${walk.gates.join(", ")} on the way` : ""}. {walk.candidates.length ? "Keep the call that carries the data you want:" : "None of them carried data. Try a page that shows results."}
-            </p>
-            <Table title="Calls the page made" count={walk.candidates.length}>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-[50%]">Call</TableHead>
-                  <TableHead>Answer</TableHead>
-                  <TableHead className="text-end">Size</TableHead>
-                  <TableHead className="text-end"><span className="sr-only">Keep</span></TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {walk.candidates.map((c) => (
-                  <TableRow key={c.index}>
-                    <TableCell>
-                      <div className="type-label text-text-1">{c.page ? "The page itself" : c.host}</div>
-                      <div className="max-w-xl truncate type-code-sm text-text-3">{c.method} {c.path}</div>
-                    </TableCell>
-                    <TableCell className="type-label-sm text-text-2">{c.keys.length ? c.keys.join(", ") : c.page ? "HTML" : "Data"}</TableCell>
-                    <TableCell className="text-end data">{count(Math.max(1, Math.round(c.bytes / 1024)))} KB</TableCell>
-                    <TableCell className="text-end"><Button size="xs" variant="secondary" onClick={() => setKeeping(c)}>Keep</Button></TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        )}
+      <PanelBody className="gap-3 p-4">
+        <p className="type-body text-text-1">
+          An agent asks for what it wants. When no route fits, the node's browser walks a page that shows it, keeps the call that answers, and every call after goes straight to the site with no browser.
+        </p>
+        <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1">{`unbrowse_search  "hn stories"
+unbrowse_learn   url: https://hn.algolia.com/?q=rust   goal: search Hacker News stories
+unbrowse_call    route_id: <id>   inputs: { "q": "tauri" }`}</pre>
+        <p className="type-body-sm text-text-2">
+          Tools on this node's MCP server at http://127.0.0.1:{port}/mcp, or the same through the unb command and the HTTP API. {live ? "" : "Make an agent key on Wallet to get the setup."}
+        </p>
       </PanelBody>
-      {walk && keeping && <KeepDialog walk={walk} candidate={keeping} onClose={(kept) => { setKeeping(null); if (kept) { setWalk(null); setUrl(""); onKept(); } }} />}
     </Panel>
-  );
-}
-
-function KeepDialog({ walk, candidate, onClose }: { walk: WalkView; candidate: Candidate; onClose: (kept: boolean) => void }) {
-  const [what, setWhat] = useState("");
-  const [extra, setExtra] = useState("");
-  const act = useAction();
-  const query = (() => {
-    try {
-      return [...new URL(walk.url).searchParams.entries()].filter(([, v]) => v.length >= 2);
-    } catch {
-      return [];
-    }
-  })();
-  async function keep() {
-    const inputs = extra
-      .split(",")
-      .map((p) => p.trim().split("="))
-      .filter((p) => p.length === 2 && p[0] && p[1])
-      .map(([k, v]) => [k.trim(), v.trim()]);
-    const r = await act.run<Route>("keep", "learn_keep", { walk: walk.walk, index: candidate.index, what, inputs });
-    if (r) onClose(true);
-  }
-  return (
-    <Dialog
-      open
-      onOpenChange={(o) => !o && onClose(false)}
-      title="Keep this call as a route"
-      description={`${candidate.method} ${candidate.host}${candidate.path.slice(0, 80)}`}
-      footer={
-        <>
-          <Button variant="secondary" onClick={() => onClose(false)}>Cancel</Button>
-          <Button pending={act.busy === "keep"} onClick={keep}>Keep route</Button>
-        </>
-      }
-    >
-      <Field label="What it does" placeholder="Search stories" value={what} onChange={(e) => setWhat(e.target.value)} />
-      <p className="type-body text-text-2">
-        {query.length ? `Inputs from the page's address: ${query.map(([k, v]) => `${k} (seen as "${v}")`).join(", ")}.` : "The page's address had no query, so the route has no inputs unless you name one."}
-      </p>
-      <Field label="More inputs (optional)" placeholder="city=Kyoto, guests=2" value={extra} onChange={(e) => setExtra(e.target.value)} hint="A value the call sent that a caller should be able to change: name=the value it had in this walk." />
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
-    </Dialog>
   );
 }
 
