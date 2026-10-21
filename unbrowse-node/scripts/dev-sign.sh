@@ -10,7 +10,7 @@
 # hasn't finished in five seconds, the binary runs as it was built.
 bin="$1"
 case "$(basename "$bin")" in
-  unbrowse-node-app|unb) ;;
+  unbrowse-node|unb) ;;
   *) exec "$@" ;;
 esac
 kc="$HOME/Library/Keychains/unbrowse-dev.keychain-db"
