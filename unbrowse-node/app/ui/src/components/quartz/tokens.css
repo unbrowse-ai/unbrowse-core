@@ -1,6 +1,6 @@
 /* Quartz tokens. The one file to retune.
 
-   Palette: Frost. Cold navy ink on icy paper, cards on a cool fog canvas, and five cold kind tints. A kind shows as a word, never a fill.
+   Palette: Back Door, retuned from Frost to the Unbrowse film: its ink on its cream, the work on a sheet inside its paper, Uni's blue and cyan as the run and agent kinds. A kind shows as a word, never a fill.
 
    Rules
    - Hue names a kind of thing. Ink carries all text. Hue never colors text.
@@ -41,18 +41,18 @@
 
 .quartz {
   /* == Ink and paper == */
-  --ink-c: 20% 0.024 262; /* the ink channel: cold navy graphite, 18.0:1 on --surface-page and 15.9:1 on --surface-card; every text and line is this at an alpha | all ink tokens */
-  --paper-c: 99.7% 0.001 250; /* the paper channel: an icy white | all paper tokens */
-  --grey-c: 95.6% 0.004 255; /* the grey field channel, cool like the ink | surface-card */
-  --canvas-c: 99.1% 0.002 250; /* the canvas channel: the cool fog behind cards and frames | surface-canvas */
-  --text-on-field-c: 20% 0.024 262; /* the fixed dark channel: text on hue and every shadow; never flips | text-on-field, elev-overlay */
+  --ink-c: 27% 0.033 308; /* the ink channel: the film's ink #2B2233, 14.8:1 on --surface-page and 13.4:1 on --surface-card; every text and line is this at an alpha | all ink tokens */
+  --paper-c: 98.9% 0.011 85; /* the paper channel: the film's end-card cream #FFFBF3 | all paper tokens */
+  --grey-c: 95.1% 0.018 81; /* the grey field channel, a warm well #F5EEE2 | surface-card */
+  --canvas-c: 94.2% 0.022 83; /* the canvas channel: the film's paper #F3EBDC, the frame around the sheet | surface-canvas */
+  --text-on-field-c: 27% 0.033 308; /* the fixed dark channel: text on hue and every shadow; never flips | text-on-field, elev-overlay */
   --shadow-alpha: 0.20; /* overlay shadow strength; the dark theme raises it | elev-overlay */
 
   /* == Category hues == */
-  --hue-1-mark: oklch(86% 0.120 195); /* agent cyan mark, 12.4:1 with --text-on-field | bar fill, chart fill, legend square */
+  --hue-1-mark: oklch(83.4% 0.130 206); /* agent cyan mark, 12.4:1 with --text-on-field | bar fill, chart fill, legend square */
   --hue-1-field: oklch(92% 0.090 195); /* agent cyan field, 14.8:1 with --text-on-field | full-bleed section, product-line area */
   --hue-1-wash: oklch(96.5% 0.040 195); /* agent cyan wash, 16.6:1 with --text-1 | selected row, focused panel */
-  --hue-1-line: oklch(60% 0.100 195); /* agent cyan line, 3.7:1 on --surface-page, 3.3:1 on --surface-card | chart line, outline */
+  --hue-1-line: oklch(55% 0.100 206); /* agent cyan line, 3.7:1 on --surface-page, 3.3:1 on --surface-card | chart line, outline */
   --hue-1-tint: oklch(89% 0.050 195); /* agent cyan label ground, 13.3:1 with --text-on-field | kind label */
   --hue-1-label: oklch(38% 0.062 195); /* agent cyan label word, 7.1:1 on --hue-1-tint | kind label */
   --hue-2-mark: oklch(82% 0.080 320); /* key orchid mark, 10.1:1 with --text-on-field | bar fill, chart fill, legend square */
@@ -61,12 +61,12 @@
   --hue-2-line: oklch(58% 0.075 320); /* key orchid line, 4.4:1 on --surface-page, 3.9:1 on --surface-card | chart line, outline */
   --hue-2-tint: oklch(89% 0.050 320); /* key orchid label ground, 12.8:1 with --text-on-field | kind label */
   --hue-2-label: oklch(38% 0.062 320); /* key orchid label word, 7.3:1 on --hue-2-tint | kind label */
-  --hue-3-mark: oklch(72% 0.100 250); /* run blue mark, 7.3:1 with --text-on-field | bar fill, chart fill, legend square */
-  --hue-3-field: oklch(82% 0.060 250); /* run blue field, 10.4:1 with --text-on-field | full-bleed section, product-line area */
-  --hue-3-wash: oklch(94.5% 0.020 250); /* run blue wash, 15.4:1 with --text-1 | selected row, focused panel */
-  --hue-3-line: oklch(52% 0.150 250); /* run blue line, 5.5:1 on --surface-page, 4.8:1 on --surface-card | chart line, outline */
-  --hue-3-tint: oklch(89% 0.050 250); /* run blue label ground, 13.1:1 with --text-on-field | kind label */
-  --hue-3-label: oklch(38% 0.062 250); /* run blue label word, 7.2:1 on --hue-3-tint | kind label */
+  --hue-3-mark: oklch(73% 0.139 266); /* run blue mark, 7.3:1 with --text-on-field | bar fill, chart fill, legend square */
+  --hue-3-field: oklch(85% 0.070 266); /* run blue field, 10.4:1 with --text-on-field | full-bleed section, product-line area */
+  --hue-3-wash: oklch(95% 0.022 266); /* run blue wash, 15.4:1 with --text-1 | selected row, focused panel */
+  --hue-3-line: oklch(55.2% 0.220 264); /* run blue line, 5.5:1 on --surface-page, 4.8:1 on --surface-card | chart line, outline */
+  --hue-3-tint: oklch(90% 0.045 266); /* run blue label ground, 13.1:1 with --text-on-field | kind label */
+  --hue-3-label: oklch(42.2% 0.184 265); /* run blue label word, 7.2:1 on --hue-3-tint | kind label */
   --hue-4-mark: oklch(72% 0.110 290); /* deploy violet mark, 7.1:1 with --text-on-field | bar fill, chart fill, legend square */
   --hue-4-field: oklch(83% 0.065 290); /* deploy violet field, 10.6:1 with --text-on-field | full-bleed section, product-line area */
   --hue-4-wash: oklch(95% 0.025 290); /* deploy violet wash, 15.6:1 with --text-1 | selected row, focused panel */
@@ -93,13 +93,13 @@
   --fail-text: oklch(51% 0.180 26); /* fail word, 6.3:1 on --surface-page, 5.6:1 on --surface-card | status word, error text */
 
   /* == Type families == */
-  --font-sans: "Quartz Sans", ui-sans-serif, system-ui, sans-serif; /* all UI and prose: Quartz Sans where declared, else the platform UI sans | every text role */
-  --font-mono: "Quartz Mono", ui-monospace, "SF Mono", Menlo, monospace; /* Quartz Mono where declared, else the platform monospace | ordinals, codes, IDs, code blocks */
+  --font-sans: "Funnel Display Variable", "Funnel Display", ui-sans-serif, system-ui, sans-serif; /* all UI and prose: Quartz Sans where declared, else the platform UI sans | every text role */
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace; /* Quartz Mono where declared, else the platform monospace | ordinals, codes, IDs, code blocks */
 
   /* == Type weights == */
-  --weight-body: 340; /* Regular | running text */
-  --weight-medium: 400; /* Medium | labels, buttons, headings, display */
-  --weight-strong: 500; /* Semibold | emphasis inside prose, code keywords */
+  --weight-body: 400; /* Regular | running text */
+  --weight-medium: 500; /* Medium | labels, buttons, headings, display */
+  --weight-strong: 600; /* Semibold | emphasis inside prose, code keywords */
   --width-normal: normal; /* each face's own width; Quartz Sans's Normal file has no width axis, and a "wdth" value here would stretch the fallback sans | every role */
   --features-data: "tnum", "zero", "ss04"; /* tabular figures, slashed zero, serif I; every duration, count and value | tables, labels, stats, data roles */
   --features-id: "ss04"; /* serif I tells I, l and 1 apart | identifiers in sans */
@@ -107,14 +107,14 @@
   /* == Type roles == */
   --type-display-xl: 400 80px/80px var(--font-sans); /* marketing hero, line-height 1.0 | hero */
   --type-display-lg: 400 60px/66px var(--font-sans); /* section heads, line-height 1.1 | marketing sections */
-  --type-display: 400 40px/44px var(--font-sans); /* mobile hero, page titles with stats | app page title, docs H1 */
-  --type-heading-lg: 400 32px/36px var(--font-sans); /* page titles | docs H1 on mobile, settings title */
-  --type-heading: 400 24px/28px var(--font-sans); /* panel and section titles | docs H2, dialog title */
-  --type-heading-sm: 400 20px/24px var(--font-sans); /* subsection titles | docs H3, card title */
-  --type-heading-xs: 400 16px/20px var(--font-sans); /* in-thread headings | response ## */
-  --type-body-lg: 340 16px/22px var(--font-sans); /* marketing and docs prose, line-height 1.4 | docs lede */
-  --type-body: 340 14px/20px var(--font-sans); /* app prose | descriptions, table text */
-  --type-body-sm: 380 13px/18px var(--font-sans); /* dense meta, a step heavier than body so meta on text-3 still reads | captions, helper text */
+  --type-display: 500 40px/44px var(--font-sans); /* mobile hero, page titles with stats | app page title, docs H1 */
+  --type-heading-lg: 500 32px/36px var(--font-sans); /* page titles | docs H1 on mobile, settings title */
+  --type-heading: 500 24px/28px var(--font-sans); /* panel and section titles | docs H2, dialog title */
+  --type-heading-sm: 500 20px/24px var(--font-sans); /* subsection titles | docs H3, card title */
+  --type-heading-xs: 500 16px/20px var(--font-sans); /* in-thread headings | response ## */
+  --type-body-lg: 400 16px/22px var(--font-sans); /* marketing and docs prose, line-height 1.4 | docs lede */
+  --type-body: 400 14px/20px var(--font-sans); /* app prose | descriptions, table text */
+  --type-body-sm: 420 13px/18px var(--font-sans); /* dense meta, a step heavier than body so meta on text-3 still reads | captions, helper text */
   --type-button: 400 16px/20px var(--font-sans); /* default and large button label | button */
   --type-label: 400 14px/16px var(--font-sans); /* controls and table cells | input, menu item, tab */
   --type-label-sm: 400 12px/16px var(--font-sans); /* small tags, column heads | badge, table head */
@@ -313,14 +313,14 @@
      body-hover fades in over it (::before) as the light turns up; edge stacks the top lip, the bottom base, a hairline
      inner rim, the outer ring and two short drops; edge-press sinks it; sheen (::after) is the soft dome on the top half
      and a 1px glint along the top edge. */
-  --key-primary-body: linear-gradient(180deg, color-mix(in oklch, var(--ink) 84%, white), color-mix(in oklch, var(--ink) 94%, black)); /* ink lit from the top | primary button */
-  --key-primary-body-hover: linear-gradient(180deg, color-mix(in oklch, var(--ink) 76%, white), color-mix(in oklch, var(--ink) 90%, white)); /* the light turned up | primary hover */
-  --key-primary-edge: inset 0 2px 0 -1px oklch(1 0 0 / 0.2), inset 0 -2px 0 -1px oklch(0 0 0 / 0.3), inset 0 0 0 1px color-mix(in oklch, var(--ink) 88%, black), 0 1px 1px oklch(var(--text-on-field-c) / calc(var(--shadow-alpha) * 1.1)), 0 2px 5px -2px oklch(var(--text-on-field-c) / calc(var(--shadow-alpha) * 1.5)); /* ring drawn inside (the same box as a secondary or a field), the lip and base just inside it, two drops | primary button */
-  --key-primary-edge-press: inset 0 0 0 1px color-mix(in oklch, var(--ink) 88%, black), inset 0 1px 2px oklch(0 0 0 / 0.42); /* pushed in: the lift becomes an inner shadow | primary active */
-  --key-primary-sheen: linear-gradient(90deg, transparent 14%, oklch(1 0 0 / 0.42) 50%, transparent 86%) top / 100% 1px no-repeat, linear-gradient(180deg, oklch(1 0 0 / 0.1), oklch(1 0 0 / 0) 55%); /* glint line and top dome | primary button */
+  --key-primary-body: var(--ink); /* flat ink, as the film draws a filled shape: no light, no lip | primary button */
+  --key-primary-body-hover: color-mix(in oklch, var(--ink) 86%, var(--paper)); /* the ink a step lighter | primary hover */
+  --key-primary-edge: none; /* flat: no lip, no base, no drop | primary button */
+  --key-primary-edge-press: inset 0 1px 2px oklch(0 0 0 / 0.42); /* pushed in: the only shadow a key gets | primary active */
+  --key-primary-sheen: none; /* no glint | primary button */
   --key-secondary-body: var(--paper); /* flat paper, the same surface as a field, so a secondary button and an input beside it read as one family | secondary button */
   --key-secondary-body-hover: oklch(var(--ink-c) / 0.03); /* a faint wash fading in over the paper on hover | secondary button */
-  --key-secondary-edge: var(--elev-control); /* the same one-pixel lift as a field; the key-secondary utility adds the ring from --frame-color | secondary button */
+  --key-secondary-edge: 0 0 #0000; /* flat paper with its one ring from the utility, no lift | secondary button */
   --key-secondary-edge-press: inset 0 1px 2px oklch(var(--ink-c) / 0.12); /* pushed in; the utility adds the ring | secondary active */
   --key-secondary-sheen: none; /* no sheen: secondary stays as quiet as a field | secondary button */
   --button-primary-hover: oklch(var(--ink-c) / 0.86); /* primary hover | primary button */
@@ -408,10 +408,10 @@
 :where([data-theme="dark"], .dark) .quartz:not([data-theme="light"]) [data-surface="paper"] [data-surface="inverse"],
 .quartz[data-theme="dark"] [data-surface="paper"] [data-surface="inverse"], .quartz [data-surface="ink"] [data-surface="paper"] [data-surface="inverse"] {
   color-scheme: dark;
-  --ink-c: 96.5% 0.006 250;
-  --paper-c: 18.5% 0.016 262;
-  --grey-c: 23.5% 0.018 262;
-  --canvas-c: 15% 0.014 262;
+  --ink-c: 98.9% 0.011 85;
+  --paper-c: 28.5% 0.078 274;
+  --grey-c: 32.5% 0.078 274;
+  --canvas-c: 26.3% 0.078 272;
   --hue-1-wash: oklch(31% 0.060 195);
   --hue-2-wash: oklch(31% 0.050 320);
   --hue-3-wash: oklch(31% 0.080 250);
@@ -454,10 +454,10 @@
 .quartz[data-theme="dark"] [data-surface="paper"], .quartz [data-surface="ink"] [data-surface="paper"],
 .quartz[data-theme="dark"] [data-surface="inverse"], .quartz [data-surface="ink"] [data-surface="inverse"] {
   color-scheme: light;
-  --ink-c: 20% 0.024 262;
-  --paper-c: 99.7% 0.001 250;
-  --grey-c: 95.6% 0.004 255;
-  --canvas-c: 99.1% 0.002 250;
+  --ink-c: 27% 0.033 308;
+  --paper-c: 98.9% 0.011 85;
+  --grey-c: 95.1% 0.018 81;
+  --canvas-c: 94.2% 0.022 83;
   --hue-1-wash: oklch(96.5% 0.040 195);
   --hue-2-wash: oklch(96% 0.030 320);
   --hue-3-wash: oklch(94.5% 0.020 250);
@@ -468,7 +468,7 @@
   --hue-2-tint: oklch(92% 0.045 320);
   --hue-2-label: oklch(38% 0.055 320);
   --hue-3-tint: oklch(92% 0.035 250);
-  --hue-3-label: oklch(38% 0.120 250);
+  --hue-3-label: oklch(42.2% 0.184 265);
   --hue-4-tint: oklch(92% 0.045 290);
   --hue-4-label: oklch(38% 0.120 290);
   --hue-5-tint: oklch(92% 0.050 160);
@@ -479,7 +479,7 @@
   --fail-wash: oklch(94.5% 0.027 26);
   --hue-1-line: oklch(60% 0.100 195);
   --hue-2-line: oklch(58% 0.075 320);
-  --hue-3-line: oklch(52% 0.150 250);
+  --hue-3-line: oklch(55.2% 0.220 264);
   --hue-4-line: oklch(54% 0.150 290);
   --hue-5-line: oklch(52% 0.090 160);
   --warn-line: oklch(62% 0.132 68);

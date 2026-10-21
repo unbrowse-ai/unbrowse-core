@@ -1,4 +1,26 @@
+@import "@fontsource-variable/funnel-display";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
+
 /* The quartz class sits on <body>, so its own styles do not reach the body element itself. */
 body {
   margin: 0;
+}
+
+/* The frame is the film's own paper (painted by its brush code, src/art/paper.jpg) over the canvas tone it averages
+   to, so the sidebar and top bar sit on the same ground as Uni does in the film. */
+.app-frame {
+  background: var(--surface-canvas) url("./art/paper.jpg") center / cover fixed;
+}
+
+/* The sheet the work sits on: the end card's cream, one frame line, no shadow (framed-sheet). On a phone the sheet
+   is the screen. */
+.sheet {
+  background: var(--surface-page);
+}
+@media (min-width: 768px) {
+  .sheet {
+    border-radius: var(--radius-frame);
+    box-shadow: inset 0 0 0 1px var(--line-frame);
+  }
 }
