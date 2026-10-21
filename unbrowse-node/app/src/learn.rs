@@ -199,3 +199,122 @@ pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(Strin
     });
     Ok(route)
 }
+
+/// Calls that are never the data a goal asks for: analytics, telemetry, session pings, manifests, health checks.
+const NOISE: &[&str] = &[
+    "collect", "/send", "/r/i", "telemetry", "analytics", "beacon", "track", "metrics", "/log", "pixel", "manifest",
+    "isalive", "get-session", "/session", "heartbeat", "/ping", "consent", "/event", "sentry", "/rum",
+];
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(String::from)
+        .collect()
+}
+
+/// The rule (FR-27b: answer by rule first where a rule is exact, a model otherwise): score each candidate by how
+/// much of the goal it carries, in its path, its answer's keys and its answer's text, how much data it answers
+/// with, and whether it is the site's own call; noise never wins.
+fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]) -> Option<usize> {
+    let goal_words = words(goal);
+    let mut best: Option<(f64, usize)> = None;
+    for c in &view.candidates {
+        let e = &trace.exchanges[c.index];
+        let path = c.path.to_lowercase();
+        if NOISE.iter().any(|n| path.contains(n) || c.host.contains(n)) {
+            continue;
+        }
+        let body = e.response_body.as_deref().unwrap_or_default().to_lowercase();
+        let keys = c.keys.join(" ").to_lowercase();
+        let mut score = 0.0;
+        for w in &goal_words {
+            if path.contains(w.as_str()) {
+                score += 3.0;
+            }
+            if keys.contains(w.as_str()) {
+                score += 2.0;
+            }
+            if body.contains(w.as_str()) {
+                score += 1.0;
+            }
+        }
+        // The value the owner asked the page for shows up in the call that answers it.
+        for v in query_values {
+            let v = v.to_lowercase();
+            if e.url.as_str().to_lowercase().contains(&v) || e.request_body.as_deref().unwrap_or_default().to_lowercase().contains(&v) {
+                score += 6.0;
+            }
+        }
+        if !c.page {
+            score += 2.0; // a data call over the page's HTML
+        }
+        if c.host.ends_with(&view.site) {
+            score += 1.0;
+        }
+        score += (c.bytes as f64 / 1024.0).ln_1p();
+        if best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, c.index));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+/// The decision model's pick (TypeSafe System One), when a key is configured and it is confident.
+fn model_pick(trace: &Trace, view: &WalkView, goal: &str) -> Option<usize> {
+    use unbrowse_learn::judge::{ExchangeRow, Judge, Judgment, TypesafeJudge};
+    let key = std::env::var("TYPESAFE_API_KEY").ok()?;
+    let rows: Vec<ExchangeRow> = view
+        .candidates
+        .iter()
+        .map(|c| {
+            let e = &trace.exchanges[c.index];
+            ExchangeRow {
+                index: c.index,
+                method: c.method.clone(),
+                host: c.host.clone(),
+                path: c.path.clone(),
+                mime: e.response_mime.clone(),
+                resource_type: e.resource_type.clone().unwrap_or_default(),
+                status: c.status,
+                carries: e.url.query_pairs().map(|(k, _)| k.to_string()).take(12).collect(),
+                answers: c.keys.clone(),
+            }
+        })
+        .collect();
+    let judge = TypesafeJudge::new(&key);
+    let a = judge.ask(Judgment::GoalRequest { goal, candidates: &rows })?;
+    let picked = a.picked?;
+    a.trusted(judge.probability_bar, judge.confidence_bar).then_some(picked)
+}
+
+/// What an agent asks for: walk `url`, find the call that answers `goal`, keep it as a route. No one picks by hand.
+pub fn learn_goal(walks: &Walks, url: &str, goal: &str) -> Result<(Route, &'static str), String> {
+    let view = walk(walks, url)?;
+    let guard = walks.0.lock().unwrap();
+    let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
+    let query_values: Vec<String> = walk_inputs(url, &[]).into_iter().map(|i| i.value).collect();
+    let (index, by) = match model_pick(trace, &view, goal) {
+        Some(i) => (i, "the decision model"),
+        None => (rule_pick(trace, &view, goal, &query_values).ok_or("the page made no call that answers with data")?, "the rule"),
+    };
+    drop(guard);
+    let route = keep(walks, &view.walk, index, goal, &[])?;
+    Ok((route, by))
+}
+
+/// Routes that match an agent's words: by what they do, their site and their path.
+pub fn search(query: &str) -> Vec<Route> {
+    let q = words(query);
+    let mut scored: Vec<(usize, Route)> = store::load_routes()
+        .into_iter()
+        .map(|r| {
+            let hay = format!("{} {} {}", r.what, r.site, r.path).to_lowercase();
+            (q.iter().filter(|w| hay.contains(w.as_str())).count(), r)
+        })
+        .filter(|(n, _)| q.is_empty() || *n > 0)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, r)| r).collect()
+}

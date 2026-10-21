@@ -183,19 +183,6 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
 }
 
 #[tauri::command]
-async fn learn_walk(node: St<'_>, url: String) -> Result<learn::WalkView, String> {
-    let n = node.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || learn::walk(&n.walks, &url)).await.map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn learn_keep(node: St, walk: String, index: usize, what: String, inputs: Option<Vec<(String, String)>>) -> Result<store::Route, String> {
-    let r = learn::keep(&node.walks, &walk, index, &what, &inputs.unwrap_or_default());
-    let _ = node.app.emit("activity", ());
-    r
-}
-
-#[tauri::command]
 fn activity(limit: Option<usize>) -> Vec<store::Activity> {
     store::read_activity(limit.unwrap_or(200))
 }
@@ -502,7 +489,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             identity, node_info, sites, sessions, forget_session, settings, save_settings, routes, delete_route,
-            call_route, learn_walk, learn_keep, activity, agents_list, agent_create, agent_revoke, approvals, decide,
+            call_route, activity, agents_list, agent_create, agent_revoke, approvals, decide,
             vault_list, vault_add, vault_remove, vault_reveal, vault_rotate, chain_status, wallet, faucet, deposit,
             request_withdraw, withdraw, pledge, request_unpledge, unpledge, advance_day, list_route, set_route_fee,
             delist_route, hold_route, routes_on_chain, agents_spend, claim_now, board
@@ -562,6 +549,24 @@ mod tests {
         let first = hits.first().and_then(|h| h.get("title")).and_then(|t| t.as_str()).unwrap_or_default().to_string();
         println!("first hit for \"tauri\": {first}");
         assert!(hits.iter().any(|h| h.to_string().to_lowercase().contains("tauri")), "the new query was used");
+        store::delete_route(&route.id).unwrap();
+    }
+
+    /// The agent's path, no human choosing: walk a page with a goal, the node picks the call, keeps it, calls it.
+    #[test]
+    #[ignore]
+    fn learns_the_goal_without_a_human() {
+        let walks = learn::Walks::default();
+        let (route, by) = learn::learn_goal(&walks, "https://hn.algolia.com/?q=rust", "search Hacker News stories").expect("learn");
+        println!("hn: picked {} {} {} by {by}", route.method, route.site, route.path);
+        assert!(route.site.contains("algolia.net") && route.inputs.iter().any(|i| i.name == "q"));
+        let r = run::call(&route.id, &HashMap::from([("q".to_string(), "tauri".to_string())]), "test").unwrap();
+        assert!(r.ok);
+        store::delete_route(&route.id).unwrap();
+
+        let (route, by) = learn::learn_goal(&walks, "https://unbrowse.ai", "list the sites unbrowse supports").expect("learn");
+        println!("unbrowse.ai: picked {} {} {} by {by}", route.method, route.site, route.path);
+        assert!(route.path.starts_with("/api/v1/sites"), "picked {}", route.path);
         store::delete_route(&route.id).unwrap();
     }
 }

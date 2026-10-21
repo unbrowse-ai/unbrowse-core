@@ -60,7 +60,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
 
         <div className="flex flex-wrap items-center gap-3">
           <Button size="lg" onClick={onDone}>Open my node</Button>
-          <span className="type-body-sm text-text-2">Next: learn a site on My routes, then give your first agent a key in Wallet.</span>
+          <span className="type-body-sm text-text-2">Next: give your first agent a key on Wallet and add it to your agent; it learns the routes it needs.</span>
         </div>
       </main>
     </div>
