@@ -1,0 +1,753 @@
+//! The money, on a local chain (PRD §3 Figure 3, US-003, US-004, US-009, US-010, US-017, US-026; spec §27).
+//!
+//! The node runs Anvil with its state kept in `~/.unbrowse/devnet`, deploys the test UNB token and the lean
+//! Settlement contract the first time, and signs every write with the owner's root key. Agents' payments are real
+//! running vouchers: each paid detail fetch adds a receipt line, the agent's key signs the voucher, and the node
+//! claims the passed lines from the contract, which splits each one 60% contributor, 30% the site's escrow, 10%
+//! holders. Arc testnet is the same contracts at another RPC URL.
+//!
+//! Devnet only: the faucet mints test UNB, and "advance a day" moves the chain's clock so withdrawals and
+//! unbonding can be seen without waiting.
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use alloy::network::EthereumWallet;
+use alloy::primitives::{keccak256, Address, Bytes, FixedBytes, U256};
+use alloy::providers::{Provider, ProviderBuilder};
+use alloy::signers::local::PrivateKeySigner;
+use alloy::signers::SignerSync;
+use alloy::sol;
+use serde::{Deserialize, Serialize};
+use unbrowse_core::{KeyStore, RootKey};
+
+use crate::store::{self, Activity};
+
+sol!(
+    #[sol(rpc)]
+    #[allow(clippy::too_many_arguments)]
+    LeanSettlement,
+    "contracts/LeanSettlement.json"
+);
+sol!(
+    #[sol(rpc)]
+    UNB,
+    "contracts/UNB.json"
+);
+
+/// The devnet's port; `UNBROWSE_DEVNET_PORT` moves it (tests run their own chain beside the app's).
+fn port() -> u16 {
+    std::env::var("UNBROWSE_DEVNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8546)
+}
+const CHAIN_ID: u64 = 31337;
+/// Anvil's first account: deploys the contracts and runs the devnet faucet. Its key is public by design.
+const DEPLOYER_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+/// Spec values (§26): a 24-hour epoch, a listing pledge worth $1 and a holding pledge worth $0.10 at the assumed
+/// price of $0.001 a UNB, released two epochs after the entry leaves.
+const EPOCH: u64 = 86_400;
+pub const P_LIST: u64 = 1_000;
+pub const P_HOLD: u64 = 100;
+const UNBOND: u64 = 2;
+
+fn dir() -> PathBuf {
+    store::home().join("devnet")
+}
+
+pub fn unb(x: f64) -> U256 {
+    U256::from((x * 1e6).round() as u128) * U256::from(1_000_000_000_000u64)
+}
+
+pub fn to_f(x: U256) -> f64 {
+    let micro: u128 = (x / U256::from(1_000_000_000_000u64)).try_into().unwrap_or(u128::MAX);
+    micro as f64 / 1e6
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Deployment {
+    pub unb: Address,
+    pub settlement: Address,
+    pub chain_id: u64,
+    pub block: u64,
+}
+
+pub struct Chain {
+    anvil: Mutex<Option<Child>>,
+    pub deployment: Mutex<Option<Deployment>>,
+}
+
+impl Default for Chain {
+    fn default() -> Self {
+        Self { anvil: Mutex::new(None), deployment: Mutex::new(None) }
+    }
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.anvil.lock().unwrap().take() {
+            let _ = c.kill();
+        }
+    }
+}
+
+fn anvil_bin() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".foundry/bin/anvil")
+}
+
+fn owner_signer(keys: &dyn KeyStore) -> Result<PrivateKeySigner, String> {
+    let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+    PrivateKeySigner::from_slice(&*root.secret()).map_err(|e| e.to_string())
+}
+
+fn agent_signer(keys: &dyn KeyStore, index: u32) -> Result<PrivateKeySigner, String> {
+    let root = RootKey::load(keys).map_err(|e| e.to_string())?;
+    PrivateKeySigner::from_slice(&*root.agent(index).secret()).map_err(|e| e.to_string())
+}
+
+fn url() -> reqwest_url::Url {
+    format!("http://127.0.0.1:{}", port()).parse().expect("static url")
+}
+
+mod reqwest_url {
+    pub use alloy::transports::http::reqwest::Url;
+}
+
+impl Chain {
+    /// Starts Anvil (or finds it running) and deploys the contracts if this chain has never seen them.
+    pub async fn start(&self) -> Result<Deployment, String> {
+        std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+        let probe = ProviderBuilder::new().connect_http(url());
+        if probe.get_chain_id().await.is_err() {
+            let bin = anvil_bin();
+            if !bin.exists() {
+                return Err("Anvil isn't installed (~/.foundry/bin/anvil); run foundryup".into());
+            }
+            let child = Command::new(bin)
+                .args(["--port", &port().to_string(), "--chain-id", &CHAIN_ID.to_string(), "--silent", "--state-interval", "5"])
+                .arg("--state")
+                .arg(dir().join("state.json"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("couldn't start Anvil: {e}"))?;
+            *self.anvil.lock().unwrap() = Some(child);
+            for _ in 0..50 {
+                if probe.get_chain_id().await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let saved: Option<Deployment> = std::fs::read_to_string(dir().join("deployment.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
+        if let Some(d) = saved {
+            let code = probe.get_code_at(d.settlement).await.map_err(|e| e.to_string())?;
+            if !code.is_empty() {
+                *self.deployment.lock().unwrap() = Some(d.clone());
+                return Ok(d);
+            }
+        }
+        let d = self.deploy().await?;
+        store::write_json(&dir().join("deployment.json"), &d)?;
+        *self.deployment.lock().unwrap() = Some(d.clone());
+        Ok(d)
+    }
+
+    async fn deploy(&self) -> Result<Deployment, String> {
+        let deployer: PrivateKeySigner = DEPLOYER_KEY.parse().map_err(|e: alloy::signers::local::LocalSignerError| e.to_string())?;
+        let p = ProviderBuilder::new().wallet(EthereumWallet::from(deployer)).connect_http(url());
+        let token = UNB::deploy(&p).await.map_err(|e| format!("deploy UNB: {e}"))?;
+        let settlement = LeanSettlement::deploy(&p, *token.address(), EPOCH, unb(P_LIST as f64), unb(P_HOLD as f64), UNBOND)
+            .await
+            .map_err(|e| format!("deploy Settlement: {e}"))?;
+        let block = p.get_block_number().await.map_err(|e| e.to_string())?;
+        Ok(Deployment { unb: *token.address(), settlement: *settlement.address(), chain_id: CHAIN_ID, block })
+    }
+
+    pub fn deployed(&self) -> Result<Deployment, String> {
+        self.deployment.lock().unwrap().clone().ok_or_else(|| "the local chain is still starting".into())
+    }
+}
+
+/// A provider that signs as `signer`, paying its own gas (devnet: topped up from the deployer when it runs low).
+async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + Clone, String> {
+    let me = signer.address();
+    let p = ProviderBuilder::new().wallet(EthereumWallet::from(signer)).connect_http(url());
+    let bal = p.get_balance(me).await.map_err(|e| e.to_string())?;
+    if bal < U256::from(10u64).pow(U256::from(17u64)) {
+        // Gas on devnet: Anvil's own cheat sets the balance. On Arc this is the relayer's job (spec §24).
+        let _: serde_json::Value = p
+            .raw_request("anvil_setBalance".into(), (me, U256::from(10u64).pow(U256::from(19u64))))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(p)
+}
+
+fn tx_hash<T: std::fmt::Debug>(r: &alloy::rpc::types::TransactionReceipt<T>) -> String {
+    format!("{:#x}", r.transaction_hash)
+}
+
+macro_rules! send {
+    ($call:expr, $what:expr) => {{
+        let pending = $call.send().await.map_err(|e| format!("{}: {}", $what, e))?;
+        let receipt = pending.get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?;
+        if !receipt.status() {
+            return Err(format!("{} was reverted", $what));
+        }
+        tx_hash(&receipt)
+    }};
+}
+
+fn log(what: &str, kind: &str, unb_amount: Option<f64>, tx: &str, note: Option<String>) {
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: "Settlement".into(),
+        what: what.into(),
+        kind: kind.into(),
+        result: "done".into(),
+        ms: None,
+        unb: unb_amount,
+        tx: Some(tx.into()),
+        note,
+    });
+}
+
+#[derive(Serialize)]
+pub struct WalletView {
+    pub address: String,
+    pub chain_id: u64,
+    pub block: u64,
+    pub epoch: u64,
+    pub epoch_ends_in: u64,
+    pub unb: String,
+    pub settlement: String,
+    /// UNB in the owner's wallet.
+    pub held: f64,
+    pub deposit: f64,
+    pub pending_withdrawal: f64,
+    pub withdraw_epoch: u64,
+    pub pledged: f64,
+    pub locked: f64,
+    pub free: f64,
+    pub unpledging: f64,
+    pub unpledge_epoch: u64,
+    pub p_list: f64,
+    pub p_hold: f64,
+    pub earned: Earned,
+}
+
+#[derive(Default, Serialize)]
+pub struct Earned {
+    /// Paid to this identity by claims, by role, all time.
+    pub entries: f64,
+    pub holding: f64,
+    /// Lines claimed for this identity's entries, all time.
+    pub lines: u64,
+    pub by_day: Vec<(u64, f64)>,
+}
+
+pub async fn wallet(chain: &Chain, keys: &dyn KeyStore) -> Result<WalletView, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let t = UNB::new(d.unb, &p);
+    let epoch: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
+    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+    let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
+    let pl = s.pledges(me).call().await.map_err(|e| e.to_string())?;
+    let unp = s.unpledging(me).call().await.map_err(|e| e.to_string())?;
+    let held = t.balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let block = p.get_block_number().await.map_err(|e| e.to_string())?;
+    Ok(WalletView {
+        address: format!("{me:#x}"),
+        chain_id: d.chain_id,
+        block,
+        epoch,
+        epoch_ends_in: (epoch + 1) * EPOCH - now.min((epoch + 1) * EPOCH),
+        unb: format!("{:#x}", d.unb),
+        settlement: format!("{:#x}", d.settlement),
+        held: to_f(held),
+        deposit: to_f(acct.balance),
+        pending_withdrawal: to_f(acct.pending),
+        withdraw_epoch: acct.availableAt,
+        pledged: to_f(pl.total),
+        locked: to_f(pl.locked),
+        free: to_f(pl.free),
+        unpledging: to_f(unp.amount),
+        unpledge_epoch: unp.availableAt,
+        p_list: P_LIST as f64,
+        p_hold: P_HOLD as f64,
+        earned: earned(&p, &d, me).await.unwrap_or_default(),
+    })
+}
+
+/// What this identity earned, read back from the Claimed events and the transfers they made.
+async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
+    use alloy::rpc::types::Filter;
+    use alloy::sol_types::SolEvent;
+    let s = LeanSettlement::new(d.settlement, p);
+    let claimed = p
+        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::Claimed::SIGNATURE_HASH).from_block(d.block))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut out = Earned::default();
+    let mut days: std::collections::BTreeMap<u64, f64> = Default::default();
+    for l in claimed {
+        let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
+        let e = s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?;
+        let amount = to_f(ev.amount);
+        let block_ts = match l.block_number {
+            Some(n) => p.get_block_by_number(n.into()).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(0),
+            None => 0,
+        };
+        if e.contributor == me {
+            // The contributor's 60%; holder shares the contributor didn't hold also fall to it (see _payHolders).
+            out.entries += amount * 0.6;
+            out.lines += 1;
+            *days.entry(block_ts / EPOCH).or_default() += amount * 0.6;
+        }
+        if s.holding(me, ev.entryId).call().await.unwrap_or(false) {
+            out.holding += amount * 0.1;
+            *days.entry(block_ts / EPOCH).or_default() += amount * 0.1;
+        }
+    }
+    out.by_day = days.into_iter().collect();
+    Ok(out)
+}
+
+pub async fn faucet(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let deployer: PrivateKeySigner = DEPLOYER_KEY.parse().map_err(|e: alloy::signers::local::LocalSignerError| e.to_string())?;
+    let p = as_signer(deployer).await?;
+    let t = UNB::new(d.unb, &p);
+    let tx = send!(t.faucet(me, unb(amount)), "the faucet");
+    log("Test UNB from the devnet faucet", "deposit", Some(amount), &tx, Some("Devnet only: on Arc the node buys UNB through the pool".into()));
+    Ok(tx)
+}
+
+/// Approves the Settlement contract to pull `amount` from the owner's wallet, if it can't already.
+async fn approve(p: &impl Provider, d: &Deployment, me: Address, amount: U256) -> Result<(), String> {
+    let t = UNB::new(d.unb, p);
+    let allowed = t.allowance(me, d.settlement).call().await.map_err(|e| e.to_string())?;
+    if allowed < amount {
+        let _ = send!(t.approve(d.settlement, U256::MAX), "approving UNB");
+    }
+    Ok(())
+}
+
+pub async fn deposit(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let signer = owner_signer(keys)?;
+    let me = signer.address();
+    let p = as_signer(signer).await?;
+    approve(&p, &d, me, unb(amount)).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).deposit(unb(amount)), "the deposit");
+    log("Moved UNB into your agents' deposit", "deposit", Some(amount), &tx, None);
+    Ok(tx)
+}
+
+pub async fn request_withdraw(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).requestWithdraw(unb(amount)), "the withdrawal request");
+    log("Asked to withdraw from the deposit", "withdraw", Some(-amount), &tx, Some("Completes two epochs after the request".into()));
+    Ok(tx)
+}
+
+pub async fn withdraw(chain: &Chain, keys: &dyn KeyStore) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).withdraw(), "the withdrawal");
+    log("Withdrew from the deposit", "withdraw", None, &tx, None);
+    Ok(tx)
+}
+
+pub async fn pledge(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let signer = owner_signer(keys)?;
+    let me = signer.address();
+    let p = as_signer(signer).await?;
+    approve(&p, &d, me, unb(amount)).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).pledge(unb(amount)), "the pledge");
+    log("Pledged UNB", "pledge", Some(-amount), &tx, Some("Lets the node list entries and hold routes; never raises what it earns".into()));
+    Ok(tx)
+}
+
+pub async fn request_unpledge(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).requestUnpledge(unb(amount)), "the unpledge request");
+    log("Asked to unpledge UNB", "pledge", None, &tx, None);
+    Ok(tx)
+}
+
+pub async fn unpledge(chain: &Chain, keys: &dyn KeyStore) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).unpledge(), "the unpledge");
+    log("Unpledged UNB", "pledge", None, &tx, None);
+    Ok(tx)
+}
+
+pub fn entry_id(route_id: &str) -> FixedBytes<32> {
+    keccak256(format!("unbrowse/entry/{route_id}").as_bytes())
+}
+
+pub async fn list_entry(chain: &Chain, keys: &dyn KeyStore, route_id: &str, domain: &str, fee: f64, what: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let id = entry_id(route_id);
+    let tx = send!(s.listEntry(id, domain.to_ascii_lowercase(), unb(fee), what.to_string()), "listing the entry");
+    log(&format!("Listed {what}"), "list", Some(-(P_LIST as f64)), &tx, Some(format!("{fee} UNB a fetch; {P_LIST} UNB listing pledge locked")));
+    Ok(tx)
+}
+
+pub async fn set_fee(chain: &Chain, keys: &dyn KeyStore, route_id: &str, fee: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).setFee(entry_id(route_id), unb(fee)), "setting the fee");
+    log("Repriced an entry", "list", None, &tx, Some(format!("{fee} UNB a fetch")));
+    Ok(tx)
+}
+
+pub async fn delist_entry(chain: &Chain, keys: &dyn KeyStore, route_id: &str, what: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).delistEntry(entry_id(route_id)), "delisting the entry");
+    log(&format!("Delisted {what}"), "list", None, &tx, Some(format!("The {P_LIST} UNB pledge unbonds for {UNBOND} epochs")));
+    Ok(tx)
+}
+
+pub async fn hold(chain: &Chain, keys: &dyn KeyStore, route_id: &str, on: bool) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let id = entry_id(route_id);
+    let tx = if on { send!(s.holdRoute(id), "holding the route") } else { send!(s.releaseHold(id), "releasing the route") };
+    log(if on { "Started holding a route" } else { "Stopped holding a route" }, "pledge", None, &tx, Some(format!("{P_HOLD} UNB holding pledge")));
+    Ok(tx)
+}
+
+pub async fn holding(chain: &Chain, keys: &dyn KeyStore, route_id: &str) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).holding(me, entry_id(route_id)).call().await.map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+pub struct EntryView {
+    pub live: bool,
+    pub fee: f64,
+}
+
+pub async fn entry(chain: &Chain, route_id: &str) -> Result<Option<EntryView>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let e = LeanSettlement::new(d.settlement, &p).entry(entry_id(route_id)).call().await.map_err(|e| e.to_string())?;
+    Ok((e.contributor != Address::ZERO).then(|| EntryView { live: e.live, fee: to_f(e.fee) }))
+}
+
+pub async fn authorize(chain: &Chain, keys: &dyn KeyStore, index: u32, cap: f64, expiry: u64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let agent = agent_signer(keys, index)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).authorizeAgent(agent, unb(cap), expiry), "authorising the agent key");
+    Ok(tx)
+}
+
+pub async fn revoke(chain: &Chain, keys: &dyn KeyStore, index: u32) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let agent = agent_signer(keys, index)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).revokeAgent(agent), "revoking the agent key");
+    Ok(tx)
+}
+
+/// What an agent key has spent this epoch, per the contract, and its cap.
+pub async fn agent_spend(chain: &Chain, keys: &dyn KeyStore, index: u32) -> Result<(f64, f64), String> {
+    let d = chain.deployed()?;
+    let agent = agent_signer(keys, index)?.address();
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let a = LeanSettlement::new(d.settlement, &p).agentOf(me, agent).call().await.map_err(|e| e.to_string())?;
+    Ok((to_f(a.spentThisEpoch), to_f(a.capPerEpoch)))
+}
+
+pub async fn advance_day(chain: &Chain) -> Result<(), String> {
+    chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH,)).await.map_err(|e| e.to_string())?;
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn current_epoch(chain: &Chain) -> Result<u64, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).epoch().call().await.map_err(|e| e.to_string())
+}
+
+// ---- receipts, vouchers and claims (spec §27.1) ----
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Receipt {
+    pub index: u64,
+    pub route_id: String,
+    pub amount: f64,
+    pub passed: bool,
+    pub claimed: bool,
+    pub at: u64,
+}
+
+fn receipts_path(agent: u32, epoch: u64) -> PathBuf {
+    dir().join("receipts").join(format!("{agent}-{epoch}.json"))
+}
+
+pub fn receipts(agent: u32, epoch: u64) -> Vec<Receipt> {
+    store::read_json(&receipts_path(agent, epoch))
+}
+
+/// Adds a receipt line for one paid detail fetch. The cap is enforced here, before anything is signed (FR-2).
+pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: bool, spent: f64, cap: f64) -> Result<Receipt, String> {
+    let mut all = receipts(agent, epoch);
+    let pending: f64 = all.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum();
+    if passed && spent + pending + amount > cap + 1e-9 {
+        return Err(format!("this would pass the key's cap of {cap} UNB for today"));
+    }
+    let r = Receipt { index: all.len() as u64, route_id: route_id.to_string(), amount: if passed { amount } else { 0.0 }, passed, claimed: false, at: store::now() };
+    all.push(r.clone());
+    store::write_json(&receipts_path(agent, epoch), &all)?;
+    Ok(r)
+}
+
+fn line_of(r: &Receipt, holders: Vec<Address>) -> LeanSettlement::Line {
+    LeanSettlement::Line { index: U256::from(r.index), entryId: entry_id(&r.route_id), amount: unb(r.amount), passed: r.passed, holders }
+}
+
+/// Sorted-pair Merkle tree over already-hashed leaves (OpenZeppelin's MerkleProof convention). Returns the root
+/// and each leaf's proof.
+fn merkle(leaves: &[FixedBytes<32>]) -> (FixedBytes<32>, Vec<Vec<FixedBytes<32>>>) {
+    let pair = |a: FixedBytes<32>, b: FixedBytes<32>| if a <= b { keccak256([a.as_slice(), b.as_slice()].concat()) } else { keccak256([b.as_slice(), a.as_slice()].concat()) };
+    let mut proofs: Vec<Vec<FixedBytes<32>>> = vec![Vec::new(); leaves.len()];
+    let mut level: Vec<(FixedBytes<32>, Vec<usize>)> = leaves.iter().enumerate().map(|(i, l)| (*l, vec![i])).collect();
+    if level.is_empty() {
+        return (FixedBytes::ZERO, proofs);
+    }
+    while level.len() > 1 {
+        let mut next = Vec::new();
+        for chunk in level.chunks(2) {
+            if let [a, b] = chunk {
+                for &i in &a.1 {
+                    proofs[i].push(b.0);
+                }
+                for &i in &b.1 {
+                    proofs[i].push(a.0);
+                }
+                next.push((pair(a.0, b.0), [a.1.clone(), b.1.clone()].concat()));
+            } else {
+                // An odd node is carried up a level unchanged.
+                next.push(chunk[0].clone());
+            }
+        }
+        level = next;
+    }
+    (level[0].0, proofs)
+}
+
+/// Signs this epoch's running voucher for an agent and claims every passed, unclaimed line in one batch.
+pub async fn claim(chain: &Chain, keys: &dyn KeyStore, agent: u32, epoch: u64) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    let mut lines = receipts(agent, epoch);
+    if !lines.iter().any(|r| r.passed && !r.claimed) {
+        return Ok(None);
+    }
+    let owner = owner_signer(keys)?;
+    let me = owner.address();
+    let agent_key = agent_signer(keys, agent)?;
+    let p = as_signer(owner).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    // This node holds what it serves; it is the one holder named on its own lines.
+    let mut leaves = Vec::new();
+    let mut sol_lines = Vec::new();
+    for r in &lines {
+        let holds = s.holding(me, entry_id(&r.route_id)).call().await.unwrap_or(false);
+        let l = line_of(r, if holds { vec![me] } else { vec![] });
+        leaves.push(s.lineLeaf(l.clone()).call().await.map_err(|e| e.to_string())?);
+        sol_lines.push(l);
+    }
+    let (root, proofs) = merkle(&leaves);
+    let cumulative: f64 = lines.iter().filter(|r| r.passed).map(|r| r.amount).sum();
+    let v = LeanSettlement::Voucher { payer: me, agent: agent_key.address(), epoch, cumulative: unb(cumulative), receiptsRoot: root };
+    let digest = s.voucherDigest(v.clone()).call().await.map_err(|e| e.to_string())?;
+    let sig = agent_key.sign_hash_sync(&digest).map_err(|e| e.to_string())?;
+    let sig = Bytes::from(sig.as_bytes().to_vec());
+    let todo: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
+    let tx = send!(
+        s.claimBatch(
+            todo.iter().map(|_| v.clone()).collect(),
+            todo.iter().map(|_| sig.clone()).collect(),
+            todo.iter().map(|&i| sol_lines[i].clone()).collect(),
+            todo.iter().map(|&i| proofs[i].clone()).collect()
+        ),
+        "claiming"
+    );
+    let total: f64 = todo.iter().map(|&i| lines[i].amount).sum();
+    for &i in &todo {
+        lines[i].claimed = true;
+    }
+    store::write_json(&receipts_path(agent, epoch), &lines)?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: "Settlement".into(),
+        what: format!("Claimed {} receipt line{}", todo.len(), if todo.len() == 1 { "" } else { "s" }),
+        kind: "claim".into(),
+        result: "done".into(),
+        ms: None,
+        unb: Some(total),
+        tx: Some(tx.clone()),
+        note: Some("Split on chain: 60% contributor, 30% the site's escrow, 10% holders".into()),
+    });
+    Ok(Some(tx))
+}
+
+#[derive(Serialize)]
+pub struct BoardRow {
+    pub contributor: String,
+    pub entries: u64,
+    pub lines: u64,
+    pub earned: f64,
+    pub sites: u64,
+}
+
+/// The leaderboard, from the chain's own logs: who listed entries and what their claimed lines paid them.
+pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
+    use alloy::rpc::types::Filter;
+    use alloy::sol_types::SolEvent;
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let mut rows: std::collections::HashMap<Address, (u64, u64, f64, std::collections::HashSet<String>)> = Default::default();
+    let listed = p
+        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::EntryListed::SIGNATURE_HASH).from_block(d.block))
+        .await
+        .map_err(|e| e.to_string())?;
+    for l in listed {
+        if let Ok(ev) = LeanSettlement::EntryListed::decode_log(&l.inner) {
+            let r = rows.entry(ev.contributor).or_default();
+            r.0 += 1;
+            r.3.insert(ev.domain.clone());
+        }
+    }
+    let claimed = p
+        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::Claimed::SIGNATURE_HASH).from_block(d.block))
+        .await
+        .map_err(|e| e.to_string())?;
+    for l in claimed {
+        if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
+            let e = s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?;
+            let r = rows.entry(e.contributor).or_default();
+            r.1 += 1;
+            r.2 += to_f(ev.amount) * 0.6;
+        }
+    }
+    let mut out: Vec<BoardRow> = rows
+        .into_iter()
+        .map(|(a, (entries, lines, earned, sites))| BoardRow { contributor: format!("{a:#x}"), entries, lines, earned, sites: sites.len() as u64 })
+        .collect();
+    out.sort_by(|a, b| b.lines.cmp(&a.lines).then(b.earned.total_cmp(&a.earned)));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_leaf_is_its_own_root() {
+        let a = keccak256(b"a");
+        let (root, proofs) = merkle(&[a]);
+        assert_eq!(root, a);
+        assert!(proofs[0].is_empty());
+    }
+
+    #[test]
+    fn proofs_verify_against_the_root() {
+        let leaves: Vec<_> = (0..5u8).map(|i| keccak256([i])).collect();
+        let (root, proofs) = merkle(&leaves);
+        for (leaf, proof) in leaves.iter().zip(&proofs) {
+            let mut h = *leaf;
+            for p in proof {
+                h = if h <= *p { keccak256([h.as_slice(), p.as_slice()].concat()) } else { keccak256([p.as_slice(), h.as_slice()].concat()) };
+            }
+            assert_eq!(h, root);
+        }
+    }
+
+    #[test]
+    fn amounts_round_trip() {
+        assert_eq!(to_f(unb(1234.567891)), 1234.567891);
+        assert_eq!(unb(1.0), U256::from(10u64).pow(U256::from(18u64)));
+    }
+
+    /// The whole money path on a real Anvil chain, in a scratch folder: faucet, deposit, pledge, list, authorise an
+    /// agent, two paid fetches and a failed one, a claim that splits on chain, then a withdrawal across epochs.
+    /// `cargo test -p unbrowse-node-app chain -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn pays_and_claims_on_a_local_chain() {
+        let scratch = std::env::temp_dir().join(format!("unbrowse-chain-test-{}", std::process::id()));
+        std::env::set_var("UNBROWSE_HOME", &scratch);
+        std::env::set_var("UNBROWSE_DEVNET_PORT", "8599");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let chain = Chain::default();
+        let d = chain.start().await.expect("chain");
+        println!("deployed UNB {:#x} Settlement {:#x}", d.unb, d.settlement);
+
+        faucet(&chain, &keys, 50_000.0).await.unwrap();
+        deposit(&chain, &keys, 20_000.0).await.unwrap();
+        pledge(&chain, &keys, 2_000.0).await.unwrap();
+        list_entry(&chain, &keys, "route-a", "hn.algolia.com", 0.5, "Search stories").await.unwrap();
+        hold(&chain, &keys, "route-a", true).await.unwrap();
+        let w = wallet(&chain, &keys).await.unwrap();
+        println!("held {} deposit {} pledged {} locked {} free {}", w.held, w.deposit, w.pledged, w.locked, w.free);
+        assert_eq!(w.deposit, 20_000.0);
+        assert_eq!(w.locked, 1_100.0);
+
+        authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
+        let epoch = current_epoch(&chain).await.unwrap();
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0).unwrap();
+        add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0).unwrap();
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0).unwrap();
+        assert!(add_receipt(0, epoch, "route-a", 200.0, true, 0.0, 100.0).is_err(), "the cap is enforced before signing");
+        let tx = claim(&chain, &keys, 0, epoch).await.unwrap().expect("something to claim");
+        println!("claimed in {tx}");
+        assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "nothing left to claim");
+
+        let w = wallet(&chain, &keys).await.unwrap();
+        println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
+        // Two passed lines of 0.5: 1.0 left the deposit; 0.6 back as contributor, 0.1 as the holder, 0.3 in escrow.
+        assert!((w.deposit - 19_999.0).abs() < 1e-9);
+        assert!((w.held - (50_000.0 - 20_000.0 - 2_000.0 + 0.7)).abs() < 1e-9, "held {}", w.held);
+        assert_eq!(w.earned.lines, 2);
+
+        request_withdraw(&chain, &keys, 999.0).await.unwrap();
+        assert!(withdraw(&chain, &keys).await.is_err(), "not before two epochs");
+        advance_day(&chain).await.unwrap();
+        advance_day(&chain).await.unwrap();
+        withdraw(&chain, &keys).await.unwrap();
+        let w = wallet(&chain, &keys).await.unwrap();
+        assert!((w.deposit - 19_000.0).abs() < 1e-9);
+        let board = board(&chain).await.unwrap();
+        println!("board: {} contributor(s), top {} lines {:.2} UNB", board.len(), board[0].lines, board[0].earned);
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+}

@@ -7,14 +7,13 @@ body {
   margin: 0;
 }
 
-/* The frame is the film's own paper (painted by its brush code, src/art/paper.jpg) over the canvas tone it averages
-   to, so the sidebar and top bar sit on the same ground as Uni does in the film. */
+/* The frame is the film's night sky over the city (the darker navy); the sheet the work sits on is the night
+   itself, one step lighter, so the app reads as the film's city after dark. */
 .app-frame {
-  background: var(--surface-canvas) url("./art/paper.jpg") center / cover fixed;
+  background: var(--surface-canvas);
 }
 
-/* The sheet the work sits on: the end card's cream, one frame line, no shadow (framed-sheet). On a phone the sheet
-   is the screen. */
+/* The sheet the work sits on: one frame line, no shadow (framed-sheet). On a phone the sheet is the screen. */
 .sheet {
   background: var(--surface-page);
 }
