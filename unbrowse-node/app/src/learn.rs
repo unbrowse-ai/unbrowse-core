@@ -296,6 +296,50 @@ pub fn walk_inputs(url: &str, extra: &[(String, String)]) -> Vec<Input> {
     out
 }
 
+/// Path words a search lives under: the segment after one of these is what was searched for.
+const SEARCH_WORDS: &[&str] = &["search", "s", "q", "query", "find", "results", "tag", "tags", "keyword", "keywords"];
+
+/// The caller's values that live in the URL's path rather than its query (`/search/iphone%2015/` searches for
+/// "iphone 15"). Clef, the decision model, judges each piece when a key is configured; otherwise the rule: the
+/// piece after a search word, or a piece with a space in it, which no site uses for its own route words.
+pub fn path_inputs(url: &str, goal: &str) -> (Vec<(String, String)>, &'static str) {
+    let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
+    let segs: Vec<String> = u
+        .path_segments()
+        .map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    let named = |i: usize| -> String {
+        match i.checked_sub(1).map(|j| segs[j].to_lowercase()) {
+            Some(prev) if SEARCH_WORDS.contains(&prev.as_str()) => "q".into(),
+            Some(prev) if !prev.is_empty() && prev.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => prev.replace('-', "_"),
+            _ => format!("part{i}"),
+        }
+    };
+    let pieces: Vec<(usize, &String)> = segs.iter().enumerate().filter(|(_, s)| s.len() >= 2).collect();
+    if let Some(judge) = clef() {
+        let texts: Vec<String> = pieces.iter().map(|(_, s)| s.to_string()).collect();
+        if let Some(scores) = judge.ask_inputs(goal, url, &texts) {
+            let out = pieces.iter().zip(scores).filter(|(_, p)| *p >= 0.7).map(|((i, s), _)| (named(*i), s.to_string())).collect();
+            return (out, "the decision model");
+        }
+    }
+    let out = pieces
+        .iter()
+        .filter(|(i, s)| s.contains(' ') || i.checked_sub(1).is_some_and(|j| SEARCH_WORDS.contains(&segs[j].to_lowercase().as_str())))
+        .map(|(i, s)| (named(*i), s.to_string()))
+        .collect();
+    (out, "the rule")
+}
+
+/// Clef, the decision model, when this machine has a key for it: `TYPESAFE_API_KEY`, else the Keychain item
+/// `network.unbrowse.clef` / `api-key` (add it with `security add-generic-password -s network.unbrowse.clef -a api-key -w`).
+fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
+    let key = std::env::var("TYPESAFE_API_KEY")
+        .ok()
+        .or_else(|| keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?.get_password().ok())?;
+    Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()))
+}
+
 /// Keeps candidate `index` of a walk as a route named `what`.
 #[cfg(test)]
 pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)]) -> Result<Route, String> {
@@ -411,8 +455,8 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
 
 /// The decision model's pick (TypeSafe System One), when a key is configured and it is confident.
 fn model_pick(trace: &Trace, view: &WalkView, goal: &str) -> Option<usize> {
-    use unbrowse_learn::judge::{ExchangeRow, Judge, Judgment, TypesafeJudge};
-    let key = std::env::var("TYPESAFE_API_KEY").ok()?;
+    use unbrowse_learn::judge::{ExchangeRow, Judge, Judgment};
+    let judge = clef()?;
     let rows: Vec<ExchangeRow> = view
         .candidates
         .iter()
@@ -431,7 +475,6 @@ fn model_pick(trace: &Trace, view: &WalkView, goal: &str) -> Option<usize> {
             }
         })
         .collect();
-    let judge = TypesafeJudge::new(&key);
     let a = judge.ask(Judgment::GoalRequest { goal, candidates: &rows })?;
     let picked = a.picked?;
     a.trusted(judge.probability_bar, judge.confidence_bar).then_some(picked)
@@ -458,7 +501,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     let view = walk_as(walks, url, id, who, eye)?;
     let guard = walks.0.lock().unwrap();
     let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
-    let query_values: Vec<String> = walk_inputs(url, &[]).into_iter().map(|i| i.value).collect();
+    let (in_path, inputs_by) = path_inputs(url, goal);
+    let query_values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
     let scores = rule_scores(trace, &view, goal, &query_values);
     let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
     eye(Eye::Scored {
@@ -484,7 +528,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     if let Some(c) = at(index) {
         eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
     }
-    let route = keep_as(walks, &view.walk, index, goal, &[], who)?;
+    let route = keep_as(walks, &view.walk, index, goal, &in_path, who)?;
+    if !in_path.is_empty() {
+        eprintln!("learn: {} from the path, by {inputs_by}", in_path.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "));
+    }
     eye(Eye::Saved {
         walk: id.to_string(),
         route: route.id.clone(),
@@ -514,6 +561,18 @@ pub fn search(query: &str) -> Vec<Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without Clef the rule finds a search term in the path, and leaves the site's own words alone.
+    #[test]
+    fn a_search_in_the_path_is_an_input() {
+        if std::env::var("TYPESAFE_API_KEY").is_ok() {
+            return;
+        }
+        let (got, _) = path_inputs("https://www.carousell.sg/search/iphone%2015/", "search Carousell listings");
+        assert_eq!(got, vec![("q".to_string(), "iphone 15".to_string())]);
+        let (got, _) = path_inputs("https://example.com/categories/phones", "list phones");
+        assert!(got.is_empty());
+    }
 
     #[test]
     fn the_eye_sees_paths_and_statuses_never_headers_or_bodies() {
