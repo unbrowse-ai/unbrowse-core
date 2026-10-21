@@ -273,8 +273,11 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
         .map(|slot| {
             // With a second trace: the value there, or `Some(None)` if it's missing there.
             let other = b_slots.as_ref().map(|b| b.iter().find(|s| s.loc == slot.loc).map(|s| s.value.as_str()));
-            // A path segment that doesn't change is part of the route's address, not a value.
-            let address = matches!(slot.loc, Loc::Path(_))
+            // A path segment that doesn't change is part of the route's address, not a value; unless it is a value
+            // the caller asked for (`/search/iphone%2015/`), which is an input wherever it sits.
+            let asked = a.inputs.iter().any(|inp| inp.value == slot.value);
+            let address = !asked
+                && matches!(slot.loc, Loc::Path(_))
                 && (other == Some(Some(slot.value.as_str())) || (other.is_none() && find_origin_on(a, i, &slot.value, host).is_none()));
             let class = if address {
                 Class::Constant { value: slot.value.clone(), origin: None }
