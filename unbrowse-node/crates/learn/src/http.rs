@@ -92,6 +92,11 @@ impl Fetch for ChromeFetch {
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
         }
+        // What goes on the wire, by name only: values carry the session and stay out of logs.
+        if std::env::var("UNBROWSE_WIRE_DEBUG").is_ok() {
+            let names: Vec<&str> = req.headers.iter().map(|(k, _)| k.as_str()).collect();
+            eprintln!("[wire] {} {} headers={names:?} body={}b", req.method, req.url, req.body.as_ref().map_or(0, |b| b.len()));
+        }
         let resp = self
             .rt
             .block_on(builder.send())
