@@ -114,6 +114,8 @@ pub struct MintOptions {
     /// owns no browser at all, and the session is the one the human already
     /// has open.
     pub cdp_endpoint: Option<String>,
+    /// Where pictures of the walk go while it runs (`screencast`); None: none taken.
+    pub frames: Option<crate::screencast::FrameSink>,
 }
 
 /// Mint a session: walk one URL in a real browser and hand back everything the
@@ -248,6 +250,11 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             Some(&session_id),
         )
         .await?;
+    // Pictures for whoever watches the walk: started before the page, so the first paint is in them.
+    let mut cast = match opts.frames.clone() {
+        Some(sink) => crate::screencast::Screencast::start(&client, &session_id, sink).await,
+        None => None,
+    };
     client
         .send_command(
             "Page.navigate",
@@ -304,7 +311,13 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         if !still_a_door && !seen.is_empty() {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        match cast.as_mut() {
+            Some(c) => c.pump(&client, &session_id, std::time::Duration::from_millis(400)).await,
+            None => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
+        }
+    }
+    if let Some(c) = cast.as_mut() {
+        c.stop_pumping();
     }
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
@@ -317,6 +330,15 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         }
         match tokio::time::timeout(deadline - now, events.recv()).await {
             Ok(Ok(msg)) => {
+                if let Some(c) = cast.as_mut() {
+                    c.tick();
+                    if msg.text.contains("\"Page.screencastFrame\"") {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                            c.take(&client, &session_id, &v).await;
+                        }
+                        continue;
+                    }
+                }
                 if let Some(log) = log.as_mut() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         // Responses too: the route DAG is built from the whole
@@ -380,6 +402,10 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             let body = response_body(&client, &session_id, &request_id).await;
             log.write(response_line(&request_id, &resp, &body));
         }
+    }
+
+    if let Some(c) = cast.take() {
+        c.settle(&client, &session_id).await;
     }
 
     // Harvest: the cookies the browser would send are the session.

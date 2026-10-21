@@ -78,6 +78,7 @@ impl RouteClient {
     pub fn with_browser(mut self, browser: &str) -> Self {
         let host = self.graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string());
         self.browser = host.map(|host| BrowserMint {
+            frames: None,
             browser: browser.to_string(),
             cdp_endpoint: None,
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
@@ -86,6 +87,14 @@ impl RouteClient {
             profile: dirs::home_dir().map(|h| h.join(".unbrowse/profiles").join(&host).to_string_lossy().into_owned()),
             _host: host,
         });
+        self
+    }
+
+    /// Sends pictures of a heal's walk to `sink`, for whoever watches it.
+    pub fn with_frames(mut self, sink: agent_browser_core::screencast::FrameSink) -> Self {
+        if let Some(b) = self.browser.as_mut() {
+            b.frames = Some(sink);
+        }
         self
     }
 

@@ -19,10 +19,15 @@ const wallet = @import("screens/wallet.zig");
 const vault = @import("screens/vault.zig");
 const settings = @import("screens/settings.zig");
 const board = @import("screens/board.zig");
+const live_screen = @import("screens/live.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     look.apply(c);
-    if (a.io) |io| a.now = @floatFromInt(std.Io.Clock.real.now(io).toSeconds());
+    if (a.io) |io| {
+        const t = std.Io.Clock.real.now(io);
+        a.now = @floatFromInt(t.toSeconds());
+        a.now_ms = @floatFromInt(t.toMilliseconds());
+    }
     const x = look.x(c);
     const root = ui.div(c).row().sizeFull().bg(x.canvas);
     {
@@ -45,6 +50,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             banners(a, c);
             switch (a.screen) {
                 .node => overview.view(a, c),
+                .live => live_screen.view(a, c),
                 .routes => routes.view(a, c),
                 .wallet => wallet.view(a, c),
                 .vault => vault.view(a, c),
@@ -86,6 +92,11 @@ fn sidebar(a: *App, c: *ui.Context) void {
         ui.text(c, label, .{ .size = 13.5, .weight = if (on) .semibold else .medium, .color = if (on) c.theme.text else x.text2 });
         ui.spacer(c);
         if (s == .access and waiting > 0) look.chip(c, c.print("{d}", .{waiting}), true);
+        // Something started while Live was closed: a quiet dot, no motion.
+        if (s == .live and !on and a.live_news) {
+            const dot = ui.div(c).w(7).h(7).roundedFull().bg(x.run);
+            dot.end();
+        }
     }
     ui.spacer(c);
     // The node's card: the state in a word, its name, its version.

@@ -10,6 +10,8 @@ pub mod mint;
 pub mod page;
 pub mod provenance;
 pub mod replay;
+/// Pictures of a walk, from the engine: what the browser shows while it walks.
+pub use agent_browser_core::screencast;
 pub mod session;
 pub mod site;
 pub mod solver;

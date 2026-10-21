@@ -124,6 +124,8 @@ pub struct BrowserMint {
     /// scores accumulate across runs. The difference between a fresh profile
     /// (challenged every time) and a warm one (passes without a click).
     pub profile: Option<String>,
+    /// Where pictures of the walk go while it runs, for whoever watches it.
+    pub frames: Option<agent_browser_core::screencast::FrameSink>,
 }
 
 /// Passes a site's front door, returning the session it mints.
@@ -420,6 +422,7 @@ impl BrowserMint {
             },
             settle_ms: 6_000,
             cdp_endpoint: self.cdp_endpoint.clone(),
+            frames: self.frames.clone(),
         };
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,

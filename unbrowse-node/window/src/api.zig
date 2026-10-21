@@ -105,6 +105,23 @@ pub const Net = struct {
         return .{ .status = @intFromEnum(res.status), .body = out.written() };
     }
 
+    /// A GET of `path` (a walk's picture): its body owned by `a`. Never starts
+    /// the node; status 0 when it can't be reached.
+    pub fn get(n: *Net, a: std.mem.Allocator, path: []const u8) Reply {
+        var ubuf: [256]u8 = undefined;
+        var abuf: [300]u8 = undefined;
+        defer std.crypto.secureZero(u8, &abuf);
+        const auth = n.bearer(&abuf) orelse return .{ .status = 0, .body = &.{} };
+        var out: std.Io.Writer.Allocating = .init(a);
+        const res = n.client.fetch(.{
+            .location = .{ .url = n.url(&ubuf, path) },
+            .method = .GET,
+            .response_writer = &out.writer,
+            .headers = .{ .authorization = .{ .override = auth } },
+        }) catch return .{ .status = 0, .body = &.{} };
+        return .{ .status = @intFromEnum(res.status), .body = out.written() };
+    }
+
     /// Starts `unbrowse-node` (beside this program, else on PATH) detached:
     /// it outlives the window. At most once every ten seconds.
     pub fn startNode(n: *Net) void {

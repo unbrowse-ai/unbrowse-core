@@ -141,6 +141,8 @@ pub const Eye = struct {
 };
 
 pub const CallEvent = struct {
+    /// The same on a call's start and end (0 from an older node).
+    id: f64 = 0,
     phase: []const u8 = "",
     route: []const u8 = "",
     site: []const u8 = "",
@@ -151,7 +153,12 @@ pub const CallEvent = struct {
     ms: ?f64 = null,
     paid_unb: ?f64 = null,
     at: f64 = 0,
+    /// Milliseconds since the epoch (0 from an older node: `at` then).
+    at_ms: f64 = 0,
 };
+
+/// A picture of a walk is ready to fetch (`GET /owner/frame?walk=`).
+pub const FrameNote = struct { walk: []const u8 = "", seq: f64 = 0, w: f64 = 0, h: f64 = 0, settled: bool = false };
 
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).

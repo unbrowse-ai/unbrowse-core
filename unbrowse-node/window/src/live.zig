@@ -10,6 +10,36 @@ pub const Sort = enum { page, data, asset, gate, noise };
 
 pub const Seen = struct { n: f64, method: []const u8, host: []const u8, path: []const u8, status: f64, bytes: f64, sort: Sort };
 
+/// Every response of a walk, for the Live screen's lanes: at most `max_marks`.
+pub const max_marks = 400;
+/// Hosts get a lane each; past `max_hosts` they share the last.
+pub const max_hosts = 16;
+pub const Mark = struct { n: f64, host: u8, sort: Sort, bytes: f64, status: f64, path: []const u8 };
+
+/// The site a host belongs to, as the node's `site_suffix` reads it: the last two labels, or three under a
+/// two-letter country code with a short second label (`carousell.com.sg`, `bbc.co.uk`).
+pub fn siteOf(host: []const u8) []const u8 {
+    var dots: [3]usize = .{ 0, 0, 0 };
+    var n: usize = 0;
+    var i = host.len;
+    while (i > 0) : (i -= 1) if (host[i - 1] == '.') {
+        if (n < 3) dots[n] = i;
+        n += 1;
+    };
+    if (n < 2) return host;
+    const tld = host[dots[0]..];
+    const second = host[dots[1] .. dots[0] - 1];
+    if (tld.len == 2 and second.len <= 3) return if (n >= 3) host[dots[2]..] else host;
+    return host[dots[1]..];
+}
+
+/// The host of a URL.
+pub fn hostOf(url: []const u8) []const u8 {
+    const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
+    const end = std.mem.indexOfAny(u8, after, "/?#:") orelse after.len;
+    return after[0..end];
+}
+
 pub const Walk = struct {
     arena: std.heap.ArenaAllocator,
     id: []const u8,
@@ -27,9 +57,41 @@ pub const Walk = struct {
     failed: ?[]const u8 = null,
     /// Bumped on each change, keying the rows that slide in.
     rev: u64 = 0,
+    marks: [max_marks]Mark = undefined,
+    marks_len: usize = 0,
+    hosts: [max_hosts][]const u8 = undefined,
+    host_count: [max_hosts]u32 = @splat(0),
+    hosts_len: usize = 0,
+    /// The route the walk saved, by id (its path is read from the routes list).
+    saved_route: []const u8 = "",
 
     pub fn count(w: *const Walk, s: Sort) f64 {
         return w.sorts[@intFromEnum(s)];
+    }
+
+    /// Whether `host` is the walked site's own.
+    pub fn own(w: *const Walk, host: []const u8) bool {
+        return std.mem.eql(u8, siteOf(host), siteOf(hostOf(w.url)));
+    }
+
+    pub fn done(w: *const Walk) bool {
+        return w.saved != null or w.failed != null;
+    }
+
+    fn lane(w: *Walk, host: []const u8) u8 {
+        for (w.hosts[0..w.hosts_len], 0..) |h, i| if (std.mem.eql(u8, h, host)) return @intCast(i);
+        if (w.hosts_len == max_hosts) return max_hosts - 1;
+        w.hosts[w.hosts_len] = w.arena.allocator().dupe(u8, host) catch "";
+        w.hosts_len += 1;
+        return @intCast(w.hosts_len - 1);
+    }
+
+    fn mark(w: *Walk, row: Seen) void {
+        const h = w.lane(row.host);
+        w.host_count[h] += 1;
+        if (w.marks_len == max_marks) return;
+        w.marks[w.marks_len] = .{ .n = row.n, .host = h, .sort = row.sort, .bytes = row.bytes, .status = row.status, .path = row.path };
+        w.marks_len += 1;
     }
 };
 
@@ -81,6 +143,7 @@ pub const Eye = struct {
             w.seen_len = keep + 1;
             w.total += 1;
             w.sorts[@intFromEnum(sort)] += 1;
+            w.mark(row);
         } else if (std.mem.eql(u8, ev.kind, "scored")) {
             const cs = a.alloc(types.Scored, ev.candidates.len) catch return;
             for (ev.candidates, cs) |src, *dst| {
@@ -98,6 +161,7 @@ pub const Eye = struct {
             const ins = a.alloc([]const u8, ev.inputs.len) catch return;
             for (ev.inputs, ins) |src, *dst| dst.* = a.dupe(u8, src) catch "";
             w.saved = .{ .steps = ev.steps, .inputs = ins };
+            w.saved_route = a.dupe(u8, ev.route) catch "";
         } else if (std.mem.eql(u8, ev.kind, "failed")) {
             w.failed = a.dupe(u8, ev.@"error") catch "";
         }
@@ -106,6 +170,8 @@ pub const Eye = struct {
 
 /// A call agents made, as the call events tell it: started, then answered.
 pub const Call = struct {
+    /// The node's id for the call (0 from an older node).
+    id: f64 = 0,
     route: Text = .{},
     what: Text = .{},
     site: Text = .{},
@@ -144,7 +210,8 @@ pub const Calls = struct {
         if (std.mem.eql(u8, ev.phase, "end")) {
             // The newest started call to this route takes the answer.
             for (cs.items[0..cs.len]) |*c| {
-                if (!c.done and std.mem.eql(u8, c.route.get(), ev.route) and std.mem.eql(u8, c.agent.get(), ev.agent)) {
+                const same = if (ev.id != 0) c.id == ev.id else std.mem.eql(u8, c.route.get(), ev.route) and std.mem.eql(u8, c.agent.get(), ev.agent);
+                if (!c.done and same) {
                     c.done = true;
                     c.ok = ev.ok orelse false;
                     c.ms = ev.ms orelse 0;
@@ -156,7 +223,7 @@ pub const Calls = struct {
         const keep: usize = @min(cs.len, max - 1);
         std.mem.copyBackwards(Call, cs.items[1 .. keep + 1], cs.items[0..keep]);
         cs.seq += 1;
-        var c: Call = .{ .at = ev.at, .seq = cs.seq };
+        var c: Call = .{ .id = ev.id, .at = ev.at, .seq = cs.seq };
         c.route.set(ev.route);
         c.what.set(ev.what);
         c.site.set(ev.site);
@@ -190,4 +257,37 @@ test "a walk and its calls" {
     cs.apply(a, "{\"phase\":\"end\",\"route\":\"r\",\"site\":\"s\",\"what\":\"w\",\"agent\":\"A\",\"ok\":true,\"ms\":40,\"at\":2}");
     try std.testing.expectEqual(@as(usize, 1), cs.len);
     try std.testing.expect(cs.items[0].ok);
+}
+
+test "lanes by host, the site's own told apart" {
+    try std.testing.expectEqualStrings("algolia.com", siteOf("hn.algolia.com"));
+    try std.testing.expectEqualStrings("carousell.com.sg", siteOf("www.carousell.com.sg"));
+    try std.testing.expectEqualStrings("bbc.co.uk", siteOf("bbc.co.uk"));
+    try std.testing.expectEqualStrings("localhost", siteOf("localhost"));
+    try std.testing.expectEqualStrings("hn.algolia.com", hostOf("https://hn.algolia.com/?q=rust"));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var e: Eye = .{ .gpa = std.testing.allocator };
+    defer e.deinit();
+    e.apply(arena.allocator(), "{\"kind\":\"started\",\"walk\":\"w\",\"url\":\"https://hn.algolia.com/?q=rust\",\"goal\":\"g\",\"agent\":\"A\"}");
+    for (0..40) |i| {
+        var buf: [200]u8 = undefined;
+        const ev = try std.fmt.bufPrint(&buf, "{{\"kind\":\"seen\",\"walk\":\"w\",\"n\":{d},\"method\":\"GET\",\"host\":\"h{d}.example\",\"path\":\"/\",\"status\":200,\"bytes\":10,\"sort\":\"asset\"}}", .{ i + 1, i % 20 });
+        e.apply(arena.allocator(), ev);
+    }
+    const w = e.walk.?;
+    try std.testing.expectEqual(@as(usize, max_hosts), w.hosts_len);
+    try std.testing.expectEqual(@as(usize, 40), w.marks_len);
+    try std.testing.expect(w.own("uj5.algolia.com") and !w.own("algolia.net"));
+}
+
+test "calls running at once pair by id" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cs: Calls = .{};
+    cs.apply(a, "{\"id\":1,\"phase\":\"start\",\"route\":\"r\",\"agent\":\"A\"}");
+    cs.apply(a, "{\"id\":2,\"phase\":\"start\",\"route\":\"r\",\"agent\":\"A\"}");
+    cs.apply(a, "{\"id\":1,\"phase\":\"end\",\"route\":\"r\",\"agent\":\"A\",\"ok\":true,\"ms\":300}");
+    try std.testing.expect(cs.items[1].done and !cs.items[0].done);
 }

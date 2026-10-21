@@ -60,6 +60,7 @@ fn main() {
     // warm profile), and everything it mints lands in the jar the route draws
     // from. The old SESSION is long expired; without this the chain 401s.
     let mut mint = BrowserMint {
+        frames: None,
         browser: "/Users/lewistham/unbrowse/unbrowse-browser/cli/target/debug/agent-browser".into(),
         cdp_endpoint: None,
         user_agent: Some("unbrowse-node/0.1.0".to_string()),
