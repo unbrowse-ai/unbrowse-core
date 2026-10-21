@@ -1,75 +1,89 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { forgetSession, getIdentity, getNodeInfo, getSessions, getSites, inApp, type Identity, type NodeInfo, type Session, type Site } from "./core";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { call, inApp, on, type ChainStatus, type Identity, type NodeInfo, type Pending, type Settings } from "./core";
 
-// What the node really holds, read from the core: its identity, the sites its browser has walked and the live
-// sessions in its jar. In a plain browser (vite dev, screenshots) there is no core, so the same shapes come from a
-// demo snapshot and the shell says so.
+// Live data from the core. A screen asks for a command's answer with useLive; it reloads when the core reports
+// something changed (activity, the chain coming up, an approval waiting) and on a slow tick for the chain's clock.
 
-const hour = 3600;
-const t0 = Math.round(Date.now() / 1000);
-const demo = {
-  identity: { address: "0x7A1c2B9e4F0d3a8C6b5E1d2F9a0c4B7e3D8FE93f", created: false } satisfies Identity,
-  info: { name: "deck-node", version: "0.1.0" } satisfies NodeInfo,
-  sites: [
-    ["www.carousell.sg", 0.4], ["ticketing.sistic.com.sg", 2.5], ["queue.sistic.com.sg", 2.6], ["www.skyscanner.net", 7.6],
-    ["www.uniqlo.com", 26], ["www.booking.com", 30], ["www.lazada.sg", 49], ["www.reddit.com", 50], ["stackoverflow.com", 73],
-    ["news.ycombinator.com", 74], ["www.bbc.com", 98], ["github.com", 122], ["en.wikipedia.org", 168],
-  ].map(([host, h]) => ({ host: host as string, walked: t0 - Math.round((h as number) * hour) })) satisfies Site[],
-  sessions: [{ host: "www.carousell.sg", cookies: 31, updated: t0 - Math.round(0.4 * hour) }] satisfies Session[],
-};
+export type Live<T> = { data: T | null; error: string | null; loading: boolean; reload: () => void };
 
-type Load<T> = { data: T | null; error: string | null };
+const EVENTS = ["activity", "chain", "approval"] as const;
+
+export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: number): Live<T> {
+  const [state, setState] = useState<{ data: T | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });
+  const key = JSON.stringify(args ?? {});
+  const argsRef = useRef(args);
+  argsRef.current = args;
+  const reload = useCallback(() => {
+    if (!inApp) {
+      setState({ data: null, error: "Open this in the Unbrowse app: the window talks to the node on this machine.", loading: false });
+      return;
+    }
+    call<T>(cmd, argsRef.current)
+      .then((data) => setState({ data, error: null, loading: false }))
+      .catch((e) => setState((s) => ({ data: s.data, error: String(e), loading: false })));
+  }, [cmd, key]);
+  useEffect(() => {
+    reload();
+    if (!inApp) return;
+    const offs = EVENTS.map((e) => on(e, reload));
+    const t = every ? setInterval(reload, every) : undefined;
+    return () => {
+      offs.forEach((p) => p.then((off) => off()));
+      if (t) clearInterval(t);
+    };
+  }, [reload, every]);
+  return { ...state, reload };
+}
+
+/** Runs a core command for an action, with its pending state and its error, and refreshes nothing itself:
+ *  the core emits "activity" when it changes something, and every live view reloads. */
+export function useAction() {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const run = useCallback(async <T,>(label: string, cmd: string, args?: Record<string, unknown>): Promise<T | undefined> => {
+    setBusy(label);
+    setError(null);
+    try {
+      return await call<T>(cmd, args);
+    } catch (e) {
+      setError(String(e));
+      return undefined;
+    } finally {
+      setBusy(null);
+    }
+  }, []);
+  return { busy, error, run, clear: () => setError(null) };
+}
 
 type NodeState = {
   live: boolean;
-  identity: Load<Identity>;
   info: NodeInfo;
-  sites: Load<Site[]>;
-  sessions: Load<Session[]>;
-  refresh: () => void;
-  forget: (host: string) => Promise<void>;
-  /** The node's own switches. Kept in the window for now; the core has no service runner to take them yet. */
-  paused: boolean;
-  setPaused: (p: boolean) => void;
+  identity: Live<Identity>;
+  settings: Live<Settings>;
+  chain: Live<ChainStatus>;
+  approvals: Live<Pending[]>;
+  saveSettings: (s: Settings) => Promise<void>;
 };
 
 const Ctx = createContext<NodeState | null>(null);
-
-async function settle<T>(p: () => Promise<T>, fallback: T): Promise<Load<T>> {
-  if (!inApp) return { data: fallback, error: null };
-  try {
-    return { data: await p(), error: null };
-  } catch (e) {
-    return { data: null, error: String(e) };
-  }
-}
+const unknownInfo: NodeInfo = { name: "this node", version: "", api_port: 7788, dev: true };
 
 export function NodeProvider({ children }: { children: ReactNode }) {
-  const empty = { data: null, error: null };
-  const [identity, setIdentity] = useState<Load<Identity>>(empty);
-  const [info, setInfo] = useState<NodeInfo>(demo.info);
-  const [sites, setSites] = useState<Load<Site[]>>(empty);
-  const [sessions, setSessions] = useState<Load<Session[]>>(empty);
-  const [paused, setPaused] = useState(false);
-
-  const refresh = useCallback(() => {
-    settle(getIdentity, demo.identity).then(setIdentity);
-    settle(getNodeInfo, demo.info).then((r) => r.data && setInfo(r.data));
-    settle(getSites, demo.sites).then(setSites);
-    settle(getSessions, demo.sessions).then(setSessions);
-  }, []);
-
-  useEffect(refresh, [refresh]);
-
-  const forget = useCallback(async (host: string) => {
-    if (inApp) await forgetSession(host);
-    else demo.sessions = demo.sessions.filter((s) => s.host !== host);
-    setSessions(await settle(getSessions, demo.sessions));
-  }, []);
-
+  const info = useLive<NodeInfo>("node_info");
+  const identity = useLive<Identity>("identity");
+  const settings = useLive<Settings>("settings");
+  const chain = useLive<ChainStatus>("chain_status", undefined, 5000);
+  const approvals = useLive<Pending[]>("approvals", undefined, 3000);
+  const saveSettings = useCallback(
+    async (s: Settings) => {
+      await call("save_settings", { settings: s });
+      settings.reload();
+    },
+    [settings.reload],
+  );
   const value = useMemo(
-    () => ({ live: inApp, identity, info, sites, sessions, refresh, forget, paused, setPaused }),
-    [identity, info, sites, sessions, refresh, forget, paused],
+    () => ({ live: inApp, info: info.data ?? unknownInfo, identity, settings, chain, approvals, saveSettings }),
+    [info.data, identity, settings, chain, approvals, saveSettings],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

@@ -1,24 +1,27 @@
 import { useState, type ReactNode } from "react";
 import { Button } from "@/components/quartz/ui/button";
-import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
+import { Item, ItemActions, ItemContent, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
 import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
-import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import { Switch } from "@/components/quartz/ui/switch";
+import type { Settings as SettingsData } from "../core";
 import { useNode } from "../node";
 import { Field } from "../parts/Input";
-import { unb, usdEst } from "../lib/money";
-import { wallet } from "../sample";
 
 /** Two columns per section: what it is on the left, its controls on the right. Every control saves itself. */
 export function Settings() {
   const node = useNode();
-  const [mode, setMode] = useState("full");
-  const [storage, setStorage] = useState("4");
-  const [excluded, setExcluded] = useState(["mail.google.com", "www.dbs.com.sg"]);
-  const [autoBuy, setAutoBuy] = useState(wallet.autoBuy);
-  const [level, setLevel] = useState(String(wallet.autoBuyLevel));
-  const [model, setModel] = useState("hosted");
-  const [telemetry, setTelemetry] = useState(false);
+  const s = node.settings.data;
+  const [error, setError] = useState<string | null>(null);
+  if (!s) return <p className="type-body text-text-2">{node.settings.error ?? "Loading settings…"}</p>;
+
+  async function save(patch: Partial<SettingsData>) {
+    setError(null);
+    try {
+      await node.saveSettings({ ...s!, ...patch });
+    } catch (e) {
+      setError(String(e));
+    }
+  }
 
   return (
     <>
@@ -26,51 +29,32 @@ export function Settings() {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Settings</PageHeaderTitle>
-            <PageHeaderDescription>Changes apply as you make them. These are kept in this window until the core runs the node's services.</PageHeaderDescription>
+            <PageHeaderDescription>Changes save as you make them, to ~/.unbrowse/settings.json on this machine.</PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
+      {error && <p className="type-body text-fail-text">{error}</p>}
 
       <div className="flex flex-col">
-        <Section title="This node" description={`${node.info.name}, version ${node.info.version}. Light mode searches, pays and learns, but stores and serves nothing.`}>
-          <SegmentedControl aria-label="Node mode" value={mode} onValueChange={setMode}>
-            <SegmentedControlItem value="full">Full node</SegmentedControlItem>
-            <SegmentedControlItem value="light">Light mode</SegmentedControlItem>
-          </SegmentedControl>
-          <Field label="Storage for held routes" suffix="GB" inputMode="decimal" value={storage} onChange={(e) => setStorage(e.target.value)} disabled={mode === "light"} hint={mode === "light" ? "Light mode holds nothing." : "Encrypted bodies and key shares; the node announces only what fits."} />
+        <Section title="This node" description={`${node.info.name}, version ${node.info.version}. Pausing stops agents' calls through the local API until you resume.`}>
+          <ToggleRow label="Paused" hint="Agents get a clear refusal while paused" checked={s.paused} onChange={(v) => save({ paused: v })} />
+          <ToggleRow label="Map while browsing" hint="Walks the node's browser makes can be kept as routes" checked={s.map_while_browsing} onChange={(v) => save({ map_while_browsing: v })} />
+          <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="Takes effect the next time the app starts." />
         </Section>
 
-        <Section title="Mapping" description="Sites your node never learns from, whoever is browsing. Pages there are still visited; nothing is published.">
+        <Section title="Mapping" description="Sites your node never learns from: a walk there is refused before the browser opens." last>
           <ItemGroup className="frame rounded-xl">
-            {excluded.map((h) => (
+            {s.excluded.length === 0 && <p className="p-3 type-body text-text-2">No sites excluded.</p>}
+            {s.excluded.map((h) => (
               <Item key={h}>
-                <ItemContent>
-                  <ItemTitle>{h}</ItemTitle>
-                </ItemContent>
+                <ItemContent><ItemTitle>{h}</ItemTitle></ItemContent>
                 <ItemActions>
-                  <Button size="xs" variant="ghost" onClick={() => setExcluded(excluded.filter((x) => x !== h))}>Remove {h}</Button>
+                  <Button size="xs" variant="ghost" onClick={() => save({ excluded: s.excluded.filter((x) => x !== h) })}>Remove {h}</Button>
                 </ItemActions>
               </Item>
             ))}
           </ItemGroup>
-          <AddSite onAdd={(h) => setExcluded([...excluded, h])} />
-        </Section>
-
-        <Section title="Auto-buy" description="The node buys UNB through the pool from your dollar balance, earned UNB first. Every purchase shows in Activity.">
-          <ToggleRow label="Keep the deposit topped up" hint="Also funds pledges and write fees" checked={autoBuy} onChange={setAutoBuy} />
-          <Field label="Top up when the deposit falls below" suffix="UNB" inputMode="decimal" value={level} onChange={(e) => setLevel(e.target.value)} disabled={!autoBuy} hint={`${usdEst(Number(level) || 0)}, estimated. Currently ${unb(wallet.deposit)} UNB.`} />
-        </Section>
-
-        <Section title="Decisions" description="Which model answers the node's small questions: which entry to pick, whether a page is real content or a block page.">
-          <SegmentedControl aria-label="Decision model" value={model} onValueChange={setModel}>
-            <SegmentedControlItem value="local">On this Mac</SegmentedControlItem>
-            <SegmentedControlItem value="hosted">Hosted</SegmentedControlItem>
-          </SegmentedControl>
-          <p className="type-body-sm text-text-2">{model === "local" ? "No local model is installed. Install Clef Flash to answer on the device." : "Answers by rule first; the rest go to the hosted endpoint, one request per page state."}</p>
-        </Section>
-
-        <Section title="Telemetry" description="Off by default. Never includes request or response content, credentials, or who stands behind an agent key." last>
-          <ToggleRow label="Send crash reports and timing" checked={telemetry} onChange={setTelemetry} />
+          <AddSite onAdd={(h) => save({ excluded: [...s.excluded, h] })} />
         </Section>
       </div>
     </>

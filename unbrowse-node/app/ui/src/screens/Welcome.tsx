@@ -1,11 +1,8 @@
-import { useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
 import { Status } from "@/components/quartz/ui/status";
 import { useNode } from "../node";
 import { cityMap } from "../parts/art";
 import { Mark, Uni } from "../parts/Uni";
-import { unb } from "../lib/money";
-import { wallet } from "../sample";
 
 /**
  * First run (US-001, US-028). The left half is the film's city from above at night: every building's side door with
@@ -13,7 +10,6 @@ import { wallet } from "../sample";
  */
 export function Welcome({ onDone }: { onDone: () => void }) {
   const node = useNode();
-  const [saved, setSaved] = useState<"yes" | "skipped" | null>(null);
   const id = node.identity;
 
   return (
@@ -50,32 +46,28 @@ export function Welcome({ onDone }: { onDone: () => void }) {
               </p>
             )}
           </Step>
-          <Step n="Backup key" status={saved === "yes" ? "ok" : saved === "skipped" ? "warn" : "waiting"} word={saved === "yes" ? "Saved" : saved === "skipped" ? "Not set" : "Waiting on you"}>
-            <p className="type-body text-text-2">One key that restores everything on a Mac without your passkey. It's shown once; store it somewhere that isn't this Mac.</p>
-            {saved == null && (
-              <div className="flex flex-wrap gap-2">
-                <Button variant="secondary" onClick={() => setSaved("yes")}>I've saved it</Button>
-                <Button variant="ghost" onClick={() => setSaved("skipped")}>Skip for now</Button>
-              </div>
-            )}
+          <Step n="Backup key" status="idle" word="Not built yet">
+            <p className="type-body text-text-2">Your root key lives in this Mac's Keychain. Exporting it as a backup key, shown once in a system dialog, comes next; until then, keep this Mac's Keychain backed up.</p>
           </Step>
-          <Step n="Trial credits" status="ok" word="Ready">
+          <Step n="Local chain" status={node.chain.data?.up ? "ok" : node.chain.data?.error ? "fail" : "running"} word={node.chain.data?.up ? "Running" : node.chain.data?.error ? "Failed" : "Starting"}>
             <p className="type-body text-text-2">
-              {unb(wallet.trial.granted, { decimals: 0 })} test UNB, about 1,000 calls, to see the network work before you fund anything. A call paid with credits pays only the route's holders, never its contributor or the site.
+              {node.chain.data?.error
+                ? `The test chain didn't start: ${node.chain.data.error}`
+                : "A test chain on this Mac with the Settlement contract deployed. Get test UNB from its faucet on Wallet; Arc testnet is the same contracts at another address."}
             </p>
           </Step>
         </ol>
 
         <div className="flex flex-wrap items-center gap-3">
           <Button size="lg" onClick={onDone}>Open my node</Button>
-          <span className="type-body-sm text-text-2">Next: give your first agent a key in Wallet.</span>
+          <span className="type-body-sm text-text-2">Next: learn a site on My routes, then give your first agent a key in Wallet.</span>
         </div>
       </main>
     </div>
   );
 }
 
-function Step({ n, status, word, children }: { n: string; status: "ok" | "warn" | "fail" | "running" | "waiting"; word: string; children: React.ReactNode }) {
+function Step({ n, status, word, children }: { n: string; status: "ok" | "warn" | "fail" | "running" | "waiting" | "idle"; word: string; children: React.ReactNode }) {
   return (
     <li className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-4">

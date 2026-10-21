@@ -1,34 +1,49 @@
 import { useMemo, useState } from "react";
-import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Status } from "@/components/quartz/ui/status";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
+import type { Activity } from "../core";
+import { useLive } from "../node";
 import { Tabs } from "../parts/Tabs";
-import { unb, usdEst } from "../lib/money";
-import { activity, kindWord, type Activity, type ActivityKind } from "../sample";
+import { clock, count, date, short, unb } from "../lib/money";
 
-type View = "all" | "calls" | "money" | "chain";
-const views: Record<View, (k: ActivityKind) => boolean> = {
+type View = "all" | "calls" | "money" | "node";
+const views: Record<View, (k: string) => boolean> = {
   all: () => true,
-  calls: (k) => k === "detail" || k === "execute" || k === "skill",
-  money: (k) => k === "purchase" || k === "claim",
-  chain: (k) => k === "write" || k === "pledge",
+  calls: (k) => k === "call" || k === "approval",
+  money: (k) => ["deposit", "withdraw", "pledge", "claim", "list"].includes(k),
+  node: (k) => ["learn", "key", "vault"].includes(k),
 };
 
-const resultStatus = (r: Activity["result"]) => (r === "failed" ? "fail" : r === "passed" || r === "done" ? "ok" : "idle");
+const kindWord: Record<string, string> = {
+  call: "Route call",
+  approval: "Approval",
+  deposit: "Deposit",
+  withdraw: "Withdrawal",
+  pledge: "Pledge",
+  claim: "Claim",
+  list: "Listing",
+  learn: "Learning",
+  key: "Agent key",
+  vault: "Vault",
+};
+
+const resultStatus = (r: string) => (r === "failed" || r === "declined" ? "fail" : r === "passed" || r === "done" ? "ok" : "idle");
 
 function toCsv(rows: Activity[]) {
   const q = (v: unknown) => `"${String(v ?? "").replaceAll('"', '""')}"`;
-  const head = ["time", "agent", "site", "what", "kind", "unb", "usd_estimate", "result", "rating", "note"];
-  const body = rows.map((r) => [r.time, r.agent, r.site, r.what, kindWord[r.kind], r.unb ?? "", r.unb == null ? "" : usdEst(r.unb), r.result, r.rating ?? "", r.note ?? ""].map(q).join(","));
+  const head = ["time", "who", "site", "what", "kind", "result", "ms", "unb", "tx", "note"];
+  const body = rows.map((r) => [new Date(r.at * 1000).toISOString(), r.who, r.site, r.what, r.kind, r.result, r.ms ?? "", r.unb ?? "", r.tx ?? "", r.note ?? ""].map(q).join(","));
   return [head.join(","), ...body].join("\n");
 }
 
 export function ActivityLog() {
+  const log = useLive<Activity[]>("activity", { limit: 500 });
   const [view, setView] = useState<View>("all");
-  const rows = useMemo(() => activity.filter((a) => views[view](a.kind)), [view]);
-  const n = (v: View) => activity.filter((a) => views[v](a.kind)).length;
+  const all = log.data ?? [];
+  const rows = useMemo(() => all.filter((a) => views[view](a.kind)), [all, view]);
+  const n = (v: View) => all.filter((a) => views[v](a.kind)).length;
 
   function exportCsv() {
     const url = URL.createObjectURL(new Blob([toCsv(rows)], { type: "text/csv" }));
@@ -43,10 +58,10 @@ export function ActivityLog() {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Activity</PageHeaderTitle>
-            <PageHeaderDescription>Every detail fetch, execute and payment your agents made today, with what it cost and how it went. A call that failed is never charged.</PageHeaderDescription>
+            <PageHeaderDescription>Everything this node did: route calls with how they went, what moved on the chain with its transaction, what it learned. A call that failed is never charged.</PageHeaderDescription>
           </PageHeaderContent>
           <PageHeaderActions>
-            <Button variant="secondary" onClick={exportCsv}>Export CSV</Button>
+            <Button variant="secondary" onClick={exportCsv} disabled={!rows.length}>Export CSV</Button>
           </PageHeaderActions>
         </PageHeaderRow>
       </PageHeader>
@@ -59,49 +74,46 @@ export function ActivityLog() {
           items={[
             { value: "all", label: "All", count: n("all") },
             { value: "calls", label: "Calls", count: n("calls") },
-            { value: "money", label: "Buys and claims", count: n("money") },
-            { value: "chain", label: "Writes and pledges", count: n("chain") },
+            { value: "money", label: "Money", count: n("money") },
+            { value: "node", label: "Node", count: n("node") },
           ]}
         />
-        <Table title="Today" count={<Badge>Sample</Badge>}>
+        <Table title="Newest first" count={count(rows.length)}>
           <TableHeader>
             <TableRow>
-              <TableHead className="text-end">Time</TableHead>
-              <TableHead className="w-[38%]">What</TableHead>
+              <TableHead className="text-end">When</TableHead>
+              <TableHead className="w-[40%]">What</TableHead>
               <TableHead>Kind</TableHead>
               <TableHead className="text-end">UNB</TableHead>
               <TableHead>Result</TableHead>
-              <TableHead className="text-end">Rating</TableHead>
+              <TableHead className="text-end">Time</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {rows.map((r, i) => (
-              <TableRow key={i} status={r.result === "failed" ? "fail" : undefined}>
-                <TableCell className="text-end data align-top">{r.time}</TableCell>
-                <TableCell>
-                  <div className="type-label text-text-1">{r.what}</div>
-                  <div className="type-label-sm text-text-3">
-                    {r.agent} on {r.site}
-                  </div>
-                  {r.note && <div className="type-body-sm text-text-2">{r.note}</div>}
-                </TableCell>
-                <TableCell className="type-label text-text-2 align-top">{kindWord[r.kind]}</TableCell>
-                <TableCell className="text-end data align-top">
-                  {r.unb == null ? (
-                    <span className="text-text-3">Nothing</span>
-                  ) : (
-                    <>
-                      <div>{unb(r.unb, { sign: true })}</div>
-                      <div className="type-label-sm text-text-3">{usdEst(r.unb)}</div>
-                    </>
-                  )}
-                </TableCell>
-                <TableCell className="align-top">
-                  <Status status={resultStatus(r.result)}>{r.result[0].toUpperCase() + r.result.slice(1)}</Status>
-                </TableCell>
-                <TableCell className="text-end data align-top">{r.rating ?? <span className="text-text-3">None</span>}</TableCell>
-              </TableRow>
-            ))}
+            {rows.length === 0 ? (
+              <TableRow><TableCell colSpan={6} className="type-body text-text-2">Nothing here yet.</TableCell></TableRow>
+            ) : (
+              rows.map((r, i) => (
+                <TableRow key={`${r.at}-${i}`} status={r.result === "failed" ? "fail" : undefined}>
+                  <TableCell className="text-end data align-top">
+                    <div>{clock(r.at)}</div>
+                    <div className="type-label-sm text-text-3">{date(r.at)}</div>
+                  </TableCell>
+                  <TableCell>
+                    <div className="type-label text-text-1">{r.what}</div>
+                    <div className="type-label-sm text-text-3">
+                      {r.who} on {r.site}
+                      {r.tx && <span className="font-mono"> {short(r.tx)}</span>}
+                    </div>
+                    {r.note && <div className="type-body-sm text-text-2">{r.note}</div>}
+                  </TableCell>
+                  <TableCell className="type-label text-text-2 align-top">{kindWord[r.kind] ?? r.kind}</TableCell>
+                  <TableCell className="text-end data align-top">{r.unb == null ? <span className="text-text-3">None</span> : unb(r.unb, { sign: true })}</TableCell>
+                  <TableCell className="align-top"><Status status={resultStatus(r.result)}>{r.result[0].toUpperCase() + r.result.slice(1)}</Status></TableCell>
+                  <TableCell className="text-end data align-top">{r.ms != null ? `${count(r.ms)} ms` : <span className="text-text-3">None</span>}</TableCell>
+                </TableRow>
+              ))
+            )}
           </TableBody>
         </Table>
       </div>
