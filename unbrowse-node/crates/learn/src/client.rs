@@ -247,6 +247,10 @@ impl RouteClient {
         if let Some(v) = run.target.json_body() {
             return Ok(v);
         }
+        // The route's target is the site's page (its results are rendered into the HTML): answer with the page read.
+        if crate::page::is_html(body) {
+            return Ok(crate::page::read(body, &run.target.url));
+        }
         serde_json::from_str(body).map_err(|_| {
             eprintln!("   [debug] target body not JSON: {} bytes, head: {}", body.len(), &body.chars().take(100).collect::<String>());
             ReplayError::ShapeMismatch {

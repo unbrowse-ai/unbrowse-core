@@ -297,6 +297,15 @@ impl BrowserMint {
     /// state, which a drifted route is recomputed from.
     pub fn sight(&mut self, root: &str) -> Result<Sighting, MintError> {
         let _ = std::fs::remove_dir_all(&self.capture_dir);
+        // The linked engine first, as `mint` does: one library call walks the root with capture on. The CLI below is
+        // the fallback for a machine where the engine can't launch Chrome.
+        if let Ok(url) = url::Url::parse(root) {
+            if let Some(session) = self.mint_in_process(&url) {
+                if let Some(trace) = crate::walk::trace_from_walk(&self.capture_dir, &self.session) {
+                    return Ok(Sighting { trace, session });
+                }
+            }
+        }
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
             let mut cmd = Command::new(&self.browser);

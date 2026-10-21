@@ -7,6 +7,7 @@ pub mod graph;
 pub mod http;
 pub mod judge;
 pub mod mint;
+pub mod page;
 pub mod provenance;
 pub mod replay;
 pub mod session;
