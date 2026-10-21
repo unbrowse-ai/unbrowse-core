@@ -1,4 +1,18 @@
 .DS_Store
 .graff/
-captures/
+
+# build output
 target/
+node_modules/
+dist/
+
+# walks, HARs and jars carry live cookies and tokens
+captures/
+*.har
+*.jsonl
+
+# local secrets
+.env
+.env.*
+!.env.example
+*.log
