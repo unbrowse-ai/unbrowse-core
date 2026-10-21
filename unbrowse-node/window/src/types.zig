@@ -1,0 +1,214 @@
+//! The node's payloads, as core.ts and the Rust core shape them. Every field
+//! a screen reads is here; fields the node adds later are ignored, and a
+//! field it leaves out takes its default.
+const std = @import("std");
+
+pub const Identity = struct { address: []const u8 = "", created: bool = false };
+pub const NodeInfo = struct { name: []const u8 = "this node", version: []const u8 = "", api_port: u16 = 7788, dev: bool = false };
+pub const Site = struct { host: []const u8 = "", walked: ?f64 = null };
+pub const Session = struct { host: []const u8 = "", cookies: f64 = 0, updated: ?f64 = null };
+
+pub const Settings = struct {
+    map_while_browsing: bool = true,
+    hold_routes: bool = false,
+    signed_in_calls: bool = false,
+    paused: bool = false,
+    api_port: u16 = 7788,
+    storage_gb: f64 = 0,
+    excluded: []const []const u8 = &.{},
+    auto_buy: bool = false,
+    auto_buy_level: f64 = 0,
+};
+
+pub const RouteInput = struct { name: []const u8 = "", secret: bool = false, default: ?[]const u8 = null };
+pub const Stats = struct { calls: f64 = 0, passed: f64 = 0, last_ms: ?f64 = null, last_at: ?f64 = null, last_error: ?[]const u8 = null };
+pub const Listing = struct { entry_id: []const u8 = "", fee_unb: f64 = 0, tx: []const u8 = "", listed_at: f64 = 0, live: bool = false };
+pub const Route = struct {
+    id: []const u8 = "",
+    site: []const u8 = "",
+    what: []const u8 = "",
+    method: []const u8 = "",
+    path: []const u8 = "",
+    root: []const u8 = "",
+    inputs: []const RouteInput = &.{},
+    steps: f64 = 0,
+    browser_assisted: bool = false,
+    write: bool = false,
+    provisional: bool = false,
+    learned_at: f64 = 0,
+    stats: Stats = .{},
+    listing: ?Listing = null,
+
+    pub fn broken(r: Route) bool {
+        return r.stats.calls > 0 and r.stats.last_error != null;
+    }
+};
+pub const RouteChain = struct { id: []const u8 = "", listed: bool = false, live: bool = false, fee: f64 = 0, held: bool = false };
+
+pub const CallResult = struct { ok: bool = false, ms: f64 = 0, data: std.json.Value = .null, @"error": ?[]const u8 = null };
+
+pub const Activity = struct {
+    at: f64 = 0,
+    who: []const u8 = "",
+    site: []const u8 = "",
+    what: []const u8 = "",
+    kind: []const u8 = "",
+    result: []const u8 = "",
+    ms: ?f64 = null,
+    unb: ?f64 = null,
+    tx: ?[]const u8 = null,
+    note: ?[]const u8 = null,
+};
+
+pub const Agent = struct {
+    index: u32 = 0,
+    name: []const u8 = "",
+    address: []const u8 = "",
+    cap_unb: f64 = 0,
+    expires: f64 = 0,
+    approval_usd: f64 = 0,
+    created: f64 = 0,
+    revoked: bool = false,
+    tx: ?[]const u8 = null,
+};
+pub const AgentSpend = struct { index: u32 = 0, spent: f64 = 0, cap: f64 = 0 };
+pub const Pending = struct {
+    id: []const u8 = "",
+    agent: []const u8 = "",
+    site: []const u8 = "",
+    what: []const u8 = "",
+    amount_usd: ?f64 = null,
+    threshold_usd: f64 = 0,
+    asked_at: f64 = 0,
+    expires_at: f64 = 0,
+};
+pub const NewAgent = struct { agent: Agent = .{}, setup: []const u8 = "" };
+
+pub const Login = struct { site: []const u8 = "", account: []const u8 = "", kind: []const u8 = "derived", counter: f64 = 0, created: f64 = 0 };
+
+pub const Deployment = struct { unb: []const u8 = "", settlement: []const u8 = "", chain_id: f64 = 0, block: f64 = 0 };
+pub const ChainStatus = struct { up: bool = false, @"error": ?[]const u8 = null, rpc: []const u8 = "", deployment: ?Deployment = null };
+pub const Earned = struct { entries: f64 = 0, holding: f64 = 0, lines: f64 = 0, by_day: []const [2]f64 = &.{} };
+pub const Wallet = struct {
+    address: []const u8 = "",
+    chain_id: f64 = 0,
+    block: f64 = 0,
+    epoch: f64 = 0,
+    epoch_ends_in: f64 = 0,
+    unb: []const u8 = "",
+    settlement: []const u8 = "",
+    held: f64 = 0,
+    deposit: f64 = 0,
+    pending_withdrawal: f64 = 0,
+    withdraw_epoch: f64 = 0,
+    pledged: f64 = 0,
+    locked: f64 = 0,
+    free: f64 = 0,
+    unpledging: f64 = 0,
+    unpledge_epoch: f64 = 0,
+    p_list: f64 = 1000,
+    p_hold: f64 = 100,
+    earned: Earned = .{},
+};
+pub const BoardRow = struct { contributor: []const u8 = "", entries: f64 = 0, lines: f64 = 0, earned: f64 = 0, sites: f64 = 0 };
+
+/// One event of the agent's eye: every kind's fields, those it lacks left at their defaults.
+pub const Scored = struct { index: f64 = 0, method: []const u8 = "", host: []const u8 = "", path: []const u8 = "", score: f64 = 0, noise: bool = false };
+pub const Eye = struct {
+    kind: []const u8 = "",
+    walk: []const u8 = "",
+    url: []const u8 = "",
+    goal: []const u8 = "",
+    agent: []const u8 = "",
+    n: f64 = 0,
+    method: []const u8 = "",
+    host: []const u8 = "",
+    path: []const u8 = "",
+    status: f64 = 0,
+    bytes: f64 = 0,
+    sort: []const u8 = "",
+    exchanges: f64 = 0,
+    candidates: []const Scored = &.{},
+    index: f64 = 0,
+    by: []const u8 = "",
+    reasons: []const []const u8 = &.{},
+    route: []const u8 = "",
+    what: []const u8 = "",
+    site: []const u8 = "",
+    steps: f64 = 0,
+    inputs: []const []const u8 = &.{},
+    @"error": []const u8 = "",
+};
+
+pub const CallEvent = struct {
+    phase: []const u8 = "",
+    route: []const u8 = "",
+    site: []const u8 = "",
+    what: []const u8 = "",
+    agent: []const u8 = "",
+    agent_index: ?u32 = null,
+    ok: ?bool = null,
+    ms: ?f64 = null,
+    paid_unb: ?f64 = null,
+    at: f64 = 0,
+};
+
+/// The node's resources the window reads, each a command with no arguments
+/// (activity takes its limit).
+pub const Res = enum {
+    node_info,
+    identity,
+    settings,
+    chain_status,
+    approvals,
+    routes,
+    sites,
+    activity,
+    wallet,
+    agents_spend,
+    agents_list,
+    routes_on_chain,
+    sessions,
+    vault_list,
+    board,
+
+    pub fn Type(comptime r: Res) type {
+        return switch (r) {
+            .node_info => NodeInfo,
+            .identity => Identity,
+            .settings => Settings,
+            .chain_status => ChainStatus,
+            .approvals => []const Pending,
+            .routes => []const Route,
+            .sites => []const Site,
+            .activity => []const Activity,
+            .wallet => Wallet,
+            .agents_spend => []const AgentSpend,
+            .agents_list => []const Agent,
+            .routes_on_chain => []const RouteChain,
+            .sessions => []const Session,
+            .vault_list => []const Login,
+            .board => []const BoardRow,
+        };
+    }
+
+    pub fn body(r: Res) []const u8 {
+        return if (r == .activity) "{\"limit\":500}" else "{}";
+    }
+};
+
+pub const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+
+test "parse a route and an eye event" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rs = try std.json.parseFromSliceLeaky([]const Route, a,
+        \\[{"id":"r1","site":"hn","what":"Search stories","method":"GET","path":"/api","root":"x","inputs":[{"name":"q","secret":false,"default":null}],
+        \\"steps":1,"browser_assisted":false,"write":false,"provisional":true,"learned_at":1,"stats":{"calls":2,"passed":1,"last_ms":120,"last_at":5,"last_error":"502"},"listing":null,"extra":1}]
+    , parse_options);
+    try std.testing.expect(rs[0].broken());
+    try std.testing.expectEqualStrings("q", rs[0].inputs[0].name);
+    const e = try std.json.parseFromSliceLeaky(Eye, a, "{\"kind\":\"seen\",\"walk\":\"w\",\"n\":3,\"method\":\"GET\",\"host\":\"h\",\"path\":\"/p\",\"status\":200,\"bytes\":10,\"sort\":\"data\"}", parse_options);
+    try std.testing.expectEqualStrings("data", e.sort);
+}

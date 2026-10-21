@@ -1,0 +1,226 @@
+//! Vault (Vault.tsx): logins agents get references to (never values) and
+//! the live sessions on this node. A revealed password is held only while
+//! shown, never logged, and wiped when hidden.
+const std = @import("std");
+const nanoui = @import("nanoui");
+const ui = nanoui.ui;
+const kit = nanoui.kit;
+const look = @import("../look.zig");
+const fmt = @import("../fmt.zig");
+const types = @import("../types.zig");
+const App = @import("../app.zig").App;
+
+const login_cols = [_]look.Col{
+    .{ .name = "Site", .w = 180 },
+    .{ .name = "Account" },
+    .{ .name = "Kind", .w = 150 },
+    .{ .name = "Password", .w = 170 },
+    .{ .name = "", .w = 176, .end = true },
+};
+
+const session_cols = [_]look.Col{
+    .{ .name = "Site" },
+    .{ .name = "Cookies", .w = 72, .end = true },
+    .{ .name = "Last refreshed", .w = 110, .end = true },
+    .{ .name = "", .w = 220, .end = true },
+};
+
+fn keyOf(c: *ui.Context, l: types.Login) []const u8 {
+    return c.print("{s}|{s}", .{ l.site, l.account });
+}
+
+pub fn view(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const x = look.x(c);
+    {
+        const h = look.header(c, "Vault", "Agents get a reference to a login, never its value. Sessions stay on this node; passwords stay in your Keychain or are derived and never stored.");
+        defer h.end();
+        if (look.primary(c, "Add login", .{ .size = .md })) a.open(.add_login);
+    }
+    if (a.err.len > 0 and !a.dialog_open) look.failText(c, a.err.get());
+    const logins = a.store.list(.vault_list);
+    {
+        const t = look.tableHead(c, "Logins", fmt.count(fa, @floatFromInt(logins.len)), &login_cols);
+        defer t.end();
+        if (logins.len == 0) {
+            look.rule(c);
+            look.empty(c, "No logins yet. A derived password is made for each site from your vault key and is never stored anywhere.");
+        }
+        for (logins) |l| {
+            const k = keyOf(c, l);
+            const shown = a.revealed != null and std.mem.eql(u8, a.revealed_key.get(), k);
+            const derived = std.mem.eql(u8, l.kind, "derived");
+            const tr = look.tableRow(c, k, false);
+            defer tr.end();
+            {
+                const cell = look.cellBox(c, login_cols[0]);
+                defer cell.end();
+                look.label(c, l.site);
+            }
+            {
+                const cell = look.cellBox(c, login_cols[1]);
+                defer cell.end();
+                ui.text(c, l.account, .{ .size = 13, .color = x.text2 });
+            }
+            {
+                const cell = look.cellBox(c, login_cols[2]);
+                defer cell.end();
+                ui.text(c, if (derived) c.print("Derived, version {d}", .{l.counter + 1}) else "Stored in Keychain", .{ .size = 12.5, .color = x.text2 });
+            }
+            {
+                const cell = look.cellBox(c, login_cols[3]);
+                defer cell.end();
+                if (shown) {
+                    const sel = ui.div(c).column();
+                    c.node(sel.index).style.selectable = true;
+                    defer sel.end();
+                    ui.text(c, a.revealed.?, .{ .size = 12, .mono = true });
+                } else ui.text(c, "Hidden", .{ .size = 12.5, .color = x.text3 });
+            }
+            const cell = look.cellBox(c, login_cols[4]);
+            defer cell.end();
+            const btns = ui.div(c).row().gap(4);
+            defer btns.end();
+            if (look.secondary(c, if (shown) "Hide" else "Show", .{ .size = .xs, .loading = a.store.isBusy(k) })) {
+                if (shown) a.hideReveal() else {
+                    a.hideReveal();
+                    a.revealed_key.set(k);
+                    a.store.actWith(.vault_reveal, k, "vault_reveal", .{ .site = l.site, .account = l.account });
+                }
+            }
+            if (derived and look.ghost(c, "Rotate", .{})) {
+                a.hideReveal();
+                a.store.actWith(.generic, "rotate", "vault_rotate", .{ .site = l.site, .account = l.account });
+            }
+            if (look.ghost(c, "Remove", .{})) {
+                a.open(.remove_login);
+                a.target.set(l.site);
+                a.target2.set(l.account);
+                a.login_kind = if (derived) 0 else 1;
+            }
+        }
+    }
+    const sessions = a.store.list(.sessions);
+    const t = look.tableHead(c, "Live sessions on this node", fmt.count(fa, @floatFromInt(sessions.len)), &session_cols);
+    defer t.end();
+    if (sessions.len == 0) {
+        look.rule(c);
+        return look.empty(c, "No live sessions. The first call to a site walks it once and keeps the session here.");
+    }
+    for (sessions) |s| {
+        const tr = look.tableRow(c, s.host, false);
+        defer tr.end();
+        {
+            const cell = look.cellBox(c, session_cols[0]);
+            defer cell.end();
+            look.label(c, s.host);
+        }
+        {
+            const cell = look.cellBox(c, session_cols[1]);
+            defer cell.end();
+            look.figure(c, fmt.count(fa, s.cookies), false);
+        }
+        {
+            const cell = look.cellBox(c, session_cols[2]);
+            defer cell.end();
+            look.figure(c, fmt.ago(fa, s.updated, a.now), false);
+        }
+        const cell = look.cellBox(c, session_cols[3]);
+        defer cell.end();
+        if (look.secondary(c, c.print("Sign out of {s}", .{s.host}), .{ .size = .xs })) {
+            a.open(.forget_session);
+            a.target.set(s.host);
+        }
+    }
+}
+
+pub fn dialogs(a: *App, c: *ui.Context) void {
+    switch (a.dialog) {
+        .add_login => addLogin(a, c),
+        .remove_login => removeLogin(a, c),
+        .forget_session => forget(a, c),
+        else => {},
+    }
+}
+
+fn footer(c: *ui.Context) ui.Div {
+    return ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+}
+
+fn addLogin(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const stored = a.login_kind == 1;
+    const d = kit.dialog(c, "addlogin", &a.dialog_open, .{
+        .title = "Add a login",
+        .description = if (stored) "For an account you already have: the password goes into your Keychain." else "For a new or reset account: the password is made from your vault key, the site and a counter. Nothing is stored.",
+        .ok = "",
+        .cancel = "",
+    }) orelse return;
+    _ = kit.tabs(c, &.{ "Derived password", "Stored password" }, &a.login_kind, .{ .variant = .segmented, .size = .sm });
+    {
+        const f = look.field(c, "Site", .{});
+        _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .placeholder = "github.com" });
+        f.end();
+    }
+    {
+        const f = look.field(c, "Account", .{});
+        _ = ui.textField(c, &a.fields[1], .{ .width = .fill, .placeholder = "lewis@unbrowse.ai" });
+        f.end();
+    }
+    if (stored) {
+        const f = look.field(c, "Password", .{});
+        _ = ui.textField(c, &a.fields[2], .{ .width = .fill, .password = true });
+        f.end();
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    look.small(c, c.print("Added {s}. Agents see only a reference to it.", .{fmt.date(fa, a.now)}));
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        const site = a.field(0);
+        const account = a.field(1);
+        const pw = a.fields[2].text();
+        if (look.primary(c, "Add login", .{ .size = .md, .disabled = site.len == 0 or account.len == 0 or (stored and pw.len == 0), .loading = a.store.isBusy("add") })) {
+            a.store.actWith(.close, "add", "vault_add", .{ .site = site, .account = account, .kind = if (stored) "stored" else "derived", .password = if (stored) @as(?[]const u8, pw) else null });
+        }
+    }
+    _ = d.end();
+}
+
+fn removeLogin(a: *App, c: *ui.Context) void {
+    const site = a.target.get();
+    const account = a.target2.get();
+    const d = kit.dialog(c, "removelogin", &a.dialog_open, .{
+        .title = c.print("Remove {s} on {s}?", .{ account, site }),
+        .description = if (a.login_kind == 1) "The stored password is deleted from your Keychain." else "Nothing is stored for a derived password; it can be made again by adding the login back.",
+        .ok = "",
+        .cancel = "",
+    }) orelse return;
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Keep it", .{ .size = .md })) a.close();
+        if (look.danger(c, "Remove login", .{ .loading = a.store.isBusy("remove") })) a.store.actWith(.close, "remove", "vault_remove", .{ .site = site, .account = account });
+    }
+    _ = d.end();
+}
+
+fn forget(a: *App, c: *ui.Context) void {
+    const host = a.target.get();
+    const d = kit.dialog(c, "forget", &a.dialog_open, .{
+        .title = c.print("Sign out of {s}?", .{host}),
+        .description = "The node drops this site's session. The next call your agents make walks the site in the browser once to sign in again.",
+        .ok = "",
+        .cancel = "",
+    }) orelse return;
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Keep session", .{ .size = .md })) a.close();
+        if (look.danger(c, c.print("Sign out of {s}", .{host}), .{ .loading = a.store.isBusy("forget") })) a.store.actWith(.close, "forget", "forget_session", .{ .host = host });
+    }
+    _ = d.end();
+}
