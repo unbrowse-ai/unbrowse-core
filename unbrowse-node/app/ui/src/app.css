@@ -7,8 +7,7 @@ body {
   margin: 0;
 }
 
-/* The frame is the film's night sky over the city (the darker navy); the sheet the work sits on is the night
-   itself, one step lighter, so the app reads as the film's city after dark. */
+/* The frame is the film's morning white; the sheet the work sits on is white; the film's night is the ink. */
 .app-frame {
   background: var(--surface-canvas);
 }

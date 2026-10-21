@@ -1,6 +1,6 @@
 /* Quartz tokens. The one file to retune.
 
-   Palette: Back Door, retuned from Frost to the Unbrowse film: its ink on its cream, the work on a sheet inside its paper, Uni's blue and cyan as the run and agent kinds. A kind shows as a word, never a fill.
+   Palette: Back Door, retuned from Frost to the Unbrowse film: its night as the ink, the work on a white sheet inside the film's morning white, Uni's blue and cyan as the run and agent kinds; the film's night itself is the dark theme. A kind shows as a word, never a fill.
 
    Rules
    - Hue names a kind of thing. Ink carries all text. Hue never colors text.
@@ -41,11 +41,11 @@
 
 .quartz {
   /* == Ink and paper == */
-  --ink-c: 27% 0.033 308; /* the ink channel: the film's ink #2B2233, 14.8:1 on --surface-page and 13.4:1 on --surface-card; every text and line is this at an alpha | all ink tokens */
-  --paper-c: 98.9% 0.011 85; /* the paper channel: the film's end-card cream #FFFBF3 | all paper tokens */
-  --grey-c: 95.1% 0.018 81; /* the grey field channel, a warm well #F5EEE2 | surface-card */
-  --canvas-c: 94.2% 0.022 83; /* the canvas channel: the film's paper #F3EBDC, the frame around the sheet | surface-canvas */
-  --text-on-field-c: 27% 0.033 308; /* the fixed dark channel: text on hue and every shadow; never flips | text-on-field, elev-overlay */
+  --ink-c: 28.5% 0.078 274; /* the ink channel: the film's night #1F2550 as text, 14.6:1 on --surface-page and 13.2:1 on --surface-card; every text and line is this at an alpha | all ink tokens */
+  --paper-c: 100% 0 0; /* the paper channel: white, the sheet the work sits on | all paper tokens */
+  --grey-c: 95.8% 0.010 267; /* the grey field channel, a cool well #EEF1F8 | surface-card */
+  --canvas-c: 97.3% 0.007 269; /* the canvas channel: the film's morning white #F4F6FB, the frame around the sheet | surface-canvas */
+  --text-on-field-c: 28.5% 0.078 274; /* the fixed dark channel: text on hue and every shadow; never flips | text-on-field, elev-overlay */
   --shadow-alpha: 0.20; /* overlay shadow strength; the dark theme raises it | elev-overlay */
 
   /* == Category hues == */
@@ -456,10 +456,10 @@
 .quartz[data-theme="dark"] [data-surface="paper"], .quartz [data-surface="ink"] [data-surface="paper"],
 .quartz[data-theme="dark"] [data-surface="inverse"], .quartz [data-surface="ink"] [data-surface="inverse"] {
   color-scheme: light;
-  --ink-c: 27% 0.033 308;
-  --paper-c: 98.9% 0.011 85;
-  --grey-c: 95.1% 0.018 81;
-  --canvas-c: 94.2% 0.022 83;
+  --ink-c: 28.5% 0.078 274;
+  --paper-c: 100% 0 0;
+  --grey-c: 95.8% 0.010 267;
+  --canvas-c: 97.3% 0.007 269;
   --hue-1-wash: oklch(96.5% 0.040 195);
   --hue-2-wash: oklch(96% 0.030 320);
   --hue-3-wash: oklch(94.5% 0.020 250);

@@ -1,79 +1,92 @@
 import { useState } from "react";
 import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
+import { Chart } from "@/components/quartz/ui/chart";
 import { CopyButton } from "@/components/quartz/ui/copy-button";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Progress } from "@/components/quartz/ui/progress";
-import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import { Stat, StatDescription, StatGroup, StatLabel, StatUnit, StatValue } from "@/components/quartz/ui/stat";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import { Truncate } from "@/components/quartz/ui/truncate";
-import { useNode } from "../node";
+import type { Agent, AgentSpend, Wallet as WalletData } from "../core";
+import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
-import { count, pct, unb, usd, usdEst } from "../lib/money";
-import { agentKeys, ASSUMED_USD_PER_UNB, earnedToday, earnedTodayTotal, entries, held, P_HOLD, P_LIST, pledges, wallet } from "../sample";
+import { count, date, duration, short, unb } from "../lib/money";
+
+type Move = "faucet" | "deposit" | "withdraw" | "pledge" | "unpledge" | null;
 
 export function Wallet() {
   const node = useNode();
-  const [funding, setFunding] = useState(false);
+  const w = useLive<WalletData>("wallet", undefined, 10000);
+  const agents = useLive<Agent[]>("agents_list");
+  const spend = useLive<AgentSpend[]>("agents_spend", undefined, 10000);
+  const act = useAction();
+  const [move, setMove] = useState<Move>(null);
   const [newKey, setNewKey] = useState(false);
-  const starterDaysLeft = wallet.starter.recallAfterIdleEpochs - wallet.starter.idleEpochs;
-  const moreEntries = Math.floor(pledges.free / P_LIST);
-  const moreHolds = Math.floor(pledges.free / P_HOLD);
-  const address = node.identity.data?.address ?? wallet.wallet;
+  const [revoking, setRevoking] = useState<Agent | null>(null);
+  const d = w.data;
+
+  if (!node.chain.data?.up) {
+    return (
+      <>
+        <Header />
+        <p className="type-body text-text-2">{node.chain.data?.error ? `The local chain didn't start: ${node.chain.data.error}` : "Starting the local chain…"}</p>
+      </>
+    );
+  }
+
+  const withdrawReady = d && d.pending_withdrawal > 0 && d.epoch >= d.withdraw_epoch;
+  const unpledgeReady = d && d.unpledging > 0 && d.epoch >= d.unpledge_epoch;
+  const days = (d?.earned.by_day ?? []).map(([day, v]) => ({ day: new Date(day * 86400 * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" }), earned: Math.round(v * 1000) / 1000 }));
 
   return (
     <>
-      <PageHeader size="sm">
-        <PageHeaderRow>
-          <PageHeaderContent>
-            <PageHeaderTitle className="max-sm:type-heading">Wallet</PageHeaderTitle>
-            <PageHeaderDescription>
-              Your agents pay from the deposit. Auto-buy keeps it above {unb(wallet.autoBuyLevel, { decimals: 0 })} UNB from your dollar balance, so you never buy UNB by hand.
-            </PageHeaderDescription>
-          </PageHeaderContent>
-          <PageHeaderActions>
-            <Button variant="secondary">Cash out</Button>
-            <Button onClick={() => setFunding(true)}>Add funds</Button>
-          </PageHeaderActions>
-        </PageHeaderRow>
-      </PageHeader>
+      <Header
+        actions={
+          <>
+            <Button variant="secondary" onClick={() => setMove("faucet")}>Get test UNB</Button>
+            <Button onClick={() => setMove("deposit")}>Add to deposit</Button>
+          </>
+        }
+      />
+      {w.error && <p className="type-body text-fail-text">{w.error}</p>}
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
         <StatGroup>
           <Stat size="lg" kind="run">
             <StatLabel>Deposit for your agents</StatLabel>
             <StatValue>
-              {unb(wallet.deposit)}
+              {unb(d?.deposit ?? 0)}
               <StatUnit>UNB</StatUnit>
             </StatValue>
-            <StatDescription>{usdEst(wallet.deposit)}, estimated</StatDescription>
+            <StatDescription>
+              {d?.pending_withdrawal ? `${unb(d.pending_withdrawal)} leaving${withdrawReady ? ", ready now" : ` from epoch ${d.withdraw_epoch}`}` : "Agents pay detail fees from here"}
+            </StatDescription>
           </Stat>
         </StatGroup>
         <StatGroup>
           <Stat>
-            <StatLabel>Claimed, in your wallet</StatLabel>
+            <StatLabel>In your wallet</StatLabel>
             <StatValue>
-              {unb(wallet.held)}
+              {unb(d?.held ?? 0)}
               <StatUnit>UNB</StatUnit>
             </StatValue>
-            <StatDescription>{usdEst(wallet.held)}, estimated</StatDescription>
+            <StatDescription>Earnings land here when claimed</StatDescription>
           </Stat>
           <Stat>
-            <StatLabel>Pending withdrawal</StatLabel>
-            <StatValue>{wallet.pendingWithdrawal ? unb(wallet.pendingWithdrawal.amount) : "None"}</StatValue>
-            <StatDescription>Completes two days after you ask</StatDescription>
-          </Stat>
-          <Stat>
-            <StatLabel>Trial credits left</StatLabel>
+            <StatLabel>Earned, all time</StatLabel>
             <StatValue>
-              {unb(wallet.trial.left)}
-              <StatUnit>of {unb(wallet.trial.granted, { decimals: 0 })}</StatUnit>
+              {unb((d?.earned.entries ?? 0) + (d?.earned.holding ?? 0))}
+              <StatUnit>UNB</StatUnit>
             </StatValue>
-            <StatDescription>Pay only route holders</StatDescription>
+            <StatDescription>{count(d?.earned.lines ?? 0)} paid fetches claimed</StatDescription>
+          </Stat>
+          <Stat>
+            <StatLabel>Epoch</StatLabel>
+            <StatValue>{d?.epoch ?? 0}</StatValue>
+            <StatDescription>Ends in {duration(d?.epoch_ends_in ?? 0)}</StatDescription>
           </Stat>
         </StatGroup>
       </div>
@@ -81,235 +94,242 @@ export function Wallet() {
       <div className="grid gap-4 lg:grid-cols-2">
         <Panel>
           <PanelHeader>
-            <PanelTitle>Earned today, by role</PanelTitle>
-            <PanelMeta>Sample</PanelMeta>
+            <PanelTitle>Earned by day</PanelTitle>
+            <PanelMeta>From the chain's claims</PanelMeta>
           </PanelHeader>
-          <PanelBody>
-            <ItemGroup>
-              <Role label="Entries" detail={`60% of every detail fee on your ${entries.length} entries`} amount={earnedToday.entries} />
-              <Role label="Skills" detail="You have no skills listed" amount={earnedToday.skills} />
-              <Role label="Holding" detail={`Your part of the holders' 10% on ${held.length} routes`} amount={earnedToday.holding} />
-              <Item>
-                <ItemContent>
-                  <ItemTitle>Total</ItemTitle>
-                  <ItemDescription>Claimed for you from the receipts, in batches, before each payer's withdrawal window</ItemDescription>
-                </ItemContent>
-                <ItemActions className="flex-col items-end gap-0 data">
-                  <span className="type-label text-text-1">{unb(earnedTodayTotal)} UNB</span>
-                  <span className="type-label-sm text-text-3">{usdEst(earnedTodayTotal)}</span>
-                </ItemActions>
-              </Item>
-            </ItemGroup>
+          <PanelBody className="gap-3 p-4">
+            {days.length ? (
+              <Chart type="bar" frame="none" label="UNB earned per day from claimed receipts" data={days} xKey="day" config={{ earned: { label: "Earned (UNB)", kind: "run" } }} height={140} />
+            ) : (
+              <p className="type-body text-text-2">Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you 60% of its fee.</p>
+            )}
+            <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1.5 type-label">
+              <dt className="text-text-2">As contributor (60% of each fee)</dt>
+              <dd className="text-end text-text-1 data">{unb(d?.earned.entries ?? 0, { decimals: 3 })}</dd>
+              <dt className="text-text-2">As holder (your share of 10%)</dt>
+              <dd className="text-end text-text-1 data">{unb(d?.earned.holding ?? 0, { decimals: 3 })}</dd>
+            </dl>
+            <div className="flex items-center justify-between gap-3">
+              <span className="type-body-sm text-text-2">The node claims passed receipts every minute.</span>
+              <Button size="sm" variant="secondary" pending={act.busy === "claim"} onClick={() => act.run("claim", "claim_now")}>Claim now</Button>
+            </div>
           </PanelBody>
         </Panel>
 
         <Panel>
           <PanelHeader>
             <PanelTitle>Pledges</PanelTitle>
-            <PanelMeta>Sample</PanelMeta>
+            <PanelMeta>{unb(d?.p_list ?? 1000, { decimals: 0 })} a listing, {unb(d?.p_hold ?? 100, { decimals: 0 })} a held route</PanelMeta>
           </PanelHeader>
           <PanelBody className="gap-3 p-4">
-            <Progress mode="meter" value={pledges.listing + pledges.holding} max={pledges.capacity} warnAt={0.9} aria-label="Pledged UNB in use" />
+            <Progress mode="meter" value={d?.locked ?? 0} max={Math.max(d?.pledged ?? 0, 1)} warnAt={0.9} aria-label="Pledged UNB in use" />
             <p className="type-body text-text-1 data">
-              {unb(pledges.listing + pledges.holding, { decimals: 0 })} of {unb(pledges.capacity, { decimals: 0 })} UNB in use: room for {moreEntries} more entries or {count(moreHolds)} more held routes.
+              {unb(d?.locked ?? 0, { decimals: 0 })} of {unb(d?.pledged ?? 0, { decimals: 0 })} UNB in use. Room for {Math.floor((d?.free ?? 0) / (d?.p_list ?? 1000))} more listings or {Math.floor((d?.free ?? 0) / (d?.p_hold ?? 100))} held routes.
             </p>
-            <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1.5 type-label">
-              <dt className="text-text-2">Listing, {entries.length} entries</dt>
-              <dd className="text-end text-text-1 data">{unb(pledges.listing, { decimals: 0 })}</dd>
-              <dt className="text-text-2">Holding, {held.length} routes</dt>
-              <dd className="text-end text-text-1 data">{unb(pledges.holding, { decimals: 0 })}</dd>
-              <dt className="text-text-2">Your own pledged UNB</dt>
-              <dd className="text-end text-text-1 data">{unb(wallet.pledgedOwn, { decimals: 0 })}</dd>
-              <dt className="text-text-2">Lent by the network, recalled if idle</dt>
-              <dd className="text-end text-text-1 data">{unb(wallet.starter.amount, { decimals: 0 })}</dd>
-            </dl>
-            <p className="type-body-sm text-text-2">
-              The starter pledge stays the network's: it can't be withdrawn or sold, and it's recalled after {starterDaysLeft} idle days. Pledges let your node list and hold; they never raise what it earns or where it ranks, and calling routes needs none.
-            </p>
+            {d && d.unpledging > 0 && (
+              <p className="type-body-sm text-text-2">
+                {unb(d.unpledging)} UNB unpledging{unpledgeReady ? ", ready now." : `, free from epoch ${d.unpledge_epoch}.`}
+              </p>
+            )}
+            <p className="type-body-sm text-text-2">Pledges let your node list and hold. They never raise what it earns or where it ranks; calling routes needs none.</p>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="secondary" onClick={() => setMove("pledge")}>Pledge</Button>
+              <Button size="sm" variant="secondary" onClick={() => setMove("unpledge")} disabled={!d?.free}>Unpledge</Button>
+              {unpledgeReady && <Button size="sm" pending={act.busy === "unpledged"} onClick={() => act.run("unpledged", "unpledge")}>Release unpledged UNB</Button>}
+            </div>
           </PanelBody>
         </Panel>
       </div>
 
       <Table
         title="Agent keys"
-        count={agentKeys.length}
+        count={count((agents.data ?? []).filter((a) => !a.revoked).length)}
         actions={<Button size="xs" variant="secondary" onClick={() => setNewKey(true)}>New agent key</Button>}
       >
         <TableHeader>
           <TableRow>
             <TableHead className="w-[30%]">Agent</TableHead>
-            <TableHead className="text-end">Spent today</TableHead>
-            <TableHead className="text-end">Daily cap</TableHead>
+            <TableHead className="text-end">Spent this epoch</TableHead>
+            <TableHead className="text-end">Cap an epoch</TableHead>
             <TableHead>Asks you above</TableHead>
             <TableHead className="text-end">Expires</TableHead>
+            <TableHead className="text-end"><span className="sr-only">Revoke</span></TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
-          {agentKeys.map((k) => (
-            <TableRow key={k.address}>
-              <TableCell>
-                <div className="type-label text-text-1">{k.name}</div>
-                <div className="flex items-center gap-1 type-code-sm text-text-3">
-                  <Truncate position="middle" tail={4} className="max-w-36">{k.address}</Truncate>
-                  <span className="font-sans">{k.where}</span>
-                </div>
-              </TableCell>
-              <TableCell className="text-end data">
-                <div>{unb(k.spentUnb)} UNB</div>
-                <div className="type-label-sm text-text-3">{pct(k.spentUnb / k.capUnb, 0)} of cap</div>
-              </TableCell>
-              <TableCell className="text-end data">
-                <div>{unb(k.capUnb, { decimals: 0 })} UNB</div>
-                <div className="type-label-sm text-text-3">{usdEst(k.capUnb)}</div>
-              </TableCell>
-              <TableCell className="type-label text-text-2">{k.approvalUsd ? `${usd(k.approvalUsd)} a payment` : "No payments allowed"}</TableCell>
-              <TableCell className="text-end data">{k.expires}</TableCell>
-            </TableRow>
-          ))}
+          {(agents.data ?? []).length === 0 ? (
+            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No agent keys yet. Give each agent its own, with a cap and an expiry.</TableCell></TableRow>
+          ) : (
+            (agents.data ?? []).map((a) => {
+              const s = spend.data?.find((x) => x.index === a.index);
+              return (
+                <TableRow key={a.index}>
+                  <TableCell>
+                    <div className="type-label text-text-1">{a.name}</div>
+                    <div className="type-code-sm text-text-3">{short(a.address)}</div>
+                  </TableCell>
+                  <TableCell className="text-end data">{s ? `${unb(s.spent)} UNB` : <span className="text-text-3">None</span>}</TableCell>
+                  <TableCell className="text-end data">{unb(a.cap_unb, { decimals: 0 })} UNB</TableCell>
+                  <TableCell className="type-label text-text-2">{a.approval_usd > 0 ? `$${a.approval_usd} a payment` : "Every payment"}</TableCell>
+                  <TableCell className="text-end data">{a.revoked ? <Badge status="warn">Revoked</Badge> : date(a.expires)}</TableCell>
+                  <TableCell className="text-end">{!a.revoked && <Button size="xs" variant="ghost" onClick={() => setRevoking(a)}>Revoke</Button>}</TableCell>
+                </TableRow>
+              );
+            })
+          )}
         </TableBody>
       </Table>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Panel>
           <PanelHeader>
-            <PanelTitle>Your record as a payer</PanelTitle>
-            <PanelMeta>Sample</PanelMeta>
+            <PanelTitle>Withdraw from the deposit</PanelTitle>
           </PanelHeader>
-          <PanelBody className="gap-2 p-4">
-            <StatGroup variant="plain">
-              <Stat>
-                <StatLabel>Failure rate, 30 days</StatLabel>
-                <StatValue className="type-heading-sm">{pct(wallet.failure.failed30 / wallet.failure.paid30)}</StatValue>
-                <StatDescription>{wallet.failure.failed30} of {count(wallet.failure.paid30)} paid uses</StatDescription>
-              </Stat>
-              <Stat>
-                <StatLabel>All time</StatLabel>
-                <StatValue className="type-heading-sm">{pct(wallet.failure.failedAll / wallet.failure.paidAll)}</StatValue>
-                <StatDescription>{wallet.failure.failedAll} of {count(wallet.failure.paidAll)} paid uses</StatDescription>
-              </Stat>
-            </StatGroup>
-            <p className="type-body-sm text-text-2">Anyone can compute this from your receipts. Contributors and holders may charge high-failure payers more, or refuse them.</p>
+          <PanelBody className="gap-3 p-4">
+            <p className="type-body text-text-2">A withdrawal completes two epochs after you ask, so no agent's payment can be left without funds.</p>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="secondary" onClick={() => setMove("withdraw")} disabled={!d?.deposit}>Ask to withdraw</Button>
+              {withdrawReady && <Button size="sm" pending={act.busy === "withdraw"} onClick={() => act.run("withdraw", "withdraw")}>Complete withdrawal</Button>}
+              {node.info.dev && <Button size="sm" variant="ghost" pending={act.busy === "day"} onClick={() => act.run("day", "advance_day").then(() => w.reload())}>Advance a day (devnet)</Button>}
+            </div>
           </PanelBody>
         </Panel>
-
         <Panel>
           <PanelHeader>
-            <PanelTitle>Identity and recovery</PanelTitle>
-            {!node.live && <PanelMeta>Demo snapshot</PanelMeta>}
+            <PanelTitle>Identity</PanelTitle>
+            <PanelMeta>Chain {d?.chain_id}, block {count(d?.block ?? 0)}</PanelMeta>
           </PanelHeader>
           <PanelBody>
             <ItemGroup>
               <Item>
                 <ItemContent>
-                  <ItemTitle>Wallet</ItemTitle>
-                  <ItemDescription className="font-mono"><Truncate position="middle" tail={6}>{address}</Truncate></ItemDescription>
+                  <ItemTitle>Your wallet</ItemTitle>
+                  <ItemDescription className="font-mono">{d?.address}</ItemDescription>
                 </ItemContent>
-                <ItemActions>
-                  <CopyButton value={address} label="wallet address" />
-                </ItemActions>
+                <ItemActions>{d && <CopyButton value={d.address} label="wallet address" />}</ItemActions>
               </Item>
               <Item>
                 <ItemContent>
-                  <ItemTitle>Identity number on Arc</ItemTitle>
-                  <ItemDescription>Payouts go to this identity's wallet; transferring the identity clears it</ItemDescription>
+                  <ItemTitle>Settlement contract</ItemTitle>
+                  <ItemDescription className="font-mono">{d?.settlement}</ItemDescription>
                 </ItemContent>
-                <ItemActions className="type-label data">{count(wallet.agentId)}</ItemActions>
-              </Item>
-              <Item>
-                <ItemContent>
-                  <ItemTitle>Backup key</ItemTitle>
-                  <ItemDescription>Saved on {wallet.recovery.backupKeySaved}; passkey synced to this Mac</ItemDescription>
-                </ItemContent>
-                <ItemActions><Badge>Set</Badge></ItemActions>
               </Item>
             </ItemGroup>
           </PanelBody>
         </Panel>
       </div>
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
 
-      <AddFunds open={funding} onOpenChange={setFunding} />
-      <NewKey open={newKey} onOpenChange={setNewKey} />
+      {move && <MoveDialog move={move} wallet={d} onClose={() => setMove(null)} />}
+      {newKey && <NewKeyDialog onClose={() => { setNewKey(false); agents.reload(); spend.reload(); }} />}
+      <Dialog
+        open={revoking != null}
+        onOpenChange={(o) => !o && setRevoking(null)}
+        title={`Revoke ${revoking?.name}'s key?`}
+        description="Revoking is an on-chain write. What the key signed before still pays; nothing it signs after does, from the next epoch."
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRevoking(null)}>Keep the key</Button>
+            <Button variant="destructive" pending={act.busy === "revoke"} onClick={async () => { await act.run("revoke", "agent_revoke", { index: revoking!.index }); setRevoking(null); agents.reload(); }}>
+              Revoke {revoking?.name}'s key
+            </Button>
+          </>
+        }
+      />
     </>
   );
 }
 
-function Role({ label, detail, amount }: { label: string; detail: string; amount: number }) {
+function Header({ actions }: { actions?: React.ReactNode }) {
   return (
-    <Item>
-      <ItemContent>
-        <ItemTitle>{label}</ItemTitle>
-        <ItemDescription>{detail}</ItemDescription>
-      </ItemContent>
-      <ItemActions className="flex-col items-end gap-0 data">
-        <span className="type-label text-text-1">{unb(amount)} UNB</span>
-        <span className="type-label-sm text-text-3">{usdEst(amount)}</span>
-      </ItemActions>
-    </Item>
+    <PageHeader size="sm">
+      <PageHeaderRow>
+        <PageHeaderContent>
+          <PageHeaderTitle className="max-sm:type-heading">Wallet</PageHeaderTitle>
+          <PageHeaderDescription>Your agents pay detail fees from the deposit; what your routes earn is claimed into your wallet. All in test UNB on the local chain.</PageHeaderDescription>
+        </PageHeaderContent>
+        {actions && <PageHeaderActions>{actions}</PageHeaderActions>}
+      </PageHeaderRow>
+    </PageHeader>
   );
 }
 
-/** US-003: funding takes dollars; the node buys the UNB. The price-risk sentence is required before the first funding. */
-function AddFunds({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
-  const [how, setHow] = useState("card");
-  const [amount, setAmount] = useState("20");
+const MOVES: Record<Exclude<Move, null>, { title: string; description: string; cmd: string; button: string }> = {
+  faucet: { title: "Get test UNB", description: "The local chain's faucet mints test UNB into your wallet. On Arc, the node buys UNB through the pool from your dollar balance instead.", cmd: "faucet", button: "Mint test UNB" },
+  deposit: { title: "Add to your agents' deposit", description: "Moves UNB from your wallet into the Settlement contract, where your agents' payments are drawn.", cmd: "deposit", button: "Add to deposit" },
+  withdraw: { title: "Ask to withdraw", description: "The amount leaves the deposit two epochs from now. Until then it still backs what your agents signed.", cmd: "request_withdraw", button: "Ask to withdraw" },
+  pledge: { title: "Pledge UNB", description: "Pledged UNB backs listings (1,000 each) and held routes (100 each). It is refundable and earns nothing by itself.", cmd: "pledge", button: "Pledge" },
+  unpledge: { title: "Unpledge UNB", description: "Only free pledged UNB can leave; it comes back after the unbonding period.", cmd: "request_unpledge", button: "Unpledge" },
+};
+
+function MoveDialog({ move, wallet, onClose }: { move: Exclude<Move, null>; wallet: WalletData | null; onClose: () => void }) {
+  const m = MOVES[move];
+  const max = move === "deposit" || move === "pledge" ? wallet?.held : move === "withdraw" ? wallet?.deposit : move === "unpledge" ? wallet?.free : undefined;
+  const [amount, setAmount] = useState(move === "faucet" ? "50000" : max ? String(Math.floor(Math.min(max, move === "pledge" ? 2000 : max))) : "");
+  const act = useAction();
   const n = Number(amount);
-  const fee = n * 0.005;
-  const gets = (n - fee) / ASSUMED_USD_PER_UNB;
+  const tooMuch = max != null && n > max;
   return (
     <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="Add funds"
-      description="Pay in dollars. The node buys UNB through the pool and puts it in your agents' deposit."
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={m.title}
+      description={m.description}
       footer={
         <>
-          <Button variant="secondary" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button disabled={!(n > 0)} onClick={() => onOpenChange(false)}>{how === "card" ? `Pay ${usd(n || 0)} by card` : `Send ${usd(n || 0)} in USDC`}</Button>
+          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button disabled={!(n > 0) || tooMuch} pending={act.busy === "go"} onClick={async () => { if (await act.run("go", m.cmd, { amount: n })) onClose(); }}>
+            {m.button}
+          </Button>
         </>
       }
     >
-      <SegmentedControl aria-label="How to pay" value={how} onValueChange={setHow}>
-        <SegmentedControlItem value="card">Card</SegmentedControlItem>
-        <SegmentedControlItem value="usdc">USDC on Arc</SegmentedControlItem>
-        <SegmentedControlItem value="other">USDC elsewhere</SegmentedControlItem>
-      </SegmentedControl>
-      <Field
-        label="Amount"
-        suffix="USD"
-        inputMode="decimal"
-        value={amount}
-        onChange={(e) => setAmount(e.target.value)}
-        hint={n > 0 ? `About ${unb(gets, { decimals: 0 })} UNB after the 0.5% pool fee of ${usd(fee)}, at the pool's current price.` : "Enter an amount in dollars."}
-      />
-      <p className="type-body text-text-1">
-        Prices are set in UNB, so what a call costs in dollars moves with UNB until contributors reprice. Dollar figures in this app are estimates, never fixed prices.
-      </p>
+      <Field label="Amount" suffix="UNB" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} hint={max != null ? `${unb(max)} UNB available.` : undefined} />
+      {tooMuch && <p className="type-body text-fail-text">That's more than you have.</p>}
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
     </Dialog>
   );
 }
 
-/** US-004: a key per agent, with a cap and an expiry set on-chain. */
-function NewKey({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
+/** US-004: a key per agent, its cap and expiry set on the chain. The setup string is shown once. */
+function NewKeyDialog({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState("");
-  const [cap, setCap] = useState("2000");
+  const [cap, setCap] = useState("100");
+  const [days, setDays] = useState("30");
   const [ask, setAsk] = useState("25");
+  const [setup, setSetup] = useState<string | null>(null);
+  const act = useAction();
+  async function create() {
+    const r = await act.run<{ agent: Agent; setup: string }>("create", "agent_create", { name, capUnb: Number(cap), days: Number(days), approvalUsd: Number(ask) });
+    if (r) setSetup(r.setup);
+  }
+  if (setup) {
+    return (
+      <Dialog open onOpenChange={(o) => !o && onClose()} title={`${name}'s key is ready`} description="Give the agent this setup once. It won't be shown again; a lost one means a new key." footer={<Button onClick={onClose}>Done</Button>}>
+        <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1 whitespace-pre-wrap break-all">{setup}</pre>
+        <CopyButton value={setup} label="setup string" showLabel />
+        <p className="type-body-sm text-text-2">The agent calls this node at that address with the token as a Bearer token: GET /v1/routes, POST /v1/routes/&lt;id&gt;/call.</p>
+      </Dialog>
+    );
+  }
   return (
     <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
+      open
+      onOpenChange={(o) => !o && onClose()}
       title="New agent key"
-      description="The key is derived from your root key; the agent gets a one-time setup string and never the root key."
+      description="Derived from your root key; the agent never sees the root key. Its cap and expiry are set on the chain, which enforces them too."
       footer={
         <>
-          <Button variant="secondary" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button disabled={!name.trim()} onClick={() => onOpenChange(false)}>Create key</Button>
+          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button disabled={!name.trim()} pending={act.busy === "create"} onClick={create}>Create key</Button>
         </>
       }
     >
-      <Field label="Agent name" placeholder="Claude Code on the Deck" value={name} onChange={(e) => setName(e.target.value)} />
-      <Field label="Daily cap" suffix="UNB" inputMode="decimal" value={cap} onChange={(e) => setCap(e.target.value)} hint={`${usdEst(Number(cap) || 0)} a day, estimated. Spending past it is refused before signing and again on-chain.`} />
-      <Field label="Ask me for payments above" suffix="USD" inputMode="decimal" value={ask} onChange={(e) => setAsk(e.target.value)} hint="Larger payments wait up to 5 minutes for you here; no answer declines them." />
-      <p className="type-body-sm text-text-2">Setting the cap and expiry is an on-chain write of about 0.30 UNB. Revoking later is one too.</p>
+      <Field label="Agent name" placeholder="Claude Code" value={name} onChange={(e) => setName(e.target.value)} />
+      <Field label="Cap an epoch" suffix="UNB" inputMode="decimal" value={cap} onChange={(e) => setCap(e.target.value)} hint="Spending past it is refused before signing and again by the contract." />
+      <Field label="Expires after" suffix="days" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
+      <Field label="Ask me for payments above" suffix="USD" inputMode="decimal" value={ask} onChange={(e) => setAsk(e.target.value)} hint="Bigger payments wait up to five minutes for you in this window; no answer declines them." />
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
     </Dialog>
   );
 }

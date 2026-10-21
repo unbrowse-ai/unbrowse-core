@@ -1,27 +1,33 @@
-import { useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
 import { Chart } from "@/components/quartz/ui/chart";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemMeta, ItemStatus, ItemTitle } from "@/components/quartz/ui/item";
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelAction, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Stat, StatDescription, StatUnit, StatValue } from "@/components/quartz/ui/stat";
-import { Progress } from "@/components/quartz/ui/progress";
 import { Switch } from "@/components/quartz/ui/switch";
-import type { StatusValue } from "@/components/quartz/ui/status";
 import type { AreaId } from "../App";
-import { useNode } from "../node";
+import type { Activity, AgentSpend, Route, Site, Wallet } from "../core";
+import { useLive, useNode } from "../node";
 import { Mark } from "../parts/Uni";
-import { ago, count, unb, usdEst } from "../lib/money";
-import { daily, earnedToday, earnedTodayTotal, entries, held, P_HOLD, stateWord } from "../sample";
-
-/** Bodies and key shares this node keeps for the routes it holds (sample, like the holdings). */
-const STORAGE = { used: 1.2, cap: 4 };
+import { ago, count, unb, usd } from "../lib/money";
 
 export function Overview({ go }: { go: (a: AreaId) => void }) {
   const node = useNode();
-  const [services, setServices] = useState({ map: true, hold: true, signedIn: true });
-  const broken = entries.filter((e) => e.state === "broken");
-  const fetches = entries.reduce((s, e) => s + e.fetches24h, 0);
+  const routes = useLive<Route[]>("routes");
+  const sites = useLive<Site[]>("sites");
+  const activity = useLive<Activity[]>("activity", { limit: 300 });
+  const wallet = useLive<Wallet>("wallet", undefined, 15000);
+  const spend = useLive<AgentSpend[]>("agents_spend", undefined, 15000);
+  const s = node.settings.data;
+  const dayStart = new Date().setHours(0, 0, 0, 0) / 1000;
+  const today = (activity.data ?? []).filter((a) => a.kind === "call" && a.at >= dayStart);
+  const passed = today.filter((a) => a.result === "passed").length;
+  const failing = (routes.data ?? []).filter((r) => r.stats.calls > 0 && r.stats.last_error);
+  const nearCap = (spend.data ?? []).filter((x) => x.cap > 0 && x.spent / x.cap >= 0.8);
+  const w = wallet.data;
+  const earned = (w?.earned.entries ?? 0) + (w?.earned.holding ?? 0);
+  const days = (w?.earned.by_day ?? []).map(([day, v]) => ({ day: new Date(day * 86400 * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" }), earned: Math.round(v * 1000) / 1000 }));
+  const waiting = node.approvals.data ?? [];
 
   return (
     <>
@@ -30,15 +36,16 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">{node.info.name}</PageHeaderTitle>
             <PageHeaderDescription>
-              {node.paused
-                ? "Paused: not mapping, holding or serving. Your agents still call routes through it."
-                : `Earned ${unb(earnedTodayTotal)} UNB so far today. ${broken.length} entry broke after its site changed; callers fell back to the next-best entry.`}
+              {s?.paused
+                ? "Paused: agents' calls are refused until you resume."
+                : `${count(routes.data?.length ?? 0)} routes learned. ${count(today.length)} calls today, ${count(passed)} passed. Agents reach this node at 127.0.0.1:${node.info.api_port}.`}
             </PageHeaderDescription>
           </PageHeaderContent>
           <PageHeaderActions>
-            <Button variant="secondary" onClick={() => node.setPaused(!node.paused)}>
-              {node.paused ? "Resume node" : "Pause node"}
+            <Button variant="secondary" disabled={!s} onClick={() => s && node.saveSettings({ ...s, paused: !s.paused })}>
+              {s?.paused ? "Resume node" : "Pause node"}
             </Button>
+            <Button onClick={() => go("routes")}>Learn a site</Button>
           </PageHeaderActions>
         </PageHeaderRow>
       </PageHeader>
@@ -46,36 +53,32 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
       <div className="grid gap-4 lg:grid-cols-3">
         <Panel className="lg:col-span-2">
           <PanelHeader>
-            <PanelTitle>Earned today</PanelTitle>
-            <PanelMeta>Sample</PanelMeta>
+            <PanelTitle>Earned</PanelTitle>
+            <PanelMeta>{node.chain.data?.up ? "From the chain's claims" : "Waiting for the chain"}</PanelMeta>
           </PanelHeader>
           <PanelBody className="gap-4 p-4">
             <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] sm:items-end">
               <Stat size="lg" kind="run">
                 <StatValue>
-                  {unb(earnedTodayTotal)}
+                  {unb(earned, { decimals: 3 })}
                   <StatUnit>UNB</StatUnit>
                 </StatValue>
-                <StatDescription>{usdEst(earnedTodayTotal)}, an estimate at the pilot's assumed price</StatDescription>
+                <StatDescription>{count(w?.earned.lines ?? 0)} paid fetches claimed, all time</StatDescription>
               </Stat>
-              <dl className="grid grid-cols-3 gap-4">
-                {([["Entries", earnedToday.entries], ["Skills", earnedToday.skills], ["Holding", earnedToday.holding]] as const).map(([k, v]) => (
+              <dl className="grid grid-cols-2 gap-4">
+                {([["As contributor", w?.earned.entries ?? 0], ["As holder", w?.earned.holding ?? 0]] as const).map(([k, v]) => (
                   <div key={k} className="flex flex-col gap-1">
                     <dt className="type-label text-text-2">{k}</dt>
-                    <dd className="type-heading-sm text-text-1 data">{unb(v)}</dd>
+                    <dd className="type-heading-sm text-text-1 data">{unb(v, { decimals: 3 })}</dd>
                   </div>
                 ))}
               </dl>
             </div>
-            <Chart
-              type="bar"
-              frame="none"
-              label="UNB earned per day since the first entry went live; the last bar is today so far"
-              data={daily}
-              xKey="day"
-              config={{ earned: { label: "Earned (UNB)", kind: "run" } }}
-              height={150}
-            />
+            {days.length ? (
+              <Chart type="bar" frame="none" label="UNB earned per day" data={days} xKey="day" config={{ earned: { label: "Earned (UNB)", kind: "run" } }} height={140} />
+            ) : (
+              <p className="type-body text-text-2">Nothing earned yet. List a route, give an agent a key, and each passed fetch it pays for earns you 60% of the fee.</p>
+            )}
           </PanelBody>
         </Panel>
 
@@ -85,138 +88,101 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
           </PanelHeader>
           <PanelBody>
             <ItemGroup>
-              <Toggle
-                label="Map while browsing"
-                hint={`${count(node.sites.data?.length ?? 0)} sites walked so far`}
-                checked={services.map && !node.paused}
-                disabled={node.paused}
-                onChange={(v) => setServices({ ...services, map: v })}
-              />
-              <Toggle
-                label="Hold routes"
-                hint={`${held.length} routes, ${unb(held.length * P_HOLD, { decimals: 0 })} UNB pledged`}
-                checked={services.hold && !node.paused}
-                disabled={node.paused}
-                onChange={(v) => setServices({ ...services, hold: v })}
-              />
-              <Toggle
-                label="Run my agents' signed-in calls"
-                hint={`${count(node.sessions.data?.length ?? 0)} live session${node.sessions.data?.length === 1 ? "" : "s"} on this node`}
-                checked={services.signedIn}
-                onChange={(v) => setServices({ ...services, signedIn: v })}
-              />
-              <Toggle label="Relay for others" hint="Needs a public address; this node is behind a home router" checked={false} disabled />
+              <Toggle label="Serve agents" hint={`Local API on port ${node.info.api_port}`} checked={!(s?.paused ?? false)} onChange={(v) => s && node.saveSettings({ ...s, paused: !v })} />
+              <Toggle label="Map while browsing" hint={`${count(sites.data?.length ?? 0)} sites walked so far`} checked={s?.map_while_browsing ?? true} onChange={(v) => s && node.saveSettings({ ...s, map_while_browsing: v })} />
               <Item>
-                <ItemContent className="gap-2">
-                  <ItemTitle>Storage for held routes</ItemTitle>
-                  <Progress mode="meter" value={STORAGE.used} max={STORAGE.cap} aria-label="Storage used by held routes" />
-                  <ItemDescription className="data">{STORAGE.used.toFixed(1)} of {STORAGE.cap} GB used</ItemDescription>
+                <ItemContent>
+                  <ItemTitle>Claim earnings</ItemTitle>
+                  <ItemDescription>Every minute, from agents' signed receipts</ItemDescription>
                 </ItemContent>
+                <ItemMeta>{node.chain.data?.up ? "On" : "Waiting"}</ItemMeta>
               </Item>
+              <Toggle label="Relay for others" hint="Comes with the peer network; this node serves only agents on this machine" checked={false} disabled />
             </ItemGroup>
           </PanelBody>
         </Panel>
 
-        <Learned />
+        <Panel className="lg:col-span-2">
+          <PanelHeader>
+            <PanelTitle>Learned while you browsed</PanelTitle>
+            <PanelMeta>{count(sites.data?.length ?? 0)} sites</PanelMeta>
+            <PanelAction>
+              <Button variant="ghost" onClick={() => go("routes")}>All routes</Button>
+            </PanelAction>
+          </PanelHeader>
+          <PanelBody>
+            {(sites.data ?? []).length === 0 ? (
+              <p className="p-4 type-body text-text-2">No sites walked yet. Learn a site and it shows here.</p>
+            ) : (
+              <ItemGroup>
+                {(sites.data ?? []).slice(0, 6).map((site) => {
+                  const rs = (routes.data ?? []).filter((r) => r.site === site.host || r.root.includes(site.host));
+                  const listed = rs.some((r) => r.listing?.live);
+                  return (
+                    <Item key={site.host}>
+                      <ItemMedia className="w-6">{listed && <Mark className="w-5" />}</ItemMedia>
+                      <ItemContent>
+                        <ItemTitle>{site.host}</ItemTitle>
+                        <ItemDescription className="truncate">{rs.length ? rs.map((r) => r.what).join(", ") : "Pages only so far"}</ItemDescription>
+                      </ItemContent>
+                      <ItemMeta className="hidden sm:block">{ago(site.walked)}</ItemMeta>
+                      <ItemStatus status={rs.length ? "ok" : "idle"}>{listed ? "Listed" : rs.length ? `${rs.length} route${rs.length === 1 ? "" : "s"}` : "No route yet"}</ItemStatus>
+                    </Item>
+                  );
+                })}
+              </ItemGroup>
+            )}
+          </PanelBody>
+        </Panel>
 
         <Panel>
           <PanelHeader>
             <PanelTitle>Needs a look</PanelTitle>
-            <PanelMeta>3</PanelMeta>
+            <PanelMeta>{waiting.length + failing.length + nearCap.length + (node.chain.data?.error ? 1 : 0)}</PanelMeta>
           </PanelHeader>
           <PanelBody>
             <ItemGroup>
-              <Item>
-                <ItemContent>
-                  <ItemTitle>Shopping assistant wants to pay $148.00</ItemTitle>
-                  <ItemDescription>ticketing.sistic.com.sg, over the key's $25 threshold</ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <Button size="sm" variant="secondary" onClick={() => go("access")}>Review</Button>
-                </ItemActions>
-              </Item>
-              {broken.map((e) => (
-                <Item key={e.id}>
+              {waiting.map((p) => (
+                <Item key={p.id}>
                   <ItemContent>
-                    <ItemTitle>{e.site} is broken</ItemTitle>
-                    <ItemDescription>{e.what}: pass rate fell to {Math.round(e.pass7d * 100)}% this week. Nothing to do; it relearns on your next visit.</ItemDescription>
+                    <ItemTitle>{p.agent} wants to pay {p.amount_usd != null ? usd(p.amount_usd) : "an unknown amount"}</ItemTitle>
+                    <ItemDescription>{p.site}</ItemDescription>
                   </ItemContent>
-                  <ItemActions>
-                    <Button size="sm" variant="secondary" onClick={() => go("routes")}>View entry</Button>
-                  </ItemActions>
+                  <ItemActions><Button size="sm" onClick={() => go("access")}>Review</Button></ItemActions>
                 </Item>
               ))}
-              <Item>
-                <ItemContent>
-                  <ItemTitle>Page summary on en.wikipedia.org costs more to hold than it earns</ItemTitle>
-                  <ItemDescription>96 fetches served today at 0.01 UNB</ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <Button size="sm" variant="secondary" onClick={() => go("routes")}>Review</Button>
-                </ItemActions>
-              </Item>
+              {failing.map((r) => (
+                <Item key={r.id}>
+                  <ItemContent>
+                    <ItemTitle>{r.what} failed its last call</ItemTitle>
+                    <ItemDescription className="line-clamp-2">{r.stats.last_error}</ItemDescription>
+                  </ItemContent>
+                  <ItemActions><Button size="sm" variant="secondary" onClick={() => go("routes")}>Open</Button></ItemActions>
+                </Item>
+              ))}
+              {nearCap.map((x) => (
+                <Item key={x.index}>
+                  <ItemContent>
+                    <ItemTitle>An agent key is near its cap</ItemTitle>
+                    <ItemDescription>{unb(x.spent)} of {unb(x.cap)} UNB this epoch</ItemDescription>
+                  </ItemContent>
+                  <ItemActions><Button size="sm" variant="secondary" onClick={() => go("wallet")}>Open</Button></ItemActions>
+                </Item>
+              ))}
+              {node.chain.data?.error && (
+                <Item>
+                  <ItemContent>
+                    <ItemTitle>The local chain didn't start</ItemTitle>
+                    <ItemDescription>{node.chain.data.error}</ItemDescription>
+                  </ItemContent>
+                </Item>
+              )}
+              {waiting.length + failing.length + nearCap.length === 0 && !node.chain.data?.error && <p className="p-4 type-body text-text-2">Nothing needs you right now.</p>}
             </ItemGroup>
           </PanelBody>
         </Panel>
       </div>
-
-      <p className="type-body-sm text-text-2">
-        {count(fetches)} paid detail fetches passed on your entries in the last 24 hours.
-      </p>
     </>
-  );
-}
-
-/**
- * The sites this node's browser really walked, newest first, each with what became of it: an entry with its state,
- * or nothing yet. A published route carries the chalk U, the mark Uni leaves beside a door it found.
- */
-function Learned() {
-  const node = useNode();
-  const sites = node.sites.data ?? [];
-  const rows = sites.slice(0, 6).map((s) => {
-    const e = entries.find((x) => x.site === s.host);
-    const h = held.find((x) => x.site === s.host);
-    let word = "Walked, no route yet";
-    let status: StatusValue = "idle";
-    if (e) ({ word, status } = stateWord[e.state]);
-    else if (h) [word, status] = ["Held for others", "idle"];
-    return { site: s, e, h, word: e && e.state !== "broken" ? `Published, ${word.toLowerCase()}` : word, status };
-  });
-
-  return (
-    <Panel className="lg:col-span-2">
-      <PanelHeader>
-        <PanelTitle>Learned while you browsed</PanelTitle>
-        <PanelMeta>{node.live ? "This machine" : "Demo snapshot"}</PanelMeta>
-        <PanelAction>
-          <Button variant="ghost" onClick={node.refresh}>Refresh</Button>
-        </PanelAction>
-      </PanelHeader>
-      <PanelBody>
-        {node.sites.error ? (
-          <p className="p-4 type-body text-fail-text">Couldn't read the node's profiles: {node.sites.error}</p>
-        ) : rows.length === 0 ? (
-          <p className="p-4 type-body text-text-2">No sites walked yet. Browse with an agent and each site it visits shows here.</p>
-        ) : (
-          <ItemGroup>
-            {rows.map(({ site, e, h, word, status }) => (
-              <Item key={site.host}>
-                <ItemMedia className="w-6">{e && e.state !== "broken" && <Mark className="w-5 opacity-90" />}</ItemMedia>
-                <ItemContent>
-                  <ItemTitle>{site.host}</ItemTitle>
-                  <ItemDescription className="truncate font-mono">
-                    {e ? `${e.method} ${e.path}` : h ? h.what : "Pages only so far"}
-                  </ItemDescription>
-                </ItemContent>
-                <ItemMeta className="hidden sm:block">{ago(site.walked)}</ItemMeta>
-                <ItemStatus status={status}>{word}</ItemStatus>
-              </Item>
-            ))}
-          </ItemGroup>
-        )}
-      </PanelBody>
-    </Panel>
   );
 }
 

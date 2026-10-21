@@ -1,91 +1,98 @@
-import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
+import { CopyButton } from "@/components/quartz/ui/copy-button";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
-import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
-import { Panel, PanelBody, PanelHeader, PanelTitle } from "@/components/quartz/ui/panel";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import { useNode } from "../node";
-import { usd } from "../lib/money";
-import { approval, grants } from "../sample";
+import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
+import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
+import type { Agent } from "../core";
+import { useLive, useNode } from "../node";
+import { date, usd } from "../lib/money";
 
-export function Access({ waiting, onReview }: { waiting: boolean; onReview: () => void }) {
+export function Access({ onReview }: { onReview: () => void }) {
   const node = useNode();
+  const agents = useLive<Agent[]>("agents_list");
+  const waiting = node.approvals.data ?? [];
+  const port = node.info.api_port;
+  const example = `curl -s http://127.0.0.1:${port}/v1/routes -H "Authorization: Bearer $UNBROWSE_AGENT_TOKEN"
+
+curl -s http://127.0.0.1:${port}/v1/routes/<route id>/call \\
+  -H "Authorization: Bearer $UNBROWSE_AGENT_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"inputs": {"q": "tauri"}, "pays_usd": 12.50}'`;
+  const live = (agents.data ?? []).filter((a) => !a.revoked && a.expires > Date.now() / 1000);
+
   return (
     <>
       <PageHeader size="sm">
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Agent access</PageHeaderTitle>
-            <PageHeaderDescription>Which agents may use which of your logins, and for what. Public routes stay open to all your agents.</PageHeaderDescription>
+            <PageHeaderDescription>Agents reach this node on this machine with their own key. A payment over a key's threshold stops here for you first.</PageHeaderDescription>
           </PageHeaderContent>
-          <PageHeaderActions>
-            <Button>Authorise an agent</Button>
-          </PageHeaderActions>
         </PageHeaderRow>
       </PageHeader>
 
       <Panel>
         <PanelHeader>
           <PanelTitle>Waiting on you</PanelTitle>
+          <PanelMeta>{waiting.length}</PanelMeta>
         </PanelHeader>
         <PanelBody>
-          {waiting ? (
+          {waiting.length ? (
             <ItemGroup>
-              <Item>
-                <ItemContent>
-                  <ItemTitle>{approval.agent} wants to pay {usd(approval.amountUsd)} on {approval.site}</ItemTitle>
-                  <ItemDescription>{approval.action}</ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <Button size="sm" onClick={onReview}>Review</Button>
-                </ItemActions>
-              </Item>
+              {waiting.map((p) => (
+                <Item key={p.id}>
+                  <ItemContent>
+                    <ItemTitle>
+                      {p.agent} wants to pay {p.amount_usd != null ? usd(p.amount_usd) : "an unknown amount"} on {p.site}
+                    </ItemTitle>
+                    <ItemDescription>{p.what}</ItemDescription>
+                  </ItemContent>
+                  <ItemActions>
+                    <Button size="sm" onClick={onReview}>Review</Button>
+                  </ItemActions>
+                </Item>
+              ))}
             </ItemGroup>
           ) : (
-            <p className="p-4 type-body text-text-2">Nothing waiting. Payments over a key's threshold and signed-in data moving to another site stop here first.</p>
+            <p className="p-4 type-body text-text-2">Nothing waiting. When an agent's call pays more than its key's threshold, or can't say how much, it waits here for up to five minutes.</p>
           )}
         </PanelBody>
       </Panel>
 
-      <Table title="Authorisations" count={<Badge>Sample</Badge>}>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Agent</TableHead>
-            <TableHead>Site</TableHead>
-            <TableHead className="w-[32%]">May</TableHead>
-            <TableHead className="text-end">Cap per action</TableHead>
-            <TableHead className="text-end">Expires</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {grants.map((g) => (
-            <TableRow key={g.agent + g.site}>
-              <TableCell className="type-label text-text-1">{g.agent}</TableCell>
-              <TableCell className="type-label text-text-1">{g.site}</TableCell>
-              <TableCell className="type-label text-text-2">{g.may}</TableCell>
-              <TableCell className="text-end data">{g.capUsd == null ? "No payments" : usd(g.capUsd)}</TableCell>
-              <TableCell className="text-end data">{g.expires}</TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-
       <div className="grid gap-4 lg:grid-cols-2">
         <Panel>
           <PanelHeader>
-            <PanelTitle>When a remote agent asks</PanelTitle>
+            <PanelTitle>Agents that can reach this node</PanelTitle>
+            <PanelMeta>{live.length}</PanelMeta>
           </PanelHeader>
-          <PanelBody className="gap-2 p-4 type-body text-text-1">
-            <p>Its request reaches your nodes peer to peer, encrypted, and goes to the node holding a live session for that site.</p>
-            <p>That node checks the authorisation, adds the session, makes the call and sends back only the result. The agent's machine never sees a cookie, token or password.</p>
+          <PanelBody>
+            {live.length ? (
+              <ItemGroup>
+                {live.map((a) => (
+                  <Item key={a.index}>
+                    <ItemContent>
+                      <ItemTitle>{a.name}</ItemTitle>
+                      <ItemDescription>
+                        Asks above {a.approval_usd > 0 ? usd(a.approval_usd) : "every payment"}, key expires {date(a.expires)}
+                      </ItemDescription>
+                    </ItemContent>
+                  </Item>
+                ))}
+              </ItemGroup>
+            ) : (
+              <p className="p-4 type-body text-text-2">No agent keys yet. Create one on Wallet; it comes with the setup an agent needs.</p>
+            )}
           </PanelBody>
         </Panel>
+
         <Panel>
           <PanelHeader>
-            <PanelTitle>When this node is offline</PanelTitle>
+            <PanelTitle>How an agent connects</PanelTitle>
+            <PanelMeta>127.0.0.1:{port}</PanelMeta>
           </PanelHeader>
-          <PanelBody className="gap-2 p-4 type-body text-text-1">
-            <p>Another of your nodes that holds the login signs in and serves the request. You run one node, {node.info.name}, so agents get "home node offline" until it's back.</p>
+          <PanelBody className="gap-3 p-4">
+            <p className="type-body text-text-2">The node listens on this machine only. An agent lists the routes, then calls one with its inputs; a listed route's fee goes on the agent's voucher if the call passes.</p>
+            <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1">{example}</pre>
+            <div><CopyButton value={example} label="example requests" showLabel /></div>
           </PanelBody>
         </Panel>
       </div>

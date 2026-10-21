@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { Badge } from "@/components/quartz/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/quartz/ui/breadcrumb";
 import { Button } from "@/components/quartz/ui/button";
-
 import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
 import { useNode } from "./node";
@@ -17,7 +16,6 @@ import { ActivityLog } from "./screens/Activity";
 import { Leaderboard } from "./screens/Leaderboard";
 import { Settings } from "./screens/Settings";
 import { Welcome } from "./screens/Welcome";
-import { approval } from "./sample";
 
 const areas = [
   { id: "node", label: "Node" },
@@ -52,15 +50,15 @@ export function App() {
   const [area, go] = useArea();
   const [menu, setMenu] = useState(false);
   const [asking, setAsking] = useState(false);
-  const [approvalOpen, setApprovalOpen] = useState(true);
-  const waiting = approvalOpen ? 1 : 0;
+  const waiting = node.approvals.data ?? [];
 
   // A new identity starts on the welcome screen; so does #welcome, to look at it again.
   if (area === "welcome" || node.identity.data?.created) return <Welcome onDone={() => go("node")} />;
 
   const current = areas.find((a) => a.id === area)!;
-  const mood = node.paused ? "sleepy" : waiting ? "surprised" : "neutral";
-  const state = node.paused ? "Paused" : waiting ? "Waiting on you" : "Online";
+  const paused = node.settings.data?.paused ?? false;
+  const mood = paused ? "sleepy" : waiting.length ? "surprised" : node.chain.data?.error ? "nervous" : "neutral";
+  const state = paused ? "Paused" : waiting.length ? "Waiting on you" : node.chain.data?.error ? "Chain unavailable" : "Online";
 
   const nav = (
     <nav aria-label="Areas" className="flex flex-col gap-0.5">
@@ -76,26 +74,27 @@ export function App() {
           )}
         >
           {a.label}
-          {a.id === "access" && waiting > 0 && <Badge aria-label={`${waiting} approval waiting`}>{waiting}</Badge>}
+          {a.id === "access" && waiting.length > 0 && <Badge aria-label={`${waiting.length} waiting`}>{waiting.length}</Badge>}
         </a>
       ))}
     </nav>
   );
 
+  const chainBadge = node.chain.data?.up ? "Local devnet, test UNB" : node.chain.data?.error ? "Chain unavailable" : "Starting the chain";
+
   return (
     <div className="app-frame flex min-h-dvh">
-      {/* The frame: the film's paper, holding the sidebar and the top bar with no rule between them. */}
       <aside className="sticky top-0 hidden h-dvh w-(--sidebar) shrink-0 flex-col gap-6 px-3 pt-3 pb-4 md:flex">
         <a href="#node" className="flex h-(--topbar) items-center gap-2 px-2 outline-none focus-visible:focus-ring">
           <Mark className="w-6" />
           <span className="type-heading-sm tracking-heading text-text-1">Unbrowse</span>
         </a>
         {nav}
-        <NodeCard mood={mood} state={state} onAsk={() => setAsking(true)} waiting={waiting > 0} />
+        <NodeCard mood={mood} state={state} onAsk={() => setAsking(true)} waiting={waiting.length > 0} />
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-10 flex h-(--topbar) shrink-0 items-center gap-2 bg-(--surface-canvas) px-(--gutter-sm) md:bg-transparent md:px-2">
+        <header className="sticky top-0 z-10 flex h-(--topbar) shrink-0 items-center gap-2 bg-(--surface-canvas) px-(--gutter-sm) md:px-2">
           <Button variant="ghost" size="icon-sm" className="md:hidden" aria-label="Open menu" onClick={() => setMenu(true)}>
             <Icon icon={List} />
           </Button>
@@ -109,24 +108,25 @@ export function App() {
             </BreadcrumbList>
           </Breadcrumb>
           <div className="ms-auto flex items-center gap-2">
-            {!node.live && <Badge variant="outline" className="hidden lg:inline-flex">Demo snapshot: open the app for this machine</Badge>}
-            <Badge>Arc testnet, test UNB</Badge>
-            {waiting > 0 && (
+            <Badge status={node.chain.data?.error ? "warn" : undefined}>{chainBadge}</Badge>
+            {waiting.length > 0 && (
               <Button size="sm" onClick={() => setAsking(true)}>
-                Review approval
+                Review {waiting.length === 1 ? "approval" : `${waiting.length} approvals`}
               </Button>
             )}
           </div>
         </header>
 
-        {/* The sheet: the end card's cream, inset from the window's right and bottom edges. */}
         <main className="sheet mx-0 mb-0 min-w-0 flex-1 md:me-2 md:mb-2">
           <div className="mx-auto flex w-full max-w-(--container) flex-col gap-6 px-(--gutter-sm) py-6 sm:px-(--gutter)">
+            {!node.live && (
+              <p className="type-body text-text-2">This window talks to the node running on this machine. Open it in the Unbrowse app to see your node.</p>
+            )}
             {area === "node" && <Overview go={go} />}
             {area === "routes" && <Routes />}
             {area === "wallet" && <Wallet />}
             {area === "vault" && <Vault />}
-            {area === "access" && <Access waiting={waiting > 0} onReview={() => setAsking(true)} />}
+            {area === "access" && <Access onReview={() => setAsking(true)} />}
             {area === "activity" && <ActivityLog />}
             {area === "board" && <Leaderboard go={go} />}
             {area === "settings" && <Settings />}
@@ -144,22 +144,17 @@ export function App() {
             </Button>
           </div>
           {nav}
-          <NodeCard mood={mood} state={state} onAsk={() => { setMenu(false); setAsking(true); }} waiting={waiting > 0} />
+          <NodeCard mood={mood} state={state} onAsk={() => { setMenu(false); setAsking(true); }} waiting={waiting.length > 0} />
         </div>
       )}
 
-      <ApprovalDialog
-        open={asking && waiting > 0}
-        onOpenChange={setAsking}
-        request={approval}
-        onDecide={() => { setAsking(false); setApprovalOpen(false); }}
-      />
+      <ApprovalDialog open={asking && waiting.length > 0} onOpenChange={setAsking} request={waiting[0]} />
     </div>
   );
 }
 
 /** Uni at the foot of the frame, showing what the node is doing. The word carries the state; Uni is the face. */
-function NodeCard({ mood, state, waiting, onAsk }: { mood: "neutral" | "sleepy" | "surprised"; state: string; waiting: boolean; onAsk: () => void }) {
+function NodeCard({ mood, state, waiting, onAsk }: { mood: "neutral" | "sleepy" | "surprised" | "nervous"; state: string; waiting: boolean; onAsk: () => void }) {
   const node = useNode();
   return (
     <div className="mt-auto flex items-end gap-3 px-2">
