@@ -1,86 +1,179 @@
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/quartz/ui/badge";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/quartz/ui/breadcrumb";
-import { Status } from "@/components/quartz/ui/status";
+import { Button } from "@/components/quartz/ui/button";
+
+import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
+import { useNode } from "./node";
+import { Mark, Uni } from "./parts/Uni";
+import { ApprovalDialog } from "./screens/Approval";
 import { Overview } from "./screens/Overview";
+import { Routes } from "./screens/Routes";
 import { Wallet } from "./screens/Wallet";
-import { NotBuilt } from "./screens/NotBuilt";
+import { Vault } from "./screens/Vault";
+import { Access } from "./screens/Access";
+import { ActivityLog } from "./screens/Activity";
+import { Leaderboard } from "./screens/Leaderboard";
+import { Settings } from "./screens/Settings";
+import { Welcome } from "./screens/Welcome";
+import { approval } from "./sample";
 
 const areas = [
-  { id: "overview", label: "Overview" },
-  { id: "routes", label: "Routes" },
+  { id: "node", label: "Node" },
+  { id: "routes", label: "My routes" },
   { id: "wallet", label: "Wallet" },
   { id: "vault", label: "Vault" },
   { id: "access", label: "Agent access" },
   { id: "activity", label: "Activity" },
+  { id: "board", label: "Leaderboard" },
   { id: "settings", label: "Settings" },
 ] as const;
 
-type AreaId = (typeof areas)[number]["id"];
+export type AreaId = (typeof areas)[number]["id"];
 
-function useArea(): AreaId {
+function useArea(): [AreaId | "welcome", (a: AreaId) => void] {
   const read = () => {
     const id = window.location.hash.slice(1);
-    return (areas.some((a) => a.id === id) ? id : "overview") as AreaId;
+    if (id === "welcome") return "welcome" as const;
+    return (areas.some((a) => a.id === id) ? id : "node") as AreaId;
   };
-  const [area, setArea] = useState<AreaId>(read);
+  const [area, setArea] = useState(read);
   useEffect(() => {
     const onChange = () => setArea(read());
     window.addEventListener("hashchange", onChange);
     return () => window.removeEventListener("hashchange", onChange);
   }, []);
-  return area;
+  return [area, (a) => (window.location.hash = a)];
 }
 
 export function App() {
-  const area = useArea();
+  const node = useNode();
+  const [area, go] = useArea();
+  const [menu, setMenu] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [approvalOpen, setApprovalOpen] = useState(true);
+  const waiting = approvalOpen ? 1 : 0;
+
+  // A new identity starts on the welcome screen; so does #welcome, to look at it again.
+  if (area === "welcome" || node.identity.data?.created) return <Welcome onDone={() => go("node")} />;
+
   const current = areas.find((a) => a.id === area)!;
+  const mood = node.paused ? "sleepy" : waiting ? "surprised" : "neutral";
+  const state = node.paused ? "Paused" : waiting ? "Waiting on you" : "Online";
+
+  const nav = (
+    <nav aria-label="Areas" className="flex flex-col gap-0.5">
+      {areas.map((a) => (
+        <a
+          key={a.id}
+          href={`#${a.id}`}
+          onClick={() => setMenu(false)}
+          aria-current={a.id === area ? "page" : undefined}
+          className={cn(
+            "flex h-(--control) items-center justify-between rounded-md px-2 type-label text-text-2 outline-none hover:bg-hover hover:text-text-1 focus-visible:focus-ring",
+            a.id === area && "bg-selected text-text-1",
+          )}
+        >
+          {a.label}
+          {a.id === "access" && waiting > 0 && <Badge aria-label={`${waiting} approval waiting`}>{waiting}</Badge>}
+        </a>
+      ))}
+    </nav>
+  );
 
   return (
-    <div className="flex min-h-dvh">
-      {/* Quartz has no sidebar component yet, so this nav is composed from its tokens. */}
-      <aside className="sticky top-0 flex h-dvh w-(--sidebar) shrink-0 flex-col gap-6 border-e border-hair bg-page px-3 py-4">
-        <div className="px-2 type-heading-sm text-text-1">Unbrowse</div>
-        <nav aria-label="Areas" className="flex flex-col gap-0.5">
-          {areas.map((a) => (
-            <a
-              key={a.id}
-              href={`#${a.id}`}
-              aria-current={a.id === area ? "page" : undefined}
-              className={cn(
-                "flex h-(--control) items-center rounded-md px-2 type-label text-text-2 hover:bg-hover",
-                a.id === area && "bg-selected text-text-1",
-              )}
-            >
-              {a.label}
-            </a>
-          ))}
-        </nav>
-        <div className="mt-auto flex flex-col gap-1 px-2">
-          <Status status="ok">Home node online</Status>
-          <span className="type-code-sm text-text-3">this-mac</span>
-        </div>
+    <div className="app-frame flex min-h-dvh">
+      {/* The frame: the film's paper, holding the sidebar and the top bar with no rule between them. */}
+      <aside className="sticky top-0 hidden h-dvh w-(--sidebar) shrink-0 flex-col gap-6 px-3 pt-3 pb-4 md:flex">
+        <a href="#node" className="flex h-(--topbar) items-center gap-2 px-2 outline-none focus-visible:focus-ring">
+          <Mark className="w-6" />
+          <span className="type-heading-sm tracking-heading text-text-1">Unbrowse</span>
+        </a>
+        {nav}
+        <NodeCard mood={mood} state={state} onAsk={() => setAsking(true)} waiting={waiting > 0} />
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-10 flex h-(--topbar) shrink-0 items-center gap-2 bg-page px-(--gutter-sm) sm:px-(--gutter)">
-          <Breadcrumb>
+        <header className="sticky top-0 z-10 flex h-(--topbar) shrink-0 items-center gap-2 bg-(--surface-canvas) px-(--gutter-sm) md:bg-transparent md:px-2">
+          <Button variant="ghost" size="icon-sm" className="md:hidden" aria-label="Open menu" onClick={() => setMenu(true)}>
+            <Icon icon={List} />
+          </Button>
+          <Breadcrumb className="min-w-0">
             <BreadcrumbList>
-              <BreadcrumbItem>This node</BreadcrumbItem>
-              <BreadcrumbSeparator />
+              <BreadcrumbItem className="hidden sm:inline-flex">{node.info.name}</BreadcrumbItem>
+              <BreadcrumbSeparator className="hidden sm:inline-flex" />
               <BreadcrumbItem>
                 <BreadcrumbPage>{current.label}</BreadcrumbPage>
               </BreadcrumbItem>
             </BreadcrumbList>
           </Breadcrumb>
-          <Badge className="ms-auto">Sample data</Badge>
+          <div className="ms-auto flex items-center gap-2">
+            {!node.live && <Badge variant="outline" className="hidden lg:inline-flex">Demo snapshot: open the app for this machine</Badge>}
+            <Badge>Arc testnet, test UNB</Badge>
+            {waiting > 0 && (
+              <Button size="sm" onClick={() => setAsking(true)}>
+                Review approval
+              </Button>
+            )}
+          </div>
         </header>
-        <main className="mx-auto flex w-full max-w-(--container) flex-col gap-6 px-(--gutter-sm) py-6 sm:px-(--gutter)">
-          {area === "overview" && <Overview />}
-          {area === "wallet" && <Wallet />}
-          {area !== "overview" && area !== "wallet" && <NotBuilt title={current.label} />}
+
+        {/* The sheet: the end card's cream, inset from the window's right and bottom edges. */}
+        <main className="sheet mx-0 mb-0 min-w-0 flex-1 md:me-2 md:mb-2">
+          <div className="mx-auto flex w-full max-w-(--container) flex-col gap-6 px-(--gutter-sm) py-6 sm:px-(--gutter)">
+            {area === "node" && <Overview go={go} />}
+            {area === "routes" && <Routes />}
+            {area === "wallet" && <Wallet />}
+            {area === "vault" && <Vault />}
+            {area === "access" && <Access waiting={waiting > 0} onReview={() => setAsking(true)} />}
+            {area === "activity" && <ActivityLog />}
+            {area === "board" && <Leaderboard go={go} />}
+            {area === "settings" && <Settings />}
+          </div>
         </main>
+      </div>
+
+      {menu && (
+        <div className="fixed inset-0 z-(--z-overlay) flex flex-col gap-6 bg-(--surface-canvas) p-4 md:hidden" role="dialog" aria-modal="true" aria-label="Menu">
+          <div className="flex items-center gap-2">
+            <Mark className="w-6" />
+            <span className="type-heading-sm text-text-1">Unbrowse</span>
+            <Button variant="ghost" size="icon-sm" className="ms-auto" aria-label="Close menu" onClick={() => setMenu(false)}>
+              <Icon icon={Close} />
+            </Button>
+          </div>
+          {nav}
+          <NodeCard mood={mood} state={state} onAsk={() => { setMenu(false); setAsking(true); }} waiting={waiting > 0} />
+        </div>
+      )}
+
+      <ApprovalDialog
+        open={asking && waiting > 0}
+        onOpenChange={setAsking}
+        request={approval}
+        onDecide={() => { setAsking(false); setApprovalOpen(false); }}
+      />
+    </div>
+  );
+}
+
+/** Uni at the foot of the frame, showing what the node is doing. The word carries the state; Uni is the face. */
+function NodeCard({ mood, state, waiting, onAsk }: { mood: "neutral" | "sleepy" | "surprised"; state: string; waiting: boolean; onAsk: () => void }) {
+  const node = useNode();
+  return (
+    <div className="mt-auto flex items-end gap-3 px-2">
+      <Uni mood={mood} className="w-14 shrink-0" />
+      <div className="flex min-w-0 flex-col gap-0.5 pb-1">
+        {waiting ? (
+          <button type="button" onClick={onAsk} className="text-start type-label text-text-1 underline decoration-1 underline-offset-4 outline-none focus-visible:focus-ring">
+            {state}
+          </button>
+        ) : (
+          <span className="type-label text-text-1">{state}</span>
+        )}
+        <span className="truncate type-code-sm text-text-3">{node.info.name}</span>
+        <span className="type-label-sm text-text-3 data">Version {node.info.version}</span>
       </div>
     </div>
   );
