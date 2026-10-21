@@ -20,7 +20,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::Emitter;
 
 use crate::agents::{self, Agent, Pending};
 use crate::{chain, learn, run, store, vault, Node};
@@ -57,12 +56,28 @@ fn route_json(r: &store::Route) -> Value {
             "inputs": r.inputs.iter().map(|i| json!({ "name": i.name, "default": i.default, "secret": i.secret })).collect::<Vec<_>>() })
 }
 
-/// Tells the window something happened. A dev build also writes it to the log, so a run can be checked headless.
-fn tell<T: serde::Serialize + Clone>(app: &tauri::AppHandle, event: &str, payload: &T) {
-    if crate::DEV {
-        eprintln!("{event} {}", serde_json::to_string(payload).unwrap_or_default());
+/// What the node tells whoever watches it: the window, over `GET /owner/events`. Nobody listening costs nothing.
+#[derive(Clone)]
+pub struct Events(tokio::sync::broadcast::Sender<(String, Value)>);
+
+impl Default for Events {
+    fn default() -> Self {
+        Events(tokio::sync::broadcast::channel(256).0)
     }
-    let _ = app.emit(event, payload.clone());
+}
+
+impl Events {
+    pub fn emit<T: serde::Serialize>(&self, event: &str, payload: T) {
+        let _ = self.0.send((event.to_string(), serde_json::to_value(payload).unwrap_or(Value::Null)));
+    }
+
+    /// The same, also written to the log in a dev build, so a run can be checked headless.
+    pub fn tell<T: serde::Serialize>(&self, event: &str, payload: &T) {
+        if crate::DEV {
+            eprintln!("{event} {}", serde_json::to_string(payload).unwrap_or_default());
+        }
+        self.emit(event, payload);
+    }
 }
 
 // ---- the three verbs ----
@@ -84,10 +99,8 @@ async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String) -> Res
     let n = node.clone();
     let who = a.name.clone();
     let out = tokio::task::spawn_blocking(move || {
-        let app = n.app.clone();
-        let eye = move |e: learn::Eye| {
-            tell(&app, "eye", &e);
-        };
+        let events = n.events.clone();
+        let eye = move |e: learn::Eye| events.tell("eye", &e);
         let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye);
         if let Ok((route, _)) = &r {
             store::log_activity(&store::Activity {
@@ -107,7 +120,7 @@ async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String) -> Res
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = node.app.emit("activity", ());
+    let _ = node.events.emit("activity", ());
     let (route, by) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     Ok(json!({ "route": route_json(&route), "picked_by": by, "next": format!("call it: POST /v1/routes/{}/call", route.id) }))
 }
@@ -129,7 +142,7 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
             asked_at: store::now(),
             expires_at: 0,
         };
-        let _ = node.app.emit("approval", &pending);
+        let _ = node.events.emit("approval", &pending);
         if !node.approvals.ask(pending).await {
             return Err((StatusCode::FORBIDDEN, "the owner declined, or didn't answer within five minutes".into()));
         }
@@ -146,7 +159,7 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
     }
     let who = a.name.clone();
     let route_id = id.clone();
-    tell(&node.app, "call", &run::CallEvent::start(&route, &a.name, Some(a.index)));
+    node.events.tell("call", &run::CallEvent::start(&route, &a.name, Some(a.index)));
     let r = tokio::task::spawn_blocking(move || run::call(&id, &inputs, &who))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -157,8 +170,8 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
         let line = chain::add_receipt(a.index, epoch, &route_id, e.fee, r.ok, spent, cap).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
         paid = Some(line.amount);
     }
-    tell(&node.app, "call", &run::CallEvent::end(&route, &a.name, Some(a.index), &r, paid));
-    let _ = node.app.emit("activity", ());
+    node.events.tell("call", &run::CallEvent::end(&route, &a.name, Some(a.index), &r, paid));
+    let _ = node.events.emit("activity", ());
     Ok(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_unb": paid }))
 }
 
@@ -306,7 +319,75 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
     }
 }
 
-pub async fn serve(node: Arc<Node>, port: u16) -> Result<(), String> {
+// ---- the owner's window ----
+
+/// The owner's token, made fresh each start and kept where only this user can read it: the window on this machine
+/// reads it, nothing else is told it.
+pub fn owner_token() -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let token = hex::encode(bytes);
+    let path = store::home().join("owner.token");
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(token.as_bytes())?;
+    Ok(token)
+}
+
+#[derive(Clone)]
+struct Door {
+    node: Arc<Node>,
+    owner: Arc<String>,
+}
+
+fn is_owner(door: &Door, headers: &HeaderMap) -> bool {
+    let sent = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
+    // Compared whole, without stopping at the first difference.
+    sent.len() == door.owner.len() && sent.bytes().zip(door.owner.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+/// `POST /owner/{command}` with the command's arguments as a JSON object: everything the window does.
+async fn owner_command(State(door): State<Door>, Path(cmd): Path<String>, headers: HeaderMap, body: Option<Json<Value>>) -> Reply {
+    if !is_owner(&door, &headers) {
+        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only");
+    }
+    let args = body.map(|Json(v)| v).unwrap_or(json!({}));
+    match crate::owner(&door.node, &cmd, args).await {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(crate::OwnerError::Unknown) => refuse(StatusCode::NOT_FOUND, &format!("no command {cmd}")),
+        Err(crate::OwnerError::Failed(m)) if m == crate::WAITING_FOR_KEY => refuse(StatusCode::SERVICE_UNAVAILABLE, &m),
+        Err(crate::OwnerError::Failed(m)) => refuse(StatusCode::BAD_REQUEST, &m),
+    }
+}
+
+/// `GET /owner/events`: what happens on the node as it happens, as server-sent events.
+async fn owner_events(State(door): State<Door>, headers: HeaderMap) -> axum::response::Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::IntoResponse;
+    if !is_owner(&door, &headers) {
+        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only").into_response();
+    }
+    let rx = door.node.events.0.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok((name, data)) => return Some((Ok::<_, std::convert::Infallible>(Event::default().event(name).data(data.to_string())), rx)),
+                // A watcher too slow to keep up misses some; it refetches on the next event.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
+    let door = Door { node: node.clone(), owner: Arc::new(owner) };
+    let owner = Router::new()
+        .route("/owner/events", get(owner_events))
+        .route("/owner/{cmd}", post(owner_command))
+        .with_state(door);
     let app = Router::new()
         .route("/v1/whoami", get(whoami))
         .route("/v1/routes", get(routes))
@@ -314,7 +395,8 @@ pub async fn serve(node: Arc<Node>, port: u16) -> Result<(), String> {
         .route("/v1/routes/{id}/call", post(call))
         .route("/v1/logins", get(logins))
         .route("/mcp", post(mcp))
-        .with_state(node);
+        .with_state(node)
+        .merge(owner);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| format!("port {port}: {e}"))?;
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }

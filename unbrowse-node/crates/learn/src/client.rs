@@ -170,7 +170,7 @@ impl RouteClient {
         for (k, v) in sighting.session.cookies.into_iter().chain(sighting.session.tokens) {
             self.jar.insert(k, v);
         }
-        let g = match crate::graph::build(
+        let mut g = match crate::graph::build(
             &[sighting.trace],
             |ex| ex.method == method && ex.url.path().contains(&frag),
         ) {
@@ -180,6 +180,10 @@ impl RouteClient {
                 return first;
             }
         };
+        if !carry_inputs(&self.graph, &mut g) {
+            eprintln!("   [heal] the fresh sighting has no place for the route's inputs; keeping the old chain");
+            return first;
+        }
         eprintln!("   [heal] route drifted; chain recomputed from a fresh root sighting ({} steps)", g.steps.len());
         self.graph = g;
         self.save_graph();
@@ -336,11 +340,53 @@ impl Fetch for Runner {
     }
 }
 
+/// A fresh sighting walks the page with its example values, so the rebuilt target sees the caller's inputs as
+/// constants. The old route's inputs go back where they were in the target; without them a healed call would
+/// answer the example's question (the default query) instead of the caller's. False when the new target has no
+/// such place, so the heal is refused rather than answering something else.
+fn carry_inputs(old: &Graph, new: &mut Graph) -> bool {
+    let (Some(o), Some(n)) = (old.steps.last(), new.steps.last_mut()) else { return false };
+    for f in o.fields.iter().filter(|f| matches!(f.class, crate::graph::Class::Input { .. })) {
+        match n.fields.iter_mut().find(|nf| nf.loc == f.loc) {
+            Some(nf) => nf.class = f.class.clone(),
+            None => return false,
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::graph::build;
     use crate::trace::{Exchange, Trace};
+
+    /// A heal walks the page with its example query; the caller's input goes back where the old route had it,
+    /// so the healed call answers the caller's query, not the example's.
+    #[test]
+    fn a_heal_keeps_the_callers_inputs() {
+        let search = |q: &str| Trace {
+            exchanges: vec![Exchange {
+                method: "GET".into(),
+                url: format!("https://crates.example/api/v1/crates?q={q}").parse().unwrap(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: vec![],
+                response_body: Some(r#"{"crates":[{"name":"x"}]}"#.into()),
+                response_mime: "application/json".into(),
+                resource_type: Some("XHR".into()),
+            }],
+            inputs: vec![],
+        };
+        let mut old = build(&[search("alloy")], |ex| ex.url.path().contains("crates")).unwrap();
+        let q = old.steps.last_mut().unwrap().fields.iter_mut().find(|f| f.loc == Loc::Query("q".into())).unwrap();
+        q.class = crate::graph::Class::Input { name: "q".into(), secret: false, default: Some("alloy".into()) };
+        let mut healed = build(&[search("tauri")], |ex| ex.url.path().contains("crates")).unwrap();
+        assert!(carry_inputs(&old, &mut healed));
+        let f = healed.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Query("q".into())).unwrap();
+        assert!(matches!(&f.class, crate::graph::Class::Input { name, .. } if name == "q"));
+    }
 
     /// A chain: the page's Set-Cookie is the token the api derives, so the
     /// graph keeps both steps and the target's token field is Derived.

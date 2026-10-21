@@ -292,8 +292,10 @@ fn shape_matches(expected: &Value, got: &Value) -> bool {
             a.iter().all(|(ka, va)| b.get(ka).is_none_or(|vb| shape_matches(va, vb)))
                 && a.keys().filter(|k| b.contains_key(k.as_str())).count() * 2 >= a.len()
         }
+        // No results is an answer, not drift: a search for something that doesn't exist answers an empty list.
+        // Either side empty says nothing about the items' shape.
         (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(va, vb)| shape_matches(va, vb))
+            a.is_empty() || b.is_empty() || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(va, vb)| shape_matches(va, vb)))
         }
         _ => expected == got,
     }
@@ -417,6 +419,13 @@ mod tests {
     use super::*;
     use crate::graph::build;
     use std::cell::RefCell;
+
+    #[test]
+    fn no_results_is_an_answer() {
+        let recorded = serde_json::json!({ "crates": [{ "name": "string" }], "meta": { "total": "number" } });
+        assert!(shape_matches(&recorded, &serde_json::json!({ "crates": [], "meta": { "total": "number" } })));
+        assert!(!shape_matches(&recorded, &serde_json::json!({ "crates": [{ "name": "number" }] })));
+    }
 
     fn traces() -> Vec<crate::trace::Trace> {
         let page = Exchange {
