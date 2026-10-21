@@ -216,7 +216,9 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     })
     .map_err(|e| format!("the walk failed: {e:?}"))?;
     if !jar.cookies.is_empty() {
-        let _ = store::write_json(&store::home().join("jars").join(format!("{host}.json")), &jar.cookies);
+        // The jar holds the walk's session: its cookies and the tokens its calls carried in headers.
+        let held: std::collections::BTreeMap<&String, &String> = jar.cookies.iter().chain(jar.tokens.iter()).collect();
+        let _ = store::write_json(&store::home().join("jars").join(format!("{host}.json")), &held);
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let site = site_suffix(&host);

@@ -10,5 +10,5 @@ pub mod vault;
 pub use approval::{Action, ApprovalPolicy, UsdCents};
 pub use derive::{AgentKey, RootKey};
 pub use identity::{load_or_create, Address, Identity, IdentityError};
-pub use keystore::{KeyStore, KeychainStore, KeystoreError, MemoryStore};
+pub use keystore::{FileStore, KeyStore, KeychainStore, KeystoreError, MemoryStore};
 pub use vault::{Card, CardVault, KeychainVault, MemoryVault, VaultError};

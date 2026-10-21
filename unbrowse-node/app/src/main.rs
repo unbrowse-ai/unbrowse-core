@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
-use unbrowse_core::{load_or_create, KeyStore, KeychainStore};
+use unbrowse_core::{load_or_create, FileStore, KeyStore, KeychainStore};
 
 /// Dev builds keep their key under a separate Keychain item, so testing never touches a
 /// real identity.
@@ -53,9 +53,21 @@ pub struct Node {
 
 type St<'a> = &'a Arc<Node>;
 
-fn open_identity(store: &KeychainStore) -> Result<IdentityView, String> {
+fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
     let id = load_or_create(store).map_err(|e| e.to_string())?;
     Ok(IdentityView { address: id.address.to_checksum(), created: id.created })
+}
+
+/// Where the root key lives: the Keychain in a release build. A dev build's key is the devnet's test identity, kept
+/// in a file only this user can read: the Keychain asks for the login password again after every rebuild of a dev
+/// binary, and the first read moves the old Keychain item into the file so the identity stays the same.
+fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
+    let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
+    if DEV {
+        Ok(Box::new(FileStore::new(store::home().join("devnet").join("root.key"), Some(keychain))))
+    } else {
+        Ok(Box::new(keychain))
+    }
 }
 
 fn host_name() -> String {
@@ -435,15 +447,15 @@ fn agent_new(args: &[String]) -> i32 {
     };
     let num = |i: usize, d: f64| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
     let (cap, days, approval) = (num(1, 10.0), num(2, 30.0) as u64, num(3, 5.0));
-    let keys = match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+    let keys = match root_store() {
         Ok(k) => k,
         Err(e) => {
             eprintln!("{e}");
             return 1;
         }
     };
-    let _ = open_identity(&keys);
-    let (mut agent, setup) = match agents::create(&keys, name, cap, days, approval, store::load_settings().api_port) {
+    let _ = open_identity(keys.as_ref());
+    let (mut agent, setup) = match agents::create(keys.as_ref(), name, cap, days, approval, store::load_settings().api_port) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{e}");
@@ -453,7 +465,7 @@ fn agent_new(args: &[String]) -> i32 {
     let chain = chain::Chain::default();
     let authorised = tokio::runtime::Runtime::new().expect("runtime").block_on(async {
         chain.start().await?;
-        chain::authorize(&chain, &keys, agent.index, cap, agent.expires).await
+        chain::authorize(&chain, keys.as_ref(), agent.index, cap, agent.expires).await
     });
     match authorised {
         Ok(tx) => {
@@ -541,7 +553,7 @@ fn main() {
     }
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
-        let keys = match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+        let keys = match root_store() {
             Ok(k) => k,
             Err(e) => {
                 eprintln!("{e}");
@@ -557,7 +569,7 @@ fn main() {
             }
         };
         let node = Arc::new(Node {
-            keys: Box::new(keys),
+            keys,
             identity: std::sync::RwLock::new(None),
             info: NodeInfo { name: host_name(), version: env!("CARGO_PKG_VERSION").into(), api_port: port, dev: DEV },
             approvals: agents::Approvals::default(),
@@ -570,7 +582,7 @@ fn main() {
         // thread and nothing else holds for it.
         let n = node.clone();
         std::thread::spawn(move || {
-            let id = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string()).and_then(|k| open_identity(&k));
+            let id = root_store().and_then(|k| open_identity(k.as_ref()));
             *n.identity.write().unwrap() = Some(id);
             n.events.emit("identity", ());
         });

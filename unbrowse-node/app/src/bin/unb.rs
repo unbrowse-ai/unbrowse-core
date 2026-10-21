@@ -10,7 +10,7 @@
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
-use unbrowse_core::{KeychainStore, RootKey};
+use unbrowse_core::{FileStore, KeyStore, KeychainStore, RootKey};
 
 const KEYCHAIN_SERVICE: &str = if cfg!(debug_assertions) { "network.unbrowse.node.dev" } else { "network.unbrowse.node" };
 
@@ -68,7 +68,16 @@ fn main() -> ExitCode {
 /// Derive agent `index`'s token from the root key in the Keychain and hand it straight to `claude mcp add`, so the
 /// token never passes through a terminal, a clipboard or a chat. The agent must already exist and be live on the node.
 fn connect(base: &str, index: u32) -> ExitCode {
-    let root = match KeychainStore::new(KEYCHAIN_SERVICE, "root-key").map_err(|e| e.to_string()).and_then(|k| RootKey::load(&k).map_err(|e| e.to_string())) {
+    // The node's root key, where the node keeps it: the Keychain, or a dev build's 0600 file (see the node's root_store).
+    let store = |k: KeychainStore| -> Box<dyn KeyStore> {
+        if cfg!(debug_assertions) {
+            let home = std::env::var("HOME").unwrap_or_default();
+            Box::new(FileStore::new(std::path::Path::new(&home).join(".unbrowse/devnet/root.key"), Some(k)))
+        } else {
+            Box::new(k)
+        }
+    };
+    let root = match KeychainStore::new(KEYCHAIN_SERVICE, "root-key").map_err(|e| e.to_string()).and_then(|k| RootKey::load(store(k).as_ref()).map_err(|e| e.to_string())) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("couldn't read this node's root key from the Keychain ({e}). Open the Unbrowse app once first.");

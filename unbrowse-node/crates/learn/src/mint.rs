@@ -423,6 +423,8 @@ impl BrowserMint {
             settle_ms: 6_000,
             cdp_endpoint: self.cdp_endpoint.clone(),
             frames: self.frames.clone(),
+            // Learning wants the site's data calls, and many pages make them only when the reader asks for more.
+            browse: true,
         };
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,
