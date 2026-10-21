@@ -5,15 +5,22 @@
 # gets a fresh ad-hoc signature on every rebuild, so macOS asks again after each one and the node waits on the dialog.
 # Signed with one identity, every rebuild is the same app to the Keychain and "Always Allow" sticks.
 #
-# Make the identity once with scripts/dev-identity.sh. Signing never holds up a run: without the identity, or if
-# signing hasn't finished in five seconds (macOS asking to use the signing key), the binary runs as it was built.
+# The identity sits in its own keychain (scripts/dev-identity.sh makes it), unlocked here with the password that
+# script keeps, so signing never asks for yours. Signing never holds up a run: without the identity, or if signing
+# hasn't finished in five seconds, the binary runs as it was built.
 bin="$1"
 case "$(basename "$bin")" in
   unbrowse-node-app|unb) ;;
   *) exec "$@" ;;
 esac
-if security find-identity -p codesigning 2>/dev/null | grep -q '"Unbrowse Node Dev"'; then
-  codesign -f -s "Unbrowse Node Dev" "$bin" 2>/dev/null &
+kc="$HOME/Library/Keychains/unbrowse-dev.keychain-db"
+passfile="$HOME/.unbrowse/dev-keychain.pass"
+if [ -f "$kc" ] && [ -f "$passfile" ]; then
+  security unlock-keychain -p "$(cat "$passfile")" "$kc" 2>/dev/null
+  id=$(security find-identity -p codesigning "$kc" 2>/dev/null | awk '/"Unbrowse Node Dev"/ { print $2; exit }')
+fi
+if [ -n "$id" ]; then
+  codesign -f -s "$id" --keychain "$kc" "$bin" 2>/dev/null &
   pid=$!
   i=0
   while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
@@ -21,5 +28,7 @@ if security find-identity -p codesigning 2>/dev/null | grep -q '"Unbrowse Node D
     kill "$pid" 2>/dev/null
     echo "dev-sign: signing is waiting on macOS; running unsigned, so the Keychain may ask again" >&2
   fi
+else
+  echo "dev-sign: no dev identity (run scripts/dev-identity.sh); running unsigned" >&2
 fi
 exec "$@"
