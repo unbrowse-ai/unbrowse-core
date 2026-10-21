@@ -351,11 +351,13 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
         Some(origin) => Class::Derived { origin },
         None if value.len() < MIN_TRACEABLE => Class::Constant { value: value.into(), origin: None },
         None => {
-            // No source from one sighting: a cookie the earlier visit minted, or a value
-            // the second sighting settles.
+            // No source from one sighting: a cookie the earlier visit minted, an anti-forgery header the session
+            // carries (the mint keeps both in the jar), or a value the second sighting settles.
             let ex = &a.exchanges[i];
-            match slots(ex).into_iter().find(|s| s.value == value && matches!(s.loc, Loc::Cookie(_))).map(|s| s.loc) {
+            let session_header = |n: &str| n.contains("csrf") || n.contains("xsrf");
+            match slots(ex).into_iter().find(|s| s.value == value && matches!(s.loc, Loc::Cookie(_) | Loc::Header(_))).map(|s| s.loc) {
                 Some(Loc::Cookie(name)) => Class::Minted { name },
+                Some(Loc::Header(name)) if session_header(&name) => Class::Minted { name },
                 _ => Class::Unconfirmed { value: value.into() },
             }
         }
@@ -652,5 +654,24 @@ mod header_minted_tests {
         let field = target.fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
         assert_eq!(field.class, Class::Minted { name: "csrf-token".into() });
         assert!(!target.needs_browser, "a minted header does not send the step to a browser");
+    }
+
+    /// One sighting is enough for an anti-forgery header: it is the session's, not a value to confirm.
+    #[test]
+    fn one_sighting_of_a_csrf_header_is_minted() {
+        let api = Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/p/list".parse().unwrap(),
+            request_headers: vec![("csrf-token".into(), "tok_aaa_111111".into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: None,
+        };
+        let g = build(&[Trace { exchanges: vec![api], inputs: vec![] }], |e| e.url.path() == "/api/p/list").unwrap();
+        let field = g.steps[0].fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
+        assert_eq!(field.class, Class::Minted { name: "csrf-token".into() });
     }
 }
