@@ -2,7 +2,10 @@
 //! jar, the site's own page is walked again if the site has drifted, and every call is logged with its result.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+use unbrowse_learn::screencast::FrameSink;
 
 use serde::Serialize;
 use unbrowse_learn::RouteClient;
@@ -18,9 +21,18 @@ pub struct CallResult {
     pub error: Option<String>,
 }
 
+/// Numbers each call, so a window can pair a call's `end` with its `start` when many run at once.
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 /// A call as the window sees it: the light leaves the agent on `start` and the door answers on `end`.
 #[derive(Clone, Serialize)]
 pub struct CallEvent {
+    /// The same on a call's `start` and its `end`.
+    pub id: u64,
     pub phase: &'static str,
     pub route: String,
     pub site: String,
@@ -31,19 +43,52 @@ pub struct CallEvent {
     pub ms: Option<u64>,
     pub paid_unb: Option<f64>,
     pub at: u64,
+    /// When, in milliseconds: a burst's wall time is read from these.
+    pub at_ms: u64,
 }
 
 impl CallEvent {
     pub fn start(r: &store::Route, agent: &str, agent_index: Option<u32>) -> Self {
-        CallEvent { phase: "start", route: r.id.clone(), site: r.site.clone(), what: r.what.clone(), agent: agent.to_string(), agent_index, ok: None, ms: None, paid_unb: None, at: store::now() }
+        CallEvent {
+            id: CALLS.fetch_add(1, Ordering::Relaxed) + 1,
+            phase: "start",
+            route: r.id.clone(),
+            site: r.site.clone(),
+            what: r.what.clone(),
+            agent: agent.to_string(),
+            agent_index,
+            ok: None,
+            ms: None,
+            paid_unb: None,
+            at: store::now(),
+            at_ms: now_ms(),
+        }
     }
-    pub fn end(r: &store::Route, agent: &str, agent_index: Option<u32>, res: &CallResult, paid_unb: Option<f64>) -> Self {
-        CallEvent { phase: "end", ok: Some(res.ok), ms: Some(res.ms), paid_unb, ..Self::start(r, agent, agent_index) }
+
+    /// The same call answered.
+    pub fn end(&self, res: &CallResult, paid_unb: Option<f64>) -> Self {
+        CallEvent { phase: "end", ok: Some(res.ok), ms: Some(res.ms), paid_unb, at: store::now(), at_ms: now_ms(), ..self.clone() }
+    }
+
+    /// The same call, failed before the site answered (no such route, a missing input, the node's own error).
+    pub fn failed(&self) -> Self {
+        let ms = now_ms().saturating_sub(self.at_ms);
+        CallEvent { phase: "end", ok: Some(false), ms: Some(ms), paid_unb: None, at: store::now(), at_ms: now_ms(), ..self.clone() }
     }
 }
 
+/// `call`, with a heal's re-walk (if the site has drifted) showing its pictures to `frames`.
+pub fn call_watched(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Option<FrameSink>) -> Result<CallResult, String> {
+    call_with(id, inputs, who, frames)
+}
+
 /// Calls route `id` with `inputs` for `who`. Blocking.
+#[cfg(test)]
 pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<CallResult, String> {
+    call_with(id, inputs, who, None)
+}
+
+fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Option<FrameSink>) -> Result<CallResult, String> {
     let mut route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(inputs.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -56,6 +101,9 @@ pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<Cal
         .with_session_store(store::home().join("jars"))
         .with_browser("in-process")
         .with_root(&route.root, &target.0, &target.1);
+    if let Some(sink) = frames {
+        client = client.with_frames(sink);
+    }
     let t0 = Instant::now();
     let answer = client.call(&values);
     let ms = t0.elapsed().as_millis() as u64;
@@ -106,5 +154,36 @@ fn trim(v: serde_json::Value) -> serde_json::Value {
         serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(trim).collect()),
         serde_json::Value::Object(m) => serde_json::Value::Object(m.into_iter().map(|(k, v)| (k, trim(v))).collect()),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route() -> store::Route {
+        serde_json::from_value(serde_json::json!({
+            "id": "r1", "site": "crates.io", "what": "search crates", "method": "GET", "path": "/api/v1/crates?q={q}",
+            "root": "https://crates.io/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+        }))
+        .expect("a route")
+    }
+
+    /// Calls running at once each carry their own id, the same on `start` and `end`: a window pairs them by it.
+    #[test]
+    fn a_call_ends_under_the_id_it_started_with() {
+        let r = route();
+        let a = CallEvent::start(&r, "Claude", Some(0));
+        let b = CallEvent::start(&r, "Claude", Some(0));
+        assert_ne!(a.id, b.id);
+        let res = CallResult { ok: true, ms: 412, data: None, error: None };
+        let end = b.end(&res, None);
+        assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
+        assert!(end.at_ms >= b.at_ms);
+        let failed = a.failed();
+        assert_eq!((failed.id, failed.ok), (a.id, Some(false)));
+        let text = serde_json::to_string(&end).unwrap();
+        assert!(text.contains(r#""id":"#) && text.contains(r#""at_ms":"#));
     }
 }

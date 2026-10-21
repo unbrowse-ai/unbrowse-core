@@ -1,6 +1,7 @@
 mod agents;
 mod api;
 mod chain;
+mod frames;
 mod learn;
 mod run;
 mod store;
@@ -181,11 +182,15 @@ fn delete_route(id: String) -> Result<(), String> {
 
 async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
-    let _ = node.events.emit("call", run::CallEvent::start(&route, "You", None));
-    let r = tokio::task::spawn_blocking(move || run::call(&id, &inputs, "You")).await.map_err(|e| e.to_string())?;
-    if let Ok(res) = &r {
-        let _ = node.events.emit("call", run::CallEvent::end(&route, "You", None, res, None));
-    }
+    let started = run::CallEvent::start(&route, "You", None);
+    node.events.emit("call", &started);
+    let frames = api::heal_frames(node, &id);
+    let r = tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, "You", Some(frames))).await.map_err(|e| e.to_string());
+    let r = r.and_then(|r| r);
+    node.events.emit("call", match &r {
+        Ok(res) => started.end(res, None),
+        Err(_) => started.failed(),
+    });
     let _ = node.events.emit("activity", ());
     r
 }

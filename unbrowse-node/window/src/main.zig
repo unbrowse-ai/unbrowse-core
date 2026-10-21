@@ -63,6 +63,12 @@ pub fn main(init: std.process.Init) !void {
         .title_bar = .hidden,
         .content = .{ .view = .init(&state, shell.view) },
     });
+    // `--screen=live` opens on that screen (for measuring a screen at rest).
+    for (try init.minimal.args.toSlice(init.arena.allocator())) |arg| {
+        if (std.mem.startsWith(u8, arg, "--screen=")) {
+            if (std.meta.stringToEnum(@import("app.zig").Screen, arg["--screen=".len..])) |s| state.go(s);
+        }
+    }
     try state.store.listen();
     state.refresh();
     try app.run();

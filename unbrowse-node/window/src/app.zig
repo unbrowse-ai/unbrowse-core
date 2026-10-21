@@ -9,10 +9,12 @@ const kit = nanoui.kit;
 const types = @import("types.zig");
 const store_mod = @import("store.zig");
 const live = @import("live.zig");
+const burst_mod = @import("burst.zig");
+const picture_mod = @import("picture.zig");
 const Res = types.Res;
 
-pub const Screen = enum { node, routes, wallet, vault, access, activity, board, settings };
-pub const screen_labels = [_][]const u8{ "Node", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
+pub const Screen = enum { node, live, routes, wallet, vault, access, activity, board, settings };
+pub const screen_labels = [_][]const u8{ "Node", "Live", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session };
 pub const Move = enum { faucet, deposit, withdraw, pledge, unpledge };
@@ -29,8 +31,16 @@ pub const App = struct {
     screen: Screen = .node,
     /// Wall-clock seconds, read at the top of each frame.
     now: f64 = 0,
+    /// The same in milliseconds, for the Live screen's lanes.
+    now_ms: f64 = 0,
     eye: live.Eye,
     calls: live.Calls = .{},
+    /// The calls running at once, for the Live screen.
+    burst: burst_mod.Burst = .{},
+    /// The latest picture of the browser's walk.
+    picture: picture_mod.Picture,
+    /// Something started while the Live screen was closed: its sidebar item says so.
+    live_news: bool = false,
     toaster: kit.Toaster,
 
     approval_open: bool = false,
@@ -64,6 +74,7 @@ pub const App = struct {
             .io = io,
             .store = .{ .gpa = gpa, .net = net },
             .eye = .{ .gpa = gpa },
+            .picture = .{ .gpa = gpa },
             .toaster = .{ .gpa = gpa },
         };
         a.store.hooks = .{ .ctx = a, .redraw = redraw, .event = onEvent, .done = onDone, .opened = onOpened };
@@ -73,6 +84,7 @@ pub const App = struct {
         a.forgetSecrets();
         a.clearRun();
         a.eye.deinit();
+        a.picture.deinit();
         a.toaster.deinit();
         a.store.deinit();
         for (&a.fields) |*f| std.crypto.secureZero(u8, &f.buf);
@@ -85,6 +97,7 @@ pub const App = struct {
     fn wants(s: Screen) []const Res {
         return switch (s) {
             .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list },
+            .live => &.{.routes},
             .routes => &.{ .routes, .routes_on_chain, .agents_list },
             .activity => &.{.activity},
             .access => &.{.agents_list},
@@ -106,6 +119,16 @@ pub const App = struct {
         a.screen = s;
         a.err.len = 0;
         for (wants(s)) |r| a.store.fetch(r);
+        if (s == .live) {
+            a.live_news = false;
+            a.fetchPicture();
+        }
+    }
+
+    /// The browser's newest picture, fetched while the Live screen is open.
+    pub fn fetchPicture(a: *App) void {
+        if (a.screen != .live) return;
+        a.picture.fetch(a.store.net, .{ .ctx = a, .f = redraw });
     }
 
     // ---- dialogs ----
@@ -203,8 +226,14 @@ pub const App = struct {
             a.ask();
         } else if (is(name, "call")) {
             a.calls.apply(scratch, data);
+            a.burst.apply(scratch, data);
+            if (a.screen != .live and std.mem.indexOf(u8, data, "\"phase\":\"start\"") != null) a.live_news = true;
         } else if (is(name, "eye")) {
             a.eye.apply(scratch, data);
+            if (a.screen != .live and std.mem.indexOf(u8, data, "\"kind\":\"started\"") != null) a.live_news = true;
+        } else if (is(name, "frame")) {
+            a.picture.note(scratch, data);
+            a.fetchPicture();
         } else if (is(name, "identity") or is(name, "chain")) {
             for ([_]Res{ .identity, .chain_status, .wallet, .agents_spend, .routes_on_chain }) |r| a.store.fetch(r);
         }
