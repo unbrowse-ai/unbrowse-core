@@ -1,6 +1,6 @@
 // Uni and the U mark, painted with the film's own brush code (seedance-studio/projects/unbrowse-mg) and keyed off
 // its paper, so the watercolour, the ink and the soft shadow sit on the app's paper the way they sit in the film.
-import mark from "../art/mark.png";
+import mark from "../art/mark.svg";
 import neutral from "../art/uni-neutral.png";
 import happy from "../art/uni-happy.png";
 import sleepy from "../art/uni-sleepy.png";

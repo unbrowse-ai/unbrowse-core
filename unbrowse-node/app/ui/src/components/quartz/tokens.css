@@ -408,10 +408,12 @@
 :where([data-theme="dark"], .dark) .quartz:not([data-theme="light"]) [data-surface="paper"] [data-surface="inverse"],
 .quartz[data-theme="dark"] [data-surface="paper"] [data-surface="inverse"], .quartz [data-surface="ink"] [data-surface="paper"] [data-surface="inverse"] {
   color-scheme: dark;
-  --ink-c: 98.9% 0.011 85;
-  --paper-c: 28.5% 0.078 274;
-  --grey-c: 32.5% 0.078 274;
-  --canvas-c: 26.3% 0.078 272;
+  --ink-c: 98.9% 0.011 85; /* the film's cream, as text on its night */
+  --paper-c: 27.6% 0.078 274; /* the film's night, #1F2550: the sheet */
+  --grey-c: 31.5% 0.080 274; /* a lit window's step up: wells and panel frames */
+  --canvas-c: 22.5% 0.072 272; /* the night sky behind the city: the frame */
+  --hue-3-mark: oklch(73% 0.139 266); /* Uni's light blue, #7FA4FF, on the night */
+  --hue-1-mark: oklch(83.4% 0.130 206); /* Uni's eyes, #3FE0F2 */
   --hue-1-wash: oklch(31% 0.060 195);
   --hue-2-wash: oklch(31% 0.050 320);
   --hue-3-wash: oklch(31% 0.080 250);
