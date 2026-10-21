@@ -1,25 +1,22 @@
 [package]
 name = "unbrowse-node-app"
-description = "The Unbrowse desktop app: a thin window over the node's core"
+description = "The Unbrowse node: routes, keys, the chain and the agent API, run headless; the native window watches it"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
 
 [[bin]]
-name = "unbrowse-node-app"
+name = "unbrowse-node"
 path = "src/main.rs"
 
 [[bin]]
 name = "unb"
 path = "src/bin/unb.rs"
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = [] }
+futures-util = { version = "0.3", default-features = false }
 unbrowse-core = { path = "../crates/core" }
 unbrowse-learn = { path = "../crates/learn" }
 axum = "0.8"
