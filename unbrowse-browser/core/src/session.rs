@@ -114,7 +114,22 @@ pub struct MintOptions {
     /// owns no browser at all, and the session is the one the human already
     /// has open.
     pub cdp_endpoint: Option<String>,
+    /// Browse a little while the page settles: scroll to the end and press a visible "more" or "next" control a
+    /// few times. A page that arrives server-rendered calls its own data API only when the reader asks for more,
+    /// so a walk that only waits never sees that call.
+    pub browse: bool,
 }
+
+/// One nudge of the reader: scroll to the end, and press the first visible control whose words ask for more.
+/// Nothing here knows a site; it reads the words pages use.
+const NUDGE: &str = r#"(() => {
+  window.scrollTo(0, document.documentElement.scrollHeight);
+  const words = /^(show|load|view|see)\s+more\b|^more\s+results\b|^next(\s+page)?\b|^›$|^»$/i;
+  const el = [...document.querySelectorAll('button, a[role=button], [role=button], a[rel=next]')]
+    .find(e => e.offsetParent && words.test((e.innerText || e.getAttribute('aria-label') || '').trim()));
+  if (el) { el.scrollIntoView({block: 'center'}); el.click(); return 'pressed: ' + (el.innerText || '').trim().slice(0, 40); }
+  return 'scrolled';
+})()"#;
 
 /// Mint a session: walk one URL in a real browser and hand back everything the
 /// walk issued — cookies and widget tokens — for plain HTTP to carry.
@@ -308,14 +323,31 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     }
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
-    let deadline = tokio::time::Instant::now()
+    // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
+    // its cookies, bound to them, and often handed to the page where no response shows them on their own.
+    let mut header_tokens: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
+    // Browsing: a nudge every 1.5 s, up to four, each giving the page time to answer before the walk ends.
+    let nudge_every = std::time::Duration::from_millis(1_500);
+    let mut next_nudge = tokio::time::Instant::now() + nudge_every;
+    let mut nudges = 0;
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             break;
         }
-        match tokio::time::timeout(deadline - now, events.recv()).await {
+        if opts.browse && nudges < 4 && now >= next_nudge {
+            let _ = client
+                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": NUDGE, "returnByValue": true })), Some(&session_id))
+                .await;
+            nudges += 1;
+            next_nudge = now + nudge_every;
+            deadline = deadline.max(now + std::time::Duration::from_millis(2_500));
+            continue;
+        }
+        let wait_until = if opts.browse && nudges < 4 { deadline.min(next_nudge) } else { deadline };
+        match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Ok(msg)) => {
                 if let Some(log) = log.as_mut() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
@@ -356,6 +388,14 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            for (k, v) in &headers {
+                                let name = k.to_ascii_lowercase();
+                                if name.contains("csrf") || name.contains("xsrf") {
+                                    if let Some(v) = v.as_str() {
+                                        header_tokens.insert(name, v.to_string());
+                                    }
+                                }
+                            }
                             log.write(serde_json::json!({
                                 "type": "request",
                                 "t": now_secs(),
@@ -370,7 +410,9 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
                     }
                 }
             }
-            Ok(Err(_)) | Err(_) => break,
+            Ok(Err(_)) => break,
+            // The wait ran out: the walk's end, or the next nudge's turn.
+            Err(_) => continue,
         }
     }
 
@@ -388,6 +430,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         .await
         .map_err(|e| format!("cookies: {e}"))?;
     let mut session = MintedSession::default();
+    session.tokens.extend(header_tokens);
     if let Some(list) = cookies.pointer("/cookies").and_then(|v| v.as_array()) {
         for c in list {
             if let (Some(n), Some(v)) = (
@@ -444,7 +487,15 @@ async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str,
         .unwrap_or_default()
 }
 
+/// How much of a body the walk keeps. A server-rendered page carries the state its scripts are handed (and the
+/// tokens its calls send back, such as a CSRF token) after its markup, megabytes in: cut short, those values have no
+/// traceable source. Other bodies are data or assets and stay smaller.
+const PAGE_BODY_CAP: usize = 4_000_000;
+const BODY_CAP: usize = 1_000_000;
+
 fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
+    let page = resp.get("mimeType").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with("text/html"));
+    let cap = if page { PAGE_BODY_CAP } else { BODY_CAP };
     serde_json::json!({
         "type": "response",
         "t": now_secs(),
@@ -453,7 +504,7 @@ fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serd
         "status": resp.get("status").cloned().unwrap_or_default(),
         "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
         "headers": resp.get("headers").cloned().unwrap_or_default(),
-        "body": body.chars().take(200_000).collect::<String>(),
+        "body": body.chars().take(cap).collect::<String>(),
     })
 }
 
