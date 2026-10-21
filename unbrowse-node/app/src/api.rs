@@ -45,6 +45,9 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or((StatusCode::UNAUTHORIZED, "send your agent token as a Bearer token".into()))?;
+    if !node.unlocked() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY.into()));
+    }
     agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, "unknown, revoked or expired agent key".into()))
 }
 
@@ -281,6 +284,9 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
             let r = match name {
                 "unbrowse_search" => Ok(do_search(&s("query"))),
                 "unbrowse_learn" => do_learn(&node, &a, s("url"), s("goal")).await,
+                "unbrowse_call" if s("route_id").is_empty() => {
+                    return err(-32602, "unbrowse_call needs route_id: the id unbrowse_search or unbrowse_learn returned".into())
+                }
                 "unbrowse_call" => {
                     let inputs: HashMap<String, String> = args
                         .get("inputs")
