@@ -3,7 +3,11 @@
 //! call, with every value traced to its source and the caller's values as inputs.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::Serialize;
 use sha3::{Digest, Keccak256};
@@ -48,6 +52,115 @@ pub struct WalkView {
     pub candidates: Vec<Candidate>,
 }
 
+/// What the node's browser sees while an agent's learn runs, as it happens, for the owner's window. Methods, hosts,
+/// paths, statuses and sizes only: never a header, a cookie or a body.
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Eye {
+    Started { walk: String, url: String, goal: String, agent: String },
+    Seen { walk: String, n: usize, method: String, host: String, path: String, status: u16, bytes: usize, sort: &'static str },
+    Scored { walk: String, exchanges: usize, candidates: Vec<Scored> },
+    Picked { walk: String, index: usize, method: String, host: String, path: String, by: &'static str, reasons: Vec<String> },
+    Saved { walk: String, route: String, what: String, site: String, steps: usize, inputs: Vec<String> },
+    Failed { walk: String, error: String },
+}
+
+#[derive(Clone, Serialize)]
+pub struct Scored {
+    pub index: usize,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub score: f64,
+    pub noise: bool,
+}
+
+/// Where the eye's events go. The API hands in the window's emitter; tests hand in nothing.
+pub type Sink<'a> = &'a (dyn Fn(Eye) + Sync);
+
+#[cfg(test)]
+pub fn no_eye(_: Eye) {}
+
+/// A path without its query: the eye shows where a call went, not the values it carried.
+fn bare(path: &str) -> String {
+    path.split('?').next().unwrap_or_default().to_string()
+}
+
+/// What kind of thing a response is, by its host and type: the window colours the stream with it.
+fn sort_of(host: &str, path: &str, mime: &str) -> &'static str {
+    let p = path.to_lowercase();
+    if is_gatekeeper(host) {
+        "gate"
+    } else if NOISE.iter().any(|n| p.contains(n) || host.contains(n)) {
+        "noise"
+    } else if mime.contains("json") {
+        "data"
+    } else if mime.contains("html") {
+        "page"
+    } else {
+        "asset"
+    }
+}
+
+/// Follows the walk's capture log while the browser is still walking, and reports each response as it lands.
+/// The log is the engine's own JSON lines; this reads only the fields the window may see.
+fn follow(path: &Path, walk: &str, done: &AtomicBool, eye: Sink) {
+    let mut methods: HashMap<String, String> = HashMap::new();
+    let mut pos = 0u64;
+    let mut n = 0usize;
+    let mut last = false;
+    loop {
+        if let Ok(mut f) = std::fs::File::open(path) {
+            if f.seek(SeekFrom::Start(pos)).is_ok() {
+                let mut r = BufReader::new(f);
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 0 {
+                    if !line.ends_with('\n') {
+                        break; // half-written; read it whole next pass
+                    }
+                    pos += line.len() as u64;
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                        match v.get("type").and_then(|t| t.as_str()) {
+                            Some("request") => {
+                                methods.insert(s("requestId"), s("method"));
+                            }
+                            Some("response") => {
+                                // The browser's own internals (chrome://, data:) are not the site.
+                                if let Some(u) = url::Url::parse(&s("url")).ok().filter(|u| matches!(u.scheme(), "http" | "https")) {
+                                    n += 1;
+                                    let host = u.host_str().unwrap_or_default().to_string();
+                                    let mime = s("mimeType");
+                                    eye(Eye::Seen {
+                                        walk: walk.to_string(),
+                                        n,
+                                        method: methods.get(&s("requestId")).cloned().unwrap_or_else(|| "GET".into()),
+                                        sort: sort_of(&host, u.path(), &mime),
+                                        host,
+                                        path: u.path().to_string(),
+                                        status: v.get("status").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
+                                        bytes: v.get("body").and_then(|b| b.as_str()).map(|b| b.len()).unwrap_or(0),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    line.clear();
+                }
+            }
+        }
+        if last {
+            return;
+        }
+        if done.load(Ordering::Relaxed) {
+            last = true; // one more pass for what landed as the walk ended
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
 fn walk_id(url: &str) -> String {
     let h = Keccak256::digest(format!("{url}{}", store::now()).as_bytes());
     hex::encode(&h[..6])
@@ -55,7 +168,13 @@ fn walk_id(url: &str) -> String {
 
 /// Walks `url` in the node's own browser (a persistent profile per site, so a check passed once stays passed)
 /// and returns the site's calls it saw. Blocking: run it off the UI thread.
+#[cfg(test)]
 pub fn walk(walks: &Walks, url: &str) -> Result<WalkView, String> {
+    walk_as(walks, url, &walk_id(url), "You", &no_eye)
+}
+
+/// The walk, for `who`, reporting what the browser sees to `eye` as it goes.
+pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result<WalkView, String> {
     let parsed: url::Url = url.trim().parse().map_err(|e| format!("not a URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("only http and https pages can be walked".into());
@@ -65,7 +184,7 @@ pub fn walk(walks: &Walks, url: &str) -> Result<WalkView, String> {
     if excluded.iter().any(|e| host == *e || host.ends_with(&format!(".{e}"))) {
         return Err(format!("{host} is excluded from mapping in Settings"));
     }
-    let id = walk_id(url);
+    let id = id.to_string();
     let capture_dir = std::env::temp_dir().join("unbrowse-node-walks");
     let _ = std::fs::create_dir_all(&capture_dir);
     let session = format!("learn_{id}");
@@ -78,7 +197,15 @@ pub fn walk(walks: &Walks, url: &str) -> Result<WalkView, String> {
         user_agent: None,
         cdp_endpoint: std::env::var("UNBROWSE_CDP").ok(),
     };
-    let jar = mint.mint(&parsed).map_err(|e| format!("the walk failed: {e:?}"))?;
+    let log = capture_dir.join(format!("{session}.jsonl"));
+    let done = AtomicBool::new(false);
+    let jar = std::thread::scope(|scope| {
+        scope.spawn(|| follow(&log, &id, &done, eye));
+        let jar = mint.mint(&parsed);
+        done.store(true, Ordering::Relaxed);
+        jar
+    })
+    .map_err(|e| format!("the walk failed: {e:?}"))?;
     if !jar.cookies.is_empty() {
         let _ = store::write_json(&store::home().join("jars").join(format!("{host}.json")), &jar.cookies);
     }
@@ -87,7 +214,7 @@ pub fn walk(walks: &Walks, url: &str) -> Result<WalkView, String> {
     let view = view_of(&id, url, &site, &trace, jar.cookies.len());
     store::log_activity(&Activity {
         at: store::now(),
-        who: "You".into(),
+        who: who.to_string(),
         site: host,
         what: format!("Walked {url}"),
         kind: "learn".into(),
@@ -97,7 +224,7 @@ pub fn walk(walks: &Walks, url: &str) -> Result<WalkView, String> {
         tx: None,
         note: Some(format!("{} of the site's calls seen", view.candidates.len())),
     });
-    walks.0.lock().unwrap().insert(id, Walk { url: url.to_string(), trace });
+    walks.0.lock().unwrap().insert(id.clone(), Walk { url: url.to_string(), trace });
     Ok(view)
 }
 
@@ -170,7 +297,12 @@ pub fn walk_inputs(url: &str, extra: &[(String, String)]) -> Vec<Input> {
 }
 
 /// Keeps candidate `index` of a walk as a route named `what`.
+#[cfg(test)]
 pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)]) -> Result<Route, String> {
+    keep_as(walks, walk, index, what, extra, "You")
+}
+
+fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str) -> Result<Route, String> {
     let guard = walks.0.lock().unwrap();
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
     let target = w.trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
@@ -187,7 +319,7 @@ pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(Strin
     store::save_route(&route)?;
     store::log_activity(&Activity {
         at: store::now(),
-        who: "You".into(),
+        who: who.to_string(),
         site: route.site.clone(),
         what: format!("Learned {}", route.what),
         kind: "learn".into(),
@@ -216,35 +348,51 @@ fn words(s: &str) -> Vec<String> {
 
 /// The rule (FR-27b: answer by rule first where a rule is exact, a model otherwise): score each candidate by how
 /// much of the goal it carries, in its path, its answer's keys and its answer's text, how much data it answers
-/// with, and whether it is the site's own call; noise never wins.
-fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]) -> Option<usize> {
+/// with, and whether it is the site's own call; noise never wins. Every candidate, best first, with the reasons.
+fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]) -> Vec<(f64, usize, bool, Vec<String>)> {
     let goal_words = words(goal);
-    let mut best: Option<(f64, usize)> = None;
+    let mut out = Vec::new();
     for c in &view.candidates {
         let e = &trace.exchanges[c.index];
         let path = c.path.to_lowercase();
         if NOISE.iter().any(|n| path.contains(n) || c.host.contains(n)) {
+            out.push((0.0, c.index, true, vec!["telemetry or a session ping, never the data".to_string()]));
             continue;
         }
         let body = e.response_body.as_deref().unwrap_or_default().to_lowercase();
         let keys = c.keys.join(" ").to_lowercase();
         let mut score = 0.0;
+        let mut reasons = Vec::new();
+        let (mut in_path, mut in_keys, mut in_body) = (Vec::new(), Vec::new(), 0);
         for w in &goal_words {
             if path.contains(w.as_str()) {
                 score += 3.0;
+                in_path.push(w.clone());
             }
             if keys.contains(w.as_str()) {
                 score += 2.0;
+                in_keys.push(w.clone());
             }
             if body.contains(w.as_str()) {
                 score += 1.0;
+                in_body += 1;
             }
+        }
+        if !in_path.is_empty() {
+            reasons.push(format!("its path says {}", in_path.join(", ")));
+        }
+        if !in_keys.is_empty() {
+            reasons.push(format!("its answer has {}", in_keys.join(", ")));
+        }
+        if in_body > 0 && in_path.is_empty() && in_keys.is_empty() {
+            reasons.push(format!("its answer mentions {in_body} of the goal's words"));
         }
         // The value the owner asked the page for shows up in the call that answers it.
         for v in query_values {
             let v = v.to_lowercase();
             if e.url.as_str().to_lowercase().contains(&v) || e.request_body.as_deref().unwrap_or_default().to_lowercase().contains(&v) {
                 score += 6.0;
+                reasons.push(format!("it sends the page's \"{v}\""));
             }
         }
         if !c.page {
@@ -254,11 +402,11 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             score += 1.0;
         }
         score += (c.bytes as f64 / 1024.0).ln_1p();
-        if best.is_none_or(|(b, _)| score > b) {
-            best = Some((score, c.index));
-        }
+        reasons.push(format!("{} of data", if c.bytes >= 1024 { format!("{} KB", c.bytes / 1024) } else { format!("{} bytes", c.bytes) }));
+        out.push((score, c.index, false, reasons));
     }
-    best.map(|(_, i)| i)
+    out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out
 }
 
 /// The decision model's pick (TypeSafe System One), when a key is configured and it is confident.
@@ -290,17 +438,61 @@ fn model_pick(trace: &Trace, view: &WalkView, goal: &str) -> Option<usize> {
 }
 
 /// What an agent asks for: walk `url`, find the call that answers `goal`, keep it as a route. No one picks by hand.
+#[cfg(test)]
 pub fn learn_goal(walks: &Walks, url: &str, goal: &str) -> Result<(Route, &'static str), String> {
-    let view = walk(walks, url)?;
+    learn_goal_as(walks, url, goal, "You", &no_eye)
+}
+
+/// The same, for agent `who`, with the walk reported to `eye` as it happens.
+pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink) -> Result<(Route, &'static str), String> {
+    let id = walk_id(url);
+    eye(Eye::Started { walk: id.clone(), url: url.to_string(), goal: goal.to_string(), agent: who.to_string() });
+    let r = pick_and_keep(walks, url, goal, who, &id, eye);
+    if let Err(e) = &r {
+        eye(Eye::Failed { walk: id, error: e.clone() });
+    }
+    r
+}
+
+fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink) -> Result<(Route, &'static str), String> {
+    let view = walk_as(walks, url, id, who, eye)?;
     let guard = walks.0.lock().unwrap();
     let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
     let query_values: Vec<String> = walk_inputs(url, &[]).into_iter().map(|i| i.value).collect();
-    let (index, by) = match model_pick(trace, &view, goal) {
-        Some(i) => (i, "the decision model"),
-        None => (rule_pick(trace, &view, goal, &query_values).ok_or("the page made no call that answers with data")?, "the rule"),
+    let scores = rule_scores(trace, &view, goal, &query_values);
+    let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
+    eye(Eye::Scored {
+        walk: id.to_string(),
+        exchanges: view.exchanges,
+        candidates: scores
+            .iter()
+            .take(12)
+            .filter_map(|(score, i, noise, _)| {
+                let c = at(*i)?;
+                Some(Scored { index: *i, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), score: (score * 10.0).round() / 10.0, noise: *noise })
+            })
+            .collect(),
+    });
+    let (index, by, reasons) = match model_pick(trace, &view, goal) {
+        Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
+        None => {
+            let (_, i, _, reasons) = scores.into_iter().find(|s| !s.2).ok_or("the page made no call that answers with data")?;
+            (i, "the rule", reasons)
+        }
     };
     drop(guard);
-    let route = keep(walks, &view.walk, index, goal, &[])?;
+    if let Some(c) = at(index) {
+        eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
+    }
+    let route = keep_as(walks, &view.walk, index, goal, &[], who)?;
+    eye(Eye::Saved {
+        walk: id.to_string(),
+        route: route.id.clone(),
+        what: route.what.clone(),
+        site: route.site.clone(),
+        steps: route.steps,
+        inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
+    });
     Ok((route, by))
 }
 
@@ -317,4 +509,35 @@ pub fn search(query: &str) -> Vec<Route> {
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0));
     scored.into_iter().map(|(_, r)| r).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_eye_sees_paths_and_statuses_never_headers_or_bodies() {
+        let dir = std::env::temp_dir().join(format!("eye-test-{}", store::now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("w.jsonl");
+        std::fs::write(
+            &log,
+            concat!(
+                r#"{"type":"request","requestId":"1","method":"POST","url":"https://a.example/api/search?q=secret","headers":{"Cookie":"sid=hunter2"},"postData":"{}"}"#, "\n",
+                r#"{"type":"response","requestId":"1","url":"https://a.example/api/search?q=secret","status":200,"mimeType":"application/json","headers":{"Set-Cookie":"sid=hunter2"},"body":"{\"hits\":[]}"}"#, "\n",
+                r#"{"type":"response","requestId":"2","url":"https://a.example/collect","status":204,"mimeType":"application/json","headers":{},"body":""}"#, "\n",
+                r#"{"type":"response","requestId":"4","url":"chrome://theme/colors.css","status":200,"mimeType":"text/css","headers":{},"body":""}"#, "\n",
+                r#"{"type":"response","requestId":"3","url":"https://cdn.example/half"#,
+            ),
+        )
+        .unwrap();
+        let seen = Mutex::new(Vec::new());
+        let eye = |e: Eye| seen.lock().unwrap().push(e);
+        follow(&log, "w", &AtomicBool::new(true), &eye);
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 2, "the browser's internals are skipped and the half-written line waits");
+        let text = serde_json::to_string(&seen).unwrap();
+        assert!(!text.contains("hunter2") && !text.contains("secret") && !text.contains("hits"));
+        assert!(text.contains(r#""method":"POST""#) && text.contains(r#""sort":"data""#) && text.contains(r#""sort":"noise""#));
+    }
 }

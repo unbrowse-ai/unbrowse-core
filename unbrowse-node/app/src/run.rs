@@ -18,6 +18,30 @@ pub struct CallResult {
     pub error: Option<String>,
 }
 
+/// A call as the window sees it: the light leaves the agent on `start` and the door answers on `end`.
+#[derive(Clone, Serialize)]
+pub struct CallEvent {
+    pub phase: &'static str,
+    pub route: String,
+    pub site: String,
+    pub what: String,
+    pub agent: String,
+    pub agent_index: Option<u32>,
+    pub ok: Option<bool>,
+    pub ms: Option<u64>,
+    pub paid_unb: Option<f64>,
+    pub at: u64,
+}
+
+impl CallEvent {
+    pub fn start(r: &store::Route, agent: &str, agent_index: Option<u32>) -> Self {
+        CallEvent { phase: "start", route: r.id.clone(), site: r.site.clone(), what: r.what.clone(), agent: agent.to_string(), agent_index, ok: None, ms: None, paid_unb: None, at: store::now() }
+    }
+    pub fn end(r: &store::Route, agent: &str, agent_index: Option<u32>, res: &CallResult, paid_unb: Option<f64>) -> Self {
+        CallEvent { phase: "end", ok: Some(res.ok), ms: Some(res.ms), paid_unb, ..Self::start(r, agent, agent_index) }
+    }
+}
+
 /// Calls route `id` with `inputs` for `who`. Blocking.
 pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<CallResult, String> {
     let mut route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;

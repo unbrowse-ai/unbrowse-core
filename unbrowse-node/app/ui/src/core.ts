@@ -9,6 +9,8 @@ export const inApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in w
 
 export const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
 export const on = (event: string, fn: () => void) => listen(event, fn);
+/** A core event with its payload: what an agent's walk saw, a call leaving and answering. */
+export const onPayload = <T>(event: string, fn: (payload: T) => void) => listen<T>(event, (e) => fn(e.payload));
 
 export type Identity = { address: string; created: boolean };
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean };
@@ -93,3 +95,28 @@ export type Wallet = {
   earned: { entries: number; holding: number; lines: number; by_day: [number, number][] };
 };
 export type BoardRow = { contributor: string; entries: number; lines: number; earned: number; sites: number };
+
+/** What the node's browser sees while an agent's learn runs: paths, statuses and sizes, never headers or bodies. */
+export type Sort = "page" | "data" | "asset" | "gate" | "noise";
+export type Scored = { index: number; method: string; host: string; path: string; score: number; noise: boolean };
+export type Eye =
+  | { kind: "started"; walk: string; url: string; goal: string; agent: string }
+  | { kind: "seen"; walk: string; n: number; method: string; host: string; path: string; status: number; bytes: number; sort: Sort }
+  | { kind: "scored"; walk: string; exchanges: number; candidates: Scored[] }
+  | { kind: "picked"; walk: string; index: number; method: string; host: string; path: string; by: string; reasons: string[] }
+  | { kind: "saved"; walk: string; route: string; what: string; site: string; steps: number; inputs: string[] }
+  | { kind: "failed"; walk: string; error: string };
+
+/** A call: the light leaves the agent on start, the door answers on end. */
+export type CallEvent = {
+  phase: "start" | "end";
+  route: string;
+  site: string;
+  what: string;
+  agent: string;
+  agent_index: number | null;
+  ok: boolean | null;
+  ms: number | null;
+  paid_unb: number | null;
+  at: number;
+};

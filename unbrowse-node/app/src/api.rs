@@ -54,6 +54,14 @@ fn route_json(r: &store::Route) -> Value {
             "inputs": r.inputs.iter().map(|i| json!({ "name": i.name, "default": i.default, "secret": i.secret })).collect::<Vec<_>>() })
 }
 
+/// Tells the window something happened. A dev build also writes it to the log, so a run can be checked headless.
+fn tell<T: serde::Serialize + Clone>(app: &tauri::AppHandle, event: &str, payload: &T) {
+    if crate::DEV {
+        eprintln!("{event} {}", serde_json::to_string(payload).unwrap_or_default());
+    }
+    let _ = app.emit(event, payload.clone());
+}
+
 // ---- the three verbs ----
 
 fn do_search(query: &str) -> Value {
@@ -73,7 +81,11 @@ async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String) -> Res
     let n = node.clone();
     let who = a.name.clone();
     let out = tokio::task::spawn_blocking(move || {
-        let r = learn::learn_goal(&n.walks, &url, &goal);
+        let app = n.app.clone();
+        let eye = move |e: learn::Eye| {
+            tell(&app, "eye", &e);
+        };
+        let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye);
         if let Ok((route, _)) = &r {
             store::log_activity(&store::Activity {
                 at: store::now(),
@@ -131,6 +143,7 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
     }
     let who = a.name.clone();
     let route_id = id.clone();
+    tell(&node.app, "call", &run::CallEvent::start(&route, &a.name, Some(a.index)));
     let r = tokio::task::spawn_blocking(move || run::call(&id, &inputs, &who))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -141,6 +154,7 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
         let line = chain::add_receipt(a.index, epoch, &route_id, e.fee, r.ok, spent, cap).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
         paid = Some(line.amount);
     }
+    tell(&node.app, "call", &run::CallEvent::end(&route, &a.name, Some(a.index), &r, paid));
     let _ = node.app.emit("activity", ());
     Ok(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_unb": paid }))
 }
