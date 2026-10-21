@@ -159,6 +159,9 @@ impl RouteClient {
         if first.is_ok() {
             return first;
         }
+        if let Err(e) = &first {
+            eprintln!("   [call] failed before any heal: {}", e.to_string().chars().take(300).collect::<String>());
+        }
         // The call failed. If the site has drifted — a step now answers 422, a
         // field the site renamed — the recorded chain is no longer the site's
         // truth. Trace to the root: one fresh browser sighting, the chain
@@ -167,6 +170,11 @@ impl RouteClient {
             return first;
         };
         let Some(mint) = self.browser.as_mut() else { return first };
+        // One re-walk per site at a time: a burst of calls that all fail must not open a browser each.
+        let Some(_healing) = HealGuard::take(&root) else {
+            eprintln!("   [heal] {root} is already being re-walked; this call fails instead of opening another browser");
+            return first;
+        };
         let sighting = match mint.sight(&root) {
             Ok(s) => s,
             Err(e) => {
@@ -250,6 +258,16 @@ impl RouteClient {
             session_steps,
             walled: HashSet::new(),
             cache: HashMap::new(),
+            home: self.host(),
+            not_cookies: graph
+                .steps
+                .iter()
+                .flat_map(|s| &s.fields)
+                .filter_map(|f| match &f.class {
+                    crate::graph::Class::Minted { name } if !matches!(f.loc, Loc::Cookie(_)) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
         };
         let run = replay(graph, inputs, &mut runner);
         self.jar = runner.jar;
@@ -277,6 +295,26 @@ impl RouteClient {
 /// The run policy: plain HTTP first; a step the site walls (403) is re-run in
 /// the browser and its answer cached; minted values come from the jar, which the
 /// browser refreshes.
+/// The roots being re-walked right now, process-wide.
+static HEALING: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+
+struct HealGuard(String);
+
+impl HealGuard {
+    fn take(root: &str) -> Option<Self> {
+        let mut set = HEALING.lock().unwrap();
+        set.get_or_insert_with(HashSet::new).insert(root.to_string()).then(|| HealGuard(root.to_string()))
+    }
+}
+
+impl Drop for HealGuard {
+    fn drop(&mut self) {
+        if let Some(set) = HEALING.lock().unwrap().as_mut() {
+            set.remove(&self.0);
+        }
+    }
+}
+
 struct Runner {
     transport: Box<dyn Fetch>,
     browser: Option<BrowserMint>,
@@ -288,6 +326,44 @@ struct Runner {
     walled: HashSet<usize>,
     /// Cached browser answers by exchange.
     cache: HashMap<usize, Exchange>,
+    /// The session's own site, whose calls carry its cookies.
+    home: Option<String>,
+    /// Jar entries that are not cookies: the header and body tokens the route mints.
+    not_cookies: HashSet<String>,
+}
+
+impl Runner {
+    /// The session's cookies on a call to the session's own site, the way a browser sends what it holds. A walk
+    /// records requests before Chrome attaches their cookies, so a route has no cookie fields for most of them, yet
+    /// the site still checks them (an anti-forgery header is only good with its cookie). Never sent to another site;
+    /// the jar's non-cookie values (header tokens, widget answers the route names) stay out of the cookie.
+    fn with_session_cookies(&self, req: &Request) -> Request {
+        let mut req = req.clone();
+        let (Some(home), Some(to)) = (self.home.as_deref(), req.url.host_str()) else { return req };
+        if crate::walk::site_suffix(home) != crate::walk::site_suffix(to) || self.jar.is_empty() {
+            return req;
+        }
+        let at = req.headers.iter().position(|(k, _)| k.eq_ignore_ascii_case("cookie"));
+        let mut pairs: Vec<String> = at.map(|i| req.headers[i].1.split("; ").map(String::from).collect()).unwrap_or_default();
+        let held: HashSet<String> = pairs.iter().filter_map(|p| p.split_once('=').map(|(k, _)| k.to_string())).collect();
+        for (k, v) in &self.jar {
+            // The route names its tokens; a cookie may share their words (`_csrf` is the cookie a `csrf-token`
+            // header is checked against), so names, not words, decide.
+            let token = self.not_cookies.contains(k) || k.ends_with("-response");
+            if !token && !held.contains(k) {
+                pairs.push(format!("{k}={v}"));
+            }
+        }
+        if pairs.is_empty() {
+            return req;
+        }
+        match at {
+            Some(i) => req.headers[i].1 = pairs.join("; "),
+            None => req.headers.push(("cookie".into(), pairs.join("; "))),
+        }
+        req
+    }
+
 }
 
 impl Fetch for Runner {
@@ -326,6 +402,8 @@ impl Fetch for Runner {
                 resource_type: Some("XHR".into()),
             });
         }
+        let with_cookies = self.with_session_cookies(req);
+        let req = &with_cookies;
         let plain = self.transport.fetch(req)?;
         if plain.status != 403 {
             if plain.status >= 400 {
