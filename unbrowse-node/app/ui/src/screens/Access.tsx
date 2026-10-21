@@ -12,11 +12,13 @@ export function Access({ onReview }: { onReview: () => void }) {
   const agents = useLive<Agent[]>("agents_list");
   const waiting = node.approvals.data ?? [];
   const port = node.info.api_port;
-  const example = `curl -s http://127.0.0.1:${port}/v1/routes -H "Authorization: Bearer $UNBROWSE_AGENT_TOKEN"
+  const example = `# Claude Code, with the token from the agent's key:
+claude mcp add --transport http unbrowse http://127.0.0.1:${port}/mcp --header "Authorization: Bearer $UNBROWSE_AGENT_TOKEN"
 
-curl -s http://127.0.0.1:${port}/v1/routes/<route id>/call \\
-  -H "Authorization: Bearer $UNBROWSE_AGENT_TOKEN" -H "Content-Type: application/json" \\
-  -d '{"inputs": {"q": "tauri"}, "pays_usd": 12.50}'`;
+# Any agent, or a script:
+unb search hn stories
+unb learn "https://hn.algolia.com/?q=rust" search Hacker News stories
+unb call <route id> q=tauri`;
   const live = (agents.data ?? []).filter((a) => !a.revoked && a.expires > Date.now() / 1000);
 
   return (
@@ -90,7 +92,7 @@ curl -s http://127.0.0.1:${port}/v1/routes/<route id>/call \\
             <PanelMeta>127.0.0.1:{port}</PanelMeta>
           </PanelHeader>
           <PanelBody className="gap-3 p-4">
-            <p className="type-body text-text-2">The node listens on this machine only. An agent lists the routes, then calls one with its inputs; a listed route's fee goes on the agent's voucher if the call passes.</p>
+            <p className="type-body text-text-2">The node listens on this machine only. An agent searches for a route, has the node learn one when none fits, and calls it; a listed route's fee goes on the agent's voucher only if the call passes.</p>
             <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1">{example}</pre>
             <div><CopyButton value={example} label="example requests" showLabel /></div>
           </PanelBody>

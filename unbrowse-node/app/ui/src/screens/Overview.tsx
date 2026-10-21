@@ -45,7 +45,6 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
             <Button variant="secondary" disabled={!s} onClick={() => s && node.saveSettings({ ...s, paused: !s.paused })}>
               {s?.paused ? "Resume node" : "Pause node"}
             </Button>
-            <Button onClick={() => go("routes")}>Learn a site</Button>
           </PageHeaderActions>
         </PageHeaderRow>
       </PageHeader>
@@ -77,7 +76,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
             {days.length ? (
               <Chart type="bar" frame="none" label="UNB earned per day" data={days} xKey="day" config={{ earned: { label: "Earned (UNB)", kind: "run" } }} height={140} />
             ) : (
-              <p className="type-body text-text-2">Nothing earned yet. List a route, give an agent a key, and each passed fetch it pays for earns you 60% of the fee.</p>
+              <p className="type-body text-text-2">Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for earns you 60% of the fee.</p>
             )}
           </PanelBody>
         </Panel>
@@ -112,7 +111,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
           </PanelHeader>
           <PanelBody>
             {(sites.data ?? []).length === 0 ? (
-              <p className="p-4 type-body text-text-2">No sites walked yet. Learn a site and it shows here.</p>
+              <p className="p-4 type-body text-text-2">No sites walked yet. When your agents ask the node to learn a page, its browser walks it and the site shows here.</p>
             ) : (
               <ItemGroup>
                 {(sites.data ?? []).slice(0, 6).map((site) => {

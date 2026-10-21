@@ -81,7 +81,10 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_unb: f64, days: u64, approval
         tx: None,
         note: Some(format!("cap {cap_unb} UNB a day, asks above ${approval_usd}")),
     });
-    let setup = format!("UNBROWSE_NODE=http://127.0.0.1:{port} UNBROWSE_AGENT_TOKEN={}", key.api_token());
+    let token = key.api_token();
+    let setup = format!(
+        "# Claude Code (MCP):\nclaude mcp add --transport http unbrowse http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {token}\"\n\n# Any other agent, or the unb CLI:\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN={token}"
+    );
     Ok((agent, setup))
 }
 

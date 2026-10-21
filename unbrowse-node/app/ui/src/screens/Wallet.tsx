@@ -308,7 +308,7 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
       <Dialog open onOpenChange={(o) => !o && onClose()} title={`${name}'s key is ready`} description="Give the agent this setup once. It won't be shown again; a lost one means a new key." footer={<Button onClick={onClose}>Done</Button>}>
         <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1 whitespace-pre-wrap break-all">{setup}</pre>
         <CopyButton value={setup} label="setup string" showLabel />
-        <p className="type-body-sm text-text-2">The agent calls this node at that address with the token as a Bearer token: GET /v1/routes, POST /v1/routes/&lt;id&gt;/call.</p>
+        <p className="type-body-sm text-text-2">The agent then searches, learns and calls routes by itself: tools unbrowse_search, unbrowse_learn and unbrowse_call.</p>
       </Dialog>
     );
   }
