@@ -45,6 +45,9 @@ pub struct Node {
     info: NodeInfo,
     approvals: agents::Approvals,
     walks: learn::Walks,
+    chain: chain::Chain,
+    /// Why the chain isn't up, if it isn't.
+    chain_error: std::sync::Mutex<Option<String>>,
     app: tauri::AppHandle,
 }
 
@@ -211,15 +214,27 @@ struct NewAgent {
     setup: String,
 }
 
+/// Creates the key and sets its cap and expiry on the chain (authorizeAgent), so the contract enforces them too.
 #[tauri::command]
-fn agent_create(node: St, name: String, cap_unb: f64, days: u64, approval_usd: f64) -> Result<NewAgent, String> {
-    let (agent, setup) = agents::create(node.keys.as_ref(), &name, cap_unb, days, approval_usd, node.info.api_port)?;
+async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64, approval_usd: f64) -> Result<NewAgent, String> {
+    let (mut agent, setup) = agents::create(node.keys.as_ref(), &name, cap_unb, days, approval_usd, node.info.api_port)?;
+    match chain::authorize(&node.chain, node.keys.as_ref(), agent.index, cap_unb, agent.expires).await {
+        Ok(tx) => {
+            agents::set_tx(agent.index, &tx);
+            agent.tx = Some(tx);
+        }
+        Err(e) => eprintln!("authorising {}: {e}", agent.name),
+    }
     let _ = node.app.emit("activity", ());
     Ok(NewAgent { agent, setup })
 }
 
+/// Revokes on the chain first: vouchers signed before still pay, nothing signed after does (US-004).
 #[tauri::command]
-fn agent_revoke(node: St, index: u32) -> Result<agents::Agent, String> {
+async fn agent_revoke(node: St<'_>, index: u32) -> Result<agents::Agent, String> {
+    if agents::list().iter().any(|a| a.index == index && a.tx.is_some()) {
+        chain::revoke(&node.chain, node.keys.as_ref(), index).await?;
+    }
     let a = agents::revoke(index);
     let _ = node.app.emit("activity", ());
     a
@@ -262,6 +277,184 @@ fn vault_rotate(site: String, account: String) -> Result<vault::Login, String> {
     vault::rotate(&site, &account)
 }
 
+// ---- the chain ----
+
+#[derive(Serialize)]
+struct ChainStatus {
+    up: bool,
+    error: Option<String>,
+    rpc: String,
+    deployment: Option<chain::Deployment>,
+}
+
+#[tauri::command]
+fn chain_status(node: St) -> ChainStatus {
+    let d = node.chain.deployment.lock().unwrap().clone();
+    ChainStatus { up: d.is_some(), error: node.chain_error.lock().unwrap().clone(), rpc: "Local devnet (Anvil)".into(), deployment: d }
+}
+
+#[tauri::command]
+async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
+    chain::wallet(&node.chain, node.keys.as_ref()).await
+}
+
+async fn done(node: &Node, r: Result<String, String>) -> Result<String, String> {
+    let _ = node.app.emit("activity", ());
+    r
+}
+
+#[tauri::command]
+async fn faucet(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::faucet(&node.chain, node.keys.as_ref(), amount).await).await
+}
+
+#[tauri::command]
+async fn deposit(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::deposit(&node.chain, node.keys.as_ref(), amount).await).await
+}
+
+#[tauri::command]
+async fn request_withdraw(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::request_withdraw(&node.chain, node.keys.as_ref(), amount).await).await
+}
+
+#[tauri::command]
+async fn withdraw(node: St<'_>) -> Result<String, String> {
+    done(&node, chain::withdraw(&node.chain, node.keys.as_ref()).await).await
+}
+
+#[tauri::command]
+async fn pledge(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::pledge(&node.chain, node.keys.as_ref(), amount).await).await
+}
+
+#[tauri::command]
+async fn request_unpledge(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::request_unpledge(&node.chain, node.keys.as_ref(), amount).await).await
+}
+
+#[tauri::command]
+async fn unpledge(node: St<'_>) -> Result<String, String> {
+    done(&node, chain::unpledge(&node.chain, node.keys.as_ref()).await).await
+}
+
+#[tauri::command]
+async fn advance_day(node: St<'_>) -> Result<(), String> {
+    chain::advance_day(&node.chain).await
+}
+
+#[tauri::command]
+async fn list_route(node: St<'_>, id: String, fee: f64) -> Result<store::Route, String> {
+    let mut route = store::load_route(&id).ok_or("no such route")?;
+    if fee <= 0.0 {
+        return Err("set a fee above zero".into());
+    }
+    let tx = chain::list_entry(&node.chain, node.keys.as_ref(), &id, &route.site, fee, &route.what).await?;
+    route.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), fee_unb: fee, tx, listed_at: store::now(), live: true });
+    store::save_route(&route)?;
+    let _ = node.app.emit("activity", ());
+    Ok(route)
+}
+
+#[tauri::command]
+async fn set_route_fee(node: St<'_>, id: String, fee: f64) -> Result<store::Route, String> {
+    let mut route = store::load_route(&id).ok_or("no such route")?;
+    let tx = chain::set_fee(&node.chain, node.keys.as_ref(), &id, fee).await?;
+    if let Some(l) = route.listing.as_mut() {
+        l.fee_unb = fee;
+        l.tx = tx;
+    }
+    store::save_route(&route)?;
+    let _ = node.app.emit("activity", ());
+    Ok(route)
+}
+
+#[tauri::command]
+async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+    let mut route = store::load_route(&id).ok_or("no such route")?;
+    let tx = chain::delist_entry(&node.chain, node.keys.as_ref(), &id, &route.what).await?;
+    if let Some(l) = route.listing.as_mut() {
+        l.live = false;
+        l.tx = tx;
+    }
+    store::save_route(&route)?;
+    let _ = node.app.emit("activity", ());
+    Ok(route)
+}
+
+#[tauri::command]
+async fn hold_route(node: St<'_>, id: String, on: bool) -> Result<(), String> {
+    chain::hold(&node.chain, node.keys.as_ref(), &id, on).await?;
+    let _ = node.app.emit("activity", ());
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct RouteChain {
+    id: String,
+    listed: bool,
+    live: bool,
+    fee: f64,
+    held: bool,
+}
+
+/// What the chain says about each route: listed, its fee, held by this node.
+#[tauri::command]
+async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
+    let mut out = Vec::new();
+    for r in store::load_routes() {
+        let e = chain::entry(&node.chain, &r.id).await?;
+        let held = chain::holding(&node.chain, node.keys.as_ref(), &r.id).await?;
+        out.push(RouteChain { id: r.id, listed: e.is_some(), live: e.as_ref().is_some_and(|e| e.live), fee: e.map(|e| e.fee).unwrap_or(0.0), held });
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+struct AgentSpend {
+    index: u32,
+    spent: f64,
+    cap: f64,
+}
+
+#[tauri::command]
+async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
+    let mut out = Vec::new();
+    for a in agents::list() {
+        if let Ok((spent, cap)) = chain::agent_spend(&node.chain, node.keys.as_ref(), a.index).await {
+            out.push(AgentSpend { index: a.index, spent, cap });
+        }
+    }
+    Ok(out)
+}
+
+/// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch).
+async fn claim_all(node: &Node) -> Result<u32, String> {
+    let epoch = chain::current_epoch(&node.chain).await?;
+    let mut n = 0;
+    for a in agents::list() {
+        for e in [epoch.saturating_sub(1), epoch] {
+            if chain::claim(&node.chain, node.keys.as_ref(), a.index, e).await?.is_some() {
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        let _ = node.app.emit("activity", ());
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+async fn claim_now(node: St<'_>) -> Result<u32, String> {
+    claim_all(&node).await
+}
+
+#[tauri::command]
+async fn board(node: St<'_>) -> Result<Vec<chain::BoardRow>, String> {
+    chain::board(&node.chain).await
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -274,9 +467,32 @@ fn main() {
                 info: NodeInfo { name: host_name(), version: env!("CARGO_PKG_VERSION").into(), api_port: port, dev: DEV },
                 approvals: agents::Approvals::default(),
                 walks: learn::Walks::default(),
+                chain: chain::Chain::default(),
+                chain_error: std::sync::Mutex::new(None),
                 app: app.handle().clone(),
             });
             app.manage(node.clone());
+            // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
+            // batched, always inside the payer's window).
+            let n = node.clone();
+            tauri::async_runtime::spawn(async move {
+                match n.chain.start().await {
+                    Ok(_) => {
+                        let _ = n.app.emit("chain", ());
+                    }
+                    Err(e) => {
+                        *n.chain_error.lock().unwrap() = Some(e);
+                        let _ = n.app.emit("chain", ());
+                        return;
+                    }
+                }
+                loop {
+                    if let Err(e) = claim_all(&n).await {
+                        eprintln!("claims: {e}");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+            });
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = api::serve(node, port).await {
                     eprintln!("agent API: {e}");
@@ -287,7 +503,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             identity, node_info, sites, sessions, forget_session, settings, save_settings, routes, delete_route,
             call_route, learn_walk, learn_keep, activity, agents_list, agent_create, agent_revoke, approvals, decide,
-            vault_list, vault_add, vault_remove, vault_reveal, vault_rotate
+            vault_list, vault_add, vault_remove, vault_reveal, vault_rotate, chain_status, wallet, faucet, deposit,
+            request_withdraw, withdraw, pledge, request_unpledge, unpledge, advance_day, list_route, set_route_fee,
+            delist_route, hold_route, routes_on_chain, agents_spend, claim_now, board
         ])
         .run(tauri::generate_context!())
         .expect("error while running Unbrowse");

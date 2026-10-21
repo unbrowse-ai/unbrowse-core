@@ -1,95 +1,72 @@
 import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
 import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
-import { Stat, StatGroup, StatLabel, StatValue } from "@/components/quartz/ui/stat";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
 import type { AreaId } from "../App";
-import { useNode } from "../node";
-import { count, pct, unb, usdEst } from "../lib/money";
-import { board, network } from "../sample";
+import type { BoardRow, Wallet } from "../core";
+import { useLive } from "../node";
+import { count, short, unb } from "../lib/money";
 
-/** US-023: who learns the routes agents pay for, ranked by paid uses that passed. Stake never appears. */
+/** US-023: contributors ranked by paid uses that passed, read from the chain's own logs. Stake never appears. */
 export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
-  const node = useNode();
-  const rows = [...board].sort((a, b) => b.month - a.month);
+  const board = useLive<BoardRow[]>("board", undefined, 15000);
+  const me = useLive<Wallet>("wallet");
+  const rows = board.data ?? [];
   return (
     <>
       <PageHeader size="sm">
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Leaderboard</PageHeaderTitle>
-            <PageHeaderDescription>
-              Contributors ranked by routes agents paid for, in test UNB on the pilot. Every figure comes from on-chain claims, so anyone can recompute it.
-            </PageHeaderDescription>
+            <PageHeaderDescription>Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Test UNB on the local chain.</PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
 
-      <Table title="This month" count={<Badge>Sample</Badge>}>
+      <Table title="All time" count={count(rows.length)} status={board.error ? "fail" : undefined}>
         <TableHeader>
           <TableRow>
             <TableHead className="text-end">Rank</TableHead>
-            <TableHead className="w-[28%]">Contributor</TableHead>
-            <TableHead className="text-end">Routes picked</TableHead>
-            <TableHead className="text-end">Pass rate</TableHead>
+            <TableHead className="w-[36%]">Contributor</TableHead>
+            <TableHead className="text-end">Entries listed</TableHead>
+            <TableHead className="text-end">Paid fetches</TableHead>
             <TableHead className="text-end">Sites</TableHead>
-            <TableHead className="text-end">Earned this month</TableHead>
-            <TableHead className="text-end">All time</TableHead>
+            <TableHead className="text-end">Earned</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
-          {rows.map((r, i) => (
-            <TableRow key={r.who} className={r.you ? "bg-selected" : undefined}>
-              <TableCell className="text-end data">{i + 1}</TableCell>
-              <TableCell>
-                {r.you ? (
-                  <span className="flex items-center gap-2">
-                    <span className="type-label text-text-1">{node.info.name}</span>
-                    <Badge kind="run" label="You" />
-                    <Button variant="link" onClick={() => go("routes")}>Your routes</Button>
-                  </span>
-                ) : (
-                  <span className={r.who.startsWith("0x") ? "type-code-sm text-text-1" : "type-label text-text-1"}>{r.who}</span>
-                )}
-              </TableCell>
-              <TableCell className="text-end data">
-                {r.picked} <span className="text-text-3">of {r.routes}</span>
-              </TableCell>
-              <TableCell className="text-end data">{pct(r.pass)}</TableCell>
-              <TableCell className="text-end data">{count(r.sites)}</TableCell>
-              <TableCell className="text-end data">
-                <div>{unb(r.month)}</div>
-                <div className="type-label-sm text-text-3">{usdEst(r.month)}</div>
-              </TableCell>
-              <TableCell className="text-end data">{unb(r.all)}</TableCell>
-            </TableRow>
-          ))}
+          {board.error ? (
+            <TableRow><TableCell colSpan={6} className="type-body text-fail-text">{board.error}</TableCell></TableRow>
+          ) : rows.length === 0 ? (
+            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No entries listed on this chain yet. List a route and it appears here once an agent pays for it.</TableCell></TableRow>
+          ) : (
+            rows.map((r, i) => {
+              const you = me.data && r.contributor.toLowerCase() === me.data.address.toLowerCase();
+              return (
+                <TableRow key={r.contributor} className={you ? "bg-selected" : undefined}>
+                  <TableCell className="text-end data">{i + 1}</TableCell>
+                  <TableCell>
+                    <span className="flex items-center gap-2">
+                      <span className="type-code-sm text-text-1">{short(r.contributor)}</span>
+                      {you && (
+                        <>
+                          <Badge kind="run" label="You" />
+                          <Button variant="link" onClick={() => go("routes")}>Your routes</Button>
+                        </>
+                      )}
+                    </span>
+                  </TableCell>
+                  <TableCell className="text-end data">{count(r.entries)}</TableCell>
+                  <TableCell className="text-end data">{count(r.lines)}</TableCell>
+                  <TableCell className="text-end data">{count(r.sites)}</TableCell>
+                  <TableCell className="text-end data">{unb(r.earned, { decimals: 3 })} UNB</TableCell>
+                </TableRow>
+              );
+            })
+          )}
         </TableBody>
       </Table>
-      <p className="type-body-sm text-text-2">Past amounts only, never a projection. A display name can be hidden; the on-chain record can't.</p>
-
-      <section className="flex flex-col gap-3">
-        <h2 className="type-heading-xs text-text-1">How spread out the network is</h2>
-        <StatGroup>
-          <Stat>
-            <StatLabel>Operators listing routes</StatLabel>
-            <StatValue>{network.operatorsListing}</StatValue>
-          </Stat>
-          <Stat>
-            <StatLabel>Operators holding routes</StatLabel>
-            <StatValue>{network.operatorsHolding}</StatValue>
-          </Stat>
-          <Stat>
-            <StatLabel>Largest operator's listed share</StatLabel>
-            <StatValue>{pct(network.largestListShare, 0)}</StatValue>
-          </Stat>
-          <Stat>
-            <StatLabel>Largest operator's held share</StatLabel>
-            <StatValue>{pct(network.largestHoldShare, 0)}</StatValue>
-          </Stat>
-        </StatGroup>
-        <p className="type-body-sm text-text-2">Read from on-chain pledges after {network.epoch} days of the pilot. The contracts set no minimum or maximum; this is published so anyone can watch it spread.</p>
-      </section>
+      <p className="type-body-sm text-text-2">Past amounts only, never a projection. Ranking counts paid fetches that passed; pledges and holdings never enter it.</p>
     </>
   );
 }

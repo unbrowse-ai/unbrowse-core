@@ -95,12 +95,12 @@ fn anvil_bin() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".foundry/bin/anvil")
 }
 
-fn owner_signer(keys: &dyn KeyStore) -> Result<PrivateKeySigner, String> {
+fn owner_signer(keys: &(dyn KeyStore + Sync)) -> Result<PrivateKeySigner, String> {
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     PrivateKeySigner::from_slice(&*root.secret()).map_err(|e| e.to_string())
 }
 
-fn agent_signer(keys: &dyn KeyStore, index: u32) -> Result<PrivateKeySigner, String> {
+fn agent_signer(keys: &(dyn KeyStore + Sync), index: u32) -> Result<PrivateKeySigner, String> {
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     PrivateKeySigner::from_slice(&*root.agent(index).secret()).map_err(|e| e.to_string())
 }
@@ -248,7 +248,7 @@ pub struct Earned {
     pub by_day: Vec<(u64, f64)>,
 }
 
-pub async fn wallet(chain: &Chain, keys: &dyn KeyStore) -> Result<WalletView, String> {
+pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<WalletView, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
@@ -318,7 +318,7 @@ async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned
     Ok(out)
 }
 
-pub async fn faucet(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let deployer: PrivateKeySigner = DEPLOYER_KEY.parse().map_err(|e: alloy::signers::local::LocalSignerError| e.to_string())?;
@@ -339,7 +339,7 @@ async fn approve(p: &impl Provider, d: &Deployment, me: Address, amount: U256) -
     Ok(())
 }
 
-pub async fn deposit(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
     let me = signer.address();
@@ -350,7 +350,7 @@ pub async fn deposit(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<
     Ok(tx)
 }
 
-pub async fn request_withdraw(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+pub async fn request_withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).requestWithdraw(unb(amount)), "the withdrawal request");
@@ -358,7 +358,7 @@ pub async fn request_withdraw(chain: &Chain, keys: &dyn KeyStore, amount: f64) -
     Ok(tx)
 }
 
-pub async fn withdraw(chain: &Chain, keys: &dyn KeyStore) -> Result<String, String> {
+pub async fn withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).withdraw(), "the withdrawal");
@@ -366,7 +366,7 @@ pub async fn withdraw(chain: &Chain, keys: &dyn KeyStore) -> Result<String, Stri
     Ok(tx)
 }
 
-pub async fn pledge(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+pub async fn pledge(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
     let me = signer.address();
@@ -377,7 +377,7 @@ pub async fn pledge(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<S
     Ok(tx)
 }
 
-pub async fn request_unpledge(chain: &Chain, keys: &dyn KeyStore, amount: f64) -> Result<String, String> {
+pub async fn request_unpledge(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).requestUnpledge(unb(amount)), "the unpledge request");
@@ -385,7 +385,7 @@ pub async fn request_unpledge(chain: &Chain, keys: &dyn KeyStore, amount: f64) -
     Ok(tx)
 }
 
-pub async fn unpledge(chain: &Chain, keys: &dyn KeyStore) -> Result<String, String> {
+pub async fn unpledge(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).unpledge(), "the unpledge");
@@ -397,7 +397,7 @@ pub fn entry_id(route_id: &str) -> FixedBytes<32> {
     keccak256(format!("unbrowse/entry/{route_id}").as_bytes())
 }
 
-pub async fn list_entry(chain: &Chain, keys: &dyn KeyStore, route_id: &str, domain: &str, fee: f64, what: &str) -> Result<String, String> {
+pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, domain: &str, fee: f64, what: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let s = LeanSettlement::new(d.settlement, &p);
@@ -407,7 +407,7 @@ pub async fn list_entry(chain: &Chain, keys: &dyn KeyStore, route_id: &str, doma
     Ok(tx)
 }
 
-pub async fn set_fee(chain: &Chain, keys: &dyn KeyStore, route_id: &str, fee: f64) -> Result<String, String> {
+pub async fn set_fee(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, fee: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).setFee(entry_id(route_id), unb(fee)), "setting the fee");
@@ -415,7 +415,7 @@ pub async fn set_fee(chain: &Chain, keys: &dyn KeyStore, route_id: &str, fee: f6
     Ok(tx)
 }
 
-pub async fn delist_entry(chain: &Chain, keys: &dyn KeyStore, route_id: &str, what: &str) -> Result<String, String> {
+pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, what: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).delistEntry(entry_id(route_id)), "delisting the entry");
@@ -423,7 +423,7 @@ pub async fn delist_entry(chain: &Chain, keys: &dyn KeyStore, route_id: &str, wh
     Ok(tx)
 }
 
-pub async fn hold(chain: &Chain, keys: &dyn KeyStore, route_id: &str, on: bool) -> Result<String, String> {
+pub async fn hold(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, on: bool) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let s = LeanSettlement::new(d.settlement, &p);
@@ -433,7 +433,7 @@ pub async fn hold(chain: &Chain, keys: &dyn KeyStore, route_id: &str, on: bool) 
     Ok(tx)
 }
 
-pub async fn holding(chain: &Chain, keys: &dyn KeyStore, route_id: &str) -> Result<bool, String> {
+pub async fn holding(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<bool, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
@@ -453,7 +453,7 @@ pub async fn entry(chain: &Chain, route_id: &str) -> Result<Option<EntryView>, S
     Ok((e.contributor != Address::ZERO).then(|| EntryView { live: e.live, fee: to_f(e.fee) }))
 }
 
-pub async fn authorize(chain: &Chain, keys: &dyn KeyStore, index: u32, cap: f64, expiry: u64) -> Result<String, String> {
+pub async fn authorize(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32, cap: f64, expiry: u64) -> Result<String, String> {
     let d = chain.deployed()?;
     let agent = agent_signer(keys, index)?.address();
     let p = as_signer(owner_signer(keys)?).await?;
@@ -461,7 +461,7 @@ pub async fn authorize(chain: &Chain, keys: &dyn KeyStore, index: u32, cap: f64,
     Ok(tx)
 }
 
-pub async fn revoke(chain: &Chain, keys: &dyn KeyStore, index: u32) -> Result<String, String> {
+pub async fn revoke(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> Result<String, String> {
     let d = chain.deployed()?;
     let agent = agent_signer(keys, index)?.address();
     let p = as_signer(owner_signer(keys)?).await?;
@@ -470,7 +470,7 @@ pub async fn revoke(chain: &Chain, keys: &dyn KeyStore, index: u32) -> Result<St
 }
 
 /// What an agent key has spent this epoch, per the contract, and its cap.
-pub async fn agent_spend(chain: &Chain, keys: &dyn KeyStore, index: u32) -> Result<(f64, f64), String> {
+pub async fn agent_spend(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> Result<(f64, f64), String> {
     let d = chain.deployed()?;
     let agent = agent_signer(keys, index)?.address();
     let me = owner_signer(keys)?.address();
@@ -561,7 +561,7 @@ fn merkle(leaves: &[FixedBytes<32>]) -> (FixedBytes<32>, Vec<Vec<FixedBytes<32>>
 }
 
 /// Signs this epoch's running voucher for an agent and claims every passed, unclaimed line in one batch.
-pub async fn claim(chain: &Chain, keys: &dyn KeyStore, agent: u32, epoch: u64) -> Result<Option<String>, String> {
+pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     let mut lines = receipts(agent, epoch);
     if !lines.iter().any(|r| r.passed && !r.claimed) {

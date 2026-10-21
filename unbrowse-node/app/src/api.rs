@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tauri::Emitter;
 
 use crate::agents::{self, Pending};
-use crate::{run, store, vault, Node};
+use crate::{chain, run, store, vault, Node};
 
 type Reply = (StatusCode, Json<Value>);
 
@@ -93,11 +93,31 @@ async fn call(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: He
             return refuse(StatusCode::FORBIDDEN, "the owner declined, or didn't answer within five minutes");
         }
     }
+    // A listed entry is a paid detail fetch (FR-6): its fee goes on the agent's running voucher, within the key's
+    // cap, and only if the call passes. An unlisted route is the owner's own and costs nothing.
+    let entry = chain::entry(&node.chain, &id).await.ok().flatten().filter(|e| e.live);
+    let mut spent = 0.0;
+    let mut cap = 0.0;
+    if entry.is_some() {
+        match chain::agent_spend(&node.chain, node.keys.as_ref(), a.index).await {
+            Ok((s, c)) if c > 0.0 => (spent, cap) = (s, c),
+            _ => return refuse(StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet"),
+        }
+    }
     let who = a.name.clone();
+    let route_id = id.clone();
     let result = tokio::task::spawn_blocking(move || run::call(&id, &body.inputs, &who)).await;
+    let mut paid = None;
+    if let (Some(e), Ok(Ok(r))) = (&entry, &result) {
+        let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
+        match chain::add_receipt(a.index, epoch, &route_id, e.fee, r.ok, spent, cap) {
+            Ok(line) => paid = Some(if line.passed { line.amount } else { 0.0 }),
+            Err(msg) => return refuse(StatusCode::PAYMENT_REQUIRED, &msg),
+        }
+    }
     let _ = node.app.emit("activity", ());
     match result {
-        Ok(Ok(r)) => (StatusCode::OK, Json(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error }))),
+        Ok(Ok(r)) => (StatusCode::OK, Json(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_unb": paid }))),
         Ok(Err(e)) => refuse(StatusCode::BAD_REQUEST, &e),
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
