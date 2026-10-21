@@ -360,11 +360,17 @@ pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(Strin
 fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str) -> Result<Route, String> {
     let guard = walks.0.lock().unwrap();
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
-    let target = w.trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
+    let picked = w.trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
     let mut trace = w.trace.clone();
     trace.inputs = walk_inputs(&w.url, extra);
-    let graph = unbrowse_learn::build(std::slice::from_ref(&trace), |e| e.method == target.method && e.url == target.url)
-        .map_err(|e| format!("couldn't build the route: {e}"))?;
+    let (target, cursors) = first_of_repeats(&trace, &picked);
+    let mut graph = unbrowse_learn::build(std::slice::from_ref(&trace), |e| {
+        e.method == target.method && e.url == target.url && e.request_body == target.request_body
+    })
+    .map_err(|e| format!("couldn't build the route: {e}"))?;
+    if let Some(step) = graph.steps.last_mut() {
+        drop_cursors(step, &cursors);
+    }
     let id = {
         let h = Keccak256::digest(format!("{} {}", target.method, target.url).as_bytes());
         hex::encode(&h[..8])
@@ -385,6 +391,48 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
         note: Some(format!("{} steps, {} inputs{}", route.steps, route.inputs.len(), if route.provisional { ", one sighting so far" } else { "" })),
     });
     Ok(route)
+}
+
+/// When the reader asked for more, the walk holds the same call several times, one per page. The route is the
+/// first of them, and whatever changed between them while the caller's values stayed put is the paging cursor
+/// (an offset, a page token): replayed, it would pin a new query to the old search's next page.
+fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exchange) -> (unbrowse_learn::Exchange, Vec<unbrowse_learn::Loc>) {
+    use unbrowse_learn::slots::slots;
+    let repeats: Vec<&unbrowse_learn::Exchange> = trace
+        .exchanges
+        .iter()
+        .filter(|e| e.method == picked.method && e.url.host_str() == picked.url.host_str() && e.url.path() == picked.url.path())
+        .collect();
+    let first = repeats.first().map(|e| (*e).clone()).unwrap_or_else(|| picked.clone());
+    if repeats.len() < 2 {
+        return (first, Vec::new());
+    }
+    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).collect();
+    let cursors = slots(&first)
+        .into_iter()
+        .filter(|s| !asked.contains(&s.value.as_str()))
+        .filter(|s| repeats[1..].iter().any(|r| slots(r).iter().find(|o| o.loc == s.loc).is_some_and(|o| o.value != s.value)))
+        .map(|s| s.loc)
+        .collect();
+    (first, cursors)
+}
+
+/// Leaves the paging cursors out of the step: out of its fields, and out of its JSON body, so the call asks for
+/// the first page.
+fn drop_cursors(step: &mut unbrowse_learn::Step, cursors: &[unbrowse_learn::Loc]) {
+    use unbrowse_learn::{Body, Loc};
+    step.fields.retain(|f| !cursors.contains(&f.loc));
+    if let Some(Body::Json { template, types }) = step.body.as_mut() {
+        for c in cursors {
+            if let Loc::Json(pointer) = c {
+                types.remove(pointer);
+                let (parent, key) = pointer.rsplit_once('/').unwrap_or(("", pointer));
+                if let Some(serde_json::Value::Object(o)) = template.pointer_mut(parent) {
+                    o.remove(key);
+                }
+            }
+        }
+    }
 }
 
 /// Calls that are never the data a goal asks for: analytics, telemetry, session pings, manifests, health checks.

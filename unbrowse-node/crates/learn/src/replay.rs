@@ -288,11 +288,31 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
     let target = responses.remove(&last.exchange).expect("the target ran");
     if let Some(expected) = &last.response_shape {
         let got = target.response_body.as_deref().and_then(|b| serde_json::from_str::<Value>(b).ok()).map(|v| shape(&v));
-        if !got.as_ref().is_some_and(|g| shape_matches(expected, g)) {
+        if !got.as_ref().is_some_and(|g| answers_like(expected, g)) {
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }
     }
     Ok(HttpReplay { steps, target })
+}
+
+/// Whether the target's answer is the same API's answer: at the top, most of the recorded keys with the same kind
+/// of value (an object, a list, a scalar). Below that, an API varies by query (a product search lists differently
+/// shaped cards than a listing search), and that is still an answer, not drift. A block page or another endpoint
+/// still fails here, as does any answer that isn't an object when the recording was.
+fn answers_like(expected: &Value, got: &Value) -> bool {
+    let kind = |v: &Value| match v {
+        Value::Object(_) => 0,
+        Value::Array(_) => 1,
+        _ => 2,
+    };
+    match (expected, got) {
+        (Value::Object(a), Value::Object(b)) => {
+            let shared = a.keys().filter(|k| b.contains_key(k.as_str())).count();
+            shared * 2 >= a.len()
+                && a.iter().all(|(k, va)| b.get(k).is_none_or(|vb| va == "null" || vb == "null" || kind(va) == kind(vb)))
+        }
+        _ => shape_matches(expected, got),
+    }
 }
 
 /// A recorded shape accepts the answer: every key the answer has, the recording
@@ -444,6 +464,15 @@ mod tests {
     use super::*;
     use crate::graph::build;
     use std::cell::RefCell;
+
+    /// A search whose results come in another card shape is still the API's answer; a block page is not.
+    #[test]
+    fn a_different_card_shape_is_still_an_answer() {
+        let recorded = serde_json::json!({ "data": { "results": [{ "listingCard": { "price": "string" } }], "total": "string" } });
+        assert!(answers_like(&recorded, &serde_json::json!({ "data": { "productResults": [{ "product": "string" }] } })));
+        assert!(!answers_like(&recorded, &serde_json::json!({ "error": "string" })));
+        assert!(!answers_like(&recorded, &serde_json::json!("string")));
+    }
 
     #[test]
     fn no_results_is_an_answer() {
