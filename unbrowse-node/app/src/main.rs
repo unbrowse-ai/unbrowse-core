@@ -177,7 +177,12 @@ fn delete_route(id: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
+    let route = store::load_route(&id).ok_or("no such route")?;
+    let _ = node.app.emit("call", run::CallEvent::start(&route, "You", None));
     let r = tauri::async_runtime::spawn_blocking(move || run::call(&id, &inputs, "You")).await.map_err(|e| e.to_string())?;
+    if let Ok(res) = &r {
+        let _ = node.app.emit("call", run::CallEvent::end(&route, "You", None, res, None));
+    }
     let _ = node.app.emit("activity", ());
     r
 }
@@ -442,7 +447,51 @@ async fn board(node: St<'_>) -> Result<Vec<chain::BoardRow>, String> {
     chain::board(&node.chain).await
 }
 
+/// `unbrowse-node-app agent new <name> [cap_unb] [days] [approval_usd]`: a key for an agent on a machine where no
+/// one clicks Wallet, made from the same root key and authorised on the chain the same way. Prints the setup once.
+fn agent_new(args: &[String]) -> i32 {
+    let Some(name) = args.first() else {
+        eprintln!("usage: unbrowse-node-app agent new <name> [cap_unb] [days] [approval_usd]");
+        return 2;
+    };
+    let num = |i: usize, d: f64| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (cap, days, approval) = (num(1, 10.0), num(2, 30.0) as u64, num(3, 5.0));
+    let keys = match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let _ = open_identity(&keys);
+    let (mut agent, setup) = match agents::create(&keys, name, cap, days, approval, store::load_settings().api_port) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let chain = chain::Chain::default();
+    let authorised = tauri::async_runtime::block_on(async {
+        chain.start().await?;
+        chain::authorize(&chain, &keys, agent.index, cap, agent.expires).await
+    });
+    match authorised {
+        Ok(tx) => {
+            agents::set_tx(agent.index, &tx);
+            agent.tx = Some(tx);
+        }
+        Err(e) => eprintln!("the key works for free routes; authorising it to pay failed: {e}"),
+    }
+    println!("{setup}");
+    0
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
+        std::process::exit(agent_new(&args[3..]));
+    }
     tauri::Builder::default()
         .setup(|app| {
             let keys = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
