@@ -205,6 +205,30 @@ pub fn replay_reseeded(
     }
 }
 
+/// A step the browser made from the page's script (it answered with data) goes out the way a script's call does:
+/// asking for JSON, as a CORS fetch, with the page's origin on anything but a GET. The transport's defaults describe a
+/// navigation, and an API that checks the request's shape refuses a navigation-shaped POST. Headers the route itself
+/// sets win.
+fn script_shape(step: &Step, url: &url::Url, headers: &mut Vec<(String, String)>) {
+    if step.response_shape.is_none() {
+        return;
+    }
+    let origin = url.origin().ascii_serialization();
+    let mut add = |k: &str, v: String| {
+        if !headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
+            headers.push((k.to_string(), v));
+        }
+    };
+    add("accept", "application/json, text/plain, */*".into());
+    add("sec-fetch-dest", "empty".into());
+    add("sec-fetch-mode", "cors".into());
+    add("sec-fetch-site", "same-origin".into());
+    add("referer", format!("{origin}/"));
+    if step.method != "GET" {
+        add("origin", origin);
+    }
+}
+
 /// Runs `graph` step by step over `fetch`. Every derived value is taken from the new
 /// responses, never from the recording; inputs come from the caller, and browser-minted
 /// session values from the runner (`Fetch::minted`).
@@ -246,6 +270,7 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
         if !cookies.is_empty() {
             headers.push(("cookie".into(), cookies.join("; ")));
         }
+        script_shape(step, &url, &mut headers);
         let body = request_body(n, step, &values)?;
         let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
         let ex = fetch.fetch(&req)?;
