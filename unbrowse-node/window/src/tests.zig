@@ -13,6 +13,9 @@ test {
     _ = @import("api.zig");
     _ = @import("store.zig");
     _ = @import("live.zig");
+    _ = @import("burst.zig");
+    _ = @import("picture.zig");
+    _ = @import("screens/lanes.zig");
 }
 
 const canned = .{
@@ -186,4 +189,148 @@ test "a new agent key's setup is shown once and wiped on close" {
     t.settle(1);
     try std.testing.expect(a.setup == null);
     try std.testing.expect(!t.containsText("secret-setup"));
+}
+
+// ---- Live ----
+
+const site_hosts = [_][]const u8{ "crates.io", "crates.io", "static.crates.io", "crates.io", "www.googletagmanager.com", "fonts.gstatic.com", "static.crates.io", "plausible.io" };
+
+/// A walk of crates.io's search as the node tells it: the page, its assets, its API calls, a tracker or two.
+fn walkEvents(a: *App, s: std.mem.Allocator, upto: usize) void {
+    a.event("eye", "{\"kind\":\"started\",\"walk\":\"w7\",\"url\":\"https://crates.io/search?q=tokio\",\"goal\":\"Search Rust crates\",\"agent\":\"Claude Code\"}", s);
+    var buf: [400]u8 = undefined;
+    for (0..upto) |i| {
+        const host = site_hosts[(i * 5 + 3) % site_hosts.len];
+        const sort = if (i == 0) "page" else if (i == 9 or i == 14) "data" else if (std.mem.eql(u8, host, "plausible.io") or std.mem.eql(u8, host, "www.googletagmanager.com")) "noise" else "asset";
+        const path = if (i == 9) "/api/v1/crates" else if (i == 14) "/api/v1/summary" else if (i == 0) "/search" else "/assets/x.js";
+        const bytes: usize = if (i == 9) 48000 else if (i == 14) 9000 else if (i == 0) 30000 else (i * 977) % 20000;
+        const ev = std.fmt.bufPrint(&buf, "{{\"kind\":\"seen\",\"walk\":\"w7\",\"n\":{d},\"method\":\"GET\",\"host\":\"{s}\",\"path\":\"{s}\",\"status\":200,\"bytes\":{d},\"sort\":\"{s}\"}}", .{ i + 1, if (i == 9 or i == 14 or i == 0) "crates.io" else host, path, bytes, sort }) catch return;
+        a.event("eye", ev, s);
+    }
+}
+
+fn picture(a: *App) !void {
+    const d = try @import("picture.zig").decode(std.testing.allocator, @embedFile("testdata/frame.jpg"));
+    a.picture.put("w7", 3, false, d.bgra, d.w, d.h);
+}
+
+fn calls(a: *App, s: std.mem.Allocator, n: usize, answered: usize) void {
+    var buf: [400]u8 = undefined;
+    const routes = [_][]const u8{ "r1", "r2", "r1", "r3" };
+    const whats = [_][]const u8{ "search Rust crates", "search npm packages", "search Rust crates", "search HN stories" };
+    const sites = [_][]const u8{ "crates.io", "www.npmjs.com", "crates.io", "hn.algolia.com" };
+    for (0..n) |i| {
+        const k = i % routes.len;
+        a.event("call", std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"{s}\",\"what\":\"{s}\",\"site\":\"{s}\",\"agent\":\"Claude Code\",\"at_ms\":{d}}}", .{ i + 1, routes[k], whats[k], sites[k], 100_000 + i * 35 }) catch return, s);
+    }
+    for (0..answered) |i| {
+        const ms = 380 + (i * 137) % 420;
+        const ok = i != 5;
+        a.event("call", std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"end\",\"route\":\"{s}\",\"ok\":{},\"ms\":{d},\"at_ms\":{d}}}", .{ i + 1, routes[i % routes.len], ok, ms, 100_000 + i * 35 + ms }) catch return, s);
+    }
+}
+
+fn liveApp(width: f32, height: f32, t: *ui.Tester) !*App {
+    const a = try std.testing.allocator.create(App);
+    a.init(std.testing.allocator, null, null);
+    load(a);
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = width, .height = height });
+    return a;
+}
+
+fn freeApp(a: *App) void {
+    a.deinit();
+    std.testing.allocator.destroy(a);
+}
+
+test "Live is quiet until something starts, and its sidebar item says so" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    t.settle(1);
+    try t.clickText("Live");
+    t.settle(1);
+    try std.testing.expect(t.hasText("The node's browser shows here while it walks a page."));
+    try std.testing.expect(t.containsText("When agents call routes"));
+    snap(&t, "live-idle");
+    a.go(.node);
+    walkEvents(a, arena.allocator(), 3);
+    try std.testing.expect(a.live_news);
+    a.go(.live);
+    try std.testing.expect(!a.live_news);
+}
+
+test "Live shows the walk landing, the browser's picture and calls in flight" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 1000, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.go(.live);
+    walkEvents(a, s, 22);
+    try picture(a);
+    calls(a, s, 9, 4);
+    a.now_ms = 100_000 + 640;
+    t.settle(1.5);
+    try std.testing.expect(t.hasText("Walking"));
+    try std.testing.expect(t.hasText("Claude Code wants to search Rust crates"));
+    try std.testing.expect(t.containsText("other hosts") or t.hasText("plausible.io"));
+    try std.testing.expect(t.hasText("5 in flight"));
+    snap(&t, "live-walking");
+    try std.testing.expect(t.hasText("search npm packages"));
+    try std.testing.expect(a.picture.of("w7"));
+}
+
+test "Live shows the calls weighed, the route kept with its slots, and the burst answered" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 1000, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.go(.live);
+    walkEvents(a, s, 40);
+    try picture(a);
+    a.picture.settled = true;
+    a.event("eye", "{\"kind\":\"scored\",\"walk\":\"w7\",\"exchanges\":40,\"candidates\":[{\"index\":9,\"method\":\"GET\",\"host\":\"crates.io\",\"path\":\"/api/v1/crates\",\"score\":21.4,\"noise\":false},{\"index\":14,\"method\":\"GET\",\"host\":\"crates.io\",\"path\":\"/api/v1/summary\",\"score\":9.2,\"noise\":false},{\"index\":0,\"method\":\"GET\",\"host\":\"crates.io\",\"path\":\"/search\",\"score\":6.1,\"noise\":false},{\"index\":3,\"method\":\"POST\",\"host\":\"plausible.io\",\"path\":\"/api/event\",\"score\":0,\"noise\":true}]}", s);
+    a.event("eye", "{\"kind\":\"picked\",\"walk\":\"w7\",\"index\":9,\"method\":\"GET\",\"host\":\"crates.io\",\"path\":\"/api/v1/crates\",\"by\":\"the rule\",\"reasons\":[\"its path says crates\",\"it sends the page's \\\"tokio\\\"\",\"46 KB of data\"]}", s);
+    t.settle(1.5);
+    try std.testing.expect(t.hasText("Weighed 4 of 40 calls against the goal"));
+    try std.testing.expect(t.hasText("21.4"));
+    snap(&t, "live-weighed");
+    a.event("eye", "{\"kind\":\"saved\",\"walk\":\"w7\",\"route\":\"r1\",\"what\":\"search Rust crates\",\"site\":\"crates.io\",\"steps\":1,\"inputs\":[\"q\"]}", s);
+    calls(a, s, 9, 9);
+    a.now_ms = 100_000 + 2000;
+    t.settle(1.5);
+    try std.testing.expect(t.hasText("Kept as a route"));
+    try std.testing.expect(t.hasText("/api/v1/crates?q="));
+    try std.testing.expect(t.hasText("q"));
+    try std.testing.expect(t.hasText("Answered"));
+    try std.testing.expect(t.containsText("faster at once"));
+    try std.testing.expect(t.hasText("1 failed"));
+    snap(&t, "live-kept");
+}
+
+test "Live fits a narrow window" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(900, 1300, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.go(.live);
+    walkEvents(a, s, 30);
+    try picture(a);
+    calls(a, s, 6, 6);
+    a.now_ms = 100_000 + 2000;
+    t.settle(1.5);
+    try std.testing.expect(t.hasText("The walk"));
+    snap(&t, "live-narrow");
 }

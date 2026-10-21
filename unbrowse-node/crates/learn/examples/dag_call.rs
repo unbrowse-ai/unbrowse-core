@@ -26,6 +26,7 @@ fn main() {
     let _ = std::fs::remove_file(capture_dir.join(format!("{session}.jsonl")));
 
     let mut mint = BrowserMint {
+        frames: None,
         browser: "in-process".into(),
         cdp_endpoint: None,
         user_agent: Some("unbrowse-node/0.1.0".to_string()),

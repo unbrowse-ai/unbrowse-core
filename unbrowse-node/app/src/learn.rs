@@ -23,8 +23,9 @@ pub struct Walk {
     pub trace: Trace,
 }
 
+/// The walks the owner is choosing from, and the last pictures of the walks (`frames`).
 #[derive(Default)]
-pub struct Walks(pub Mutex<HashMap<String, Walk>>);
+pub struct Walks(pub Mutex<HashMap<String, Walk>>, pub crate::frames::Frames);
 
 /// One of the site's own calls the walk saw: a candidate route.
 #[derive(Clone, Serialize)]
@@ -63,6 +64,8 @@ pub enum Eye {
     Picked { walk: String, index: usize, method: String, host: String, path: String, by: &'static str, reasons: Vec<String> },
     Saved { walk: String, route: String, what: String, site: String, steps: usize, inputs: Vec<String> },
     Failed { walk: String, error: String },
+    /// A new picture of the page is ready (`GET /owner/frame`): pixels only, fetched by the window.
+    Frame(crate::frames::FrameNote),
 }
 
 #[derive(Clone, Serialize)]
@@ -196,12 +199,18 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         _host: host.clone(),
         user_agent: None,
         cdp_endpoint: std::env::var("UNBROWSE_CDP").ok(),
+        frames: None,
     };
     let log = capture_dir.join(format!("{session}.jsonl"));
     let done = AtomicBool::new(false);
+    // Pictures of the walk: the latest is kept per walk, and the window is told one is ready.
+    let (frames, pictures) = std::sync::mpsc::channel();
+    mint.frames = Some(frames);
     let jar = std::thread::scope(|scope| {
         scope.spawn(|| follow(&log, &id, &done, eye));
+        scope.spawn(|| pictures.into_iter().for_each(|f| eye(Eye::Frame(walks.1.put(&id, f)))));
         let jar = mint.mint(&parsed);
+        mint.frames = None; // the pictures end with the walk
         done.store(true, Ordering::Relaxed);
         jar
     })

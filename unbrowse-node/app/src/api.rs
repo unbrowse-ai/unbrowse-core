@@ -100,7 +100,11 @@ async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String) -> Res
     let who = a.name.clone();
     let out = tokio::task::spawn_blocking(move || {
         let events = n.events.clone();
-        let eye = move |e: learn::Eye| events.tell("eye", &e);
+        // Pictures are their own small event (the window fetches the bytes); the rest is the eye's.
+        let eye = move |e: learn::Eye| match &e {
+            learn::Eye::Frame(note) => events.emit("frame", note),
+            _ => events.tell("eye", &e),
+        };
         let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye);
         if let Ok((route, _)) = &r {
             store::log_activity(&store::Activity {
@@ -159,20 +163,36 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
     }
     let who = a.name.clone();
     let route_id = id.clone();
-    node.events.tell("call", &run::CallEvent::start(&route, &a.name, Some(a.index)));
-    let r = tokio::task::spawn_blocking(move || run::call(&id, &inputs, &who))
+    let started = run::CallEvent::start(&route, &a.name, Some(a.index));
+    node.events.tell("call", &started);
+    let frames = heal_frames(node, &id);
+    let r = tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, &who, Some(frames)))
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            node.events.tell("call", &started.failed());
+            return Err(e);
+        }
+    };
     let mut paid = None;
     if let Some(e) = &entry {
         let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
         let line = chain::add_receipt(a.index, epoch, &route_id, e.fee, r.ok, spent, cap).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
         paid = Some(line.amount);
     }
-    node.events.tell("call", &run::CallEvent::end(&route, &a.name, Some(a.index), &r, paid));
+    node.events.tell("call", &started.end(&r, paid));
     let _ = node.events.emit("activity", ());
     Ok(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_unb": paid }))
+}
+
+/// Where a call's heal (the site's page walked again, if the site has drifted) shows its pictures: walk `heal-…`.
+pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast::FrameSink {
+    let events = node.events.clone();
+    let walk = format!("heal-{}-{}", route.chars().take(8).collect::<String>(), store::now());
+    node.walks.1.follow(&walk, move |note| events.emit("frame", note))
 }
 
 // ---- HTTP ----
@@ -361,6 +381,24 @@ async fn owner_command(State(door): State<Door>, Path(cmd): Path<String>, header
     }
 }
 
+#[derive(Deserialize)]
+struct FrameQuery {
+    #[serde(default)]
+    walk: String,
+}
+
+/// `GET /owner/frame?walk=…`: the latest picture of a walk (the newest walk's without one), as a JPEG.
+async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Query(q): Query<FrameQuery>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !is_owner(&door, &headers) {
+        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only").into_response();
+    }
+    match door.node.walks.1.get(&q.walk) {
+        Some(jpeg) => ([(axum::http::header::CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "no-store")], jpeg).into_response(),
+        None => refuse(StatusCode::NOT_FOUND, "no picture of that walk").into_response(),
+    }
+}
+
 /// `GET /owner/events`: what happens on the node as it happens, as server-sent events.
 async fn owner_events(State(door): State<Door>, headers: HeaderMap) -> axum::response::Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
@@ -386,6 +424,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
     let door = Door { node: node.clone(), owner: Arc::new(owner) };
     let owner = Router::new()
         .route("/owner/events", get(owner_events))
+        .route("/owner/frame", get(owner_frame))
         .route("/owner/{cmd}", post(owner_command))
         .with_state(door);
     let app = Router::new()
