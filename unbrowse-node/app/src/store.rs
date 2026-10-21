@@ -1,0 +1,241 @@
+//! What the node keeps on disk, beside the learner's own profiles and jars in `~/.unbrowse`:
+//!
+//! - `routes/<id>.json`: each route this node learned: the dependency graph and what the window shows about it;
+//! - `activity.jsonl`: one line per thing the node did for an agent or the owner, newest last;
+//! - `agents.json`, `vault.json`, `settings.json`: small indexes with no secret in them (keys are derived from the
+//!   root key, passwords live in the Keychain or are derived on demand).
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use unbrowse_learn::{Class, Graph};
+
+/// `~/.unbrowse`, or `UNBROWSE_HOME` when set (tests use a scratch folder so they never touch the owner's data).
+pub fn home() -> PathBuf {
+    if let Some(h) = std::env::var_os("UNBROWSE_HOME") {
+        return PathBuf::from(h);
+    }
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".unbrowse")
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// A value the caller supplies when the route runs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RouteInput {
+    pub name: String,
+    pub secret: bool,
+    pub default: Option<String>,
+}
+
+/// How the route has done when called through this node.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RouteStats {
+    pub calls: u64,
+    pub passed: u64,
+    pub last_ms: Option<u64>,
+    pub last_at: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+/// What became of the route on the chain, once it is listed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Listing {
+    /// The entry id on the Settlement contract (hex).
+    pub entry_id: String,
+    pub fee_unb: f64,
+    pub tx: String,
+    pub listed_at: u64,
+    pub live: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Route {
+    pub id: String,
+    pub site: String,
+    /// What the route does, in the owner's words.
+    pub what: String,
+    pub method: String,
+    /// The target's URL with every non-constant value as `{name}`.
+    pub path: String,
+    /// The page the flow starts from, walked again when the site drifts.
+    pub root: String,
+    pub inputs: Vec<RouteInput>,
+    pub steps: usize,
+    /// Some step needs the browser (a value only page code computes).
+    pub browser_assisted: bool,
+    /// Changes state on the site (anything but GET), so it is labelled a write.
+    pub write: bool,
+    /// Learned from one sighting; a value is unconfirmed until a second.
+    pub provisional: bool,
+    pub learned_at: u64,
+    #[serde(default)]
+    pub stats: RouteStats,
+    #[serde(default)]
+    pub listing: Option<Listing>,
+    pub graph: Graph,
+}
+
+impl Route {
+    pub fn from_graph(id: String, what: String, root: String, graph: Graph) -> Option<Self> {
+        let target = graph.steps.last()?;
+        let url: url::Url = target.url.replace('{', "%7B").replace('}', "%7D").parse().ok()?;
+        let site = url.host_str()?.to_string();
+        let path = target.url.splitn(4, '/').nth(3).map(|p| format!("/{p}")).unwrap_or_else(|| "/".into());
+        let mut inputs: Vec<RouteInput> = Vec::new();
+        for step in &graph.steps {
+            for f in &step.fields {
+                if let Class::Input { name, secret, default } = &f.class {
+                    if !inputs.iter().any(|i| &i.name == name) {
+                        inputs.push(RouteInput { name: name.clone(), secret: *secret, default: if *secret { None } else { default.clone() } });
+                    }
+                }
+            }
+        }
+        Some(Self {
+            id,
+            site,
+            what,
+            method: target.method.clone(),
+            path,
+            root,
+            inputs,
+            steps: graph.steps.len(),
+            browser_assisted: graph.steps.iter().any(|s| s.needs_browser),
+            write: target.method != "GET",
+            provisional: graph.provisional,
+            learned_at: now(),
+            stats: RouteStats::default(),
+            listing: None,
+            graph,
+        })
+    }
+}
+
+pub fn routes_dir() -> PathBuf {
+    home().join("routes")
+}
+
+pub fn load_routes() -> Vec<Route> {
+    let Ok(dir) = fs::read_dir(routes_dir()) else { return Vec::new() };
+    let mut out: Vec<Route> = dir
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_str(&fs::read_to_string(e.path()).ok()?).ok())
+        .collect();
+    out.sort_by(|a: &Route, b| b.learned_at.cmp(&a.learned_at));
+    out
+}
+
+pub fn load_route(id: &str) -> Option<Route> {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    serde_json::from_str(&fs::read_to_string(routes_dir().join(format!("{id}.json"))).ok()?).ok()
+}
+
+pub fn save_route(route: &Route) -> Result<(), String> {
+    write_json(&routes_dir().join(format!("{}.json", route.id)), route)
+}
+
+pub fn delete_route(id: &str) -> Result<(), String> {
+    if load_route(id).is_none() {
+        return Err(format!("no route {id}"));
+    }
+    fs::remove_file(routes_dir().join(format!("{id}.json"))).map_err(|e| e.to_string())
+}
+
+/// One thing the node did. Amounts are UNB (negative out of the deposit, positive in).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Activity {
+    pub at: u64,
+    /// Who asked: an agent's name, "You", or "Node" for the node's own work.
+    pub who: String,
+    pub site: String,
+    pub what: String,
+    /// call, learn, list, deposit, withdraw, pledge, key, claim, approval, vault
+    pub kind: String,
+    /// passed, failed, waiting, declined, done
+    pub result: String,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default)]
+    pub unb: Option<f64>,
+    #[serde(default)]
+    pub tx: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+pub fn log_activity(a: &Activity) {
+    let path = home().join("activity.jsonl");
+    let _ = fs::create_dir_all(home());
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(line) = serde_json::to_string(a) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+/// The newest `limit` lines, newest first.
+pub fn read_activity(limit: usize) -> Vec<Activity> {
+    let Ok(s) = fs::read_to_string(home().join("activity.jsonl")) else { return Vec::new() };
+    let mut out: Vec<Activity> = s.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(limit).collect();
+    out.truncate(limit);
+    out
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    pub map_while_browsing: bool,
+    pub hold_routes: bool,
+    pub signed_in_calls: bool,
+    pub paused: bool,
+    pub api_port: u16,
+    pub storage_gb: f64,
+    pub excluded: Vec<String>,
+    pub auto_buy: bool,
+    pub auto_buy_level: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            map_while_browsing: true,
+            hold_routes: false,
+            signed_in_calls: true,
+            paused: false,
+            api_port: 7788,
+            storage_gb: 4.0,
+            excluded: Vec::new(),
+            auto_buy: true,
+            auto_buy_level: 10_000.0,
+        }
+    }
+}
+
+pub fn load_settings() -> Settings {
+    read_json(&home().join("settings.json"))
+}
+
+pub fn save_settings(s: &Settings) -> Result<(), String> {
+    write_json(&home().join("settings.json"), s)
+}

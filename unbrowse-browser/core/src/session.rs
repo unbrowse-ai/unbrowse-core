@@ -307,6 +307,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     }
 
+    let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
     loop {
@@ -321,33 +322,28 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
                         // Responses too: the route DAG is built from the whole
                         // walk — requests and what they answered — not just the
                         // requests. A trace without responses cannot be learned.
-                        if v.get("method").and_then(|m| m.as_str()) == Some("Network.responseReceived") {
+                        // A response's headers arrive before its body has loaded (a fetch or XHR streams in
+                        // after `responseReceived`), so the headers wait here and the body is read when Chrome
+                        // reports the load finished. Asking at `responseReceived` returns nothing for most API calls.
+                        let method = v.get("method").and_then(|m| m.as_str()).unwrap_or_default();
+                        let request_id = v
+                            .pointer("/params/requestId")
+                            .and_then(|r| r.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        if method == "Network.responseReceived" {
                             let resp = v.pointer("/params/response").cloned().unwrap_or_default();
-                            let request_id = v
-                                .pointer("/params/requestId")
-                                .and_then(|r| r.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            // The body, while Chrome still holds it.
-                            let body = client
-                                .send_command(
-                                    "Network.getResponseBody",
-                                    Some(serde_json::json!({ "requestId": request_id })),
-                                    Some(&session_id),
-                                )
-                                .await
-                                .ok()
-                                .and_then(|b| b.get("body").and_then(|x| x.as_str()).map(|s| s.to_string()))
-                                .unwrap_or_default();
-                            log.write(serde_json::json!({
-                                "type": "response",
-                                "t": now_secs(),
-                                "url": resp.get("url").cloned().unwrap_or_default(),
-                                "status": resp.get("status").cloned().unwrap_or_default(),
-                                "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
-                                "headers": resp.get("headers").cloned().unwrap_or_default(),
-                                "body": body.chars().take(200_000).collect::<String>(),
-                            }));
+                            awaiting_body.insert(request_id.clone(), resp);
+                        }
+                        if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
+                            if let Some(resp) = awaiting_body.remove(&request_id) {
+                                let body = if method == "Network.loadingFinished" {
+                                    response_body(&client, &session_id, &request_id).await
+                                } else {
+                                    String::new()
+                                };
+                                log.write(response_line(&request_id, &resp, &body));
+                            }
                         }
                         if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
                             let req = v.pointer("/params/request").cloned().unwrap_or_default();
@@ -363,15 +359,26 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
                             log.write(serde_json::json!({
                                 "type": "request",
                                 "t": now_secs(),
+                                "requestId": request_id,
                                 "method": req.get("method").cloned().unwrap_or_default(),
                                 "url": req.get("url").cloned().unwrap_or_default(),
                                 "headers": headers,
+                                // A POST's body: the route needs it to know what the call sends.
+                                "postData": req.get("postData").cloned().unwrap_or_default(),
                             }));
                         }
                     }
                 }
             }
             Ok(Err(_)) | Err(_) => break,
+        }
+    }
+
+    // Responses still loading when the walk ends: read what Chrome has, so a slow call still pairs with its request.
+    if let Some(log) = log.as_mut() {
+        for (request_id, resp) in awaiting_body.drain() {
+            let body = response_body(&client, &session_id, &request_id).await;
+            log.write(response_line(&request_id, &resp, &body));
         }
     }
 
@@ -425,6 +432,32 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     Ok(session)
 }
 
+/// The response's body while Chrome still holds it. Binary bodies come back base64-encoded; they are never a
+/// route's answer, so they are left out rather than decoded.
+async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str) -> String {
+    client
+        .send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))
+        .await
+        .ok()
+        .filter(|b| !b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false))
+        .and_then(|b| b.get("body").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "response",
+        "t": now_secs(),
+        "requestId": request_id,
+        "url": resp.get("url").cloned().unwrap_or_default(),
+        "status": resp.get("status").cloned().unwrap_or_default(),
+        "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
+        "headers": resp.get("headers").cloned().unwrap_or_default(),
+        "body": body.chars().take(200_000).collect::<String>(),
+    })
+}
+
+
 /// The walk as HAR 1.2: the capture's request/response lines paired into
 /// entries. This is the harness-level hand-off — a mint produces a trace that
 /// route learning can build a graph from, with no CLI and no daemon involved.
@@ -440,11 +473,15 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 if url.starts_with("data:") || url.starts_with("blob:") {
                     continue;
                 }
-                pending.insert(url, v);
+                // Paired by Chrome's request ID when the log has one (a page often asks the same URL twice);
+                // older logs pair by URL.
+                let key = v.get("requestId").and_then(|r| r.as_str()).map(String::from).unwrap_or(url);
+                pending.insert(key, v);
             }
             Some("response") => {
                 let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
-                let Some(req) = pending.remove(&url) else { continue };
+                let key = v.get("requestId").and_then(|r| r.as_str()).map(String::from).unwrap_or_else(|| url.clone());
+                let Some(req) = pending.remove(&key).or_else(|| pending.remove(&url)) else { continue };
                 let pairs = |o: Option<&serde_json::Value>| -> Vec<serde_json::Value> {
                     o.and_then(|h| h.as_object())
                         .map(|h| {
@@ -472,6 +509,10 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                         "method": req.get("method").cloned().unwrap_or_default(),
                         "url": url,
                         "headers": pairs(req.get("headers")),
+                        "postData": req.get("postData").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|text| serde_json::json!({
+                            "mimeType": req.pointer("/headers/Content-Type").or_else(|| req.pointer("/headers/content-type")).cloned().unwrap_or_default(),
+                            "text": text,
+                        })),
                     },
                     "response": {
                         "status": v.get("status").cloned().unwrap_or(serde_json::json!(200)),
