@@ -82,7 +82,7 @@ pub struct Route {
     pub steps: usize,
     /// Some step needs the browser (a value only page code computes).
     pub browser_assisted: bool,
-    /// Changes state on the site (anything but GET), so it is labelled a write.
+    /// Changes state on the site, so it is labelled a write. See [`changes_state`].
     pub write: bool,
     /// Learned from one sighting; a value is unconfirmed until a second.
     pub provisional: bool,
@@ -120,7 +120,7 @@ impl Route {
             inputs,
             steps: graph.steps.len(),
             browser_assisted: graph.steps.iter().any(|s| s.needs_browser),
-            write: target.method != "GET",
+            write: changes_state(target),
             provisional: graph.provisional,
             learned_at: now(),
             stats: RouteStats::default(),
@@ -140,6 +140,7 @@ pub fn load_routes() -> Vec<Route> {
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_str(&fs::read_to_string(e.path()).ok()?).ok())
+        .map(relabel)
         .collect();
     out.sort_by(|a: &Route, b| b.learned_at.cmp(&a.learned_at));
     out
@@ -149,7 +150,33 @@ pub fn load_route(id: &str) -> Option<Route> {
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
-    serde_json::from_str(&fs::read_to_string(routes_dir().join(format!("{id}.json"))).ok()?).ok()
+    serde_json::from_str(&fs::read_to_string(routes_dir().join(format!("{id}.json"))).ok()?).ok().map(relabel)
+}
+
+/// Whether a step changes state on the site. Anything but GET and HEAD does, except the POSTs sites use only to
+/// ask: a search or query endpoint (Algolia's `/1/indexes/…/query`, a `/search`), or a GraphQL request that is a
+/// query rather than a mutation. Those read, and are not labelled writes.
+pub fn changes_state(step: &unbrowse_learn::Step) -> bool {
+    if matches!(step.method.as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    if step.method != "POST" {
+        return true;
+    }
+    let path = step.url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    let asks = matches!(last, "query" | "queries" | "search" | "_search" | "msearch" | "_msearch" | "autocomplete" | "suggest");
+    let graphql_query = path.contains("graphql")
+        && step.body.as_ref().and_then(|b| serde_json::to_string(b).ok()).is_some_and(|b| !b.contains("mutation"));
+    !(asks || graphql_query)
+}
+
+/// Routes saved before a labelling rule changed carry the old label; read them with the current one.
+fn relabel(mut r: Route) -> Route {
+    if let Some(last) = r.graph.steps.last() {
+        r.write = changes_state(last);
+    }
+    r
 }
 
 pub fn save_route(route: &Route) -> Result<(), String> {
@@ -238,4 +265,29 @@ pub fn load_settings() -> Settings {
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {
     write_json(&home().join("settings.json"), s)
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::changes_state;
+    use unbrowse_learn::Step;
+
+    fn step(method: &str, url: &str, body: Option<serde_json::Value>) -> Step {
+        serde_json::from_value(serde_json::json!({
+            "exchange": 0, "method": method, "status": 200, "url": url, "fields": [], "needs_browser": false,
+            "body": body.map(|b| serde_json::json!({ "kind": "json", "template": b, "types": {} })),
+        }))
+        .expect("step")
+    }
+
+    #[test]
+    fn asking_posts_are_reads() {
+        assert!(!changes_state(&step("GET", "https://crates.io/api/v1/crates?q={q}", None)));
+        assert!(!changes_state(&step("POST", "https://x-dsn.algolia.net/1/indexes/Item_dev/query?x-algolia-agent={a}", None)));
+        assert!(!changes_state(&step("POST", "https://api.example.com/v2/search", None)));
+        assert!(!changes_state(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "query Q { a }" })))));
+        assert!(changes_state(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "mutation M { a }" })))));
+        assert!(changes_state(&step("POST", "https://example.com/api/cart/items", None)));
+        assert!(changes_state(&step("DELETE", "https://example.com/api/search", None)));
+    }
 }
