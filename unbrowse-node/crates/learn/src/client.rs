@@ -400,6 +400,7 @@ impl Fetch for Runner {
                 response_body: Some(String::new()),
                 response_mime: "application/octet-stream".into(),
                 resource_type: Some("XHR".into()),
+                main_frame: None,
             });
         }
         let with_cookies = self.with_session_cookies(req);
@@ -463,6 +464,7 @@ mod tests {
                 response_body: Some(r#"{"crates":[{"name":"x"}]}"#.into()),
                 response_mime: "application/json".into(),
                 resource_type: Some("XHR".into()),
+                main_frame: None,
             }],
             inputs: vec![],
         };
@@ -490,6 +492,7 @@ mod tests {
             response_body: Some(r#"{"ok":true}"#.into()),
             response_mime: "application/json".into(),
             resource_type: Some("XHR".into()),
+            main_frame: None,
         };
         let api = |tok: &str| Exchange {
             method: "GET".into(),
@@ -501,6 +504,7 @@ mod tests {
             response_body: Some(r#"{"items":[{"id":7}]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         vec![
             Trace { exchanges: vec![page("tok_aaa_111111"), api("tok_aaa_111111")], inputs: vec![] },
@@ -519,6 +523,7 @@ mod tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: Some("Document".into()),
+            main_frame: None,
         };
         let api = |tok: &str| Exchange {
             method: "GET".into(),
@@ -530,6 +535,7 @@ mod tests {
             response_body: Some(r#"{"items":[{"id":7}]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         vec![
             Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] },
@@ -568,6 +574,7 @@ mod tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: Some("Document".into()),
+            main_frame: None,
         };
         let api = |tok: &str| Exchange {
             method: "GET".into(),
@@ -579,6 +586,7 @@ mod tests {
             response_body: Some(r#"{"items":[{"id":7}]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         let g = build(
             &[Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] },

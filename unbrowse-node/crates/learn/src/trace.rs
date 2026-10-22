@@ -21,6 +21,9 @@ pub struct Exchange {
     pub response_mime: String,
     /// The HAR `_resourceType` (e.g. `Document`, `XHR`, `Stylesheet`), when recorded.
     pub resource_type: Option<String>,
+    /// Whether the walk's main frame made the request, rather than a frame inside it (a challenge widget, an ad,
+    /// a consent banner). `None` when the log predates frames.
+    pub main_frame: Option<bool>,
 }
 
 impl Exchange {
@@ -143,27 +146,65 @@ pub struct Trace {
 }
 
 impl Exchange {
-    /// Whether this exchange belongs to the site's front door rather than its
-    /// API surface: a queue provider's pages, Cloudflare's challenge platform
-    /// and its probes. The browser passes these once at mint time; a call must
-    /// never replay them, so the learner drops them before building a route.
-    /// Their cookies then classify as `Minted`, which the jar supplies.
-    pub fn is_browser_world(&self) -> bool {
-        let host = self.url.host_str().unwrap_or_default();
-        let path = self.url.path();
-        host.starts_with("queue.")
-            || host.contains("challenges.cloudflare.com")
-            || host.contains("challenge-platform")
-            || path.contains("/cdn-cgi/")
+    /// Whether this may be a page the main frame was served, rather than a call or a frame's own document.
+    /// Without frames recorded, every document may be.
+    pub fn is_main_document(&self) -> bool {
+        self.main_frame != Some(false) && self.resource_type.as_deref() == Some("Document")
+    }
+
+    /// Whether the site answered with a refusal a door gives while it decides.
+    pub fn is_refused(&self) -> bool {
+        REFUSED.contains(&self.status)
     }
 }
 
+/// The statuses a door answers a page with while it decides: forbidden, too many requests, unavailable.
+pub const REFUSED: [u16; 3] = [403, 429, 503];
+
 impl Trace {
-    /// The trace without its front-door exchanges: what a route may contain.
+    /// The site's front door, read from the walk itself: from the first page the main frame was refused (or
+    /// served by another site, as a waiting room is) to the page of the site's own that it was finally let
+    /// through to. Everything in between is the door: the challenge, its scripts and probes, the vendor's
+    /// frames. The browser passed it at mint time; a route never replays it, and its cookies come from the jar.
+    pub fn door(&self, site: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut inside = false;
+        for (i, e) in self.exchanges.iter().enumerate() {
+            if e.is_main_document() {
+                let own = e.url.host_str().is_some_and(|h| h.ends_with(site));
+                // Another site's document is a waiting room only when it is known to be the main frame's: in a log
+                // without frames it may be an ad's or a widget's frame.
+                if own || e.main_frame == Some(true) {
+                    inside = !own || e.is_refused();
+                }
+            }
+            if inside {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// The hosts the walk's door was made of: the gates it passed on the way to the site.
+    pub fn gates(&self, site: &str) -> Vec<String> {
+        let mut hosts: Vec<String> = self
+            .door(site)
+            .into_iter()
+            .map(|i| &self.exchanges[i].url)
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .filter_map(|u| u.host_str().map(String::from))
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    }
+
+    /// The trace without its front door: what a route may contain.
     /// Indices shift, so this runs before anything else looks at exchanges.
-    pub fn without_browser_world(&self) -> Trace {
+    pub fn without_door(&self, site: &str) -> Trace {
+        let door = self.door(site);
         Trace {
-            exchanges: self.exchanges.iter().filter(|e| !e.is_browser_world()).cloned().collect(),
+            exchanges: self.exchanges.iter().enumerate().filter(|(i, _)| !door.contains(i)).map(|(_, e)| e.clone()).collect(),
             inputs: self.inputs.clone(),
         }
     }
@@ -192,6 +233,7 @@ impl HarEntry {
             response_body: self.response.content.text.filter(|_| self.response.content.encoding.is_none()),
             response_mime: self.response.content.mime_type.unwrap_or_default(),
             resource_type: self.resource_type,
+            main_frame: self.main_frame,
         })
     }
 }
@@ -215,6 +257,9 @@ pub(crate) struct HarEntry {
     /// Chrome's `_resourceType`; `None` when the HAR omits it.
     #[serde(rename = "_resourceType", default)]
     resource_type: Option<String>,
+    /// Whether the main frame made it; logs without frames say nothing.
+    #[serde(rename = "_mainFrame", default)]
+    main_frame: Option<bool>,
 }
 
 #[derive(Deserialize)]
