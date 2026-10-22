@@ -302,7 +302,7 @@ impl BrowserMint {
         // The linked engine first, as `mint` does: one library call walks the root with capture on. The CLI below is
         // the fallback for a machine where the engine can't launch Chrome.
         if let Ok(url) = url::Url::parse(root) {
-            if let Some(session) = self.mint_in_process(&url) {
+            if let Some(session) = self.mint_in_process(&url)? {
                 if let Some(trace) = crate::walk::trace_from_walk(&self.capture_dir, &self.session) {
                     return Ok(Sighting { trace, session });
                 }
@@ -401,8 +401,9 @@ fn pass_challenge(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<b
 
 impl BrowserMint {
     /// The engine's own mint: one library call, no process boundary.
-    fn mint_in_process(&self, url: &url::Url) -> Option<MintedSession> {
-        let rt = tokio::runtime::Runtime::new().ok()?;
+    fn mint_in_process(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
+        let rt = tokio::runtime::Runtime::new()
+            .map_err(|e| MintError::Browser(format!("mint runtime: {e}")))?;
         let opts = agent_browser_core::session::MintOptions {
             url: url.to_string(),
             session: self.session.clone(),
@@ -429,14 +430,20 @@ impl BrowserMint {
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,
             Err(e) => {
+                // An unresolved door is not a launch failure: keep the
+                // browser and capture intact instead of launching a second
+                // browser through the CLI and discarding the evidence.
+                if e.starts_with("mint unresolved (") {
+                    return Err(MintError::Browser(e));
+                }
                 eprintln!("[mint] in-process engine: {e}");
-                return None;
+                return Ok(None);
             }
         };
         // A walk that produced no cookies is still a walk: plenty of sites set
         // none, and the page loading is the proof. Only a failed launch falls
         // through to the CLI path.
-        Some(session)
+        Ok(Some(session))
     }
 }
 
@@ -446,7 +453,7 @@ impl Mint for BrowserMint {
         // mint is a library call — launch, walk, harvest — with no daemon, no
         // socket, and no launch-frozen environment. The CLI path below stays as
         // the fallback for a machine where the engine cannot launch Chrome.
-        if let Some(session) = self.mint_in_process(url) {
+        if let Some(session) = self.mint_in_process(url)? {
             return Ok(session);
         }
         let _ = std::fs::remove_dir_all(&self.capture_dir);
@@ -486,7 +493,15 @@ impl Mint for BrowserMint {
             // passed by clicking "Verify you are human" and waiting out the
             // clearance, which is behavior, not spoofing.
             let _ = pass_challenge(&ab);
-            if !ab(&["get", "url"])?.contains("captcha") {
+            let title = ab(&["get", "title"])?;
+            let snapshot = ab(&["snapshot"])?;
+            let page = format!("{title}\n{snapshot}");
+            if !title.trim().is_empty()
+                && !crate::solver::ChallengeSolver::is_challenge(200, &page)
+                && !page.contains("Verify you are human")
+                && !page.contains("Human Verification")
+                && !page.contains("Access Denied")
+            {
                 landed = true;
                 break;
             }
