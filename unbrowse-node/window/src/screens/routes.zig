@@ -118,10 +118,9 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
     const btns = ui.div(c).row().gap(4);
     defer btns.end();
     if (look.secondary(c, "Try it", .{ .size = .xs })) openRun(a, r);
-    if (look.secondary(c, if (ch != null and ch.?.live) "Price" else "List", .{ .size = .xs, .disabled = !a.chainUp() })) {
+    if (look.secondary(c, if (ch != null and ch.?.live) "Manage" else "List", .{ .size = .xs, .disabled = !a.chainUp() })) {
         a.open(.list_route);
         a.target.set(r.id);
-        a.fields[0].set(c.print("{d}", .{if (ch != null and ch.?.live) ch.?.fee else 0.1}));
     }
     if (look.ghost(c, "Delete", .{})) {
         a.open(.delete_route);
@@ -206,17 +205,25 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
     const ch = chainOf(a, r.id);
     const live = ch != null and ch.?.live;
     const d = kit.dialog(c, "list", &a.dialog_open, .{
-        .title = if (live) c.print("Price {s}", .{r.what}) else c.print("List {s}", .{r.what}),
-        .description = if (live) "Agents pay this fee per detail fetch that passes. 60% comes to you, 30% to the site, 10% to the nodes holding it." else "Listing lets other agents find and pay for this route. It locks a refundable listing pledge of 1,000 UNB from your pledged UNB; it never buys ranking.",
+        .title = if (live) r.what else c.print("List {s}", .{r.what}),
+        .description = if (live) "Agents pay your node's fee per detail fetch that passes. 60% comes to you, 30% to the site, 10% to the nodes holding it." else "Listing lets other agents find and pay for this route. It locks a refundable listing pledge of 1,000 UNB from your pledged UNB; it never buys ranking.",
         .ok = "",
         .cancel = "",
         .width = 500,
     }) orelse return;
-    const n = a.number(0) orelse 0;
+    const wallet = a.store.get(.wallet) orelse types.Wallet{};
+    const n = wallet.fee;
     {
-        const f = look.field(c, "Detail fee per fetch, UNB", .{ .hint = if (n > 0) c.print("You earn {s} UNB each time an agent's fetch passes. A failed call is never charged.", .{fmt.unbd(fa, n * 0.6, 3)}) else "Set a fee above zero." });
-        _ = ui.textField(c, &a.fields[0], .{ .width = .fill });
-        f.end();
+        const row_ = ui.div(c).row().wFull().gap(16).itemsCenter();
+        defer row_.end();
+        const col = ui.div(c).column().grow().gap(2);
+        look.label(c, if (n > 0) c.print("{s} UNB a fetch, your node's fee", .{fmt.unbd(fa, n, 3)}) else "Your node has no fee yet");
+        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. You earn {s} UNB each time an agent's fetch passes; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.unbd(fa, n * 0.6, 3) }) else "Set one on Wallet; it prices every route you list.");
+        col.end();
+        if (look.secondary(c, "Change on Wallet", .{})) {
+            a.close();
+            a.go(.wallet);
+        }
     }
     if (live) {
         const row_ = ui.div(c).row().wFull().gap(16).itemsCenter();
@@ -234,8 +241,8 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         defer f.end();
         if (live and look.danger(c, "Delist", .{ .loading = a.store.isBusy("delist") })) a.store.actWith(.close, "delist", "delist_route", .{ .id = r.id });
         if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-        if (look.primary(c, if (live) "Publish new fee" else "List it", .{ .size = .md, .disabled = !(n > 0), .loading = a.store.isBusy("save") }))
-            a.store.actWith(.close, "save", if (live) "set_route_fee" else "list_route", .{ .id = r.id, .fee = n });
+        if (!live and look.primary(c, "List it", .{ .size = .md, .disabled = !(n > 0), .loading = a.store.isBusy("save") }))
+            a.store.actWith(.close, "save", "list_route", .{ .id = r.id });
     }
     _ = d.end();
 }

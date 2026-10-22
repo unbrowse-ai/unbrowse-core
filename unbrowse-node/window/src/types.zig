@@ -22,7 +22,7 @@ pub const Settings = struct {
 
 pub const RouteInput = struct { name: []const u8 = "", secret: bool = false, default: ?[]const u8 = null };
 pub const Stats = struct { calls: f64 = 0, passed: f64 = 0, last_ms: ?f64 = null, last_at: ?f64 = null, last_error: ?[]const u8 = null };
-pub const Listing = struct { entry_id: []const u8 = "", fee_unb: f64 = 0, tx: []const u8 = "", listed_at: f64 = 0, live: bool = false };
+pub const Listing = struct { entry_id: []const u8 = "", tx: []const u8 = "", listed_at: f64 = 0, live: bool = false };
 pub const Route = struct {
     id: []const u8 = "",
     site: []const u8 = "",
@@ -109,7 +109,12 @@ pub const Wallet = struct {
     p_list: f64 = 1000,
     p_hold: f64 = 100,
     earned: Earned = .{},
+    /// The node's detail fee, for every route it lists.
+    fee: f64 = 0,
+    pricing: Pricing = .{},
 };
+/// How the node's fee moves: by hand, or with demand once an epoch between a floor and a ceiling.
+pub const Pricing = struct { auto: bool = false, floor: f64 = 0.01, ceiling: f64 = 1, epoch: f64 = 0, block: f64 = 0, lines: f64 = 0 };
 pub const BoardRow = struct { contributor: []const u8 = "", entries: f64 = 0, lines: f64 = 0, earned: f64 = 0, sites: f64 = 0 };
 
 /// One event of the agent's eye: every kind's fields, those it lacks left at their defaults.
