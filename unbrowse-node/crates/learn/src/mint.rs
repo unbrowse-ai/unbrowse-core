@@ -278,6 +278,7 @@ impl BrowserMint {
             response_body: if body.is_empty() { None } else { Some(body) },
             response_mime: mime,
             resource_type: None,
+            main_frame: None,
         })
     }
 }

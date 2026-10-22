@@ -245,6 +245,7 @@ mod tests {
             response_body: Some(body.into()),
             response_mime: String::new(),
             resource_type: None,
+            main_frame: None,
         }
     }
 

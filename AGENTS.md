@@ -63,10 +63,16 @@ The first is the cheapest and the one that bites most often: the same jar and
 the same transport draw an interstitial without a browser-shaped `accept`
 header, and pass with it.
 
-**Gates are named from the site's own traffic, never guessed.** The walk
-records the vendors' hosts (`px-cloud.net`, `awswaf`, `queue-it`, and kin);
-`walk::is_gatekeeper` recognises them; the route's goal is the site's own
-page, never a gate's frame.
+**Gates are read from the site's own traffic, never named.** The capture
+records what Chrome measured for every request: its resource type and its
+frame. The door is the stretch of the walk from the first page the main frame
+was refused (403, 429, 503) or served by another site, to the site's own page
+it was let through to (`Trace::door`); its hosts are the gates
+(`Trace::gates`). The route's goal is the site's own page, never a frame's.
+A cookie issued by a step plain HTTP cannot make (a value with no source the
+walk shows, or a body it cannot read) is the jar's, wherever that step sits.
+A call that sends the walked page's own address back is reporting the page,
+never answering it.
 
 **Measure, do not infer.** Every claim in this repository came from an
 instrument, and each has a cheap verifier:

@@ -150,6 +150,7 @@ impl Fetch for HttpFetch {
             response_body: Some(body),
             response_mime,
             resource_type: None,
+            main_frame: None,
         })
     }
 }
@@ -251,6 +252,7 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
                 response_body: Some(String::new()),
                 response_mime: "application/octet-stream".into(),
                 resource_type: Some("XHR".into()),
+                main_frame: None,
             };
             steps.push((step.url.clone(), 200));
             responses.insert(step.exchange, ex);
@@ -492,6 +494,7 @@ mod tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: Some("Document".into()),
+            main_frame: None,
         };
         let api = |pxhd: &str| Exchange {
             method: "GET".into(),
@@ -503,6 +506,7 @@ mod tests {
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         vec![
             crate::trace::Trace { exchanges: vec![page.clone(), api("px_aaa_111111")], inputs: vec![] },
@@ -529,6 +533,7 @@ mod tests {
                 response_body: Some(r#"{"items":[]}"#.into()),
                 response_mime: "application/json".into(),
                 resource_type: None,
+                main_frame: None,
             })
         }
 
@@ -569,6 +574,7 @@ mod reseed_tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: Some("Document".into()),
+            main_frame: None,
         };
         let api = |pxhd: &str| Exchange {
             method: "GET".into(),
@@ -580,6 +586,7 @@ mod reseed_tests {
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         vec![
             crate::trace::Trace { exchanges: vec![page, api("px_aaa_111111")], inputs: vec![] },
@@ -606,6 +613,7 @@ mod reseed_tests {
                 response_body: Some(r#"{"items":[]}"#.into()),
                 response_mime: "application/json".into(),
                 resource_type: None,
+                main_frame: None,
             })
         }
 
