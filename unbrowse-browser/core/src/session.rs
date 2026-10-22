@@ -133,11 +133,38 @@ const NUDGE: &str = r#"(() => {
   return 'scrolled';
 })()"#;
 
+// Inspect rendered page state, not cookie presence or URL substrings: a
+// Cloudflare interstitial keeps the protected URL and can issue cookies while
+// still refusing navigation. Ordinary pages may load Turnstile widgets, so a
+// widget alone is not a blocked document.
+const PAGE_STATE: &str = r#"(() => {
+  const title = document.title.toLowerCase();
+  const text = (document.body?.innerText || '').slice(0, 16000).toLowerCase();
+  const blocked = !!window._cf_chl_opt
+    || /just a moment|human verification|performing security verification|access denied/.test(title)
+    || /performing security verification|verify you are human|verify you’re a human/.test(text);
+  if (blocked) return 'challenge';
+  if (location.href === 'about:blank' || document.readyState === 'loading' || !document.body) return 'loading';
+  return 'ready';
+})()"#;
+
+async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> String {
+    client.send_command(
+        "Runtime.evaluate",
+        Some(serde_json::json!({"expression": PAGE_STATE, "returnByValue": true})),
+        Some(session),
+    ).await.ok()
+        .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
+        .unwrap_or_else(|| "loading".to_string())
+}
+
 /// Mint a session: walk one URL in a real browser and hand back everything the
 /// walk issued — cookies and widget tokens — for plain HTTP to carry.
 ///
 /// This is the whole browser dependency in one call: launch, navigate, wait,
-/// harvest. The caller never sees CDP.
+/// harvest. An unresolved challenge returns an error, never a partial jar.
+/// Headed browsers remain open for a human handoff until closed by the user;
+/// attached browsers are always left under their original owner's control.
 pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     use crate::cdp::chrome::{launch_chrome, LaunchOptions};
     use crate::cdp::client::CdpClient;
@@ -302,28 +329,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         if tokio::time::Instant::now() >= pass_deadline {
             break;
         }
-        let probe = client
-            .send_command(
-                "Runtime.evaluate",
-                Some(serde_json::json!({
-                    "expression": "document.title + '|' + location.href",
-                    "returnByValue": true,
-                })),
-                Some(&session_id),
-            )
-            .await
-            .ok();
-        let seen = probe
-            .as_ref()
-            .and_then(|p| p.pointer("/result/value").and_then(|v| v.as_str()))
-            .unwrap_or_default()
-            .to_string();
-        let still_a_door = seen.contains("Just a moment")
-            || seen.contains("Human Verification")
-            || seen.contains("Performing security verification")
-            || seen.contains("Access Denied")
-            || seen.contains("captcha");
-        if !still_a_door && !seen.is_empty() {
+        if page_state(&client, &session_id).await == "ready" {
             break;
         }
         match cast.as_mut() {
@@ -448,6 +454,26 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
 
     if let Some(c) = cast.take() {
         c.settle(&client, &session_id).await;
+    }
+
+    // Recheck after recording too: the document can re-enter a challenge
+    // after issuing clearance. Preserve the capture and browser, not a false
+    // successful mint, so a human can finish verification in this session.
+    let state = page_state(&client, &session_id).await;
+    if state != "ready" {
+        let handoff = if let Some(c) = chrome.take() {
+            if opts.headed {
+                let endpoint = c.ws_url.clone();
+                c.preserve_until_closed();
+                format!("browser left open for verification; reconnect at {endpoint}")
+            } else {
+                drop(c);
+                "headless browser closed; retry in a headed browser".to_string()
+            }
+        } else {
+            "attached browser left open for verification".to_string()
+        };
+        return Err(format!("mint unresolved ({state}); {handoff}"));
     }
 
     // Harvest: the cookies the browser would send are the session.
