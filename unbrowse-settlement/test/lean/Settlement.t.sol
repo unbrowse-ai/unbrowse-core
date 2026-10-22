@@ -78,8 +78,10 @@ contract LeanSettlementTest is Test {
     }
 
     function _list(address who, bytes32 id, string memory domain, uint256 fee) internal {
-        vm.prank(who);
-        s.listEntry(id, domain, fee, "a route");
+        vm.startPrank(who);
+        s.setFee(fee);
+        s.listEntry(id, domain, "a route");
+        vm.stopPrank();
     }
 
     function _hold(address who, bytes32 id) internal {
@@ -747,12 +749,12 @@ contract LeanSettlementTest is Test {
         _list(contributor, keccak256("c"), DOMAIN, 1 ether); // uses the second P_LIST
         vm.prank(contributor);
         vm.expectRevert(LeanSettlement.InsufficientFreePledge.selector);
-        s.listEntry(keccak256("d"), DOMAIN, 1 ether, "one too many");
+        s.listEntry(keccak256("d"), DOMAIN, "one too many");
 
         address nobody = makeAddr("nobody");
         vm.prank(nobody);
         vm.expectRevert(LeanSettlement.InsufficientFreePledge.selector);
-        s.listEntry(keccak256("e"), DOMAIN, 1 ether, "no pledge");
+        s.listEntry(keccak256("e"), DOMAIN, "no pledge");
     }
 
     function test_holding_limitedByPledge() public {
@@ -768,10 +770,12 @@ contract LeanSettlementTest is Test {
 
     function test_listEntry_emitsRegistryEvent() public {
         bytes32 id = keccak256("c");
+        vm.startPrank(contributor);
+        s.setFee(2 ether);
         vm.expectEmit(true, true, false, true, address(s));
-        emit LeanSettlement.EntryListed(id, contributor, DOMAIN, 2 ether, "search products");
-        vm.prank(contributor);
-        s.listEntry(id, DOMAIN, 2 ether, "search products");
+        emit LeanSettlement.EntryListed(id, contributor, DOMAIN, "search products");
+        s.listEntry(id, DOMAIN, "search products");
+        vm.stopPrank();
         (address c, bytes32 dh, uint256 fee, bool live) = s.entry(id);
         assertEq(c, contributor);
         assertEq(dh, keccak256(bytes(DOMAIN)));
@@ -782,13 +786,13 @@ contract LeanSettlementTest is Test {
     function test_listEntry_firstListerKeepsIt() public {
         vm.prank(contributor2);
         vm.expectRevert(LeanSettlement.EntryTaken.selector);
-        s.listEntry(ENTRY_A, DOMAIN, 1 ether, "copy");
+        s.listEntry(ENTRY_A, DOMAIN, "copy");
 
         vm.prank(contributor);
         s.delistEntry(ENTRY_A);
         vm.prank(contributor2);
         vm.expectRevert(LeanSettlement.EntryTaken.selector);
-        s.listEntry(ENTRY_A, DOMAIN, 1 ether, "copy");
+        s.listEntry(ENTRY_A, DOMAIN, "copy");
 
         // The contributor can relist from its remaining free pledge.
         _list(contributor, ENTRY_A, DOMAIN, 3 ether);
@@ -797,17 +801,23 @@ contract LeanSettlementTest is Test {
         assertTrue(live);
     }
 
-    function test_setFee_contributorOnly() public {
-        vm.prank(contributor2);
-        vm.expectRevert(LeanSettlement.NotContributor.selector);
-        s.setFee(ENTRY_A, 9 ether);
+    function test_setFee_pricesEveryEntryOfTheNode() public {
+        bytes32 second = keccak256("c");
+        _list(contributor, second, DOMAIN, 1 ether);
 
         vm.expectEmit(true, false, false, true, address(s));
-        emit LeanSettlement.FeeSet(ENTRY_A, 9 ether);
+        emit LeanSettlement.FeeSet(contributor, 9 ether);
         vm.prank(contributor);
-        s.setFee(ENTRY_A, 9 ether);
-        (,, uint256 fee,) = s.entry(ENTRY_A);
-        assertEq(fee, 9 ether);
+        s.setFee(9 ether);
+        (,, uint256 a,) = s.entry(ENTRY_A);
+        (,, uint256 b,) = s.entry(second);
+        assertEq(a, 9 ether);
+        assertEq(b, 9 ether);
+        assertEq(s.feeOf(contributor), 9 ether);
+
+        // Another node's price is its own.
+        (,, uint256 other,) = s.entry(ENTRY_B);
+        assertEq(other, 1 ether);
     }
 
     function test_delist_unbondsThenReleases() public {

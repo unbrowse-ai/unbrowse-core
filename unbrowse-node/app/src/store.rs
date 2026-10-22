@@ -61,7 +61,6 @@ pub struct RouteStats {
 pub struct Listing {
     /// The entry id on the Settlement contract (hex).
     pub entry_id: String,
-    pub fee_unb: f64,
     pub tx: String,
     pub listed_at: u64,
     pub live: bool,
@@ -259,12 +258,75 @@ impl Default for Settings {
     }
 }
 
+/// The node's price: one detail fee for every route it lists, set on the chain, and whether the node moves it with
+/// demand once an epoch, between the owner's floor and ceiling.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pricing {
+    pub auto: bool,
+    pub floor: f64,
+    pub ceiling: f64,
+    /// The epoch the fee was last looked at, the block that look ended on, and the paid fetches it counted.
+    pub epoch: u64,
+    pub block: u64,
+    pub lines: u64,
+}
+
+impl Default for Pricing {
+    fn default() -> Self {
+        Self { auto: false, floor: 0.01, ceiling: 1.0, epoch: 0, block: 0, lines: 0 }
+    }
+}
+
+impl Pricing {
+    /// The next epoch's fee: up a tenth when more paid fetches came than the epoch before, down a tenth when fewer
+    /// or none came, the same when demand held; always within the floor and ceiling.
+    pub fn next_fee(&self, fee: f64, lines: u64) -> f64 {
+        let moved = if lines > self.lines {
+            fee * 1.1
+        } else if lines < self.lines || lines == 0 {
+            fee * 0.9
+        } else {
+            fee
+        };
+        let rounded = (moved * 1e6).round() / 1e6;
+        rounded.clamp(self.floor, self.ceiling.max(self.floor))
+    }
+}
+
+pub fn load_pricing() -> Pricing {
+    read_json(&home().join("pricing.json"))
+}
+
+pub fn save_pricing(p: &Pricing) -> Result<(), String> {
+    write_json(&home().join("pricing.json"), p)
+}
+
 pub fn load_settings() -> Settings {
     read_json(&home().join("settings.json"))
 }
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {
     write_json(&home().join("settings.json"), s)
+}
+
+#[cfg(test)]
+mod pricing_tests {
+    use super::Pricing;
+
+    fn after(lines_before: u64) -> Pricing {
+        Pricing { auto: true, floor: 0.05, ceiling: 0.2, lines: lines_before, ..Pricing::default() }
+    }
+
+    #[test]
+    fn the_fee_follows_demand_within_its_bounds() {
+        assert_eq!(after(3).next_fee(0.1, 5), 0.11, "more paid fetches raise it");
+        assert_eq!(after(5).next_fee(0.1, 3), 0.09, "fewer lower it");
+        assert_eq!(after(4).next_fee(0.1, 4), 0.1, "steady demand holds it");
+        assert_eq!(after(0).next_fee(0.1, 0), 0.09, "no demand at all lowers it");
+        assert_eq!(after(1).next_fee(0.195, 9), 0.2, "never above the ceiling");
+        assert_eq!(after(9).next_fee(0.052, 1), 0.05, "never below the floor");
+    }
 }
 
 #[cfg(test)]

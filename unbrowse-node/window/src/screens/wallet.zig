@@ -94,6 +94,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             if (unpledge_ready and look.primary(c, "Release unpledged UNB", .{ .loading = a.store.isBusy("unpledged") })) a.store.act(.generic, "unpledged", "unpledge", "{}");
         }
     }
+    price(a, c, w);
     keys(a, c);
     {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
@@ -137,6 +138,74 @@ pub fn view(a: *App, c: *ui.Context) void {
             it.right();
         }
     }
+}
+
+/// The node's price: one fee for every route it lists, set by hand or moved with demand once an epoch.
+fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
+    const fa = c.alloc();
+    const p = look.panel(c, "Your price", if (w.pricing.auto) c.print("Follows demand between {s} and {s} UNB", .{ fmt.unbd(fa, w.pricing.floor, 3), fmt.unbd(fa, w.pricing.ceiling, 3) }) else "Set by you");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    const r = ui.div(c).row().wFull().gap(16).itemsCenter();
+    defer r.end();
+    const col = ui.div(c).column().grow().gap(2);
+    look.label(c, if (w.fee > 0) c.print("{s} UNB a fetch, for every route you list", .{fmt.unbd(fa, w.fee, 3)}) else "No fee yet: set one to list routes");
+    look.small(c, if (w.pricing.auto) c.print("Each new epoch the fee moves up a tenth if more paid fetches came than the epoch before, down a tenth if fewer or none. Last epoch: {d} paid fetches.", .{w.pricing.lines}) else "One write on the chain reprices every listed route at once.");
+    col.end();
+    if (look.secondary(c, if (w.fee > 0) "Change price" else "Set price", .{})) {
+        a.open(.pricing);
+        a.auto_fee = w.pricing.auto;
+        var buf: [32]u8 = undefined;
+        a.fields[0].set(std.fmt.bufPrint(&buf, "{d}", .{if (w.fee > 0) w.fee else 0.1}) catch "");
+        a.fields[1].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.floor}) catch "");
+        a.fields[2].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.ceiling}) catch "");
+    }
+}
+
+fn pricingDialog(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const d = kit.dialog(c, "pricing", &a.dialog_open, .{ .title = "Your price", .description = "Agents pay this fee per detail fetch that passes, on every route your node lists. 60% comes to you, 30% to the site, 10% to the nodes holding it.", .ok = "", .cancel = "", .width = 500 }) orelse return;
+    const fee = a.number(0) orelse 0;
+    const floor = a.number(1) orelse 0;
+    const ceiling = a.number(2) orelse 0;
+    {
+        const f = look.field(c, "Detail fee per fetch, UNB", .{ .hint = if (fee > 0) c.print("You earn {s} UNB each time an agent's fetch passes.", .{fmt.unbd(fa, fee * 0.6, 3)}) else "Set a fee above zero." });
+        _ = ui.textField(c, &a.fields[0], .{ .width = .fill });
+        f.end();
+    }
+    {
+        const r = ui.div(c).row().wFull().gap(16).itemsStart();
+        defer r.end();
+        const w = ui.div(c).column().grow().gap(2);
+        look.label(c, "Adjust with demand");
+        look.small(c, "Once an epoch: up a tenth when more paid fetches came than the epoch before, down a tenth when fewer or none, never past your bounds.");
+        w.end();
+        _ = ui.toggle(c, "", &a.auto_fee);
+    }
+    const bad_bounds = a.auto_fee and (floor <= 0 or ceiling < floor);
+    if (a.auto_fee) {
+        const r = ui.div(c).row().wFull().gap(12);
+        defer r.end();
+        inline for (.{ .{ 1, "Floor, UNB" }, .{ 2, "Ceiling, UNB" } }) |fl| {
+            const col = ui.div(c).column().grow().minW(0);
+            defer col.end();
+            const f = look.field(c, fl[1], .{});
+            _ = ui.textField(c, &a.fields[fl[0]], .{ .width = .fill });
+            f.end();
+        }
+    }
+    if (bad_bounds) look.failText(c, "Set a floor above zero and a ceiling at or above it.");
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        if (look.primary(c, "Save price", .{ .size = .md, .disabled = !(fee > 0) or bad_bounds, .loading = a.store.isBusy("price") }))
+            a.store.actWith(.close, "price", "set_pricing", .{ .fee = fee, .auto = a.auto_fee, .floor = if (a.auto_fee) floor else 0.01, .ceiling = if (a.auto_fee) ceiling else 1 });
+    }
+    _ = d.end();
 }
 
 fn card(c: *ui.Context) void {
@@ -250,6 +319,7 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
         .move => moveDialog(a, c),
         .new_key => newKey(a, c),
         .revoke => revoke(a, c),
+        .pricing => pricingDialog(a, c),
         else => {},
     }
 }
