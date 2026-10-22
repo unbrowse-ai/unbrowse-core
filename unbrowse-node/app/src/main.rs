@@ -334,28 +334,69 @@ async fn advance_day(node: St<'_>) -> Result<(), String> {
     chain::advance_day(&node.chain).await
 }
 
-async fn list_route(node: St<'_>, id: String, fee: f64) -> Result<store::Route, String> {
+/// Lists the route at the node's fee, which must be set first: the price belongs to the node.
+async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let mut route = store::load_route(&id).ok_or("no such route")?;
-    if fee <= 0.0 {
-        return Err("set a fee above zero".into());
+    if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
+        return Err("set your node's fee on Wallet first".into());
     }
-    let tx = chain::list_entry(&node.chain, node.key()?, &id, &route.site, fee, &route.what).await?;
-    route.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), fee_unb: fee, tx, listed_at: store::now(), live: true });
+    let tx = chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?;
+    route.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true });
     store::save_route(&route)?;
     let _ = node.events.emit("activity", ());
     Ok(route)
 }
 
-async fn set_route_fee(node: St<'_>, id: String, fee: f64) -> Result<store::Route, String> {
-    let mut route = store::load_route(&id).ok_or("no such route")?;
-    let tx = chain::set_fee(&node.chain, node.key()?, &id, fee).await?;
-    if let Some(l) = route.listing.as_mut() {
-        l.fee_unb = fee;
-        l.tx = tx;
+/// The owner sets the node's fee, and whether it follows demand between a floor and a ceiling. Turning the auto
+/// mode on starts its count afresh from this block.
+async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f64) -> Result<store::Pricing, String> {
+    if fee <= 0.0 || (auto && (floor <= 0.0 || ceiling < floor)) {
+        return Err(if fee <= 0.0 { "set a fee above zero" } else { "set a floor above zero and a ceiling at or above it" }.into());
     }
-    store::save_route(&route)?;
+    let fee = if auto { fee.clamp(floor, ceiling) } else { fee };
+    let mut p = store::load_pricing();
+    if auto && !p.auto {
+        let block = chain::latest_block(&node.chain).await?;
+        p.epoch = chain::current_epoch(&node.chain).await?;
+        p.block = block;
+        p.lines = 0;
+    }
+    p.auto = auto;
+    if auto {
+        p.floor = floor;
+        p.ceiling = ceiling;
+    }
+    if (chain::fee_of(&node.chain, node.key()?).await? - fee).abs() > 1e-9 {
+        done(&node, chain::set_fee(&node.chain, node.key()?, fee, None).await).await?;
+    }
+    store::save_pricing(&p)?;
     let _ = node.events.emit("activity", ());
-    Ok(route)
+    Ok(p)
+}
+
+/// Once an epoch, an auto-priced node moves its fee with the paid fetches its routes drew since the last look.
+async fn reprice(node: &Node) -> Result<(), String> {
+    let mut p = store::load_pricing();
+    if !p.auto {
+        return Ok(());
+    }
+    let epoch = chain::current_epoch(&node.chain).await?;
+    if epoch <= p.epoch {
+        return Ok(());
+    }
+    let (lines, block) = chain::paid_since(&node.chain, node.key()?, p.block).await?;
+    let listed = store::load_routes().iter().any(|r| r.listing.as_ref().is_some_and(|l| l.live));
+    let fee = chain::fee_of(&node.chain, node.key()?).await?;
+    let next = p.next_fee(fee, lines);
+    if listed && fee > 0.0 && (next - fee).abs() > 1e-9 {
+        let why = format!("{lines} paid fetch{} last epoch, {} the one before", if lines == 1 { "" } else { "es" }, p.lines);
+        chain::set_fee(&node.chain, node.key()?, next, Some(why)).await?;
+        let _ = node.events.emit("activity", ());
+    }
+    p.epoch = epoch;
+    p.block = block;
+    p.lines = lines;
+    store::save_pricing(&p)
 }
 
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
@@ -532,8 +573,8 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "request_unpledge" => out(request_unpledge(node, arg(a, "amount")?).await?),
         "unpledge" => out(unpledge(node).await?),
         "advance_day" => out(advance_day(node).await?),
-        "list_route" => out(list_route(node, arg(a, "id")?, arg(a, "fee")?).await?),
-        "set_route_fee" => out(set_route_fee(node, arg(a, "id")?, arg(a, "fee")?).await?),
+        "list_route" => out(list_route(node, arg(a, "id")?).await?),
+        "set_pricing" => out(set_pricing(node, arg(a, "fee")?, arg(a, "auto")?, arg(a, "floor")?, arg(a, "ceiling")?).await?),
         "delist_route" => out(delist_route(node, arg(a, "id")?).await?),
         "hold_route" => out(hold_route(node, arg(a, "id")?, arg(a, "on")?).await?),
         "routes_on_chain" => out(routes_on_chain(node).await?),
@@ -605,6 +646,9 @@ fn main() {
                 }
                 if let Err(e) = claim_all(&n).await {
                     eprintln!("claims: {e}");
+                }
+                if let Err(e) = reprice(&n).await {
+                    eprintln!("pricing: {e}");
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }

@@ -75,7 +75,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     struct Entry {
         address contributor;
         bytes32 domainHash;
-        uint256 fee;
         bool live;
     }
 
@@ -120,6 +119,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     mapping(address => mapping(bytes32 => Unbond)) private _unbonds;
 
     mapping(bytes32 => Entry) private _entries;
+    /// @notice Each node's detail fee in UNB: one price for every entry it contributes.
+    mapping(address => uint256) public feeOf;
     mapping(address => mapping(bytes32 => bool)) public holding;
 
     mapping(bytes32 => uint256) public escrow;
@@ -136,9 +137,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event UnpledgeRequested(address indexed identity, uint256 amount, uint64 availableAt);
     event Unpledged(address indexed identity, uint256 amount);
     event EntryListed(
-        bytes32 indexed entryId, address indexed contributor, string domain, uint256 fee, string description
+        bytes32 indexed entryId, address indexed contributor, string domain, string description
     );
-    event FeeSet(bytes32 indexed entryId, uint256 fee);
+    event FeeSet(address indexed contributor, uint256 fee);
     event EntryDelisted(bytes32 indexed entryId, address indexed contributor, uint64 releaseAt);
     event Released(address indexed identity, bytes32 indexed id, uint256 amount);
     event HoldStarted(address indexed holder, bytes32 indexed routeId);
@@ -378,26 +379,22 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Lists an entry in the live set, locking pList from the caller's free pledge.
     ///         The first lister of an id is its contributor; only it can relist after delisting.
     ///         The event is the registry: description and domain live in the log (§25.3).
-    function listEntry(bytes32 entryId, string calldata domain, uint256 fee, string calldata description) external {
+    function listEntry(bytes32 entryId, string calldata domain, string calldata description) external {
         Entry storage e = _entries[entryId];
         if (e.live) revert EntryTaken();
         if (e.contributor != address(0) && e.contributor != msg.sender) revert EntryTaken();
         _lock(msg.sender, pList);
         e.contributor = msg.sender;
         e.domainHash = keccak256(bytes(domain));
-        e.fee = fee;
         e.live = true;
-        emit EntryListed(entryId, msg.sender, domain, fee, description);
+        emit EntryListed(entryId, msg.sender, domain, description);
     }
 
-    /// @notice Sets the entry's detail fee in UNB. Vouchers carry their own amounts; this is the
-    ///         published price clients charge at.
-    function setFee(bytes32 entryId, uint256 fee) external {
-        Entry storage e = _entries[entryId];
-        if (e.contributor != msg.sender) revert NotContributor();
-        if (!e.live) revert EntryNotLive();
-        e.fee = fee;
-        emit FeeSet(entryId, fee);
+    /// @notice Sets the caller's detail fee in UNB, for every entry it contributes at once.
+    ///         Vouchers carry their own amounts; this is the published price clients charge at.
+    function setFee(uint256 fee) external {
+        feeOf[msg.sender] = fee;
+        emit FeeSet(msg.sender, fee);
     }
 
     /// @notice Takes the entry out of the live set and starts unbonding its pledge. Lines
@@ -417,7 +414,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         returns (address contributor, bytes32 domainHash, uint256 fee, bool live)
     {
         Entry storage e = _entries[entryId];
-        return (e.contributor, e.domainHash, e.fee, e.live);
+        return (e.contributor, e.domainHash, feeOf[e.contributor], e.live);
     }
 
     // ─────────────────────────────────────────────────────────────── holding

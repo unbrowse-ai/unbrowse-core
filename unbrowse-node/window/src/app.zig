@@ -16,7 +16,7 @@ const Res = types.Res;
 pub const Screen = enum { node, live, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
-pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session };
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing };
 pub const Move = enum { faucet, deposit, withdraw, pledge, unpledge };
 
 pub const Text = live.Text;
@@ -51,6 +51,8 @@ pub const App = struct {
     target2: Text = .{},
     index: u32 = 0,
     move: Move = .faucet,
+    /// The pricing dialog's auto mode, until it is saved.
+    auto_fee: bool = false,
     /// The dialog's fields, reused by each dialog.
     fields: [6]ui.TextBuffer = @splat(.{}),
     login_kind: usize = 0,
@@ -98,7 +100,7 @@ pub const App = struct {
         return switch (s) {
             .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list },
             .live => &.{.routes},
-            .routes => &.{ .routes, .routes_on_chain, .agents_list },
+            .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet },
             .activity => &.{.activity},
             .access => &.{.agents_list},
             .wallet => &.{ .wallet, .agents_list, .agents_spend },

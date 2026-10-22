@@ -70,6 +70,16 @@ pub struct Deployment {
     pub settlement: Address,
     pub chain_id: u64,
     pub block: u64,
+    /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
+    #[serde(default)]
+    pub code: String,
+}
+
+/// What the node's contracts are, by their creation code.
+fn code_hash() -> String {
+    let mut both = LeanSettlement::BYTECODE.to_vec();
+    both.extend_from_slice(&UNB::BYTECODE);
+    format!("{:#x}", keccak256(&both))
 }
 
 pub struct Chain {
@@ -142,7 +152,7 @@ impl Chain {
         let saved: Option<Deployment> = std::fs::read_to_string(dir().join("deployment.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
         if let Some(d) = saved {
             let code = probe.get_code_at(d.settlement).await.map_err(|e| e.to_string())?;
-            if !code.is_empty() {
+            if !code.is_empty() && d.code == code_hash() {
                 *self.deployment.lock().unwrap() = Some(d.clone());
                 return Ok(d);
             }
@@ -161,7 +171,7 @@ impl Chain {
             .await
             .map_err(|e| format!("deploy Settlement: {e}"))?;
         let block = p.get_block_number().await.map_err(|e| e.to_string())?;
-        Ok(Deployment { unb: *token.address(), settlement: *settlement.address(), chain_id: CHAIN_ID, block })
+        Ok(Deployment { unb: *token.address(), settlement: *settlement.address(), chain_id: CHAIN_ID, block, code: code_hash() })
     }
 
     pub fn deployed(&self) -> Result<Deployment, String> {
@@ -236,6 +246,9 @@ pub struct WalletView {
     pub p_list: f64,
     pub p_hold: f64,
     pub earned: Earned,
+    /// The node's detail fee, for every route it lists, and how it moves.
+    pub fee: f64,
+    pub pricing: store::Pricing,
 }
 
 #[derive(Default, Serialize)]
@@ -281,6 +294,8 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         p_list: P_LIST as f64,
         p_hold: P_HOLD as f64,
         earned: earned(&p, &d, me).await.unwrap_or_default(),
+        fee: to_f(s.feeOf(me).call().await.map_err(|e| e.to_string())?),
+        pricing: store::load_pricing(),
     })
 }
 
@@ -397,22 +412,70 @@ pub fn entry_id(route_id: &str) -> FixedBytes<32> {
     keccak256(format!("unbrowse/entry/{route_id}").as_bytes())
 }
 
-pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, domain: &str, fee: f64, what: &str) -> Result<String, String> {
+/// Lists the route at the node's fee: the price belongs to the node, not the entry.
+pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, domain: &str, what: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let s = LeanSettlement::new(d.settlement, &p);
     let id = entry_id(route_id);
-    let tx = send!(s.listEntry(id, domain.to_ascii_lowercase(), unb(fee), what.to_string()), "listing the entry");
-    log(&format!("Listed {what}"), "list", Some(-(P_LIST as f64)), &tx, Some(format!("{fee} UNB a fetch; {P_LIST} UNB listing pledge locked")));
+    let tx = send!(s.listEntry(id, domain.to_ascii_lowercase(), what.to_string()), "listing the entry");
+    log(&format!("Listed {what}"), "list", Some(-(P_LIST as f64)), &tx, Some(format!("{P_LIST} UNB listing pledge locked")));
     Ok(tx)
 }
 
-pub async fn set_fee(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, fee: f64) -> Result<String, String> {
+/// Sets the node's detail fee: one write reprices every route it lists.
+pub async fn set_fee(chain: &Chain, keys: &(dyn KeyStore + Sync), fee: f64, why: Option<String>) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).setFee(entry_id(route_id), unb(fee)), "setting the fee");
-    log("Repriced an entry", "list", None, &tx, Some(format!("{fee} UNB a fetch")));
+    let tx = send!(LeanSettlement::new(d.settlement, &p).setFee(unb(fee)), "setting the fee");
+    log(&format!("Priced your routes at {fee} UNB a fetch"), "list", None, &tx, why);
     Ok(tx)
+}
+
+/// The node's detail fee on the chain.
+pub async fn fee_of(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<f64, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).feeOf(me).call().await.map(to_f).map_err(|e| e.to_string())
+}
+
+pub async fn latest_block(chain: &Chain) -> Result<u64, String> {
+    chain.deployed()?;
+    ProviderBuilder::new().connect_http(url()).get_block_number().await.map_err(|e| e.to_string())
+}
+
+/// The paid fetches of this node's entries claimed after `from_block`, and the block the count ends on.
+pub async fn paid_since(chain: &Chain, keys: &(dyn KeyStore + Sync), from_block: u64) -> Result<(u64, u64), String> {
+    use alloy::rpc::types::Filter;
+    use alloy::sol_types::SolEvent;
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let latest = p.get_block_number().await.map_err(|e| e.to_string())?;
+    let from = from_block.max(d.block) + 1;
+    if from > latest {
+        return Ok((0, latest));
+    }
+    let logs = p
+        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::Claimed::SIGNATURE_HASH).from_block(from).to_block(latest))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut mine: std::collections::HashMap<FixedBytes<32>, bool> = Default::default();
+    let mut lines = 0;
+    for l in logs {
+        let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
+        let is_mine = match mine.get(&ev.entryId) {
+            Some(m) => *m,
+            None => {
+                let m = s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?.contributor == me;
+                *mine.entry(ev.entryId).or_insert(m)
+            }
+        };
+        lines += u64::from(is_mine);
+    }
+    Ok((lines, latest))
 }
 
 pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, what: &str) -> Result<String, String> {
@@ -714,7 +777,9 @@ mod tests {
         faucet(&chain, &keys, 50_000.0).await.unwrap();
         deposit(&chain, &keys, 20_000.0).await.unwrap();
         pledge(&chain, &keys, 2_000.0).await.unwrap();
-        list_entry(&chain, &keys, "route-a", "hn.algolia.com", 0.5, "Search stories").await.unwrap();
+        set_fee(&chain, &keys, 0.5, None).await.unwrap();
+        list_entry(&chain, &keys, "route-a", "hn.algolia.com", "Search stories").await.unwrap();
+        assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5, "the entry is priced at the node's fee");
         hold(&chain, &keys, "route-a", true).await.unwrap();
         let w = wallet(&chain, &keys).await.unwrap();
         println!("held {} deposit {} pledged {} locked {} free {}", w.held, w.deposit, w.pledged, w.locked, w.free);
@@ -737,6 +802,7 @@ mod tests {
         assert!((w.deposit - 19_999.0).abs() < 1e-9);
         assert!((w.held - (50_000.0 - 20_000.0 - 2_000.0 + 0.7)).abs() < 1e-9, "held {}", w.held);
         assert_eq!(w.earned.lines, 2);
+        assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
 
         request_withdraw(&chain, &keys, 999.0).await.unwrap();
         assert!(withdraw(&chain, &keys).await.is_err(), "not before two epochs");
