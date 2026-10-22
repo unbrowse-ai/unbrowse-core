@@ -122,6 +122,7 @@ impl Fetch for ChromeFetch {
             response_body: (!response_body.is_empty()).then_some(response_body),
             response_mime: String::new(),
             resource_type: None,
+            main_frame: None,
         })
     }
 }

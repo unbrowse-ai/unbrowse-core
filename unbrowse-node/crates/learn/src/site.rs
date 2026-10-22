@@ -46,7 +46,7 @@ pub struct Page {
     pub source: Source,
     /// Cookies the walk minted (0 when the site set none).
     pub cookies: usize,
-    /// Gatekeeper hosts the walk saw on the way, if any.
+    /// The hosts of the walk's door (`Trace::gates`), if it met one.
     pub gates: Vec<String>,
 }
 
@@ -253,17 +253,9 @@ impl Site {
             self.write_jar(&host, &jar.cookies);
         }
 
-        // What the walk saw: the gates on the way.
+        // What the walk saw: the gates on the way, the hosts of its door.
         let gates: Vec<String> = crate::walk::trace_from_walk(&capture_dir, &session)
-            .map(|t| {
-                t.exchanges
-                    .iter()
-                    .filter_map(|e| e.url.host_str().map(|h| h.to_string()))
-                    .filter(|h| crate::walk::is_gatekeeper(h))
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect()
-            })
+            .map(|t| t.gates(&crate::walk::site_suffix(&host)))
             .unwrap_or_default();
 
         // 2. the browserless call

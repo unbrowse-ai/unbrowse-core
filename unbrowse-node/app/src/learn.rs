@@ -2,7 +2,7 @@
 //! are listed for the owner, and the one they keep becomes a route: the dependency graph from the page to that
 //! call, with every value traced to its source and the caller's values as inputs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,7 @@ use serde::Serialize;
 use sha3::{Digest, Keccak256};
 use unbrowse_learn::mint::{BrowserMint, Mint};
 use unbrowse_learn::trace::{Exchange, Input, Trace};
-use unbrowse_learn::walk::{is_gatekeeper, site_suffix, trace_from_walk};
+use unbrowse_learn::walk::{site_suffix, trace_from_walk};
 
 use crate::store::{self, Activity, Route};
 
@@ -89,12 +89,13 @@ fn bare(path: &str) -> String {
     path.split('?').next().unwrap_or_default().to_string()
 }
 
-/// What kind of thing a response is, by its host and type: the window colours the stream with it.
-fn sort_of(host: &str, path: &str, mime: &str) -> &'static str {
-    let p = path.to_lowercase();
-    if is_gatekeeper(host) {
+/// What kind of thing a response is, by where it came in the walk, its type and what it did: the window colours the
+/// stream with it. A gate is the walk's door; noise reported the page or answered with nothing, the same calls the
+/// rule never picks.
+fn sort_of(gate: bool, mime: &str, status: u16, reports: bool) -> &'static str {
+    if gate {
         "gate"
-    } else if NOISE.iter().any(|n| p.contains(n) || host.contains(n)) {
+    } else if reports || status == 204 {
         "noise"
     } else if mime.contains("json") {
         "data"
@@ -107,8 +108,11 @@ fn sort_of(host: &str, path: &str, mime: &str) -> &'static str {
 
 /// Follows the walk's capture log while the browser is still walking, and reports each response as it lands.
 /// The log is the engine's own JSON lines; this reads only the fields the window may see.
-fn follow(path: &Path, walk: &str, done: &AtomicBool, eye: Sink) {
+fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &AtomicBool, eye: Sink) {
     let mut methods: HashMap<String, String> = HashMap::new();
+    let mut reporting: HashSet<String> = HashSet::new();
+    // The door as it happens (`Trace::door`): the main frame's pages open and close it.
+    let (mut main, mut pages, mut door) = (None::<String>, HashSet::<String>::new(), false);
     let mut pos = 0u64;
     let mut n = 0usize;
     let mut last = false;
@@ -126,6 +130,18 @@ fn follow(path: &Path, walk: &str, done: &AtomicBool, eye: Sink) {
                         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
                         match v.get("type").and_then(|t| t.as_str()) {
                             Some("request") => {
+                                let body = v.get("postData").and_then(|b| b.as_str());
+                                if let (Some(p), Ok(u)) = (page, url::Url::parse(&s("url"))) {
+                                    if reports_the_page(&u, body, p) {
+                                        reporting.insert(s("requestId"));
+                                    }
+                                }
+                                if s("resourceType") == "Document" && !s("frameId").is_empty() {
+                                    let frame = main.get_or_insert_with(|| s("frameId"));
+                                    if *frame == s("frameId") {
+                                        pages.insert(s("requestId"));
+                                    }
+                                }
                                 methods.insert(s("requestId"), s("method"));
                             }
                             Some("response") => {
@@ -134,14 +150,18 @@ fn follow(path: &Path, walk: &str, done: &AtomicBool, eye: Sink) {
                                     n += 1;
                                     let host = u.host_str().unwrap_or_default().to_string();
                                     let mime = s("mimeType");
+                                    let status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+                                    if pages.contains(&s("requestId")) {
+                                        door = !host.ends_with(site) || unbrowse_learn::trace::REFUSED.contains(&status);
+                                    }
                                     eye(Eye::Seen {
                                         walk: walk.to_string(),
                                         n,
                                         method: methods.get(&s("requestId")).cloned().unwrap_or_else(|| "GET".into()),
-                                        sort: sort_of(&host, u.path(), &mime),
+                                        sort: sort_of(door, &mime, status, reporting.contains(&s("requestId"))),
                                         host,
                                         path: u.path().to_string(),
-                                        status: v.get("status").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
+                                        status,
                                         bytes: v.get("body").and_then(|b| b.as_str()).map(|b| b.len()).unwrap_or(0),
                                     });
                                 }
@@ -203,11 +223,12 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     };
     let log = capture_dir.join(format!("{session}.jsonl"));
     let done = AtomicBool::new(false);
+    let page = page_address(url);
     // Pictures of the walk: the latest is kept per walk, and the window is told one is ready.
     let (frames, pictures) = std::sync::mpsc::channel();
     mint.frames = Some(frames);
     let jar = std::thread::scope(|scope| {
-        scope.spawn(|| follow(&log, &id, &done, eye));
+        scope.spawn(|| follow(&log, &id, &site_suffix(&host), page.as_deref(), &done, eye));
         scope.spawn(|| pictures.into_iter().for_each(|f| eye(Eye::Frame(walks.1.put(&id, f)))));
         let jar = mint.mint(&parsed);
         mint.frames = None; // the pictures end with the walk
@@ -240,17 +261,13 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
 }
 
 fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> WalkView {
-    let gates: Vec<String> = {
-        let mut g: Vec<String> = trace.exchanges.iter().filter_map(|e| e.url.host_str()).filter(|h| is_gatekeeper(h)).map(String::from).collect();
-        g.sort();
-        g.dedup();
-        g
-    };
+    let gates = trace.gates(site);
+    let door = trace.door(site);
     let candidates = trace
         .exchanges
         .iter()
         .enumerate()
-        .filter(|(_, e)| is_candidate(e, site))
+        .filter(|(i, e)| !door.contains(i) && is_candidate(e, site))
         .map(|(index, e)| {
             let keys = e
                 .json_body()
@@ -281,14 +298,15 @@ fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> Wa
 }
 
 /// The page's own data: the site's page itself, and every call that answered with data, wherever its backend lives
-/// (many sites keep their API on another domain: hn.algolia.com searches through algolia.net). Never an asset, a
-/// challenge vendor or a beacon.
+/// (many sites keep their API on another domain: hn.algolia.com searches through algolia.net). Never an asset or an
+/// empty answer; the walk's door is left out before this.
 fn is_candidate(e: &Exchange, site: &str) -> bool {
     let host = e.url.host_str().unwrap_or_default();
-    if is_gatekeeper(host) || e.is_asset() || e.status >= 500 || e.status == 204 {
+    if e.is_asset() || e.status >= 500 || e.status == 204 {
         return false;
     }
-    let document = e.resource_type.as_deref() == Some("Document") && host.ends_with(site);
+    let html = e.resource_type.as_deref() == Some("Document") || e.response_mime.contains("html");
+    let document = html && host.ends_with(site);
     let json = e.response_mime.contains("json") || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '[']));
     document || (json && e.response_body.as_ref().is_some_and(|b| b.len() > 64))
 }
@@ -435,12 +453,6 @@ fn drop_cursors(step: &mut unbrowse_learn::Step, cursors: &[unbrowse_learn::Loc]
     }
 }
 
-/// Calls that are never the data a goal asks for: analytics, telemetry, session pings, manifests, health checks.
-const NOISE: &[&str] = &[
-    "collect", "/send", "/r/i", "telemetry", "analytics", "beacon", "track", "metrics", "/log", "pixel", "manifest",
-    "isalive", "get-session", "/session", "heartbeat", "/ping", "consent", "/event", "sentry", "/rum",
-];
-
 fn words(s: &str) -> Vec<String> {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -449,19 +461,35 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The walked page's address, host and path, as a beacon would send it back: `www.sistic.com.sg/search-results`.
+fn page_address(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    Some(format!("{}{}", u.host_str()?, u.path()).to_lowercase())
+}
+
+/// Whether a call sends the page's own address: an ad conversion, an analytics hit, a tag reporting where it fired.
+/// The goal's words it carries are the page's, echoed back, not an answer to the goal.
+fn reports_the_page(url: &url::Url, body: Option<&str>, page: &str) -> bool {
+    let sends = |s: &str| s.to_lowercase().contains(page);
+    url.query_pairs().any(|(_, v)| sends(&v))
+        || body.is_some_and(|b| sends(b) || url::form_urlencoded::parse(b.as_bytes()).any(|(_, v)| sends(&v)))
+}
+
 /// The rule (FR-27b: answer by rule first where a rule is exact, a model otherwise): score each candidate by how
 /// much of the goal it carries, in its path, its answer's keys and its answer's text, how much data it answers
 /// with, and whether it is the site's own call; noise never wins. Every candidate, best first, with the reasons.
 fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]) -> Vec<(f64, usize, bool, Vec<String>)> {
     let goal_words = words(goal);
+    let page = page_address(&view.url);
     let mut out = Vec::new();
     for c in &view.candidates {
         let e = &trace.exchanges[c.index];
-        let path = c.path.to_lowercase();
-        if NOISE.iter().any(|n| path.contains(n) || c.host.contains(n)) {
-            out.push((0.0, c.index, true, vec!["telemetry or a session ping, never the data".to_string()]));
+        if !c.page && page.as_deref().is_some_and(|p| reports_the_page(&e.url, e.request_body.as_deref(), p)) {
+            out.push((0.0, c.index, true, vec!["it reports the page it fired on, never the data".to_string()]));
             continue;
         }
+        // The call's own name, not the values it carries: a query echoes whatever the page put in it.
+        let path = bare(&c.path).to_lowercase();
         let body = e.response_body.as_deref().unwrap_or_default().to_lowercase();
         let keys = c.keys.join(" ").to_lowercase();
         let mut score = 0.0;
@@ -633,6 +661,42 @@ mod tests {
         assert!(got.is_empty());
     }
 
+    /// SISTIC's walk: an ad conversion carried the page's address and title, and outscored the site's own search.
+    #[test]
+    fn a_call_reporting_the_page_never_wins() {
+        let page = "https://www.sistic.com.sg/search-results?query=concert";
+        let call = |url: &str, body: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(body.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace {
+            exchanges: vec![
+                call(
+                    "https://www.googleadservices.com/pagead/conversion/919897038/?url=https%3A%2F%2Fwww.sistic.com.sg%2Fsearch-results%3Fquery%3Dconcert&tiba=SISTIC%20Events%20and%20Tickets%20search",
+                    &format!(r#"{{"events":"tickets","sistic":"search","pad":"{}"}}"#, "x".repeat(4096)),
+                ),
+                call(
+                    "https://cms.sistic.com.sg/sistic/docroot/api/get-solr-search-results?client=1&search=concert",
+                    r#"{"first":0,"limit":20,"total_records":161,"data":[{"type":"event","title":"VIVA Concerti"}]}"#,
+                ),
+            ],
+            inputs: Vec::new(),
+        };
+        let view = view_of("w", page, "sistic.com.sg", &trace, 0);
+        let scores = rule_scores(&trace, &view, "search SISTIC events and tickets", &["concert".to_string()]);
+        let (_, best, _, _) = scores.iter().find(|s| !s.2).unwrap();
+        assert_eq!(*best, 1, "the site's own search answers the goal");
+        assert!(scores.iter().any(|s| s.1 == 0 && s.2), "the conversion is noise");
+    }
+
     #[test]
     fn the_eye_sees_paths_and_statuses_never_headers_or_bodies() {
         let dir = std::env::temp_dir().join(format!("eye-test-{}", store::now()));
@@ -644,6 +708,8 @@ mod tests {
                 r#"{"type":"request","requestId":"1","method":"POST","url":"https://a.example/api/search?q=secret","headers":{"Cookie":"sid=hunter2"},"postData":"{}"}"#, "\n",
                 r#"{"type":"response","requestId":"1","url":"https://a.example/api/search?q=secret","status":200,"mimeType":"application/json","headers":{"Set-Cookie":"sid=hunter2"},"body":"{\"hits\":[]}"}"#, "\n",
                 r#"{"type":"response","requestId":"2","url":"https://a.example/collect","status":204,"mimeType":"application/json","headers":{},"body":""}"#, "\n",
+                r#"{"type":"request","requestId":"5","method":"GET","url":"https://ads.example/conversion?url=https%3A%2F%2Fa.example%2Fsearch%3Fq%3Dsecret","headers":{}}"#, "\n",
+                r#"{"type":"response","requestId":"5","url":"https://ads.example/conversion?url=https%3A%2F%2Fa.example%2Fsearch%3Fq%3Dsecret","status":200,"mimeType":"application/json","headers":{},"body":"{\"ok\":1}"}"#, "\n",
                 r#"{"type":"response","requestId":"4","url":"chrome://theme/colors.css","status":200,"mimeType":"text/css","headers":{},"body":""}"#, "\n",
                 r#"{"type":"response","requestId":"3","url":"https://cdn.example/half"#,
             ),
@@ -651,9 +717,11 @@ mod tests {
         .unwrap();
         let seen = Mutex::new(Vec::new());
         let eye = |e: Eye| seen.lock().unwrap().push(e);
-        follow(&log, "w", &AtomicBool::new(true), &eye);
+        follow(&log, "w", "a.example", page_address("https://a.example/search?q=secret").as_deref(), &AtomicBool::new(true), &eye);
         let seen = seen.into_inner().unwrap();
-        assert_eq!(seen.len(), 2, "the browser's internals are skipped and the half-written line waits");
+        assert_eq!(seen.len(), 3, "the browser's internals are skipped and the half-written line waits");
+        let sorts: Vec<&str> = seen.iter().filter_map(|e| if let Eye::Seen { sort, .. } = e { Some(*sort) } else { None }).collect();
+        assert_eq!(sorts, ["data", "noise", "noise"], "a call reporting the page is noise, like one that answered nothing");
         let text = serde_json::to_string(&seen).unwrap();
         assert!(!text.contains("hunter2") && !text.contains("secret") && !text.contains("hits"));
         assert!(text.contains(r#""method":"POST""#) && text.contains(r#""sort":"data""#) && text.contains(r#""sort":"noise""#));

@@ -88,6 +88,39 @@ mod tests {
         assert_eq!(lines[0]["type"], "exchange");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The walk says what Chrome measured: a beacon is a `Ping` whatever it answers, and a frame's page is not the
+    /// walk's page. The main frame is the frame of the walk's first document.
+    #[test]
+    fn the_walk_keeps_chromes_types_and_frames() {
+        let dir = std::env::temp_dir().join(format!("core-frames-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |kind: &str, id: &str, url: &str, ty: &str, frame: &str, mime: &str, body: &str| {
+            if kind == "request" {
+                serde_json::json!({"type": "request", "requestId": id, "method": "GET", "url": url, "headers": {}, "resourceType": ty, "frameId": frame})
+            } else {
+                serde_json::json!({"type": "response", "requestId": id, "url": url, "status": 200, "mimeType": mime, "headers": {}, "body": body})
+            }
+        };
+        let walk = [
+            line("request", "1", "https://shop.example/", "Document", "MAIN", "", ""),
+            line("response", "1", "https://shop.example/", "", "", "text/html", "<html>the page</html>"),
+            line("request", "2", "https://shop.example/beacon", "Ping", "MAIN", "", ""),
+            line("response", "2", "https://shop.example/beacon", "", "", "application/json", "{\"ok\":true}"),
+            line("request", "3", "https://widget.test/frame", "Document", "CHILD", "", ""),
+            line("response", "3", "https://widget.test/frame", "", "", "text/html", "<html>a widget</html>"),
+        ];
+        let text: String = walk.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(capture_path(&dir, "w"), text).unwrap();
+        let har = walk_har(&dir, "w");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        let kinds: Vec<&str> = entries.iter().map(|e| e["_resourceType"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["Document", "Ping", "Document"]);
+        let main: Vec<bool> = entries.iter().map(|e| e["_mainFrame"].as_bool().unwrap()).collect();
+        assert_eq!(main, [true, true, false]);
+        assert_eq!(walk_page(&dir, "w").map(|(_, _, body)| body).as_deref(), Some("<html>the page</html>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The mint's settings: where to walk and where the walk's log lands.
@@ -433,6 +466,10 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
                                 "headers": headers,
                                 // A POST's body: the route needs it to know what the call sends.
                                 "postData": req.get("postData").cloned().unwrap_or_default(),
+                                // What Chrome says the request is, and which frame made it: measured, not
+                                // guessed from the answer's type. The walk's first document is the main frame.
+                                "resourceType": v.pointer("/params/type").cloned().unwrap_or_default(),
+                                "frameId": v.pointer("/params/frameId").cloned().unwrap_or_default(),
                             }));
                         }
                     }
@@ -569,6 +606,7 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     let mut pending: std::collections::HashMap<String, serde_json::Value> =
         std::collections::HashMap::new();
     let mut entries: Vec<serde_json::Value> = Vec::new();
+    let main = main_frame(&lines);
     for v in lines {
         match v.get("type").and_then(|t| t.as_str()) {
             Some("request") => {
@@ -595,7 +633,11 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                         .unwrap_or_default()
                 };
                 let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("").to_string();
-                let resource_type = if mime.contains("html") {
+                // Chrome's own word for the request when the log has it; older logs guess from the answer.
+                let recorded = req.get("resourceType").and_then(|t| t.as_str()).filter(|t| !t.is_empty());
+                let resource_type = if let Some(t) = recorded {
+                    t
+                } else if mime.contains("html") {
                     "Document"
                 } else if mime.contains("json") {
                     "XHR"
@@ -608,6 +650,7 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 };
                 entries.push(serde_json::json!({
                     "_resourceType": resource_type,
+                    "_mainFrame": in_main_frame(&req, main.as_deref()),
                     "request": {
                         "method": req.get("method").cloned().unwrap_or_default(),
                         "url": url,
@@ -628,6 +671,22 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
         }
     }
     serde_json::json!({ "log": { "entries": entries } })
+}
+
+/// The walk's main frame: the frame of its first document, the navigation the walk made. `None` for logs that
+/// predate frames.
+fn main_frame(lines: &[serde_json::Value]) -> Option<String> {
+    lines
+        .iter()
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("request"))
+        .find(|v| v.get("resourceType").and_then(|t| t.as_str()) == Some("Document"))
+        .and_then(|v| v.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty()).map(String::from))
+}
+
+/// Whether a request was made by the main frame; `None` when the log does not say.
+fn in_main_frame(request: &serde_json::Value, main: Option<&str>) -> Option<bool> {
+    let frame = request.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty())?;
+    Some(frame == main?)
 }
 
 /// What the walk recorded for a URL: status, mime and body. The browser
@@ -671,13 +730,20 @@ pub fn walk_response(
     best
 }
 
-/// The page the walk ended on: the last http(s) document a non-gatekeeper host
+/// The page the walk ended on: the last http(s) document the main frame was
 /// served. A redirect makes this the right fallback when the requested URL is
-/// not what the browser ended up at.
+/// not what the browser ended up at; frames (a challenge widget, an ad, a
+/// consent banner) load their own documents and are never the page.
 pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, String)> {
     let lines = read_capture(&capture_path(capture_dir, session));
+    let main = main_frame(&lines);
+    let requests: std::collections::HashMap<&str, &serde_json::Value> = lines
+        .iter()
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("request"))
+        .filter_map(|v| Some((v.get("requestId")?.as_str()?, v)))
+        .collect();
     let mut best: Option<(u16, String, String)> = None;
-    for v in lines {
+    for v in &lines {
         if v.get("type").and_then(|t| t.as_str()) != Some("response") {
             continue;
         }
@@ -686,13 +752,8 @@ pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, Stri
         if !matches!(parsed.scheme(), "http" | "https") {
             continue;
         }
-        let host = parsed.host_str().unwrap_or_default();
-        if host.contains("px-cloud")
-            || host.contains("cloudflare")
-            || host.contains("awswaf")
-            || host.contains("akamai")
-            || host.contains("queue-it")
-        {
+        let request = v.get("requestId").and_then(|r| r.as_str()).and_then(|id| requests.get(id));
+        if request.is_some_and(|r| in_main_frame(r, main.as_deref()) == Some(false)) {
             continue;
         }
         let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");

@@ -125,15 +125,16 @@ fn build_with(
     is_target: impl Fn(&Exchange) -> bool,
     full: bool,
 ) -> Result<Graph, GraphError> {
-    // A route is the site's own API surface: the front door (queue providers,
-    // Cloudflare challenge probes) was passed by the browser at mint time and
-    // must never be replayed. Dropping those exchanges first lets their
-    // cookies classify as Minted — supplied by the session store. In `full`
-    // mode nothing is dropped: the walk's own sequence is the route.
+    // A route is the site's own API surface: the front door (a waiting room,
+    // a challenge and its probes, read from the walk by `Trace::door`) was
+    // passed by the browser at mint time and must never be replayed. Dropping
+    // those exchanges first lets their cookies classify as Minted — supplied
+    // by the session store. In `full` mode nothing is dropped: the walk's own
+    // sequence is the route.
     let cleaned: Vec<Trace> = if full {
         traces.to_vec()
     } else {
-        traces.iter().map(Trace::without_browser_world).collect()
+        traces.iter().map(|t| without_its_door(t, &is_target)).collect()
     };
     let first = cleaned.first().ok_or(GraphError::NoTrace)?;
     // Pages are the browser's job too: a route is the site's API calls. Keep
@@ -171,7 +172,16 @@ fn build_with(
     let mut queue = vec![target];
     let mut fields_by_step = HashMap::new();
     while let Some(i) = queue.pop() {
-        let fields = classify(a, b, i, pairs.get(&i).copied(), host);
+        let mut fields = classify(a, b, i, pairs.get(&i).copied(), host);
+        // A cookie issued by a step plain HTTP cannot make is the browser's
+        // to earn: the jar supplies it, and the step stays out of the route.
+        for f in &mut fields {
+            if let (Loc::Cookie(name), Class::Derived { origin }) = (&f.loc, &f.class) {
+                if browser_made(a, b, origin.exchange, pairs.get(&origin.exchange).copied(), host) {
+                    f.class = Class::Minted { name: name.clone() };
+                }
+            }
+        }
         for f in &fields {
             if let Class::Derived { origin } = &f.class {
                 if needed.insert(origin.exchange) {
@@ -264,6 +274,31 @@ fn build_with(
 fn is_document(e: &Exchange) -> bool {
     e.resource_type.as_deref() == Some("Document")
         || e.response_mime.starts_with("text/html")
+}
+
+/// The trace without its front door, read against the site the walk landed on. The goal always stays: a door
+/// that would swallow it is no door of this route's.
+fn without_its_door(t: &Trace, is_target: &impl Fn(&Exchange) -> bool) -> Trace {
+    let Some(site) = crate::walk::landed_site(t) else { return t.clone() };
+    let door = t.door(&site);
+    match t.exchanges.iter().rposition(is_target) {
+        Some(goal) if !door.contains(&goal) => t.without_door(&site),
+        _ => t.clone(),
+    }
+}
+
+/// Whether a step is one only a browser makes: it takes nothing from the caller, and sends what plain HTTP cannot
+/// reproduce, a value with no source the walk can show (a challenge's answer, a sensor's reading) or a body it
+/// cannot read. Such a step is the door's, wherever it sits: what it issues is the session's.
+fn browser_made(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>) -> bool {
+    let fields = classify(a, b, i, j, host);
+    if fields.iter().any(|f| matches!(f.class, Class::Input { .. })) {
+        return false;
+    }
+    let ex = &a.exchanges[i];
+    let opaque = ex.request_body.as_deref().is_some_and(|b| !b.is_empty())
+        && matches!(crate::slots::body_kind(ex), crate::slots::BodyKind::Other);
+    opaque || fields.iter().any(|f| matches!(f.class, Class::Computed | Class::Unconfirmed { .. }))
 }
 
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>) -> Vec<Field> {
@@ -551,6 +586,7 @@ mod tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: None,
+            main_frame: None,
         };
         let api = Exchange {
             method: "GET".into(),
@@ -562,6 +598,7 @@ mod tests {
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         Trace { exchanges: vec![page, api], inputs: vec![] }
     }
@@ -581,6 +618,59 @@ mod tests {
         assert!(!g.provisional);
     }
 
+    fn call(method: &str, url: &str, cookie: Option<&str>, body: Option<(&str, &str)>, set_cookie: Option<&str>) -> Exchange {
+        let mut request_headers: Vec<(String, String)> = cookie.map(|c| ("cookie".to_string(), c.to_string())).into_iter().collect();
+        if let Some((kind, _)) = body {
+            request_headers.push(("content-type".into(), kind.into()));
+        }
+        Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers,
+            request_body: body.map(|(_, b)| b.to_string()),
+            status: 200,
+            response_headers: set_cookie.map(|c| ("set-cookie".to_string(), format!("{c}; Path=/"))).into_iter().collect(),
+            response_body: Some(r#"{"items":[{"id":1}]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: Some(true),
+        }
+    }
+
+    /// A step that sends what only the page's code can make (here a body plain HTTP cannot read) and issues the
+    /// cookie the goal carries is the door's, whoever runs it: the cookie is the jar's and the step stays out. No
+    /// host or path is named; the rule reads what the step sends.
+    #[test]
+    fn a_cookie_from_a_step_only_a_browser_makes_is_minted() {
+        let trace = Trace {
+            exchanges: vec![
+                call("POST", "https://shop.example/x7f3/q9", None, Some(("text/plain", "aG9zdD1zaG9wJnQ9MTcwOTk5OTk5OSZtPTM4Mg==")), Some("clear=c_9f8e7d6c5b4a")),
+                call("GET", "https://shop.example/api/items", Some("clear=c_9f8e7d6c5b4a"), None, None),
+            ],
+            inputs: vec![],
+        };
+        let g = build(&[trace], |e| e.url.path() == "/api/items").unwrap();
+        assert_eq!(g.steps.len(), 1, "the door's step is not replayed");
+        let field = g.steps[0].fields.iter().find(|f| f.loc == Loc::Cookie("clear".into())).unwrap();
+        assert_eq!(field.class, Class::Minted { name: "clear".into() });
+    }
+
+    /// A step that takes what the caller typed is the caller's, not the door's: the session it opens is replayed.
+    #[test]
+    fn a_cookie_from_the_callers_own_step_is_derived() {
+        let trace = Trace {
+            exchanges: vec![
+                call("POST", "https://shop.example/account/enter", None, Some(("application/x-www-form-urlencoded", "user=ana_lim&pass=hunter22")), Some("sid=s_1a2b3c4d5e6f")),
+                call("GET", "https://shop.example/api/items", Some("sid=s_1a2b3c4d5e6f"), None, None),
+            ],
+            inputs: vec![crate::trace::Input::new("user", "ana_lim"), crate::trace::Input::new("pass", "hunter22")],
+        };
+        let g = build(&[trace], |e| e.url.path() == "/api/items").unwrap();
+        assert_eq!(g.steps.len(), 2, "the caller's step stays in the route");
+        let field = g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Cookie("sid".into())).unwrap();
+        assert!(matches!(field.class, Class::Derived { .. }));
+    }
+
     /// The two sightings issued their shared requests in a different order; the
     /// pairing must still match them, so the path segment they share is constant.
     #[test]
@@ -595,6 +685,7 @@ mod tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: None,
+            main_frame: None,
         };
         let api = Exchange {
             method: "GET".into(),
@@ -606,6 +697,7 @@ mod tests {
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         let a = Trace { exchanges: vec![page("AAA"), api.clone()], inputs: vec![] };
         let b = Trace { exchanges: vec![api, page("BBB")], inputs: vec![] };
@@ -635,6 +727,7 @@ mod header_minted_tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: None,
+            main_frame: None,
         };
         let api = |csrf: &str| Exchange {
             method: "POST".into(),
@@ -646,6 +739,7 @@ mod header_minted_tests {
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         let a = Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] };
         let b = Trace { exchanges: vec![page, api("tok_bbb_222222")], inputs: vec![] };
@@ -669,6 +763,7 @@ mod header_minted_tests {
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         let g = build(&[Trace { exchanges: vec![api], inputs: vec![] }], |e| e.url.path() == "/api/p/list").unwrap();
         let field = g.steps[0].fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
