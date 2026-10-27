@@ -258,13 +258,10 @@ impl BrowserMint {
         // The site's whole cookie jar joins the response headers: a cookie set
         // on the page's first load (not re-issued by this fetch) is still a
         // value later steps derive from, such as a csrf cookie a header wraps.
-        if let Ok(cookies) = ab(&["cookies", "get"]) {
-            for line in cookies.lines() {
-                if let Some((k, v)) = line.trim().split_once('=') {
-                    let (k, v) = (k.trim().to_string(), v.trim().to_string());
-                    if !response_headers.iter().any(|(n, val)| n == "set-cookie" && val.starts_with(&format!("{k}="))) {
-                        response_headers.push(("set-cookie".to_string(), format!("{k}={v}; Path=/")));
-                    }
+        if let Ok(cookies) = ab(&["--json", "cookies", "get"]) {
+            for (k, v) in cookies_sent_to(&cookies, req.url.host_str().unwrap_or_default()) {
+                if !response_headers.iter().any(|(n, val)| n == "set-cookie" && val.starts_with(&format!("{k}="))) {
+                    response_headers.push(("set-cookie".to_string(), format!("{k}={v}; Path=/")));
                 }
             }
         }
@@ -336,7 +333,7 @@ impl BrowserMint {
             // The walk settled inside the poll budget: the sidecar was attached
             // from the start, so this pass already captured the page whole and
             // no second pass is needed.
-            return Ok(Self::finish_sighting(self, &ab));
+            return Ok(Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default()));
         }
         if ab(&["get", "url"])?.contains("captcha") {
             ab(&["open", root])?;
@@ -347,22 +344,20 @@ impl BrowserMint {
         ab(&["open", root, "--headed"])?;
         wait_settled(&ab, &self.capture_dir, 12)?;
         ab(&["get", "url"])?;
-        Ok(Self::finish_sighting(self, &ab))
+        Ok(Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default()))
     }
 
     /// Reads the capture back as a sighting: the trace plus the session values.
-    fn finish_sighting(&self, _ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Sighting {
+    fn finish_sighting(&self, _ab: &dyn Fn(&[&str]) -> Result<String, MintError>, host: &str) -> Sighting {
         let raw = std::fs::read_to_string(self.capture_dir.join(format!("{}.jsonl", self.session)))
             .unwrap_or_default();
         let trace = crate::session::Session::from_log(&raw)
             .map_err(|e| MintError::Browser(format!("parse sighting: {e:?}")))
             .map(|s| s.trace);
         let mut session = harvest_capture(&raw);
-        if let Ok(jar) = _ab(&["cookies", "get"]) {
-            for line in jar.lines() {
-                if let Some((k, v)) = line.trim().split_once('=') {
-                    session.cookies.entry(k.trim().to_string()).or_insert(v.trim().to_string());
-                }
+        if let Ok(jar) = _ab(&["--json", "cookies", "get"]) {
+            for (k, v) in cookies_sent_to(&jar, host) {
+                session.cookies.entry(k).or_insert(v);
             }
         }
         match trace {
@@ -372,6 +367,41 @@ impl BrowserMint {
             Err(_) => Sighting { trace: crate::trace::Trace { exchanges: Vec::new(), inputs: Vec::new() }, session },
         }
     }
+}
+
+/// The cookies in the browser's `--json cookies get` answer: name, value and the domain each was set for.
+pub fn cookies_of(answer: &str) -> Vec<(String, String, String)> {
+    let v: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
+    let list = v.pointer("/data/cookies").or_else(|| v.get("cookies")).and_then(|l| l.as_array()).cloned().unwrap_or_default();
+    list.iter()
+        .filter_map(|c| Some((c["name"].as_str()?.to_string(), c["value"].as_str()?.to_string(), c["domain"].as_str().unwrap_or_default().to_string())))
+        .filter(|(k, _, _)| !k.is_empty())
+        .collect()
+}
+
+/// The cookies in the browser's `--json cookies get` answer that it would send to `host`. The browser holds every
+/// frame's and every other site's cookies too; sent along, they swell a request past what the site accepts.
+pub fn cookies_sent_to(answer: &str, host: &str) -> Vec<(String, String)> {
+    cookies_of(answer).into_iter().filter(|(_, _, d)| agent_browser_core::session::sent_to(d, host)).map(|(k, v, _)| (k, v)).collect()
+}
+
+/// A host's jar with the browser's cookies in it. The browser is the truth for cookies: those it would send to the
+/// host are the jar's cookies, and any other name leaves (another site's, a frame's, one it has since dropped), so a
+/// jar filled before cookies were scoped sheds what never belonged to it. What the host's routes mint that isn't a
+/// cookie (`tokens`: header and body tokens) stays. A browser holding nothing changes nothing.
+pub fn jar_with(
+    jar: std::collections::BTreeMap<String, String>,
+    held: &[(String, String, String)],
+    host: &str,
+    tokens: &std::collections::HashSet<String>,
+) -> std::collections::BTreeMap<String, String> {
+    if held.is_empty() {
+        return jar;
+    }
+    let sent = |d: &str| agent_browser_core::session::sent_to(d, host);
+    let mut out: std::collections::BTreeMap<String, String> = jar.into_iter().filter(|(k, _)| tokens.contains(k)).collect();
+    out.extend(held.iter().filter(|(_, _, d)| sent(d)).map(|(k, v, _)| (k.clone(), v.clone())));
+    out
 }
 
 /// Clicks through an interactive Cloudflare challenge if one is showing: a
@@ -519,12 +549,8 @@ impl Mint for BrowserMint {
         // The live jar is the session the browser would send: a cookie it
         // already held (SESSION, clearance) is not re-set by every response,
         // so the capture alone would hand plain HTTP a stale value.
-        if let Ok(jar) = ab(&["cookies", "get"]) {
-            for line in jar.lines() {
-                if let Some((k, v)) = line.trim().split_once('=') {
-                    session.cookies.insert(k.trim().to_string(), v.trim().to_string());
-                }
-            }
+        if let Ok(jar) = ab(&["--json", "cookies", "get"]) {
+            session.cookies.extend(cookies_sent_to(&jar, url.host_str().unwrap_or_default()));
         }
         Ok(session)
     }
@@ -652,6 +678,27 @@ mod tests {
 
     /// The capture log of a passing visit: the site sets a cookie, and the
     /// browser submits a Turnstile answer in a form body and a JSON leaf.
+    #[test]
+    fn a_jar_keeps_only_the_cookies_sent_to_its_host() {
+        let answer = r#"{"success":true,"data":{"cookies":[
+            {"name":"session","value":"s2","domain":".shop.example"},
+            {"name":"ad_id","value":"x","domain":".ads.example"},
+            {"name":"pref","value":"p","domain":"www.shop.example"}]}}"#;
+        let held = cookies_of(answer);
+        assert_eq!(cookies_sent_to(answer, "www.shop.example"), vec![("session".to_string(), "s2".to_string()), ("pref".to_string(), "p".to_string())]);
+        let old = std::collections::BTreeMap::from([
+            ("session".to_string(), "s1".to_string()),
+            ("ad_id".to_string(), "x".to_string()),
+            ("gone_frame_cookie".to_string(), "y".to_string()),
+            ("csrf-token".to_string(), "t".to_string()),
+        ]);
+        let tokens = std::collections::HashSet::from(["csrf-token".to_string()]);
+        let jar = jar_with(old.clone(), &held, "www.shop.example", &tokens);
+        assert_eq!(jar.keys().collect::<Vec<_>>(), ["csrf-token", "pref", "session"]);
+        assert_eq!(jar["session"], "s2");
+        assert_eq!(jar_with(old.clone(), &[], "www.shop.example", &tokens), old);
+    }
+
     #[test]
     fn harvest_capture_reads_cookies_and_widget_tokens() {
         let log = [

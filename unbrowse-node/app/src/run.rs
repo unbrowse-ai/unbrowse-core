@@ -95,22 +95,27 @@ fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Opti
     if let Some(missing) = route.inputs.iter().find(|i| !values.contains_key(&i.name)) {
         return Err(format!("the route needs a value for {}", missing.name));
     }
-    let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
-    let mut client = RouteClient::new(route.graph.clone())
-        .with_chrome_transport()
-        .with_session_store(store::home().join("jars"))
-        .with_browser("in-process")
-        .with_root(&route.root, &target.0, &target.1);
-    if let Some(sink) = frames {
-        client = client.with_frames(sink);
-    }
     let t0 = Instant::now();
-    let answer = client.call(&values);
+    let answer: Result<serde_json::Value, String> = if route.socket.is_some() {
+        crate::socket::call(&mut route, &values, who)
+    } else {
+        let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
+        let mut client = RouteClient::new(route.graph.clone())
+            .with_chrome_transport()
+            .with_session_store(store::home().join("jars"))
+            .with_browser("in-process")
+            .with_cdp(crate::browse::cdp_of(&route.site))
+            .with_root(&route.root, &target.0, &target.1);
+        if let Some(sink) = frames {
+            client = client.with_frames(sink);
+        }
+        client.call(&values).map_err(|e| e.to_string())
+    };
     let ms = t0.elapsed().as_millis() as u64;
 
     let (ok, data, error) = match answer {
         Ok(v) => (true, Some(trim(v)), None),
-        Err(e) => (false, None, Some(e.to_string())),
+        Err(e) => (false, None, Some(e)),
     };
     route.stats.calls += 1;
     if ok {

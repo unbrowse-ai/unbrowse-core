@@ -111,6 +111,7 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
         if (r.broken()) look.status(c, .fail, "Last call failed") //
         else if (ch != null and ch.?.live) look.status(c, .ok, if (ch.?.held) "Listed, held here" else "Listed") //
         else if (ch != null and ch.?.listed) look.status(c, .idle, "Delisted, unbonding") //
+        else if (r.yours) look.status(c, .idle, "Acts as you") //
         else look.status(c, .idle, "Yours only");
     }
     const cell = look.cellBox(c, cols[6]);
@@ -118,7 +119,8 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
     const btns = ui.div(c).row().gap(4);
     defer btns.end();
     if (look.secondary(c, "Try it", .{ .size = .xs })) openRun(a, r);
-    if (look.secondary(c, if (ch != null and ch.?.live) "Manage" else "List", .{ .size = .xs, .disabled = !a.chainUp() })) {
+    // A route learned from the owner's own browsing acts as them: it is theirs, never offered to other agents.
+    if (!r.yours and look.secondary(c, if (ch != null and ch.?.live) "Manage" else "List", .{ .size = .xs, .disabled = !a.chainUp() })) {
         a.open(.list_route);
         a.target.set(r.id);
     }

@@ -63,6 +63,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cookie_rides_only_to_the_host_it_was_set_for() {
+        assert!(sent_to(".shop.example", "www.shop.example"));
+        assert!(sent_to("shop.example", "shop.example"));
+        assert!(sent_to("www.shop.example", "www.shop.example"));
+        assert!(!sent_to(".ads.example", "www.shop.example"));
+        assert!(!sent_to("api.shop.example", "www.shop.example"));
+        assert!(!sent_to("op.example", "www.shop.example"));
+        assert!(!sent_to("", "www.shop.example"));
+    }
+
+    #[test]
     fn sessions_absorb_over_their_own_values() {
         let mut base = MintedSession {
             cookies: HashMap::from([("a".into(), "1".into())]),
@@ -239,6 +250,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     // page (Chrome replaces its initial about:blank target as it starts, so
     // list and attach together, and retry).
     let mut session_id = String::new();
+    let mut own_tab: Option<String> = None;
     if opts.cdp_endpoint.is_some() {
         if let Ok(created) = client
             .send_command(
@@ -249,6 +261,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             .await
         {
             if let Some(id) = created.get("targetId").and_then(|v| v.as_str()) {
+                own_tab = Some(id.to_string());
                 if let Ok(attached) = client
                     .send_command(
                         "Target.attachToTarget",
@@ -308,6 +321,24 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         return Err("no attachable page target".to_string());
     }
 
+    let walked = walk_tab(&client, &session_id, &mut chrome, &opts).await;
+    // The tab the walk opened in someone else's browser closes with the walk: a burst of walks must not leave a tab
+    // each. Only a door left for a person to pass keeps its tab open.
+    if let Some(id) = own_tab {
+        if !walked.as_ref().is_err_and(|e| e.starts_with("mint unresolved (")) {
+            let _ = client.send_command("Target.closeTarget", Some(serde_json::json!({ "targetId": id })), None).await;
+        }
+    }
+    walked
+}
+
+/// The walk itself, in the page session the mint chose.
+async fn walk_tab(
+    client: &crate::cdp::client::CdpClient,
+    session_id: &String,
+    chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
+    opts: &MintOptions,
+) -> Result<MintedSession, String> {
     let _ = client
         .send_command(
             "Network.enable",
@@ -520,12 +551,18 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         .map_err(|e| format!("cookies: {e}"))?;
     let mut session = MintedSession::default();
     session.tokens.extend(header_tokens);
+    // Only the cookies the browser would send to the walked page: the browser also holds every frame's and every
+    // other site's, and sent along they swell the request past what the site accepts.
+    let host = url::Url::parse(&opts.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
     if let Some(list) = cookies.pointer("/cookies").and_then(|v| v.as_array()) {
         for c in list {
             if let (Some(n), Some(v)) = (
                 c.get("name").and_then(|x| x.as_str()),
                 c.get("value").and_then(|x| x.as_str()),
             ) {
+                if !sent_to(c.get("domain").and_then(|x| x.as_str()).unwrap_or_default(), &host) {
+                    continue;
+                }
                 session.cookies.insert(n.to_string(), v.to_string());
             }
         }
@@ -562,6 +599,13 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         c.kill();
     }
     Ok(session)
+}
+
+/// Whether a cookie set for `domain` is sent to `host`: the host is the domain, or under it.
+pub fn sent_to(domain: &str, host: &str) -> bool {
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
 }
 
 /// The response's body while Chrome still holds it. Binary bodies come back base64-encoded; they are never a
