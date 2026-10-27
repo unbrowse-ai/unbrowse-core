@@ -252,7 +252,7 @@ fn css_selector_matches(html: &str, selector: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// The type of a sign-in field: what the field asks for, never what was typed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
     Username,
