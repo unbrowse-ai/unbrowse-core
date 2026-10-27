@@ -1,6 +1,10 @@
 //! Where a request value came from: an earlier response's JSON, header, `Set-Cookie`, or
 //! text (HTML or JS).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -81,13 +85,13 @@ pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&s
     }
     // Not found whole: look for an earlier response value inside it.
     for i in (0..n).rev().filter(|&i| !trace.exchanges[i].is_asset()) {
-        for (candidate, at) in response_values(trace, i) {
+        for (candidate, at) in response_values(trace, i).iter() {
             if candidate.len() < MIN_TRACEABLE || candidate == value {
                 continue;
             }
-            if let Some(pos) = value.find(&candidate) {
+            if let Some(pos) = value.find(candidate.as_str()) {
                 let wrap = (value[..pos].to_string(), value[pos + candidate.len()..].to_string());
-                return Some(origin(trace, i, at, Some(wrap)));
+                return Some(origin(trace, i, at.clone(), Some(wrap)));
             }
         }
     }
@@ -99,7 +103,7 @@ fn origin(trace: &Trace, i: usize, at: At, wrap: Option<(String, String)>) -> Or
 }
 
 fn find_structured(trace: &Trace, i: usize, value: &str) -> Option<At> {
-    response_values(trace, i).into_iter().find(|(v, _)| v == value).map(|(_, at)| at)
+    response_values(trace, i).iter().find(|(v, _)| v == value).map(|(_, at)| at.clone())
 }
 
 fn find_in_text(trace: &Trace, i: usize, value: &str) -> Option<At> {
@@ -121,8 +125,45 @@ fn find_in_text(trace: &Trace, i: usize, value: &str) -> Option<At> {
     Some(At::Text { before, after, nth })
 }
 
+thread_local! {
+    /// Each response's structured values, read once while a graph is built rather than once per value searched: a
+    /// long walk holds thousands of responses, and a big request body has hundreds of values to trace.
+    static MEMO: RefCell<Option<HashMap<(usize, usize), Rc<Vec<(String, At)>>>>> = const { RefCell::new(None) };
+}
+
+/// Remembers responses' values for as long as it lives. The traces searched must not change meanwhile: a graph
+/// build holds one for its own fixed traces.
+pub struct Memo(());
+
+impl Memo {
+    pub fn start() -> Self {
+        MEMO.with(|m| *m.borrow_mut() = Some(HashMap::new()));
+        Memo(())
+    }
+}
+
+impl Drop for Memo {
+    fn drop(&mut self) {
+        MEMO.with(|m| *m.borrow_mut() = None);
+    }
+}
+
 /// Structured values in a response: `Set-Cookie` values, other headers, and JSON leaves.
-fn response_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
+fn response_values(trace: &Trace, i: usize) -> Rc<Vec<(String, At)>> {
+    let key = (trace as *const Trace as usize, i);
+    if let Some(v) = MEMO.with(|m| m.borrow().as_ref().and_then(|c| c.get(&key).cloned())) {
+        return v;
+    }
+    let v = Rc::new(read_values(trace, i));
+    MEMO.with(|m| {
+        if let Some(c) = m.borrow_mut().as_mut() {
+            c.insert(key, v.clone());
+        }
+    });
+    v
+}
+
+fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
     let ex = &trace.exchanges[i];
     let mut out: Vec<(String, At)> = ex
         .set_cookies()

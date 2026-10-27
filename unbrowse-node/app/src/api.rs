@@ -7,9 +7,12 @@
 //!
 //!   HTTP   GET  /v1/routes?q=hn+search
 //!          POST /v1/learn                {"url": "https://hn.algolia.com/?q=rust", "goal": "search HN stories"}
+//!          POST /v1/browse               {"do": ["open", "https://example.com"]}, then {"do": ["click", "@e3"]}
+//!          POST /v1/learn                {"browsed": true, "goal": "send a message"}: learn from that browsing
 //!          POST /v1/routes/{id}/call     {"inputs": {"q": "tauri"}, "pays_usd": 12.5?}
 //!          GET  /v1/whoami, GET /v1/logins
-//!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_search, unbrowse_learn, unbrowse_call
+//!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_search, unbrowse_learn, unbrowse_call,
+//!          unbrowse_browse
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,7 +55,7 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
 
 fn route_json(r: &store::Route) -> Value {
     json!({ "id": r.id, "site": r.site, "what": r.what, "method": r.method, "path": r.path, "write": r.write,
-            "listed": r.listing.as_ref().is_some_and(|l| l.live),
+            "listed": r.listing.as_ref().is_some_and(|l| l.live), "yours": r.yours,
             "inputs": r.inputs.iter().map(|i| json!({ "name": i.name, "default": i.default, "secret": i.secret })).collect::<Vec<_>>() })
 }
 
@@ -86,7 +89,116 @@ fn do_search(query: &str) -> Value {
     json!({ "routes": learn::search(query).iter().map(route_json).collect::<Vec<_>>() })
 }
 
-async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String) -> Result<Value, Fail> {
+/// One command in the node's browser, for an agent that has to act on a page by hand. The node learns from it
+/// mechanically, off the agent's path (`learn::learn_auto`): a call that sent what was typed as soon as it lands,
+/// and a page that was only read when the agent leaves it. Closing the browser ends the flow first, while the
+/// browser still holds the session the route will run with.
+async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String) -> Result<Value, Fail> {
+    let who = a.name.clone();
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let verb = args.first().cloned().unwrap_or_default();
+    let closes = verb == "close";
+    let leaves = matches!(verb.as_str(), "open" | "goto" | "navigate");
+    // A command that acts on the page can send something: the reply waits for what it set off and for the learn, so
+    // a route it made is named in this very reply and the agent can call it from the next step.
+    let acts = matches!(verb.as_str(), "click" | "dblclick" | "press" | "fill" | "type" | "select" | "check" | "uncheck" | "upload");
+    let learning = store::load_settings().map_while_browsing;
+    let eye = {
+        let events = node.events.clone();
+        move |e: learn::Eye| match &e {
+            learn::Eye::Frame(note) => events.emit("frame", note),
+            _ => events.tell("eye", &e),
+        }
+    };
+    let (who2, eye2, goal2, verb2) = (who.clone(), eye.clone(), goal.clone(), verb.clone());
+    let opened_for = goal.trim().to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        let goal = goal2;
+        let named = Some(site.as_str()).filter(|s| !s.is_empty());
+        let on = crate::browse::site(&args, named)?;
+        // A goal names the flow it was given in. One given with a page to open is that page's: the flow being left
+        // keeps its own, and is learned under it below.
+        if !goal.trim().is_empty() && !leaves {
+            crate::browse::set_goal(&on, &goal);
+        }
+        if learning && closes {
+            if let Some(r) = learn::learn_auto(&on, Some(started), &who2, &eye2) {
+                crate::browse::note_learned(&on, &r.id);
+            }
+        }
+        if closes {
+            crate::browse::set_goal(&on, "");
+        }
+        let done = crate::browse::act(&args, named, &who2);
+        if learning && acts && done.is_ok() {
+            // The browser logs a finished request only once it has settled (most of a second, and the next event
+            // after): a click that may send what was typed waits long enough to see it, a fill less.
+            let sends = !matches!(verb2.as_str(), "fill" | "type") && crate::browse::typed_on(&on);
+            let quiet = std::time::Duration::from_millis(if sends { 2000 } else { 1000 });
+            crate::browse::settle(&on, quiet, std::time::Duration::from_secs(6));
+            if let Some(r) = learn::learn_now(&on, &who2, &eye2) {
+                crate::browse::note_learned(&on, &r.id);
+            }
+        }
+        done.map(|text| (on, text))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = node.events.emit("activity", ());
+    // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
+    // learns from what the browser did either way.
+    let on = match &out {
+        Ok((on, _)) => Some(on.clone()),
+        Err(_) => crate::browse::last_site(),
+    };
+    if let (true, Some(on)) = (leaves && !learning, &on) {
+        crate::browse::set_goal(on, &goal);
+    }
+    if let (true, false, Some(on)) = (learning, closes, on) {
+        let n = node.clone();
+        tokio::task::spawn_blocking(move || {
+            if leaves {
+                if let Some(r) = learn::learn_auto(&on, Some(started), &who, &eye) {
+                    crate::browse::note_learned(&on, &r.id);
+                }
+                crate::browse::set_goal(&on, &goal);
+            }
+            // What the command set off lands in the log once it settles. A command that acts on the page was learned
+            // from before its reply; this catches what landed later still.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if let Some(r) = learn::learn_auto(&on, None, &who, &eye) {
+                crate::browse::note_learned(&on, &r.id);
+            }
+            n.events.emit("activity", ());
+        });
+    }
+    let (on, output) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let mut reply = json!({ "site": on, "output": output });
+    // What this browsing has learned so far, and a route that already does what the page was opened for: from here the
+    // agent calls the route, no more clicking through that flow.
+    let routes = store::load_routes();
+    let brief = |r: &store::Route| json!({ "route_id": r.id, "what": r.what, "inputs": r.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), "write": r.write });
+    let learned: Vec<Value> = crate::browse::learned(&on).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
+    let site = unbrowse_learn::walk::site_suffix(&on);
+    let for_goal = Some(opened_for.as_str())
+        .filter(|g| leaves && !g.is_empty())
+        .and_then(|g| routes.iter().find(|r| unbrowse_learn::walk::site_suffix(&r.site) == site && r.what.trim().eq_ignore_ascii_case(g)));
+    if !learned.is_empty() {
+        reply["learned"] = json!(learned);
+    }
+    if let Some(r) = for_goal {
+        reply["route_for_goal"] = brief(r);
+    }
+    if !learned.is_empty() || for_goal.is_some() {
+        reply["note"] = json!("A route does this now: call it with unbrowse_call (route_id, inputs) instead of clicking through the flow again. Ask first when write is true.");
+    }
+    if closes {
+        crate::browse::forget_learned(&on);
+    }
+    Ok(reply)
+}
+
+async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String, browsed: bool) -> Result<Value, Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
@@ -95,6 +207,9 @@ async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String) -> Res
     }
     if goal.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "say what you want from the page in goal".into()));
+    }
+    if !browsed && url.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "give the url of a page that shows it, or browsed: true to learn from your browsing".into()));
     }
     let n = node.clone();
     let who = a.name.clone();
@@ -105,8 +220,16 @@ async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String) -> Res
             learn::Eye::Frame(note) => events.emit("frame", note),
             _ => events.tell("eye", &e),
         };
-        let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye);
-        if let Ok((route, _)) = &r {
+        let r = if browsed {
+            let site = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(String::from)).or_else(crate::browse::last_site);
+            match site {
+                Some(site) => learn::learn_browsed(&site, &goal, &who, &eye),
+                None => Err("browse a site with unbrowse_browse first".into()),
+            }
+        } else {
+            learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye).map(|(r, by)| (r, by, Vec::new()))
+        };
+        if let Ok((route, _, _)) = &r {
             store::log_activity(&store::Activity {
                 at: store::now(),
                 who,
@@ -125,8 +248,8 @@ async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String) -> Res
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = node.events.emit("activity", ());
-    let (route, by) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    Ok(json!({ "route": route_json(&route), "picked_by": by, "next": format!("call it: POST /v1/routes/{}/call", route.id) }))
+    let (route, by, notes) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    Ok(json!({ "route": route_json(&route), "picked_by": by, "notes": notes, "next": format!("call it: POST /v1/routes/{}/call", route.id) }))
 }
 
 async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, pays_usd: Option<f64>, pays: bool) -> Result<Value, Fail> {
@@ -213,8 +336,31 @@ async fn routes(State(node): State<Arc<Node>>, headers: HeaderMap, Query(q): Que
 
 #[derive(Deserialize)]
 struct LearnBody {
+    #[serde(default)]
     url: String,
     goal: String,
+    /// Learn from the agent's own browsing through the node, rather than a fresh walk of `url`.
+    #[serde(default)]
+    browsed: bool,
+}
+
+#[derive(Deserialize)]
+struct BrowseBody {
+    #[serde(rename = "do")]
+    args: Vec<String>,
+    #[serde(default)]
+    site: String,
+    /// What the agent is doing, which names the routes the node learns from it.
+    #[serde(default)]
+    goal: String,
+}
+
+async fn browse_page(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Json<BrowseBody>) -> Reply {
+    let a = match agent(&node, &headers) {
+        Ok(a) => a,
+        Err((s, m)) => return refuse(s, &m),
+    };
+    reply(do_browse(&node, &a, body.args, body.site, body.goal).await)
 }
 
 async fn learn_route(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Json<LearnBody>) -> Reply {
@@ -222,7 +368,7 @@ async fn learn_route(State(node): State<Arc<Node>>, headers: HeaderMap, Json(bod
         Ok(a) => a,
         Err((s, m)) => return refuse(s, &m),
     };
-    reply(do_learn(&node, &a, body.url, body.goal).await)
+    reply(do_learn(&node, &a, body.url, body.goal, body.browsed).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -262,14 +408,28 @@ fn tools() -> Value {
         },
         {
             "name": "unbrowse_learn",
-            "description": "When no route fits: the node's browser walks the page once, finds the request that answers your goal, and keeps it as a route you can call from then on without a browser. Put what you'd search for in the URL's query (it becomes the route's input). Takes a few seconds.",
+            "description": "When no route fits: the node's browser walks the page once, finds the request that answers your goal, and keeps it as a route you can call from then on without a browser. Put what you'd search for in the URL's query (it becomes the route's input). Takes a few seconds. After doing something by hand with unbrowse_browse (logging in, posting, sending a message), call this with browsed: true and the goal: what you typed becomes the route's inputs, and the route stays the owner's.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "A page that shows the data, e.g. https://hn.algolia.com/?q=rust" },
-                    "goal": { "type": "string", "description": "What you want from it, in plain words, e.g. 'search Hacker News stories'" }
+                    "url": { "type": "string", "description": "A page that shows the data, e.g. https://hn.algolia.com/?q=rust. With browsed, any page of the site browsed, or leave it out for the last one." },
+                    "goal": { "type": "string", "description": "What you want from it, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'" },
+                    "browsed": { "type": "boolean", "description": "Learn from what you did with unbrowse_browse instead of a fresh walk." }
                 },
-                "required": ["url", "goal"]
+                "required": ["goal"]
+            }
+        },
+        {
+            "name": "unbrowse_browse",
+            "description": "The node's browser, by hand, for what no route does yet: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. It runs in the site's own profile, so logins hold; a check only a person can pass shows in the node's window for the owner. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js>, screenshot, close.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "do": { "type": "array", "items": { "type": "string" }, "description": "The command and its arguments, e.g. [\"open\", \"https://example.com\"], [\"snapshot\", \"-i\"], [\"fill\", \"@e4\", \"hello\"]" },
+                    "site": { "type": "string", "description": "Which site's browser, when you have several open; defaults to the last one used." },
+                    "goal": { "type": "string", "description": "What you're doing here, e.g. 'post a listing': the node names what it learns from this browsing after it." }
+                },
+                "required": ["do"]
             }
         },
         {
@@ -302,7 +462,7 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
-            "instructions": "Unbrowse turns websites into calls. Search for a route first; if none fits, learn one from a page that shows the data; then call it. Calls go straight to the site's own API, no browser."
+            "instructions": "Unbrowse turns websites into calls. Search for a route first; if none fits, learn one from a page that shows the data; then call it. Calls go straight to the site's own API, no browser. When a task needs a page driven by hand, use unbrowse_browse, never another browser: the node learns from it as you go."
         })),
         "ping" => ok(json!({})),
         "tools/list" => ok(json!({ "tools": tools() })),
@@ -316,7 +476,15 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
             let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
             let r = match name {
                 "unbrowse_search" => Ok(do_search(&s("query"))),
-                "unbrowse_learn" => do_learn(&node, &a, s("url"), s("goal")).await,
+                "unbrowse_learn" => do_learn(&node, &a, s("url"), s("goal"), args.get("browsed").and_then(|b| b.as_bool()).unwrap_or(false)).await,
+                "unbrowse_browse" => {
+                    let steps: Vec<String> = args
+                        .get("do")
+                        .and_then(|d| d.as_array())
+                        .map(|d| d.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
+                        .unwrap_or_default();
+                    do_browse(&node, &a, steps, s("site"), s("goal")).await
+                }
                 "unbrowse_call" if s("route_id").is_empty() => {
                     return err(-32602, "unbrowse_call needs route_id: the id unbrowse_search or unbrowse_learn returned".into())
                 }
@@ -431,6 +599,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/whoami", get(whoami))
         .route("/v1/routes", get(routes))
         .route("/v1/learn", post(learn_route))
+        .route("/v1/browse", post(browse_page))
         .route("/v1/routes/{id}/call", post(call))
         .route("/v1/logins", get(logins))
         .route("/mcp", post(mcp))
