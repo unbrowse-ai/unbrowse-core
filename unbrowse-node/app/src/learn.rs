@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 use sha3::{Digest, Keccak256};
 use unbrowse_learn::mint::{BrowserMint, Mint};
-use unbrowse_learn::trace::{Exchange, Input, Trace};
+use unbrowse_learn::trace::{carries_text, Exchange, Input, Trace};
 use unbrowse_learn::walk::{site_suffix, trace_from_walk};
 
 use crate::store::{self, Activity, Route};
@@ -218,7 +218,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         profile: Some(store::home().join("profiles").join(&host).to_string_lossy().into_owned()),
         _host: host.clone(),
         user_agent: None,
-        cdp_endpoint: std::env::var("UNBROWSE_CDP").ok(),
+        cdp_endpoint: std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::cdp_of(&host)),
         frames: None,
     };
     let log = capture_dir.join(format!("{session}.jsonl"));
@@ -263,38 +263,55 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
 fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> WalkView {
     let gates = trace.gates(site);
     let door = trace.door(site);
-    let candidates = trace
+    let mut candidates = trace
         .exchanges
         .iter()
         .enumerate()
         .filter(|(i, e)| !door.contains(i) && is_candidate(e, site))
-        .map(|(index, e)| {
-            let keys = e
-                .json_body()
-                .map(|v| match v {
-                    serde_json::Value::Object(m) => m.keys().take(8).cloned().collect(),
-                    serde_json::Value::Array(a) => vec![format!("{} items", a.len())],
-                    _ => Vec::new(),
-                })
-                .unwrap_or_default();
-            Candidate {
-                index,
-                method: e.method.clone(),
-                host: e.url.host_str().unwrap_or_default().to_string(),
-                path: match e.url.query() {
-                    Some(q) => format!("{}?{q}", e.url.path()),
-                    None => e.url.path().to_string(),
-                },
-                status: e.status,
-                bytes: e.response_body.as_ref().map(|b| b.len()).unwrap_or(0),
-                keys,
-                page: e.resource_type.as_deref() == Some("Document"),
-            }
-        })
+        .map(|(index, e)| candidate(index, e))
         .collect::<Vec<Candidate>>();
-    let mut candidates = candidates;
     candidates.sort_by_key(|c| (!c.host.ends_with(site), std::cmp::Reverse(c.bytes)));
     WalkView { walk: id.to_string(), url: url.to_string(), site: site.to_string(), exchanges: trace.exchanges.len(), cookies, gates, candidates }
+}
+
+/// What a call answers with as data: a page's is the state embedded in it, never its markup and scripts (an app
+/// shell is hundreds of KB of HTML that holds nothing the page shows).
+fn answer_of(e: &Exchange) -> std::borrow::Cow<'_, str> {
+    let body = e.response_body.as_deref().unwrap_or_default();
+    if e.resource_type.as_deref() == Some("Document") || e.response_mime.contains("html") {
+        return unbrowse_learn::trace::embedded_json(body).map(Into::into).unwrap_or_default();
+    }
+    body.into()
+}
+
+fn candidate(index: usize, e: &Exchange) -> Candidate {
+    let keys = e
+        .json_body()
+        .map(|v| match v {
+            serde_json::Value::Object(m) => m.keys().take(8).cloned().collect(),
+            serde_json::Value::Array(a) => vec![format!("{} items", a.len())],
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+    Candidate {
+        index,
+        method: e.method.clone(),
+        host: e.url.host_str().unwrap_or_default().to_string(),
+        path: match e.url.query() {
+            Some(q) => format!("{}?{q}", e.url.path()),
+            None => e.url.path().to_string(),
+        },
+        status: e.status,
+        bytes: answer_of(e).len(),
+        keys,
+        page: e.resource_type.as_deref() == Some("Document"),
+    }
+}
+
+/// Whether a call sends something the agent typed: the call that typing set off, however little it answers with.
+fn carries(e: &Exchange, typed: &[String]) -> bool {
+    let body = e.request_body.as_deref().unwrap_or_default();
+    typed.iter().any(|t| carries_text(e.url.as_str(), t) || carries_text(body, t))
 }
 
 /// The page's own data: the site's page itself, and every call that answered with data, wherever its backend lives
@@ -325,13 +342,12 @@ pub fn walk_inputs(url: &str, extra: &[(String, String)]) -> Vec<Input> {
     out
 }
 
-/// Path words a search lives under: the segment after one of these is what was searched for.
-const SEARCH_WORDS: &[&str] = &["search", "s", "q", "query", "find", "results", "tag", "tags", "keyword", "keywords"];
-
 /// The caller's values that live in the URL's path rather than its query (`/search/iphone%2015/` searches for
-/// "iphone 15"). Clef, the decision model, judges each piece when a key is configured; otherwise the rule: the
-/// piece after a search word, or a piece with a space in it, which no site uses for its own route words.
-pub fn path_inputs(url: &str, goal: &str) -> (Vec<(String, String)>, &'static str) {
+/// "iphone 15"). Clef, the decision model, judges each piece when a key is configured; otherwise the walk does: the
+/// page hands a value it was asked for on to its own calls as a value (`?query=iphone 15`, `{"keyword":"ipad"}`),
+/// where the site's own route words stay route words, and a piece with a space in it is never a route word. Each is
+/// named for the path word before it.
+pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
     let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
     let segs: Vec<String> = u
         .path_segments()
@@ -339,7 +355,6 @@ pub fn path_inputs(url: &str, goal: &str) -> (Vec<(String, String)>, &'static st
         .unwrap_or_default();
     let named = |i: usize| -> String {
         match i.checked_sub(1).map(|j| segs[j].to_lowercase()) {
-            Some(prev) if SEARCH_WORDS.contains(&prev.as_str()) => "q".into(),
             Some(prev) if !prev.is_empty() && prev.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => prev.replace('-', "_"),
             _ => format!("part{i}"),
         }
@@ -352,11 +367,18 @@ pub fn path_inputs(url: &str, goal: &str) -> (Vec<(String, String)>, &'static st
             return (out, "the decision model");
         }
     }
-    let out = pieces
-        .iter()
-        .filter(|(i, s)| s.contains(' ') || i.checked_sub(1).is_some_and(|j| SEARCH_WORDS.contains(&segs[j].to_lowercase().as_str())))
-        .map(|(i, s)| (named(*i), s.to_string()))
-        .collect();
+    // Handed on to a call that answers with data: an ack (`{}`), a beacon or a call reporting the page itself (its
+    // address, and what the address holds, carried along) isn't the page asking its backend for what it was asked.
+    let site = u.host_str().map(site_suffix).unwrap_or_default();
+    let address = page_address(url).unwrap_or_default();
+    let handed_on = |piece: &str| {
+        trace.exchanges.iter().filter(|e| is_candidate(e, &site) && !reports_the_page(&e.url, e.request_body.as_deref(), &address)).any(|e| {
+            unbrowse_learn::slots::slots(e)
+                .iter()
+                .any(|s| !matches!(s.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Header(_)) && s.value.eq_ignore_ascii_case(piece))
+        })
+    };
+    let out = pieces.iter().filter(|(_, s)| s.contains(' ') || handed_on(s)).map(|(i, s)| (named(*i), s.to_string())).collect();
     (out, "the rule")
 }
 
@@ -378,11 +400,23 @@ pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(Strin
 fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str) -> Result<Route, String> {
     let guard = walks.0.lock().unwrap();
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
-    let picked = w.trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
     let mut trace = w.trace.clone();
     trace.inputs = walk_inputs(&w.url, extra);
-    let (target, cursors) = first_of_repeats(&trace, &picked);
-    let mut graph = unbrowse_learn::build(std::slice::from_ref(&trace), |e| {
+    let route = route_of(&trace, index, what, &w.url)?;
+    drop(guard);
+    save_learned(route, who)
+}
+
+/// Candidate `index` of a trace, as a route rooted at `root`: the dependency graph from the page to that call, with
+/// the trace's inputs as the caller's values.
+fn route_of(trace: &Trace, index: usize, what: &str, root: &str) -> Result<Route, String> {
+    let picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
+    // An asset is never where a value comes from, and a page's scripts can run to megabytes: the graph is built
+    // without them.
+    let lean = Trace { exchanges: trace.exchanges.iter().filter(|e| !e.is_asset() || (e.method == picked.method && e.url == picked.url)).cloned().collect(), inputs: trace.inputs.clone() };
+    let trace = &lean;
+    let (target, cursors) = first_of_repeats(trace, &picked);
+    let mut graph = unbrowse_learn::build(std::slice::from_ref(trace), |e| {
         e.method == target.method && e.url == target.url && e.request_body == target.request_body
     })
     .map_err(|e| format!("couldn't build the route: {e}"))?;
@@ -394,7 +428,10 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
         hex::encode(&h[..8])
     };
     let what = if what.trim().is_empty() { format!("{} {}", target.method, target.url.path()) } else { what.trim().to_string() };
-    let route = Route::from_graph(id, what, w.url.clone(), graph).ok_or("the route has no target step")?;
+    Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())
+}
+
+fn save_learned(route: Route, who: &str) -> Result<Route, String> {
     store::save_route(&route)?;
     store::log_activity(&Activity {
         at: store::now(),
@@ -412,8 +449,10 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
 }
 
 /// When the reader asked for more, the walk holds the same call several times, one per page. The route is the
-/// first of them, and whatever changed between them while the caller's values stayed put is the paging cursor
-/// (an offset, a page token): replayed, it would pin a new query to the old search's next page.
+/// first of them that sends what the caller asked for (the same call made before it, as the page opened with
+/// nothing typed yet, asked for something else), and whatever changed between it and the ones after it while the
+/// caller's values stayed put is the paging cursor (an offset, a page token): replayed, it would pin a new query to
+/// the old search's next page. A slot holding one of the caller's values is theirs, never a cursor.
 fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exchange) -> (unbrowse_learn::Exchange, Vec<unbrowse_learn::Loc>) {
     use unbrowse_learn::slots::slots;
     let repeats: Vec<&unbrowse_learn::Exchange> = trace
@@ -421,15 +460,18 @@ fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exch
         .iter()
         .filter(|e| e.method == picked.method && e.url.host_str() == picked.url.host_str() && e.url.path() == picked.url.path())
         .collect();
+    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty()).collect();
+    let sends_asked = |e: &unbrowse_learn::Exchange| slots(e).iter().any(|s| asked.contains(&s.value.as_str()));
+    let from = repeats.iter().position(|e| sends_asked(e)).unwrap_or(0);
+    let repeats = &repeats[from.min(repeats.len())..];
     let first = repeats.first().map(|e| (*e).clone()).unwrap_or_else(|| picked.clone());
     if repeats.len() < 2 {
         return (first, Vec::new());
     }
-    let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).collect();
     let cursors = slots(&first)
         .into_iter()
         .filter(|s| !asked.contains(&s.value.as_str()))
-        .filter(|s| repeats[1..].iter().any(|r| slots(r).iter().find(|o| o.loc == s.loc).is_some_and(|o| o.value != s.value)))
+        .filter(|s| repeats[1..].iter().any(|r| slots(r).iter().find(|o| o.loc == s.loc).is_some_and(|o| o.value != s.value && !asked.contains(&o.value.as_str()))))
         .map(|s| s.loc)
         .collect();
     (first, cursors)
@@ -464,22 +506,23 @@ fn words(s: &str) -> Vec<String> {
 /// The walked page's address, host and path, as a beacon would send it back: `www.sistic.com.sg/search-results`.
 fn page_address(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
-    Some(format!("{}{}", u.host_str()?, u.path()).to_lowercase())
+    // As read, not as escaped: a beacon escapes the address its own way, and is read back to plain text to match.
+    let path = percent_encoding::percent_decode_str(u.path()).decode_utf8_lossy().into_owned();
+    Some(format!("{}{}", u.host_str()?, path).to_lowercase())
 }
 
 /// Whether a call sends the page's own address: an ad conversion, an analytics hit, a tag reporting where it fired.
 /// The goal's words it carries are the page's, echoed back, not an answer to the goal.
 fn reports_the_page(url: &url::Url, body: Option<&str>, page: &str) -> bool {
-    let sends = |s: &str| s.to_lowercase().contains(page);
-    url.query_pairs().any(|(_, v)| sends(&v))
-        || body.is_some_and(|b| sends(b) || url::form_urlencoded::parse(b.as_bytes()).any(|(_, v)| sends(&v)))
+    carries_text(url.query().unwrap_or_default(), page) || body.is_some_and(|b| carries_text(b, page))
 }
 
 /// The rule (FR-27b: answer by rule first where a rule is exact, a model otherwise): score each candidate by how
 /// much of the goal it carries, in its path, its answer's keys and its answer's text, how much data it answers
 /// with, and whether it is the site's own call; noise never wins. Every candidate, best first, with the reasons.
-fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]) -> Vec<(f64, usize, bool, Vec<String>)> {
+fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String], read: &[String]) -> Vec<(f64, usize, bool, Vec<String>)> {
     let goal_words = words(goal);
+    let read = read_words(read, &goal_words);
     let page = page_address(&view.url);
     let mut out = Vec::new();
     for c in &view.candidates {
@@ -490,7 +533,7 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         }
         // The call's own name, not the values it carries: a query echoes whatever the page put in it.
         let path = bare(&c.path).to_lowercase();
-        let body = e.response_body.as_deref().unwrap_or_default().to_lowercase();
+        let body = answer_of(e).to_lowercase();
         let keys = c.keys.join(" ").to_lowercase();
         let mut score = 0.0;
         let mut reasons = Vec::new();
@@ -526,6 +569,15 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
                 reasons.push(format!("it sends the page's \"{v}\""));
             }
         }
+        // What the agent read off the page is in the answer that filled it.
+        if !read.is_empty() {
+            let held = read.iter().filter(|w| body.contains(w.as_str())).count();
+            let share = held as f64 / read.len() as f64;
+            if share >= 0.2 {
+                score += 12.0 * share;
+                reasons.push(format!("its answer holds {}% of what was read off the page", (share * 100.0).round()));
+            }
+        }
         if !c.page {
             score += 2.0; // a data call over the page's HTML
         }
@@ -537,6 +589,21 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         out.push((score, c.index, false, reasons));
     }
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out
+}
+
+/// The distinctive words of what the agent read: names, numbers, handles; not the goal's words, and not the short
+/// words any page has.
+fn read_words(read: &[String], goal: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = read
+        .iter()
+        .flat_map(|t| t.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ':' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '|')))
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| w.chars().count() >= 6 && w.chars().any(|c| c.is_alphabetic()) && !goal.contains(w))
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(400);
     out
 }
 
@@ -588,9 +655,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     let view = walk_as(walks, url, id, who, eye)?;
     let guard = walks.0.lock().unwrap();
     let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
-    let (in_path, inputs_by) = path_inputs(url, goal);
+    let (in_path, inputs_by) = path_inputs(url, goal, trace);
     let query_values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
-    let scores = rule_scores(trace, &view, goal, &query_values);
+    let scores = rule_scores(trace, &view, goal, &query_values, &[]);
     let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
     eye(Eye::Scored {
         walk: id.to_string(),
@@ -630,6 +697,662 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     Ok((route, by))
 }
 
+/// Learns from what an agent did by hand in the node's browser (`browse`), when it asks: the flow since the last
+/// learn is read as one walk (see `learn_from_session`). It runs with the owner's own session, so it is theirs
+/// alone and never listed. The notes say what the browser saw leave by no call it could record.
+pub fn learn_browsed(site: &str, goal: &str, who: &str, eye: Sink) -> Result<(Route, &'static str, Vec<String>), String> {
+    let site = site_suffix(site);
+    let id = walk_id(&site);
+    eye(Eye::Started { walk: id.clone(), url: site.clone(), goal: goal.to_string(), agent: who.to_string() });
+    let r = (|| {
+        let marks = Marks::read(&site);
+        let goal = Some(goal).filter(|g| !g.trim().is_empty());
+        let (outcome, end) = from_log(&site, marks.at, |session| {
+            let end = session.actions.iter().map(|a| a.t).chain((0..session.trace.exchanges.len()).map(|i| session.time_of(i))).fold(marks.flow, f64::max);
+            Ok((learn_from_session(session, &site, goal, marks.flow, marks.sent, f64::INFINITY, &id, eye)?, end))
+        })?;
+        match outcome {
+            Outcome::Route { route, by, notes, .. } => {
+                let route = keep_browsed(route, &site, who, &id, eye)?;
+                Marks::ended(&site, end).write(&site);
+                Ok((route, by, notes))
+            }
+            Outcome::Unsent(why) | Outcome::Nothing(why) => Err(why),
+        }
+    })();
+    if let Err(e) = &r {
+        eye(Eye::Failed { walk: id, error: e.clone() });
+    }
+    r
+}
+
+/// Learns as the agent browses, with nobody asking: run after every command in the node's browser. A call that
+/// sent what was typed is learned as soon as it lands. When the agent leaves a page (`until`: the moment it opened
+/// the next one, or closed the browser), the flow ends: a page that was only read is learned from the call that
+/// answered with the page's own inputs, or that answers the goal the agent gave for it, and typing that left by no recorded call is noted. What the node already
+/// knows isn't learned twice. One at a time; a learn already running leaves this one to the next command.
+pub fn learn_auto(site: &str, until: Option<f64>, who: &str, eye: Sink) -> Option<Route> {
+    learn_with(site, until, who, eye, false)
+}
+
+/// Learns what the command just done sent, for the command's own reply: it waits its turn behind a learn already
+/// running (a few seconds at most) instead of leaving it to the next one.
+pub fn learn_now(site: &str, who: &str, eye: Sink) -> Option<Route> {
+    learn_with(site, None, who, eye, true)
+}
+
+fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: bool) -> Option<Route> {
+    static RUNNING: Mutex<()> = Mutex::new(());
+    let since = std::time::Instant::now();
+    let _one = loop {
+        match RUNNING.try_lock() {
+            Ok(one) => break one,
+            Err(_) if patient && since.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => {
+                eprintln!("   [learn] {site}: another learn is running; this one is skipped");
+                return None;
+            }
+        }
+    };
+    let site = site_suffix(site);
+    let marks = Marks::read(&site);
+    let id = walk_id(&site);
+    let goal = crate::browse::goal_of(&site);
+    let outcome = from_log(&site, marks.at, |session| learn_from_session(session, &site, goal.as_deref(), marks.flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}));
+    let ended = |m: &Marks| if let Some(end) = until { Marks::ended(&site, end).write(&site) } else { m.write(&site) };
+    eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(_) => "other".into(), Err(e) => format!("err: {e}") });
+    let learned = match outcome {
+        // A page only read is kept when what answered it is plain: the call that carries the page's own inputs, or
+        // the one the agent's stated goal for the page picks.
+        Ok(Outcome::Route { route, by, at, carries_page, .. }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
+            let kept = match known(&route) {
+                Some(old) => {
+                    refresh_jar(&old.site, &site);
+                    store::log_activity(&Activity {
+                        at: store::now(),
+                        who: who.to_string(),
+                        site: old.site.clone(),
+                        what: format!("Already knows {}", old.what),
+                        kind: "learn".into(),
+                        result: "skipped".into(),
+                        ms: None,
+                        unb: None,
+                        tx: None,
+                        note: None,
+                    });
+                    Some(old)
+                }
+                None => {
+                    eye(Eye::Started { walk: id.clone(), url: site.clone(), goal: route.what.clone(), agent: who.to_string() });
+                    keep_browsed(route, &site, who, &id, eye).ok()
+                }
+            };
+            if by == "what was typed" {
+                Marks { sent: at, ..marks }.write(&site);
+                if until.is_some() {
+                    ended(&marks);
+                }
+            } else {
+                ended(&marks);
+            }
+            kept
+        }
+        Ok(Outcome::Unsent(why)) if until.is_some() => {
+            store::log_activity(&Activity {
+                at: store::now(),
+                who: who.to_string(),
+                site: site.clone(),
+                what: "Nothing to learn from that page".into(),
+                kind: "learn".into(),
+                result: "skipped".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some(why),
+            });
+            ended(&marks);
+            None
+        }
+        _ if until.is_some() => {
+            ended(&marks);
+            None
+        }
+        _ => None,
+    };
+    learned
+}
+
+/// Where a site's browsing stands for the learner, kept beside its log: the flow starts after `flow`, and a call
+/// that sent what was typed counts only after `sent` (the last one learned). `at` is how long the log was when the
+/// flow mark was set: nothing much before it is read again.
+struct Marks {
+    flow: f64,
+    sent: f64,
+    at: u64,
+}
+
+impl Marks {
+    fn path(site: &str) -> std::path::PathBuf {
+        crate::browse::capture_dir().join(format!("{}.flow", crate::browse::session_of(site)))
+    }
+
+    fn read(site: &str) -> Self {
+        let text = std::fs::read_to_string(Self::path(site)).unwrap_or_default();
+        let mut n = text.split_whitespace().filter_map(|w| w.parse::<f64>().ok());
+        let flow = n.next().unwrap_or(0.0);
+        let sent = n.next().unwrap_or(flow);
+        Marks { flow, sent, at: n.next().map(|a| a as u64).unwrap_or(0) }
+    }
+
+    fn write(&self, site: &str) {
+        let _ = std::fs::write(Self::path(site), format!("{} {} {}", self.flow, self.sent, self.at));
+    }
+
+    /// The flow ends at `end`: the next one starts there, and its reading starts where the log is now.
+    fn ended(site: &str, end: f64) -> Self {
+        Marks { flow: end, sent: end, at: std::fs::metadata(log_of(site)).map(|m| m.len()).unwrap_or(0) }
+    }
+}
+
+fn log_of(site: &str) -> std::path::PathBuf {
+    crate::browse::capture_dir().join(format!("{}.jsonl", crate::browse::session_of(site)))
+}
+
+/// How far before a flow mark's place in the log reading starts again: lines land when their request settles, so a
+/// request that started just before the mark may sit a little earlier in the file than the mark's place.
+const REREAD: u64 = 4 << 20;
+
+/// Learns from the site's browsing read from the mark's place in the log, and from further back when what the flow
+/// needs began earlier: a socket opened on a page long before the frame sent over it.
+fn from_log<T>(site: &str, at: u64, learn: impl Fn(&unbrowse_learn::session::Session) -> Result<T, String>) -> Result<T, String> {
+    let mut tried = None;
+    for back in [REREAD, 64 << 20, u64::MAX] {
+        let start = at.saturating_sub(back);
+        if tried == Some(start) {
+            break;
+        }
+        tried = Some(start);
+        match learn(&browsed_from(site, start)?) {
+            Err(e) if e.starts_with(OPENED_EARLIER) => continue,
+            r => return r,
+        }
+    }
+    Err(format!("{OPENED_EARLIER}; open the page again"))
+}
+
+/// What `socket_route` says when the socket's opening is before the part of the log read.
+const OPENED_EARLIER: &str = "the socket opened before the browsing read";
+
+/// The site's browsing from `start` bytes into its log, as a session. The flow is picked from it by time.
+fn browsed_from(site: &str, start: u64) -> Result<unbrowse_learn::session::Session, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(log_of(site)).map_err(|_| format!("the node hasn't browsed {site}; browse it with unbrowse_browse first"))?;
+    f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let raw = String::from_utf8_lossy(&bytes);
+    // A read that starts mid-line drops that piece: it isn't JSON, and `browsed_session` skips it.
+    let mut session = browsed_session(&raw)?;
+    // What the agent read off the pages, as actions of its own: the browser records what was done, the node what
+    // was read.
+    for (t, text) in crate::browse::reads(site) {
+        session.actions.push(unbrowse_learn::Action { t, kind: "read".into(), selector: None, field: None, value: Some(text), secret: false });
+    }
+    session.actions.sort_by(|a, b| a.t.total_cmp(&b.t));
+    Ok(session)
+}
+
+/// A route the node already has: the same call on the same site, by its method and path, taking the same inputs.
+/// The same call asked with other values (a sort order, a filter) is another route.
+fn known(route: &Route) -> Option<Route> {
+    let bare = |p: &str| p.split('?').next().unwrap_or_default().to_string();
+    let names = |r: &Route| r.inputs.iter().map(|i| i.name.clone()).collect::<std::collections::BTreeSet<_>>();
+    store::load_routes()
+        .into_iter()
+        .find(|r| r.site == route.site && r.method == route.method && bare(&r.path) == bare(&route.path) && names(r) == names(route))
+}
+
+/// The host's jar takes the cookies the node's browser would send it now: the session a route browsed again runs
+/// with from then on.
+fn refresh_jar(host: &str, site: &str) {
+    let jar_path = store::home().join("jars").join(format!("{host}.json"));
+    let tokens = store::load_routes()
+        .into_iter()
+        .filter(|r| r.site == host)
+        .flat_map(|r| r.graph.steps.into_iter().flat_map(|s| s.fields))
+        .filter_map(|f| match f.class {
+            unbrowse_learn::graph::Class::Minted { name } if !matches!(f.loc, unbrowse_learn::slots::Loc::Cookie(_)) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let jar = unbrowse_learn::mint::jar_with(store::read_json(&jar_path), &crate::browse::cookies(site), host, &tokens);
+    if !jar.is_empty() {
+        let _ = store::write_json(&jar_path, &jar);
+    }
+}
+
+/// Keeps a route learned from the owner's browsing: theirs alone, run with the session the browsing used (the
+/// owner's cookies for its host, merged into the jar).
+fn keep_browsed(mut route: Route, site: &str, who: &str, id: &str, eye: Sink) -> Result<Route, String> {
+    route.yours = true;
+    refresh_jar(&route.site, site);
+    let route = save_learned(route, who)?;
+    eye(Eye::Saved {
+        walk: id.to_string(),
+        route: route.id.clone(),
+        what: route.what.clone(),
+        site: route.site.clone(),
+        steps: route.steps,
+        inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
+    });
+    Ok(route)
+}
+
+/// A browsing log as a session: its actions and finished requests. A line still being written, or of a kind the
+/// learner doesn't read, is skipped rather than failing the whole log.
+fn browsed_session(raw: &str) -> Result<unbrowse_learn::session::Session, String> {
+    let whole: String = raw
+        .lines()
+        .filter(|l| {
+            serde_json::from_str::<serde_json::Value>(l)
+                .ok()
+                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|t| matches!(t, "action" | "exchange" | "socket")))
+                .unwrap_or(false)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    unbrowse_learn::session::Session::from_log(&whole).map_err(|e| format!("the browsing log didn't read: {e}"))
+}
+
+/// What a flow of browsing comes to.
+enum Outcome {
+    /// A route: the call that sent what was typed (`by` "what was typed", sent at `at`), or for a flow that only
+    /// read, the call that answered (`carries_page`: it sent the page's own inputs).
+    Route { route: Route, by: &'static str, notes: Vec<String>, at: f64, carries_page: bool },
+    /// Something was typed, but it left by no call the browser records.
+    Unsent(String),
+    /// Nothing to learn.
+    Nothing(String),
+}
+
+/// What sent a typed value: a request of the trace, or a frame of the page's sockets.
+#[derive(Clone, Copy)]
+enum Sent {
+    Call(usize),
+    Frame(usize),
+}
+
+/// Whether a frame's text carries a value, as typed or as it would sit inside a JSON string.
+pub fn frame_carries(data: &str, value: &str) -> bool {
+    carries_text(data, value)
+}
+
+fn json_escaped(v: &str) -> String {
+    let quoted = serde_json::to_string(v).unwrap_or_default();
+    quoted[1..quoted.len().saturating_sub(1)].to_string()
+}
+
+/// The leading word of a frame, which many socket protocols name the frame's kind with (`MESG{…}`, `42["chat"…`
+/// has none): how the answer to a frame is told from the rest of what the socket says.
+pub fn frame_word(frame: &str) -> &str {
+    let end = frame.find(|c: char| !(c.is_ascii_alphabetic() || c == '_')).unwrap_or(frame.len());
+    &frame[..end]
+}
+
+/// The frame's kind from its pieces: the leading word of the text the route keeps, never of a caller's value.
+pub fn frame_kind(pieces: &[crate::store::Piece]) -> String {
+    match pieces.first() {
+        Some(crate::store::Piece::Text { text }) if pieces.len() > 1 || !text.is_empty() => {
+            let word = frame_word(text);
+            // A word running into a caller's value is that value's start, not a kind.
+            if word.len() == text.len() && pieces.len() > 1 { String::new() } else { word.to_string() }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Headers a page chose to open its socket with, which the route sends again: not the browser's own (its key, the
+/// upgrade, compression it negotiates) and not its cookies, which come from the jar when the route runs.
+pub fn chosen_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    !matches!(
+        n.as_str(),
+        "host" | "connection" | "upgrade" | "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions" | "accept-encoding" | "cache-control" | "pragma" | "cookie"
+    )
+}
+
+/// The caller's values in a frame: what was typed in the flow, and the ids in the page's own address (the chat,
+/// the item the page is about), each named for the path word before it.
+fn frame_values(session: &unbrowse_learn::session::Session, since: f64, until: f64, page: &str) -> Vec<(String, String, bool)> {
+    let mut out: Vec<(String, String, bool)> = session
+        .actions
+        .iter()
+        .filter(|a| a.t > since && a.t <= until && matches!(a.kind.as_str(), "fill" | "type" | "select"))
+        .filter_map(|a| {
+            let name = a.field.clone().or_else(|| a.selector.clone())?;
+            let value = a.value.clone().filter(|v| v.trim().len() >= 2)?;
+            let secret = a.secret || kept_secret(session, &value, a.t, until);
+            Some((name, value, secret))
+        })
+        .collect();
+    out.extend(address_ids(page).into_iter().map(|(n, v)| (n, v, false)));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|(n, _, _)| seen.insert(n.clone()));
+    out
+}
+
+/// The ids in a page's address (`/inbox/2193857599/`, `/p/1321463987/`), each named for the segment before it when
+/// that is a word, else `id`.
+fn address_ids(page: &str) -> Vec<(String, String)> {
+    let Ok(u) = url::Url::parse(page) else { return Vec::new() };
+    let segs: Vec<&str> = u.path_segments().map(|s| s.filter(|p| !p.is_empty()).collect()).unwrap_or_default();
+    segs.iter()
+        .enumerate()
+        .filter(|(_, seg)| seg.len() >= 4 && seg.chars().any(|c| c.is_ascii_digit()) && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .map(|(i, seg)| {
+            let word = i.checked_sub(1).map(|j| segs[j]).filter(|p| p.len() >= 3 && p.chars().all(|c| c.is_ascii_alphabetic() || c == '-'));
+            (word.unwrap_or("id").replace('-', "_"), seg.to_string())
+        })
+        .collect()
+}
+
+/// A frame's text as pieces: the caller's values where they sit, as typed or JSON-escaped, and the rest as it was.
+fn pieces_of(text: &str, values: &[(String, String, bool)]) -> Vec<crate::store::Piece> {
+    use crate::store::Piece;
+    let mut out = Vec::new();
+    let mut rest = text;
+    loop {
+        let found = values
+            .iter()
+            .flat_map(|(name, v, _)| [v.clone(), json_escaped(v)].into_iter().filter(|f| !f.is_empty()).map(move |f| (name, f)))
+            .filter_map(|(name, f)| rest.find(&f).map(|at| (at, std::cmp::Reverse(f.len()), name.clone(), f)))
+            .min();
+        let Some((at, _, name, f)) = found else { break };
+        if at > 0 {
+            out.push(Piece::Text { text: rest[..at].to_string() });
+        }
+        out.push(Piece::Input { name });
+        rest = &rest[at + f.len()..];
+    }
+    if !rest.is_empty() {
+        out.push(Piece::Text { text: rest.to_string() });
+    }
+    out
+}
+
+/// A route from frame `j`, sent over a page's socket: the socket's address and chosen headers, the frames its
+/// protocol opened with, and the frame with the caller's values in it.
+fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64, until: f64, page: &str, goal: Option<&str>) -> Result<Route, String> {
+    use crate::store::{Piece, RouteInput, SocketRoute};
+    let frame = &session.sockets[j];
+    let mine: Vec<&unbrowse_learn::SocketEvent> = session.sockets.iter().filter(|e| e.id == frame.id).collect();
+    let open = mine.iter().rev().find(|e| e.kind == "open").ok_or(OPENED_EARLIER)?;
+    let url = open.url.clone().ok_or("the socket's address wasn't recorded")?;
+    let headers = mine.iter().rev().find(|e| e.kind == "handshake").map(|h| h.headers.iter().filter(|(k, _)| chosen_header(k)).cloned().collect()).unwrap_or_default();
+    let first = |kind: &str| mine.iter().find(|e| e.kind == kind).map(|e| e.t);
+    let server_first = match (first("received"), first("sent")) {
+        (Some(r), Some(s)) => r < s,
+        (r, _) => r.is_some(),
+    };
+    let values = frame_values(session, since, until, page);
+    let carries_a_value = |d: &str| values.iter().any(|(_, v, _)| frame_carries(d, v));
+    let opening = mine
+        .iter()
+        .filter(|e| e.kind == "sent" && e.opcode == 1 && e.t <= open.t + 3.0 && e.t < frame.t)
+        .filter_map(|e| e.data.clone())
+        .filter(|d| !carries_a_value(d))
+        .collect();
+    let text = frame.data.clone().unwrap_or_default();
+    let pieces = pieces_of(&text, &values);
+    let mut inputs: Vec<RouteInput> = Vec::new();
+    for p in &pieces {
+        if let Piece::Input { name } = p {
+            if let (Some((_, v, secret)), false) = (values.iter().find(|(n, _, _)| n == name), inputs.iter().any(|i| &i.name == name)) {
+                inputs.push(RouteInput { name: name.clone(), secret: *secret, default: (!secret).then(|| v.clone()) });
+            }
+        }
+    }
+    let word = frame_kind(&pieces);
+    let ws: url::Url = url.parse().map_err(|e| format!("the socket's address didn't read: {e}"))?;
+    let site = url::Url::parse(page).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| ws.host_str().unwrap_or_default().to_string());
+    let names: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
+    let id = hex::encode(&Keccak256::digest(format!("WS {}{} {word} {}", ws.host_str().unwrap_or_default(), ws.path(), names.join(",")).as_bytes())[..8]);
+    let what = match goal.filter(|g| !g.trim().is_empty()) {
+        Some(g) => g.trim().to_string(),
+        None => format!("Send {} over the socket on {}", if word.is_empty() { "a message".to_string() } else { word.clone() }, site_suffix(&site)),
+    };
+    Ok(Route {
+        id,
+        site,
+        what,
+        method: "WS".into(),
+        path: format!("{}{} {word}", ws.host_str().unwrap_or_default(), ws.path()),
+        root: page.to_string(),
+        inputs,
+        steps: 1,
+        browser_assisted: false,
+        write: true,
+        provisional: true,
+        learned_at: store::now(),
+        stats: Default::default(),
+        listing: None,
+        yours: true,
+        socket: Some(SocketRoute { url, headers, opening, server_first, frame: pieces }),
+        graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true },
+    })
+}
+
+/// A route's name when nobody gave one: what the call does, read from its own path, and where.
+fn name_of(e: &Exchange, write: bool) -> String {
+    let words: Vec<String> = e
+        .url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| s.len() > 1 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == '_'))
+        .map(|s| s.replace(['-', '_'], " "))
+        .collect();
+    let tail = words[words.len().saturating_sub(3)..].join(" ");
+    let site = site_suffix(e.url.host_str().unwrap_or_default());
+    format!("{} {} on {site}", if write { "Send" } else { "Read" }, if tail.is_empty() { "the page".to_string() } else { tail })
+}
+
+/// The pick, from the flow of a browsed session: after `since`, up to `until`. Each value typed in the flow is sent
+/// by the first call after it that carries it (and after `sent`, the last send already learned); the route is the
+/// latest such send. A flow that typed nothing was reading: its page's own inputs (the query, a searched path) are
+/// the route's, and the call that answers is scored by the same rule as a walk (or the decision model). What was
+/// typed and left by no recorded call (a socket, a form never submitted) is said in the notes, and a flow whose
+/// typing all left that way has nothing to learn.
+#[allow(clippy::too_many_arguments)]
+fn learn_from_session(
+    session: &unbrowse_learn::session::Session,
+    site: &str,
+    goal: Option<&str>,
+    since: f64,
+    sent: f64,
+    until: f64,
+    id: &str,
+    eye: Sink,
+) -> Result<Outcome, String> {
+    let trace = &session.trace;
+    let within = |t: f64| t > since && t <= until;
+    let page = session
+        .actions
+        .iter()
+        .rev()
+        .find(|a| a.kind == "navigate" && within(a.t))
+        .or_else(|| session.actions.iter().rev().find(|a| a.kind == "navigate" && a.t <= until))
+        .and_then(|a| a.value.clone())
+        .unwrap_or_else(|| format!("https://{site}/"));
+    let door = trace.door(site);
+    let in_flow = |i: usize| within(session.time_of(i));
+    let typed: Vec<&unbrowse_learn::Action> = session
+        .actions
+        .iter()
+        .filter(|a| within(a.t) && matches!(a.kind.as_str(), "fill" | "type" | "select") && !a.secret)
+        .filter(|a| a.value.as_deref().is_some_and(|v| v.trim().len() >= 2))
+        .collect();
+    // What sent each typed value: the first request after it that carries it, or the first frame the page sent
+    // over a socket with it, whichever went first.
+    let when = |s: Sent| match s {
+        Sent::Call(i) => session.time_of(i),
+        Sent::Frame(j) => session.sockets[j].t,
+    };
+    // The pages the flow was on, as a beacon reports them: an ad bid or an analytics hit carries the page's address,
+    // and with it whatever the page's address holds (the search typed into it), but it reports the page, it didn't
+    // send what was typed.
+    let pages: Vec<String> = (0..trace.exchanges.len())
+        .filter(|&i| trace.exchanges[i].is_main_document() && session.time_of(i) <= until)
+        .filter_map(|i| page_address(trace.exchanges[i].url.as_str()))
+        .chain(page_address(&page))
+        .collect();
+    let reports_a_page = |e: &Exchange| pages.iter().any(|p| reports_the_page(&e.url, e.request_body.as_deref(), p));
+    let send_of = |a: &unbrowse_learn::Action| -> Option<Sent> {
+        let value = a.value.clone().unwrap_or_default();
+        let call = (0..trace.exchanges.len()).find(|&i| {
+            let (e, t) = (&trace.exchanges[i], session.time_of(i));
+            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e)
+        });
+        let frame = session.sockets.iter().position(|f| {
+            f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
+        });
+        match (call.map(Sent::Call), frame.map(Sent::Frame)) {
+            (Some(c), Some(f)) => Some(if when(f) < when(c) { f } else { c }),
+            (c, f) => c.or(f),
+        }
+    };
+    let sends: Vec<(&unbrowse_learn::Action, Option<Sent>)> = typed.iter().map(|a| (*a, send_of(a))).collect();
+    let field = |a: &unbrowse_learn::Action| a.field.clone().or_else(|| a.selector.clone()).unwrap_or_else(|| "a field".into());
+    let latest = sends.iter().filter_map(|(_, s)| *s).max_by(|x, y| when(*x).total_cmp(&when(*y)));
+    let unsent: Vec<String> = sends.iter().filter(|(a, s)| s.is_none() && latest.is_none_or(|l| a.t > when(l))).map(|(a, _)| field(a)).collect();
+    let mut notes: Vec<String> =
+        unsent.iter().map(|f| format!("what was typed into {f} left by nothing the browser recorded (never sent, or sent in a form it can't read), so it isn't part of the route")).collect();
+    notes.dedup();
+    if let Some(Sent::Frame(j)) = latest {
+        let route = socket_route(session, j, since, until, &page, goal)?;
+        eye(Eye::Picked { walk: id.to_string(), index: j, method: "WS".into(), host: route.site.clone(), path: route.path.clone(), by: "what was typed", reasons: vec!["it sent the latest thing typed, over the page's socket".into()] });
+        return Ok(Outcome::Route { route, by: "what was typed", notes, at: session.sockets[j].t, carries_page: false });
+    }
+    let latest = latest.map(|s| match s {
+        Sent::Call(i) => i,
+        Sent::Frame(_) => unreachable!("a frame returned above"),
+    });
+    let page_inputs = walk_inputs(&page, &path_inputs(&page, goal.unwrap_or_default(), trace).0);
+    let (index, by, reasons) = match latest {
+        Some(i) => (i, "what was typed", vec!["it sent the latest thing typed".to_string()]),
+        None if !typed.is_empty() => {
+            return Ok(Outcome::Unsent(format!(
+                "nothing typed in this flow left the browser by anything it records: {} was never sent, or went in a form the browser can't read, so there's no route to keep",
+                unsent.join(", ")
+            )))
+        }
+        None => {
+            let values: Vec<String> = page_inputs.iter().map(|i| i.value.clone()).collect();
+            let mut view = view_of(id, &page, site, trace, 0);
+            // Of the pages, only the one the flow opened was read: a page the site went to by itself meanwhile (a
+            // chat it opened, a frame) answers nothing the agent read.
+            let opened = url::Url::parse(&page).ok().map(|u| (u.host_str().map(String::from), u.path().trim_end_matches('/').to_string()));
+            let is_opened = |e: &Exchange| opened.as_ref().is_some_and(|(h, p)| e.url.host_str().map(String::from) == *h && e.url.path().trim_end_matches('/') == p);
+            view.candidates.retain(|c| in_flow(c.index) && (!c.page || is_opened(&trace.exchanges[c.index])));
+            if view.candidates.is_empty() {
+                return Ok(Outcome::Nothing("the browsing made no call that answers with data".into()));
+            }
+            let read: Vec<String> = session.actions.iter().filter(|a| a.kind == "read" && within(a.t)).filter_map(|a| a.value.clone()).collect();
+            let scores = rule_scores(trace, &view, goal.unwrap_or_default(), &values, &read);
+            let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
+            eye(Eye::Scored {
+                walk: id.to_string(),
+                exchanges: view.exchanges,
+                candidates: scores
+                    .iter()
+                    .take(12)
+                    .filter_map(|(score, i, noise, _)| {
+                        let c = at(*i)?;
+                        Some(Scored { index: *i, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), score: (score * 10.0).round() / 10.0, noise: *noise })
+                    })
+                    .collect(),
+            });
+            match goal.and_then(|g| model_pick(trace, &view, g)) {
+                Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
+                None => match scores.into_iter().find(|s| !s.2) {
+                    Some((_, i, _, reasons)) => (i, "the rule", reasons),
+                    None => return Ok(Outcome::Nothing("the browsing made no call that answers with data".into())),
+                },
+            }
+        }
+    };
+    let c = candidate(index, &trace.exchanges[index]);
+    eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
+    // The route is this flow, up to the target. What came before it (logging in, looking around) is the owner's
+    // session: its values come from the jar, never from replaying it. Its inputs are what was typed in the flow, or
+    // for a page that was only read, the page's own inputs; never every address visited.
+    let flow: Vec<usize> = (0..=index).filter(|&i| in_flow(i)).collect();
+    let inputs = if by == "what was typed" {
+        session
+            .actions
+            .iter()
+            .filter(|a| within(a.t) && matches!(a.kind.as_str(), "fill" | "type" | "select"))
+            .filter_map(|a| {
+                let name = a.field.clone().or_else(|| a.selector.clone())?;
+                let value = a.value.clone()?;
+                Some(unbrowse_learn::Input { secret: a.secret || kept_secret(session, &value, a.t, until), name, value })
+            })
+            .collect()
+    } else {
+        page_inputs.clone()
+    };
+    let target = &trace.exchanges[index];
+    let carries_page = carries(target, &page_inputs.iter().map(|i| i.value.clone()).collect::<Vec<_>>()) && !page_inputs.is_empty();
+    // The page the flow opened is the one it acted on, so the address it was opened at names the thing acted on:
+    // its ids are the caller's to choose (which item to message, which order to change). The page the browser
+    // landed on is fetched from that address again; a site that redirects a short address to a long one does so
+    // for the route too.
+    let mut inputs = inputs;
+    if by == "what was typed" {
+        for (name, value) in address_ids(&page) {
+            if !inputs.iter().any(|i| i.name == name || i.value == value) {
+                inputs.push(unbrowse_learn::Input::new(&name, &value));
+            }
+        }
+    }
+    let opened = url::Url::parse(&page).ok();
+    let landed = flow.iter().position(|&i| trace.exchanges[i].is_main_document());
+    let upto = Trace {
+        exchanges: flow
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| {
+                let mut e = trace.exchanges[i].clone();
+                if let Some(u) = opened.as_ref().filter(|u| Some(n) == landed && u.host_str() == e.url.host_str()) {
+                    e.url = u.clone();
+                }
+                e
+            })
+            .collect(),
+        inputs,
+    };
+    let mut route = route_of(&upto, flow.len() - 1, goal.unwrap_or_default(), &page)?;
+    if goal.is_none_or(|g| g.trim().is_empty()) {
+        route.what = name_of(target, route.write);
+    }
+    Ok(Outcome::Route { route, by, notes, at: session.time_of(index), carries_page })
+}
+
+/// Whether a value typed at `after` is one the site only checks: a password, a code, a card's security number. Its
+/// field's label says nothing the learner can rely on (sites word it every way, in every language), but the walk
+/// does: a site says back what it was given to use (the search it ran, the message it posted, the price it set), in
+/// the answer to the call that sent it or on the socket after, and never what it was given to check. A value nothing
+/// says back whole is kept secret, so no default of it is kept; a field the page itself marks secret already is.
+fn kept_secret(session: &unbrowse_learn::session::Session, value: &str, after: f64, until: f64) -> bool {
+    use unbrowse_learn::trace::carries_whole;
+    let sent_and_answered = (0..session.trace.exchanges.len()).any(|i| {
+        let (e, t) = (&session.trace.exchanges[i], session.time_of(i));
+        t >= after && t <= until && carries(e, &[value.to_string()]) && e.response_body.as_deref().is_some_and(|b| carries_whole(b, value))
+    });
+    let framed = session.sockets.iter().any(|f| f.kind == "received" && f.t >= after && f.t <= until && f.data.as_deref().is_some_and(|d| carries_whole(d, value)));
+    !sent_and_answered && !framed
+}
+
 /// Routes that match an agent's words: by what they do, their site and their path.
 pub fn search(query: &str) -> Vec<Route> {
     let q = words(query);
@@ -649,16 +1372,91 @@ pub fn search(query: &str) -> Vec<Route> {
 mod tests {
     use super::*;
 
-    /// Without Clef the rule finds a search term in the path, and leaves the site's own words alone.
+    /// Without Clef the walk finds the caller's values in the path: a piece with a space, or one the page hands on to
+    /// its own API as a value. The site's own route words stay put, whatever they are.
     #[test]
-    fn a_search_in_the_path_is_an_input() {
+    fn a_path_piece_the_page_hands_on_is_an_input() {
         if std::env::var("TYPESAFE_API_KEY").is_ok() {
             return;
         }
-        let (got, _) = path_inputs("https://www.carousell.sg/search/iphone%2015/", "search Carousell listings");
-        assert_eq!(got, vec![("q".to_string(), "iphone 15".to_string())]);
-        let (got, _) = path_inputs("https://example.com/categories/phones", "list phones");
-        assert!(got.is_empty());
+        let api = |url: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(if url.contains("/exp/") { "{}".into() } else { format!(r#"{{"results":[{}]}}"#, r#"{"title":"an item","price":40}"#.repeat(4).replace("}{", "},{")) }),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let none = Trace { exchanges: Vec::new(), inputs: Vec::new() };
+        let (got, _) = path_inputs("https://www.carousell.sg/search/iphone%2015/", "search Carousell listings", &none);
+        assert_eq!(got, vec![("search".to_string(), "iphone 15".to_string())]);
+        // One word, in any path word a site picks: the page's own call sends it on as a value.
+        let walk = Trace { exchanges: vec![api("https://api.shop.example/v2/listings?keyword=ipad&page=1")], inputs: Vec::new() };
+        let (got, _) = path_inputs("https://shop.example/buscar/ipad", "find ipads", &walk);
+        assert_eq!(got, vec![("buscar".to_string(), "ipad".to_string())]);
+        // A route word an experiment call takes as a value, and answers nothing to, is still the site's.
+        let walk = Trace {
+            exchanges: vec![api("https://api.shop.example/exp/apply?namespace=search"), api("https://api.shop.example/v2/listings?keyword=ipad")],
+            inputs: Vec::new(),
+        };
+        let (got, _) = path_inputs("https://shop.example/search/ipad", "find ipads", &walk);
+        assert_eq!(got, vec![("search".to_string(), "ipad".to_string())]);
+        // A route word the page's calls use as a path, never as a value, is the site's.
+        let walk = Trace { exchanges: vec![api("https://api.shop.example/categories/phones/items")], inputs: Vec::new() };
+        let (got, _) = path_inputs("https://example.com/categories/phones", "list phones", &walk);
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    /// The walk that exposed it: hours after a search was typed, an ad bid on the results page carried the page's
+    /// address, and the search with it. It reports the page; the page itself is what sent the search.
+    #[test]
+    fn a_call_reporting_the_page_never_sent_what_was_typed() {
+        let ex = |t: f64, kind: &str, method: &str, url: &str, post: &str, body: &str| {
+            let post = if post.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(post).unwrap()) };
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"{kind}","entry":{{"request":{{"method":"{method}","url":"{url}","headers":[]{post}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"text/html","text":{}}}}}}}}}"#,
+                serde_json::to_string(body).unwrap()
+            )
+        };
+        let log = [
+            r#"{"type":"action","t":1.0,"action":"navigate","value":"https://www.shop.example/"}"#.to_string(),
+            r#"{"type":"action","t":2.0,"action":"fill","selector":"@e1","field":"Search","value":"ddr4 sodimm 32gb","secret":false}"#.to_string(),
+            r#"{"type":"action","t":2.2,"action":"press","value":"Enter"}"#.to_string(),
+            ex(2.4, "XHR", "POST", "https://bid.ads.example/translator?source=prebid", r#"{"site":{"page":"https://www.shop.example/search/ddr4%20sodimm%2032gb/"},"imp":[{"id":"1"}]}"#, r#"{"seatbid":[]}"#),
+            ex(2.5, "Document", "GET", "https://www.shop.example/search/ddr4%20sodimm%2032gb/", "", &format!("<html><body>{}</body></html>", "ddr4 sodimm 32gb listing ".repeat(10))),
+        ]
+        .join("\n");
+        let session = browsed_session(&log).unwrap();
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        assert_eq!(by, "what was typed");
+        assert_eq!(route.site, "www.shop.example", "the page sent the search, not the ad bid: {}", route.path);
+    }
+
+    /// A value the site checks is never said back; one it uses is. The field's label decides nothing.
+    #[test]
+    fn a_value_the_site_never_says_back_is_a_secret() {
+        let ex = |t: f64, url: &str, post: &str, body: &str| {
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"XHR","entry":{{"request":{{"method":"POST","url":"{url}","headers":[{{"name":"Content-Type","value":"application/json"}}],"postData":{{"mimeType":"application/json","text":{}}}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":{}}}}}}}}}"#,
+                serde_json::to_string(post).unwrap(),
+                serde_json::to_string(body).unwrap()
+            )
+        };
+        let fill = |t: f64, field: &str, value: &str| format!(r#"{{"type":"action","t":{t},"action":"fill","selector":"@e1","field":"{field}","value":"{value}","secret":false}}"#);
+        let log = [
+            fill(1.0, "Saisissez-le", "553201"),
+            ex(1.5, "https://api.shop.example/account/confirm", r#"{"c":"553201"}"#, r#"{"ok":true,"expires":15532010}"#),
+            fill(2.0, "Nouveau prix", "699"),
+            ex(2.5, "https://api.shop.example/listings/9/price", r#"{"price":"699"}"#, r#"{"id":9,"price":"699"}"#),
+        ]
+        .join("\n");
+        let session = unbrowse_learn::session::Session::from_log(&log).unwrap();
+        assert!(kept_secret(&session, "553201", 1.0, f64::INFINITY), "a code the site only checked");
+        assert!(!kept_secret(&session, "699", 2.0, f64::INFINITY), "a price the site set and said back");
     }
 
     /// SISTIC's walk: an ad conversion carried the page's address and title, and outscored the site's own search.
@@ -691,10 +1489,226 @@ mod tests {
             inputs: Vec::new(),
         };
         let view = view_of("w", page, "sistic.com.sg", &trace, 0);
-        let scores = rule_scores(&trace, &view, "search SISTIC events and tickets", &["concert".to_string()]);
+        let scores = rule_scores(&trace, &view, "search SISTIC events and tickets", &["concert".to_string()], &[]);
         let (_, best, _, _) = scores.iter().find(|s| !s.2).unwrap();
         assert_eq!(*best, 1, "the site's own search answers the goal");
         assert!(scores.iter().any(|s| s.1 == 0 && s.2), "the conversion is noise");
+    }
+
+    /// A search-as-you-type page (the walk of hn.algolia.com): it runs its search once as it opens, with nothing
+    /// typed, then again with what was. The route is the call that sent the query, and the query is its input, not a
+    /// paging cursor because it changed between the two.
+    #[test]
+    fn the_same_call_made_before_anything_was_typed_is_not_the_route() {
+        let search = |query: &str| Exchange {
+            method: "POST".into(),
+            url: url::Url::parse("https://api.search.example/1/indexes/items/query?app=demo").unwrap(),
+            request_headers: vec![("content-type".into(), "application/x-www-form-urlencoded".into())],
+            request_body: Some(format!(r#"{{"query":"{query}","page":0,"hitsPerPage":30}}"#)),
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(format!(r#"{{"hits":[{{"title":"{query} story"}}],"nbHits":1,"query":"{query}"}}"#)),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        };
+        let trace = Trace { exchanges: vec![search(""), search("duckdb full text search")], inputs: vec![Input::new("Search stories", "duckdb full text search")] };
+        let route = route_of(&trace, 1, "search stories", "https://search.example/").unwrap();
+        assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["Search stories"]);
+        let body = serde_json::to_string(&route.graph.steps.last().unwrap().body).unwrap();
+        assert!(!body.contains("duckdb"), "the query is filled in at call time, not kept: {body}");
+    }
+
+    /// A message sent by hand: the call that carries what the agent typed is the route, though it answers with
+    /// little, and a bigger answer elsewhere doesn't outscore it. What was typed into a code field stays secret.
+    #[test]
+    fn the_call_that_carries_what_was_typed_is_the_route() {
+        let ex = |t: f64, method: &str, url: &str, post: &str, body: &str| {
+            let post = if post.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(post).unwrap()) };
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"XHR","entry":{{"request":{{"method":"{method}","url":"{url}","headers":[{{"name":"Content-Type","value":"application/json"}}]{post}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":{}}}}}}}}}"#,
+                serde_json::to_string(body).unwrap()
+            )
+        };
+        let act = |t: f64, action: &str, field: &str, value: &str, secret: bool| {
+            format!(r#"{{"type":"action","t":{t},"action":"{action}","selector":"@e1","field":"{field}","value":"{value}","secret":{secret}}}"#)
+        };
+        let log = [
+            act(1.0, "navigate", "", "https://www.shop.example/inbox/77/", false),
+            act(2.0, "fill", "Login code", "381191", true),
+            ex(2.5, "POST", "https://api.shop.example/login/verify", r#"{"code":"381191"}"#, r#"{"ok":true,"user":{"id":5}}"#),
+            ex(3.0, "GET", "https://api.shop.example/feed/recommended", "", &format!(r#"{{"items":[{}]}}"#, r#"{"title":"a lamp"},"#.repeat(200).trim_end_matches(','))),
+            act(4.0, "fill", "Type a message", "can do 620, collect today?", false),
+            act(4.5, "click", "Send", "", false),
+            ex(5.0, "POST", "https://api.shop.example/chat/77/messages", r#"{"text":"can do 620, collect today?"}"#, r#"{"id":"m9","text":"can do 620, collect today?"}"#),
+            "{\"type\":\"exchange\",\"t\":6.0,\"entry\":{\"request\":{\"method\":\"GET\",\"url\":\"https://api.shop.example/half".to_string(),
+        ]
+        .join("\n");
+        let session = browsed_session(&log).unwrap();
+        assert!(session.trace.inputs.iter().any(|i| i.secret && i.value == "381191"), "the code is a secret input");
+        let Outcome::Route { route, by, notes, .. } = learn_from_session(&session, "shop.example", Some("send a chat message"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        assert_eq!(by, "what was typed");
+        assert!(notes.is_empty());
+        assert_eq!((route.method.as_str(), route.path.starts_with("/chat/")), ("POST", true), "{}", route.path);
+        assert!(route.inputs.iter().any(|i| !i.secret && i.default.as_deref() == Some("can do 620, collect today?")), "what was typed is the input");
+        assert!(!serde_json::to_string(&route).unwrap().contains("381191"), "a secret never lands in the route");
+
+        // The next flow: a reply that leaves by nothing recorded. Reading it back answers with the text, but nothing
+        // sent it, so there is no route, and the learner says so instead of keeping the last call that did.
+        let more = [
+            log.clone(),
+            act(10.0, "fill", "Type a message", "yes still available", false),
+            act(10.5, "click", "Send", "", false),
+            ex(11.0, "GET", "https://api.shop.example/chat/77/messages?limit=20", "", r#"{"messages":[{"text":"yes still available"}]}"#),
+        ]
+        .join("\n");
+        let session = browsed_session(&more).unwrap();
+        let Outcome::Unsent(err) = learn_from_session(&session, "shop.example", Some("reply to a buyer"), 6.0, 6.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("unsent") };
+        assert!(err.contains("Type a message") && err.contains("never sent"), "{err}");
+    }
+
+    /// Learning as it goes: a suggestion sent while typing is learned first, and doesn't hide the form sent later
+    /// with what was typed before it; a page only read is learned with its own query as the input, once left.
+    #[test]
+    fn learning_as_it_goes_keeps_each_send_and_each_read() {
+        let ex = |t: f64, method: &str, url: &str, post: &str, body: &str| {
+            let post = if post.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(post).unwrap()) };
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"XHR","entry":{{"request":{{"method":"{method}","url":"{url}","headers":[{{"name":"Content-Type","value":"application/json"}}]{post}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":{}}}}}}}}}"#,
+                serde_json::to_string(body).unwrap()
+            )
+        };
+        let act = |t: f64, action: &str, field: &str, value: &str| {
+            format!(r#"{{"type":"action","t":{t},"action":"{action}","selector":"@e1","field":"{field}","value":"{value}","secret":false}}"#)
+        };
+        let items = format!(r#"{{"items":[{}]}}"#, r#"{"title":"a green lamp","price":40},"#.repeat(20).trim_end_matches(','));
+        let log = [
+            act(1.0, "navigate", "", "https://www.shop.example/sell"),
+            act(2.0, "fill", "Title", "Green lamp, barely used"),
+            act(3.0, "fill", "Brand", "Lumina"),
+            ex(3.2, "GET", "https://api.shop.example/brands/suggest?q=Lumina", "", r#"{"brands":[{"id":7,"name":"Lumina"}]}"#),
+            act(4.0, "click", "Post", ""),
+            ex(4.5, "POST", "https://api.shop.example/listings", r#"{"title":"Green lamp, barely used","brand":7}"#, r#"{"id":"L1","title":"Green lamp, barely used"}"#),
+            act(10.0, "navigate", "", "https://www.shop.example/search?q=green%20lamp"),
+            ex(10.5, "GET", "https://api.shop.example/search?q=green%20lamp&page=1", "", &items),
+            act(20.0, "navigate", "", "https://www.shop.example/"),
+        ]
+        .join("\n");
+        let session = browsed_session(&log).unwrap();
+        // Mid-flow, before the form went: the suggestion carried what was typed.
+        let Outcome::Route { route, by, at, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, 4.0, "w", &no_eye).unwrap() else { panic!() };
+        assert_eq!((by, route.path.starts_with("/brands/suggest"), at), ("what was typed", true, 3.2));
+        // After it, the form: the title typed before the suggestion is still its input.
+        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", None, 0.0, 3.2, 9.9, "w", &no_eye).unwrap() else { panic!() };
+        assert_eq!((route.method.as_str(), route.path.as_str()), ("POST", "/listings"));
+        assert!(route.inputs.iter().any(|i| i.default.as_deref() == Some("Green lamp, barely used")));
+        assert_eq!(route.what, "Send listings on shop.example", "named from its own call when nobody named it");
+        // The search page, read and left: its query is the input, and the call that sent it is the route.
+        let Outcome::Route { route, by, carries_page, .. } = learn_from_session(&session, "shop.example", None, 9.9, 9.9, 19.9, "w", &no_eye).unwrap() else { panic!() };
+        assert_eq!((by, carries_page, route.method.as_str()), ("the rule", true, "GET"));
+        assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["q"]);
+    }
+
+    /// A page that was only read is answered by the call that holds what was read off it, not by the page's own
+    /// shell: an app's inbox is hundreds of KB of HTML and state, and the chats come from a call of their own. A page
+    /// the site went to by itself meanwhile (a chat it opened) answers nothing that was read.
+    #[test]
+    fn a_read_page_is_answered_by_the_call_holding_what_was_read() {
+        let line = |t: f64, kind: &str, url: &str, mime: &str, body: &str| {
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"{kind}","entry":{{"_resourceType":"{kind}","request":{{"method":"GET","url":"{url}","headers":[]}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"{mime}","text":{}}}}}}}}}"#,
+                serde_json::to_string(body).unwrap()
+            )
+        };
+        let state = format!(r#"{{"inbox":{{"layout":"{}","banner":"chat safely"}}}}"#, "two-pane ".repeat(4000));
+        let shell = format!(r#"<html><title>inbox</title><script type="application/json">{state}</script></html>"#);
+        let chats = r#"{"offers":[{"user":"lampseller","message":"blue lamp still available, collect Tampines"},{"user":"bookworm42","message":"paperback bundle sold"}]}"#;
+        let read = |t: f64, text: &str| format!(r#"{{"type":"action","t":{t},"action":"read","value":{}}}"#, serde_json::to_string(text).unwrap());
+        let log = [
+            r#"{"type":"action","t":1.0,"action":"navigate","value":"https://www.shop.example/inbox/"}"#.to_string(),
+            line(1.5, "Document", "https://www.shop.example/inbox/", "text/html", &shell),
+            line(2.0, "Fetch", "https://www.shop.example/api/me/offers?count=20", "application/json", chats),
+            line(2.2, "Fetch", "https://www.shop.example/api/me/unread", "application/json", r#"{"unread":0,"inbox":"messages"}"#),
+            read(3.0, "lampseller Yesterday blue lamp still available, collect Tampines\nbookworm42 Yesterday paperback bundle sold"),
+            line(4.0, "Document", "https://www.shop.example/inbox/5551234/", "text/html", &format!(r#"<html><script type="application/json">{{"inbox":"messages","chat":{chats},"pad":"{}"}}</script></html>"#, "x".repeat(300000))),
+        ]
+        .join("\n");
+        let session = browsed_session(&log).unwrap();
+        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("read my inbox: each chat's latest message"), 0.0, 0.0, 9.0, "w", &no_eye).unwrap() else { panic!("a route") };
+        assert_eq!(route.path.split('?').next().unwrap(), "/api/me/offers");
+    }
+
+    /// A message sent from an item's page names the item by the page's address: the address the flow opened is the
+    /// route's first step (the site's redirect to the long address happens again), its id is an input, and the
+    /// item's internal id the call sends is read from that page.
+    #[test]
+    fn what_was_sent_from_a_page_names_the_page_by_its_address() {
+        let line = |t: f64, kind: &str, method: &str, url: &str, mime: &str, post: &str, body: &str| {
+            let post = if post.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(post).unwrap()) };
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"{kind}","entry":{{"_resourceType":"{kind}","request":{{"method":"{method}","url":"{url}","headers":[{{"name":"Content-Type","value":"application/json"}}]{post}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"{mime}","text":{}}}}}}}}}"#,
+                serde_json::to_string(body).unwrap()
+            )
+        };
+        let page = r#"<html><script type="application/json">{"items":{"77001":{"uuid":"ab12cd34-0000-4b05-ae24-bb4d5b371117"}}}</script></html>"#;
+        let log = [
+            r#"{"type":"action","t":1.0,"action":"navigate","value":"https://www.shop.example/p/77001/"}"#.to_string(),
+            line(1.5, "Document", "GET", "https://www.shop.example/p/blue-lamp-77001/", "text/html", "", page),
+            line(2.0, "XHR", "GET", "https://www.shop.example/api/me/", "application/json", "", r#"{"user":"bob"}"#),
+            r#"{"type":"action","t":3.0,"action":"fill","selector":"@e1","field":"Type here...","value":"still available?","secret":false}"#.to_string(),
+            line(3.5, "XHR", "POST", "https://www.shop.example/api/product/ab12cd34-0000-4b05-ae24-bb4d5b371117/offer/", "application/json", r#"{"message":"still available?"}"#, r#"{"ok":true}"#),
+        ]
+        .join("\n");
+        let session = browsed_session(&log).unwrap();
+        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("message a seller"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        assert_eq!(route.graph.steps.len(), 2, "{:?}", route.graph.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
+        assert_eq!(route.graph.steps[0].url, "https://www.shop.example/p/{path[1]}/");
+        let mut names: Vec<&str> = route.inputs.iter().map(|i| i.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Type here...", "id"]);
+        assert_eq!(address_ids("https://a.example/inbox/2193857599/"), [("inbox".to_string(), "2193857599".to_string())]);
+    }
+
+    /// A chat message sent over the page's socket: the frame that carried what was typed is the route, with the
+    /// message and the chat in the page's address as inputs; the protocol's opening frames are kept, and the frames
+    /// the page sent along the way (reading, pinging) are not.
+    #[test]
+    fn a_frame_sent_over_a_socket_is_learned() {
+        let sock = |t: f64, event: &str, extra: &str| format!(r#"{{"type":"socket","t":{t},"id":"9.1","event":"{event}"{extra}}}"#);
+        let act = |t: f64, action: &str, field: &str, value: &str| {
+            format!(r#"{{"type":"action","t":{t},"action":"{action}","selector":"@e1","field":"{field}","value":"{value}","secret":false}}"#)
+        };
+        let log = [
+            act(1.0, "navigate", "", "https://www.shop.example/inbox/77412/"),
+            sock(1.1, "open", r#","url":"wss://chat.vendor.test/?app=a1&user=5""#),
+            sock(1.2, "handshake", r#","headers":{"Origin":"https://www.shop.example","Sec-WebSocket-Protocol":"tok123","Sec-WebSocket-Key":"abc","Cookie":"sid=1"}"#),
+            sock(1.3, "accepted", r#","status":101"#),
+            sock(1.4, "received", r#","opcode":1,"data":"LOGI{\"user_id\":\"5\"}""#),
+            sock(1.5, "sent", r#","opcode":1,"data":"HELLO{\"v\":2}""#),
+            sock(5.0, "sent", r#","opcode":1,"data":"READ{\"channel\":\"shop-77412\"}""#),
+            act(6.0, "fill", "Type here...", "Is it still available?"),
+            act(6.5, "click", "Send", ""),
+            sock(6.6, "sent", r#","opcode":1,"data":"MESG{\"channel\":\"shop-77412\",\"message\":\"Is it still available?\"}""#),
+            sock(6.8, "received", r#","opcode":1,"data":"MESG{\"msg_id\":42,\"message\":\"Is it still available?\"}""#),
+        ]
+        .join("\n");
+        let session = browsed_session(&log).unwrap();
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        assert_eq!((by, route.method.as_str(), route.write, route.yours), ("what was typed", "WS", true, true));
+        assert_eq!(route.what, "Send MESG over the socket on shop.example");
+        let s = route.socket.unwrap();
+        assert_eq!(s.url, "wss://chat.vendor.test/?app=a1&user=5");
+        assert!(s.server_first);
+        assert_eq!(s.opening, ["HELLO{\"v\":2}"], "the protocol's opening, not the reading done later");
+        let names: Vec<_> = s.headers.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["Origin", "Sec-WebSocket-Protocol"], "the browser's own headers and the cookies are made fresh");
+        use crate::store::Piece;
+        let input = |n: &str| Piece::Input { name: n.into() };
+        let text = |t: &str| Piece::Text { text: t.into() };
+        assert_eq!(frame_kind(&s.frame), "MESG");
+        assert_eq!(frame_kind(&[input("x"), text(" there")]), "", "a frame that starts with the caller's value has no kind");
+        assert_eq!(s.frame, [text("MESG{\"channel\":\"shop-"), input("inbox"), text("\",\"message\":\""), input("Type here..."), text("\"}")]);
+        assert_eq!(route.inputs.iter().map(|i| (i.name.as_str(), i.default.as_deref())).collect::<Vec<_>>(), [("inbox", Some("77412")), ("Type here...", Some("Is it still available?"))]);
     }
 
     #[test]

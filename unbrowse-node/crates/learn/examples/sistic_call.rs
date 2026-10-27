@@ -38,6 +38,7 @@ fn main() {
             Some(b) => match b {
                 unbrowse_learn::Body::Json { .. } => "json",
                 unbrowse_learn::Body::Form { .. } => "form",
+                unbrowse_learn::Body::Multipart { .. } => "multipart",
                 unbrowse_learn::Body::Other => "OTHER",
             },
             None => "none",
