@@ -76,6 +76,13 @@ pub struct Request {
 pub trait Fetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError>;
 
+    /// Runs one step's request without following redirects, for a check that asks where a page lands rather
+    /// than what it ends up saying: a signed-in page that moves to the sign-in page must be seen moving. A
+    /// runner that does not follow redirects anyway answers this with its ordinary fetch.
+    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        self.fetch(req)
+    }
+
     /// The session values this step exists to carry, if the runner can serve
     /// them from its store. A step answered here never touches the network and
     /// never needs a replayable body: a challenge-platform request whose only
@@ -246,17 +253,24 @@ pub fn replay_with_auth(
             // refresh the session and retry before falling back to reseeding.
             if let Some(provider) = auth {
                 if let Some(site) = provider.site() {
-                    // Check whether the session is actually expired using the marker.
+                    // Check whether the session is actually expired, over the same transport the call used: a
+                    // marker check that saw a different client than the call would judge a session it never saw.
                     let marker_path = crate::auth::recipe_path(&site);
                     if let Some(recipe) = crate::auth::SignInRecipe::load(&marker_path) {
                         let session_cookies = provider.session_cookies();
-                        let expired = !crate::auth::check_signed_in(
+                        let login_path = recipe.steps.first().map(|s| s.page.as_str());
+                        let verdict = crate::auth::check_signed_in(
                             &recipe.signed_in,
                             &session_cookies,
                             &site,
+                            login_path,
+                            fetch,
                         );
-                        if expired {
-                            eprintln!("   [auth] session expired for {site}, attempting re-sign-in");
+                        if !verdict.accepted {
+                            eprintln!(
+                                "   [auth] session expired for {site} ({}), attempting re-sign-in",
+                                verdict.refusals.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>().join(", ")
+                            );
                             if let Some(_new_cookies) = provider.re_sign_in() {
                                 // The provider updated the jar; retry the replay.
                                 match replay(graph, inputs, fetch) {
