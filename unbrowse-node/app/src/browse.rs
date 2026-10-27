@@ -214,8 +214,8 @@ pub fn site(args: &[String], site: Option<&str>) -> Result<String, String> {
 }
 
 /// Runs one command in the node's browser for `who`, and returns what the browser printed (a snapshot, a value,
-/// a confirmation). The first page of a site opens headed, in the site's profile, so the owner can see it and a
-/// check only a person can pass is theirs to pass.
+/// a confirmation). The first page of a site opens headless in the site's profile: no window appears unless
+/// the door needs a person.
 pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, String> {
     let settings = store::load_settings();
     if settings.paused {
@@ -229,7 +229,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
     if let Some(u) = &opened {
         let host = u.host_str().unwrap_or_default();
         let profile = store::home().join("profiles").join(host);
-        cmd.args(["--headed", "--profile"]).arg(profile).args(["--args", "--disable-blink-features=AutomationControlled"]);
+        cmd.args(["--profile"]).arg(profile).args(["--args", "--disable-blink-features=AutomationControlled"]);
     }
     let out = cmd.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))?;
     *LAST.lock().unwrap() = Some(site.clone());
