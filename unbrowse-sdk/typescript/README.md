@@ -1,6 +1,7 @@
 # @unbrowse/node
 
 TypeScript client for the Unbrowse node running on your machine. Find a route, learn one when none fits, call it.
+Run the node as its owner, too.
 No browser on the calling side, no dependencies. Node 20.3+, Bun, Deno, or any runtime with `fetch`.
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
@@ -154,6 +155,54 @@ node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: 
 It carries the token: keep it out of logs. For Claude Code, `unb connect` registers the node without the token ever
 passing through a terminal.
 
+## The owner
+
+`UnbrowseOwner` is the node as its owner sees it: everything the Unbrowse window does, over `POST /owner/{command}`.
+Routes, agent keys and their approvals, the vault, settings, the wallet and the chain, and the node's live events.
+
+```ts
+import { UnbrowseOwner } from "@unbrowse/node";
+import { ownerToken } from "@unbrowse/node/local"; // Node.js only
+
+const owner = new UnbrowseOwner({ token: ownerToken() });
+
+const { agent, setup } = await owner.createAgent({ name: "claude", capUnb: 5, days: 30, approvalUsd: 20 });
+// setup carries the agent's token and is shown once: hand it to the agent.
+
+const events = owner.events();
+events.on("open", () => refresh());             // (re)connected: refetch, events sent while down are gone
+events.on("approval", (p) => ask(p));           // a payment waiting for the owner
+events.on("call", (c) => console.log(c.phase, c.route));
+await owner.decide(pendingId, true);
+```
+
+The owner's token can do anything on the node, the vault included. The node writes a fresh one to
+`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `ownerToken()` when you need it, not once
+at startup. A page in a browser can't read it: serve the page beside a proxy that signs `/owner` requests and pass
+`baseUrl: ""` with no token. The node's own window does this (`unbrowse-node/app/ui`).
+
+Records come back in the node's own snake case (`cap_unb`, `map_while_browsing`), so a record goes back as it came:
+`saveSettings({ ...await owner.settings(), paused: true })`. Method arguments are camel case.
+
+| Area | Methods |
+|---|---|
+| Node | `identity()`, `nodeInfo()`, `settings()`, `saveSettings(s)`, `activity(limit?)` |
+| Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)` |
+| Agents | `agents()`, `createAgent({ name, capUnb, days, approvalUsd })`, `revokeAgent(index)`, `approvals()`, `decide(id, approve)`, `agentsSpend()` |
+| Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)` |
+| Chain and wallet | `chainStatus()`, `wallet()`, `deposit(n)`, `requestWithdraw(n)`, `withdraw()`, `pledge(n)`, `requestUnpledge(n)`, `unpledge()`, `claimNow()`, `board()` |
+| The network | `listRoute(id)`, `delistRoute(id)`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`, `routesOnChain()` |
+| Devnet | `faucet(n)`, `advanceDay()` |
+| Anything | `command(name, args)`: any owner command by the node's name for it |
+| Live | `events({ onError? })`: one connection, back by itself after a restart; `frame(walk?)`: a walk's latest picture as a JPEG `Blob` |
+
+Events: `activity` (something changed: refetch), `approval`, `chain`, `identity`, `eye` (what the node's browser sees
+while learning), `call` (a call leaving and answering), `frame` (a new picture of a walk), and the stream's own
+`open`. A listener that throws is reported and the stream carries on.
+
+`@unbrowse/node/local` (Node.js only) reads what the node keeps on this machine: `nodeHome()` (`UNBROWSE_HOME`, else
+`~/.unbrowse`), `ownerToken()`, `nodePort()`, `nodeAddress()`.
+
 ## Errors
 
 A request the node refuses throws `UnbrowseError` with `status`, `code` and the node's reason as `message`:
@@ -184,10 +233,11 @@ bodies use the API's snake case; results come back camel-cased.
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
 | `logins()` | `GET /v1/logins` |
 | `mcpServer()` | `POST /mcp` |
+| `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop
 
 ```bash
 npm install
-npm test   # builds, then runs the tests against a fake node that answers in the API's shapes
+npm test   # builds, then runs the tests against fake nodes that answer in the API's shapes
 ```

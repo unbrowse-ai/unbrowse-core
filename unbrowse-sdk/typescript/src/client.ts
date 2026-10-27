@@ -1,7 +1,6 @@
 import { Browser, type BrowserOptions } from "./browser.js";
+import { DEFAULT_NODE, UnbrowseError, env, send, trimBase, type Line } from "./http.js";
 import type { BrowseReply, CallOptions, CallResult, Json, LearnRequest, LearnResult, LearnedRoute, Login, Route, Whoami } from "./types.js";
-
-export const DEFAULT_NODE = "http://127.0.0.1:7788";
 
 /** Learning walks a page and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -15,45 +14,6 @@ export type UnbrowseNodeOptions = {
   timeoutMs?: number;
   fetch?: typeof globalThis.fetch;
 };
-
-/**
- * Why a request failed. `code` is read from the HTTP status, since the node answers `{ "error": "<why>" }`:
- *
- * - `bad_request` (400): a call the node couldn't run with these inputs
- * - `unauthorized` (401): no token, or a key that is unknown, revoked or expired
- * - `payment_required` (402): a paid route this key isn't authorised for, or past its cap
- * - `forbidden` (403): the owner declined (or didn't answer in five minutes), or turned learning off
- * - `not_found` (404): no such route
- * - `unprocessable` (422): the browser or the learner couldn't do it; `message` says why
- * - `unavailable` (503): the node is paused by its owner, or waiting for Keychain access
- * - `unreachable` / `timeout` (status 0): the node isn't running, or didn't answer in time
- */
-export class UnbrowseError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly code: string,
-    readonly body?: unknown,
-  ) {
-    super(message);
-    this.name = "UnbrowseError";
-  }
-}
-
-const CODES: Record<number, string> = {
-  400: "bad_request",
-  401: "unauthorized",
-  402: "payment_required",
-  403: "forbidden",
-  404: "not_found",
-  422: "unprocessable",
-  502: "bad_gateway",
-  503: "unavailable",
-};
-
-function env(name: string): string | undefined {
-  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
-}
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 
@@ -84,57 +44,28 @@ function toLearned(r: any): LearnedRoute {
  */
 export class UnbrowseNode {
   readonly baseUrl: string;
-  private token?: string;
-  private timeoutMs: number;
-  private fetchImpl: typeof globalThis.fetch;
+  private line: Line;
 
   constructor(opts: UnbrowseNodeOptions = {}) {
-    this.baseUrl = (opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE).replace(/\/+$/, "");
-    this.token = opts.token ?? env("UNBROWSE_AGENT_TOKEN");
-    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+    this.baseUrl = trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE);
+    this.line = {
+      baseUrl: this.baseUrl,
+      token: opts.token ?? env("UNBROWSE_AGENT_TOKEN"),
+      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
+    };
   }
 
   /** @internal */
   async request(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
-    if (!this.token) {
+    if (!this.line.token) {
       throw new UnbrowseError(
         "no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
         401,
         "unauthorized",
       );
     }
-    const timeout = AbortSignal.timeout(this.timeoutMs);
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${this.baseUrl}${path}`, {
-        method,
-        headers: {
-          authorization: `Bearer ${this.token}`,
-          ...(body !== undefined && { "content-type": "application/json" }),
-        },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      });
-    } catch (e) {
-      if (signal?.aborted) throw e;
-      if (timeout.aborted) {
-        throw new UnbrowseError(`the node didn't answer within ${this.timeoutMs} ms`, 0, "timeout");
-      }
-      throw new UnbrowseError(`couldn't reach the node at ${this.baseUrl}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
-    }
-    const text = await res.text();
-    let parsed: any = undefined;
-    try {
-      parsed = text ? JSON.parse(text) : undefined;
-    } catch {
-      // Not JSON: kept as text in the error below.
-    }
-    if (!res.ok) {
-      const why = str(parsed?.error) ?? (text || res.statusText);
-      throw new UnbrowseError(why, res.status, CODES[res.status] ?? `http_${res.status}`, parsed ?? text);
-    }
-    return parsed;
+    return send(this.line, method, path, { body, signal });
   }
 
   /** Which agent key this client holds, and the node it's live on. A cheap way to check the setup. */
@@ -214,7 +145,7 @@ export class UnbrowseNode {
    * `unbrowse_learn`, `unbrowse_call` and `unbrowse_browse`. Carries the token: keep it out of logs.
    */
   mcpServer(): { type: "http"; url: string; headers: Record<string, string> } {
-    if (!this.token) throw new UnbrowseError("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
-    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${this.token}` } };
+    if (!this.line.token) throw new UnbrowseError("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
+    return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${this.line.token}` } };
   }
 }

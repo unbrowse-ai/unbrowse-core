@@ -24,6 +24,9 @@ route = node.search("hn stories")[0]
 res = node.call(route.id, {"q": "tauri"})
 ```
 
+The TypeScript package also has the owner's client (`UnbrowseOwner`): everything the Unbrowse window does, with the
+owner's token. The node's web window (`unbrowse-node/app/ui`) is built on it. Python has the agent client only.
+
 For the hosted API at unbrowse.ai, use [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk) instead.
 
 ## Changing the API
