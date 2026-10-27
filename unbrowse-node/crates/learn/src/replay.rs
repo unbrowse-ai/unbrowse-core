@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::graph::{shape, Body, Class, Graph, Step};
-use crate::provenance::extract;
+use crate::provenance::{extract, At};
 use crate::slots::Loc;
 use crate::trace::Exchange;
 
@@ -183,7 +183,7 @@ pub fn replay_reseeded(
         Ok(r) => Ok(r),
         Err(e) if e.is_stale() && root >= 1 && root <= graph.steps.len() => {
             let step = &graph.steps[root - 1];
-            let values = realize(root, step, inputs, fetch, &HashMap::new())?;
+            let values = realize(graph, root, step, inputs, fetch, &HashMap::new())?;
             let url = request_url(step, &values)?;
             let mut headers: Vec<(String, String)> = Vec::new();
             let mut cookies = Vec::new();
@@ -258,7 +258,7 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
             responses.insert(step.exchange, ex);
             continue;
         }
-        let values = realize(n, step, inputs, fetch, &responses)?;
+        let values = realize(graph, n, step, inputs, fetch, &responses)?;
         let url = request_url(step, &values)?;
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut cookies = Vec::new();
@@ -289,7 +289,8 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
     let last = graph.steps.last().expect("a graph has its target");
     let target = responses.remove(&last.exchange).expect("the target ran");
     if let Some(expected) = &last.response_shape {
-        let got = target.response_body.as_deref().and_then(|b| serde_json::from_str::<Value>(b).ok()).map(|v| shape(&v));
+        // Read as the recording was: a page's answer is the data embedded in its HTML.
+        let got = target.json_body().map(|v| shape(&v));
         if !got.as_ref().is_some_and(|g| answers_like(expected, g)) {
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }
@@ -348,8 +349,27 @@ fn shape_matches(expected: &Value, got: &Value) -> bool {
     }
 }
 
+/// Where a value sits, for this run: a JSON source keyed by what the caller sent (`/items/1321463987/uuid`, the
+/// item's entry in its own page) follows what the caller sends now.
+fn rekeyed(at: &At, graph: &Graph, inputs: &HashMap<String, String>) -> At {
+    let At::Json { pointer } = at else { return at.clone() };
+    let escape = |s: &str| s.replace('~', "~0").replace('/', "~1");
+    let mut parts: Vec<String> = pointer.split('/').map(String::from).collect();
+    for f in graph.steps.iter().flat_map(|s| &s.fields) {
+        if let Class::Input { name, default: Some(was), .. } = &f.class {
+            if let Some(now) = inputs.get(name).filter(|now| *now != was) {
+                for p in parts.iter_mut().skip(1).filter(|p| **p == escape(was)) {
+                    *p = escape(now);
+                }
+            }
+        }
+    }
+    At::Json { pointer: parts.join("/") }
+}
+
 /// Every field's value for this run.
 fn realize(
+    graph: &Graph,
     n: usize,
     step: &Step,
     inputs: &HashMap<String, String>,
@@ -380,7 +400,7 @@ fn realize(
                 // if the store has none either, it is simply not sent.
                 let from_source = responses
                     .get(&origin.exchange)
-                    .and_then(|source| extract(source, &origin.at));
+                    .and_then(|source| extract(source, &rekeyed(&origin.at, graph, inputs)));
                 let v = match from_source {
                     Some(v) => match &origin.wrap {
                         Some((before, after)) => format!("{before}{v}{after}"),
@@ -424,6 +444,22 @@ fn request_url(step: &Step, values: &[(Loc, String)]) -> Result<url::Url, Replay
     Ok(url)
 }
 
+/// Puts each value at its pointer in a JSON template. Constants keep their typed leaf in the template (a bool stays
+/// a bool); only the blanked slots take a value, of the type the template recorded.
+fn fill_json<'a>(body: &mut Value, types: &std::collections::BTreeMap<String, String>, values: impl Iterator<Item = (&'a str, &'a String)>) {
+    for (pointer, value) in values {
+        if let Some(slot) = body.pointer_mut(pointer) {
+            if slot.is_null() {
+                *slot = match types.get(pointer).map(String::as_str) {
+                    Some("number") => serde_json::from_str(value).unwrap_or(Value::String(value.clone())),
+                    Some("bool") => Value::Bool(value == "true"),
+                    _ => Value::String(value.clone()),
+                };
+            }
+        }
+    }
+}
+
 fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Option<String>, ReplayError> {
     match &step.body {
         None => Ok(None),
@@ -441,22 +477,41 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
         }
         Some(Body::Json { template, types }) => {
             let mut body = template.clone();
-            for (loc, value) in values {
-                let Loc::Json(pointer) = loc else { continue };
-                if let Some(slot) = body.pointer_mut(pointer) {
-                    // Constants keep their typed leaf in the template (a bool stays a
-                    // bool); only the blanked slots take a value.
-                    if slot.is_null() {
-                        let ty = types.get(pointer.as_str()).map(String::as_str);
-                        *slot = match ty {
-                            Some("number") => serde_json::from_str(value).unwrap_or(Value::String(value.clone())),
-                            Some("bool") => Value::Bool(value == "true"),
-                            _ => Value::String(value.clone()),
-                        };
-                    }
-                }
-            }
+            fill_json(&mut body, types, values.iter().filter_map(|(loc, v)| if let Loc::Json(p) = loc { Some((p.as_str(), v)) } else { None }));
             Ok(Some(body.to_string()))
+        }
+        Some(Body::Multipart { boundary, parts }) => {
+            let mut out = String::new();
+            for part in parts {
+                let text = match (&part.text, &part.json) {
+                    (Some(text), _) => text.clone(),
+                    (None, Some(template)) => {
+                        let mut json = template.clone();
+                        let mine = values.iter().filter_map(|(loc, v)| match loc {
+                            Loc::Part(name, pointer) if name == &part.name && !pointer.is_empty() => Some((pointer.as_str(), v)),
+                            _ => None,
+                        });
+                        fill_json(&mut json, &part.types, mine);
+                        json.to_string()
+                    }
+                    (None, None) => values
+                        .iter()
+                        .find(|(l, _)| matches!(l, Loc::Part(name, pointer) if name == &part.name && pointer.is_empty()))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default(),
+                };
+                out.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"", part.name));
+                if let Some(f) = &part.filename {
+                    out.push_str(&format!("; filename=\"{f}\""));
+                }
+                out.push_str("\r\n");
+                if let Some(t) = &part.content_type {
+                    out.push_str(&format!("Content-Type: {t}\r\n"));
+                }
+                out.push_str(&format!("\r\n{text}\r\n"));
+            }
+            out.push_str(&format!("--{boundary}--\r\n"));
+            Ok(Some(out))
         }
     }
 }
@@ -466,6 +521,84 @@ mod tests {
     use super::*;
     use crate::graph::build;
     use std::cell::RefCell;
+
+    /// A server-rendered page as the target: its answer is the state embedded in its HTML, read the same way the
+    /// recording was, so a fresh page with fresh data passes and a block page still doesn't.
+    #[test]
+    fn a_page_answers_with_the_data_embedded_in_it() {
+        let page = |state: &str| format!(r#"<html><body><script id="__NEXT_DATA__" type="application/json">{state}</script></body></html>"#);
+        let ex = |body: String| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/search?q=lamp".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let trace = crate::trace::Trace {
+            exchanges: vec![ex(page(r#"{"props":{"results":[{"title":"green lamp"}],"total":1}}"#))],
+            inputs: vec![crate::trace::Input::new("q", "lamp")],
+        };
+        let graph = build(&[trace], |_| true).unwrap();
+        struct Page(String);
+        impl Fetch for Page {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange { url: req.url.clone(), response_body: Some(self.0.clone()), ..Exchange {
+                    method: "GET".into(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![], response_body: None, response_mime: "text/html".into(), resource_type: None, main_frame: None,
+                } })
+            }
+        }
+        let fresh = page(r#"{"props":{"results":[{"title":"blue chair"},{"title":"red chair"}],"total":2}}"#);
+        let inputs = HashMap::from([("q".to_string(), "chair".to_string())]);
+        assert!(replay(&graph, &inputs, &mut Page(fresh)).is_ok(), "a fresh page of the same kind is an answer");
+        let blocked = "<html><title>Just a moment...</title></html>".to_string();
+        let r = replay(&graph, &inputs, &mut Page(blocked));
+        assert!(matches!(r, Err(ReplayError::ShapeMismatch { .. })), "{:?} {:?}", r.as_ref().err(), graph.steps.last().unwrap().response_shape);
+    }
+
+    /// A form that can carry a file sends multipart: what was typed into its text parts, and into JSON held in a
+    /// part, are the route's inputs, and the replay puts new values back on the same boundary.
+    #[test]
+    fn a_multipart_form_takes_new_values() {
+        let b = "----Form7";
+        let body = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nGreen lamp, barely used\r\n--{b}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n{{\"text\":\"Works fine, pick up only\",\"lang\":\"en\"}}\r\n--{b}\r\nContent-Disposition: form-data; name=\"fixed\"\r\n\r\nfalse\r\n--{b}--\r\n"
+        );
+        let post = Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/listings".parse().unwrap(),
+            request_headers: vec![("content-type".into(), format!("multipart/form-data; boundary={b}"))],
+            request_body: Some(body),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"id":"L1"}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = crate::trace::Trace {
+            exchanges: vec![post],
+            inputs: vec![crate::trace::Input::new("Title", "Green lamp, barely used"), crate::trace::Input::new("Description", "Works fine, pick up only")],
+        };
+        let graph = build(&[trace], |e| e.method == "POST").unwrap();
+        let step = graph.steps.last().unwrap();
+        let named: Vec<String> = step.fields.iter().filter_map(|f| if let crate::graph::Class::Input { name, .. } = &f.class { Some(name.clone()) } else { None }).collect();
+        assert_eq!(named, ["Title", "Description"]);
+        let values = vec![
+            (Loc::Part("title".into(), String::new()), "Blue chair".to_string()),
+            (Loc::Part("note".into(), "/text".into()), "Collect today".to_string()),
+        ];
+        let sent = request_body(0, step, &values).unwrap().unwrap();
+        assert!(sent.starts_with(&format!("--{b}\r\n")) && sent.ends_with(&format!("--{b}--\r\n")));
+        assert!(sent.contains("name=\"title\"\r\n\r\nBlue chair\r\n"), "{sent}");
+        assert!(sent.contains(r#"{"lang":"en","text":"Collect today"}"#) || sent.contains(r#"{"text":"Collect today","lang":"en"}"#), "{sent}");
+        assert!(sent.contains("name=\"fixed\"\r\n\r\nfalse\r\n") && !sent.contains("Green lamp"));
+    }
 
     /// A search whose results come in another card shape is still the API's answer; a block page is not.
     #[test]
@@ -634,5 +767,26 @@ mod reseed_tests {
         let run = replay_reseeded(&g, &HashMap::new(), &mut runner, 1).unwrap();
         assert!(runner.reseeded.get(), "the blocked run must re-mint the session");
         assert_eq!(run.steps.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod rekey_tests {
+    use super::*;
+
+    /// A value read from an entry keyed by what the caller sent follows what the caller sends now: the item's page
+    /// lists the item under its own id.
+    #[test]
+    fn a_source_keyed_by_an_input_follows_the_input() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/p/{path[1]}/", "needs_browser": false,
+                "fields": [{"loc": {"in": "path", "key": 1}, "class": "input", "name": "id", "secret": false, "default": "77001"}]}],
+            "provisional": false
+        }))
+        .unwrap();
+        let at = At::Json { pointer: "/items/77001/uuid".into() };
+        let inputs: HashMap<String, String> = [("id".to_string(), "88002".to_string())].into_iter().collect();
+        assert_eq!(rekeyed(&at, &graph, &inputs), At::Json { pointer: "/items/88002/uuid".into() });
+        assert_eq!(rekeyed(&at, &graph, &HashMap::new()), at, "with the recorded value it reads where it read");
     }
 }
