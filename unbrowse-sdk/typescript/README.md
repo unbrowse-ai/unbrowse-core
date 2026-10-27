@@ -1,0 +1,193 @@
+# @unbrowse/node
+
+TypeScript client for the Unbrowse node running on your machine. Find a route, learn one when none fits, call it.
+No browser on the calling side, no dependencies. Node 20.3+, Bun, Deno, or any runtime with `fetch`.
+
+A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
+The node keeps the routes, the logins and the browser; this package is how an agent or a script talks to it.
+
+> This is the client for the **local node** (`http://127.0.0.1:7788`). For the hosted API at unbrowse.ai, use
+> [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk).
+
+```bash
+npm install @unbrowse/node
+```
+
+## Connect
+
+The node's owner makes a key for each agent in the Unbrowse app (Wallet, New agent key). Its setup carries the
+node's address and the agent's token:
+
+```bash
+export UNBROWSE_NODE=http://127.0.0.1:7788
+export UNBROWSE_AGENT_TOKEN=<token>
+```
+
+```ts
+import { UnbrowseNode } from "@unbrowse/node";
+
+const node = new UnbrowseNode(); // UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE
+console.log(await node.whoami()); // { agent, address, node }
+```
+
+`new UnbrowseNode({ token, baseUrl, timeoutMs, fetch })`: `token` defaults to `UNBROWSE_AGENT_TOKEN`; `baseUrl` to
+`UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeoutMs` to 330 000 (learning walks a page and can take a minute).
+
+## Search, learn, call
+
+```ts
+// 1. Search first: a route that fits is the fastest path.
+let [route] = await node.search("hacker news stories");
+
+// 2. Nothing fits: learn one from a page that shows the data. Put what you'd search for in the
+//    URL's query; that value becomes the route's input.
+if (!route) {
+  ({ route } = await node.learn({ url: "https://hn.algolia.com/?q=rust", goal: "search Hacker News stories" }));
+}
+
+// 3. Call it, with inputs by the names in route.inputs. Reuse it for every later call.
+const res = await node.call(route.id, { q: "tauri" });
+if (res.ok) console.log(res.data);
+```
+
+`search` returns this node's routes first. When the node has none for the query, it returns routes other nodes
+serve on the network, marked `remote: true` with a `fee` in UNB. An empty query lists every local route.
+
+### Writes and retries
+
+A route with `write: true` changes something on the site: it posts, books, buys or sends. Ask before calling one.
+
+A call that doesn't pass resolves with `ok: false` rather than throwing, because what you do next depends on what
+reached the site. The node never sends a failed write twice; `retry` tells you whether you may:
+
+| `retry` | Meaning | Do |
+|---|---|---|
+| `as_is` | Nothing that changes the site was sent | Run it again as it was |
+| `check_first` | The site may hold the write (`possibleCommit: true`) | Look at the site before running it again |
+| `never` | The write landed | Don't send it again |
+
+```ts
+const r = await node.call("post-listing", { title: "Desk", price: "40" });
+if (!r.ok && r.retry === "as_is") await node.call("post-listing", { title: "Desk", price: "40" });
+```
+
+### Payments
+
+| Option | When |
+|---|---|
+| `paysUsd: 12.5` | The call spends money on the site. Above the key's threshold it waits for the owner's approval (up to five minutes; no answer declines). |
+| `pays: true` | It spends money and you can't say how much; or it's a network route and you accept its UNB fee. |
+
+```ts
+await node.call(route.id, { seats: "2" }, { paysUsd: 48 });
+await node.call(networkRoute.id, { q: "SIN to NRT" }, { pays: true }); // remote: true routes need this
+```
+
+A listed or network route charges its fee in UNB only when the call passes (`paidUnb` on the result).
+
+## Drive the browser by hand
+
+When no route does the job yet (a login, a form, a message), drive the node's browser. Use it instead of any other
+browser: every step is recorded, and the node learns routes from what you do. Each reply names them in `learned`;
+from then on, call the route instead of clicking through the flow again.
+
+```ts
+const b = node.browser({ goal: "send a message" });
+
+const opened = await b.open("https://chat.example.com/inbox");
+if (opened.routeForGoal) {
+  // A route already does this: skip the clicking.
+  await node.call(opened.routeForGoal.routeId, { text: "on my way" });
+} else {
+  const page = await b.snapshot({ interactive: true }); // page.output: elements with refs like @e4
+  await b.fill("@e4", "on my way");
+  const sent = await b.click("@e5");
+  console.log(sent.learned); // [{ routeId, what: "send a message", inputs: ["text"], write: true }]
+  await b.close(); // the node learns the flow before the browser closes
+}
+```
+
+Pages run in the site's own profile on the node, so logins hold between steps and between runs. The browser runs
+headless; a window appears in the Unbrowse app only when a check needs a person.
+
+| Method | Command |
+|---|---|
+| `open(url, { goal? })` | `open <url>` (a full `http(s)` URL) |
+| `snapshot({ interactive?, compact?, depth?, selector? })` | `snapshot -i -c -d <n> -s <sel>` |
+| `click(t)`, `dblclick(t)`, `hover(t)`, `focus(t)` | same names |
+| `fill(t, text)`, `type(t, text)`, `press(key)` | `fill` clears first; `type` keeps what's there |
+| `select(t, value)`, `check(t)`, `uncheck(t)` | same names |
+| `scroll(dir, px?, { selector? })`, `scrollIntoView(t)` | `scroll`, `scrollintoview` |
+| `upload(t, ...files)` | file paths on the node's machine |
+| `get(what, t?)`, `attr(t, name)`, `is(state, t)` | `get text\|html\|value\|title\|url\|count\|box\|styles`, `get attr`, `is visible\|enabled\|checked` |
+| `find(by, value, action, actionValue?, { name?, exact? })` | `find role button click --name Submit` |
+| `wait(ms \| target \| { text \| url \| load \| fn, timeoutMs? })` | `wait` |
+| `back()`, `forward()`, `reload()`, `eval(js)` | same names |
+| `screenshot({ path?, full?, annotate? })` | saved on the node's machine; `output` says where |
+| `run(...args)` | any command the node's browser takes, word by word |
+| `learn(goal?)` | learn a route from this browsing (`POST /v1/learn` with `browsed: true`) |
+| `close()` | close the site's browser |
+
+`t` is a ref from `snapshot()` (`@e3`) or a CSS selector. Every method returns a `BrowseReply`:
+`{ site, output, learned, routeForGoal, note }`. The `Browser` also keeps `site`, `goal`, every route it has
+`learned`, and the latest `routeForGoal`.
+
+The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.
+
+## Logins
+
+```ts
+await node.logins(); // [{ ref: "vault:example.com:me", site: "example.com" }]
+```
+
+Saved logins come back as references. The values never leave the node.
+
+## MCP
+
+The node is also an MCP server (Streamable HTTP) with tools `unbrowse_search`, `unbrowse_learn`, `unbrowse_call`
+and `unbrowse_browse`. `mcpServer()` returns the config agent frameworks take:
+
+```ts
+node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: { Authorization: "Bearer …" } }
+```
+
+It carries the token: keep it out of logs. For Claude Code, `unb connect` registers the node without the token ever
+passing through a terminal.
+
+## Errors
+
+A request the node refuses throws `UnbrowseError` with `status`, `code` and the node's reason as `message`:
+
+| `code` | `status` | Why |
+|---|---|---|
+| `bad_request` | 400 | The node couldn't run the call with these inputs, or a field is missing |
+| `unauthorized` | 401 | No token, or a key that's unknown, revoked or expired |
+| `payment_required` | 402 | A paid route this key isn't authorised for, or past its cap |
+| `forbidden` | 403 | The owner declined (or didn't answer in five minutes), or turned learning off |
+| `not_found` | 404 | No such route: search or learn one |
+| `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
+| `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
+| `unreachable` | 0 | The node isn't running at `baseUrl` |
+| `timeout` | 0 | No answer within `timeoutMs` |
+
+## HTTP
+
+Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`. Request
+bodies use the API's snake case; results come back camel-cased.
+
+| Method | Route |
+|---|---|
+| `whoami()` | `GET /v1/whoami` |
+| `search(query)` | `GET /v1/routes?q=` |
+| `learn({ url, goal } \| { browsed: true, goal, url? })` | `POST /v1/learn` |
+| `call(id, inputs, { paysUsd?, pays? })` | `POST /v1/routes/:id/call` (`pays_usd`, `pays`) |
+| `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
+| `logins()` | `GET /v1/logins` |
+| `mcpServer()` | `POST /mcp` |
+
+## Develop
+
+```bash
+npm install
+npm test   # builds, then runs the tests against a fake node that answers in the API's shapes
+```

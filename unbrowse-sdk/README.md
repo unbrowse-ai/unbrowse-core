@@ -1,0 +1,32 @@
+# Unbrowse node SDKs
+
+Clients for the Unbrowse node on your machine. Search for a route, learn one when none fits, call it. Drive the
+node's browser by hand when no route does the job yet, and the node learns routes from that too.
+
+| Language | Package | Directory |
+|---|---|---|
+| TypeScript (Node 20.3+, Bun, Deno) | `@unbrowse/node` | [typescript/](typescript) |
+| Python 3.9+ | `unbrowse-node` | [python/](python) |
+
+Both wrap the same agent API (`app/src/api.rs` in `unbrowse-node`) with the same verbs, and neither has
+dependencies. Both read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN` from the setup the Unbrowse app shows when it
+makes an agent key.
+
+```ts
+const node = new UnbrowseNode();
+const [route] = await node.search("hn stories");
+const res = await node.call(route.id, { q: "tauri" });
+```
+
+```python
+node = UnbrowseNode()
+route = node.search("hn stories")[0]
+res = node.call(route.id, {"q": "tauri"})
+```
+
+For the hosted API at unbrowse.ai, use [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk) instead.
+
+## Changing the API
+
+When the node's agent API changes, change both clients and both fake nodes in their tests together. The fakes
+answer in the API's own shapes, so a test that still passes against a stale fake proves nothing.

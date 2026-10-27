@@ -22,7 +22,7 @@ const COMMANDS: &[&str] = &[
 /// The flags those commands read. A flag outside these would be one that launches the browser some other way.
 const FLAGS: &[&str] = &[
     "-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full", "--text", "--url", "--load",
-    "--fn", "--timeout", "--annotate",
+    "--fn", "--timeout", "--annotate", "--name", "--exact",
 ];
 
 /// The site the agent last browsed, for a command that names none.
@@ -373,6 +373,10 @@ mod tests {
         assert!(site_for(&args(&["auth", "login", "x"]), Some("a.example")).is_err());
         assert!(site_for(&args(&["open", "file:///etc/passwd"]), None).is_err());
         assert!(site_for(&args(&["scroll", "down", "-500"]), Some("a.example")).is_ok(), "a negative number is no flag");
+        // Flags that narrow what a command finds act on the page, not the browser.
+        assert!(site_for(&args(&["find", "role", "button", "click", "--name", "Submit", "--exact"]), Some("a.example")).is_ok());
+        // `--state` reads like wait's, but the browser takes it as a saved session to load: it picks the session.
+        assert!(site_for(&args(&["wait", "#spinner", "--state", "/tmp/other-session.json"]), Some("a.example")).is_err());
     }
 
     /// What was typed never reaches the activity log.
