@@ -13,7 +13,8 @@ use serde::Serialize;
 use sha3::{Digest, Keccak256};
 use unbrowse_learn::mint::{BrowserMint, Mint};
 use unbrowse_learn::trace::{carries_text, Exchange, Input, Trace};
-use unbrowse_learn::walk::{site_suffix, trace_from_walk};
+use unbrowse_learn::identity::site_of;
+use unbrowse_learn::walk::trace_from_walk;
 
 use crate::store::{self, Activity, Route};
 
@@ -152,7 +153,7 @@ fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &Atomic
                                     let mime = s("mimeType");
                                     let status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
                                     if pages.contains(&s("requestId")) {
-                                        door = !host.ends_with(site) || unbrowse_learn::trace::REFUSED.contains(&status);
+                                        door = !unbrowse_learn::identity::on_site(&host, site) || unbrowse_learn::trace::REFUSED.contains(&status);
                                     }
                                     eye(Eye::Seen {
                                         walk: walk.to_string(),
@@ -204,7 +205,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     }
     let host = parsed.host_str().ok_or("the URL has no host")?.to_string();
     let excluded = store::load_settings().excluded;
-    if excluded.iter().any(|e| host == *e || host.ends_with(&format!(".{e}"))) {
+    if excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(&host, e)) {
         return Err(format!("{host} is excluded from mapping in Settings"));
     }
     let id = id.to_string();
@@ -228,7 +229,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     let (frames, pictures) = std::sync::mpsc::channel();
     mint.frames = Some(frames);
     let jar = std::thread::scope(|scope| {
-        scope.spawn(|| follow(&log, &id, &site_suffix(&host), page.as_deref(), &done, eye));
+        scope.spawn(|| follow(&log, &id, &site_of(&host), page.as_deref(), &done, eye));
         scope.spawn(|| pictures.into_iter().for_each(|f| eye(Eye::Frame(walks.1.put(&id, f)))));
         let jar = mint.mint(&parsed);
         mint.frames = None; // the pictures end with the walk
@@ -242,7 +243,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         let _ = store::write_json(&store::home().join("jars").join(format!("{host}.json")), &held);
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
-    let site = site_suffix(&host);
+    let site = site_of(&host);
     let view = view_of(&id, url, &site, &trace, jar.cookies.len());
     store::log_activity(&Activity {
         at: store::now(),
@@ -270,7 +271,7 @@ fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> Wa
         .filter(|(i, e)| !door.contains(i) && is_candidate(e, site))
         .map(|(index, e)| candidate(index, e))
         .collect::<Vec<Candidate>>();
-    candidates.sort_by_key(|c| (!c.host.ends_with(site), std::cmp::Reverse(c.bytes)));
+    candidates.sort_by_key(|c| (!unbrowse_learn::identity::on_site(&c.host, site), std::cmp::Reverse(c.bytes)));
     WalkView { walk: id.to_string(), url: url.to_string(), site: site.to_string(), exchanges: trace.exchanges.len(), cookies, gates, candidates }
 }
 
@@ -317,13 +318,31 @@ fn carries(e: &Exchange, typed: &[String]) -> bool {
 /// The page's own data: the site's page itself, and every call that answered with data, wherever its backend lives
 /// (many sites keep their API on another domain: hn.algolia.com searches through algolia.net). Never an asset or an
 /// empty answer; the walk's door is left out before this.
+///
+/// A call that gates access (a puzzle, an interstitial) or that reports the page rather than answering it (an
+/// analytics beacon, a consent check) is not the page's data however much it answers with: the first is what the
+/// site asked the browser to solve, the second is about the page and not for the reader.
 fn is_candidate(e: &Exchange, site: &str) -> bool {
     let host = e.url.host_str().unwrap_or_default();
     if e.is_asset() || e.status >= 500 || e.status == 204 {
         return false;
     }
     let html = e.resource_type.as_deref() == Some("Document") || e.response_mime.contains("html");
-    let document = html && host.ends_with(site);
+    let document = html && unbrowse_learn::identity::on_site(host, site);
+    if !document {
+        // A call that gates access is the puzzle the site set, and one that
+        // reports the page rather than answering it is about the page, not for
+        // the reader. Neither is the page's data.
+        let answer = e.json_body().unwrap_or_default();
+        if unbrowse_learn::verify::challenge_response(&e.url, &answer) {
+            return false;
+        }
+        let request: Option<serde_json::Value> =
+            e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok());
+        if unbrowse_learn::verify::telemetry_endpoint(&e.url, request.as_ref(), None) {
+            return false;
+        }
+    }
     let json = e.response_mime.contains("json") || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '[']));
     document || (json && e.response_body.as_ref().is_some_and(|b| b.len() > 64))
 }
@@ -369,7 +388,7 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
     }
     // Handed on to a call that answers with data: an ack (`{}`), a beacon or a call reporting the page itself (its
     // address, and what the address holds, carried along) isn't the page asking its backend for what it was asked.
-    let site = u.host_str().map(site_suffix).unwrap_or_default();
+    let site = u.host_str().map(site_of).unwrap_or_default();
     let address = page_address(url).unwrap_or_default();
     let handed_on = |piece: &str| {
         trace.exchanges.iter().filter(|e| is_candidate(e, &site) && !reports_the_page(&e.url, e.request_body.as_deref(), &address)).any(|e| {
@@ -581,7 +600,7 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         if !c.page {
             score += 2.0; // a data call over the page's HTML
         }
-        if c.host.ends_with(&view.site) {
+        if unbrowse_learn::identity::on_site(&c.host, &view.site) {
             score += 1.0;
         }
         score += (c.bytes as f64 / 1024.0).ln_1p();
@@ -701,7 +720,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
 /// learn is read as one walk (see `learn_from_session`). It runs with the owner's own session, so it is theirs
 /// alone and never listed. The notes say what the browser saw leave by no call it could record.
 pub fn learn_browsed(site: &str, goal: &str, who: &str, eye: Sink) -> Result<(Route, &'static str, Vec<String>), String> {
-    let site = site_suffix(site);
+    let site = site_of(site);
     let id = walk_id(&site);
     eye(Eye::Started { walk: id.clone(), url: site.clone(), goal: goal.to_string(), agent: who.to_string() });
     let r = (|| {
@@ -754,7 +773,7 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
             }
         }
     };
-    let site = site_suffix(site);
+    let site = site_of(site);
     let marks = Marks::read(&site);
     let id = walk_id(&site);
     let goal = crate::browse::goal_of(&site);
@@ -1119,7 +1138,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
     let id = hex::encode(&Keccak256::digest(format!("WS {}{} {word} {}", ws.host_str().unwrap_or_default(), ws.path(), names.join(",")).as_bytes())[..8]);
     let what = match goal.filter(|g| !g.trim().is_empty()) {
         Some(g) => g.trim().to_string(),
-        None => format!("Send {} over the socket on {}", if word.is_empty() { "a message".to_string() } else { word.clone() }, site_suffix(&site)),
+        None => format!("Send {} over the socket on {}", if word.is_empty() { "a message".to_string() } else { word.clone() }, site_of(&site)),
     };
     Ok(Route {
         id,
@@ -1153,7 +1172,7 @@ fn name_of(e: &Exchange, write: bool) -> String {
         .map(|s| s.replace(['-', '_'], " "))
         .collect();
     let tail = words[words.len().saturating_sub(3)..].join(" ");
-    let site = site_suffix(e.url.host_str().unwrap_or_default());
+    let site = site_of(e.url.host_str().unwrap_or_default());
     format!("{} {} on {site}", if write { "Send" } else { "Read" }, if tail.is_empty() { "the page".to_string() } else { tail })
 }
 
@@ -1493,6 +1512,43 @@ mod tests {
         let (_, best, _, _) = scores.iter().find(|s| !s.2).unwrap();
         assert_eq!(*best, 1, "the site's own search answers the goal");
         assert!(scores.iter().any(|s| s.1 == 0 && s.2), "the conversion is noise");
+    }
+
+    /// A call that reports the page is not the page's data, however large its answer: a consent manager's policy
+    /// document is 40KB of JSON and reads like the page's own backend. A call that gates access is the puzzle the
+    /// site set, not an answer. The page's own data call is the only candidate left.
+    #[test]
+    fn a_call_reporting_the_page_is_not_the_pages_data() {
+        let call = |url: &str, body: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(body.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let policy = format!(r#"{{"categories":{{"consent":"x"}},"pad":"{}"}}"#, "p".repeat(4096));
+        let trace = Trace {
+            exchanges: vec![
+                // A consent manager's policy document: a beacon by its path and its name.
+                call("https://cdn.consent.example/consent/abc/xyz/en-us.json", &policy),
+                // A health ping: it reports the site is up, not what the reader asked for.
+                call("https://www.shop.example/.well-known/health", r#"{"status":"ok","uptime":99.9}"#),
+                // The page's own listings.
+                call(
+                    "https://www.shop.example/api/listings?page=1",
+                    r#"{"items":[{"id":1,"title":"a thing","price":40},{"id":2,"title":"another","price":9}],"total":2}"#,
+                ),
+            ],
+            inputs: Vec::new(),
+        };
+        let view = view_of("w", "https://www.shop.example/listings", "shop.example", &trace, 0);
+        assert_eq!(view.candidates.len(), 1, "only the listings answer the page");
+        assert_eq!(view.candidates[0].index, 2);
     }
 
     /// A search-as-you-type page (the walk of hn.algolia.com): it runs its search once as it opens, with nothing

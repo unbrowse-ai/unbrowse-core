@@ -19,6 +19,14 @@ pub struct CallResult {
     /// The route's answer: the target's JSON, cut down if it is large.
     pub data: Option<serde_json::Value>,
     pub error: Option<String>,
+    /// Whether the site may now hold something this call wrote. A failed write that reached the site is never sent
+    /// again by the node, so the agent must check before it retries.
+    #[serde(default)]
+    pub possible_commit: bool,
+    /// What the caller may do next: `as_is` (retry as it was), `check_first` (ask the site what it holds), or
+    /// `never` (the write landed).
+    #[serde(default)]
+    pub retry: Option<unbrowse_learn::Retry>,
 }
 
 /// Numbers each call, so a window can pair a call's `end` with its `start` when many run at once.
@@ -96,8 +104,22 @@ fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Opti
         return Err(format!("the route needs a value for {}", missing.name));
     }
     let t0 = Instant::now();
-    let answer: Result<serde_json::Value, String> = if route.socket.is_some() {
-        crate::socket::call(&mut route, &values, who)
+    let (answer, ledger): (Result<serde_json::Value, String>, unbrowse_learn::Ledger) = if route.socket.is_some() {
+        let called = crate::socket::call(&mut route, &values, who);
+        let socket_url = route.socket.as_ref().map(|s| s.url.clone()).unwrap_or_default();
+        let mut ledger = unbrowse_learn::Ledger::frame(&socket_url, route.write);
+        match called.answer {
+            Ok(v) => {
+                ledger.confirmed(1);
+                (Ok(v), ledger)
+            }
+            Err(e) => {
+                if called.possible_commit {
+                    ledger.sending(1);
+                }
+                (Err(e), ledger)
+            }
+        }
     } else {
         let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
         let mut client = RouteClient::new(route.graph.clone())
@@ -109,10 +131,14 @@ fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Opti
         if let Some(sink) = frames {
             client = client.with_frames(sink);
         }
-        client.call(&values).map_err(|e| e.to_string())
+        let (answer, ledger) = client.call_with_ledger(&values);
+        (answer.map_err(|e| e.to_string()), ledger)
     };
     let ms = t0.elapsed().as_millis() as u64;
 
+    let writes = route.write;
+    let possible_commit = ledger.possible_commit();
+    let retry = Some(ledger.retry(writes));
     let (ok, data, error) = match answer {
         Ok(v) => (true, Some(trim(v)), None),
         Err(e) => (false, None, Some(e)),
@@ -137,7 +163,7 @@ fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Opti
         tx: None,
         note: error.clone(),
     });
-    Ok(CallResult { ok, ms, data, error })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry })
 }
 
 /// A path fragment distinctive enough to find the target again in a fresh walk: the longest constant segment.
@@ -182,7 +208,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs) };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);

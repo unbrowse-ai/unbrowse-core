@@ -2,8 +2,11 @@
 //! fallback.
 //!
 //! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let page = unbrowse_learn::site::Site::new().fetch("https://example.com/")?;
 //! println!("{} {} bytes from {:?}", page.status, page.body.len(), page.source);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The order is the point, and it is the same for every site:
@@ -255,7 +258,7 @@ impl Site {
 
         // What the walk saw: the gates on the way, the hosts of its door.
         let gates: Vec<String> = crate::walk::trace_from_walk(&capture_dir, &session)
-            .map(|t| t.gates(&crate::walk::site_suffix(&host)))
+            .map(|t| t.gates(&crate::identity::site_of(&host)))
             .unwrap_or_default();
 
         // 2. the browserless call

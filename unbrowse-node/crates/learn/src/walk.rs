@@ -7,29 +7,8 @@
 use std::path::Path;
 
 use crate::graph::{build, Graph, GraphError};
+use crate::identity::site_of;
 use crate::trace::{Exchange, Trace};
-
-/// The site's registrable suffix from a host: `www.skyscanner.com.sg` ->
-/// `skyscanner.com.sg`.
-pub fn site_suffix(host: &str) -> String {
-    let labels: Vec<&str> = host.split('.').collect();
-    // A registrable domain is the last two labels, or three where the second
-    // is a common second-level TLD (com.sg, co.uk, com.au...).
-    let take = match labels.len() {
-        0 | 1 => 1,
-        2 => 2,
-        n => {
-            let second_last = labels[n - 2];
-            if ["com", "co", "net", "org", "gov", "edu", "ac"].contains(&second_last) {
-                3
-            } else {
-                2
-            }
-        }
-    };
-    let start = labels.len().saturating_sub(take);
-    labels[start..].join(".")
-}
 
 /// The goal of a route: the site's own page. A document the main frame was
 /// served by a host that belongs to the site, and not refused: never the
@@ -37,7 +16,7 @@ pub fn site_suffix(host: &str) -> String {
 pub fn site_page(site: &str) -> impl Fn(&Exchange) -> bool + '_ {
     move |e: &Exchange| {
         let host = e.url.host_str().unwrap_or_default();
-        e.is_main_document() && host.ends_with(site) && !e.is_refused()
+        e.is_main_document() && crate::identity::on_site(host, site) && !e.is_refused()
     }
 }
 
@@ -56,7 +35,7 @@ pub fn landed_site(trace: &Trace) -> Option<String> {
     };
     let framed = trace.exchanges.iter().any(|e| e.main_frame.is_some());
     let through = if framed { pages().filter(|e| !e.is_refused()).last() } else { None };
-    through.or_else(|| pages().next()).and_then(|e| e.url.host_str()).map(site_suffix)
+    through.or_else(|| pages().next()).and_then(|e| e.url.host_str()).map(site_of)
 }
 
 /// Build the route graph a walk produced: the capture's trace, rooted at the
@@ -178,9 +157,16 @@ mod tests {
     }
 
     #[test]
-    fn site_suffixes_keep_the_registrable_domain() {
-        assert_eq!(site_suffix("www.skyscanner.com.sg"), "skyscanner.com.sg");
-        assert_eq!(site_suffix("www.carousell.sg"), "carousell.sg");
-        assert_eq!(site_suffix("example.com"), "example.com");
+    fn landed_site_names_the_page_the_walk_was_let_through_to() {
+        let trace = Trace {
+            exchanges: vec![
+                ex("https://www.shop.example/", "Document", 200, Some(true)),
+                ex("https://api.shop.example/items", "XHR", 200, Some(true)),
+            ],
+            inputs: Vec::new(),
+        };
+        assert_eq!(landed_site(&trace).as_deref(), Some("shop.example"));
+        assert!(site_page("shop.example")(&trace.exchanges[0]));
+        assert!(!site_page("shop.example")(&trace.exchanges[1]), "a call is not the site's page");
     }
 }

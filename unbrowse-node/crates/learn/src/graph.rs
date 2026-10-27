@@ -77,6 +77,10 @@ pub struct Step {
     pub response_shape: Option<Value>,
     /// Some value is computed by page code, so this step runs in a browser tab.
     pub needs_browser: bool,
+    /// The step's recorded answer set a cookie: the site's session bookkeeping, which a write's answer doing means
+    /// the write was a sign-in rather than the route's own state change.
+    #[serde(default)]
+    pub sets_cookie: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -228,6 +232,7 @@ fn build_with(
                 body: body_template(ex, &fields),
                 response_shape: ex.json_body().map(|v| shape(&v)),
                 needs_browser: fields.iter().any(|f| f.class == Class::Computed),
+                sets_cookie: !ex.set_cookies().is_empty(),
                 fields,
             }
         })

@@ -459,6 +459,11 @@ impl BrowserMint {
             frames: self.frames.clone(),
             // Learning wants the site's data calls, and many pages make them only when the reader asks for more.
             browse: true,
+            // The walk presents the browser's own connection. A site reads the
+            // handshake it was given, and one answered from Rust is not the
+            // browser the identity above claims to be. The proxy is for the
+            // caller who asked for address pinning, not for every walk.
+            intercept: false,
         };
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,
