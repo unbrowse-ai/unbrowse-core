@@ -4,6 +4,7 @@ mod browse;
 mod chain;
 mod frames;
 mod learn;
+mod network;
 mod run;
 mod socket;
 mod store;
@@ -637,7 +638,18 @@ fn main() {
         let n = node.clone();
         tokio::spawn(async move {
             match n.chain.start().await {
-                Ok(_) => n.events.emit("chain", ()),
+                Ok(_) => {
+                    n.events.emit("chain", ());
+                    // Wait for identity, then advertise this node so others on the network can reach it.
+                    while !n.unlocked() {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    if let Ok(addr) = chain::owner_address(n.keys.as_ref()) {
+                        if let Err(e) = network::advertise(&format!("{addr:#x}"), port, &n.info.name) {
+                            eprintln!("network: couldn't advertise: {e}");
+                        }
+                    }
+                }
                 Err(e) => {
                     *n.chain_error.lock().unwrap() = Some(e);
                     n.events.emit("chain", ());
