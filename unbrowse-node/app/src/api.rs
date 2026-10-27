@@ -204,10 +204,10 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
     let routes = store::load_routes();
     let brief = |r: &store::Route| json!({ "route_id": r.id, "what": r.what, "inputs": r.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), "write": r.write });
     let learned: Vec<Value> = crate::browse::learned(&on).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
-    let site = unbrowse_learn::walk::site_suffix(&on);
+    let site = unbrowse_learn::identity::site_of(&on);
     let for_goal = Some(opened_for.as_str())
         .filter(|g| leaves && !g.is_empty())
-        .and_then(|g| routes.iter().find(|r| unbrowse_learn::walk::site_suffix(&r.site) == site && r.what.trim().eq_ignore_ascii_case(g)));
+        .and_then(|g| routes.iter().find(|r| unbrowse_learn::identity::site_of(&r.site) == site && r.what.trim().eq_ignore_ascii_case(g)));
     if !learned.is_empty() {
         reply["learned"] = json!(learned);
     }
@@ -342,7 +342,7 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
     }
     node.events.tell("call", &started.end(&r, paid));
     let _ = node.events.emit("activity", ());
-    Ok(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_unb": paid }))
+    Ok(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry }))
 }
 
 /// Where a call's heal (the site's page walked again, if the site has drifted) shows its pictures: walk `heal-…`.
@@ -399,7 +399,17 @@ async fn do_remote_call(node: &Arc<Node>, a: &Agent, entry_id: &str, inputs: Has
     });
     let _ = node.events.emit("activity", ());
 
-    Ok(json!({ "ok": ok, "ms": result.get("ms"), "data": result.get("data"), "error": result.get("error"), "paid_unb": ev.fee, "remote": true }))
+    Ok(json!({
+        "ok": ok,
+        "ms": result.get("ms"),
+        "data": result.get("data"),
+        "error": result.get("error"),
+        "paid_unb": ev.fee,
+        "remote": true,
+        // The serving node ran the call on the site, so only it knows what the call did there: pass its word on.
+        "possible_commit": result.get("possible_commit"),
+        "retry": result.get("retry"),
+    }))
 }
 
 // ---- serving remote calls from other nodes ----
@@ -459,7 +469,7 @@ async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Pa
     });
     let _ = node.events.emit("activity", ());
 
-    (StatusCode::OK, Json(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error })))
+    (StatusCode::OK, Json(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "possible_commit": r.possible_commit, "retry": r.retry })))
 }
 
 // ---- HTTP ----
@@ -581,7 +591,7 @@ fn tools() -> Value {
         },
         {
             "name": "unbrowse_call",
-            "description": "Call a route with its inputs and get the site's JSON answer back. If the call spends money on the site, say how much in pays_usd: payments over your key's threshold wait for the owner's approval. For a network route (remote: true from search), pass pays: true to acknowledge the UNB fee.",
+            "description": "Call a route with its inputs and get the site's JSON answer back. If the call spends money on the site, say how much in pays_usd: payments over your key's threshold wait for the owner's approval. For a network route (remote: true from search), pass pays: true to acknowledge the UNB fee. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -162,6 +162,8 @@ pub struct HttpReplay {
     pub steps: Vec<(String, u16)>,
     /// The target's response.
     pub target: Exchange,
+    /// What the run did to the site: the commit marks it read from the route, and how far each got.
+    pub ledger: crate::ledger::Ledger,
 }
 
 /// Runs `graph` with plain HTTP; browser-minted session values come from the runner.
@@ -326,6 +328,18 @@ fn script_shape(step: &Step, url: &url::Url, headers: &mut Vec<(String, String)>
 /// responses, never from the recording; inputs come from the caller, and browser-minted
 /// session values from the runner (`Fetch::minted`).
 pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl Fetch) -> Result<HttpReplay, ReplayError> {
+    let mut ledger = crate::ledger::Ledger::of(graph);
+    replay_ledgered(graph, inputs, fetch, &mut ledger)
+}
+
+/// [`replay`], with the caller holding the ledger: a run that fails leaves it filled, so the caller knows whether the
+/// site may already hold the write before deciding to run again.
+pub fn replay_ledgered(
+    graph: &Graph,
+    inputs: &HashMap<String, String>,
+    fetch: &mut impl Fetch,
+    ledger: &mut crate::ledger::Ledger,
+) -> Result<HttpReplay, ReplayError> {
     let mut responses: HashMap<usize, Exchange> = HashMap::new();
     let mut steps = Vec::new();
     for (n, step) in graph.steps.iter().enumerate() {
@@ -367,7 +381,10 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
         script_shape(step, &url, &mut headers);
         let body = request_body(n, step, &values)?;
         let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+        // From here the request may reach the site, whatever the transport answers or fails with.
+        ledger.sending(n);
         let ex = fetch.fetch(&req)?;
+        ledger.answered(n, ex.status);
         // The recorded status is the expected one: a route learned through a
         // guest probe that answers 401 does the same on every call.
         let expected = (200..400).contains(&ex.status) || ex.status == step.status;
@@ -387,7 +404,7 @@ pub fn replay(graph: &Graph, inputs: &HashMap<String, String>, fetch: &mut impl 
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }
     }
-    Ok(HttpReplay { steps, target })
+    Ok(HttpReplay { steps, target, ledger: ledger.clone() })
 }
 
 /// Whether the target's answer is the same API's answer: at the top, most of the recorded keys with the same kind

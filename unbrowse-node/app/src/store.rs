@@ -184,22 +184,10 @@ pub fn load_route(id: &str) -> Option<Route> {
     serde_json::from_str(&fs::read_to_string(routes_dir().join(format!("{id}.json"))).ok()?).ok().map(relabel)
 }
 
-/// Whether a step changes state on the site. Anything but GET and HEAD does, except the POSTs sites use only to
-/// ask: a search or query endpoint (Algolia's `/1/indexes/…/query`, a `/search`), or a GraphQL request that is a
-/// query rather than a mutation. Those read, and are not labelled writes.
+/// Whether a step changes state on the site: the ledger's own rule, so a route is labelled a write exactly when a
+/// call of it would be held to the write rules. One rule, in [`unbrowse_learn::ledger::writes`].
 pub fn changes_state(step: &unbrowse_learn::Step) -> bool {
-    if matches!(step.method.as_str(), "GET" | "HEAD") {
-        return false;
-    }
-    if step.method != "POST" {
-        return true;
-    }
-    let path = step.url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
-    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-    let asks = matches!(last, "query" | "queries" | "search" | "_search" | "msearch" | "_msearch" | "autocomplete" | "suggest");
-    let graphql_query = path.contains("graphql")
-        && step.body.as_ref().and_then(|b| serde_json::to_string(b).ok()).is_some_and(|b| !b.contains("mutation"));
-    !(asks || graphql_query)
+    unbrowse_learn::ledger::writes(step)
 }
 
 /// Routes saved before a labelling rule changed carry the old label; read them with the current one.

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 
-use unbrowse_learn::walk::site_suffix;
+use unbrowse_learn::identity::{at_or_under, on_site, site_of};
 
 use crate::store::{self, Activity};
 
@@ -72,7 +72,7 @@ pub fn learned(site: &str) -> Vec<String> {
 pub fn settle(site: &str, quiet: std::time::Duration, most: std::time::Duration) {
     use std::io::{Read, Seek, SeekFrom};
     let log = capture_dir().join(format!("{}.jsonl", session_of(site)));
-    let suffix = site_suffix(site);
+    let suffix = site_of(site);
     let typed: Vec<String> = TYPED.lock().unwrap().iter().filter(|(s, _)| *s == site).map(|(_, v)| v.clone()).collect();
     let mut at = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
     let mut partial = Vec::new();
@@ -121,9 +121,9 @@ fn carries_typed(line: &str, typed: &[String]) -> bool {
 fn own_exchange(line: &str, suffix: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
     v["type"] == "exchange"
-        && v.pointer("/entry/request/url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()).is_some_and(|u| {
-            u.host_str().is_some_and(|h| h == suffix || h.ends_with(&format!(".{suffix}")))
-        })
+        && v.pointer("/entry/request/url")
+            .and_then(|u| u.as_str())
+            .is_some_and(|u| on_site(u, suffix))
 }
 
 /// Whether anything was typed on `site` lately.
@@ -200,8 +200,8 @@ fn site_for(args: &[String], site: Option<&str>) -> Result<(String, Option<url::
         }
     }
     let site = match (&opened, site.filter(|s| !s.trim().is_empty())) {
-        (Some(u), _) => u.host_str().map(site_suffix),
-        (None, Some(s)) => Some(site_suffix(s.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(s))),
+        (Some(u), _) => u.host_str().map(site_of),
+        (None, Some(s)) => Some(site_of(s.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(s))),
         (None, None) => LAST.lock().unwrap().clone(),
     }
     .ok_or("open a page first: [\"open\", \"https://…\"]")?;
@@ -222,7 +222,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
         return Err("the node is paused by its owner".into());
     }
     let (site, opened) = site_for(args, site)?;
-    if settings.excluded.iter().any(|e| site == *e || site.ends_with(&format!(".{e}"))) {
+    if settings.excluded.iter().any(|e| at_or_under(&site, e)) {
         return Err(format!("{site} is excluded from mapping in Settings"));
     }
     let mut cmd = cli(&site)?;
@@ -318,7 +318,7 @@ pub fn cookies(site: &str) -> Vec<(String, String, String)> {
 /// The DevTools address of the node's browser for a site, when one is running: a walk or a heal on that site
 /// works in it, since the site's profile can only be open in one browser at a time.
 pub fn cdp_of(site: &str) -> Option<String> {
-    let site = site_suffix(site);
+    let site = site_of(site);
     if !sockets().join(format!("{}.sock", session_of(&site))).exists() {
         return None;
     }

@@ -42,13 +42,39 @@ fn answer(frame: &str, word: &str) -> serde_json::Value {
 /// How long to keep listening once some frame has come back, for one that is plainly the answer.
 const LINGER: Duration = Duration::from_millis(1500);
 
+/// Why a frame got no answer, and whether it may have reached the site. A socket that never opened (or that closed
+/// before the frame was handed over) has sent nothing; once the frame is handed to the socket it may land even if
+/// the answer never comes back.
+struct Unspoken {
+    why: String,
+    sent: bool,
+}
+
+impl Unspoken {
+    /// The frame was never handed to the socket.
+    fn unsent(why: impl Into<String>) -> Self {
+        Unspoken { why: why.into(), sent: false }
+    }
+
+    /// The frame went out; whether the site read it is the site's to say.
+    fn sent(why: impl Into<String>) -> Self {
+        Unspoken { why: why.into(), sent: true }
+    }
+}
+
+impl From<Unspoken> for String {
+    fn from(u: Unspoken) -> Self {
+        u.why
+    }
+}
+
 /// Opens the socket, speaks, sends the frame, and waits for its answer: a frame back of the sent frame's kind, or
 /// one that names what the caller sent; else the first frame back that isn't the echo of an opening frame.
-async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_json::Value, String> {
+async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_json::Value, Unspoken> {
     // The build carries more than one TLS crypto backend; the socket's TLS needs one chosen. Once is enough.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let word = crate::learn::frame_kind(&s.frame);
-    let mut req = s.url.as_str().into_client_request().map_err(|e| format!("the socket's address: {e}"))?;
+    let mut req = s.url.as_str().into_client_request().map_err(|e| Unspoken::unsent(format!("the socket's address: {e}")))?;
     let host = req.uri().host().unwrap_or_default().to_string();
     for (k, v) in &s.headers {
         if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
@@ -64,23 +90,24 @@ async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_js
     }
     let (mut ws, _) = tokio::time::timeout(WAIT, tokio_tungstenite::connect_async(req))
         .await
-        .map_err(|_| "the socket didn't open in time".to_string())?
-        .map_err(|e| format!("the socket refused: {e}"))?;
+        .map_err(|_| Unspoken::unsent("the socket didn't open in time"))?
+        .map_err(|e| Unspoken::unsent(format!("the socket refused: {e}")))?;
     let text_of = |m: Message| match m {
         Message::Text(t) => Some(t.to_string()),
         _ => None,
     };
     if s.server_first {
         match tokio::time::timeout(WAIT, ws.next()).await {
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return Err("the socket closed as it opened".into()),
-            Ok(Some(Err(e))) => return Err(format!("the socket failed as it opened: {e}")),
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return Err(Unspoken::unsent("the socket closed as it opened")),
+            Ok(Some(Err(e))) => return Err(Unspoken::unsent(format!("the socket failed as it opened: {e}"))),
             _ => {}
         }
     }
     for f in &s.opening {
-        ws.send(Message::Text(f.clone().into())).await.map_err(|e| format!("the socket closed: {e}"))?;
+        ws.send(Message::Text(f.clone().into())).await.map_err(|e| Unspoken::unsent(format!("the socket closed: {e}")))?;
     }
-    ws.send(Message::Text(frame.to_string().into())).await.map_err(|e| format!("the socket closed: {e}"))?;
+    // From here the frame may have reached the site, whatever happens next.
+    ws.send(Message::Text(frame.to_string().into())).await.map_err(|e| Unspoken::sent(format!("the socket closed: {e}")))?;
     let mut deadline = tokio::time::Instant::now() + WAIT;
     let mut first: Option<String> = None;
     let names_what_was_sent = |t: &str| sent.iter().any(|v| v.trim().len() >= 2 && crate::learn::frame_carries(t, v));
@@ -103,7 +130,7 @@ async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_js
     let _ = ws.close(None).await;
     match first {
         Some(t) => Ok(answer(&t, &word)),
-        None => Err("the socket took the frame but said nothing back".into()),
+        None => Err(Unspoken::sent("the socket took the frame but said nothing back")),
     }
 }
 
@@ -134,25 +161,82 @@ fn freshest(site: &str, host: &str) -> Option<(String, Vec<(String, String)>)> {
     Some((open["url"].as_str()?.to_string(), headers))
 }
 
-/// Calls a socket route. Blocking. A refused or closed socket heals once: the node's browser opens the route's page,
-/// and the route takes the socket that page opens.
-pub fn call(route: &mut Route, values: &HashMap<String, String>, who: &str) -> Result<serde_json::Value, String> {
-    let s = route.socket.clone().ok_or("not a socket route")?;
-    let frame = frame_of(&s, values)?;
+/// A socket call's answer, and whether the frame may have reached the site. A frame is a message the site acts on:
+/// once it is handed to the socket it may have landed, however the call ends.
+pub struct SocketCall {
+    pub answer: Result<serde_json::Value, String>,
+    pub possible_commit: bool,
+}
+
+/// What a failed frame means for the call: whether the page may be opened again and the frame sent once more, and
+/// whether the site may hold it. A frame the socket never took (it refused, or closed before the frame was handed
+/// over) sent nothing, so it may be sent again. A frame the socket took may have been acted on however the call
+/// ends, and is never sent twice.
+fn after_a_failed_frame(handed_over: bool, writes: bool) -> (bool, bool) {
+    (!handed_over, handed_over && writes)
+}
+
+/// Calls a socket route. Blocking. A refused or closed socket heals once — the node's browser opens the route's
+/// page, and the route takes the socket that page opens — but only for a frame the site never received: a frame
+/// that went out may already have been acted on, and sending it again would say it twice.
+pub fn call(route: &mut Route, values: &HashMap<String, String>, who: &str) -> SocketCall {
+    let Some(s) = route.socket.clone() else {
+        return SocketCall { answer: Err("not a socket route".into()), possible_commit: false };
+    };
+    let frame = match frame_of(&s, values) {
+        Ok(f) => f,
+        Err(e) => return SocketCall { answer: Err(e), possible_commit: false },
+    };
     let sent: Vec<String> = values.values().cloned().collect();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => return SocketCall { answer: Err(e.to_string()), possible_commit: false },
+    };
     match rt.block_on(speak(&s, &frame, &sent)) {
-        Ok(v) => Ok(v),
+        Ok(v) => SocketCall { answer: Ok(v), possible_commit: route.write },
         Err(first) => {
+            let (may_send_again, possible_commit) = after_a_failed_frame(first.sent, route.write);
+            if !may_send_again {
+                // The frame went out. Opening the page again would only earn a new socket for a second frame, and
+                // the site may already hold the first.
+                return SocketCall { answer: Err(first.why), possible_commit };
+            }
             let host = url::Url::parse(&s.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
-            let site = unbrowse_learn::walk::site_suffix(&route.site);
-            crate::browse::act(&["open".to_string(), route.root.clone()], Some(&site), who).map_err(|e| format!("{first}; and the page didn't open again: {e}"))?;
-            std::thread::sleep(Duration::from_secs(6));
-            let (url, headers) = freshest(&site, &host).ok_or_else(|| format!("{first}; and the page opened no socket to {host}"))?;
+            let site = unbrowse_learn::identity::site_of(&route.site);
+            let healed = crate::browse::act(&["open".to_string(), route.root.clone()], Some(&site), who)
+                .and_then(|_| {
+                    std::thread::sleep(Duration::from_secs(6));
+                    freshest(&site, &host).ok_or_else(|| format!("the page opened no socket to {host}"))
+                });
+            let (url, headers) = match healed {
+                Ok(socket) => socket,
+                Err(e) => return SocketCall { answer: Err(format!("{}; and {e}", first.why)), possible_commit },
+            };
             let healed = SocketRoute { url, headers, ..s };
-            let v = rt.block_on(speak(&healed, &frame, &sent)).map_err(|e| format!("{first}; after opening the page again: {e}"))?;
-            route.socket = Some(healed);
-            Ok(v)
+            match rt.block_on(speak(&healed, &frame, &sent)) {
+                Ok(v) => {
+                    route.socket = Some(healed);
+                    SocketCall { answer: Ok(v), possible_commit: route.write }
+                }
+                Err(e) => SocketCall {
+                    answer: Err(format!("{}; after opening the page again: {}", first.why, e.why)),
+                    possible_commit: after_a_failed_frame(e.sent, route.write).1,
+                },
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame the socket never took may be sent again; a frame it took may have been acted on, and is not.
+    #[test]
+    fn a_frame_the_socket_never_took_may_be_sent_again() {
+        assert_eq!(after_a_failed_frame(false, true), (true, false), "never handed over: send it again");
+        assert_eq!(after_a_failed_frame(true, true), (false, true), "handed over: the site may hold it");
+        // A read route's frame changes nothing the caller must answer for.
+        assert_eq!(after_a_failed_frame(true, false), (false, false));
     }
 }

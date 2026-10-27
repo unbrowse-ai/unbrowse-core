@@ -164,6 +164,12 @@ pub struct MintOptions {
     /// few times. A page that arrives server-rendered calls its own data API only when the reader asks for more,
     /// so a walk that only waits never sees that call.
     pub browse: bool,
+    /// Route every request through Rust (`intercept`), which checks the target
+    /// resolves public and pins the address. Off by default: the browser's own
+    /// connection is part of the identity it presents — its TLS handshake and
+    /// HTTP/2 settings are read by the site — and a proxy that answers on its
+    /// behalf advertises the proxy instead.
+    pub intercept: bool,
 }
 
 /// One nudge of the reader: scroll to the end, and press the first visible control whose words ask for more.
@@ -243,6 +249,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             (CdpClient::connect(&chrome.ws_url).await?, Some(chrome))
         }
     };
+    let client = std::sync::Arc::new(client);
     let mut chrome = launched;
 
     // Which page session to walk: when attaching, open our own tab so the
@@ -334,7 +341,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
 
 /// The walk itself, in the page session the mint chose.
 async fn walk_tab(
-    client: &crate::cdp::client::CdpClient,
+    client: &std::sync::Arc<crate::cdp::client::CdpClient>,
     session_id: &String,
     chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
     opts: &MintOptions,
@@ -356,6 +363,44 @@ async fn walk_tab(
             Some(&session_id),
         )
         .await?;
+
+    // The browser's own identity, before the page reads it: a launch mode is
+    // not a product, and a page that can see the mode knows the session is
+    // machine-driven before any script runs.
+    if let Err(e) = crate::fingerprint::apply_browser_identity(&client, &session_id).await {
+        eprintln!("[identity] {e}");
+    }
+    // A window is bigger than its page and fits on a screen. Headless reports
+    // the opposite of both, which no real display produces.
+    if let Err(e) =
+        crate::fingerprint::apply_window_metrics(&client, &session_id, (1280, 720)).await
+    {
+        eprintln!("[identity] {e}");
+    }
+
+    // Fetch interception: every HTTP request goes through Rust with DNS pinning
+    // and public-IP validation. The browser cannot connect out on its own.
+    // Off unless asked for: the connection is part of what the browser is,
+    // and a request answered from Rust carries Rust's handshake, not Chrome's.
+    let _intercept = if opts.intercept {
+        let tap = client.subscribe_methods(&["Fetch.requestPaused"]);
+        match crate::intercept::enable_fetch_interception(&client, &session_id).await {
+            Ok(()) => Some(crate::intercept::InterceptGuard::new(
+                crate::intercept::spawn_intercept_loop(
+                    std::sync::Arc::clone(&client),
+                    session_id.clone(),
+                    tap,
+                ),
+            )),
+            Err(e) => {
+                eprintln!("[intercept] Fetch.enable failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Pictures for whoever watches the walk: started before the page, so the first paint is in them.
     let mut cast = match opts.frames.clone() {
         Some(sink) => crate::screencast::Screencast::start(&client, &session_id, sink).await,

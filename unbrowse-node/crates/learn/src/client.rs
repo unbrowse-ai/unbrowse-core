@@ -17,8 +17,9 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use crate::graph::Graph;
+use crate::ledger::{route_writes, Ledger, Retry};
 use crate::mint::BrowserMint;
-use crate::replay::{replay, Fetch, HttpFetch, ReplayError, Request};
+use crate::replay::{replay_ledgered, Fetch, HttpFetch, ReplayError, Request};
 use crate::trace::Exchange;
 use crate::slots::Loc;
 
@@ -44,11 +45,14 @@ pub struct RouteClient {
     /// Secrets the agent typed during browsing: every form of each value is masked
     /// before anything is logged or returned to a model's context.
     secrets: crate::auth::Secrets,
+    /// Whether the route writes: a read may be healed and retried, a write only when it sent nothing.
+    writes: bool,
 }
 
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
-        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, secrets: crate::auth::Secrets::new() }
+        let writes = route_writes(&graph);
+        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, secrets: crate::auth::Secrets::new(), writes }
     }
 
     /// Teaches the client where the flow starts: on a failed call, the browser
@@ -164,6 +168,13 @@ impl RouteClient {
 
     /// Calls the route with `inputs` and returns the target's parsed JSON body.
     pub fn call(&mut self, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
+        self.call_with_ledger(inputs).0
+    }
+
+    /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
+    /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
+    pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
+        self.writes = route_writes(&self.graph);
         // Target-first: the chain's job is to mint the session, and a warm jar
         // may already carry it. The target exchange runs alone; its fields that
         // derive from earlier steps fail fast (SourceMissing) and the full
@@ -174,35 +185,51 @@ impl RouteClient {
             let mut target_only = self.graph.clone();
             let target = target_only.steps.pop().expect("steps.len() > 1");
             target_only.steps = vec![target];
-            if let Ok(v) = self.run_with(&target_only, inputs) {
-                return Ok(v);
+            let (answer, ledger) = self.run_with(&target_only, inputs);
+            if let Ok(v) = answer {
+                return (Ok(v), ledger);
+            }
+            // The target alone may have been the route's commit. Running the full chain would send it a second
+            // time, so a target-first attempt that may have written ends the call here.
+            if ledger.retry(self.writes) != Retry::AsIs {
+                eprintln!("   [call] the target-first attempt may have committed; the chain is not run again");
+                return (answer, ledger);
             }
         }
-        let first = self.run(inputs);
+        let (first, first_ledger) = self.run(inputs);
         if first.is_ok() {
-            return first;
+            return (first, first_ledger);
         }
         if let Err(e) = &first {
             eprintln!("   [call] failed before any heal: {}", self.mask(&e.to_string().chars().take(300).collect::<String>()));
+        }
+        // A write the site may already hold is not healed: a re-walk and a retry would send the commit twice.
+        let retry = first_ledger.retry(self.writes);
+        if retry != Retry::AsIs {
+            eprintln!("   [call] the site may hold this write ({}); a heal would send it again", match retry {
+                Retry::Never => "confirmed",
+                _ => "unconfirmed",
+            });
+            return (first, first_ledger);
         }
         // The call failed. If the site has drifted — a step now answers 422, a
         // field the site renamed — the recorded chain is no longer the site's
         // truth. Trace to the root: one fresh browser sighting, the chain
         // recomputed from it, and one retry.
         let (Some(root), Some((method, frag))) = (self.root.clone(), self.target.clone()) else {
-            return first;
+            return (first, first_ledger);
         };
-        let Some(mint) = self.browser.as_mut() else { return first };
+        let Some(mint) = self.browser.as_mut() else { return (first, first_ledger) };
         // One re-walk per site at a time: a burst of calls that all fail must not open a browser each.
         let Some(_healing) = HealGuard::take(&root) else {
             eprintln!("   [heal] {root} is already being re-walked; this call fails instead of opening another browser");
-            return first;
+            return (first, first_ledger);
         };
         let sighting = match mint.sight(&root) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("   [heal] root sighting failed: {e}");
-                return first;
+                return (first, first_ledger);
             }
         };
         // The fresh walk's session values join the jar: the recomputed chain's
@@ -217,33 +244,34 @@ impl RouteClient {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("   [heal] rebuild failed: {e}");
-                return first;
+                return (first, first_ledger);
             }
         };
         if !carry_inputs(&self.graph, &mut g) {
             eprintln!("   [heal] the fresh sighting has no place for the route's inputs; keeping the old chain");
-            return first;
+            return (first, first_ledger);
         }
         eprintln!("   [heal] route drifted; chain recomputed from a fresh root sighting ({} steps)", g.steps.len());
         self.graph = g;
         self.save_graph();
-        match self.run(inputs) {
-            ok @ Ok(_) => ok,
+        let (retried, retried_ledger) = self.run(inputs);
+        match retried {
+            Ok(v) => (Ok(v), retried_ledger),
             Err(e) => {
                 eprintln!("   [heal] retry: {e}");
-                first
+                (first, first_ledger.fold(retried_ledger))
             }
         }
     }
 
-    fn run(&mut self, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
+    fn run(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
         let graph = self.graph.clone();
         self.run_with(&graph, inputs)
     }
 
     /// One replay of the given graph: the fast path's single-step graph and
     /// the full chain share this.
-    fn run_with(&mut self, graph: &Graph, inputs: &HashMap<String, String>) -> Result<Value, ReplayError> {
+    fn run_with(&mut self, graph: &Graph, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
         // A step exists only to carry the session when everything downstream
         // takes from its response is a cookie: then the store serves those
         // values (fresh from the last mint) and the step never touches the
@@ -269,10 +297,16 @@ impl RouteClient {
                 session_steps.insert(step.exchange, serves);
             }
         }
-        let transport: Box<dyn Fetch> = if self.chrome {
-            Box::new(crate::http::ChromeFetch::new()?)
-        } else {
-            Box::new(HttpFetch::new()?)
+        let mut ledger = Ledger::of(graph);
+        let transport: Box<dyn Fetch> = match self.chrome {
+            true => match crate::http::ChromeFetch::new() {
+                Ok(t) => Box::new(t),
+                Err(e) => return (Err(e), ledger),
+            },
+            false => match HttpFetch::new() {
+                Ok(t) => Box::new(t),
+                Err(e) => return (Err(e), ledger),
+            },
         };
         let mut runner = Runner {
             transport,
@@ -293,26 +327,30 @@ impl RouteClient {
                 .collect(),
             secrets: self.secrets.clone(),
         };
-        let run = replay(graph, inputs, &mut runner);
+        let run = replay_ledgered(graph, inputs, &mut runner, &mut ledger);
         self.jar = runner.jar;
         self.browser = runner.browser;
         self.save_jar();
-        let run = run?;
+        let run = match run {
+            Ok(r) => r,
+            Err(e) => return (Err(e), ledger),
+        };
         let body = run.target.response_body.as_deref().unwrap_or_default();
         if let Some(v) = run.target.json_body() {
-            return Ok(v);
+            return (Ok(v), ledger);
         }
         // The route's target is the site's page (its results are rendered into the HTML): answer with the page read.
         if crate::page::is_html(body) {
-            return Ok(crate::page::read(body, &run.target.url));
+            return (Ok(crate::page::read(body, &run.target.url)), ledger);
         }
-        serde_json::from_str(body).map_err(|_| {
+        let answer = serde_json::from_str(body).map_err(|_| {
             eprintln!("   [debug] target body not JSON: {} bytes, head: {}", body.len(), self.mask(&body.chars().take(100).collect::<String>()));
             ReplayError::ShapeMismatch {
                 expected: Value::Null,
                 got: Value::String(body.chars().take(120).collect()),
             }
-        })
+        });
+        (answer, ledger)
     }
 }
 
@@ -366,7 +404,7 @@ impl Runner {
     fn with_session_cookies(&self, req: &Request) -> Request {
         let mut req = req.clone();
         let (Some(home), Some(to)) = (self.home.as_deref(), req.url.host_str()) else { return req };
-        if crate::walk::site_suffix(home) != crate::walk::site_suffix(to) || self.jar.is_empty() {
+        if !crate::identity::same_site(home, to) || self.jar.is_empty() {
             return req;
         }
         let at = req.headers.iter().position(|(k, _)| k.eq_ignore_ascii_case("cookie"));
@@ -631,8 +669,7 @@ mod tests {
         // The absent token is not sent, so the request still goes out: the
         // store decides what the session carries, never the replay.
         let sent = client.call(&HashMap::new());
-        assert!(
-            !matches!(sent, Err(ReplayError::MissingMinted(_))),
+        assert!(            !matches!(sent, Err(ReplayError::MissingMinted(_))),
             "a missing session value must not block the call: {sent:?}"
         );
 
@@ -656,6 +693,61 @@ mod tests {
 
     /// Target-first: a target whose fields are all minted answers without
     /// walking the chain; a target that derives from an earlier step falls
+    /// back to the full chain (its minted-only attempt fails fast). A write
+    /// target that may have been sent is never sent a second time by the chain.
+    #[test]
+    fn a_write_that_may_have_committed_is_not_retried() {
+        // A write route: the session POST answers with a cookie, then the order POST is the commit.
+        let session = Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/session".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("set-cookie".into(), "sid=abc; Path=/".into())],
+            response_body: Some(r#"{"ok":true}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let order = Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/orders".parse().unwrap(),
+            request_headers: vec![],
+            request_body: Some(r#"{"item":"lamp"}"#.into()),
+            status: 201,
+            response_headers: vec![],
+            response_body: Some(r#"{"id":"o1"}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let g = build(&[Trace { exchanges: vec![session, order], inputs: vec![] }], |e| e.url.path() == "/api/orders").unwrap();
+        assert!(chain_client_writes(&g), "the fixture route writes");
+        let mut ledger = Ledger::of(&g);
+        let commit = ledger.marks.last().expect("the route marks its commit").step;
+        ledger.sending(commit);
+        ledger.answered(commit, 502);
+        assert_eq!(ledger.retry(true), Retry::CheckFirst, "a committed write is not healed");
+        assert_eq!(ledger.effect(true), crate::ledger::Effect::MaybeCommitted);
+        // The target alone is the same commit: a target-first run that may have sent it ends the call.
+        let mut target_only = g.clone();
+        let target = target_only.steps.pop().unwrap();
+        target_only.steps = vec![target];
+        let mut client = RouteClient::new(g.clone());
+        let (answer, ledger) = client.call_with_ledger(&HashMap::new());
+        assert!(answer.is_err(), "shop.example does not resolve: {answer:?}");
+        assert!(ledger.possible_commit(), "the target POST may have reached the site");
+        assert_eq!(ledger.retry(true), Retry::CheckFirst);
+    }
+
+    /// Whether a graph writes, as the client reads it.
+    fn chain_client_writes(g: &Graph) -> bool {
+        route_writes(g)
+    }
+
+    /// Target-first: a target whose fields are all minted answers without
+    /// walking the chain; a target that derives from an earlier step falls
     /// back to the full chain (its minted-only attempt fails fast).
     #[test]
     fn target_first_wins_when_minted_and_falls_back_when_derived() {
@@ -670,7 +762,7 @@ mod tests {
         // The jar serves the minted token, so the request goes out — a
         // network error (shop.example does not resolve), not a missing-source
         // one: the fast path realized every field without the chain.
-        match client.run_with(&target_only, &HashMap::new()) {
+        match client.run_with(&target_only, &HashMap::new()).0 {
             Err(ReplayError::SourceMissing { .. }) => panic!("jar should have served the minted token"),
             Err(ReplayError::Unconfirmed { .. }) => panic!("no unconfirmed fields in this graph"),
             other => assert!(other.is_err(), "shop.example must not resolve: {other:?}"),
@@ -685,12 +777,12 @@ mod tests {
         let target = target_only_chain.steps.pop().unwrap();
         target_only_chain.steps = vec![target];
         assert!(
-            chain_client.run_with(&target_only_chain, &HashMap::new()).is_err(),
+            chain_client.run_with(&target_only_chain, &HashMap::new()).0.is_err(),
             "target-only must fail when the token derives from an earlier step"
         );
         // The full chain also gets past field realization (network error,
         // not a source error).
-        match chain_client.run_with(&cg, &HashMap::new()) {
+        match chain_client.run_with(&cg, &HashMap::new()).0 {
             Err(ReplayError::SourceMissing { .. }) => panic!("full chain must realize every field"),
             other => assert!(other.is_err(), "shop.example must not resolve: {other:?}"),
         }
