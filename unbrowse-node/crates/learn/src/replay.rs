@@ -206,6 +206,98 @@ pub fn replay_reseeded(
     }
 }
 
+/// What a re-sign-in needs from outside the replay: how to check the session, find a
+/// recipe and fill it. The replay module knows the protocol; the app supplies the
+/// browser, the vault and the store.
+pub trait AuthProvider {
+    /// The site the route targets, read from the graph's last step.
+    fn site(&self) -> Option<String>;
+
+    /// The session cookies the replay is running with.
+    fn session_cookies(&self) -> std::collections::BTreeMap<String, String>;
+
+    /// Attempts a re-sign-in for the site. On success, returns the new cookies; on any
+    /// failure the caller falls through to the original error.
+    fn re_sign_in(&mut self) -> Option<std::collections::BTreeMap<String, String>>;
+}
+
+/// Runs `graph` over `fetch`, and when the answers say the session has expired
+/// (401/403), attempts a re-sign-in through the [`AuthProvider`]:
+///
+/// 1. Check the signed-in marker — is the session actually gone?
+/// 2. If expired, ask the provider to re-sign-in (recipe + vault + browser).
+/// 3. Retry the original call with the new session.
+///
+/// Falls back to `replay_reseeded` when no auth provider is given or the re-sign-in
+/// doesn't succeed.
+pub fn replay_with_auth(
+    graph: &Graph,
+    inputs: &HashMap<String, String>,
+    fetch: &mut impl Fetch,
+    root: usize,
+    auth: Option<&mut dyn AuthProvider>,
+) -> Result<HttpReplay, ReplayError> {
+    match replay(graph, inputs, fetch) {
+        Ok(r) => Ok(r),
+        Err(e) if e.is_stale() => {
+            // Try the auth path first: if we have a provider and it can re-sign-in,
+            // refresh the session and retry before falling back to reseeding.
+            if let Some(provider) = auth {
+                if let Some(site) = provider.site() {
+                    // Check whether the session is actually expired using the marker.
+                    let marker_path = crate::auth::recipe_path(&site);
+                    if let Some(recipe) = crate::auth::SignInRecipe::load(&marker_path) {
+                        let session_cookies = provider.session_cookies();
+                        let expired = !crate::auth::check_signed_in(
+                            &recipe.signed_in,
+                            &session_cookies,
+                            &site,
+                        );
+                        if expired {
+                            eprintln!("   [auth] session expired for {site}, attempting re-sign-in");
+                            if let Some(_new_cookies) = provider.re_sign_in() {
+                                // The provider updated the jar; retry the replay.
+                                match replay(graph, inputs, fetch) {
+                                    Ok(r) => return Ok(r),
+                                    Err(retry_err) => {
+                                        eprintln!("   [auth] retry after re-sign-in failed: {retry_err}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fall back to the existing reseed path.
+            if root >= 1 && root <= graph.steps.len() {
+                let step = &graph.steps[root - 1];
+                let values = realize(graph, root, step, inputs, fetch, &HashMap::new())?;
+                let url = request_url(step, &values)?;
+                let mut headers: Vec<(String, String)> = Vec::new();
+                let mut cookies = Vec::new();
+                for (loc, value) in &values {
+                    match loc {
+                        Loc::Header(name) => headers.push((name.clone(), value.clone())),
+                        Loc::Cookie(name) => cookies.push(format!("{name}={value}")),
+                        _ => {}
+                    }
+                }
+                if !cookies.is_empty() {
+                    headers.push(("cookie".into(), cookies.join("; ")));
+                }
+                let body = request_body(root, step, &values)?;
+                let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+                fetch.reseed(&req)?;
+                replay(graph, inputs, fetch)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// A step the browser made from the page's script (it answered with data) goes out the way a script's call does:
 /// asking for JSON, as a CORS fetch, with the page's origin on anything but a GET. The transport's defaults describe a
 /// navigation, and an API that checks the request's shape refuses a navigation-shaped POST. Headers the route itself
