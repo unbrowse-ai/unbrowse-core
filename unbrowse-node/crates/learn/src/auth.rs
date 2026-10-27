@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::replay::{Fetch, Request};
+
 // ---------------------------------------------------------------------------
 // 1. Secret masking
 // ---------------------------------------------------------------------------
@@ -153,98 +155,293 @@ pub struct SignedInMarker {
     pub open_path: Option<String>,
 }
 
-/// Checks whether the session is still alive by making a plain HTTP request with the
-/// session's cookies and looking for the marker in the response.
-///
-/// Returns `true` when the marker is found: the session is alive. Returns `false` when
-/// the session is expired, the marker is absent, or the request fails.
-pub fn check_signed_in(
-    marker: &SignedInMarker,
-    cookies: &BTreeMap<String, String>,
-    site: &str,
-) -> bool {
-    // Build the check URL: the marker's open_path or url_path, on the site's origin.
-    let path = marker
-        .open_path
-        .as_deref()
-        .or(marker.url_path.as_deref())
-        .unwrap_or("/");
-    let url = format!("https://{site}{path}");
-    let Ok(url) = url::Url::parse(&url) else {
-        return false;
-    };
-
-    // Build the cookie header from the session's cookies.
-    let cookie_header: String = cookies
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-
-    // Make the request.
-    let client = match reqwest::blocking::Client::builder()
-        .user_agent(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-
-    let response = match client
-        .get(url.as_str())
-        .header("cookie", &cookie_header)
-        .send()
-    {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-
-    // A redirect to a sign-in page or a non-200 means the session is gone.
-    if !response.status().is_success() {
-        return false;
-    }
-
-    // If the marker has a url_path, check that the final URL's path matches it
-    // (the server didn't redirect us away to a sign-in page).
-    if let Some(expected_path) = &marker.url_path {
-        let final_url = response.url();
-        let final_path = final_url.path();
-        // The path must start with the expected path (trailing slashes and query
-        // parameters are allowed).
-        if !final_path.starts_with(expected_path.as_str()) {
-            return false;
-        }
-    }
-
-    // If there is no selector, a 200 at the right path is enough.
-    let Some(selector) = &marker.selector else {
-        return true;
-    };
-
-    // Check for the selector in the response body. A simple substring search on the
-    // CSS selector's text content (the element's inner text or an attribute value)
-    // would miss most cases. Instead, parse the HTML and look for the selector.
-    let body = match response.text() {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
-
-    css_selector_matches(&body, selector)
+/// What the checks of one marker saw. Four checks decide a marker, the way a host decides one: a page seen
+/// signed out must not show it, the signed-in page must show it now, it must still show when the page is
+/// loaded again, and another signed-in page must show it too when the check had one to try. A marker that
+/// fails any of them proves nothing about the session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkerCheck {
+    /// Whether a page fetched without the session's cookies shows the marker. `None` when no such page was
+    /// fetched, or the marker could not be read there.
+    pub signed_out: Option<bool>,
+    /// Whether the signed-in page shows it with the session's cookies.
+    pub signed_in_now: bool,
+    /// Whether it still shows when the page is loaded again.
+    pub fresh_load: bool,
+    /// Another signed-in page, when the check had one to try.
+    pub second_page: Option<bool>,
 }
 
-/// Whether an HTML document contains an element matching the CSS selector. Uses the
-/// `scraper` crate for a real CSS parse, falling back to a text search when the
-/// selector is too complex for the parser.
+/// Why a marker is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerRefusal {
+    /// A page seen signed out shows it too, so a signed-out page would pass for signed in.
+    MatchesSignedOutPage,
+    /// A marker with no selector that names the sign-in page itself: a signed-out run lands there too.
+    IsLoginPath,
+    /// The signed-in page does not show it with the session's cookies.
+    NotSignedInNow,
+    /// It showed on the first load and not on the next: it is not a property of the session.
+    LostOnFreshLoad,
+    /// Another signed-in page does not show it.
+    MissingOnSecondPage,
+}
+
+/// What a check says about a marker it still accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerWarning {
+    /// The selector's only distinguishing parts are class names a build tool or CSS-in-JS library made.
+    ReliesOnGeneratedClasses,
+    /// No signed-out page was fetched, so whether a signed-out page shows the marker is unknown.
+    SignedOutPageUnchecked,
+}
+
+/// The check's verdict on a marker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkerVerdict {
+    pub accepted: bool,
+    /// Every reason the check refuses it, in a fixed order; empty when accepted.
+    pub refusals: Vec<MarkerRefusal>,
+    pub warnings: Vec<MarkerWarning>,
+}
+
+/// A path alone, as a URL's pathname: `None` for text that is no URL at all. A trailing slash is not part of
+/// the path, and the root stays `/`.
+fn path_of(value: &str) -> Option<String> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let url = match raw.starts_with('/') {
+        true => url::Url::parse(&format!("https://login.invalid{raw}")).ok()?,
+        false => url::Url::parse(raw).ok()?,
+    };
+    let path = url.path().to_string();
+    Some(match path.len() > 1 {
+        true => path.trim_end_matches('/').to_string(),
+        false => path,
+    })
+}
+
+/// Whether two paths name the same page: the same segments in the same places, with any segment a caller says
+/// may differ (`any_segments`, counted from the first segment after the leading slash) having to be present
+/// rather than equal. A signed-out run lands on a page with the same shape as the recorded one, its own ids
+/// where the recorded page had theirs.
+fn path_matches(live: &str, recorded: &str, any_segments: &[usize]) -> bool {
+    let parts = |path: &str| -> Vec<String> {
+        match path.len() <= 1 {
+            true => vec![path.to_string()],
+            false => path.trim_end_matches('/').split('/').map(String::from).collect(),
+        }
+    };
+    let (here, there) = (parts(live), parts(recorded));
+    here.len() == there.len()
+        && there.iter().enumerate().all(|(at, part)| match any_segments.iter().any(|&a| a + 1 == at) {
+            true => !here[at].is_empty(),
+            false => &here[at] == part,
+        })
+}
+
+/// A class name a build tool or CSS-in-JS library made: a known prefix, or a last segment of five or more
+/// letters and digits carrying digits.
+fn generated_class(name: &str) -> bool {
+    let prefixed = ["css-", "sc-", "jsx-", "emotion-", "styled-"]
+        .iter()
+        .any(|p| name.strip_prefix(p).is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric())));
+    if prefixed || name.strip_prefix("jss").is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())) {
+        return true;
+    }
+    let last = name.split(['-', '_']).next_back().unwrap_or_default();
+    if last.len() < 5 || !last.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let digits = last.chars().filter(char::is_ascii_digit).count();
+    digits == last.len() || (digits >= 2 && digits < last.len())
+}
+
+/// The warning for a selector whose only distinguishing parts are generated class names: an attribute, an id,
+/// a pseudo-class or a text pseudo anchors a selector; class names alone do not.
+pub fn generated_class_warning(selector: &str) -> Option<MarkerWarning> {
+    let chars: Vec<char> = selector.chars().collect();
+    let (mut classes, mut anchored) = (Vec::new(), false);
+    let (mut at, mut in_brackets, mut quote) = (0, false, None);
+    while at < chars.len() {
+        let c = chars[at];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            at += 1;
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '[' => (in_brackets, anchored) = (true, true),
+            ']' => in_brackets = false,
+            '#' => anchored = true,
+            ':' => anchored = true,
+            '.' if !in_brackets => {
+                at += 1;
+                let start = at;
+                while at < chars.len() && (chars[at].is_alphanumeric() || chars[at] == '-' || chars[at] == '_') {
+                    at += 1;
+                }
+                classes.push(chars[start..at].iter().collect::<String>());
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    (!anchored && classes.iter().any(|c| generated_class(c))).then_some(MarkerWarning::ReliesOnGeneratedClasses)
+}
+
+/// The refusal for a marker with no selector that names the recorded sign-in page's own path: a signed-out run
+/// lands there too, so a 200 there proves nothing.
+fn login_path_refusal(marker: &SignedInMarker, login_path: Option<&str>) -> Option<MarkerRefusal> {
+    if marker.selector.is_some() {
+        return None;
+    }
+    let (login, path) = (path_of(login_path?)?, path_of(marker.url_path.as_deref()?)?);
+    path_matches(&path, &login, &[]).then_some(MarkerRefusal::IsLoginPath)
+}
+
+/// The check's verdict on a marker: every refusal its checks give, in a fixed order, and its warnings.
+pub fn verdict(marker: &SignedInMarker, check: &MarkerCheck, login_path: Option<&str>) -> MarkerVerdict {
+    let refusals: Vec<MarkerRefusal> = [
+        (check.signed_out == Some(true)).then_some(MarkerRefusal::MatchesSignedOutPage),
+        login_path_refusal(marker, login_path),
+        (!check.signed_in_now).then_some(MarkerRefusal::NotSignedInNow),
+        (!check.fresh_load).then_some(MarkerRefusal::LostOnFreshLoad),
+        (check.second_page == Some(false)).then_some(MarkerRefusal::MissingOnSecondPage),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let warnings: Vec<MarkerWarning> = [
+        marker.selector.as_deref().and_then(generated_class_warning),
+        (check.signed_out.is_none()).then_some(MarkerWarning::SignedOutPageUnchecked),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    MarkerVerdict { accepted: refusals.is_empty(), refusals, warnings }
+}
+
+/// The page a marker names, on the site: its own path, else the account page, else the site's root.
+fn marker_page(marker: &SignedInMarker, site: &str) -> Option<url::Url> {
+    let path = marker.url_path.as_deref().or(marker.open_path.as_deref()).unwrap_or("/");
+    url::Url::parse(&format!("https://{}{path}", site.trim_matches('/'))).ok()
+}
+
+/// Whether the page's answer shows the marker: it answered under 300, at the marker's own path when the marker
+/// names one and has no selector, and with an element the selector matches when it has one.
+fn shows(marker: &SignedInMarker, status: u16, body: &str) -> bool {
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    match &marker.selector {
+        Some(selector) => css_selector_matches(body, selector),
+        None => true,
+    }
+}
+
+/// Asks `fetch` for `page` with the session's cookies when `signed_in`, and says whether the answer shows the
+/// marker. Redirects are not followed: the check asks where a page lands, so a page that moves is seen moving
+/// rather than silently replaced by the sign-in page it moved to.
+fn ask(fetch: &mut impl Fetch, page: &url::Url, cookie: &str, marker: &SignedInMarker, signed_in: bool) -> bool {
+    let req = Request {
+        method: "GET".into(),
+        url: page.clone(),
+        exchange: usize::MAX,
+        headers: match signed_in && !cookie.is_empty() {
+            true => vec![("cookie".into(), cookie.to_string())],
+            false => Vec::new(),
+        },
+        body: None,
+    };
+    match fetch.fetch_unredirected(&req) {
+        Ok(ex) => shows(marker, ex.status, ex.response_body.as_deref().unwrap_or_default()),
+        Err(_) => false,
+    }
+}
+
+/// Runs the checks on a marker, over the transport the call itself uses, so the check sees what the call sees.
+/// Every request is a read: the check writes nothing to the site.
+pub fn check_marker(marker: &SignedInMarker, cookies: &BTreeMap<String, String>, site: &str, fetch: &mut impl Fetch) -> MarkerCheck {
+    let Some(page) = marker_page(marker, site) else {
+        return MarkerCheck::default();
+    };
+    let cookie = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+    // The signed-out page is the same page without the session's cookies: a marker a signed-out page shows proves
+    // nothing, and a site that shows it to everyone fails here rather than passing every call.
+    let signed_out = match page.scheme() == "https" {
+        true => Some(ask(fetch, &page, &cookie, marker, false)),
+        false => None,
+    };
+    let signed_in_now = ask(fetch, &page, &cookie, marker, true);
+    let fresh_load = ask(fetch, &page, &cookie, marker, true);
+    // Another signed-in page, when the marker names one that is not the page just checked.
+    let second_page = marker
+        .open_path
+        .as_deref()
+        .and_then(|p| url::Url::parse(&format!("https://{}{p}", site.trim_matches('/'))).ok())
+        .filter(|second| second.path() != page.path())
+        .map(|second| ask(fetch, &second, &cookie, marker, true));
+    MarkerCheck { signed_out, signed_in_now, fresh_load, second_page }
+}
+
+/// Whether the session is still alive: the four checks, run over `fetch`, with any refusal failing the marker.
+pub fn check_signed_in(marker: &SignedInMarker, cookies: &BTreeMap<String, String>, site: &str, login_path: Option<&str>, fetch: &mut impl Fetch) -> MarkerVerdict {
+    let check = check_marker(marker, cookies, site, fetch);
+    verdict(marker, &check, login_path)
+}
+
+/// Whether an HTML document contains a visible element matching the CSS selector. Uses the `scraper` crate for a
+/// real CSS parse, falling back to a text search when the selector is too complex for the parser.
 fn css_selector_matches(html: &str, selector: &str) -> bool {
     let document = scraper::Html::parse_document(html);
     match scraper::Selector::parse(selector) {
-        Ok(sel) => document.select(&sel).next().is_some(),
-        // If the selector can't be parsed (Playwright-specific pseudo-classes, for
-        // instance), fall back to checking whether the selector's text appears in the
-        // document as a simple heuristic.
+        Ok(sel) => document.select(&sel).any(|el| visible(&el)),
+        // If the selector can't be parsed (Playwright-specific pseudo-classes, for instance), fall back to
+        // checking whether the selector's text appears in the document.
         Err(_) => html.contains(selector),
     }
+}
+
+/// Whether an element could be seen, as far as a document read without layout can tell. An element counts as
+/// hidden under a `hidden` attribute, an inline `display: none` or `visibility: hidden`, a hidden input, or
+/// inside an element a page never renders. An element a stylesheet hides counts as visible: the check refuses a
+/// good marker rather than pass a bad one.
+fn visible(el: &scraper::ElementRef<'_>) -> bool {
+    if el.value().attr("hidden").is_some() {
+        return false;
+    }
+    if let Some(style) = el.value().attr("style") {
+        let style = style.to_ascii_lowercase().replace(' ', "");
+        if style.contains("display:none") || style.contains("visibility:hidden") {
+            return false;
+        }
+    }
+    if el.value().name() == "input" && el.value().attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")) {
+        return false;
+    }
+    let mut at = el.parent();
+    while let Some(node) = at {
+        if let Some(parent) = scraper::ElementRef::wrap(node) {
+            let name = parent.value().name();
+            if matches!(name, "head" | "template" | "script" | "style" | "noscript") {
+                return false;
+            }
+            if parent.value().attr("hidden").is_some() {
+                return false;
+            }
+        }
+        at = node.parent();
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -388,6 +585,120 @@ pub fn looks_like_otp(attrs: &HashMap<String, String>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// 3a. The submission guard
+// ---------------------------------------------------------------------------
+
+/// The script that reads where a sign-in step's controls would send what is typed into them, before anything is
+/// typed. It is given the step's selectors and answers with the page's origin and each control's destinations.
+pub const SIGN_IN_GUARD_JS: &str = include_str!("sign_in_guard.js");
+
+/// Where one of a sign-in step's controls would send what is typed into it, as the page reports it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ControlTarget {
+    pub selector: String,
+    /// Whether the page still holds an element the selector matches.
+    pub found: bool,
+    #[serde(default)]
+    pub actions: Vec<Destination>,
+}
+
+/// One place a submission could go: a form's action and method, or a link's own address.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Destination {
+    /// `form` or `link`.
+    pub kind: String,
+    /// `get`, `post`, or `link`.
+    pub method: String,
+    pub action: String,
+}
+
+/// What the page said about a sign-in step's controls.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SignInTargets {
+    pub origin: String,
+    pub targets: Vec<ControlTarget>,
+}
+
+/// Why a sign-in is refused before anything is typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefusedSignIn {
+    /// The page no longer holds a control the recipe fills.
+    ControlMissing(String),
+    /// A control would send what is typed into it to another site: a lookalike form, or a page that has been
+    /// changed since the sign-in was recorded.
+    LeavesTheSite { selector: String, action: String },
+    /// A control submits by GET, which puts a credential in an address, a history and a referrer.
+    SendsTheSecretInTheAddress { selector: String, action: String },
+}
+
+/// Whether an action is a script that sends nothing: navigating to it puts no entry in an address and runs
+/// nothing, so the page's own code does whatever submitting the form does.
+fn sends_nothing(action: &str) -> bool {
+    let text: String = action.chars().filter(|c| !c.is_whitespace()).collect();
+    let head = text.get(.."javascript:".len()).unwrap_or_default();
+    if !head.eq_ignore_ascii_case("javascript:") {
+        return false;
+    }
+    let body = text["javascript:".len()..].trim_end_matches(';');
+    matches!(body.to_ascii_lowercase().as_str(), "" | "void(0)" | "void(0,0)" | "returnfalse")
+}
+
+/// Whether `action` stays on the sign-in's own site. An empty action is the page itself, and a script that sends
+/// nothing is the page's own code, so both stay. Any other address must be on the site the sign-in page is on,
+/// or an origin the caller names (a site that deliberately signs in through another origin it has configured).
+fn stays_on_site(action: &str, site: &str, exempt: &[String]) -> bool {
+    let action = action.trim();
+    if action.is_empty() || sends_nothing(action) {
+        return true;
+    }
+    let Ok(url) = url::Url::parse(action) else {
+        // An address that does not parse is not one this can vouch for.
+        return false;
+    };
+    if exempt.iter().any(|e| url.as_str().starts_with(e.as_str())) {
+        return true;
+    }
+    url.host_str().is_some_and(|h| crate::identity::same_site(h, site))
+}
+
+/// Refuses a sign-in whose controls would send what is typed into them off the site, or by GET, before anything
+/// is typed: the difference between a recipe that types a password into its own site's form and one that types
+/// it into a lookalike's.
+pub fn guard_sign_in(targets: &SignInTargets, site: &str, exempt: &[String]) -> Result<(), RefusedSignIn> {
+    for target in &targets.targets {
+        if !target.found {
+            return Err(RefusedSignIn::ControlMissing(target.selector.clone()));
+        }
+        for destination in &target.actions {
+            if destination.method.eq_ignore_ascii_case("get") && !sends_nothing(&destination.action) {
+                return Err(RefusedSignIn::SendsTheSecretInTheAddress {
+                    selector: target.selector.clone(),
+                    action: destination.action.clone(),
+                });
+            }
+            if !stays_on_site(&destination.action, site, exempt) {
+                return Err(RefusedSignIn::LeavesTheSite { selector: target.selector.clone(), action: destination.action.clone() });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The guard script with the step's selectors in it.
+pub fn sign_in_guard_script(selectors: &[String]) -> String {
+    let list = serde_json::to_string(selectors).unwrap_or_else(|_| "[]".into());
+    SIGN_IN_GUARD_JS.replace("%SELECTORS%", &list)
+}
+
+/// Reads the page's report from the browser's answer to [`SIGN_IN_GUARD_JS`]: the script's own value, when the
+/// answer is the script's result alone or wrapped in it.
+pub fn read_sign_in_targets(answer: &str) -> Option<SignInTargets> {
+    let value: serde_json::Value = serde_json::from_str(answer.trim()).ok()?;
+    let reported = value.get("result").unwrap_or(&value);
+    serde_json::from_value(reported.clone()).ok()
+}
+
+// ---------------------------------------------------------------------------
 // 4. Re-sign-in from a recipe
 // ---------------------------------------------------------------------------
 
@@ -407,6 +718,9 @@ pub enum ReSignIn {
     /// The re-sign-in was attempted but the site rejected it (the rejection marker
     /// appeared, or the signed-in marker did not appear after submitting).
     Rejected,
+    /// The sign-in's own page would send what is typed into it off the site, or by GET, so it was refused
+    /// before anything was typed.
+    Refused(RefusedSignIn),
     /// The browser could not complete the sign-in (a launch failure, a timeout, a page
     /// that doesn't match the recipe).
     BrowserError(String),
@@ -462,6 +776,26 @@ pub fn re_sign_in(
             return ReSignIn::BrowserError(format!("open {}: {e}", step.page));
         }
         std::thread::sleep(std::time::Duration::from_secs(3));
+
+        // Where the page would send what is typed, read before anything is typed: a form that now posts to
+        // another site, or a submission that would put a credential in an address, is refused here, so nothing
+        // is typed into it at all.
+        let selectors: Vec<String> = step.fields.iter().map(|f| f.selector.clone()).chain(step.submit.clone()).collect();
+        let site = url::Url::parse(&step.page).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| site.to_string());
+        match ab(&["eval", &sign_in_guard_script(&selectors)]) {
+            Ok(answer) => match read_sign_in_targets(&answer) {
+                Some(targets) => {
+                    if let Err(refused) = guard_sign_in(&targets, &site, &[]) {
+                        eprintln!("   [auth] sign-in refused before typing: {refused:?}");
+                        return ReSignIn::Refused(refused);
+                    }
+                }
+                // The page answered with something the guard could not read: the guard did not run, so a
+                // submission it would have refused may still fire.
+                None => return ReSignIn::BrowserError(format!("the sign-in guard's answer didn't read: {answer:.200}")),
+            },
+            Err(e) => return ReSignIn::BrowserError(format!("the sign-in guard couldn't run: {e}")),
+        }
 
         // Fill each field.
         for field in &step.fields {
@@ -686,6 +1020,178 @@ fn classify_field(field_name: &Option<String>, selector: &str) -> FieldKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- Signed-in marker ---
+
+    /// The server a marker check talks to, by path: what each page answers.
+    struct Pages(Vec<(String, u16, String)>);
+
+    impl Fetch for Pages {
+        fn fetch(&mut self, req: &Request) -> Result<crate::trace::Exchange, crate::replay::ReplayError> {
+            let path = req.url.path().to_string();
+            let (status, body) = match self.0.iter().find(|(p, _, _)| *p == path) {
+                Some((_, s, b)) => (*s, b.clone()),
+                None => (404, String::new()),
+            };
+            Ok(crate::trace::Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: req.headers.clone(),
+                request_body: None,
+                status,
+                response_headers: Vec::new(),
+                response_body: Some(body),
+                response_mime: "text/html".into(),
+                resource_type: Some("Document".into()),
+                main_frame: Some(true),
+            })
+        }
+    }
+
+    /// The rule that makes a marker worth anything: a marker a page shows without the session is not a marker,
+    /// and a session judged by one is not judged at all.
+    #[test]
+    fn a_marker_a_signed_out_page_shows_is_refused() {
+        let marker = SignedInMarker { selector: Some("#account-menu".into()), url_path: Some("/account".into()), open_path: None };
+        // The page shows the menu with and without the session: a signed-out visitor would pass for signed in.
+        let mut pages = Pages(vec![("/account".into(), 200, r#"<div id="account-menu">Account</div>"#.into())]);
+        let cookies = BTreeMap::from([("sid".to_string(), "abc".to_string())]);
+        let verdict = check_signed_in(&marker, &cookies, "shop.example", Some("/login"), &mut pages);
+        assert!(!verdict.accepted);
+        assert_eq!(verdict.refusals, [MarkerRefusal::MatchesSignedOutPage]);
+        // A page that shows it only to the session is a marker.
+        let mut signed_in_only = SignedInOnly;
+        let verdict = check_signed_in(&marker, &cookies, "shop.example", Some("/login"), &mut signed_in_only);
+        assert!(verdict.accepted, "{verdict:?}");
+        assert!(verdict.warnings.is_empty(), "{verdict:?}");
+    }
+
+    /// A page that shows the marker only when the request carries the session: the smallest honest server.
+    struct SignedInOnly;
+
+    impl Fetch for SignedInOnly {
+        fn fetch(&mut self, req: &Request) -> Result<crate::trace::Exchange, crate::replay::ReplayError> {
+            let sent = req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("sid="));
+            let (status, body) = match (req.url.path(), sent) {
+                ("/account", true) => (200, r#"<div id="account-menu">Account</div>"#.to_string()),
+                ("/account", false) => (200, r#"<form action="/login">Sign in</form>"#.to_string()),
+                _ => (404, String::new()),
+            };
+            Ok(crate::trace::Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: req.headers.clone(),
+                request_body: None,
+                status,
+                response_headers: Vec::new(),
+                response_body: Some(body),
+                response_mime: "text/html".into(),
+                resource_type: Some("Document".into()),
+                main_frame: Some(true),
+            })
+        }
+    }
+
+    /// A marker that shows once and not again is not a property of the session, so the check refuses it.
+    #[test]
+    fn a_marker_lost_on_a_fresh_load_is_refused() {
+        let marker = SignedInMarker { selector: Some("#account-menu".into()), url_path: None, open_path: None };
+        let check = MarkerCheck { signed_out: Some(false), signed_in_now: true, fresh_load: false, second_page: None };
+        let judged = verdict(&marker, &check, None);
+        assert_eq!(judged.refusals, [MarkerRefusal::LostOnFreshLoad]);
+        // A path-only marker that names the sign-in page proves nothing: a signed-out run lands there too.
+        let path_only = SignedInMarker { selector: None, url_path: Some("/login".into()), open_path: None };
+        let check = MarkerCheck { signed_out: Some(false), signed_in_now: true, fresh_load: true, second_page: None };
+        let judged = verdict(&path_only, &check, Some("https://shop.example/login"));
+        assert_eq!(judged.refusals, [MarkerRefusal::IsLoginPath]);
+        // A second signed-in page that does not show it refuses the marker too.
+        let check = MarkerCheck { signed_out: Some(false), signed_in_now: true, fresh_load: true, second_page: Some(false) };
+        assert_eq!(verdict(&marker, &check, None).refusals, [MarkerRefusal::MissingOnSecondPage]);
+        // No signed-out page fetched: accepted, with the warning that says so.
+        let check = MarkerCheck { signed_out: None, signed_in_now: true, fresh_load: true, second_page: None };
+        let judged = verdict(&marker, &check, None);
+        assert!(judged.accepted);
+        assert_eq!(judged.warnings, [MarkerWarning::SignedOutPageUnchecked]);
+    }
+
+    /// A selector that only a generated class distinguishes breaks at the next build, and the check says so.
+    #[test]
+    fn a_selector_of_generated_classes_only_is_warned_about() {
+        assert_eq!(generated_class_warning("div.css-1x2y3z"), Some(MarkerWarning::ReliesOnGeneratedClasses));
+        assert_eq!(generated_class_warning(".sc-bdVaJa"), Some(MarkerWarning::ReliesOnGeneratedClasses));
+        assert_eq!(generated_class_warning("div[data-testid='menu'] .css-1x2y3z"), None, "an attribute anchors it");
+        assert_eq!(generated_class_warning("#account-menu"), None);
+        assert_eq!(generated_class_warning(".account-menu"), None, "a hand-written class is not generated");
+    }
+
+    /// A hidden element does not count as showing, and neither does one in the head.
+    #[test]
+    fn a_marker_hidden_on_the_page_does_not_show() {
+        assert!(!css_selector_matches(r#"<div id="menu" hidden>Account</div>"#, "#menu"));
+        assert!(!css_selector_matches(r#"<div id="menu" style="display: none">Account</div>"#, "#menu"));
+        assert!(!css_selector_matches(r#"<div hidden><span id="menu">Account</span></div>"#, "#menu"));
+        assert!(css_selector_matches(r#"<div id="menu">Account</div>"#, "#menu"));
+    }
+
+    // --- Submission guard ---
+
+    fn targets(origin: &str, actions: &[(&str, &str, &str)]) -> SignInTargets {
+        SignInTargets {
+            origin: origin.into(),
+            targets: actions
+                .iter()
+                .map(|(selector, method, action)| ControlTarget {
+                    selector: (*selector).into(),
+                    found: true,
+                    actions: vec![Destination { kind: "form".into(), method: (*method).into(), action: (*action).into() }],
+                })
+                .collect(),
+        }
+    }
+
+    /// The guard that makes a recipe safe to replay: a sign-in that posts to another site is refused before a
+    /// password is typed into it.
+    #[test]
+    fn a_sign_in_posting_to_another_site_is_refused_before_typing() {
+        let page = targets(
+            "https://shop.example",
+            &[
+                ("input#email", "post", "https://shop.example/session"),
+                ("input#password", "post", "https://shop-example.login.example/collect"),
+            ],
+        );
+        assert_eq!(
+            guard_sign_in(&page, "shop.example", &[]),
+            Err(RefusedSignIn::LeavesTheSite { selector: "input#password".into(), action: "https://shop-example.login.example/collect".into() })
+        );
+        // A lookalike on a hosting suffix is another site, not a subdomain of this one.
+        let lookalike = targets("https://shop.example", &[("input#password", "post", "https://shop.example.evil.github.io/x")]);
+        assert!(guard_sign_in(&lookalike, "shop.example", &[]).is_err());
+        // The same site's own form passes, and so does one posted to an origin the site configured.
+        let own = targets("https://shop.example", &[("input#password", "post", "https://shop.example/session")]);
+        assert_eq!(guard_sign_in(&own, "shop.example", &[]), Ok(()));
+        let configured = targets("https://shop.example", &[("input#password", "post", "https://signin.example-identity.test/flow")]);
+        assert_eq!(guard_sign_in(&configured, "shop.example", &["https://signin.example-identity.test".into()]), Ok(()));
+    }
+
+    /// A submission by GET puts the password in an address, a history and a referrer, so it is refused; a
+    /// script that does nothing sends nothing and is the page's own code.
+    #[test]
+    fn a_sign_in_submitted_by_get_is_refused() {
+        let get = targets("https://shop.example", &[("input#password", "get", "https://shop.example/session")]);
+        assert_eq!(
+            guard_sign_in(&get, "shop.example", &[]),
+            Err(RefusedSignIn::SendsTheSecretInTheAddress { selector: "input#password".into(), action: "https://shop.example/session".into() })
+        );
+        let script = targets("https://shop.example", &[("button#go", "get", "javascript:void(0)")]);
+        assert_eq!(guard_sign_in(&script, "shop.example", &[]), Ok(()));
+        // A control the page no longer holds is refused too: the recipe would type into nothing.
+        let gone = SignInTargets {
+            origin: "https://shop.example".into(),
+            targets: vec![ControlTarget { selector: "input#password".into(), found: false, actions: Vec::new() }],
+        };
+        assert_eq!(guard_sign_in(&gone, "shop.example", &[]), Err(RefusedSignIn::ControlMissing("input#password".into())));
+    }
 
     // --- Secret masking ---
 

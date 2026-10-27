@@ -33,9 +33,15 @@ patch adds ours with static payloads.
 
 Status: **working**. The callbacks take the table's four-argument form
 (`const SSL_HANDSHAKE*, CBB* out, CBB* out_compressible,
-ssl_client_hello_type_t`) and every slot is non-null, exactly as the fork's
-own `record_size_limit` entry does it — a null parse or serialise slot faults
-at runtime, which is what the first attempt did.
+ssl_client_hello_type_t`). Every slot is non-null: BoringSSL calls each
+extension's `parse_serverhello` with a null buffer for whatever the server left
+out, so a null handler is a call through a null pointer. The first version of
+this patch left them null and crashed the process inside
+`ssl_parse_serverhello_tlsext` on the first TLS 1.3 handshake — every
+browserless call, and the node with it. The two entries now borrow the fork's
+own `ignore_parse_clienthello` / `dont_add_serverhello`, and take an echoed
+extension rather than rejecting it, since neither carries anything a client
+acts on.
 
 `scripts/apply-tls-patch.sh` vendors btls-sys, drops the patch in and points
 the workspace at it (idempotent; the vendored tree stays out of git).
