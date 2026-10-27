@@ -144,7 +144,10 @@ pub struct MintOptions {
     /// Where the passive log goes; None: no capture.
     pub capture_dir: Option<std::path::PathBuf>,
     /// A persistent profile dir: it accumulates the site's cookies and
-    /// reputation, so later walks open easier.
+    /// reputation, so later walks open easier. A site can also refuse what the
+    /// profile remembers (a clearance it has since revoked, a history it holds
+    /// against the browser), so a walk that does not land here is tried once
+    /// more in a browser that remembers nothing.
     pub profile: Option<String>,
     /// Show the browser (front doors challenge headless far more readily).
     pub headed: bool,
@@ -586,7 +589,20 @@ async fn walk_tab(
                 // headless walk earned carry over through the profile.
                 drop(c);
                 let mut retry = opts.clone();
-                retry.headed = true;
+                if opts.profile.is_some() {
+                    // The browser remembers the site, and the site refused it.
+                    // What it remembers may be the refusal: a clearance it has
+                    // since revoked, a history it holds against this browser.
+                    // A browser that remembers nothing is the honest retry, and
+                    // it costs no window; one that keeps a past the site has
+                    // already judged is not made better by asking a person to
+                    // look at it.
+                    retry.profile = None;
+                } else {
+                    // Headless hit a door with no memory to blame: escalate so
+                    // a person can pass it.
+                    retry.headed = true;
+                }
                 return Box::pin(mint(retry)).await;
             }
         } else {
