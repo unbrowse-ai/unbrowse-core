@@ -105,12 +105,12 @@ fn anvil_bin() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".foundry/bin/anvil")
 }
 
-fn owner_signer(keys: &(dyn KeyStore + Sync)) -> Result<PrivateKeySigner, String> {
+pub(crate) fn owner_signer(keys: &(dyn KeyStore + Sync)) -> Result<PrivateKeySigner, String> {
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     PrivateKeySigner::from_slice(&*root.secret()).map_err(|e| e.to_string())
 }
 
-fn agent_signer(keys: &(dyn KeyStore + Sync), index: u32) -> Result<PrivateKeySigner, String> {
+pub(crate) fn agent_signer(keys: &(dyn KeyStore + Sync), index: u32) -> Result<PrivateKeySigner, String> {
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     PrivateKeySigner::from_slice(&*root.agent(index).secret()).map_err(|e| e.to_string())
 }
@@ -726,6 +726,76 @@ pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
         .collect();
     out.sort_by(|a, b| b.lines.cmp(&a.lines).then(b.earned.total_cmp(&a.earned)));
     Ok(out)
+}
+
+// ---- network route discovery (Phase 3) ----
+
+/// The owner's on-chain address.
+pub fn owner_address(keys: &(dyn KeyStore + Sync)) -> Result<Address, String> {
+    Ok(owner_signer(keys)?.address())
+}
+
+/// An entry on the chain with its event-time metadata and current state.
+pub struct ListedEntry {
+    pub entry_id: FixedBytes<32>,
+    pub contributor: Address,
+    pub domain: String,
+    pub description: String,
+    pub fee: f64,
+    pub live: bool,
+}
+
+/// All entries on the chain, from their listing events enriched with each entry's current state.
+pub async fn listed_entries(chain: &Chain) -> Result<Vec<ListedEntry>, String> {
+    use alloy::rpc::types::Filter;
+    use alloy::sol_types::SolEvent;
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+
+    let logs = p
+        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::EntryListed::SIGNATURE_HASH).from_block(d.block))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Keep the latest event per entry (a re-listing replaces the old one).
+    let mut by_id: std::collections::HashMap<FixedBytes<32>, (Address, String, String)> = Default::default();
+    for l in logs {
+        let Ok(ev) = LeanSettlement::EntryListed::decode_log(&l.inner) else { continue };
+        by_id.insert(ev.entryId, (ev.contributor, ev.domain.clone(), ev.description.clone()));
+    }
+
+    let mut out = Vec::new();
+    for (id, (contributor, domain, description)) in by_id {
+        let e = s.entry(id).call().await.map_err(|e| e.to_string())?;
+        if e.contributor == Address::ZERO {
+            continue;
+        }
+        out.push(ListedEntry { entry_id: id, contributor, domain, description, fee: to_f(e.fee), live: e.live });
+    }
+    Ok(out)
+}
+
+/// Reads an entry by its raw hash (for network calls where the caller knows the entry id, not the route id).
+pub async fn entry_by_hash(chain: &Chain, id: FixedBytes<32>) -> Result<Option<(Address, EntryView)>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let e = LeanSettlement::new(d.settlement, &p).entry(id).call().await.map_err(|e| e.to_string())?;
+    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: to_f(e.fee) })))
+}
+
+/// Checks that `agent` is authorized by `payer` on the chain and hasn't been revoked.
+pub async fn check_agent(chain: &Chain, payer: Address, agent: Address) -> Result<(), String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let a = LeanSettlement::new(d.settlement, &p).agentOf(payer, agent).call().await.map_err(|e| format!("checking agent: {e}"))?;
+    if a.capPerEpoch == U256::ZERO {
+        return Err("the agent isn't authorized by the payer".into());
+    }
+    if a.revoked {
+        return Err("the agent has been revoked".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
