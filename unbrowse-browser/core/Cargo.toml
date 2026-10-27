@@ -20,6 +20,7 @@ socket2 = "0.5"
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls-pemfile = "2"
+thiserror = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

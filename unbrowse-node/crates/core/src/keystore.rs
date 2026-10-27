@@ -55,6 +55,55 @@ fn unavailable(e: keyring::Error) -> KeystoreError {
     KeystoreError::Unavailable(e.to_string())
 }
 
+/// A file only its owner can read (mode 0600), for a dev build's test identity on a local devnet. A rebuilt dev
+/// binary is a new program to the Keychain, which asks for the login password again on every rebuild; a file
+/// doesn't. Release builds keep the Keychain. The first read moves an existing Keychain item into the file, so the
+/// identity, and every agent token derived from it, stays the same.
+pub struct FileStore {
+    path: std::path::PathBuf,
+    migrate_from: Option<KeychainStore>,
+}
+
+impl FileStore {
+    pub fn new(path: std::path::PathBuf, migrate_from: Option<KeychainStore>) -> Self {
+        Self { path, migrate_from }
+    }
+}
+
+impl KeyStore for FileStore {
+    fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                let text = Zeroizing::new(text);
+                hex::decode(text.trim()).map(|b| Some(Zeroizing::new(b))).map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", self.path.display())))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(old) = &self.migrate_from else { return Ok(None) };
+                let found = old.get()?;
+                if let Some(secret) = &found {
+                    self.set(secret)?;
+                }
+                Ok(found)
+            }
+            Err(e) => Err(KeystoreError::Unavailable(format!("{}: {e}", self.path.display()))),
+        }
+    }
+
+    fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let err = |e: std::io::Error| KeystoreError::Unavailable(format!("{}: {e}", self.path.display()));
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(err)?;
+        }
+        let tmp = self.path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(err)?;
+        f.write_all(Zeroizing::new(hex::encode(secret)).as_bytes()).map_err(err)?;
+        std::fs::rename(&tmp, &self.path).map_err(err)
+    }
+}
+
 /// In-memory store for tests.
 #[derive(Default)]
 pub struct MemoryStore {
@@ -69,5 +118,22 @@ impl KeyStore for MemoryStore {
     fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
         *self.secret.lock().unwrap() = Some(Zeroizing::new(secret.to_vec()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_store_keeps_its_secret_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("unbrowse-filestore-{}", std::process::id()));
+        let store = FileStore::new(dir.join("root.key"), None);
+        assert!(store.get().unwrap().is_none());
+        store.set(&[1, 2, 3]).unwrap();
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), &[1, 2, 3]);
+        assert_eq!(std::fs::metadata(dir.join("root.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

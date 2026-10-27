@@ -21,6 +21,9 @@ pub struct Exchange {
     pub response_mime: String,
     /// The HAR `_resourceType` (e.g. `Document`, `XHR`, `Stylesheet`), when recorded.
     pub resource_type: Option<String>,
+    /// Whether the walk's main frame made the request, rather than a frame inside it (a challenge widget, an ad,
+    /// a consent banner). `None` when the log predates frames.
+    pub main_frame: Option<bool>,
 }
 
 impl Exchange {
@@ -96,16 +99,18 @@ impl Exchange {
 /// blob is the page's data; a learned route's response is that JSON, not the
 /// surrounding HTML.
 pub fn embedded_json(body: &str) -> Option<String> {
-    const OPEN: &str = r#"<script type="application/json">"#;
     let mut best: Option<String> = None;
     let mut from = 0;
-    while let Some(start) = body[from..].find(OPEN) {
-        let content_start = from + start + OPEN.len();
+    while let Some(start) = body[from..].find("<script") {
+        let tag_start = from + start;
+        let Some(tag_len) = body[tag_start..].find('>') else { break };
+        let attrs = body[tag_start..tag_start + tag_len].to_ascii_lowercase();
+        let content_start = tag_start + tag_len + 1;
         let Some(rel_end) = body[content_start..].find("</script>") else { break };
+        // A state blob's tag says it holds JSON, whatever else it carries (`id="__NEXT_DATA__"` before or after).
+        let json = attrs.contains(r#"type="application/json""#) || attrs.contains("type='application/json'");
         let candidate = &body[content_start..content_start + rel_end];
-        if serde_json::from_str::<serde_json::Value>(candidate).is_ok()
-            && best.as_deref().is_none_or(|b| candidate.len() > b.len())
-        {
+        if json && serde_json::from_str::<serde_json::Value>(candidate).is_ok() && best.as_deref().is_none_or(|b| candidate.len() > b.len()) {
             best = Some(candidate.to_string());
         }
         from = content_start + rel_end;
@@ -115,6 +120,91 @@ pub fn embedded_json(body: &str) -> Option<String> {
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+/// Whether `text` (an address, a body, a frame) sends `value`, read the way a server reads it: each layer of
+/// escaping undone in turn (`%20` or `+` for a space, `\"` or `é` inside a JSON string) until nothing changes,
+/// so a value nested at any depth (a form string inside JSON inside a query) is still seen. Case is ignored.
+pub fn carries_text(text: &str, value: &str) -> bool {
+    let value = value.to_lowercase();
+    !value.trim().is_empty() && readings(text).iter().any(|r| r.contains(&value))
+}
+
+/// Whether `text` holds `value` whole, read the same way as [`carries_text`]: not as part of a longer word or number
+/// (`1234` isn't said back by `12345`), so a short value doesn't turn up in a big answer by chance.
+pub fn carries_whole(text: &str, value: &str) -> bool {
+    let value = value.to_lowercase();
+    if value.trim().is_empty() {
+        return false;
+    }
+    readings(text).iter().any(|r| {
+        r.match_indices(value.as_str()).any(|(at, _)| {
+            let before = r[..at].chars().next_back();
+            let after = r[at + value.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+    })
+}
+
+/// Every layer of a text, from as sent to fully unescaped, in lower case.
+fn readings(text: &str) -> Vec<String> {
+    let mut out = vec![text.to_lowercase()];
+    let mut cur = text.to_string();
+    // Each pass undoes one layer; the depth is bounded so a text that keeps changing can't loop.
+    for _ in 0..8 {
+        let unquoted = percent_encoding::percent_decode_str(&cur.replace('+', " ")).decode_utf8_lossy().into_owned();
+        let next = unescape_json(&unquoted);
+        if next == cur {
+            break;
+        }
+        out.push(unquoted.to_lowercase());
+        out.push(next.to_lowercase());
+        cur = next;
+    }
+    out
+}
+
+/// A text with JSON's string escapes undone wherever they sit; anything that isn't one is left as it was.
+fn unescape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let hex4 = |chars: &mut std::iter::Peekable<std::str::Chars>| -> Option<u32> {
+        let code: String = (0..4).filter_map(|_| chars.next_if(|c| c.is_ascii_hexdigit())).collect();
+        (code.len() == 4).then(|| u32::from_str_radix(&code, 16).ok()).flatten()
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => match hex4(&mut chars) {
+                Some(hi @ 0xD800..=0xDBFF) => {
+                    let lo = (chars.next_if_eq(&'\\').is_some() && chars.next_if_eq(&'u').is_some()).then(|| hex4(&mut chars)).flatten();
+                    match lo {
+                        Some(lo @ 0xDC00..=0xDFFF) => out.extend(char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))),
+                        _ => out.push('\u{FFFD}'),
+                    }
+                }
+                Some(code) => out.push(char::from_u32(code).unwrap_or('\u{FFFD}')),
+                None => out.push_str("\\u"),
+            },
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Something the agent typed during the flow. Secrets, such as passwords, are never published;
@@ -143,27 +233,65 @@ pub struct Trace {
 }
 
 impl Exchange {
-    /// Whether this exchange belongs to the site's front door rather than its
-    /// API surface: a queue provider's pages, Cloudflare's challenge platform
-    /// and its probes. The browser passes these once at mint time; a call must
-    /// never replay them, so the learner drops them before building a route.
-    /// Their cookies then classify as `Minted`, which the jar supplies.
-    pub fn is_browser_world(&self) -> bool {
-        let host = self.url.host_str().unwrap_or_default();
-        let path = self.url.path();
-        host.starts_with("queue.")
-            || host.contains("challenges.cloudflare.com")
-            || host.contains("challenge-platform")
-            || path.contains("/cdn-cgi/")
+    /// Whether this may be a page the main frame was served, rather than a call or a frame's own document.
+    /// Without frames recorded, every document may be.
+    pub fn is_main_document(&self) -> bool {
+        self.main_frame != Some(false) && self.resource_type.as_deref() == Some("Document")
+    }
+
+    /// Whether the site answered with a refusal a door gives while it decides.
+    pub fn is_refused(&self) -> bool {
+        REFUSED.contains(&self.status)
     }
 }
 
+/// The statuses a door answers a page with while it decides: forbidden, too many requests, unavailable.
+pub const REFUSED: [u16; 3] = [403, 429, 503];
+
 impl Trace {
-    /// The trace without its front-door exchanges: what a route may contain.
+    /// The site's front door, read from the walk itself: from the first page the main frame was refused (or
+    /// served by another site, as a waiting room is) to the page of the site's own that it was finally let
+    /// through to. Everything in between is the door: the challenge, its scripts and probes, the vendor's
+    /// frames. The browser passed it at mint time; a route never replays it, and its cookies come from the jar.
+    pub fn door(&self, site: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut inside = false;
+        for (i, e) in self.exchanges.iter().enumerate() {
+            if e.is_main_document() {
+                let own = e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site));
+                // Another site's document is a waiting room only when it is known to be the main frame's: in a log
+                // without frames it may be an ad's or a widget's frame.
+                if own || e.main_frame == Some(true) {
+                    inside = !own || e.is_refused();
+                }
+            }
+            if inside {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// The hosts the walk's door was made of: the gates it passed on the way to the site.
+    pub fn gates(&self, site: &str) -> Vec<String> {
+        let mut hosts: Vec<String> = self
+            .door(site)
+            .into_iter()
+            .map(|i| &self.exchanges[i].url)
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .filter_map(|u| u.host_str().map(String::from))
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    }
+
+    /// The trace without its front door: what a route may contain.
     /// Indices shift, so this runs before anything else looks at exchanges.
-    pub fn without_browser_world(&self) -> Trace {
+    pub fn without_door(&self, site: &str) -> Trace {
+        let door = self.door(site);
         Trace {
-            exchanges: self.exchanges.iter().filter(|e| !e.is_browser_world()).cloned().collect(),
+            exchanges: self.exchanges.iter().enumerate().filter(|(i, _)| !door.contains(i)).map(|(_, e)| e.clone()).collect(),
             inputs: self.inputs.clone(),
         }
     }
@@ -192,6 +320,7 @@ impl HarEntry {
             response_body: self.response.content.text.filter(|_| self.response.content.encoding.is_none()),
             response_mime: self.response.content.mime_type.unwrap_or_default(),
             resource_type: self.resource_type,
+            main_frame: self.main_frame,
         })
     }
 }
@@ -215,6 +344,9 @@ pub(crate) struct HarEntry {
     /// Chrome's `_resourceType`; `None` when the HAR omits it.
     #[serde(rename = "_resourceType", default)]
     resource_type: Option<String>,
+    /// Whether the main frame made it; logs without frames say nothing.
+    #[serde(rename = "_mainFrame", default)]
+    main_frame: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -253,4 +385,34 @@ struct HarContent {
 struct HarHeader {
     name: String,
     value: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{carries_text, carries_whole};
+
+    #[test]
+    fn a_value_is_seen_through_every_layer_it_was_escaped_in() {
+        // A search API's body: the query, form-encoded, inside a JSON string (the walk of hn.algolia.com).
+        let body = r#"{"requests":[{"indexName":"Item","params":"query=sqlite%20vector%20search&hitsPerPage=20"}]}"#;
+        assert!(carries_text(body, "sqlite vector search"));
+        // The same JSON again, percent-encoded into an address (a GraphQL GET).
+        let url = "https://api.example/graphql?variables=%7B%22q%22%3A%22caf%5Cu00e9%20%5C%22latte%5C%22%22%7D";
+        assert!(carries_text(url, "café \"latte\""));
+        // A chat frame with the message JSON-escaped, and a form post with `+` for a space.
+        assert!(carries_text(r#"MESG{"message":"line one\nline \"two\""}"#, "line one\nline \"two\""));
+        assert!(carries_text("q=blue+chair&page=1", "Blue Chair"));
+        // A literal plus survives: it was sent as `%2B`.
+        assert!(carries_text("q=c%2B%2B+jobs", "c++ jobs"));
+        assert!(!carries_text(body, "postgres"));
+        assert!(!carries_text(body, "  "));
+    }
+
+    #[test]
+    fn a_value_said_back_whole_is_not_part_of_a_longer_one() {
+        assert!(carries_whole(r#"{"ok":true,"code":"1234"}"#, "1234"));
+        assert!(!carries_whole(r#"{"ok":true,"expires":12345}"#, "1234"));
+        assert!(carries_whole("q=blue+chair&page=1", "blue chair"));
+        assert!(!carries_whole("q=blue+chairs", "blue chair"));
+    }
 }

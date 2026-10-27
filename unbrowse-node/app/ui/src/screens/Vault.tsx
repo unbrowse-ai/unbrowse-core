@@ -1,0 +1,183 @@
+import { useState } from "react";
+import { Button } from "@/components/quartz/ui/button";
+import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
+import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
+import type { Login, Session } from "../core";
+import { call } from "../core";
+import { useAction, useLive } from "../node";
+import { Dialog } from "../parts/Dialog";
+import { Field } from "../parts/Input";
+import { ago, count, date } from "../lib/money";
+
+export function Vault() {
+  const sessions = useLive<Session[]>("sessions");
+  const logins = useLive<Login[]>("vault_list");
+  const act = useAction();
+  const [leaving, setLeaving] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [shown, setShown] = useState<{ key: string; value: string } | null>(null);
+  const [removing, setRemoving] = useState<Login | null>(null);
+
+  async function reveal(l: Login) {
+    const key = `${l.site}|${l.account}`;
+    if (shown?.key === key) return setShown(null);
+    const value = await act.run<string>("reveal", "vault_reveal", { site: l.site, account: l.account });
+    if (value) setShown({ key, value });
+  }
+
+  return (
+    <>
+      <PageHeader size="sm">
+        <PageHeaderRow>
+          <PageHeaderContent>
+            <PageHeaderTitle className="max-sm:type-heading">Vault</PageHeaderTitle>
+            <PageHeaderDescription>Agents get a reference to a login, never its value. Sessions stay on this node; passwords stay in your Keychain or are derived and never stored.</PageHeaderDescription>
+          </PageHeaderContent>
+          <PageHeaderActions>
+            <Button onClick={() => setAdding(true)}>Add login</Button>
+          </PageHeaderActions>
+        </PageHeaderRow>
+      </PageHeader>
+
+      <Table title="Logins" count={count(logins.data?.length ?? 0)}>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-[30%]">Site</TableHead>
+            <TableHead>Account</TableHead>
+            <TableHead>Kind</TableHead>
+            <TableHead>Password</TableHead>
+            <TableHead className="text-end"><span className="sr-only">Actions</span></TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {(logins.data ?? []).length === 0 ? (
+            <TableRow><TableCell colSpan={5} className="type-body text-text-2">No logins yet. A derived password is made for each site from your vault key and is never stored anywhere.</TableCell></TableRow>
+          ) : (
+            (logins.data ?? []).map((l) => {
+              const key = `${l.site}|${l.account}`;
+              return (
+                <TableRow key={key}>
+                  <TableCell className="type-label text-text-1">{l.site}</TableCell>
+                  <TableCell className="type-label text-text-2">{l.account}</TableCell>
+                  <TableCell className="type-label text-text-2">{l.kind === "derived" ? `Derived, version ${l.counter + 1}` : "Stored in Keychain"}</TableCell>
+                  <TableCell>{shown?.key === key ? <code className="type-code-sm text-text-1 select-all">{shown.value}</code> : <span className="type-label text-text-3">Hidden</span>}</TableCell>
+                  <TableCell className="text-end">
+                    <div className="flex justify-end gap-1.5">
+                      <Button size="xs" variant="secondary" onClick={() => reveal(l)}>{shown?.key === key ? "Hide" : "Show"}</Button>
+                      {l.kind === "derived" && <Button size="xs" variant="ghost" onClick={async () => { await act.run("rotate", "vault_rotate", { site: l.site, account: l.account }); setShown(null); logins.reload(); }}>Rotate</Button>}
+                      <Button size="xs" variant="ghost" onClick={() => setRemoving(l)}>Remove</Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })
+          )}
+        </TableBody>
+      </Table>
+
+      <Table title="Live sessions on this node" count={count(sessions.data?.length ?? 0)} status={sessions.error ? "fail" : undefined}>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-[40%]">Site</TableHead>
+            <TableHead className="text-end">Cookies</TableHead>
+            <TableHead className="text-end">Last refreshed</TableHead>
+            <TableHead className="text-end"><span className="sr-only">Action</span></TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {(sessions.data ?? []).length === 0 ? (
+            <TableRow><TableCell colSpan={4} className="type-body text-text-2">No live sessions. The first call to a site walks it once and keeps the session here.</TableCell></TableRow>
+          ) : (
+            (sessions.data ?? []).map((s) => (
+              <TableRow key={s.host}>
+                <TableCell className="type-label text-text-1">{s.host}</TableCell>
+                <TableCell className="text-end data">{count(s.cookies)}</TableCell>
+                <TableCell className="text-end data">{ago(s.updated)}</TableCell>
+                <TableCell className="text-end">
+                  <Button size="xs" variant="secondary" onClick={() => setLeaving(s.host)}>Sign out of {s.host}</Button>
+                </TableCell>
+              </TableRow>
+            ))
+          )}
+        </TableBody>
+      </Table>
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+
+      {adding && <AddLogin onClose={() => { setAdding(false); logins.reload(); }} />}
+      <Dialog
+        open={leaving != null}
+        onOpenChange={(o) => !o && setLeaving(null)}
+        title={`Sign out of ${leaving}?`}
+        description="The node drops this site's session. The next call your agents make walks the site in the browser once to sign in again."
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setLeaving(null)}>Keep session</Button>
+            <Button variant="destructive" pending={act.busy === "forget"} onClick={async () => { await act.run("forget", "forget_session", { host: leaving }); setLeaving(null); sessions.reload(); }}>
+              Sign out of {leaving}
+            </Button>
+          </>
+        }
+      />
+      <Dialog
+        open={removing != null}
+        onOpenChange={(o) => !o && setRemoving(null)}
+        title={`Remove ${removing?.account} on ${removing?.site}?`}
+        description={removing?.kind === "stored" ? "The stored password is deleted from your Keychain." : "Nothing is stored for a derived password; it can be made again by adding the login back."}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
+            <Button variant="destructive" pending={act.busy === "remove"} onClick={async () => { await act.run("remove", "vault_remove", { site: removing!.site, account: removing!.account }); setRemoving(null); logins.reload(); }}>
+              Remove login
+            </Button>
+          </>
+        }
+      />
+    </>
+  );
+}
+
+function AddLogin({ onClose }: { onClose: () => void }) {
+  const [site, setSite] = useState("");
+  const [account, setAccount] = useState("");
+  const [kind, setKind] = useState<"derived" | "stored">("derived");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function add() {
+    setBusy(true);
+    setError(null);
+    try {
+      await call("vault_add", { site, account, kind, password: kind === "stored" ? password : null });
+      onClose();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title="Add a login"
+      description={kind === "derived" ? "For a new or reset account: the password is made from your vault key, the site and a counter. Nothing is stored." : "For an account you already have: the password goes into your Keychain."}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button pending={busy} onClick={add} disabled={!site.trim() || !account.trim() || (kind === "stored" && !password)}>Add login</Button>
+        </>
+      }
+    >
+      <SegmentedControl aria-label="Kind of login" value={kind} onValueChange={(v) => setKind(v as "derived" | "stored")}>
+        <SegmentedControlItem value="derived">Derived password</SegmentedControlItem>
+        <SegmentedControlItem value="stored">Stored password</SegmentedControlItem>
+      </SegmentedControl>
+      <Field label="Site" placeholder="github.com" value={site} onChange={(e) => setSite(e.target.value)} />
+      <Field label="Account" placeholder="lewis@unbrowse.ai" value={account} onChange={(e) => setAccount(e.target.value)} />
+      {kind === "stored" && <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />}
+      {error && <p className="type-body text-fail-text">{error}</p>}
+      <p className="type-body-sm text-text-2">Added {date(Date.now() / 1000)}. Agents see only a reference to it.</p>
+    </Dialog>
+  );
+}

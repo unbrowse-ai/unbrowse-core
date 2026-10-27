@@ -16,3 +16,6 @@ captures/
 .env.*
 !.env.example
 *.log
+
+# design working files
+.taste-skill/

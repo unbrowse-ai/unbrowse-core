@@ -1,0 +1,112 @@
+//! `unb`: the node from a shell, for agents and scripts. It talks to the node app's local API with an agent's token
+//! (`UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN`, both from the setup the app shows when it makes the key).
+//!
+//!   unb search [words]                      routes this node knows
+//!   unb learn <url> <goal words...>         have the node's browser learn the call that answers the goal
+//!   unb call <route id> [name=value ...] [--pays-usd 12.50]
+//!   unb whoami
+//!   unb connect [agent index]               register this node with Claude Code as agent `index` (default 0)
+
+use std::process::ExitCode;
+
+use serde_json::{json, Value};
+use unbrowse_core::{FileStore, KeyStore, KeychainStore, RootKey};
+
+const KEYCHAIN_SERVICE: &str = if cfg!(debug_assertions) { "network.unbrowse.node.dev" } else { "network.unbrowse.node" };
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let base = std::env::var("UNBROWSE_NODE").unwrap_or_else(|_| "http://127.0.0.1:7788".into());
+    if args.first().map(String::as_str) == Some("connect") {
+        return connect(&base, args.get(1).and_then(|i| i.parse().ok()).unwrap_or(0));
+    }
+    let Ok(token) = std::env::var("UNBROWSE_AGENT_TOKEN") else {
+        eprintln!("set UNBROWSE_AGENT_TOKEN: make an agent key in the Unbrowse app (Wallet, New agent key)");
+        return ExitCode::from(2);
+    };
+    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
+    let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(&token).send();
+    let post = |path: &str, body: Value| http.post(format!("{base}{path}")).bearer_auth(&token).json(&body).send();
+
+    let res = match args.first().map(String::as_str) {
+        Some("whoami") => get("/v1/whoami"),
+        Some("search") => {
+            let q = args[1..].join(" ");
+            http.get(format!("{base}/v1/routes")).query(&[("q", q)]).bearer_auth(&token).send()
+        }
+        Some("learn") if args.len() >= 3 => post("/v1/learn", json!({ "url": args[1], "goal": args[2..].join(" ") })),
+        Some("call") if args.len() >= 2 => {
+            let mut inputs = serde_json::Map::new();
+            let mut pays_usd = None;
+            let mut rest = args[2..].iter();
+            while let Some(a) = rest.next() {
+                if a == "--pays-usd" {
+                    pays_usd = rest.next().and_then(|v| v.parse::<f64>().ok());
+                } else if let Some((k, v)) = a.split_once('=') {
+                    inputs.insert(k.to_string(), json!(v));
+                }
+            }
+            post(&format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "pays_usd": pays_usd }))
+        }
+        _ => {
+            eprintln!("usage: unb search [words] | unb learn <url> <goal> | unb call <id> [name=value ...] [--pays-usd N] | unb whoami");
+            return ExitCode::from(2);
+        }
+    };
+    match res.and_then(|r| r.json::<Value>()) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            if v.get("error").is_some() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+        }
+        Err(e) => {
+            eprintln!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Derive agent `index`'s token from the root key in the Keychain and hand it straight to `claude mcp add`, so the
+/// token never passes through a terminal, a clipboard or a chat. The agent must already exist and be live on the node.
+fn connect(base: &str, index: u32) -> ExitCode {
+    // The node's root key, where the node keeps it: the Keychain, or a dev build's 0600 file (see the node's root_store).
+    let store = |k: KeychainStore| -> Box<dyn KeyStore> {
+        if cfg!(debug_assertions) {
+            let home = std::env::var("HOME").unwrap_or_default();
+            Box::new(FileStore::new(std::path::Path::new(&home).join(".unbrowse/devnet/root.key"), Some(k)))
+        } else {
+            Box::new(k)
+        }
+    };
+    let root = match KeychainStore::new(KEYCHAIN_SERVICE, "root-key").map_err(|e| e.to_string()).and_then(|k| RootKey::load(store(k).as_ref()).map_err(|e| e.to_string())) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("couldn't read this node's root key from the Keychain ({e}). Open the Unbrowse app once first.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let token = root.agent(index).api_token();
+    let http = reqwest::blocking::Client::new();
+    match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
+        Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("name").and_then(Value::as_str).unwrap_or("unnamed")),
+        Ok(_) => {
+            eprintln!("agent {index} isn't live on the node. Make a key in the Unbrowse app (Wallet, New agent key), then run this again.");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?");
+            return ExitCode::FAILURE;
+        }
+    }
+    let status = std::process::Command::new("claude")
+        .args(["mcp", "add", "--scope", "user", "--transport", "http", "unbrowse", &format!("{base}/mcp"), "--header"])
+        .arg(format!("Authorization: Bearer {token}"))
+        .status();
+    match status {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("couldn't run claude: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

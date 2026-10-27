@@ -1,0 +1,770 @@
+//! The node's door for agents, on this machine only (127.0.0.1). An agent authenticates with the token from its
+//! setup string and does everything itself: finds a route by what it wants, has the node learn one when none fits
+//! (the node's browser walks the page and picks the call that answers the goal), and calls it. Logins are offered
+//! as references, never values. The owner's window only watches, approves and handles the money.
+//!
+//! The same three verbs, two ways:
+//!
+//!   HTTP   GET  /v1/routes?q=hn+search
+//!          POST /v1/learn                {"url": "https://hn.algolia.com/?q=rust", "goal": "search HN stories"}
+//!          POST /v1/browse               {"do": ["open", "https://example.com"]}, then {"do": ["click", "@e3"]}
+//!          POST /v1/learn                {"browsed": true, "goal": "send a message"}: learn from that browsing
+//!          POST /v1/routes/{id}/call     {"inputs": {"q": "tauri"}, "pays_usd": 12.5?}
+//!          GET  /v1/whoami, GET /v1/logins
+//!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_search, unbrowse_learn, unbrowse_call,
+//!          unbrowse_browse
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::agents::{self, Agent, Pending};
+use crate::{chain, learn, network, run, store, vault, Node};
+
+type Reply = (StatusCode, Json<Value>);
+type Fail = (StatusCode, String);
+
+fn refuse(status: StatusCode, msg: &str) -> Reply {
+    (status, Json(json!({ "error": msg })))
+}
+
+fn reply(r: Result<Value, Fail>) -> Reply {
+    match r {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err((s, m)) => refuse(s, &m),
+    }
+}
+
+fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or((StatusCode::UNAUTHORIZED, "send your agent token as a Bearer token".into()))?;
+    if !node.unlocked() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY.into()));
+    }
+    agents::by_token(node.keys.as_ref(), token).ok_or((StatusCode::UNAUTHORIZED, "unknown, revoked or expired agent key".into()))
+}
+
+fn route_json(r: &store::Route) -> Value {
+    json!({ "id": r.id, "site": r.site, "what": r.what, "method": r.method, "path": r.path, "write": r.write,
+            "listed": r.listing.as_ref().is_some_and(|l| l.live), "yours": r.yours,
+            "inputs": r.inputs.iter().map(|i| json!({ "name": i.name, "default": i.default, "secret": i.secret })).collect::<Vec<_>>() })
+}
+
+/// What the node tells whoever watches it: the window, over `GET /owner/events`. Nobody listening costs nothing.
+#[derive(Clone)]
+pub struct Events(tokio::sync::broadcast::Sender<(String, Value)>);
+
+impl Default for Events {
+    fn default() -> Self {
+        Events(tokio::sync::broadcast::channel(256).0)
+    }
+}
+
+impl Events {
+    pub fn emit<T: serde::Serialize>(&self, event: &str, payload: T) {
+        let _ = self.0.send((event.to_string(), serde_json::to_value(payload).unwrap_or(Value::Null)));
+    }
+
+    /// The same, also written to the log in a dev build, so a run can be checked headless.
+    pub fn tell<T: serde::Serialize>(&self, event: &str, payload: &T) {
+        if crate::DEV {
+            eprintln!("{event} {}", serde_json::to_string(payload).unwrap_or_default());
+        }
+        self.emit(event, payload);
+    }
+}
+
+// ---- the three verbs ----
+
+async fn do_search(node: &Node, query: &str) -> Value {
+    let local: Vec<Value> = learn::search(query).iter().map(route_json).collect();
+    if !local.is_empty() || query.trim().is_empty() {
+        return json!({ "routes": local });
+    }
+    // No local results and a non-empty query: try the network.
+    if !node.unlocked() {
+        return json!({ "routes": local });
+    }
+    match network::search_network(&node.chain, node.keys.as_ref(), query).await {
+        Ok(remote) if !remote.is_empty() => {
+            let all: Vec<Value> = remote.iter().map(network_route_json).collect();
+            json!({ "routes": all })
+        }
+        _ => json!({ "routes": local }),
+    }
+}
+
+fn network_route_json(r: &network::NetworkRoute) -> Value {
+    json!({ "id": r.entry_id, "site": r.domain, "what": r.description,
+            "contributor": r.contributor, "fee": r.fee, "remote": true })
+}
+
+/// Whether a route id is a hex entry id from the chain rather than a local route name.
+fn is_network_entry(id: &str) -> bool {
+    let s = id.strip_prefix("0x").unwrap_or(id);
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// One command in the node's browser, for an agent that has to act on a page by hand. The node learns from it
+/// mechanically, off the agent's path (`learn::learn_auto`): a call that sent what was typed as soon as it lands,
+/// and a page that was only read when the agent leaves it. Closing the browser ends the flow first, while the
+/// browser still holds the session the route will run with.
+async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String) -> Result<Value, Fail> {
+    let who = a.name.clone();
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let verb = args.first().cloned().unwrap_or_default();
+    let closes = verb == "close";
+    let leaves = matches!(verb.as_str(), "open" | "goto" | "navigate");
+    // A command that acts on the page can send something: the reply waits for what it set off and for the learn, so
+    // a route it made is named in this very reply and the agent can call it from the next step.
+    let acts = matches!(verb.as_str(), "click" | "dblclick" | "press" | "fill" | "type" | "select" | "check" | "uncheck" | "upload");
+    let learning = store::load_settings().map_while_browsing;
+    let eye = {
+        let events = node.events.clone();
+        move |e: learn::Eye| match &e {
+            learn::Eye::Frame(note) => events.emit("frame", note),
+            _ => events.tell("eye", &e),
+        }
+    };
+    let (who2, eye2, goal2, verb2) = (who.clone(), eye.clone(), goal.clone(), verb.clone());
+    let opened_for = goal.trim().to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        let goal = goal2;
+        let named = Some(site.as_str()).filter(|s| !s.is_empty());
+        let on = crate::browse::site(&args, named)?;
+        // A goal names the flow it was given in. One given with a page to open is that page's: the flow being left
+        // keeps its own, and is learned under it below.
+        if !goal.trim().is_empty() && !leaves {
+            crate::browse::set_goal(&on, &goal);
+        }
+        if learning && closes {
+            if let Some(r) = learn::learn_auto(&on, Some(started), &who2, &eye2) {
+                crate::browse::note_learned(&on, &r.id);
+            }
+        }
+        if closes {
+            crate::browse::set_goal(&on, "");
+        }
+        let done = crate::browse::act(&args, named, &who2);
+        if learning && acts && done.is_ok() {
+            // The browser logs a finished request only once it has settled (most of a second, and the next event
+            // after): a click that may send what was typed waits long enough to see it, a fill less.
+            let sends = !matches!(verb2.as_str(), "fill" | "type") && crate::browse::typed_on(&on);
+            let quiet = std::time::Duration::from_millis(if sends { 2000 } else { 1000 });
+            crate::browse::settle(&on, quiet, std::time::Duration::from_secs(6));
+            if let Some(r) = learn::learn_now(&on, &who2, &eye2) {
+                crate::browse::note_learned(&on, &r.id);
+            }
+        }
+        done.map(|text| (on, text))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = node.events.emit("activity", ());
+    // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
+    // learns from what the browser did either way.
+    let on = match &out {
+        Ok((on, _)) => Some(on.clone()),
+        Err(_) => crate::browse::last_site(),
+    };
+    if let (true, Some(on)) = (leaves && !learning, &on) {
+        crate::browse::set_goal(on, &goal);
+    }
+    if let (true, false, Some(on)) = (learning, closes, on) {
+        let n = node.clone();
+        tokio::task::spawn_blocking(move || {
+            if leaves {
+                if let Some(r) = learn::learn_auto(&on, Some(started), &who, &eye) {
+                    crate::browse::note_learned(&on, &r.id);
+                }
+                crate::browse::set_goal(&on, &goal);
+            }
+            // What the command set off lands in the log once it settles. A command that acts on the page was learned
+            // from before its reply; this catches what landed later still.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if let Some(r) = learn::learn_auto(&on, None, &who, &eye) {
+                crate::browse::note_learned(&on, &r.id);
+            }
+            n.events.emit("activity", ());
+        });
+    }
+    let (on, output) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let mut reply = json!({ "site": on, "output": output });
+    // What this browsing has learned so far, and a route that already does what the page was opened for: from here the
+    // agent calls the route, no more clicking through that flow.
+    let routes = store::load_routes();
+    let brief = |r: &store::Route| json!({ "route_id": r.id, "what": r.what, "inputs": r.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), "write": r.write });
+    let learned: Vec<Value> = crate::browse::learned(&on).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
+    let site = unbrowse_learn::identity::site_of(&on);
+    let for_goal = Some(opened_for.as_str())
+        .filter(|g| leaves && !g.is_empty())
+        .and_then(|g| routes.iter().find(|r| unbrowse_learn::identity::site_of(&r.site) == site && r.what.trim().eq_ignore_ascii_case(g)));
+    if !learned.is_empty() {
+        reply["learned"] = json!(learned);
+    }
+    if let Some(r) = for_goal {
+        reply["route_for_goal"] = brief(r);
+    }
+    if !learned.is_empty() || for_goal.is_some() {
+        reply["note"] = json!("A route does this now: call it with unbrowse_call (route_id, inputs) instead of clicking through the flow again. Ask first when write is true.");
+    }
+    if closes {
+        crate::browse::forget_learned(&on);
+    }
+    Ok(reply)
+}
+
+async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String, browsed: bool) -> Result<Value, Fail> {
+    if store::load_settings().paused {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+    }
+    if !store::load_settings().map_while_browsing {
+        return Err((StatusCode::FORBIDDEN, "the owner has turned learning off".into()));
+    }
+    if goal.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "say what you want from the page in goal".into()));
+    }
+    if !browsed && url.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "give the url of a page that shows it, or browsed: true to learn from your browsing".into()));
+    }
+    let n = node.clone();
+    let who = a.name.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let events = n.events.clone();
+        // Pictures are their own small event (the window fetches the bytes); the rest is the eye's.
+        let eye = move |e: learn::Eye| match &e {
+            learn::Eye::Frame(note) => events.emit("frame", note),
+            _ => events.tell("eye", &e),
+        };
+        let r = if browsed {
+            let site = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(String::from)).or_else(crate::browse::last_site);
+            match site {
+                Some(site) => learn::learn_browsed(&site, &goal, &who, &eye),
+                None => Err("browse a site with unbrowse_browse first".into()),
+            }
+        } else {
+            learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye).map(|(r, by)| (r, by, Vec::new()))
+        };
+        if let Ok((route, _, _)) = &r {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who,
+                site: route.site.clone(),
+                what: format!("Asked the node to learn {}", route.what),
+                kind: "learn".into(),
+                result: "done".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: None,
+            });
+        }
+        r
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = node.events.emit("activity", ());
+    let (route, by, notes) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    Ok(json!({ "route": route_json(&route), "picked_by": by, "notes": notes, "next": format!("call it: POST /v1/routes/{}/call", route.id) }))
+}
+
+async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, pays_usd: Option<f64>, pays: bool) -> Result<Value, Fail> {
+    if store::load_settings().paused {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+    }
+    let route = match store::load_route(&id) {
+        Some(r) => r,
+        None if is_network_entry(&id) => {
+            if !pays && pays_usd.is_none() {
+                return Err((StatusCode::PAYMENT_REQUIRED, "network routes cost UNB; pass pays: true to acknowledge".into()));
+            }
+            return do_remote_call(node, a, &id, inputs).await;
+        }
+        None => return Err((StatusCode::NOT_FOUND, "no such route; search or learn one".into())),
+    };
+    let pays = pays || pays_usd.is_some();
+    if agents::needs_approval(a, pays_usd, pays) {
+        let pending = Pending {
+            id: format!("{}-{}", a.index, store::now()),
+            agent: a.name.clone(),
+            site: route.site.clone(),
+            what: route.what.clone(),
+            amount_usd: pays_usd,
+            threshold_usd: a.approval_usd,
+            asked_at: store::now(),
+            expires_at: 0,
+        };
+        let _ = node.events.emit("approval", &pending);
+        if !node.approvals.ask(pending).await {
+            return Err((StatusCode::FORBIDDEN, "the owner declined, or didn't answer within five minutes".into()));
+        }
+    }
+    // A listed entry is a paid detail fetch (FR-6): its fee goes on the agent's running voucher, within the key's
+    // cap, and only if the call passes. An unlisted route is the owner's own and costs nothing.
+    let entry = chain::entry(&node.chain, &id).await.ok().flatten().filter(|e| e.live);
+    let (mut spent, mut cap) = (0.0, 0.0);
+    if entry.is_some() {
+        match chain::agent_spend(&node.chain, node.keys.as_ref(), a.index).await {
+            Ok((s, c)) if c > 0.0 => (spent, cap) = (s, c),
+            _ => return Err((StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into())),
+        }
+    }
+    let who = a.name.clone();
+    let route_id = id.clone();
+    let started = run::CallEvent::start(&route, &a.name, Some(a.index));
+    node.events.tell("call", &started);
+    let frames = heal_frames(node, &id);
+    let r = tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, &who, Some(frames)))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            node.events.tell("call", &started.failed());
+            return Err(e);
+        }
+    };
+    let mut paid = None;
+    if let Some(e) = &entry {
+        let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
+        let line = chain::add_receipt(a.index, epoch, &route_id, e.fee, r.ok, spent, cap).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+        paid = Some(line.amount);
+    }
+    node.events.tell("call", &started.end(&r, paid));
+    let _ = node.events.emit("activity", ());
+    Ok(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry }))
+}
+
+/// Where a call's heal (the site's page walked again, if the site has drifted) shows its pictures: walk `heal-…`.
+pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast::FrameSink {
+    let events = node.events.clone();
+    let walk = format!("heal-{}-{}", route.chars().take(8).collect::<String>(), store::now());
+    node.walks.1.follow(&walk, move |note| events.emit("frame", note))
+}
+
+/// Calls a route on a remote node when no local route matches the entry id.
+async fn do_remote_call(node: &Arc<Node>, a: &Agent, entry_id: &str, inputs: HashMap<String, String>) -> Result<Value, Fail> {
+    let id: alloy::primitives::FixedBytes<32> = entry_id.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad entry id".into()))?;
+    let (contributor, ev) = chain::entry_by_hash(&node.chain, id)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?
+        .ok_or((StatusCode::NOT_FOUND, "entry not on chain".into()))?;
+    if !ev.live {
+        return Err((StatusCode::NOT_FOUND, "entry has been delisted".into()));
+    }
+    let contributor_hex = format!("{contributor:#x}");
+
+    // Check spending allowance.
+    let (spent, cap) = chain::agent_spend(&node.chain, node.keys.as_ref(), a.index)
+        .await
+        .map_err(|_| (StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into()))?;
+    if cap <= 0.0 {
+        return Err((StatusCode::PAYMENT_REQUIRED, "this agent key has no spending cap".into()));
+    }
+    if spent + ev.fee > cap + 1e-9 {
+        return Err((StatusCode::PAYMENT_REQUIRED, format!("this would pass the key's cap of {cap} UNB for today")));
+    }
+
+    let result = network::call_remote(&node.chain, node.keys.as_ref(), a.index, entry_id, &contributor_hex, inputs)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // Log receipt on the calling side.
+    let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
+    let _ = chain::add_receipt(a.index, epoch, &format!("remote:{entry_id}"), ev.fee, ok, spent, cap);
+
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: contributor_hex,
+        what: format!("Called a remote route (entry {:.8}...)", entry_id.trim_start_matches("0x")),
+        kind: "remote-call".into(),
+        result: if ok { "passed" } else { "failed" }.into(),
+        ms: result.get("ms").and_then(|v| v.as_u64()),
+        unb: Some(ev.fee),
+        tx: None,
+        note: None,
+    });
+    let _ = node.events.emit("activity", ());
+
+    Ok(json!({
+        "ok": ok,
+        "ms": result.get("ms"),
+        "data": result.get("data"),
+        "error": result.get("error"),
+        "paid_unb": ev.fee,
+        "remote": true,
+        // The serving node ran the call on the site, so only it knows what the call did there: pass its word on.
+        "possible_commit": result.get("possible_commit"),
+        "retry": result.get("retry"),
+    }))
+}
+
+// ---- serving remote calls from other nodes ----
+
+#[derive(Deserialize)]
+struct RemoteCallBody {
+    #[serde(default)]
+    inputs: HashMap<String, String>,
+    voucher: network::Voucher,
+}
+
+async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Path<String>, Json(body): Json<RemoteCallBody>) -> Reply {
+    let entry_id = if entry_id_hex.starts_with("0x") { entry_id_hex.clone() } else { format!("0x{entry_id_hex}") };
+    // Find the local route whose listing matches this entry.
+    let route = match store::load_routes().into_iter().find(|r| r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.to_lowercase() == entry_id.to_lowercase())) {
+        Some(r) => r,
+        None => return refuse(StatusCode::NOT_FOUND, "this node doesn't serve that entry"),
+    };
+
+    // Verify the voucher and the caller's on-chain authorization.
+    let entry = match chain::entry(&node.chain, &route.id).await {
+        Ok(Some(e)) if e.live => e,
+        _ => return refuse(StatusCode::NOT_FOUND, "the entry is not live"),
+    };
+    if let Err(e) = network::verify_voucher_on_chain(&node.chain, &body.voucher, entry.fee).await {
+        return refuse(StatusCode::PAYMENT_REQUIRED, &e);
+    }
+
+    // Run the route.
+    let id = route.id.clone();
+    let inputs = body.inputs;
+    let who = format!("remote:{}", body.voucher.payer);
+    let r = match tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, &who, None))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)))
+    {
+        Ok(r) => r,
+        Err((s, m)) => return refuse(s, &m),
+    };
+
+    // Log the receipt on the serving side.
+    let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
+    let _ = chain::add_receipt(0, epoch, &route.id, entry.fee, r.ok, 0.0, f64::MAX);
+
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: format!("remote:{}", body.voucher.payer),
+        site: route.site.clone(),
+        what: format!("Served {} to a remote caller", route.what),
+        kind: "remote-call".into(),
+        result: if r.ok { "passed" } else { "failed" }.into(),
+        ms: Some(r.ms),
+        unb: Some(entry.fee),
+        tx: None,
+        note: None,
+    });
+    let _ = node.events.emit("activity", ());
+
+    (StatusCode::OK, Json(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "possible_commit": r.possible_commit, "retry": r.retry })))
+}
+
+// ---- HTTP ----
+
+async fn whoami(State(node): State<Arc<Node>>, headers: HeaderMap) -> Reply {
+    reply(agent(&node, &headers).map(|a| json!({ "agent": a.name, "address": a.address, "node": node.info.name })))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn routes(State(node): State<Arc<Node>>, headers: HeaderMap, Query(q): Query<SearchQuery>) -> Reply {
+    if let Err((s, m)) = agent(&node, &headers) {
+        return refuse(s, &m);
+    }
+    (StatusCode::OK, Json(do_search(&node, &q.q).await))
+}
+
+#[derive(Deserialize)]
+struct LearnBody {
+    #[serde(default)]
+    url: String,
+    goal: String,
+    /// Learn from the agent's own browsing through the node, rather than a fresh walk of `url`.
+    #[serde(default)]
+    browsed: bool,
+}
+
+#[derive(Deserialize)]
+struct BrowseBody {
+    #[serde(rename = "do")]
+    args: Vec<String>,
+    #[serde(default)]
+    site: String,
+    /// What the agent is doing, which names the routes the node learns from it.
+    #[serde(default)]
+    goal: String,
+}
+
+async fn browse_page(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Json<BrowseBody>) -> Reply {
+    let a = match agent(&node, &headers) {
+        Ok(a) => a,
+        Err((s, m)) => return refuse(s, &m),
+    };
+    reply(do_browse(&node, &a, body.args, body.site, body.goal).await)
+}
+
+async fn learn_route(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Json<LearnBody>) -> Reply {
+    let a = match agent(&node, &headers) {
+        Ok(a) => a,
+        Err((s, m)) => return refuse(s, &m),
+    };
+    reply(do_learn(&node, &a, body.url, body.goal, body.browsed).await)
+}
+
+#[derive(Deserialize, Default)]
+struct CallBody {
+    #[serde(default)]
+    inputs: HashMap<String, String>,
+    /// What the call spends on the site, in dollars, if it is a payment.
+    #[serde(default)]
+    pays_usd: Option<f64>,
+    /// The call is a payment whose amount the agent can't state.
+    #[serde(default)]
+    pays: bool,
+}
+
+async fn call(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<CallBody>) -> Reply {
+    let a = match agent(&node, &headers) {
+        Ok(a) => a,
+        Err((s, m)) => return refuse(s, &m),
+    };
+    reply(do_call(&node, &a, id, body.inputs, body.pays_usd, body.pays).await)
+}
+
+async fn logins(State(node): State<Arc<Node>>, headers: HeaderMap) -> Reply {
+    reply(agent(&node, &headers).map(|_| {
+        json!({ "logins": vault::list().into_iter().map(|l| json!({ "ref": format!("vault:{}:{}", l.site, l.account), "site": l.site })).collect::<Vec<_>>() })
+    }))
+}
+
+// ---- MCP (Streamable HTTP, answered as plain JSON) ----
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "unbrowse_search",
+            "description": "Find routes this node already knows, or discover routes on the network from other nodes (marked remote: true, cost UNB to call). Search by what you want to do or the site's name. Empty query lists all local routes.",
+            "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
+        },
+        {
+            "name": "unbrowse_learn",
+            "description": "When no route fits: the node's browser walks the page once, finds the request that answers your goal, and keeps it as a route you can call from then on without a browser. Put what you'd search for in the URL's query (it becomes the route's input). Takes a few seconds. After doing something by hand with unbrowse_browse (logging in, posting, sending a message), call this with browsed: true and the goal: what you typed becomes the route's inputs, and the route stays the owner's.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "A page that shows the data, e.g. https://hn.algolia.com/?q=rust. With browsed, any page of the site browsed, or leave it out for the last one." },
+                    "goal": { "type": "string", "description": "What you want from it, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'" },
+                    "browsed": { "type": "boolean", "description": "Learn from what you did with unbrowse_browse instead of a fresh walk." }
+                },
+                "required": ["goal"]
+            }
+        },
+        {
+            "name": "unbrowse_browse",
+            "description": "The node's browser, by hand, for what no route does yet: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. It runs in the site's own profile, so logins hold; a check only a person can pass shows in the node's window for the owner. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js>, screenshot, close.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "do": { "type": "array", "items": { "type": "string" }, "description": "The command and its arguments, e.g. [\"open\", \"https://example.com\"], [\"snapshot\", \"-i\"], [\"fill\", \"@e4\", \"hello\"]" },
+                    "site": { "type": "string", "description": "Which site's browser, when you have several open; defaults to the last one used." },
+                    "goal": { "type": "string", "description": "What you're doing here, e.g. 'post a listing': the node names what it learns from this browsing after it." }
+                },
+                "required": ["do"]
+            }
+        },
+        {
+            "name": "unbrowse_call",
+            "description": "Call a route with its inputs and get the site's JSON answer back. If the call spends money on the site, say how much in pays_usd: payments over your key's threshold wait for the owner's approval. For a network route (remote: true from search), pass pays: true to acknowledge the UNB fee. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "route_id": { "type": "string" },
+                    "inputs": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "pays_usd": { "type": "number" },
+                    "pays": { "type": "boolean", "description": "Acknowledge payment for a network route (UNB fee)." }
+                },
+                "required": ["route_id"]
+            }
+        }
+    ])
+}
+
+async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<Value>) -> (StatusCode, Json<Value>) {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or_default();
+    // Notifications get no answer.
+    let Some(id) = id else { return (StatusCode::ACCEPTED, Json(Value::Null)) };
+    let ok = |result: Value| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "result": result })));
+    let err = |code: i64, message: String| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } })));
+    let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }], "isError": is_error });
+
+    match method {
+        "initialize" => ok(json!({
+            "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
+            "instructions": "Unbrowse turns websites into calls. Search for a route first; if none fits, learn one from a page that shows the data; then call it. Calls go straight to the site's own API, no browser. When a task needs a page driven by hand, use unbrowse_browse, never another browser: the node learns from it as you go."
+        })),
+        "ping" => ok(json!({})),
+        "tools/list" => ok(json!({ "tools": tools() })),
+        "tools/call" => {
+            let a = match agent(&node, &headers) {
+                Ok(a) => a,
+                Err((_, m)) => return err(-32001, m),
+            };
+            let name = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or_default();
+            let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+            let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let r = match name {
+                "unbrowse_search" => Ok(do_search(&node, &s("query")).await),
+                "unbrowse_learn" => do_learn(&node, &a, s("url"), s("goal"), args.get("browsed").and_then(|b| b.as_bool()).unwrap_or(false)).await,
+                "unbrowse_browse" => {
+                    let steps: Vec<String> = args
+                        .get("do")
+                        .and_then(|d| d.as_array())
+                        .map(|d| d.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
+                        .unwrap_or_default();
+                    do_browse(&node, &a, steps, s("site"), s("goal")).await
+                }
+                "unbrowse_call" if s("route_id").is_empty() => {
+                    return err(-32602, "unbrowse_call needs route_id: the id unbrowse_search or unbrowse_learn returned".into())
+                }
+                "unbrowse_call" => {
+                    let inputs: HashMap<String, String> = args
+                        .get("inputs")
+                        .and_then(|i| i.as_object())
+                        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect())
+                        .unwrap_or_default();
+                    let pays = args.get("pays").and_then(|v| v.as_bool()).unwrap_or(false);
+                    do_call(&node, &a, s("route_id"), inputs, args.get("pays_usd").and_then(|v| v.as_f64()), pays).await
+                }
+                other => return err(-32602, format!("no tool {other}")),
+            };
+            match r {
+                Ok(v) => ok(text(v, false)),
+                Err((_, m)) => ok(text(json!({ "error": m }), true)),
+            }
+        }
+        other => err(-32601, format!("method not found: {other}")),
+    }
+}
+
+// ---- the owner's window ----
+
+/// The owner's token, made fresh each start and kept where only this user can read it: the window on this machine
+/// reads it, nothing else is told it.
+pub fn owner_token() -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let token = hex::encode(bytes);
+    let path = store::home().join("owner.token");
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(token.as_bytes())?;
+    Ok(token)
+}
+
+#[derive(Clone)]
+struct Door {
+    node: Arc<Node>,
+    owner: Arc<String>,
+}
+
+fn is_owner(door: &Door, headers: &HeaderMap) -> bool {
+    let sent = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
+    // Compared whole, without stopping at the first difference.
+    sent.len() == door.owner.len() && sent.bytes().zip(door.owner.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+/// `POST /owner/{command}` with the command's arguments as a JSON object: everything the window does.
+async fn owner_command(State(door): State<Door>, Path(cmd): Path<String>, headers: HeaderMap, body: Option<Json<Value>>) -> Reply {
+    if !is_owner(&door, &headers) {
+        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only");
+    }
+    let args = body.map(|Json(v)| v).unwrap_or(json!({}));
+    match crate::owner(&door.node, &cmd, args).await {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(crate::OwnerError::Unknown) => refuse(StatusCode::NOT_FOUND, &format!("no command {cmd}")),
+        Err(crate::OwnerError::Failed(m)) if m == crate::WAITING_FOR_KEY => refuse(StatusCode::SERVICE_UNAVAILABLE, &m),
+        Err(crate::OwnerError::Failed(m)) => refuse(StatusCode::BAD_REQUEST, &m),
+    }
+}
+
+#[derive(Deserialize)]
+struct FrameQuery {
+    #[serde(default)]
+    walk: String,
+}
+
+/// `GET /owner/frame?walk=…`: the latest picture of a walk (the newest walk's without one), as a JPEG.
+async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Query(q): Query<FrameQuery>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !is_owner(&door, &headers) {
+        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only").into_response();
+    }
+    match door.node.walks.1.get(&q.walk) {
+        Some(jpeg) => ([(axum::http::header::CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "no-store")], jpeg).into_response(),
+        None => refuse(StatusCode::NOT_FOUND, "no picture of that walk").into_response(),
+    }
+}
+
+/// `GET /owner/events`: what happens on the node as it happens, as server-sent events.
+async fn owner_events(State(door): State<Door>, headers: HeaderMap) -> axum::response::Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::IntoResponse;
+    if !is_owner(&door, &headers) {
+        return refuse(StatusCode::UNAUTHORIZED, "the owner's token only").into_response();
+    }
+    let rx = door.node.events.0.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok((name, data)) => return Some((Ok::<_, std::convert::Infallible>(Event::default().event(name).data(data.to_string())), rx)),
+                // A watcher too slow to keep up misses some; it refetches on the next event.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
+    let door = Door { node: node.clone(), owner: Arc::new(owner) };
+    let owner = Router::new()
+        .route("/owner/events", get(owner_events))
+        .route("/owner/frame", get(owner_frame))
+        .route("/owner/{cmd}", post(owner_command))
+        .with_state(door);
+    let app = Router::new()
+        .route("/v1/whoami", get(whoami))
+        .route("/v1/routes", get(routes))
+        .route("/v1/learn", post(learn_route))
+        .route("/v1/browse", post(browse_page))
+        .route("/v1/routes/{id}/call", post(call))
+        .route("/v1/remote/call/{id}", post(serve_remote_call))
+        .route("/v1/logins", get(logins))
+        .route("/mcp", post(mcp))
+        .with_state(node)
+        .merge(owner);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| format!("port {port}: {e}"))?;
+    axum::serve(listener, app).await.map_err(|e| e.to_string())
+}
