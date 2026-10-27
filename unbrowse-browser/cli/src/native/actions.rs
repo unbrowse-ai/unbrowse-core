@@ -2021,6 +2021,15 @@ impl DaemonState {
                     }
 
                     match event.method.as_str() {
+                        // Unbrowse fork: a page's sockets, opened and spoken over, so the node can learn
+                        // what goes out by a socket as well as by a request.
+                        m if m.starts_with("Network.webSocket") && self.capture.is_some() => {
+                            if let Some(line) = super::capture::socket_line(m, &event.params) {
+                                if let Some(log) = self.capture.as_mut() {
+                                    log.write(line);
+                                }
+                            }
+                        }
                         "WebMCP.toolsAdded" => {
                             if let Some(session_id) = event.session_id.as_deref() {
                                 self.webmcp
@@ -3265,7 +3274,7 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 
     super::capture::ensure(state);
     super::capture::flush(state, false);
-    super::capture::log_action(state, action, cmd).await;
+    let typed = super::capture::log_action(state, action, cmd).await;
 
     let result = match action {
         "launch" => {
@@ -3449,6 +3458,10 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         "mouseup" => handle_mouseup(cmd, state).await,
         _ => Err(format!("Not yet implemented: {}", action)),
     };
+
+    if result.is_ok() {
+        super::capture::log_done(state, typed);
+    }
 
     if result.is_ok() && should_validate_restore_after_action(action) {
         validate_restore_if_pending(state).await;

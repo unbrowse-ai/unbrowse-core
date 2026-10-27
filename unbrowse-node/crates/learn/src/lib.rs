@@ -19,10 +19,10 @@ pub mod slots;
 pub mod trace;
 pub mod walk;
 
-pub use graph::{build, Body, Class, Field, Graph, GraphError, Step};
+pub use graph::{build, Body, Class, Field, Graph, GraphError, PartTemplate, Step};
 pub use client::RouteClient;
 pub use mint::{BrowserMint, Mint, MintError, MintedSession, SolverMint};
 pub use replay::{replay_http, HttpReplay, ReplayError};
-pub use session::{Action, Segment, Session};
+pub use session::{Action, Segment, Session, SocketEvent};
 pub use slots::Loc;
 pub use trace::{Exchange, Input, Trace, TraceError};

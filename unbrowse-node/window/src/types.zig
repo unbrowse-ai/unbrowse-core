@@ -38,6 +38,8 @@ pub const Route = struct {
     learned_at: f64 = 0,
     stats: Stats = .{},
     listing: ?Listing = null,
+    /// Learned from the owner's own browsing: it acts as them, so it is never listed.
+    yours: bool = false,
 
     pub fn broken(r: Route) bool {
         return r.stats.calls > 0 and r.stats.last_error != null;

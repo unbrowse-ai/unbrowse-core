@@ -86,8 +86,28 @@ pub enum Body {
     Json { template: Value, types: BTreeMap<String, String> },
     /// Field names in order, with the value only where it is constant.
     Form { fields: Vec<(String, Option<String>)> },
+    /// A multipart form, sent again on its recorded boundary: each part keeps its headers, and its value where it
+    /// is constant. A part holding JSON keeps a template, as a JSON body does.
+    Multipart { boundary: String, parts: Vec<PartTemplate> },
     /// A body that is neither JSON nor a form; not replayable yet.
     Other,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PartTemplate {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// The part's text, where it is constant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// For a part holding JSON: its template, non-constant leaves `null`, and their types by pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub types: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,6 +161,7 @@ fn build_with(
     // the goal page only when the goal itself is one (a server-rendered search
     // page); every other document is minted, never replayed.
     let goal = first.exchanges.iter().rposition(|e| is_target(e)).ok_or(GraphError::NoTarget)?;
+    let read = if full { BTreeSet::new() } else { pages_read(first, goal) };
     let kept: Vec<usize> = if full {
         // The browser's own sequence: everything it did, in order, up to and
         // including the goal — assets aside. This is what "trace from the
@@ -149,7 +170,7 @@ fn build_with(
         (0..=goal).filter(|&i| !first.exchanges[i].is_asset()).collect()
     } else {
         (0..first.exchanges.len())
-            .filter(|&i| i == goal || !is_document(&first.exchanges[i]))
+            .filter(|&i| i == goal || !is_document(&first.exchanges[i]) || read.contains(&i))
             .collect()
     };
     let remap = |i: usize| kept.iter().position(|&k| k == i).unwrap_or(usize::MAX);
@@ -159,6 +180,8 @@ fn build_with(
     };
     let cleaned: Vec<Trace> = cleaned.iter().map(reduce).collect();
     let traces = cleaned.as_slice();
+    // From here the traces are fixed until the graph is built: each response's values are read once.
+    let _memo = crate::provenance::Memo::start();
     let _ = (goal, remap);
     let a = traces.first().ok_or(GraphError::NoTrace)?;
     let b = traces.get(1);
@@ -274,6 +297,35 @@ fn build_with(
 fn is_document(e: &Exchange) -> bool {
     e.resource_type.as_deref() == Some("Document")
         || e.response_mime.starts_with("text/html")
+}
+
+/// The pages the goal reads a value from: an identifier it sends that no API response before it carries, only a
+/// page's data on the goal's own site (an item's internal id, embedded in the item's page). Such a page is the
+/// route's to fetch; every other page stays the browser's.
+fn pages_read(t: &Trace, goal: usize) -> BTreeSet<usize> {
+    let target = &t.exchanges[goal];
+    let host = target.url.host_str();
+    let pages: Vec<usize> = (0..goal).filter(|&i| is_document(&t.exchanges[i]) && t.exchanges[i].url.host_str() == host).collect();
+    if pages.is_empty() {
+        return BTreeSet::new();
+    }
+    // Every trace searched is made before the memo starts and outlives it: the memo keys on where a trace lives.
+    let apis = Trace { exchanges: t.exchanges[..goal].iter().filter(|e| !is_document(e)).cloned().collect(), inputs: t.inputs.clone() };
+    let each: Vec<(usize, Trace)> = pages.iter().rev().map(|&i| (i, Trace { exchanges: vec![t.exchanges[i].clone()], inputs: Vec::new() })).collect();
+    let _memo = crate::provenance::Memo::start();
+    let typed = |v: &str| t.inputs.iter().any(|i| i.value == v);
+    // An identifier, not a word: words of the call's own address and headers turn up in any page's text.
+    let id_like = |v: &str| v.len() >= 8 && v.chars().any(|c| c.is_ascii_digit()) && !v.contains(char::is_whitespace);
+    slots(target)
+        .into_iter()
+        .filter(|s| id_like(&s.value) && !typed(&s.value) && !matches!(s.loc, Loc::Cookie(_)))
+        .filter(|s| find_origin_on(&apis, apis.exchanges.len(), &s.value, host).is_none())
+        .filter_map(|s| {
+            each.iter()
+                .find(|(_, one)| find_origin_on(one, 1, &s.value, host).is_some_and(|o| matches!(o.at, At::Json { .. } | At::Text { .. })))
+                .map(|(i, _)| *i)
+        })
+        .collect()
 }
 
 /// The trace without its front door, read against the site the walk landed on. The goal always stays: a door
@@ -478,12 +530,40 @@ fn body_template(ex: &Exchange, fields: &[Field]) -> Option<Body> {
             return Some(Body::Form { fields });
         }
         crate::slots::BodyKind::Json => {}
+        crate::slots::BodyKind::Multipart => {
+            let boundary = crate::slots::boundary(ex)?;
+            let parts = crate::slots::parts(ex)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    let json = (p.filename.is_none()).then(|| crate::slots::part_json(&p)).flatten();
+                    let mut t = PartTemplate { name: p.name.clone(), filename: p.filename.clone(), content_type: p.content_type.clone(), text: None, json: None, types: BTreeMap::new() };
+                    match json {
+                        Some(mut template) => {
+                            t.types = blank_variables(&mut template, |pointer| is_constant(fields, &Loc::Part(p.name.clone(), pointer.to_string())));
+                            t.json = Some(template);
+                        }
+                        None if p.filename.is_some() || is_constant(fields, &Loc::Part(p.name.clone(), String::new())) => t.text = Some(p.value),
+                        None => {}
+                    }
+                    t
+                })
+                .collect();
+            return Some(Body::Multipart { boundary, parts });
+        }
         crate::slots::BodyKind::Other => return Some(Body::Other),
     }
     let Ok(mut template) = serde_json::from_str::<Value>(body) else { return Some(Body::Other) };
+    let types = blank_variables(&mut template, |pointer| is_constant(fields, &Loc::Json(pointer.to_string())));
+    Some(Body::Json { template, types })
+}
+
+/// Blanks every leaf of `template` that isn't constant to `null`, and returns each blanked leaf's JSON type by
+/// pointer, so the replay can put a value of the same type back.
+fn blank_variables(template: &mut Value, constant: impl Fn(&str) -> bool) -> BTreeMap<String, String> {
     let mut types = BTreeMap::new();
     for (pointer, _) in crate::slots::json_leaves(&template.clone()) {
-        if is_constant(fields, &Loc::Json(pointer.clone())) {
+        if constant(&pointer) {
             continue;
         }
         if let Some(leaf) = template.pointer_mut(&pointer) {
@@ -491,7 +571,7 @@ fn body_template(ex: &Exchange, fields: &[Field]) -> Option<Body> {
             *leaf = Value::Null;
         }
     }
-    Some(Body::Json { template, types })
+    types
 }
 
 /// Keys and value types of a JSON value, without the values. Arrays keep the
@@ -768,5 +848,63 @@ mod header_minted_tests {
         let g = build(&[Trace { exchanges: vec![api], inputs: vec![] }], |e| e.url.path() == "/api/p/list").unwrap();
         let field = g.steps[0].fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
         assert_eq!(field.class, Class::Minted { name: "csrf-token".into() });
+    }
+}
+
+#[cfg(test)]
+mod page_read_tests {
+    use super::*;
+
+    fn ex(method: &str, url: &str, mime: &str, body: &str, sent: Option<&str>) -> Exchange {
+        Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: sent.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: mime.into(),
+            resource_type: Some(if mime.starts_with("text/html") { "Document" } else { "Fetch" }.into()),
+            main_frame: None,
+        }
+    }
+
+    /// An item's internal id that only its page carries is read from the page: the page becomes the route's first
+    /// step, and the call takes the id from it. The page's words never pull it in, and an id an API also answers
+    /// with comes from the API.
+    #[test]
+    fn an_id_only_the_page_carries_is_read_from_the_page() {
+        let page = ex(
+            "GET",
+            "https://shop.example/p/77001/",
+            "text/html",
+            r#"<html><h1>product page</h1><script type="application/json">{"items":{"77001":{"uuid":"ab12cd34-0000-4b05-ae24-bb4d5b371117"}}}</script></html>"#,
+            None,
+        );
+        let me = ex("GET", "https://shop.example/api/me/", "application/json", r#"{"user":"bob"}"#, None);
+        let send = ex(
+            "POST",
+            "https://shop.example/api/product/ab12cd34-0000-4b05-ae24-bb4d5b371117/offer/",
+            "application/json",
+            r#"{"ok":true}"#,
+            Some(r#"{"message":"still available?"}"#),
+        );
+        let trace = Trace { exchanges: vec![page, me.clone(), send.clone()], inputs: vec![crate::trace::Input::new("message", "still available?")] };
+        let g = build(std::slice::from_ref(&trace), |e| e.method == "POST").unwrap();
+        assert_eq!(g.steps.len(), 2, "the page, then the call");
+        assert!(g.steps[0].url.contains("/p/77001/"));
+        let last = g.steps.last().unwrap();
+        let id = last.fields.iter().find(|f| f.loc == Loc::Path(2)).unwrap();
+        assert!(matches!(&id.class, Class::Derived { origin } if matches!(&origin.at, At::Json { pointer } if pointer == "/items/77001/uuid")), "{:?}", id.class);
+        let word = last.fields.iter().find(|f| f.loc == Loc::Path(1)).unwrap();
+        assert!(matches!(word.class, Class::Constant { .. }), "a word of the address stays the address");
+
+        // The same id answered by an API: the page stays the browser's.
+        let api = ex("GET", "https://shop.example/api/items/77001", "application/json", r#"{"uuid":"ab12cd34-0000-4b05-ae24-bb4d5b371117"}"#, None);
+        let mut both = trace.clone();
+        both.exchanges.insert(2, api);
+        let g = build(std::slice::from_ref(&both), |e| e.method == "POST").unwrap();
+        assert!(g.steps.iter().all(|s| !s.url.contains("/p/77001/")), "{:?}", g.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
     }
 }

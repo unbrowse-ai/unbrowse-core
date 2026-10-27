@@ -90,7 +90,37 @@ pub struct Route {
     pub stats: RouteStats,
     #[serde(default)]
     pub listing: Option<Listing>,
+    /// Learned from the owner's own browsing through the node: it runs with their session and acts as them, so it
+    /// is theirs alone and never listed.
+    #[serde(default)]
+    pub yours: bool,
+    /// For a route whose target is a frame sent over a socket rather than a request: how to open the socket and
+    /// what to send. Its `graph` is then empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<SocketRoute>,
     pub graph: Graph,
+}
+
+/// A frame sent over a page's socket, as a route: the socket's address and the headers the page chose to open it
+/// with (the browser's own, such as its key, are made fresh), the frames the protocol opens with, and the frame
+/// itself with the caller's values in it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SocketRoute {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    /// Frames the page sent as the socket opened, before anything of its own.
+    pub opening: Vec<String>,
+    /// The server spoke first (a greeting the page waited for before sending).
+    pub server_first: bool,
+    pub frame: Vec<Piece>,
+}
+
+/// A piece of a frame: text as it was sent, or one of the caller's values.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Piece {
+    Text { text: String },
+    Input { name: String },
 }
 
 impl Route {
@@ -124,6 +154,8 @@ impl Route {
             learned_at: now(),
             stats: RouteStats::default(),
             listing: None,
+            yours: false,
+            socket: None,
             graph,
         })
     }

@@ -55,11 +55,14 @@ pub fn flush(state: &mut DaemonState, all: bool) {
     }
 }
 
-/// Logs a page-driving action before it runs. For typed text, also whether the field is a
-/// password or one-time code, so the node keeps that value secret.
-pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) {
+/// Logs a page-driving action, stamped with the moment before it runs. For typed text, also
+/// whether the field is a password or one-time code, so the node keeps that value secret. A value
+/// is only typed once the typing finished: for `fill`, `type` and `select` the line is handed back
+/// to be written when the command succeeds ([`log_done`]), so a fill aimed at a field that wasn't
+/// there never reads as typed. Every other action is written at once.
+pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> Option<Value> {
     if state.capture.is_none() || !LOGGED_ACTIONS.contains(&action) {
-        return;
+        return None;
     }
     let selector = cmd.get("selector").and_then(Value::as_str);
     let value = match action {
@@ -82,8 +85,20 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) {
         ("fill" | "type", Some(sel)) => field_name(state, sel).await,
         _ => None,
     };
+    let line = json!({ "type": "action", "t": t, "action": action, "selector": selector, "field": field, "value": value, "secret": secret });
+    if matches!(action, "fill" | "type" | "select") {
+        return Some(line);
+    }
     if let Some(log) = state.capture.as_mut() {
-        log.write(json!({ "type": "action", "t": t, "action": action, "selector": selector, "field": field, "value": value, "secret": secret }));
+        log.write(line);
+    }
+    None
+}
+
+/// Writes a typed action [`log_action`] held back, once its command succeeded.
+pub fn log_done(state: &mut DaemonState, line: Option<Value>) {
+    if let (Some(line), Some(log)) = (line, state.capture.as_mut()) {
+        log.write(line);
     }
 }
 
@@ -143,4 +158,40 @@ async fn field_is_secret(state: &DaemonState, selector: &str) -> bool {
         .ok()
         .and_then(|r| r.get("result")?.get("value")?.as_bool())
         .unwrap_or(false)
+}
+
+/// The most of a frame's payload kept in the log: a socket can stream large updates, and what an agent sends is small.
+const FRAME_LIMIT: usize = 64 * 1024;
+
+/// One of a page's socket events as a capture line: the socket's address when it opens, the headers it opened
+/// with and was answered with, and each frame sent or received with its text (binary frames stay base64, as
+/// Chrome reports them).
+pub fn socket_line(method: &str, params: &Value) -> Option<Value> {
+    let id = params.get("requestId").and_then(Value::as_str)?;
+    let t = now_secs();
+    let headers = |v: Option<&Value>| v.cloned().unwrap_or(Value::Null);
+    let frame = |dir: &str| {
+        let r = params.get("response")?;
+        let opcode = r.get("opcode").and_then(Value::as_u64).unwrap_or(1);
+        let data = r.get("payloadData").and_then(Value::as_str).unwrap_or_default();
+        let data: String = data.chars().take(FRAME_LIMIT).collect();
+        Some(json!({ "type": "socket", "t": t, "id": id, "event": dir, "opcode": opcode, "data": data }))
+    };
+    match method {
+        "Network.webSocketCreated" => {
+            Some(json!({ "type": "socket", "t": t, "id": id, "event": "open", "url": params.get("url").cloned().unwrap_or(Value::Null) }))
+        }
+        "Network.webSocketWillSendHandshakeRequest" => Some(
+            json!({ "type": "socket", "t": t, "id": id, "event": "handshake", "headers": headers(params.pointer("/request/headers")) }),
+        ),
+        "Network.webSocketHandshakeResponseReceived" => Some(json!({
+            "type": "socket", "t": t, "id": id, "event": "accepted",
+            "status": params.pointer("/response/status").cloned().unwrap_or(Value::Null),
+            "headers": headers(params.pointer("/response/headers")),
+        })),
+        "Network.webSocketFrameSent" => frame("sent"),
+        "Network.webSocketFrameReceived" => frame("received"),
+        "Network.webSocketClosed" => Some(json!({ "type": "socket", "t": t, "id": id, "event": "closed" })),
+        _ => None,
+    }
 }

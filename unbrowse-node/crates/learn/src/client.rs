@@ -90,6 +90,15 @@ impl RouteClient {
         self
     }
 
+    /// Walks in a browser already running, at its DevTools address, rather than launching one: the site's profile
+    /// can only be open in one browser at a time.
+    pub fn with_cdp(mut self, endpoint: Option<String>) -> Self {
+        if let Some(b) = self.browser.as_mut() {
+            b.cdp_endpoint = endpoint;
+        }
+        self
+    }
+
     /// Sends pictures of a heal's walk to `sink`, for whoever watches it.
     pub fn with_frames(mut self, sink: agent_browser_core::screencast::FrameSink) -> Self {
         if let Some(b) = self.browser.as_mut() {
