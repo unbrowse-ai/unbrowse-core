@@ -1,9 +1,11 @@
 mod agents;
 mod api;
+mod browse;
 mod chain;
 mod frames;
 mod learn;
 mod run;
+mod socket;
 mod store;
 mod vault;
 
@@ -337,6 +339,9 @@ async fn advance_day(node: St<'_>) -> Result<(), String> {
 /// Lists the route at the node's fee, which must be set first: the price belongs to the node.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let mut route = store::load_route(&id).ok_or("no such route")?;
+    if route.yours {
+        return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
+    }
     if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
         return Err("set your node's fee on Wallet first".into());
     }
