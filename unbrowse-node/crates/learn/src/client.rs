@@ -41,11 +41,14 @@ pub struct RouteClient {
     /// The target's method and a distinctive path fragment, so the recomputed
     /// chain can find it in the fresh trace.
     target: Option<(String, String)>,
+    /// Secrets the agent typed during browsing: every form of each value is masked
+    /// before anything is logged or returned to a model's context.
+    secrets: crate::auth::Secrets,
 }
 
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
-        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None }
+        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, secrets: crate::auth::Secrets::new() }
     }
 
     /// Teaches the client where the flow starts: on a failed call, the browser
@@ -55,6 +58,17 @@ impl RouteClient {
         self.root = Some(root.to_string());
         self.target = Some((target_method.to_string(), target_path.to_string()));
         self
+    }
+
+    /// Registers a secret the agent typed (a password, a one-time code) so every
+    /// encoded form of it is masked before the value reaches a log or a model.
+    pub fn register_secret(&mut self, value: &str) {
+        self.secrets.register(value);
+    }
+
+    /// Masks all registered secrets in `text`.
+    fn mask(&self, text: &str) -> String {
+        self.secrets.mask(text)
     }
 
     /// Persists minted session values under `dir`, one JSON file per host, loaded
@@ -169,7 +183,7 @@ impl RouteClient {
             return first;
         }
         if let Err(e) = &first {
-            eprintln!("   [call] failed before any heal: {}", e.to_string().chars().take(300).collect::<String>());
+            eprintln!("   [call] failed before any heal: {}", self.mask(&e.to_string().chars().take(300).collect::<String>()));
         }
         // The call failed. If the site has drifted — a step now answers 422, a
         // field the site renamed — the recorded chain is no longer the site's
@@ -277,6 +291,7 @@ impl RouteClient {
                     _ => None,
                 })
                 .collect(),
+            secrets: self.secrets.clone(),
         };
         let run = replay(graph, inputs, &mut runner);
         self.jar = runner.jar;
@@ -292,7 +307,7 @@ impl RouteClient {
             return Ok(crate::page::read(body, &run.target.url));
         }
         serde_json::from_str(body).map_err(|_| {
-            eprintln!("   [debug] target body not JSON: {} bytes, head: {}", body.len(), &body.chars().take(100).collect::<String>());
+            eprintln!("   [debug] target body not JSON: {} bytes, head: {}", body.len(), self.mask(&body.chars().take(100).collect::<String>()));
             ReplayError::ShapeMismatch {
                 expected: Value::Null,
                 got: Value::String(body.chars().take(120).collect()),
@@ -339,6 +354,8 @@ struct Runner {
     home: Option<String>,
     /// Jar entries that are not cookies: the header and body tokens the route mints.
     not_cookies: HashSet<String>,
+    /// Secrets to mask in any logged text.
+    secrets: crate::auth::Secrets,
 }
 
 impl Runner {
@@ -419,7 +436,7 @@ impl Fetch for Runner {
             if plain.status >= 400 {
                 eprintln!("   [debug] step {} {} -> {} body: {}",
                     req.exchange, req.url.path(), plain.status,
-                    req.body.as_deref().unwrap_or(""));
+                    self.secrets.mask(req.body.as_deref().unwrap_or("")));
             }
             return Ok(plain);
         }
