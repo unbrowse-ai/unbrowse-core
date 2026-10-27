@@ -199,13 +199,16 @@ impl BrowserMint {
         if !warm {
             ab(&["close", "--all"])?;
             std::thread::sleep(std::time::Duration::from_secs(2));
-            // Headed first: a front door challenges headless clients far more readily.
+            // Headless first: the window stays hidden unless the door needs a person.
             let mut landed = false;
             for attempt in 0..4 {
                 if attempt == 0 {
+                    ab(&["open", origin.as_str()])?;
+                } else if attempt == 1 {
+                    // Escalate to headed: the headless pass didn't land.
                     ab(&["open", origin.as_str(), "--headed"])?;
                 } else {
-                    ab(&["open", origin.as_str()])?;
+                    ab(&["open", origin.as_str(), "--headed"])?;
                 }
                 std::thread::sleep(std::time::Duration::from_secs(6));
                 if !ab(&["get", "url"])?.contains("captcha") {
@@ -324,11 +327,9 @@ impl BrowserMint {
         };
         ab(&["close", "--all"])?;
         std::thread::sleep(std::time::Duration::from_secs(2));
-        // Pass one opens the front door: headed (a door challenges headless
-        // clients far more readily), letting any challenge pass and the capture
-        // sidecar attach. The door pass may start before the sidecar records,
-        // losing the first requests — so the page is opened once more below.
-        ab(&["open", root, "--headed"])?;
+        // Pass one opens the front door headless. If a challenge blocks,
+        // pass two escalates to headed so a person can finish it.
+        ab(&["open", root])?;
         if wait_settled(&ab, &self.capture_dir, 12)? {
             // The walk settled inside the poll budget: the sidecar was attached
             // from the start, so this pass already captured the page whole and
@@ -336,12 +337,13 @@ impl BrowserMint {
             return Ok(Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default()));
         }
         if ab(&["get", "url"])?.contains("captcha") {
-            ab(&["open", root])?;
+            // Escalate to headed: a person can pass the challenge.
+            ab(&["open", root, "--headed"])?;
             wait_settled(&ab, &self.capture_dir, 10)?;
         }
         // Pass two: with the door open (session cookies set) and the sidecar
         // attached, the walk is captured whole, document and APIs included.
-        ab(&["open", root, "--headed"])?;
+        ab(&["open", root])?;
         wait_settled(&ab, &self.capture_dir, 12)?;
         ab(&["get", "url"])?;
         Ok(Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default()))
@@ -440,7 +442,7 @@ impl BrowserMint {
             session: self.session.clone(),
             capture_dir: Some(self.capture_dir.clone()),
             profile: self.profile.clone(),
-            headed: true,
+            headed: false,
             args: {
                 // The browser presents the identity the caller chose: by
                 // default the node's own, so a clearance is bound to a name
@@ -510,14 +512,12 @@ impl Mint for BrowserMint {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let mut landed = false;
         for attempt in 0..4 {
-            // Headed first: a front door challenges headless clients far more
-            // readily. Automation leaks stay patched on every open: the flag is
-            // Chrome's own setting, so the client stays honest while the risk
-            // engine stops seeing `navigator.webdriver` and friends.
+            // Headless first; escalate to headed on the second attempt so a
+            // person can finish a challenge the headless pass couldn't clear.
             if attempt == 0 {
-                ab(&["open", url.as_str(), "--headed", "--args", "--disable-blink-features=AutomationControlled"])?;
-            } else {
                 ab(&["open", url.as_str(), "--args", "--disable-blink-features=AutomationControlled"])?;
+            } else {
+                ab(&["open", url.as_str(), "--headed", "--args", "--disable-blink-features=AutomationControlled"])?;
             }
             std::thread::sleep(std::time::Duration::from_secs(6));
             // A human, seeing the box, clicks it: an interactive challenge is
