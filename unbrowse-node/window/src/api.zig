@@ -1,0 +1,231 @@
+//! The window's line to the node on 127.0.0.1: owner commands as
+//! `POST /owner/<command>`, live events from `GET /owner/events`, and the
+//! node started when nothing answers. Everything here runs on background
+//! threads; nothing is printed of the owner's token or of any answer.
+const std = @import("std");
+
+pub const Reply = struct {
+    /// 0 when the node could not be reached.
+    status: u16,
+    body: []u8,
+};
+
+pub const Net = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    client: std.http.Client,
+    /// ~/.unbrowse
+    dir: []const u8,
+    /// Where `unbrowse-node` is looked for first: beside this program.
+    exe_dir: []const u8,
+    port: std.atomic.Value(u16) = .init(7788),
+    /// When the node was last started from here (seconds), so a node that is
+    /// slow to come up is not started twice.
+    spawned_at: std.atomic.Value(i64) = .init(0),
+
+    pub fn init(n: *Net, gpa: std.mem.Allocator, io: std.Io, home: []const u8, exe_dir: []const u8) !void {
+        n.* = .{
+            .gpa = gpa,
+            .io = io,
+            .client = .{ .allocator = gpa, .io = io },
+            .dir = try std.fs.path.join(gpa, &.{ home, ".unbrowse" }),
+            .exe_dir = exe_dir,
+        };
+        n.readPort();
+    }
+
+    /// The port from ~/.unbrowse/settings.json (`api_port`), else 7788.
+    pub fn readPort(n: *Net) void {
+        var buf: [512]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "{s}/settings.json", .{n.dir}) catch return;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(n.io, path, n.gpa, .limited(1 << 20)) catch return;
+        defer n.gpa.free(bytes);
+        const S = struct { api_port: u16 = 7788 };
+        const parsed = std.json.parseFromSlice(S, n.gpa, bytes, .{ .ignore_unknown_fields = true }) catch return;
+        defer parsed.deinit();
+        n.port.store(parsed.value.api_port, .release);
+    }
+
+    /// "Bearer <token>" into `buf`, read fresh each time: the node writes a new
+    /// token every start.
+    fn bearer(n: *Net, buf: []u8) ?[]const u8 {
+        var pbuf: [512]u8 = undefined;
+        const path = std.fmt.bufPrint(&pbuf, "{s}/owner.token", .{n.dir}) catch return null;
+        var tbuf: [256]u8 = undefined;
+        const raw = std.Io.Dir.cwd().readFile(n.io, path, &tbuf) catch return null;
+        const token = std.mem.trim(u8, raw, " \r\n\t");
+        defer std.crypto.secureZero(u8, &tbuf);
+        if (token.len == 0) return null;
+        return std.fmt.bufPrint(buf, "Bearer {s}", .{token}) catch null;
+    }
+
+    fn url(n: *Net, buf: []u8, path: []const u8) []const u8 {
+        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}{s}", .{ n.port.load(.acquire), path }) catch "";
+    }
+
+    /// One owner command; the body is the reply's (owned by `a`). A node that
+    /// isn't running is started, and the command tried again while it comes up.
+    pub fn post(n: *Net, a: std.mem.Allocator, cmd: []const u8, body: []const u8) Reply {
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            const r = n.postOnce(a, cmd, body) catch |e| switch (e) {
+                error.Unreachable => {
+                    if (tries >= 40) return .{ .status = 0, .body = @constCast("Can't reach the node on this machine.") };
+                    if (tries == 0) n.readPort();
+                    n.startNode();
+                    n.io.sleep(.fromMilliseconds(250), .awake) catch {};
+                    continue;
+                },
+                error.Failed => return .{ .status = 0, .body = @constCast("The node's answer couldn't be read.") },
+            };
+            return r;
+        }
+    }
+
+    fn postOnce(n: *Net, a: std.mem.Allocator, cmd: []const u8, body: []const u8) error{ Unreachable, Failed }!Reply {
+        var ubuf: [256]u8 = undefined;
+        var pbuf: [128]u8 = undefined;
+        const path = std.fmt.bufPrint(&pbuf, "/owner/{s}", .{cmd}) catch return error.Failed;
+        var abuf: [300]u8 = undefined;
+        defer std.crypto.secureZero(u8, &abuf);
+        const auth = n.bearer(&abuf) orelse return error.Unreachable;
+        var out: std.Io.Writer.Allocating = .init(a);
+        const res = n.client.fetch(.{
+            .location = .{ .url = n.url(&ubuf, path) },
+            .method = .POST,
+            .payload = body,
+            .response_writer = &out.writer,
+            .headers = .{ .content_type = .{ .override = "application/json" }, .authorization = .{ .override = auth } },
+        }) catch |e| return switch (e) {
+            // Only a refused connection is retried: a command that reached the
+            // node (a faucet, a payment) must never run twice.
+            error.ConnectionRefused => error.Unreachable,
+            else => error.Failed,
+        };
+        return .{ .status = @intFromEnum(res.status), .body = out.written() };
+    }
+
+    /// A GET of `path` (a walk's picture): its body owned by `a`. Never starts
+    /// the node; status 0 when it can't be reached.
+    pub fn get(n: *Net, a: std.mem.Allocator, path: []const u8) Reply {
+        var ubuf: [256]u8 = undefined;
+        var abuf: [300]u8 = undefined;
+        defer std.crypto.secureZero(u8, &abuf);
+        const auth = n.bearer(&abuf) orelse return .{ .status = 0, .body = &.{} };
+        var out: std.Io.Writer.Allocating = .init(a);
+        const res = n.client.fetch(.{
+            .location = .{ .url = n.url(&ubuf, path) },
+            .method = .GET,
+            .response_writer = &out.writer,
+            .headers = .{ .authorization = .{ .override = auth } },
+        }) catch return .{ .status = 0, .body = &.{} };
+        return .{ .status = @intFromEnum(res.status), .body = out.written() };
+    }
+
+    /// Starts `unbrowse-node` (beside this program, else on PATH) detached:
+    /// it outlives the window. At most once every ten seconds.
+    pub fn startNode(n: *Net) void {
+        const now = std.Io.Clock.real.now(n.io).toSeconds();
+        const last = n.spawned_at.load(.acquire);
+        if (now - last < 10) return;
+        if (n.spawned_at.cmpxchgStrong(last, now, .acq_rel, .acquire) != null) return;
+        var buf: [1024]u8 = undefined;
+        const beside = std.fmt.bufPrint(&buf, "{s}/unbrowse-node", .{n.exe_dir}) catch return;
+        const exe = if (std.Io.Dir.cwd().access(n.io, beside, .{}) catch null) |_| beside else "unbrowse-node";
+        var lbuf: [600]u8 = undefined;
+        const log = std.fmt.bufPrint(&lbuf, "{s}/node.log", .{n.dir}) catch return;
+        // The shell starts it in the background and exits at once: the node
+        // is the system's child then, not this window's.
+        var child = std.process.spawn(n.io, .{
+            .argv = &.{ "/bin/sh", "-c", "nohup \"$0\" >>\"$1\" 2>&1 </dev/null &", exe, log },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .pgid = 0,
+        }) catch return;
+        _ = child.wait(n.io) catch {};
+    }
+
+    /// Server-sent events, forever: `on(name, data)` for each, `on("open", "")`
+    /// once connected and `on("closed", "")` when the line drops. Reconnects
+    /// with backoff, starting the node if it isn't up.
+    pub fn events(n: *Net, ctx: *anyopaque, on: *const fn (ctx: *anyopaque, name: []const u8, data: []const u8) void) void {
+        var backoff: i64 = 250;
+        while (true) {
+            n.readPort();
+            const opened = n.stream(ctx, on) catch false;
+            if (opened) {
+                on(ctx, "closed", "");
+                backoff = 250;
+            } else n.startNode();
+            n.io.sleep(.fromMilliseconds(backoff), .awake) catch {};
+            backoff = @min(backoff * 2, 5000);
+        }
+    }
+
+    fn stream(n: *Net, ctx: *anyopaque, on: *const fn (ctx: *anyopaque, name: []const u8, data: []const u8) void) !bool {
+        var ubuf: [256]u8 = undefined;
+        var abuf: [300]u8 = undefined;
+        defer std.crypto.secureZero(u8, &abuf);
+        const auth = n.bearer(&abuf) orelse return false;
+        const uri = try std.Uri.parse(n.url(&ubuf, "/owner/events"));
+        var req = try n.client.request(.GET, uri, .{
+            .keep_alive = false,
+            .redirect_behavior = .unhandled,
+            .headers = .{ .authorization = .{ .override = auth }, .accept_encoding = .omit },
+            .extra_headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
+        });
+        defer req.deinit();
+        try req.sendBodiless();
+        var response = try req.receiveHead(&.{});
+        if (response.head.status != .ok) return false;
+        on(ctx, "open", "");
+        var tbuf: [64 * 1024]u8 = undefined;
+        const r = response.reader(&tbuf);
+        var name: [64]u8 = undefined;
+        var name_len: usize = 0;
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(n.gpa);
+        while (true) {
+            const raw = (r.takeDelimiter('\n') catch break) orelse break;
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (line.len == 0) {
+                if (data.items.len > 0 or name_len > 0) on(ctx, if (name_len > 0) name[0..name_len] else "message", data.items);
+                data.clearRetainingCapacity();
+                name_len = 0;
+            } else if (line[0] == ':') {
+                // A keep-alive comment.
+            } else if (field(line, "event")) |v| {
+                name_len = @min(v.len, name.len);
+                @memcpy(name[0..name_len], v[0..name_len]);
+            } else if (field(line, "data")) |v| {
+                if (data.items.len > 0) data.append(n.gpa, '\n') catch {};
+                data.appendSlice(n.gpa, v) catch {};
+            }
+        }
+        return true;
+    }
+};
+
+fn field(line: []const u8, comptime name: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, line, name ++ ":")) return null;
+    const v = line[name.len + 1 ..];
+    return if (v.len > 0 and v[0] == ' ') v[1..] else v;
+}
+
+/// The message in a node's error answer, `{"error":"…"}`, else the body.
+pub fn errorText(a: std.mem.Allocator, r: Reply) []const u8 {
+    if (r.status == 0) return r.body;
+    const E = struct { @"error": []const u8 = "" };
+    if (std.json.parseFromSliceLeaky(E, a, r.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always })) |e| {
+        if (e.@"error".len > 0) return e.@"error";
+    } else |_| {}
+    if (r.body.len > 0) return r.body;
+    return std.fmt.allocPrint(a, "The node answered {d}.", .{r.status}) catch "The node refused.";
+}
+
+test "sse fields" {
+    try std.testing.expectEqualStrings("eye", field("event: eye", "event").?);
+    try std.testing.expectEqualStrings("{}", field("data:{}", "data").?);
+    try std.testing.expect(field("id: 1", "data") == null);
+}

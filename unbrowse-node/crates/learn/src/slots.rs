@@ -18,6 +18,9 @@ pub enum Loc {
     /// A leaf of a JSON body, as a JSON pointer such as `/items/0/id`.
     Json(String),
     Form(String),
+    /// A part of a multipart form, by name; inside a part that holds JSON, the leaf's pointer (empty for the
+    /// part's whole text).
+    Part(String, String),
 }
 
 impl std::fmt::Display for Loc {
@@ -29,6 +32,7 @@ impl std::fmt::Display for Loc {
             Loc::Cookie(k) => write!(f, "cookie {k}"),
             Loc::Json(p) => write!(f, "body {p}"),
             Loc::Form(k) => write!(f, "form {k}"),
+            Loc::Part(k, p) => write!(f, "part {k}{p}"),
         }
     }
 }
@@ -58,7 +62,68 @@ fn is_browser_header(name: &str) -> bool {
 pub enum BodyKind {
     Json,
     Form,
+    /// `multipart/form-data`: what a form sends when it can carry a file.
+    Multipart,
     Other,
+}
+
+/// One part of a multipart body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub name: String,
+    /// Set for a file's part.
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub value: String,
+}
+
+/// The boundary a multipart body's parts are split on, from its content type.
+pub fn boundary(ex: &Exchange) -> Option<String> {
+    let t = ex.request_header("content-type")?;
+    if !t.to_ascii_lowercase().starts_with("multipart/form-data") {
+        return None;
+    }
+    t.split(';').find_map(|p| p.trim().strip_prefix("boundary=").map(|b| b.trim_matches('"').to_string()))
+}
+
+/// The parts of a multipart body, in order.
+pub fn parts(ex: &Exchange) -> Option<Vec<Part>> {
+    let boundary = boundary(ex)?;
+    let body = ex.request_body.as_deref()?;
+    let delimiter = format!("--{boundary}");
+    let mut out = Vec::new();
+    for chunk in body.split(delimiter.as_str()).skip(1) {
+        if chunk.starts_with("--") {
+            break;
+        }
+        let chunk = chunk.strip_prefix("\r\n").or_else(|| chunk.strip_prefix('\n')).unwrap_or(chunk);
+        let (head, value) = chunk.split_once("\r\n\r\n").or_else(|| chunk.split_once("\n\n")).unwrap_or((chunk, ""));
+        let value = value.strip_suffix("\r\n").or_else(|| value.strip_suffix('\n')).unwrap_or(value);
+        let mut part = Part { name: String::new(), filename: None, content_type: None, value: value.to_string() };
+        for line in head.lines() {
+            let (k, v) = line.split_once(':').unwrap_or((line, ""));
+            match k.trim().to_ascii_lowercase().as_str() {
+                "content-disposition" => {
+                    for p in v.split(';').map(str::trim) {
+                        if let Some(n) = p.strip_prefix("name=") {
+                            part.name = n.trim_matches('"').to_string();
+                        } else if let Some(f) = p.strip_prefix("filename=") {
+                            part.filename = Some(f.trim_matches('"').to_string());
+                        }
+                    }
+                }
+                "content-type" => part.content_type = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// The JSON a part holds, when its text is an object or an array.
+pub fn part_json(part: &Part) -> Option<Value> {
+    serde_json::from_str::<Value>(&part.value).ok().filter(|v| v.is_object() || v.is_array())
 }
 
 pub fn body_kind(ex: &Exchange) -> BodyKind {
@@ -70,6 +135,9 @@ pub fn body_kind(ex: &Exchange) -> BodyKind {
     }
     if ex.request_header("content-type").is_some_and(|t| t.starts_with("application/x-www-form-urlencoded")) {
         return BodyKind::Form;
+    }
+    if boundary(ex).is_some() {
+        return BodyKind::Multipart;
     }
     BodyKind::Other
 }
@@ -105,6 +173,19 @@ pub fn slots(ex: &Exchange) -> Vec<Slot> {
                 if let Ok(json) = serde_json::from_str::<Value>(body) {
                     for (pointer, value) in json_leaves(&json) {
                         out.push(Slot { loc: Loc::Json(pointer), value });
+                    }
+                }
+            }
+            crate::slots::BodyKind::Multipart => {
+                // A file's bytes are sent as they were; the form's text parts are values like any other.
+                for part in parts(ex).unwrap_or_default().into_iter().filter(|p| p.filename.is_none()) {
+                    match part_json(&part) {
+                        Some(json) => {
+                            for (pointer, value) in json_leaves(&json) {
+                                out.push(Slot { loc: Loc::Part(part.name.clone(), pointer), value });
+                            }
+                        }
+                        None => out.push(Slot { loc: Loc::Part(part.name, String::new()), value: part.value }),
                     }
                 }
             }

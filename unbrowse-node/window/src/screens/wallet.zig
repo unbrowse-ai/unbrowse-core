@@ -1,0 +1,422 @@
+//! Wallet (Wallet.tsx): the deposit agents pay from, what routes earned,
+//! pledges, agent keys (each with a cap and an expiry, its setup shown
+//! once), withdrawals and the node's identity on the chain.
+const std = @import("std");
+const nanoui = @import("nanoui");
+const ui = nanoui.ui;
+const kit = nanoui.kit;
+const look = @import("../look.zig");
+const fmt = @import("../fmt.zig");
+const types = @import("../types.zig");
+const app_mod = @import("../app.zig");
+const App = app_mod.App;
+const Move = app_mod.Move;
+
+const description = "Your agents pay detail fees from the deposit; what your routes earn is claimed into your wallet. All in test UNB on the local chain.";
+
+pub fn view(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    if (!a.chainUp()) {
+        const h = look.header(c, "Wallet", description);
+        h.end();
+        look.body(c, if (a.chainError()) |e| c.print("The local chain didn't start: {s}", .{e}) else "Starting the local chain…");
+        return;
+    }
+    const w = a.store.get(.wallet) orelse types.Wallet{};
+    {
+        const h = look.header(c, "Wallet", description);
+        defer h.end();
+        if (look.secondary(c, "Get test UNB", .{ .size = .md })) openMove(a, .faucet, w);
+        if (look.primary(c, "Add to deposit", .{ .size = .md })) openMove(a, .deposit, w);
+    }
+    if (a.store.err(.wallet)) |e| if (!a.store.keychain) look.failText(c, e);
+    if (a.err.len > 0 and !a.dialog_open) look.failText(c, a.err.get());
+    const withdraw_ready = w.pending_withdrawal > 0 and w.epoch >= w.withdraw_epoch;
+    const unpledge_ready = w.unpledging > 0 and w.epoch >= w.unpledge_epoch;
+    {
+        const r = ui.div(c).row().wFull().gap(16).itemsStart();
+        defer r.end();
+        card(c);
+        look.stat(c, "Deposit for your agents", fmt.unb(fa, w.deposit), "UNB", if (w.pending_withdrawal > 0) c.print("{s} leaving{s}", .{ fmt.unb(fa, w.pending_withdrawal), if (withdraw_ready) ", ready now" else c.print(" from epoch {d}", .{w.withdraw_epoch}) }) else "Agents pay detail fees from here", true);
+        c.end();
+        card(c);
+        look.stat(c, "In your wallet", fmt.unb(fa, w.held), "UNB", "Earnings land here when claimed", false);
+        look.stat(c, "Earned, all time", fmt.unb(fa, w.earned.entries + w.earned.holding), "UNB", c.print("{s} paid fetches claimed", .{fmt.count(fa, w.earned.lines)}), false);
+        look.stat(c, "Epoch", c.print("{d}", .{w.epoch}), "", c.print("Ends in {s}", .{fmt.duration(fa, w.epoch_ends_in)}), false);
+        c.end();
+    }
+    {
+        const r = ui.div(c).row().wFull().gap(16).itemsStart();
+        defer r.end();
+        {
+            const col = ui.div(c).column().grow().minW(0);
+            defer col.end();
+            const p = look.panel(c, "Earned by day", "From the chain's claims");
+            defer p.end();
+            look.panelBody(c);
+            const b = look.pad(c);
+            defer b.end();
+            const days = w.earned.by_day;
+            if (days.len > 0) {
+                const n = @min(days.len, 14);
+                const vals = fa.alloc(f64, n) catch return;
+                const labels = fa.alloc([]const u8, n) catch return;
+                for (days[days.len - n ..], 0..) |d, i| {
+                    vals[i] = d[1];
+                    labels[i] = fmt.day(fa, d[0] * 86400);
+                }
+                look.bars(c, vals, labels, 110);
+            } else look.body(c, "Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you 60% of its fee.");
+            kvRow(c, "As contributor (60% of each fee)", fmt.unbd(fa, w.earned.entries, 3));
+            kvRow(c, "As holder (your share of 10%)", fmt.unbd(fa, w.earned.holding, 3));
+            const r2 = ui.div(c).row().wFull().gap(12).itemsCenter();
+            defer r2.end();
+            look.small(c, "The node claims passed receipts every minute.");
+            if (look.secondary(c, "Claim now", .{ .loading = a.store.isBusy("claim") })) a.store.act(.generic, "claim", "claim_now", "{}");
+        }
+        {
+            const col = ui.div(c).column().grow().minW(0);
+            defer col.end();
+            const p = look.panel(c, "Pledges", c.print("{s} a listing, {s} a held route", .{ fmt.unbd(fa, w.p_list, 0), fmt.unbd(fa, w.p_hold, 0) }));
+            defer p.end();
+            look.panelBody(c);
+            const b = look.pad(c);
+            defer b.end();
+            const share: f32 = @floatCast(w.locked / @max(w.pledged, 1));
+            kit.progress(c, share, .{ .status = if (share >= 0.9) .warning else .neutral });
+            ui.text(c, c.print("{s} of {s} UNB in use. Room for {d} more listings or {d} held routes.", .{ fmt.unbd(fa, w.locked, 0), fmt.unbd(fa, w.pledged, 0), @floor(w.free / @max(w.p_list, 1)), @floor(w.free / @max(w.p_hold, 1)) }), .{ .size = 13.5, .wrap = true });
+            if (w.unpledging > 0) look.small(c, c.print("{s} UNB unpledging{s}", .{ fmt.unb(fa, w.unpledging), if (unpledge_ready) ", ready now." else c.print(", free from epoch {d}.", .{w.unpledge_epoch}) }));
+            look.small(c, "Pledges let your node list and hold. They never raise what it earns or where it ranks; calling routes needs none.");
+            const r2 = ui.div(c).row().gap(8);
+            defer r2.end();
+            if (look.secondary(c, "Pledge", .{})) openMove(a, .pledge, w);
+            if (look.secondary(c, "Unpledge", .{ .disabled = w.free <= 0 })) openMove(a, .unpledge, w);
+            if (unpledge_ready and look.primary(c, "Release unpledged UNB", .{ .loading = a.store.isBusy("unpledged") })) a.store.act(.generic, "unpledged", "unpledge", "{}");
+        }
+    }
+    price(a, c, w);
+    keys(a, c);
+    {
+        const r = ui.div(c).row().wFull().gap(16).itemsStart();
+        defer r.end();
+        {
+            const col = ui.div(c).column().grow().minW(0);
+            defer col.end();
+            const p = look.panel(c, "Withdraw from the deposit", "");
+            defer p.end();
+            look.panelBody(c);
+            const b = look.pad(c);
+            defer b.end();
+            look.body(c, "A withdrawal completes two epochs after you ask, so no agent's payment can be left without funds.");
+            const r2 = ui.div(c).row().gap(8);
+            defer r2.end();
+            if (look.secondary(c, "Ask to withdraw", .{ .disabled = w.deposit <= 0 })) openMove(a, .withdraw, w);
+            if (withdraw_ready and look.primary(c, "Complete withdrawal", .{ .loading = a.store.isBusy("withdraw") })) a.store.act(.generic, "withdraw", "withdraw", "{}");
+            const dev = if (a.store.get(.node_info)) |i| i.dev else false;
+            if (dev and look.ghost(c, "Advance a day (devnet)", .{ .size = .sm })) a.store.act(.generic, "day", "advance_day", "{}");
+        }
+        {
+            const col = ui.div(c).column().grow().minW(0);
+            defer col.end();
+            const p = look.panel(c, "Identity", c.print("Chain {d}, block {s}", .{ w.chain_id, fmt.count(fa, w.block) }));
+            defer p.end();
+            look.panelBody(c);
+            {
+                const it = look.item(c, "wallet", "Your wallet", "");
+                defer it.end();
+                look.mono(c, w.address, null);
+                it.right();
+                if (w.address.len > 0 and look.ghost(c, "Copy", .{})) {
+                    c.clipboard.write(c.clipboard.ctx, w.address);
+                    a.toaster.push(.{ .status = .success, .title = "Copied the wallet address", .duration = 2 });
+                }
+            }
+            look.rule(c);
+            const it = look.item(c, "settlement", "Settlement contract", "");
+            defer it.end();
+            look.mono(c, w.settlement, null);
+            it.right();
+        }
+    }
+}
+
+/// The node's price: one fee for every route it lists, set by hand or moved with demand once an epoch.
+fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
+    const fa = c.alloc();
+    const p = look.panel(c, "Your price", if (w.pricing.auto) c.print("Follows demand between {s} and {s} UNB", .{ fmt.unbd(fa, w.pricing.floor, 3), fmt.unbd(fa, w.pricing.ceiling, 3) }) else "Set by you");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    const r = ui.div(c).row().wFull().gap(16).itemsCenter();
+    defer r.end();
+    const col = ui.div(c).column().grow().gap(2);
+    look.label(c, if (w.fee > 0) c.print("{s} UNB a fetch, for every route you list", .{fmt.unbd(fa, w.fee, 3)}) else "No fee yet: set one to list routes");
+    look.small(c, if (w.pricing.auto) c.print("Each new epoch the fee moves up a tenth if more paid fetches came than the epoch before, down a tenth if fewer or none. Last epoch: {d} paid fetches.", .{w.pricing.lines}) else "One write on the chain reprices every listed route at once.");
+    col.end();
+    if (look.secondary(c, if (w.fee > 0) "Change price" else "Set price", .{})) {
+        a.open(.pricing);
+        a.auto_fee = w.pricing.auto;
+        var buf: [32]u8 = undefined;
+        a.fields[0].set(std.fmt.bufPrint(&buf, "{d}", .{if (w.fee > 0) w.fee else 0.1}) catch "");
+        a.fields[1].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.floor}) catch "");
+        a.fields[2].set(std.fmt.bufPrint(&buf, "{d}", .{w.pricing.ceiling}) catch "");
+    }
+}
+
+fn pricingDialog(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const d = kit.dialog(c, "pricing", &a.dialog_open, .{ .title = "Your price", .description = "Agents pay this fee per detail fetch that passes, on every route your node lists. 60% comes to you, 30% to the site, 10% to the nodes holding it.", .ok = "", .cancel = "", .width = 500 }) orelse return;
+    const fee = a.number(0) orelse 0;
+    const floor = a.number(1) orelse 0;
+    const ceiling = a.number(2) orelse 0;
+    {
+        const f = look.field(c, "Detail fee per fetch, UNB", .{ .hint = if (fee > 0) c.print("You earn {s} UNB each time an agent's fetch passes.", .{fmt.unbd(fa, fee * 0.6, 3)}) else "Set a fee above zero." });
+        _ = ui.textField(c, &a.fields[0], .{ .width = .fill });
+        f.end();
+    }
+    {
+        const r = ui.div(c).row().wFull().gap(16).itemsStart();
+        defer r.end();
+        const w = ui.div(c).column().grow().gap(2);
+        look.label(c, "Adjust with demand");
+        look.small(c, "Once an epoch: up a tenth when more paid fetches came than the epoch before, down a tenth when fewer or none, never past your bounds.");
+        w.end();
+        _ = ui.toggle(c, "", &a.auto_fee);
+    }
+    const bad_bounds = a.auto_fee and (floor <= 0 or ceiling < floor);
+    if (a.auto_fee) {
+        const r = ui.div(c).row().wFull().gap(12);
+        defer r.end();
+        inline for (.{ .{ 1, "Floor, UNB" }, .{ 2, "Ceiling, UNB" } }) |fl| {
+            const col = ui.div(c).column().grow().minW(0);
+            defer col.end();
+            const f = look.field(c, fl[1], .{});
+            _ = ui.textField(c, &a.fields[fl[0]], .{ .width = .fill });
+            f.end();
+        }
+    }
+    if (bad_bounds) look.failText(c, "Set a floor above zero and a ceiling at or above it.");
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        if (look.primary(c, "Save price", .{ .size = .md, .disabled = !(fee > 0) or bad_bounds, .loading = a.store.isBusy("price") }))
+            a.store.actWith(.close, "price", "set_pricing", .{ .fee = fee, .auto = a.auto_fee, .floor = if (a.auto_fee) floor else 0.01, .ceiling = if (a.auto_fee) ceiling else 1 });
+    }
+    _ = d.end();
+}
+
+fn card(c: *ui.Context) void {
+    _ = ui.div(c).row().grow().minW(0).gap(20).p(16).rounded(12).border(look.x(c).frame);
+}
+
+fn kvRow(c: *ui.Context, k: []const u8, v: []const u8) void {
+    const r = ui.div(c).row().wFull().gap(12);
+    defer r.end();
+    ui.text(c, k, .{ .size = 13, .color = look.x(c).text2 });
+    ui.spacer(c);
+    ui.text(c, v, .{ .size = 13, .mono = true });
+}
+
+const key_cols = [_]look.Col{
+    .{ .name = "Agent" },
+    .{ .name = "Spent this epoch", .w = 112, .end = true },
+    .{ .name = "Cap an epoch", .w = 96, .end = true },
+    .{ .name = "Asks you above", .w = 120 },
+    .{ .name = "Expires", .w = 96, .end = true },
+    .{ .name = "", .w = 64, .end = true },
+};
+
+fn keys(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const agents = a.store.list(.agents_list);
+    var live: f64 = 0;
+    for (agents) |ag| live += @floatFromInt(@intFromBool(!ag.revoked));
+    var new_key = false;
+    const t = look.tableHeadAction(c, "Agent keys", fmt.count(fa, live), &key_cols, "New agent key", &new_key);
+    defer t.end();
+    if (new_key) a.open(.new_key);
+    if (agents.len == 0) {
+        look.rule(c);
+        return look.empty(c, "No agent keys yet. Give each agent its own, with a cap and an expiry.");
+    }
+    for (agents) |ag| {
+        const tr = look.tableRow(c, c.print("key-{d}", .{ag.index}), false);
+        defer tr.end();
+        var spent: ?f64 = null;
+        for (a.store.list(.agents_spend)) |s| if (s.index == ag.index) {
+            spent = s.spent;
+        };
+        {
+            const cell = look.cellBox(c, key_cols[0]);
+            defer cell.end();
+            look.label(c, ag.name);
+            look.mono(c, fmt.short(fa, ag.address), null);
+        }
+        {
+            const cell = look.cellBox(c, key_cols[1]);
+            defer cell.end();
+            if (spent) |s| look.figure(c, c.print("{s} UNB", .{fmt.unb(fa, s)}), false) else look.figure(c, "None", true);
+        }
+        {
+            const cell = look.cellBox(c, key_cols[2]);
+            defer cell.end();
+            look.figure(c, c.print("{s} UNB", .{fmt.unbd(fa, ag.cap_unb, 0)}), false);
+        }
+        {
+            const cell = look.cellBox(c, key_cols[3]);
+            defer cell.end();
+            ui.text(c, if (ag.approval_usd > 0) c.print("${d} a payment", .{ag.approval_usd}) else "Every payment", .{ .size = 12.5, .color = look.x(c).text2 });
+        }
+        {
+            const cell = look.cellBox(c, key_cols[4]);
+            defer cell.end();
+            if (ag.revoked) look.chip(c, "Revoked", true) else look.figure(c, fmt.date(fa, ag.expires), false);
+        }
+        const cell = look.cellBox(c, key_cols[5]);
+        defer cell.end();
+        if (!ag.revoked and look.ghost(c, "Revoke", .{})) {
+            a.open(.revoke);
+            a.index = ag.index;
+            a.target.set(ag.name);
+        }
+    }
+}
+
+const MoveText = struct { title: []const u8, description: []const u8, cmd: []const u8, button: []const u8 };
+
+fn moveText(m: Move) MoveText {
+    return switch (m) {
+        .faucet => .{ .title = "Get test UNB", .description = "The local chain's faucet mints test UNB into your wallet. On Arc, the node buys UNB through the pool from your dollar balance instead.", .cmd = "faucet", .button = "Mint test UNB" },
+        .deposit => .{ .title = "Add to your agents' deposit", .description = "Moves UNB from your wallet into the Settlement contract, where your agents' payments are drawn.", .cmd = "deposit", .button = "Add to deposit" },
+        .withdraw => .{ .title = "Ask to withdraw", .description = "The amount leaves the deposit two epochs from now. Until then it still backs what your agents signed.", .cmd = "request_withdraw", .button = "Ask to withdraw" },
+        .pledge => .{ .title = "Pledge UNB", .description = "Pledged UNB backs listings (1,000 each) and held routes (100 each). It is refundable and earns nothing by itself.", .cmd = "pledge", .button = "Pledge" },
+        .unpledge => .{ .title = "Unpledge UNB", .description = "Only free pledged UNB can leave; it comes back after the unbonding period.", .cmd = "request_unpledge", .button = "Unpledge" },
+    };
+}
+
+fn maxOf(m: Move, w: types.Wallet) ?f64 {
+    return switch (m) {
+        .deposit, .pledge => w.held,
+        .withdraw => w.deposit,
+        .unpledge => w.free,
+        .faucet => null,
+    };
+}
+
+fn openMove(a: *App, m: Move, w: types.Wallet) void {
+    a.open(.move);
+    a.move = m;
+    var buf: [32]u8 = undefined;
+    const start: ?f64 = if (m == .faucet) 50000 else if (maxOf(m, w)) |mx| @floor(@min(mx, if (m == .pledge) 2000 else mx)) else null;
+    if (start) |s| if (s > 0) a.fields[0].set(std.fmt.bufPrint(&buf, "{d}", .{s}) catch "");
+}
+
+pub fn dialogs(a: *App, c: *ui.Context) void {
+    switch (a.dialog) {
+        .move => moveDialog(a, c),
+        .new_key => newKey(a, c),
+        .revoke => revoke(a, c),
+        .pricing => pricingDialog(a, c),
+        else => {},
+    }
+}
+
+fn footer(c: *ui.Context) ui.Div {
+    return ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+}
+
+fn moveDialog(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const m = moveText(a.move);
+    const w = a.store.get(.wallet) orelse types.Wallet{};
+    const max = maxOf(a.move, w);
+    const d = kit.dialog(c, "move", &a.dialog_open, .{ .title = m.title, .description = m.description, .ok = "", .cancel = "" }) orelse return;
+    const n = a.number(0) orelse 0;
+    const too_much = if (max) |mx| n > mx else false;
+    {
+        const f = look.field(c, "Amount, UNB", .{ .hint = if (max) |mx| c.print("{s} UNB available.", .{fmt.unb(fa, mx)}) else "" });
+        _ = ui.textField(c, &a.fields[0], .{ .width = .fill });
+        f.end();
+    }
+    if (too_much) look.failText(c, "That's more than you have.");
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        if (look.primary(c, m.button, .{ .size = .md, .disabled = !(n > 0) or too_much, .loading = a.store.isBusy("go") })) a.store.actWith(.close, "go", m.cmd, .{ .amount = n });
+    }
+    _ = d.end();
+}
+
+/// US-004: a key per agent, its cap and expiry set on the chain. The setup
+/// string is shown once, then wiped from this window's memory.
+fn newKey(a: *App, c: *ui.Context) void {
+    if (a.setup) |setup| {
+        const d = kit.dialog(c, "newkey", &a.dialog_open, .{ .title = c.print("{s}'s key is ready", .{a.target.get()}), .description = "Give the agent this setup once. It won't be shown again; a lost one means a new key.", .ok = "", .cancel = "", .width = 520 }) orelse return;
+        look.well(c, setup);
+        if (look.secondary(c, "Copy setup string", .{})) {
+            c.clipboard.write(c.clipboard.ctx, setup);
+            a.toaster.push(.{ .status = .success, .title = "Copied the setup string", .duration = 2 });
+        }
+        look.small(c, "The agent then searches, learns and calls routes by itself: tools unbrowse_search, unbrowse_learn and unbrowse_call.");
+        {
+            const f = footer(c);
+            defer f.end();
+            if (look.primary(c, "Done", .{ .size = .md })) a.close();
+        }
+        _ = d.end();
+        return;
+    }
+    const d = kit.dialog(c, "newkey", &a.dialog_open, .{ .title = "New agent key", .description = "Derived from your root key; the agent never sees the root key. Its cap and expiry are set on the chain, which enforces them too.", .ok = "", .cancel = "", .width = 480 }) orelse return;
+    if (a.fields[1].len == 0 and a.fields[2].len == 0 and a.fields[3].len == 0) {
+        a.fields[1].set("100");
+        a.fields[2].set("30");
+        a.fields[3].set("25");
+    }
+    const rows = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "Agent name", "Claude Code", "" },
+        .{ "Cap an epoch, UNB", "", "Spending past it is refused before signing and again by the contract." },
+        .{ "Expires after, days", "", "" },
+        .{ "Ask me for payments above, USD", "", "Bigger payments wait up to five minutes for you in this window; no answer declines them." },
+    };
+    for (rows, 0..) |r, i| {
+        ui.key(c, c.print("kf-{d}", .{i}));
+        const f = look.field(c, r[0], .{ .hint = r[2] });
+        _ = ui.textField(c, &a.fields[i], .{ .width = .fill, .placeholder = r[1] });
+        f.end();
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        const name = a.field(0);
+        if (look.primary(c, "Create key", .{ .size = .md, .disabled = name.len == 0, .loading = a.store.isBusy("create") })) {
+            a.target.set(name);
+            a.store.actWith(.agent_create, "create", "agent_create", .{
+                .name = name,
+                .cap_unb = a.number(1) orelse 0,
+                .days = @as(u64, @intFromFloat(@max(0, a.number(2) orelse 0))),
+                .approval_usd = a.number(3) orelse 0,
+            });
+        }
+    }
+    _ = d.end();
+}
+
+fn revoke(a: *App, c: *ui.Context) void {
+    const name = a.target.get();
+    const d = kit.dialog(c, "revoke", &a.dialog_open, .{ .title = c.print("Revoke {s}'s key?", .{name}), .description = "Revoking is an on-chain write. What the key signed before still pays; nothing it signs after does, from the next epoch.", .ok = "", .cancel = "" }) orelse return;
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Keep the key", .{ .size = .md })) a.close();
+        if (look.danger(c, c.print("Revoke {s}'s key", .{name}), .{ .loading = a.store.isBusy("revoke") })) a.store.actWith(.close, "revoke", "agent_revoke", .{ .index = a.index });
+    }
+    _ = d.end();
+}

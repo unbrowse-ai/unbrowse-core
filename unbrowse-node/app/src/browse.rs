@@ -1,0 +1,385 @@
+//! The node's browser, driven by hand: an agent that has to act on a page (log in, fill a form, send a message)
+//! opens, reads, clicks and types through the node, never a browser of its own. Every action runs in the node's
+//! browser, in the site's own profile, with capture on, so the flow is the node's to learn from
+//! (`learn::learn_browsed`): the call the agent's typing set off becomes a route, and the logins it used stay here.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+
+use unbrowse_learn::identity::{at_or_under, on_site, site_of};
+
+use crate::store::{self, Activity};
+
+/// What an agent may ask the browser to do: the page-driving commands, never the ones that pick another browser,
+/// profile or session.
+const COMMANDS: &[&str] = &[
+    "open", "goto", "navigate", "snapshot", "click", "dblclick", "fill", "type", "press", "select", "check", "uncheck",
+    "hover", "focus", "scroll", "scrollintoview", "upload", "get", "is", "find", "wait", "back", "forward", "reload",
+    "eval", "screenshot", "close",
+];
+
+/// The flags those commands read. A flag outside these would be one that launches the browser some other way.
+const FLAGS: &[&str] = &[
+    "-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full", "--text", "--url", "--load",
+    "--fn", "--timeout", "--annotate",
+];
+
+/// The site the agent last browsed, for a command that names none.
+static LAST: Mutex<Option<String>> = Mutex::new(None);
+
+/// What the agent said it is doing on each site: what the node names the routes it learns there.
+static GOALS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// What the agent read off each site's pages (a snapshot, a value, a script's answer), newest last, with when: the
+/// call whose answer holds it is the one that answered the page. Kept in memory only, never logged.
+static READS: Mutex<Vec<(String, f64, String)>> = Mutex::new(Vec::new());
+
+/// How much of one read is kept, and how many reads.
+const READ_LIMIT: usize = 32 << 10;
+const READS_KEPT: usize = 40;
+
+/// What the agent read on `site`, with when.
+pub fn reads(site: &str) -> Vec<(f64, String)> {
+    READS.lock().unwrap().iter().filter(|(s, _, _)| s == site).map(|(_, t, text)| (*t, text.clone())).collect()
+}
+
+/// What the agent typed on each site lately, held in memory only: a click waits for the request that carries it.
+static TYPED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+const TYPED_KEPT: usize = 8;
+
+/// The routes learned from browsing each site since its browser opened. Each browse reply names them, so the agent
+/// calls a route as soon as it exists instead of clicking through its flow again.
+static LEARNED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Notes a route learned (or found already known) from browsing `site`.
+pub fn note_learned(site: &str, id: &str) {
+    let mut learned = LEARNED.lock().unwrap();
+    if !learned.iter().any(|(s, i)| s == site && i == id) {
+        learned.push((site.to_string(), id.to_string()));
+    }
+}
+
+/// The routes learned from browsing `site` since its browser opened, oldest first.
+pub fn learned(site: &str) -> Vec<String> {
+    LEARNED.lock().unwrap().iter().filter(|(s, _)| s == site).map(|(_, i)| i.clone()).collect()
+}
+
+/// Waits for what a command set off to land. A request carrying something typed on the site ends the wait as soon
+/// as it is logged (it was sent and answered); else the wait ends once the site's own hosts have been quiet for
+/// `quiet`. Other hosts' calls (a page's ads and beacons, which never stop) keep nothing waiting. `most` at the
+/// longest.
+pub fn settle(site: &str, quiet: std::time::Duration, most: std::time::Duration) {
+    use std::io::{Read, Seek, SeekFrom};
+    let log = capture_dir().join(format!("{}.jsonl", session_of(site)));
+    let suffix = site_of(site);
+    let typed: Vec<String> = TYPED.lock().unwrap().iter().filter(|(s, _)| *s == site).map(|(_, v)| v.clone()).collect();
+    let mut at = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    let mut partial = Vec::new();
+    let (start, mut still) = (std::time::Instant::now(), std::time::Instant::now());
+    while start.elapsed() < most {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let mut fresh = Vec::new();
+        if let Ok(mut f) = std::fs::File::open(&log) {
+            if f.seek(SeekFrom::Start(at)).is_ok() && f.read_to_end(&mut fresh).is_ok() {
+                at += fresh.len() as u64;
+            }
+        }
+        partial.extend(fresh);
+        let mut own = false;
+        if let Some(end) = partial.iter().rposition(|&b| b == b'\n') {
+            let lines: Vec<u8> = partial.drain(..=end).collect();
+            for line in String::from_utf8_lossy(&lines).lines() {
+                if carries_typed(line, &typed) {
+                    return;
+                }
+                own |= own_exchange(line, &suffix);
+            }
+        }
+        if own {
+            still = std::time::Instant::now();
+        } else if still.elapsed() >= quiet {
+            return;
+        }
+    }
+}
+
+/// Whether a browsing log line is a request that sent one of the typed values, as typed or as a URL carries it.
+fn carries_typed(line: &str, typed: &[String]) -> bool {
+    if typed.is_empty() || !line.contains("\"exchange\"") {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+    if v["type"] != "exchange" {
+        return false;
+    }
+    let request = v.pointer("/entry/request").map(|r| r.to_string()).unwrap_or_default();
+    typed.iter().any(|t| unbrowse_learn::trace::carries_text(&request, t))
+}
+
+/// Whether a browsing log line is an exchange with one of the site's own hosts.
+fn own_exchange(line: &str, suffix: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+    v["type"] == "exchange"
+        && v.pointer("/entry/request/url")
+            .and_then(|u| u.as_str())
+            .is_some_and(|u| on_site(u, suffix))
+}
+
+/// Whether anything was typed on `site` lately.
+pub fn typed_on(site: &str) -> bool {
+    TYPED.lock().unwrap().iter().any(|(s, _)| s == site)
+}
+
+/// Forgets what browsing `site` learned and what was typed there: its browser closed.
+pub fn forget_learned(site: &str) {
+    LEARNED.lock().unwrap().retain(|(s, _)| s != site);
+    TYPED.lock().unwrap().retain(|(s, _)| s != site);
+}
+
+/// Remembers what the agent is doing on `site`.
+pub fn set_goal(site: &str, goal: &str) {
+    let mut goals = GOALS.lock().unwrap();
+    goals.retain(|(s, _)| s != site);
+    if !goal.trim().is_empty() {
+        goals.push((site.to_string(), goal.trim().to_string()));
+    }
+}
+
+/// What the agent last said it is doing on `site`.
+pub fn goal_of(site: &str) -> Option<String> {
+    GOALS.lock().unwrap().iter().find(|(s, _)| s == site).map(|(_, g)| g.clone())
+}
+
+/// Where every browsing session's log lands: the node's to learn from, beside its other data.
+pub fn capture_dir() -> PathBuf {
+    store::home().join("browse")
+}
+
+/// The session for a site: one browser per site, so a login holds across the agent's steps.
+pub fn session_of(site: &str) -> String {
+    format!("browse_{}", site.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
+}
+
+/// The browser engine's CLI: `UNBROWSE_BROWSER`, else `agent-browser` beside the node, else the CLI built beside
+/// the engine the node links. Never the PATH's: an `agent-browser` there may be a build without capture, and
+/// browsing through it would teach the node nothing.
+fn binary() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("UNBROWSE_BROWSER") {
+        return Ok(PathBuf::from(p));
+    }
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("agent-browser")));
+    let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../unbrowse-browser/cli/target");
+    [beside, Some(engine.join("release/agent-browser")), Some(engine.join("debug/agent-browser"))]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "the node can't find its browser: set UNBROWSE_BROWSER to the agent-browser binary".into())
+}
+
+/// Checks the command is one an agent may give, and says which site it acts on: the opened page's, else the one
+/// named, else the last one browsed.
+fn site_for(args: &[String], site: Option<&str>) -> Result<(String, Option<url::Url>), String> {
+    let verb = args.first().ok_or("say what to do, e.g. [\"open\", \"https://example.com\"] or [\"snapshot\", \"-i\"]")?;
+    if !COMMANDS.contains(&verb.as_str()) {
+        return Err(format!("the node's browser doesn't take {verb}; it takes {}", COMMANDS.join(", ")));
+    }
+    if let Some(flag) = args.iter().find(|a| a.starts_with('-') && a.len() > 1 && !FLAGS.contains(&a.split('=').next().unwrap_or(a))) {
+        if !flag[1..].chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return Err(format!("{flag} isn't for agents: the node picks the browser, its profile and its session"));
+        }
+    }
+    let opened = matches!(verb.as_str(), "open" | "goto" | "navigate")
+        .then(|| args.get(1))
+        .flatten()
+        .map(|u| u.parse::<url::Url>().map_err(|e| format!("not a URL: {e}")))
+        .transpose()?;
+    if let Some(u) = &opened {
+        if !matches!(u.scheme(), "http" | "https") {
+            return Err("only http and https pages can be browsed".into());
+        }
+    }
+    let site = match (&opened, site.filter(|s| !s.trim().is_empty())) {
+        (Some(u), _) => u.host_str().map(site_of),
+        (None, Some(s)) => Some(site_of(s.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(s))),
+        (None, None) => LAST.lock().unwrap().clone(),
+    }
+    .ok_or("open a page first: [\"open\", \"https://…\"]")?;
+    Ok((site, opened))
+}
+
+/// Which site a command acts on, once it is known to be one an agent may give.
+pub fn site(args: &[String], site: Option<&str>) -> Result<String, String> {
+    site_for(args, site).map(|(s, _)| s)
+}
+
+/// Runs one command in the node's browser for `who`, and returns what the browser printed (a snapshot, a value,
+/// a confirmation). The first page of a site opens headless in the site's profile: no window appears unless
+/// the door needs a person.
+pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, String> {
+    let settings = store::load_settings();
+    if settings.paused {
+        return Err("the node is paused by its owner".into());
+    }
+    let (site, opened) = site_for(args, site)?;
+    if settings.excluded.iter().any(|e| at_or_under(&site, e)) {
+        return Err(format!("{site} is excluded from mapping in Settings"));
+    }
+    let mut cmd = cli(&site)?;
+    if let Some(u) = &opened {
+        let host = u.host_str().unwrap_or_default();
+        let profile = store::home().join("profiles").join(host);
+        cmd.args(["--profile"]).arg(profile).args(["--args", "--disable-blink-features=AutomationControlled"]);
+    }
+    let out = cmd.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))?;
+    *LAST.lock().unwrap() = Some(site.clone());
+    let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    let err = String::from_utf8_lossy(&out.stderr).trim_end().to_string();
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.to_string(),
+        site: site.clone(),
+        what: described(args),
+        kind: "browse".into(),
+        result: if out.status.success() { "done" } else { "failed" }.into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: (!out.status.success()).then(|| err.chars().take(200).collect()),
+    });
+    if !out.status.success() {
+        return Err(if err.is_empty() { text } else { err });
+    }
+    if let (Some("fill" | "type"), Some(value)) = (args.first().map(String::as_str), args.get(2).filter(|v| v.trim().len() >= 2)) {
+        let mut typed = TYPED.lock().unwrap();
+        typed.push((site.clone(), value.clone()));
+        let n = typed.len();
+        if n > TYPED_KEPT {
+            typed.drain(..n - TYPED_KEPT);
+        }
+    }
+    if matches!(args.first().map(String::as_str), Some("snapshot" | "get" | "eval")) && !text.is_empty() {
+        let mut reads = READS.lock().unwrap();
+        let mut end = text.len().min(READ_LIMIT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        reads.push((site.clone(), store::now() as f64, text[..end].to_string()));
+        let n = reads.len();
+        if n > READS_KEPT {
+            reads.drain(..n - READS_KEPT);
+        }
+    }
+    Ok(text)
+}
+
+/// The action as the activity log shows it: what was done and where, never what was typed or run.
+fn described(args: &[String]) -> String {
+    let verb = args.first().map(String::as_str).unwrap_or_default();
+    let target = args.get(1).map(String::as_str).unwrap_or_default();
+    match verb {
+        "fill" | "type" => format!("Typed into {target}"),
+        "eval" => "Ran a script on the page".into(),
+        "upload" => format!("Uploaded a file to {target}"),
+        "open" | "goto" | "navigate" => format!("Opened {}", target.split('?').next().unwrap_or(target)),
+        _ if target.is_empty() => format!("Browser: {verb}"),
+        _ => format!("Browser: {verb} {target}"),
+    }
+}
+
+/// Where the node's browsers listen: their own folder, apart from any other agent-browser on this machine.
+fn sockets() -> PathBuf {
+    store::home().join("browser")
+}
+
+/// The browser CLI for a site's session. Every command the node gives goes through this, with capture on: the
+/// first command starts the session's browser, and a browser started without capture would record nothing for the
+/// node to learn.
+fn cli(site: &str) -> Result<Command, String> {
+    let (dir, sockets) = (capture_dir(), sockets());
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&sockets);
+    let mut cmd = Command::new(binary()?);
+    cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).args(["--session", &session_of(site)]);
+    Ok(cmd)
+}
+
+/// The cookies the node's browser holds now, each with the domain it was set for: the session a route learned from
+/// this browsing runs with. Asking never starts a browser that isn't running.
+pub fn cookies(site: &str) -> Vec<(String, String, String)> {
+    if !sockets().join(format!("{}.sock", session_of(site))).exists() {
+        return Vec::new();
+    }
+    let Ok(mut cmd) = cli(site) else { return Vec::new() };
+    let Ok(out) = cmd.args(["--json", "cookies", "get"]).output() else { return Vec::new() };
+    unbrowse_learn::mint::cookies_of(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The DevTools address of the node's browser for a site, when one is running: a walk or a heal on that site
+/// works in it, since the site's profile can only be open in one browser at a time.
+pub fn cdp_of(site: &str) -> Option<String> {
+    let site = site_of(site);
+    if !sockets().join(format!("{}.sock", session_of(&site))).exists() {
+        return None;
+    }
+    let out = cli(&site).ok()?.args(["get", "cdp-url"]).output().ok()?;
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && url.starts_with("ws")).then_some(url)
+}
+
+/// The last site browsed, if any.
+pub fn last_site() -> Option<String> {
+    LAST.lock().unwrap().clone()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_request_carrying_what_was_typed_is_one_that_landed() {
+        let line = |u: &str, body: &str| format!(r#"{{"type":"exchange","entry":{{"request":{{"url":"{u}","postData":{{"text":{body}}}}}}}}}"#);
+        let typed = vec!["rust async".to_string()];
+        assert!(super::carries_typed(&line("https://api.search.example/q?query=rust%20async", "\"\""), &typed));
+        assert!(super::carries_typed(&line("https://api.search.example/q?query=rust+async", "\"\""), &typed));
+        assert!(super::carries_typed(&line("https://api.search.example/q", r#""{\"params\":\"rust async\"}""#), &typed));
+        assert!(!super::carries_typed(&line("https://ads.tracker.example/pixel", "\"\""), &typed));
+        assert!(!super::carries_typed(&line("https://api.search.example/q?query=rust%20async", "\"\""), &[]));
+    }
+
+    #[test]
+    fn only_the_sites_own_calls_keep_a_click_waiting() {
+        let line = |u: &str| format!(r#"{{"type":"exchange","entry":{{"request":{{"url":"{u}"}}}}}}"#);
+        assert!(super::own_exchange(&line("https://www.shop.example/api/send"), "shop.example"));
+        assert!(super::own_exchange(&line("https://shop.example/"), "shop.example"));
+        assert!(!super::own_exchange(&line("https://ads.tracker.example/pixel"), "shop.example"));
+        assert!(!super::own_exchange(&line("https://notshop.example/"), "shop.example"));
+        assert!(!super::own_exchange(r#"{"type":"action","kind":"click"}"#, "shop.example"));
+    }
+
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// An agent drives pages; the browser, its profile and its session are the node's.
+    #[test]
+    fn an_agent_drives_the_page_never_the_browser() {
+        let (site, opened) = site_for(&args(&["open", "https://www.shop.co.uk/item/1"]), None).unwrap();
+        assert_eq!(site, "shop.co.uk");
+        assert!(opened.is_some());
+        assert_eq!(site_for(&args(&["snapshot", "-i"]), Some("www.shop.co.uk")).unwrap().0, "shop.co.uk");
+        assert!(site_for(&args(&["open", "https://a.example", "--profile", "/tmp/x"]), None).is_err());
+        assert!(site_for(&args(&["click", "@e1", "--cdp", "9222"]), Some("a.example")).is_err());
+        assert!(site_for(&args(&["auth", "login", "x"]), Some("a.example")).is_err());
+        assert!(site_for(&args(&["open", "file:///etc/passwd"]), None).is_err());
+        assert!(site_for(&args(&["scroll", "down", "-500"]), Some("a.example")).is_ok(), "a negative number is no flag");
+    }
+
+    /// What was typed never reaches the activity log.
+    #[test]
+    fn the_log_never_holds_what_was_typed() {
+        assert_eq!(described(&args(&["fill", "@e4", "hunter2"])), "Typed into @e4");
+        assert_eq!(described(&args(&["eval", "document.cookie"])), "Ran a script on the page");
+        assert_eq!(described(&args(&["open", "https://a.example/s?q=secret"])), "Opened https://a.example/s");
+    }
+}

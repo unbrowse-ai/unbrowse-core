@@ -63,6 +63,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cookie_rides_only_to_the_host_it_was_set_for() {
+        assert!(sent_to(".shop.example", "www.shop.example"));
+        assert!(sent_to("shop.example", "shop.example"));
+        assert!(sent_to("www.shop.example", "www.shop.example"));
+        assert!(!sent_to(".ads.example", "www.shop.example"));
+        assert!(!sent_to("api.shop.example", "www.shop.example"));
+        assert!(!sent_to("op.example", "www.shop.example"));
+        assert!(!sent_to("", "www.shop.example"));
+    }
+
+    #[test]
     fn sessions_absorb_over_their_own_values() {
         let mut base = MintedSession {
             cookies: HashMap::from([("a".into(), "1".into())]),
@@ -86,6 +97,39 @@ mod tests {
         let lines = read_capture(&path);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["type"], "exchange");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The walk says what Chrome measured: a beacon is a `Ping` whatever it answers, and a frame's page is not the
+    /// walk's page. The main frame is the frame of the walk's first document.
+    #[test]
+    fn the_walk_keeps_chromes_types_and_frames() {
+        let dir = std::env::temp_dir().join(format!("core-frames-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |kind: &str, id: &str, url: &str, ty: &str, frame: &str, mime: &str, body: &str| {
+            if kind == "request" {
+                serde_json::json!({"type": "request", "requestId": id, "method": "GET", "url": url, "headers": {}, "resourceType": ty, "frameId": frame})
+            } else {
+                serde_json::json!({"type": "response", "requestId": id, "url": url, "status": 200, "mimeType": mime, "headers": {}, "body": body})
+            }
+        };
+        let walk = [
+            line("request", "1", "https://shop.example/", "Document", "MAIN", "", ""),
+            line("response", "1", "https://shop.example/", "", "", "text/html", "<html>the page</html>"),
+            line("request", "2", "https://shop.example/beacon", "Ping", "MAIN", "", ""),
+            line("response", "2", "https://shop.example/beacon", "", "", "application/json", "{\"ok\":true}"),
+            line("request", "3", "https://widget.test/frame", "Document", "CHILD", "", ""),
+            line("response", "3", "https://widget.test/frame", "", "", "text/html", "<html>a widget</html>"),
+        ];
+        let text: String = walk.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(capture_path(&dir, "w"), text).unwrap();
+        let har = walk_har(&dir, "w");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        let kinds: Vec<&str> = entries.iter().map(|e| e["_resourceType"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["Document", "Ping", "Document"]);
+        let main: Vec<bool> = entries.iter().map(|e| e["_mainFrame"].as_bool().unwrap()).collect();
+        assert_eq!(main, [true, true, false]);
+        assert_eq!(walk_page(&dir, "w").map(|(_, _, body)| body).as_deref(), Some("<html>the page</html>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -114,13 +158,63 @@ pub struct MintOptions {
     /// owns no browser at all, and the session is the one the human already
     /// has open.
     pub cdp_endpoint: Option<String>,
+    /// Where pictures of the walk go while it runs (`screencast`); None: none taken.
+    pub frames: Option<crate::screencast::FrameSink>,
+    /// Browse a little while the page settles: scroll to the end and press a visible "more" or "next" control a
+    /// few times. A page that arrives server-rendered calls its own data API only when the reader asks for more,
+    /// so a walk that only waits never sees that call.
+    pub browse: bool,
+    /// Route every request through Rust (`intercept`), which checks the target
+    /// resolves public and pins the address. Off by default: the browser's own
+    /// connection is part of the identity it presents — its TLS handshake and
+    /// HTTP/2 settings are read by the site — and a proxy that answers on its
+    /// behalf advertises the proxy instead.
+    pub intercept: bool,
+}
+
+/// One nudge of the reader: scroll to the end, and press the first visible control whose words ask for more.
+/// Nothing here knows a site; it reads the words pages use.
+const NUDGE: &str = r#"(() => {
+  window.scrollTo(0, document.documentElement.scrollHeight);
+  const words = /^(show|load|view|see)\s+more\b|^more\s+results\b|^next(\s+page)?\b|^›$|^»$/i;
+  const el = [...document.querySelectorAll('button, a[role=button], [role=button], a[rel=next]')]
+    .find(e => e.offsetParent && words.test((e.innerText || e.getAttribute('aria-label') || '').trim()));
+  if (el) { el.scrollIntoView({block: 'center'}); el.click(); return 'pressed: ' + (el.innerText || '').trim().slice(0, 40); }
+  return 'scrolled';
+})()"#;
+
+// Inspect rendered page state, not cookie presence or URL substrings: a
+// Cloudflare interstitial keeps the protected URL and can issue cookies while
+// still refusing navigation. Ordinary pages may load Turnstile widgets, so a
+// widget alone is not a blocked document.
+const PAGE_STATE: &str = r#"(() => {
+  const title = document.title.toLowerCase();
+  const text = (document.body?.innerText || '').slice(0, 16000).toLowerCase();
+  const blocked = !!window._cf_chl_opt
+    || /just a moment|human verification|performing security verification|access denied/.test(title)
+    || /performing security verification|verify you are human|verify you’re a human/.test(text);
+  if (blocked) return 'challenge';
+  if (location.href === 'about:blank' || document.readyState === 'loading' || !document.body) return 'loading';
+  return 'ready';
+})()"#;
+
+async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> String {
+    client.send_command(
+        "Runtime.evaluate",
+        Some(serde_json::json!({"expression": PAGE_STATE, "returnByValue": true})),
+        Some(session),
+    ).await.ok()
+        .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
+        .unwrap_or_else(|| "loading".to_string())
 }
 
 /// Mint a session: walk one URL in a real browser and hand back everything the
 /// walk issued — cookies and widget tokens — for plain HTTP to carry.
 ///
 /// This is the whole browser dependency in one call: launch, navigate, wait,
-/// harvest. The caller never sees CDP.
+/// harvest. An unresolved challenge returns an error, never a partial jar.
+/// Headed browsers remain open for a human handoff until closed by the user;
+/// attached browsers are always left under their original owner's control.
 pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     use crate::cdp::chrome::{launch_chrome, LaunchOptions};
     use crate::cdp::client::CdpClient;
@@ -155,6 +249,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             (CdpClient::connect(&chrome.ws_url).await?, Some(chrome))
         }
     };
+    let client = std::sync::Arc::new(client);
     let mut chrome = launched;
 
     // Which page session to walk: when attaching, open our own tab so the
@@ -162,6 +257,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     // page (Chrome replaces its initial about:blank target as it starts, so
     // list and attach together, and retry).
     let mut session_id = String::new();
+    let mut own_tab: Option<String> = None;
     if opts.cdp_endpoint.is_some() {
         if let Ok(created) = client
             .send_command(
@@ -172,6 +268,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             .await
         {
             if let Some(id) = created.get("targetId").and_then(|v| v.as_str()) {
+                own_tab = Some(id.to_string());
                 if let Ok(attached) = client
                     .send_command(
                         "Target.attachToTarget",
@@ -231,6 +328,24 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         return Err("no attachable page target".to_string());
     }
 
+    let walked = walk_tab(&client, &session_id, &mut chrome, &opts).await;
+    // The tab the walk opened in someone else's browser closes with the walk: a burst of walks must not leave a tab
+    // each. Only a door left for a person to pass keeps its tab open.
+    if let Some(id) = own_tab {
+        if !walked.as_ref().is_err_and(|e| e.starts_with("mint unresolved (")) {
+            let _ = client.send_command("Target.closeTarget", Some(serde_json::json!({ "targetId": id })), None).await;
+        }
+    }
+    walked
+}
+
+/// The walk itself, in the page session the mint chose.
+async fn walk_tab(
+    client: &std::sync::Arc<crate::cdp::client::CdpClient>,
+    session_id: &String,
+    chrome: &mut Option<crate::cdp::chrome::ChromeProcess>,
+    opts: &MintOptions,
+) -> Result<MintedSession, String> {
     let _ = client
         .send_command(
             "Network.enable",
@@ -248,6 +363,49 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             Some(&session_id),
         )
         .await?;
+
+    // The browser's own identity, before the page reads it: a launch mode is
+    // not a product, and a page that can see the mode knows the session is
+    // machine-driven before any script runs.
+    if let Err(e) = crate::fingerprint::apply_browser_identity(&client, &session_id).await {
+        eprintln!("[identity] {e}");
+    }
+    // A window is bigger than its page and fits on a screen. Headless reports
+    // the opposite of both, which no real display produces.
+    if let Err(e) =
+        crate::fingerprint::apply_window_metrics(&client, &session_id, (1280, 720)).await
+    {
+        eprintln!("[identity] {e}");
+    }
+
+    // Fetch interception: every HTTP request goes through Rust with DNS pinning
+    // and public-IP validation. The browser cannot connect out on its own.
+    // Off unless asked for: the connection is part of what the browser is,
+    // and a request answered from Rust carries Rust's handshake, not Chrome's.
+    let _intercept = if opts.intercept {
+        let tap = client.subscribe_methods(&["Fetch.requestPaused"]);
+        match crate::intercept::enable_fetch_interception(&client, &session_id).await {
+            Ok(()) => Some(crate::intercept::InterceptGuard::new(
+                crate::intercept::spawn_intercept_loop(
+                    std::sync::Arc::clone(&client),
+                    session_id.clone(),
+                    tap,
+                ),
+            )),
+            Err(e) => {
+                eprintln!("[intercept] Fetch.enable failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Pictures for whoever watches the walk: started before the page, so the first paint is in them.
+    let mut cast = match opts.frames.clone() {
+        Some(sink) => crate::screencast::Screencast::start(&client, &session_id, sink).await,
+        None => None,
+    };
     client
         .send_command(
             "Page.navigate",
@@ -280,74 +438,81 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         if tokio::time::Instant::now() >= pass_deadline {
             break;
         }
-        let probe = client
-            .send_command(
-                "Runtime.evaluate",
-                Some(serde_json::json!({
-                    "expression": "document.title + '|' + location.href",
-                    "returnByValue": true,
-                })),
-                Some(&session_id),
-            )
-            .await
-            .ok();
-        let seen = probe
-            .as_ref()
-            .and_then(|p| p.pointer("/result/value").and_then(|v| v.as_str()))
-            .unwrap_or_default()
-            .to_string();
-        let still_a_door = seen.contains("Just a moment")
-            || seen.contains("Human Verification")
-            || seen.contains("Performing security verification")
-            || seen.contains("Access Denied")
-            || seen.contains("captcha");
-        if !still_a_door && !seen.is_empty() {
+        if page_state(&client, &session_id).await == "ready" {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        match cast.as_mut() {
+            Some(c) => c.pump(&client, &session_id, std::time::Duration::from_millis(400)).await,
+            None => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
+        }
+    }
+    if let Some(c) = cast.as_mut() {
+        c.stop_pumping();
     }
 
-    let deadline = tokio::time::Instant::now()
+    let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
+    // its cookies, bound to them, and often handed to the page where no response shows them on their own.
+    let mut header_tokens: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
+    // Browsing: a nudge every 1.5 s, up to four, each giving the page time to answer before the walk ends.
+    let nudge_every = std::time::Duration::from_millis(1_500);
+    let mut next_nudge = tokio::time::Instant::now() + nudge_every;
+    let mut nudges = 0;
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             break;
         }
-        match tokio::time::timeout(deadline - now, events.recv()).await {
+        if opts.browse && nudges < 4 && now >= next_nudge {
+            let _ = client
+                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": NUDGE, "returnByValue": true })), Some(&session_id))
+                .await;
+            nudges += 1;
+            next_nudge = now + nudge_every;
+            deadline = deadline.max(now + std::time::Duration::from_millis(2_500));
+            continue;
+        }
+        let wait_until = if opts.browse && nudges < 4 { deadline.min(next_nudge) } else { deadline };
+        match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Ok(msg)) => {
+                if let Some(c) = cast.as_mut() {
+                    c.tick();
+                    if msg.text.contains("\"Page.screencastFrame\"") {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                            c.take(&client, &session_id, &v).await;
+                        }
+                        continue;
+                    }
+                }
                 if let Some(log) = log.as_mut() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         // Responses too: the route DAG is built from the whole
                         // walk — requests and what they answered — not just the
                         // requests. A trace without responses cannot be learned.
-                        if v.get("method").and_then(|m| m.as_str()) == Some("Network.responseReceived") {
+                        // A response's headers arrive before its body has loaded (a fetch or XHR streams in
+                        // after `responseReceived`), so the headers wait here and the body is read when Chrome
+                        // reports the load finished. Asking at `responseReceived` returns nothing for most API calls.
+                        let method = v.get("method").and_then(|m| m.as_str()).unwrap_or_default();
+                        let request_id = v
+                            .pointer("/params/requestId")
+                            .and_then(|r| r.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        if method == "Network.responseReceived" {
                             let resp = v.pointer("/params/response").cloned().unwrap_or_default();
-                            let request_id = v
-                                .pointer("/params/requestId")
-                                .and_then(|r| r.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            // The body, while Chrome still holds it.
-                            let body = client
-                                .send_command(
-                                    "Network.getResponseBody",
-                                    Some(serde_json::json!({ "requestId": request_id })),
-                                    Some(&session_id),
-                                )
-                                .await
-                                .ok()
-                                .and_then(|b| b.get("body").and_then(|x| x.as_str()).map(|s| s.to_string()))
-                                .unwrap_or_default();
-                            log.write(serde_json::json!({
-                                "type": "response",
-                                "t": now_secs(),
-                                "url": resp.get("url").cloned().unwrap_or_default(),
-                                "status": resp.get("status").cloned().unwrap_or_default(),
-                                "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
-                                "headers": resp.get("headers").cloned().unwrap_or_default(),
-                                "body": body.chars().take(200_000).collect::<String>(),
-                            }));
+                            awaiting_body.insert(request_id.clone(), resp);
+                        }
+                        if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
+                            if let Some(resp) = awaiting_body.remove(&request_id) {
+                                let body = if method == "Network.loadingFinished" {
+                                    response_body(&client, &session_id, &request_id).await
+                                } else {
+                                    String::new()
+                                };
+                                log.write(response_line(&request_id, &resp, &body));
+                            }
                         }
                         if v.get("method").and_then(|m| m.as_str()) == Some("Network.requestWillBeSent") {
                             let req = v.pointer("/params/request").cloned().unwrap_or_default();
@@ -360,19 +525,74 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            for (k, v) in &headers {
+                                let name = k.to_ascii_lowercase();
+                                if name.contains("csrf") || name.contains("xsrf") {
+                                    if let Some(v) = v.as_str() {
+                                        header_tokens.insert(name, v.to_string());
+                                    }
+                                }
+                            }
                             log.write(serde_json::json!({
                                 "type": "request",
                                 "t": now_secs(),
+                                "requestId": request_id,
                                 "method": req.get("method").cloned().unwrap_or_default(),
                                 "url": req.get("url").cloned().unwrap_or_default(),
                                 "headers": headers,
+                                // A POST's body: the route needs it to know what the call sends.
+                                "postData": req.get("postData").cloned().unwrap_or_default(),
+                                // What Chrome says the request is, and which frame made it: measured, not
+                                // guessed from the answer's type. The walk's first document is the main frame.
+                                "resourceType": v.pointer("/params/type").cloned().unwrap_or_default(),
+                                "frameId": v.pointer("/params/frameId").cloned().unwrap_or_default(),
                             }));
                         }
                     }
                 }
             }
-            Ok(Err(_)) | Err(_) => break,
+            Ok(Err(_)) => break,
+            // The wait ran out: the walk's end, or the next nudge's turn.
+            Err(_) => continue,
         }
+    }
+
+    // Responses still loading when the walk ends: read what Chrome has, so a slow call still pairs with its request.
+    if let Some(log) = log.as_mut() {
+        for (request_id, resp) in awaiting_body.drain() {
+            let body = response_body(&client, &session_id, &request_id).await;
+            log.write(response_line(&request_id, &resp, &body));
+        }
+    }
+
+    if let Some(c) = cast.take() {
+        c.settle(&client, &session_id).await;
+    }
+
+    // Recheck after recording too: the document can re-enter a challenge
+    // after issuing clearance. Preserve the capture and browser, not a false
+    // successful mint, so a human can finish verification in this session.
+    let state = page_state(&client, &session_id).await;
+    if state != "ready" {
+        let handoff = if let Some(c) = chrome.take() {
+            if opts.headed {
+                // Already headed: a person can see it. Keep it open for them.
+                let endpoint = c.ws_url.clone();
+                c.preserve_until_closed();
+                format!("browser left open for verification; reconnect at {endpoint}")
+            } else {
+                // Headless hit a door. Escalate: re-launch headed in the same
+                // profile so the person sees the challenge; session values the
+                // headless walk earned carry over through the profile.
+                drop(c);
+                let mut retry = opts.clone();
+                retry.headed = true;
+                return Box::pin(mint(retry)).await;
+            }
+        } else {
+            "attached browser left open for verification".to_string()
+        };
+        return Err(format!("mint unresolved ({state}); {handoff}"));
     }
 
     // Harvest: the cookies the browser would send are the session.
@@ -381,12 +601,19 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
         .await
         .map_err(|e| format!("cookies: {e}"))?;
     let mut session = MintedSession::default();
+    session.tokens.extend(header_tokens);
+    // Only the cookies the browser would send to the walked page: the browser also holds every frame's and every
+    // other site's, and sent along they swell the request past what the site accepts.
+    let host = url::Url::parse(&opts.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
     if let Some(list) = cookies.pointer("/cookies").and_then(|v| v.as_array()) {
         for c in list {
             if let (Some(n), Some(v)) = (
                 c.get("name").and_then(|x| x.as_str()),
                 c.get("value").and_then(|x| x.as_str()),
             ) {
+                if !sent_to(c.get("domain").and_then(|x| x.as_str()).unwrap_or_default(), &host) {
+                    continue;
+                }
                 session.cookies.insert(n.to_string(), v.to_string());
             }
         }
@@ -425,6 +652,47 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     Ok(session)
 }
 
+/// Whether a cookie set for `domain` is sent to `host`: the host is the domain, or under it.
+pub fn sent_to(domain: &str, host: &str) -> bool {
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+}
+
+/// The response's body while Chrome still holds it. Binary bodies come back base64-encoded; they are never a
+/// route's answer, so they are left out rather than decoded.
+async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str) -> String {
+    client
+        .send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))
+        .await
+        .ok()
+        .filter(|b| !b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false))
+        .and_then(|b| b.get("body").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// How much of a body the walk keeps. A server-rendered page carries the state its scripts are handed (and the
+/// tokens its calls send back, such as a CSRF token) after its markup, megabytes in: cut short, those values have no
+/// traceable source. Other bodies are data or assets and stay smaller.
+const PAGE_BODY_CAP: usize = 4_000_000;
+const BODY_CAP: usize = 1_000_000;
+
+fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
+    let page = resp.get("mimeType").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with("text/html"));
+    let cap = if page { PAGE_BODY_CAP } else { BODY_CAP };
+    serde_json::json!({
+        "type": "response",
+        "t": now_secs(),
+        "requestId": request_id,
+        "url": resp.get("url").cloned().unwrap_or_default(),
+        "status": resp.get("status").cloned().unwrap_or_default(),
+        "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
+        "headers": resp.get("headers").cloned().unwrap_or_default(),
+        "body": body.chars().take(cap).collect::<String>(),
+    })
+}
+
+
 /// The walk as HAR 1.2: the capture's request/response lines paired into
 /// entries. This is the harness-level hand-off — a mint produces a trace that
 /// route learning can build a graph from, with no CLI and no daemon involved.
@@ -433,6 +701,7 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     let mut pending: std::collections::HashMap<String, serde_json::Value> =
         std::collections::HashMap::new();
     let mut entries: Vec<serde_json::Value> = Vec::new();
+    let main = main_frame(&lines);
     for v in lines {
         match v.get("type").and_then(|t| t.as_str()) {
             Some("request") => {
@@ -440,11 +709,15 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 if url.starts_with("data:") || url.starts_with("blob:") {
                     continue;
                 }
-                pending.insert(url, v);
+                // Paired by Chrome's request ID when the log has one (a page often asks the same URL twice);
+                // older logs pair by URL.
+                let key = v.get("requestId").and_then(|r| r.as_str()).map(String::from).unwrap_or(url);
+                pending.insert(key, v);
             }
             Some("response") => {
                 let url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
-                let Some(req) = pending.remove(&url) else { continue };
+                let key = v.get("requestId").and_then(|r| r.as_str()).map(String::from).unwrap_or_else(|| url.clone());
+                let Some(req) = pending.remove(&key).or_else(|| pending.remove(&url)) else { continue };
                 let pairs = |o: Option<&serde_json::Value>| -> Vec<serde_json::Value> {
                     o.and_then(|h| h.as_object())
                         .map(|h| {
@@ -455,7 +728,11 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                         .unwrap_or_default()
                 };
                 let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("").to_string();
-                let resource_type = if mime.contains("html") {
+                // Chrome's own word for the request when the log has it; older logs guess from the answer.
+                let recorded = req.get("resourceType").and_then(|t| t.as_str()).filter(|t| !t.is_empty());
+                let resource_type = if let Some(t) = recorded {
+                    t
+                } else if mime.contains("html") {
                     "Document"
                 } else if mime.contains("json") {
                     "XHR"
@@ -468,10 +745,15 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 };
                 entries.push(serde_json::json!({
                     "_resourceType": resource_type,
+                    "_mainFrame": in_main_frame(&req, main.as_deref()),
                     "request": {
                         "method": req.get("method").cloned().unwrap_or_default(),
                         "url": url,
                         "headers": pairs(req.get("headers")),
+                        "postData": req.get("postData").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|text| serde_json::json!({
+                            "mimeType": req.pointer("/headers/Content-Type").or_else(|| req.pointer("/headers/content-type")).cloned().unwrap_or_default(),
+                            "text": text,
+                        })),
                     },
                     "response": {
                         "status": v.get("status").cloned().unwrap_or(serde_json::json!(200)),
@@ -484,6 +766,22 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
         }
     }
     serde_json::json!({ "log": { "entries": entries } })
+}
+
+/// The walk's main frame: the frame of its first document, the navigation the walk made. `None` for logs that
+/// predate frames.
+fn main_frame(lines: &[serde_json::Value]) -> Option<String> {
+    lines
+        .iter()
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("request"))
+        .find(|v| v.get("resourceType").and_then(|t| t.as_str()) == Some("Document"))
+        .and_then(|v| v.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty()).map(String::from))
+}
+
+/// Whether a request was made by the main frame; `None` when the log does not say.
+fn in_main_frame(request: &serde_json::Value, main: Option<&str>) -> Option<bool> {
+    let frame = request.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty())?;
+    Some(frame == main?)
 }
 
 /// What the walk recorded for a URL: status, mime and body. The browser
@@ -527,13 +825,20 @@ pub fn walk_response(
     best
 }
 
-/// The page the walk ended on: the last http(s) document a non-gatekeeper host
+/// The page the walk ended on: the last http(s) document the main frame was
 /// served. A redirect makes this the right fallback when the requested URL is
-/// not what the browser ended up at.
+/// not what the browser ended up at; frames (a challenge widget, an ad, a
+/// consent banner) load their own documents and are never the page.
 pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, String)> {
     let lines = read_capture(&capture_path(capture_dir, session));
+    let main = main_frame(&lines);
+    let requests: std::collections::HashMap<&str, &serde_json::Value> = lines
+        .iter()
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("request"))
+        .filter_map(|v| Some((v.get("requestId")?.as_str()?, v)))
+        .collect();
     let mut best: Option<(u16, String, String)> = None;
-    for v in lines {
+    for v in &lines {
         if v.get("type").and_then(|t| t.as_str()) != Some("response") {
             continue;
         }
@@ -542,13 +847,8 @@ pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, Stri
         if !matches!(parsed.scheme(), "http" | "https") {
             continue;
         }
-        let host = parsed.host_str().unwrap_or_default();
-        if host.contains("px-cloud")
-            || host.contains("cloudflare")
-            || host.contains("awswaf")
-            || host.contains("akamai")
-            || host.contains("queue-it")
-        {
+        let request = v.get("requestId").and_then(|r| r.as_str()).and_then(|id| requests.get(id));
+        if request.is_some_and(|r| in_main_frame(r, main.as_deref()) == Some(false)) {
             continue;
         }
         let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");

@@ -69,6 +69,21 @@ impl ChromeFetch {
 
 impl Fetch for ChromeFetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        self.send(req, true)
+    }
+
+    /// A check that asks where a page lands: the answer is the redirect itself, not the page after it.
+    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        self.send(req, false)
+    }
+
+    fn minted(&self, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+impl ChromeFetch {
+    fn send(&mut self, req: &Request, follow: bool) -> Result<Exchange, ReplayError> {
         let method = match req.method.as_str() {
             "GET" => wreq::Method::GET,
             "POST" => wreq::Method::POST,
@@ -78,6 +93,9 @@ impl Fetch for ChromeFetch {
             other => wreq::Method::from_bytes(other.as_bytes()).map_err(|e| ReplayError::BadUrl(e.to_string()))?,
         };
         let mut builder = self.client.request(method, req.url.as_str());
+        if !follow {
+            builder = builder.redirect(wreq::redirect::Policy::none());
+        }
         for (k, v) in &req.headers {
             if let (Ok(name), Ok(value)) = (
                 wreq::header::HeaderName::from_bytes(k.as_bytes()),
@@ -91,6 +109,11 @@ impl Fetch for ChromeFetch {
         }
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
+        }
+        // What goes on the wire, by name only: values carry the session and stay out of logs.
+        if std::env::var("UNBROWSE_WIRE_DEBUG").is_ok() {
+            let names: Vec<&str> = req.headers.iter().map(|(k, _)| k.as_str()).collect();
+            eprintln!("[wire] {} {} headers={names:?} body={}b", req.method, req.url, req.body.as_ref().map_or(0, |b| b.len()));
         }
         let resp = self
             .rt
@@ -117,6 +140,7 @@ impl Fetch for ChromeFetch {
             response_body: (!response_body.is_empty()).then_some(response_body),
             response_mime: String::new(),
             resource_type: None,
+            main_frame: None,
         })
     }
 }

@@ -266,6 +266,35 @@ impl TypesafeJudge {
     }
 }
 
+impl TypesafeJudge {
+    /// Which pieces of a walked URL are the caller's values (a search term in the path, an id) and which are the
+    /// site's fixed route: one noul fan-out, a probability per piece. A string the caller would change to get a
+    /// different answer for `goal` becomes an input; the rest stays constant.
+    pub fn ask_inputs(&self, goal: &str, url: &str, pieces: &[String]) -> Option<Vec<f64>> {
+        let mut qmap = serde_json::Map::new();
+        for (i, p) in pieces.iter().enumerate() {
+            qmap.insert(
+                format!("p{i}"),
+                serde_json::json!({
+                    "type": "noul",
+                    "instructions": format!("In the URL {url}, is the piece \"{p}\" a value the caller would change to get a different answer for: {goal}? (A search term, a name or an id is; the site's own words for its pages are not.)"),
+                }),
+            );
+        }
+        let req = SystemOneRequest {
+            model: self.model.clone(),
+            state: serde_json::json!({ "goal": goal, "url": url, "pieces": pieces }),
+            questions: serde_json::Value::Object(qmap),
+        };
+        let mut builder = self.client.post(format!("{}/v1/systemone", self.api_base)).json(&req);
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+        let res: SystemOneResult = builder.send().ok()?.error_for_status().ok()?.json().ok()?;
+        Some((0..pieces.len()).map(|i| res.answers.get(&format!("p{i}")).and_then(|a| a.noul).unwrap_or(0.0)).collect())
+    }
+}
+
 impl Judge for TypesafeJudge {
     fn ask(&self, judgment: Judgment<'_>) -> Option<Answer> {
         // The Codegraff System One dialect: questions are a map keyed by id,

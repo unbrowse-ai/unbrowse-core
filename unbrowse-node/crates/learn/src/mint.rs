@@ -124,6 +124,8 @@ pub struct BrowserMint {
     /// scores accumulate across runs. The difference between a fresh profile
     /// (challenged every time) and a warm one (passes without a click).
     pub profile: Option<String>,
+    /// Where pictures of the walk go while it runs, for whoever watches it.
+    pub frames: Option<agent_browser_core::screencast::FrameSink>,
 }
 
 /// Passes a site's front door, returning the session it mints.
@@ -197,13 +199,16 @@ impl BrowserMint {
         if !warm {
             ab(&["close", "--all"])?;
             std::thread::sleep(std::time::Duration::from_secs(2));
-            // Headed first: a front door challenges headless clients far more readily.
+            // Headless first: the window stays hidden unless the door needs a person.
             let mut landed = false;
             for attempt in 0..4 {
                 if attempt == 0 {
+                    ab(&["open", origin.as_str()])?;
+                } else if attempt == 1 {
+                    // Escalate to headed: the headless pass didn't land.
                     ab(&["open", origin.as_str(), "--headed"])?;
                 } else {
-                    ab(&["open", origin.as_str()])?;
+                    ab(&["open", origin.as_str(), "--headed"])?;
                 }
                 std::thread::sleep(std::time::Duration::from_secs(6));
                 if !ab(&["get", "url"])?.contains("captcha") {
@@ -256,13 +261,10 @@ impl BrowserMint {
         // The site's whole cookie jar joins the response headers: a cookie set
         // on the page's first load (not re-issued by this fetch) is still a
         // value later steps derive from, such as a csrf cookie a header wraps.
-        if let Ok(cookies) = ab(&["cookies", "get"]) {
-            for line in cookies.lines() {
-                if let Some((k, v)) = line.trim().split_once('=') {
-                    let (k, v) = (k.trim().to_string(), v.trim().to_string());
-                    if !response_headers.iter().any(|(n, val)| n == "set-cookie" && val.starts_with(&format!("{k}="))) {
-                        response_headers.push(("set-cookie".to_string(), format!("{k}={v}; Path=/")));
-                    }
+        if let Ok(cookies) = ab(&["--json", "cookies", "get"]) {
+            for (k, v) in cookies_sent_to(&cookies, req.url.host_str().unwrap_or_default()) {
+                if !response_headers.iter().any(|(n, val)| n == "set-cookie" && val.starts_with(&format!("{k}="))) {
+                    response_headers.push(("set-cookie".to_string(), format!("{k}={v}; Path=/")));
                 }
             }
         }
@@ -276,6 +278,7 @@ impl BrowserMint {
             response_body: if body.is_empty() { None } else { Some(body) },
             response_mime: mime,
             resource_type: None,
+            main_frame: None,
         })
     }
 }
@@ -297,6 +300,15 @@ impl BrowserMint {
     /// state, which a drifted route is recomputed from.
     pub fn sight(&mut self, root: &str) -> Result<Sighting, MintError> {
         let _ = std::fs::remove_dir_all(&self.capture_dir);
+        // The linked engine first, as `mint` does: one library call walks the root with capture on. The CLI below is
+        // the fallback for a machine where the engine can't launch Chrome.
+        if let Ok(url) = url::Url::parse(root) {
+            if let Some(session) = self.mint_in_process(&url)? {
+                if let Some(trace) = crate::walk::trace_from_walk(&self.capture_dir, &self.session) {
+                    return Ok(Sighting { trace, session });
+                }
+            }
+        }
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
             let mut cmd = Command::new(&self.browser);
@@ -315,42 +327,39 @@ impl BrowserMint {
         };
         ab(&["close", "--all"])?;
         std::thread::sleep(std::time::Duration::from_secs(2));
-        // Pass one opens the front door: headed (a door challenges headless
-        // clients far more readily), letting any challenge pass and the capture
-        // sidecar attach. The door pass may start before the sidecar records,
-        // losing the first requests — so the page is opened once more below.
-        ab(&["open", root, "--headed"])?;
+        // Pass one opens the front door headless. If a challenge blocks,
+        // pass two escalates to headed so a person can finish it.
+        ab(&["open", root])?;
         if wait_settled(&ab, &self.capture_dir, 12)? {
             // The walk settled inside the poll budget: the sidecar was attached
             // from the start, so this pass already captured the page whole and
             // no second pass is needed.
-            return Ok(Self::finish_sighting(self, &ab));
+            return Ok(Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default()));
         }
         if ab(&["get", "url"])?.contains("captcha") {
-            ab(&["open", root])?;
+            // Escalate to headed: a person can pass the challenge.
+            ab(&["open", root, "--headed"])?;
             wait_settled(&ab, &self.capture_dir, 10)?;
         }
         // Pass two: with the door open (session cookies set) and the sidecar
         // attached, the walk is captured whole, document and APIs included.
-        ab(&["open", root, "--headed"])?;
+        ab(&["open", root])?;
         wait_settled(&ab, &self.capture_dir, 12)?;
         ab(&["get", "url"])?;
-        Ok(Self::finish_sighting(self, &ab))
+        Ok(Self::finish_sighting(self, &ab, url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from)).as_deref().unwrap_or_default()))
     }
 
     /// Reads the capture back as a sighting: the trace plus the session values.
-    fn finish_sighting(&self, _ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Sighting {
+    fn finish_sighting(&self, _ab: &dyn Fn(&[&str]) -> Result<String, MintError>, host: &str) -> Sighting {
         let raw = std::fs::read_to_string(self.capture_dir.join(format!("{}.jsonl", self.session)))
             .unwrap_or_default();
         let trace = crate::session::Session::from_log(&raw)
             .map_err(|e| MintError::Browser(format!("parse sighting: {e:?}")))
             .map(|s| s.trace);
         let mut session = harvest_capture(&raw);
-        if let Ok(jar) = _ab(&["cookies", "get"]) {
-            for line in jar.lines() {
-                if let Some((k, v)) = line.trim().split_once('=') {
-                    session.cookies.entry(k.trim().to_string()).or_insert(v.trim().to_string());
-                }
+        if let Ok(jar) = _ab(&["--json", "cookies", "get"]) {
+            for (k, v) in cookies_sent_to(&jar, host) {
+                session.cookies.entry(k).or_insert(v);
             }
         }
         match trace {
@@ -360,6 +369,41 @@ impl BrowserMint {
             Err(_) => Sighting { trace: crate::trace::Trace { exchanges: Vec::new(), inputs: Vec::new() }, session },
         }
     }
+}
+
+/// The cookies in the browser's `--json cookies get` answer: name, value and the domain each was set for.
+pub fn cookies_of(answer: &str) -> Vec<(String, String, String)> {
+    let v: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
+    let list = v.pointer("/data/cookies").or_else(|| v.get("cookies")).and_then(|l| l.as_array()).cloned().unwrap_or_default();
+    list.iter()
+        .filter_map(|c| Some((c["name"].as_str()?.to_string(), c["value"].as_str()?.to_string(), c["domain"].as_str().unwrap_or_default().to_string())))
+        .filter(|(k, _, _)| !k.is_empty())
+        .collect()
+}
+
+/// The cookies in the browser's `--json cookies get` answer that it would send to `host`. The browser holds every
+/// frame's and every other site's cookies too; sent along, they swell a request past what the site accepts.
+pub fn cookies_sent_to(answer: &str, host: &str) -> Vec<(String, String)> {
+    cookies_of(answer).into_iter().filter(|(_, _, d)| agent_browser_core::session::sent_to(d, host)).map(|(k, v, _)| (k, v)).collect()
+}
+
+/// A host's jar with the browser's cookies in it. The browser is the truth for cookies: those it would send to the
+/// host are the jar's cookies, and any other name leaves (another site's, a frame's, one it has since dropped), so a
+/// jar filled before cookies were scoped sheds what never belonged to it. What the host's routes mint that isn't a
+/// cookie (`tokens`: header and body tokens) stays. A browser holding nothing changes nothing.
+pub fn jar_with(
+    jar: std::collections::BTreeMap<String, String>,
+    held: &[(String, String, String)],
+    host: &str,
+    tokens: &std::collections::HashSet<String>,
+) -> std::collections::BTreeMap<String, String> {
+    if held.is_empty() {
+        return jar;
+    }
+    let sent = |d: &str| agent_browser_core::session::sent_to(d, host);
+    let mut out: std::collections::BTreeMap<String, String> = jar.into_iter().filter(|(k, _)| tokens.contains(k)).collect();
+    out.extend(held.iter().filter(|(_, _, d)| sent(d)).map(|(k, v, _)| (k.clone(), v.clone())));
+    out
 }
 
 /// Clicks through an interactive Cloudflare challenge if one is showing: a
@@ -390,14 +434,15 @@ fn pass_challenge(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<b
 
 impl BrowserMint {
     /// The engine's own mint: one library call, no process boundary.
-    fn mint_in_process(&self, url: &url::Url) -> Option<MintedSession> {
-        let rt = tokio::runtime::Runtime::new().ok()?;
+    fn mint_in_process(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
+        let rt = tokio::runtime::Runtime::new()
+            .map_err(|e| MintError::Browser(format!("mint runtime: {e}")))?;
         let opts = agent_browser_core::session::MintOptions {
             url: url.to_string(),
             session: self.session.clone(),
             capture_dir: Some(self.capture_dir.clone()),
             profile: self.profile.clone(),
-            headed: true,
+            headed: false,
             args: {
                 // The browser presents the identity the caller chose: by
                 // default the node's own, so a clearance is bound to a name
@@ -411,18 +456,32 @@ impl BrowserMint {
             },
             settle_ms: 6_000,
             cdp_endpoint: self.cdp_endpoint.clone(),
+            frames: self.frames.clone(),
+            // Learning wants the site's data calls, and many pages make them only when the reader asks for more.
+            browse: true,
+            // The walk presents the browser's own connection. A site reads the
+            // handshake it was given, and one answered from Rust is not the
+            // browser the identity above claims to be. The proxy is for the
+            // caller who asked for address pinning, not for every walk.
+            intercept: false,
         };
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,
             Err(e) => {
+                // An unresolved door is not a launch failure: keep the
+                // browser and capture intact instead of launching a second
+                // browser through the CLI and discarding the evidence.
+                if e.starts_with("mint unresolved (") {
+                    return Err(MintError::Browser(e));
+                }
                 eprintln!("[mint] in-process engine: {e}");
-                return None;
+                return Ok(None);
             }
         };
         // A walk that produced no cookies is still a walk: plenty of sites set
         // none, and the page loading is the proof. Only a failed launch falls
         // through to the CLI path.
-        Some(session)
+        Ok(Some(session))
     }
 }
 
@@ -432,7 +491,7 @@ impl Mint for BrowserMint {
         // mint is a library call — launch, walk, harvest — with no daemon, no
         // socket, and no launch-frozen environment. The CLI path below stays as
         // the fallback for a machine where the engine cannot launch Chrome.
-        if let Some(session) = self.mint_in_process(url) {
+        if let Some(session) = self.mint_in_process(url)? {
             return Ok(session);
         }
         let _ = std::fs::remove_dir_all(&self.capture_dir);
@@ -458,21 +517,27 @@ impl Mint for BrowserMint {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let mut landed = false;
         for attempt in 0..4 {
-            // Headed first: a front door challenges headless clients far more
-            // readily. Automation leaks stay patched on every open: the flag is
-            // Chrome's own setting, so the client stays honest while the risk
-            // engine stops seeing `navigator.webdriver` and friends.
+            // Headless first; escalate to headed on the second attempt so a
+            // person can finish a challenge the headless pass couldn't clear.
             if attempt == 0 {
-                ab(&["open", url.as_str(), "--headed", "--args", "--disable-blink-features=AutomationControlled"])?;
-            } else {
                 ab(&["open", url.as_str(), "--args", "--disable-blink-features=AutomationControlled"])?;
+            } else {
+                ab(&["open", url.as_str(), "--headed", "--args", "--disable-blink-features=AutomationControlled"])?;
             }
             std::thread::sleep(std::time::Duration::from_secs(6));
             // A human, seeing the box, clicks it: an interactive challenge is
             // passed by clicking "Verify you are human" and waiting out the
             // clearance, which is behavior, not spoofing.
             let _ = pass_challenge(&ab);
-            if !ab(&["get", "url"])?.contains("captcha") {
+            let title = ab(&["get", "title"])?;
+            let snapshot = ab(&["snapshot"])?;
+            let page = format!("{title}\n{snapshot}");
+            if !title.trim().is_empty()
+                && !crate::solver::ChallengeSolver::is_challenge(200, &page)
+                && !page.contains("Verify you are human")
+                && !page.contains("Human Verification")
+                && !page.contains("Access Denied")
+            {
                 landed = true;
                 break;
             }
@@ -489,12 +554,8 @@ impl Mint for BrowserMint {
         // The live jar is the session the browser would send: a cookie it
         // already held (SESSION, clearance) is not re-set by every response,
         // so the capture alone would hand plain HTTP a stale value.
-        if let Ok(jar) = ab(&["cookies", "get"]) {
-            for line in jar.lines() {
-                if let Some((k, v)) = line.trim().split_once('=') {
-                    session.cookies.insert(k.trim().to_string(), v.trim().to_string());
-                }
-            }
+        if let Ok(jar) = ab(&["--json", "cookies", "get"]) {
+            session.cookies.extend(cookies_sent_to(&jar, url.host_str().unwrap_or_default()));
         }
         Ok(session)
     }
@@ -622,6 +683,27 @@ mod tests {
 
     /// The capture log of a passing visit: the site sets a cookie, and the
     /// browser submits a Turnstile answer in a form body and a JSON leaf.
+    #[test]
+    fn a_jar_keeps_only_the_cookies_sent_to_its_host() {
+        let answer = r#"{"success":true,"data":{"cookies":[
+            {"name":"session","value":"s2","domain":".shop.example"},
+            {"name":"ad_id","value":"x","domain":".ads.example"},
+            {"name":"pref","value":"p","domain":"www.shop.example"}]}}"#;
+        let held = cookies_of(answer);
+        assert_eq!(cookies_sent_to(answer, "www.shop.example"), vec![("session".to_string(), "s2".to_string()), ("pref".to_string(), "p".to_string())]);
+        let old = std::collections::BTreeMap::from([
+            ("session".to_string(), "s1".to_string()),
+            ("ad_id".to_string(), "x".to_string()),
+            ("gone_frame_cookie".to_string(), "y".to_string()),
+            ("csrf-token".to_string(), "t".to_string()),
+        ]);
+        let tokens = std::collections::HashSet::from(["csrf-token".to_string()]);
+        let jar = jar_with(old.clone(), &held, "www.shop.example", &tokens);
+        assert_eq!(jar.keys().collect::<Vec<_>>(), ["csrf-token", "pref", "session"]);
+        assert_eq!(jar["session"], "s2");
+        assert_eq!(jar_with(old.clone(), &[], "www.shop.example", &tokens), old);
+    }
+
     #[test]
     fn harvest_capture_reads_cookies_and_widget_tokens() {
         let log = [
