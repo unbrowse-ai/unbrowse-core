@@ -531,12 +531,18 @@ async fn walk_tab(
     if state != "ready" {
         let handoff = if let Some(c) = chrome.take() {
             if opts.headed {
+                // Already headed: a person can see it. Keep it open for them.
                 let endpoint = c.ws_url.clone();
                 c.preserve_until_closed();
                 format!("browser left open for verification; reconnect at {endpoint}")
             } else {
+                // Headless hit a door. Escalate: re-launch headed in the same
+                // profile so the person sees the challenge; session values the
+                // headless walk earned carry over through the profile.
                 drop(c);
-                "headless browser closed; retry in a headed browser".to_string()
+                let mut retry = opts.clone();
+                retry.headed = true;
+                return Box::pin(mint(retry)).await;
             }
         } else {
             "attached browser left open for verification".to_string()
