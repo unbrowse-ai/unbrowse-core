@@ -1,0 +1,378 @@
+//! The window's state: what the store holds of the node, which screen is
+//! open, the dialogs and their fields, and what arrives live. The node's
+//! answers and events land here through the store's hooks, on the main
+//! thread, and each asks for one frame.
+const std = @import("std");
+const nanoui = @import("nanoui");
+const ui = nanoui.ui;
+const kit = nanoui.kit;
+const types = @import("types.zig");
+const store_mod = @import("store.zig");
+const live = @import("live.zig");
+const burst_mod = @import("burst.zig");
+const picture_mod = @import("picture.zig");
+const Res = types.Res;
+
+pub const Screen = enum { node, live, routes, wallet, vault, access, activity, board, settings };
+pub const screen_labels = [_][]const u8{ "Node", "Live", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
+
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing };
+pub const Move = enum { faucet, deposit, withdraw, pledge, unpledge };
+
+pub const Text = live.Text;
+
+pub const Run = struct { ok: bool, ms: f64, text: []u8, err: []u8 };
+
+pub const App = struct {
+    gpa: std.mem.Allocator,
+    io: ?std.Io,
+    store: store_mod.Store,
+    window: ?*nanoui.Window = null,
+    screen: Screen = .node,
+    /// Wall-clock seconds, read at the top of each frame.
+    now: f64 = 0,
+    /// The same in milliseconds, for the Live screen's lanes.
+    now_ms: f64 = 0,
+    eye: live.Eye,
+    calls: live.Calls = .{},
+    /// The calls running at once, for the Live screen.
+    burst: burst_mod.Burst = .{},
+    /// The latest picture of the browser's walk.
+    picture: picture_mod.Picture,
+    /// Something started while the Live screen was closed: its sidebar item says so.
+    live_news: bool = false,
+    toaster: kit.Toaster,
+
+    approval_open: bool = false,
+    dialog: Dialog = .none,
+    dialog_open: bool = false,
+    /// What the dialog acts on: a route's id, a site and account, a host.
+    target: Text = .{},
+    target2: Text = .{},
+    index: u32 = 0,
+    move: Move = .faucet,
+    /// The pricing dialog's auto mode, until it is saved.
+    auto_fee: bool = false,
+    /// The dialog's fields, reused by each dialog.
+    fields: [6]ui.TextBuffer = @splat(.{}),
+    login_kind: usize = 0,
+    /// The last action's error, shown where it was asked for.
+    err: Text = .{},
+    run: ?Run = null,
+    /// Shown once, then wiped: an agent key's setup string.
+    setup: ?[]u8 = null,
+    /// A revealed password and whose it is ("site|account"); wiped on hide.
+    revealed: ?[]u8 = null,
+    revealed_key: Text = .{},
+
+    activity_tab: usize = 0,
+    exclude: ui.TextBuffer = .{},
+    port_field: ui.TextBuffer = .{},
+    port_seeded: bool = false,
+
+    pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
+        a.* = .{
+            .gpa = gpa,
+            .io = io,
+            .store = .{ .gpa = gpa, .net = net },
+            .eye = .{ .gpa = gpa },
+            .picture = .{ .gpa = gpa },
+            .toaster = .{ .gpa = gpa },
+        };
+        a.store.hooks = .{ .ctx = a, .redraw = redraw, .event = onEvent, .done = onDone, .opened = onOpened };
+    }
+
+    pub fn deinit(a: *App) void {
+        a.forgetSecrets();
+        a.clearRun();
+        a.eye.deinit();
+        a.picture.deinit();
+        a.toaster.deinit();
+        a.store.deinit();
+        for (&a.fields) |*f| std.crypto.secureZero(u8, &f.buf);
+    }
+
+    // ---- what each screen reads ----
+
+    const always = [_]Res{ .node_info, .identity, .settings, .chain_status, .approvals };
+
+    fn wants(s: Screen) []const Res {
+        return switch (s) {
+            .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list },
+            .live => &.{.routes},
+            .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet },
+            .activity => &.{.activity},
+            .access => &.{.agents_list},
+            .wallet => &.{ .wallet, .agents_list, .agents_spend },
+            .vault => &.{ .sessions, .vault_list },
+            .board => &.{ .board, .wallet },
+            .settings => &.{},
+        };
+    }
+
+    /// Fetches what the open screen and the frame around it show.
+    pub fn refresh(a: *App) void {
+        for (always) |r| a.store.fetch(r);
+        for (wants(a.screen)) |r| a.store.fetch(r);
+    }
+
+    pub fn go(a: *App, s: Screen) void {
+        if (a.screen == s) return;
+        a.screen = s;
+        a.err.len = 0;
+        for (wants(s)) |r| a.store.fetch(r);
+        if (s == .live) {
+            a.live_news = false;
+            a.fetchPicture();
+        }
+    }
+
+    /// The browser's newest picture, fetched while the Live screen is open.
+    pub fn fetchPicture(a: *App) void {
+        if (a.screen != .live) return;
+        a.picture.fetch(a.store.net, .{ .ctx = a, .f = redraw });
+    }
+
+    // ---- dialogs ----
+
+    pub fn open(a: *App, d: Dialog) void {
+        a.dialog = d;
+        a.dialog_open = true;
+        a.err.len = 0;
+        a.clearRun();
+        for (&a.fields) |*f| f.clear();
+    }
+
+    pub fn close(a: *App) void {
+        a.dialog_open = false;
+        a.forgetSecrets();
+        // Fields may have held a password or a secret input.
+        for (&a.fields) |*f| {
+            std.crypto.secureZero(u8, f.buf[0..f.len]);
+            f.clear();
+        }
+    }
+
+    pub fn fail(a: *App, msg: []const u8) void {
+        a.err.set(msg);
+    }
+
+    fn clearRun(a: *App) void {
+        if (a.run) |r| {
+            a.gpa.free(r.text);
+            a.gpa.free(r.err);
+        }
+        a.run = null;
+    }
+
+    fn wipe(a: *App, s: *?[]u8) void {
+        if (s.*) |v| {
+            std.crypto.secureZero(u8, v);
+            a.gpa.free(v);
+        }
+        s.* = null;
+    }
+
+    pub fn forgetSecrets(a: *App) void {
+        a.wipe(&a.setup);
+        a.hideReveal();
+    }
+
+    pub fn hideReveal(a: *App) void {
+        a.wipe(&a.revealed);
+        a.revealed_key.len = 0;
+    }
+
+    /// The approval sheet, and the window brought forward (without taking
+    /// the keys from what the owner is typing in).
+    pub fn ask(a: *App) void {
+        a.approval_open = true;
+        const w = a.window orelse return;
+        if (w.app.flags.hidden) return;
+        if (!w.isVisible()) w.show();
+        const objc = nanoui.objc;
+        _ = objc.msg(objc.NSInteger, w.app.nsapp, "requestUserAttention:", .{@as(objc.NSUInteger, 10)});
+    }
+
+    // ---- hooks, on the main thread ----
+
+    fn redraw(ctx: *anyopaque) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        if (a.window) |w| w.redraw();
+    }
+
+    fn onOpened(ctx: *anyopaque) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        a.refresh();
+    }
+
+    fn onEvent(ctx: *anyopaque, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        a.event(name, data, scratch);
+    }
+
+    pub fn event(a: *App, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
+        const is = struct {
+            fn f(x: []const u8, y: []const u8) bool {
+                return std.mem.eql(u8, x, y);
+            }
+        }.f;
+        if (is(name, "activity")) {
+            a.refresh();
+        } else if (is(name, "approval")) {
+            a.store.fetch(.approvals);
+            // Shown at once from the event itself, before the list is back.
+            if (std.json.parseFromSliceLeaky(types.Pending, scratch, data, types.parse_options)) |p| {
+                if (!a.hasPending(p.id)) a.addPending(data);
+            } else |_| {}
+            a.ask();
+        } else if (is(name, "call")) {
+            a.calls.apply(scratch, data);
+            a.burst.apply(scratch, data);
+            if (a.screen != .live and std.mem.indexOf(u8, data, "\"phase\":\"start\"") != null) a.live_news = true;
+        } else if (is(name, "eye")) {
+            a.eye.apply(scratch, data);
+            if (a.screen != .live and std.mem.indexOf(u8, data, "\"kind\":\"started\"") != null) a.live_news = true;
+        } else if (is(name, "frame")) {
+            a.picture.note(scratch, data);
+            a.fetchPicture();
+        } else if (is(name, "identity") or is(name, "chain")) {
+            for ([_]Res{ .identity, .chain_status, .wallet, .agents_spend, .routes_on_chain }) |r| a.store.fetch(r);
+        }
+    }
+
+    fn hasPending(a: *App, id: []const u8) bool {
+        for (a.store.list(.approvals)) |p| if (std.mem.eql(u8, p.id, id)) return true;
+        return false;
+    }
+
+    /// The approvals list with one more, put in place until the fetch lands.
+    fn addPending(a: *App, json: []const u8) void {
+        const old = a.store.raw(.approvals);
+        const inner = std.mem.trim(u8, old, " \n");
+        const body = if (inner.len > 2)
+            std.fmt.allocPrint(a.gpa, "[{s},{s}", .{ json, inner[1..] }) catch return
+        else
+            std.fmt.allocPrint(a.gpa, "[{s}]", .{json}) catch return;
+        defer a.gpa.free(body);
+        a.store.put(.approvals, body);
+    }
+
+    fn onDone(ctx: *anyopaque, d: store_mod.Done) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        a.done(d);
+    }
+
+    pub fn done(a: *App, d: store_mod.Done) void {
+        defer a.refresh();
+        if (!d.ok) {
+            a.fail(d.text);
+            if (d.tag == .decide) a.store.fetch(.approvals);
+            return;
+        }
+        a.err.len = 0;
+        switch (d.tag) {
+            .generic, .settings => {},
+            .close => a.close(),
+            .decide => {
+                a.store.fetch(.approvals);
+                if (a.store.list(.approvals).len <= 1) a.approval_open = false;
+            },
+            .call_route => {
+                const r = std.json.parseFromSliceLeaky(types.CallResult, d.arena, d.text, types.parse_options) catch {
+                    a.fail("The node's answer couldn't be read.");
+                    return;
+                };
+                a.clearRun();
+                const pretty = std.json.Stringify.valueAlloc(d.arena, r.data, .{ .whitespace = .indent_2 }) catch "";
+                const cut = pretty[0..@min(pretty.len, 20000)];
+                a.run = .{
+                    .ok = r.ok,
+                    .ms = r.ms,
+                    .text = a.gpa.dupe(u8, if (r.data == .null) "" else cut) catch &.{},
+                    .err = a.gpa.dupe(u8, r.@"error" orelse "") catch &.{},
+                };
+            },
+            .agent_create => {
+                const r = std.json.parseFromSliceLeaky(types.NewAgent, d.arena, d.text, types.parse_options) catch return;
+                a.wipe(&a.setup);
+                a.setup = a.gpa.dupe(u8, r.setup) catch null;
+                std.crypto.secureZero(u8, @constCast(r.setup));
+            },
+            .vault_reveal => {
+                const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return;
+                a.wipe(&a.revealed);
+                a.revealed = a.gpa.dupe(u8, v) catch null;
+                std.crypto.secureZero(u8, @constCast(v));
+            },
+        }
+    }
+
+    // ---- what the frame around the screens says ----
+
+    pub fn paused(a: *App) bool {
+        return if (a.store.get(.settings)) |s| s.paused else false;
+    }
+
+    pub fn nodeName(a: *App) []const u8 {
+        return if (a.store.get(.node_info)) |i| i.name else "this node";
+    }
+
+    pub fn port(a: *App) u16 {
+        if (a.store.get(.node_info)) |i| return i.api_port;
+        if (a.store.get(.settings)) |s| return s.api_port;
+        return 7788;
+    }
+
+    pub fn chainUp(a: *App) bool {
+        return if (a.store.get(.chain_status)) |ch| ch.up else false;
+    }
+
+    pub fn chainError(a: *App) ?[]const u8 {
+        return if (a.store.get(.chain_status)) |ch| ch.@"error" else null;
+    }
+
+    /// The node's state in a word, as the sidebar's card says it.
+    pub fn stateWord(a: *App) []const u8 {
+        if (a.store.conn == .down) return "Not reachable";
+        if (a.paused()) return "Paused";
+        if (a.store.list(.approvals).len > 0) return "Waiting on you";
+        if (a.chainError() != null) return "Chain unavailable";
+        return "Online";
+    }
+
+    /// Saves one setting by patching the node's own settings object, so
+    /// fields this window doesn't know survive.
+    pub fn saveSetting(a: *App, key: []const u8, value: std.json.Value) void {
+        var arena: std.heap.ArenaAllocator = .init(a.gpa);
+        defer arena.deinit();
+        const x = arena.allocator();
+        const raw = a.store.raw(.settings);
+        if (raw.len == 0) return;
+        var v = std.json.parseFromSliceLeaky(std.json.Value, x, raw, .{}) catch return;
+        if (v != .object) return;
+        v.object.put(x, key, value) catch return;
+        a.store.actWith(.settings, "settings", "save_settings", .{ .settings = v });
+    }
+
+    pub fn setPaused(a: *App, on: bool) void {
+        a.saveSetting("paused", .{ .bool = on });
+    }
+
+    /// The text of field `i`, trimmed.
+    pub fn field(a: *App, i: usize) []const u8 {
+        return std.mem.trim(u8, a.fields[i].text(), " \t\n");
+    }
+
+    pub fn number(a: *App, i: usize) ?f64 {
+        const s = a.field(i);
+        if (s.len == 0) return null;
+        var buf: [64]u8 = undefined;
+        var n: usize = 0;
+        for (s) |ch| if (ch != ',' and n < buf.len) {
+            buf[n] = ch;
+            n += 1;
+        };
+        return std.fmt.parseFloat(f64, buf[0..n]) catch null;
+    }
+};

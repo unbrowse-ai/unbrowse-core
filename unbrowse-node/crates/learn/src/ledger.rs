@@ -1,0 +1,368 @@
+//! What a call did to the site, and whether it may be run again.
+//!
+//! A read changes nothing, so a failed read may always be healed and retried. A
+//! write may have changed the site before it failed, and running it again would
+//! buy twice, book twice or send twice. Each write step is a commit mark, read
+//! from the route's own shape rather than declared by hand: the target of a
+//! write route is its commit, and a write step whose answer carried no
+//! `Set-Cookie` is another one (a write that answered with a cookie is the
+//! site's session bookkeeping, not its state).
+//!
+//! A mark is `NotSent` until its request is about to go out, `Sent` from the
+//! moment it may have reached the site (the site answering at all, or the
+//! transport failing after the request was handed over), and `Confirmed` only
+//! where the site's own answer proves the write landed. Only a run whose marks
+//! all stayed `NotSent` may be retried as it was.
+
+use serde::{Deserialize, Serialize};
+
+use crate::graph::{Graph, Step};
+
+/// Whether a step changes state on the site. Anything but GET and HEAD does, except the POSTs sites use only to ask:
+/// a search or query endpoint, or a GraphQL request that is a query rather than a mutation. Those read, and are not
+/// commits. One rule, used by the ledger and by the store's labelling.
+pub fn writes(step: &Step) -> bool {
+    if matches!(step.method.as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    if step.method != "POST" {
+        return true;
+    }
+    let path = step.url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    let asks = matches!(last, "query" | "queries" | "search" | "_search" | "msearch" | "_msearch" | "autocomplete" | "suggest");
+    let graphql_query =
+        path.contains("graphql") && step.body.as_ref().and_then(|b| serde_json::to_string(b).ok()).is_some_and(|b| !b.contains("mutation"));
+    !(asks || graphql_query)
+}
+
+/// How far one commit got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkState {
+    /// The request never left: it failed before dispatch, or the run stopped before reaching it.
+    #[default]
+    NotSent,
+    /// The request may be at the site. Even a failure from here on may have changed it.
+    Sent,
+    /// The site's answer proves the write landed.
+    Confirmed,
+}
+
+/// One step that could change the site, and how far it got.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommitMark {
+    /// The step's number in the route (1-based), and what it does.
+    pub step: usize,
+    pub method: String,
+    pub url: String,
+    pub state: MarkState,
+}
+
+impl CommitMark {
+    /// Whether the site may hold this step's effect.
+    pub fn possible(&self) -> bool {
+        self.state != MarkState::NotSent
+    }
+}
+
+/// What a finished or failed call did to the site.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    /// The route only reads, or every commit failed before it was sent.
+    #[default]
+    NotSent,
+    /// The route only reads: nothing it sends changes the site.
+    ReadOnly,
+    /// A commit may be at the site, and the site did not confirm it.
+    MaybeCommitted,
+    /// The site's answer confirmed the write.
+    Committed,
+}
+
+/// What a caller may do with a failed call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Retry {
+    /// The call sent nothing that changes the site: run it again as it was.
+    AsIs,
+    /// The site may hold the write: ask the site what it holds before running again.
+    CheckFirst,
+    /// Nothing more may be sent: the write landed, or whether it landed is the caller's to settle.
+    Never,
+}
+
+/// The write ledger of one call: its commit marks and what they add up to.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Ledger {
+    /// The steps that may change the site, in the order they run.
+    pub marks: Vec<CommitMark>,
+}
+
+impl Ledger {
+    /// The ledger of a route: a read has none; a write route's target is its commit, and every other write step whose
+    /// answer set no cookie is one too — a write that answered with a cookie is the site's session bookkeeping (a
+    /// sign-in), not the route's state change. The target is always marked, whatever else the route holds.
+    pub fn of(graph: &Graph) -> Self {
+        let mut marks: Vec<CommitMark> = graph
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| writes(step) && !step.sets_cookie)
+            .map(|(n, step)| CommitMark {
+                step: n + 1,
+                method: step.method.clone(),
+                url: step.url.clone(),
+                state: MarkState::NotSent,
+            })
+            .collect();
+        if let Some((n, step)) = graph.steps.iter().enumerate().filter(|(_, step)| writes(step)).next_back() {
+            if !marks.iter().any(|m| m.step == n + 1) {
+                marks.push(CommitMark {
+                    step: n + 1,
+                    method: step.method.clone(),
+                    url: step.url.clone(),
+                    state: MarkState::NotSent,
+                });
+            }
+        }
+        marks.sort_by_key(|m| m.step);
+        Self { marks }
+    }
+
+    /// The request for `step` is about to go out.
+    pub fn sending(&mut self, step: usize) {
+        if let Some(m) = self.marks.iter_mut().find(|m| m.step == step) {
+            m.state = MarkState::Sent;
+        }
+    }
+
+    /// A call that is one frame over a page's socket rather than a sequence of requests: the frame is the whole
+    /// route. A frame the site never received sent nothing; the frame is the mark.
+    pub fn frame(url: &str, writes: bool) -> Self {
+        if !writes {
+            return Self::default();
+        }
+        Self { marks: vec![CommitMark { step: 1, method: "FRAME".into(), url: url.into(), state: MarkState::NotSent }] }
+    }
+
+    /// The site answered whatever this mark is with an answer that proves it landed (a frame's answer is its proof).
+    pub fn confirmed(&mut self, step: usize) {
+        if let Some(m) = self.marks.iter_mut().find(|m| m.step == step) {
+            m.state = MarkState::Confirmed;
+        }
+    }
+
+    /// The site answered `step` with `status`: its answer proves the write only where a write is proven by its
+    /// status, and otherwise it may have landed.
+    pub fn answered(&mut self, step: usize, status: u16) {
+        if let Some(m) = self.marks.iter_mut().find(|m| m.step == step) {
+            m.state = match status {
+                // The site refused the write: nothing was written.
+                400..=499 if !matches!(status, 408 | 409 | 425 | 429) => MarkState::NotSent,
+                // The site took it and answered under 300.
+                200..=299 => MarkState::Confirmed,
+                // Anything else — a success with a status this rule cannot vouch for, a server error, a timeout —
+                // may have landed.
+                _ => MarkState::Sent,
+            };
+        }
+    }
+
+    /// The ledger of a call made twice (a heal's retry): a call that may have committed in either attempt did.
+    pub fn fold(mut self, other: Ledger) -> Ledger {
+        let rank = |s: MarkState| match s {
+            MarkState::NotSent => 0,
+            MarkState::Sent => 1,
+            MarkState::Confirmed => 2,
+        };
+        for m in other.marks {
+            match self.marks.iter_mut().find(|s| s.step == m.step) {
+                Some(s) if rank(m.state) > rank(s.state) => *s = m,
+                Some(_) => {}
+                None => self.marks.push(m),
+            }
+        }
+        self.marks.sort_by_key(|m| m.step);
+        self
+    }
+
+    /// Whether every commit stayed unsent: the run sent nothing that changes the site.
+    pub fn sent_nothing(&self) -> bool {
+        self.marks.iter().all(|m| m.state == MarkState::NotSent)
+    }
+
+    /// Whether any commit may be at the site.
+    pub fn possible_commit(&self) -> bool {
+        self.marks.iter().any(CommitMark::possible)
+    }
+
+    /// What the call did, for a route that writes (`writes`) or only reads.
+    pub fn effect(&self, writes: bool) -> Effect {
+        if !writes {
+            return Effect::ReadOnly;
+        }
+        if self.marks.iter().any(|m| m.state == MarkState::Confirmed) {
+            return Effect::Committed;
+        }
+        if self.possible_commit() {
+            Effect::MaybeCommitted
+        } else {
+            Effect::NotSent
+        }
+    }
+
+    /// What a failed call may do next. A read may always run again. A write may run again only when it sent nothing
+    /// that changes the site; if it landed, never; if it may have, the caller checks the site first.
+    pub fn retry(&self, writes: bool) -> Retry {
+        match self.effect(writes) {
+            Effect::ReadOnly | Effect::NotSent => Retry::AsIs,
+            Effect::Committed => Retry::Never,
+            Effect::MaybeCommitted => Retry::CheckFirst,
+        }
+    }
+}
+
+/// Whether a route changes state on the site anywhere: a read route may always be healed and retried.
+pub fn route_writes(graph: &Graph) -> bool {
+    graph.steps.iter().any(writes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{Body, Step};
+
+    fn step(n: usize, method: &str, url: &str, sets_cookie: bool) -> Step {
+        Step {
+            exchange: n,
+            method: method.into(),
+            status: 200,
+            url: url.into(),
+            fields: Vec::new(),
+            body: if method == "GET" { None } else { Some(Body::Other) },
+            response_shape: None,
+            needs_browser: false,
+            sets_cookie,
+        }
+    }
+
+    fn graph(steps: Vec<Step>) -> Graph {
+        Graph { steps, provisional: false }
+    }
+
+    /// A write route: a session POST that answered with a cookie (not a commit), then the target POST.
+    fn write_route() -> Ledger {
+        Ledger::of(&graph(vec![
+            step(0, "POST", "https://shop.example/api/session", true),
+            step(1, "POST", "https://shop.example/api/orders", false),
+        ]))
+    }
+
+    /// The money rule: a write whose request may have reached the site is never healed and retried, and the caller is
+    /// told the site may hold it.
+    #[test]
+    fn a_write_that_may_have_committed_is_not_retried() {
+        let mut ledger = write_route();
+        assert!(ledger.sent_nothing(), "nothing has been sent yet");
+        ledger.sending(2);
+        assert!(!ledger.sent_nothing() && ledger.possible_commit());
+        assert_eq!(ledger.effect(true), Effect::MaybeCommitted);
+        assert_eq!(ledger.retry(true), Retry::CheckFirst);
+        // A server error after the request went out still may have written.
+        ledger.answered(2, 502);
+        assert_eq!(ledger.effect(true), Effect::MaybeCommitted);
+        // And a success the rule cannot vouch for is not a stay of execution either.
+        ledger.answered(2, 304);
+        assert_eq!(ledger.effect(true), Effect::MaybeCommitted);
+        assert_eq!(ledger.retry(true), Retry::CheckFirst);
+        // A confirmed write is never run again.
+        ledger.answered(2, 201);
+        assert_eq!(ledger.effect(true), Effect::Committed);
+        assert_eq!(ledger.retry(true), Retry::Never);
+    }
+
+    /// A write that never reached the site (refused, or refused before dispatch) may run again as it was.
+    #[test]
+    fn a_write_that_sent_nothing_may_retry() {
+        let mut ledger = write_route();
+        ledger.sending(2);
+        ledger.answered(2, 422);
+        assert_eq!(ledger.effect(true), Effect::NotSent);
+        assert_eq!(ledger.retry(true), Retry::AsIs);
+        // A run that stopped before the commit (a source missing from an earlier read) sent nothing either.
+        let untouched = write_route();
+        assert_eq!(untouched.retry(true), Retry::AsIs);
+    }
+
+    /// A read heals and retries as it always has, whatever its statuses.
+    #[test]
+    fn a_read_heals_and_retries_as_today() {
+        let mut ledger = write_route();
+        ledger.sending(2);
+        ledger.answered(2, 500);
+        assert_eq!(ledger.effect(false), Effect::ReadOnly);
+        assert_eq!(ledger.retry(false), Retry::AsIs);
+    }
+
+    /// The marks are read from the route's own shape: the target is a commit, a write answering with a cookie is the
+    /// session's, and a read route has none.
+    #[test]
+    fn the_marks_are_read_from_the_route() {
+        let ledger = Ledger::of(&graph(vec![
+            step(0, "POST", "https://shop.example/api/session", true),
+            step(1, "POST", "https://shop.example/api/orders", false),
+            step(2, "GET", "https://shop.example/api/orders/1", false),
+        ]));
+        assert_eq!(ledger.marks.iter().map(|m| m.step).collect::<Vec<_>>(), [2]);
+        // A write route whose target did set a cookie still marks the target: the target is the route's commit.
+        let ledger = Ledger::of(&graph(vec![
+            step(0, "GET", "https://shop.example/app", false),
+            step(1, "POST", "https://shop.example/login", true),
+        ]));
+        assert_eq!(ledger.marks.iter().map(|m| m.step).collect::<Vec<_>>(), [2]);
+        // A read route marks nothing and is never mistaken for a write.
+        let read = Ledger::of(&graph(vec![step(0, "GET", "https://shop.example/api/orders/1", false)]));
+        assert!(read.marks.is_empty());
+        assert!(!read.possible_commit());
+        assert!(!route_writes(&read_graph()));
+    }
+
+    /// A frame over a socket is the whole route: it is the mark, and its answer is its proof.
+    #[test]
+    fn a_frame_is_its_own_mark() {
+        let mut frame = Ledger::frame("wss://chat.example/socket", true);
+        assert_eq!(frame.marks.len(), 1, "the frame is the route");
+        assert!(frame.sent_nothing());
+        frame.sending(1);
+        assert_eq!(frame.retry(true), Retry::CheckFirst, "a frame that went out may have been acted on");
+        frame.confirmed(1);
+        assert_eq!(frame.effect(true), Effect::Committed);
+        assert_eq!(frame.retry(true), Retry::Never);
+        // A frame the site never received (the socket refused) sent nothing.
+        assert_eq!(Ledger::frame("wss://chat.example/socket", true).retry(true), Retry::AsIs);
+        // A read route's ledger holds no marks, and a read heals as it always has.
+        assert!(Ledger::frame("wss://chat.example/socket", false).marks.is_empty());
+    }
+
+    fn read_graph() -> Graph {
+        graph(vec![step(0, "GET", "https://shop.example/api/orders/1", false)])
+    }
+
+    /// Asking is a read: a search POST and a GraphQL query are not commits, so their routes heal and retry.
+    #[test]
+    fn a_call_that_only_asks_is_a_read() {
+        for url in [
+            "https://shop.example/api/search",
+            "https://shop.example/1/indexes/products/query",
+            "https://shop.example/graphql",
+        ] {
+            let step = step(0, "POST", url, false);
+            assert!(!writes(&step), "{url}");
+        }
+        assert!(writes(&step(0, "POST", "https://shop.example/api/orders", false)));
+        assert!(writes(&step(0, "DELETE", "https://shop.example/api/orders/1", false)));
+        assert!(!writes(&step(0, "GET", "https://shop.example/api/orders/1", false)));
+    }
+}

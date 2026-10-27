@@ -26,6 +26,7 @@ fn main() {
     let _ = std::fs::remove_file(capture_dir.join(format!("{session}.jsonl")));
 
     let mut mint = BrowserMint {
+        frames: None,
         browser: "in-process".into(),
         cdp_endpoint: None,
         user_agent: Some("unbrowse-node/0.1.0".to_string()),
@@ -53,14 +54,7 @@ fn main() {
     };
     println!("== walk: {} exchanges", trace.exchanges.len());
     let site = landed_site(&trace).unwrap_or_else(|| host.clone());
-    let gates: Vec<String> = trace
-        .exchanges
-        .iter()
-        .filter_map(|e| e.url.host_str().map(|h| h.to_string()))
-        .filter(|h| unbrowse_learn::walk::is_gatekeeper(h))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let gates = trace.gates(&site);
     println!("== site: {site}");
     if !gates.is_empty() {
         println!("== gates on the way: {}", gates.join(", "));

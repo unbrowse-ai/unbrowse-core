@@ -76,6 +76,15 @@ impl ChromeProcess {
         let _ = self.child.wait();
     }
 
+    /// Keep a headed browser and its profile alive for a human handoff. A
+    /// reaper retains ownership of temporary resources until the user closes
+    /// Chrome, then performs the usual cleanup.
+    pub fn preserve_until_closed(mut self) {
+        std::thread::spawn(move || {
+            let _ = self.child.wait();
+        });
+    }
+
     /// Returns the OS process ID of the Chrome child process.
     pub fn id(&self) -> u32 {
         self.child.id()

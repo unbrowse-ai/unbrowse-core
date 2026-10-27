@@ -33,9 +33,27 @@ pub struct Segment {
     pub exchanges: Vec<usize>,
 }
 
+/// Something a page's socket did: opened (with its address), shook hands (with its headers), sent or received a
+/// frame, or closed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SocketEvent {
+    pub t: f64,
+    /// The socket, as Chrome names it.
+    pub id: String,
+    /// `open`, `handshake`, `accepted`, `sent`, `received` or `closed`.
+    pub kind: String,
+    pub url: Option<String>,
+    pub headers: Vec<(String, String)>,
+    /// 1 for text, 2 for binary (base64).
+    pub opcode: u64,
+    pub data: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub actions: Vec<Action>,
+    /// What the page's sockets did, in order.
+    pub sockets: Vec<SocketEvent>,
     /// Requests in the order they started.
     pub trace: Trace,
     /// Start time of each request in `trace`, and its CDP resource type.
@@ -48,11 +66,25 @@ pub struct Session {
 enum Line {
     Action { t: f64, action: String, selector: Option<String>, #[serde(default)] field: Option<String>, value: Option<Value>, #[serde(default)] secret: bool },
     Exchange { t: f64, #[serde(rename = "resourceType", default)] resource_type: String, entry: HarEntry },
+    Socket {
+        t: f64,
+        id: String,
+        event: String,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        headers: Option<serde_json::Map<String, Value>>,
+        #[serde(default)]
+        opcode: Option<u64>,
+        #[serde(default)]
+        data: Option<String>,
+    },
 }
 
 impl Session {
     pub fn from_log(log: &str) -> Result<Self, TraceError> {
         let mut actions = Vec::new();
+        let mut sockets = Vec::new();
         let mut exchanges: Vec<(f64, String, Exchange)> = Vec::new();
         for line in log.lines().filter(|l| !l.trim().is_empty()) {
             match serde_json::from_str::<Line>(line)? {
@@ -70,9 +102,18 @@ impl Session {
                         exchanges.push((t, resource_type, ex));
                     }
                 }
+                Line::Socket { t, id, event, url, headers, opcode, data } => {
+                    let headers = headers
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(k, v)| (k, v.as_str().map(String::from).unwrap_or_else(|| v.to_string())))
+                        .collect();
+                    sockets.push(SocketEvent { t, id, kind: event, url, headers, opcode: opcode.unwrap_or(1), data });
+                }
             }
         }
         actions.sort_by(|a, b| a.t.total_cmp(&b.t));
+        sockets.sort_by(|a: &SocketEvent, b: &SocketEvent| a.t.total_cmp(&b.t));
         exchanges.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut inputs: Vec<Input> = Vec::new();
         for a in &actions {
@@ -117,7 +158,12 @@ impl Session {
         let times = exchanges.iter().map(|e| e.0).collect();
         let resource_types = exchanges.iter().map(|e| e.1.clone()).collect();
         let trace = Trace { exchanges: exchanges.into_iter().map(|e| e.2).collect(), inputs };
-        Ok(Self { actions, trace, times, resource_types })
+        Ok(Self { actions, sockets, trace, times, resource_types })
+    }
+
+    /// When request `i` of the trace started, in seconds since the Unix epoch.
+    pub fn time_of(&self, i: usize) -> f64 {
+        self.times.get(i).copied().unwrap_or(0.0)
     }
 
     /// Each action with the requests that started after it and before the next action.

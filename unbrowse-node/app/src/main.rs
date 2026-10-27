@@ -1,13 +1,27 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod agents;
+mod api;
+mod browse;
+mod chain;
+mod frames;
+mod learn;
+mod network;
+mod run;
+mod socket;
+mod store;
+mod vault;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
-use tauri::Manager;
-use unbrowse_core::{load_or_create, KeychainStore};
+use unbrowse_core::{load_or_create, FileStore, KeyStore, KeychainStore};
 
 /// Dev builds keep their key under a separate Keychain item, so testing never touches a
 /// real identity.
-const KEYCHAIN_SERVICE: &str =
-    if cfg!(debug_assertions) { "network.unbrowse.node.dev" } else { "network.unbrowse.node" };
+const DEV: bool = cfg!(debug_assertions);
+const KEYCHAIN_SERVICE: &str = if DEV { "network.unbrowse.node.dev" } else { "network.unbrowse.node" };
 const KEYCHAIN_ACCOUNT: &str = "root-key";
 
 /// What the window may know about the identity: public values only.
@@ -17,28 +31,722 @@ struct IdentityView {
     created: bool,
 }
 
-struct Core {
-    identity: Result<IdentityView, String>,
+#[derive(Clone, Serialize)]
+struct NodeInfo {
+    name: String,
+    version: String,
+    api_port: u16,
+    dev: bool,
 }
 
-fn open_identity() -> Result<IdentityView, String> {
-    let store = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
-    let id = load_or_create(&store).map_err(|e| e.to_string())?;
+/// The node: everything the core holds for the window and for agents. Key material stays behind `keys`.
+pub struct Node {
+    keys: Box<dyn KeyStore + Send + Sync>,
+    /// The owner's identity, once the Keychain has handed over the root key. `None` while macOS is still asking
+    /// whether this build may read it: the window and the agent API run meanwhile and say what they're waiting on.
+    identity: std::sync::RwLock<Option<Result<IdentityView, String>>>,
+    info: NodeInfo,
+    approvals: agents::Approvals,
+    walks: learn::Walks,
+    chain: chain::Chain,
+    /// Why the chain isn't up, if it isn't.
+    chain_error: std::sync::Mutex<Option<String>>,
+    events: api::Events,
+}
+
+type St<'a> = &'a Arc<Node>;
+
+fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
+    let id = load_or_create(store).map_err(|e| e.to_string())?;
     Ok(IdentityView { address: id.address.to_checksum(), created: id.created })
 }
 
-#[tauri::command]
-fn identity(core: tauri::State<'_, Core>) -> Result<IdentityView, String> {
-    core.identity.clone()
+/// Where the root key lives: the Keychain in a release build. A dev build's key is the devnet's test identity, kept
+/// in a file only this user can read: the Keychain asks for the login password again after every rebuild of a dev
+/// binary, and the first read moves the old Keychain item into the file so the identity stays the same.
+fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
+    let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
+    if DEV {
+        Ok(Box::new(FileStore::new(store::home().join("devnet").join("root.key"), Some(keychain))))
+    } else {
+        Ok(Box::new(keychain))
+    }
 }
 
-fn main() {
-    tauri::Builder::default()
-        .setup(|app| {
-            app.manage(Core { identity: open_identity() });
-            Ok(())
+fn host_name() -> String {
+    std::process::Command::new("scutil")
+        .args(["--get", "LocalHostName"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "this-node".into())
+        .to_lowercase()
+}
+
+fn identity(node: St) -> Result<IdentityView, String> {
+    node.identity.read().unwrap().clone().unwrap_or_else(|| Err(WAITING_FOR_KEY.into()))
+}
+
+pub const WAITING_FOR_KEY: &str = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.";
+
+impl Node {
+    /// Whether the root key can be read without a prompt. Everything that signs or checks a token waits for this.
+    pub fn unlocked(&self) -> bool {
+        matches!(*self.identity.read().unwrap(), Some(Ok(_)))
+    }
+
+    /// The key store, once reading it can't stop on a dialog.
+    pub fn key(&self) -> Result<&(dyn KeyStore + Send + Sync), String> {
+        if self.unlocked() { Ok(self.keys.as_ref()) } else { Err(WAITING_FOR_KEY.into()) }
+    }
+}
+
+fn node_info(node: St) -> NodeInfo {
+    node.info.clone()
+}
+
+fn modified_secs(path: &Path) -> Option<u64> {
+    let t = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(t.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// A profile or jar is named for its host; anything else in those folders is a scratch walk.
+fn is_host(name: &str) -> bool {
+    name.contains('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// A site the node's browser has walked: it keeps a persistent profile per host.
+#[derive(Serialize)]
+struct SiteView {
+    host: String,
+    walked: Option<u64>,
+}
+
+fn sites() -> Vec<SiteView> {
+    let Ok(dir) = std::fs::read_dir(store::home().join("profiles")) else { return Vec::new() };
+    let mut out: Vec<SiteView> = dir
+        .flatten()
+        .filter_map(|e| {
+            let host = e.file_name().into_string().ok()?;
+            is_host(&host).then(|| SiteView { walked: modified_secs(&e.path()), host })
         })
-        .invoke_handler(tauri::generate_handler![identity])
-        .run(tauri::generate_context!())
-        .expect("error while running Unbrowse");
+        .collect();
+    out.sort_by(|a, b| b.walked.cmp(&a.walked));
+    out
+}
+
+/// A live session the node holds for a site. Only the count of cookies crosses into the window,
+/// never a value: agents and the UI see references, the jar stays in the core.
+#[derive(Serialize)]
+struct SessionView {
+    host: String,
+    cookies: usize,
+    updated: Option<u64>,
+}
+
+fn sessions() -> Vec<SessionView> {
+    let Ok(dir) = std::fs::read_dir(store::home().join("jars")) else { return Vec::new() };
+    let mut out: Vec<SessionView> = dir
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().into_string().ok()?;
+            let host = file.strip_suffix(".json")?.to_string();
+            if !is_host(&host) {
+                return None;
+            }
+            let jar: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            Some(SessionView { host, cookies: jar.len(), updated: modified_secs(&e.path()) })
+        })
+        .collect();
+    out.sort_by(|a, b| b.updated.cmp(&a.updated));
+    out
+}
+
+/// Signs the node out of a site by dropping its jar; the next call to that site walks it again.
+fn forget_session(host: String) -> Result<(), String> {
+    if !is_host(&host) {
+        return Err(format!("not a host: {host}"));
+    }
+    std::fs::remove_file(store::home().join("jars").join(format!("{host}.json"))).map_err(|e| e.to_string())
+}
+
+// ---- settings ----
+
+fn settings() -> store::Settings {
+    store::load_settings()
+}
+
+fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
+    store::save_settings(&settings)?;
+    Ok(settings)
+}
+
+// ---- routes ----
+
+fn routes() -> Vec<store::Route> {
+    store::load_routes()
+}
+
+fn delete_route(id: String) -> Result<(), String> {
+    store::delete_route(&id)
+}
+
+async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
+    let route = store::load_route(&id).ok_or("no such route")?;
+    let started = run::CallEvent::start(&route, "You", None);
+    node.events.emit("call", &started);
+    let frames = api::heal_frames(node, &id);
+    let r = tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, "You", Some(frames))).await.map_err(|e| e.to_string());
+    let r = r.and_then(|r| r);
+    node.events.emit("call", match &r {
+        Ok(res) => started.end(res, None),
+        Err(_) => started.failed(),
+    });
+    let _ = node.events.emit("activity", ());
+    r
+}
+
+fn activity(limit: Option<usize>) -> Vec<store::Activity> {
+    store::read_activity(limit.unwrap_or(200))
+}
+
+// ---- agents and approvals ----
+
+fn agents_list() -> Vec<agents::Agent> {
+    agents::list()
+}
+
+#[derive(Serialize)]
+struct NewAgent {
+    agent: agents::Agent,
+    /// Shown once: the agent's address on this node and its token.
+    setup: String,
+}
+
+/// Creates the key and sets its cap and expiry on the chain (authorizeAgent), so the contract enforces them too.
+async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64, approval_usd: f64) -> Result<NewAgent, String> {
+    let (mut agent, setup) = agents::create(node.key()?, &name, cap_unb, days, approval_usd, node.info.api_port)?;
+    match chain::authorize(&node.chain, node.key()?, agent.index, cap_unb, agent.expires).await {
+        Ok(tx) => {
+            agents::set_tx(agent.index, &tx);
+            agent.tx = Some(tx);
+        }
+        Err(e) => eprintln!("authorising {}: {e}", agent.name),
+    }
+    let _ = node.events.emit("activity", ());
+    Ok(NewAgent { agent, setup })
+}
+
+/// Revokes on the chain first: vouchers signed before still pay, nothing signed after does (US-004).
+async fn agent_revoke(node: St<'_>, index: u32) -> Result<agents::Agent, String> {
+    if agents::list().iter().any(|a| a.index == index && a.tx.is_some()) {
+        chain::revoke(&node.chain, node.key()?, index).await?;
+    }
+    let a = agents::revoke(index);
+    let _ = node.events.emit("activity", ());
+    a
+}
+
+fn approvals(node: St) -> Vec<agents::Pending> {
+    node.approvals.list()
+}
+
+fn decide(node: St, id: String, approve: bool) -> Result<(), String> {
+    node.approvals.decide(&id, approve)
+}
+
+// ---- vault ----
+
+fn vault_list() -> Vec<vault::Login> {
+    vault::list()
+}
+
+fn vault_add(site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
+    vault::add(DEV, &site, &account, &kind, password.as_deref())
+}
+
+fn vault_remove(site: String, account: String) -> Result<(), String> {
+    vault::remove(DEV, &site, &account)
+}
+
+fn vault_reveal(node: St, site: String, account: String) -> Result<String, String> {
+    vault::reveal(DEV, node.key()?, &site, &account)
+}
+
+fn vault_rotate(site: String, account: String) -> Result<vault::Login, String> {
+    vault::rotate(&site, &account)
+}
+
+// ---- the chain ----
+
+#[derive(Serialize)]
+struct ChainStatus {
+    up: bool,
+    error: Option<String>,
+    rpc: String,
+    deployment: Option<chain::Deployment>,
+}
+
+fn chain_status(node: St) -> ChainStatus {
+    let d = node.chain.deployment.lock().unwrap().clone();
+    ChainStatus { up: d.is_some(), error: node.chain_error.lock().unwrap().clone(), rpc: "Local devnet (Anvil)".into(), deployment: d }
+}
+
+async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
+    chain::wallet(&node.chain, node.key()?).await
+}
+
+async fn done(node: &Node, r: Result<String, String>) -> Result<String, String> {
+    let _ = node.events.emit("activity", ());
+    r
+}
+
+async fn faucet(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::faucet(&node.chain, node.key()?, amount).await).await
+}
+
+async fn deposit(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::deposit(&node.chain, node.key()?, amount).await).await
+}
+
+async fn request_withdraw(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::request_withdraw(&node.chain, node.key()?, amount).await).await
+}
+
+async fn withdraw(node: St<'_>) -> Result<String, String> {
+    done(&node, chain::withdraw(&node.chain, node.key()?).await).await
+}
+
+async fn pledge(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::pledge(&node.chain, node.key()?, amount).await).await
+}
+
+async fn request_unpledge(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::request_unpledge(&node.chain, node.key()?, amount).await).await
+}
+
+async fn unpledge(node: St<'_>) -> Result<String, String> {
+    done(&node, chain::unpledge(&node.chain, node.key()?).await).await
+}
+
+async fn advance_day(node: St<'_>) -> Result<(), String> {
+    chain::advance_day(&node.chain).await
+}
+
+/// Lists the route at the node's fee, which must be set first: the price belongs to the node.
+async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+    let mut route = store::load_route(&id).ok_or("no such route")?;
+    if route.yours {
+        return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
+    }
+    if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
+        return Err("set your node's fee on Wallet first".into());
+    }
+    let tx = chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?;
+    route.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true });
+    store::save_route(&route)?;
+    let _ = node.events.emit("activity", ());
+    Ok(route)
+}
+
+/// The owner sets the node's fee, and whether it follows demand between a floor and a ceiling. Turning the auto
+/// mode on starts its count afresh from this block.
+async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f64) -> Result<store::Pricing, String> {
+    if fee <= 0.0 || (auto && (floor <= 0.0 || ceiling < floor)) {
+        return Err(if fee <= 0.0 { "set a fee above zero" } else { "set a floor above zero and a ceiling at or above it" }.into());
+    }
+    let fee = if auto { fee.clamp(floor, ceiling) } else { fee };
+    let mut p = store::load_pricing();
+    if auto && !p.auto {
+        let block = chain::latest_block(&node.chain).await?;
+        p.epoch = chain::current_epoch(&node.chain).await?;
+        p.block = block;
+        p.lines = 0;
+    }
+    p.auto = auto;
+    if auto {
+        p.floor = floor;
+        p.ceiling = ceiling;
+    }
+    if (chain::fee_of(&node.chain, node.key()?).await? - fee).abs() > 1e-9 {
+        done(&node, chain::set_fee(&node.chain, node.key()?, fee, None).await).await?;
+    }
+    store::save_pricing(&p)?;
+    let _ = node.events.emit("activity", ());
+    Ok(p)
+}
+
+/// Once an epoch, an auto-priced node moves its fee with the paid fetches its routes drew since the last look.
+async fn reprice(node: &Node) -> Result<(), String> {
+    let mut p = store::load_pricing();
+    if !p.auto {
+        return Ok(());
+    }
+    let epoch = chain::current_epoch(&node.chain).await?;
+    if epoch <= p.epoch {
+        return Ok(());
+    }
+    let (lines, block) = chain::paid_since(&node.chain, node.key()?, p.block).await?;
+    let listed = store::load_routes().iter().any(|r| r.listing.as_ref().is_some_and(|l| l.live));
+    let fee = chain::fee_of(&node.chain, node.key()?).await?;
+    let next = p.next_fee(fee, lines);
+    if listed && fee > 0.0 && (next - fee).abs() > 1e-9 {
+        let why = format!("{lines} paid fetch{} last epoch, {} the one before", if lines == 1 { "" } else { "es" }, p.lines);
+        chain::set_fee(&node.chain, node.key()?, next, Some(why)).await?;
+        let _ = node.events.emit("activity", ());
+    }
+    p.epoch = epoch;
+    p.block = block;
+    p.lines = lines;
+    store::save_pricing(&p)
+}
+
+async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+    let mut route = store::load_route(&id).ok_or("no such route")?;
+    let tx = chain::delist_entry(&node.chain, node.key()?, &id, &route.what).await?;
+    if let Some(l) = route.listing.as_mut() {
+        l.live = false;
+        l.tx = tx;
+    }
+    store::save_route(&route)?;
+    let _ = node.events.emit("activity", ());
+    Ok(route)
+}
+
+async fn hold_route(node: St<'_>, id: String, on: bool) -> Result<(), String> {
+    chain::hold(&node.chain, node.key()?, &id, on).await?;
+    let _ = node.events.emit("activity", ());
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct RouteChain {
+    id: String,
+    listed: bool,
+    live: bool,
+    fee: f64,
+    held: bool,
+}
+
+/// What the chain says about each route: listed, its fee, held by this node.
+async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
+    let mut out = Vec::new();
+    for r in store::load_routes() {
+        let e = chain::entry(&node.chain, &r.id).await?;
+        let held = chain::holding(&node.chain, node.key()?, &r.id).await?;
+        out.push(RouteChain { id: r.id, listed: e.is_some(), live: e.as_ref().is_some_and(|e| e.live), fee: e.map(|e| e.fee).unwrap_or(0.0), held });
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+struct AgentSpend {
+    index: u32,
+    spent: f64,
+    cap: f64,
+}
+
+async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
+    let mut out = Vec::new();
+    for a in agents::list() {
+        if let Ok((spent, cap)) = chain::agent_spend(&node.chain, node.key()?, a.index).await {
+            out.push(AgentSpend { index: a.index, spent, cap });
+        }
+    }
+    Ok(out)
+}
+
+/// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch).
+async fn claim_all(node: &Node) -> Result<u32, String> {
+    let epoch = chain::current_epoch(&node.chain).await?;
+    let mut n = 0;
+    for a in agents::list() {
+        for e in [epoch.saturating_sub(1), epoch] {
+            if chain::claim(&node.chain, node.key()?, a.index, e).await?.is_some() {
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        let _ = node.events.emit("activity", ());
+    }
+    Ok(n)
+}
+
+async fn claim_now(node: St<'_>) -> Result<u32, String> {
+    claim_all(&node).await
+}
+
+async fn board(node: St<'_>) -> Result<Vec<chain::BoardRow>, String> {
+    chain::board(&node.chain).await
+}
+
+/// `unbrowse-node agent new <name> [cap_unb] [days] [approval_usd]`: a key for an agent on a machine where no
+/// one clicks Wallet, made from the same root key and authorised on the chain the same way. Prints the setup once.
+fn agent_new(args: &[String]) -> i32 {
+    let Some(name) = args.first() else {
+        eprintln!("usage: unbrowse-node agent new <name> [cap_unb] [days] [approval_usd]");
+        return 2;
+    };
+    let num = |i: usize, d: f64| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (cap, days, approval) = (num(1, 10.0), num(2, 30.0) as u64, num(3, 5.0));
+    let keys = match root_store() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let _ = open_identity(keys.as_ref());
+    let (mut agent, setup) = match agents::create(keys.as_ref(), name, cap, days, approval, store::load_settings().api_port) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let chain = chain::Chain::default();
+    let authorised = tokio::runtime::Runtime::new().expect("runtime").block_on(async {
+        chain.start().await?;
+        chain::authorize(&chain, keys.as_ref(), agent.index, cap, agent.expires).await
+    });
+    match authorised {
+        Ok(tx) => {
+            agents::set_tx(agent.index, &tx);
+            agent.tx = Some(tx);
+        }
+        Err(e) => eprintln!("the key works for free routes; authorising it to pay failed: {e}"),
+    }
+    println!("{setup}");
+    0
+}
+
+pub enum OwnerError {
+    Unknown,
+    Failed(String),
+}
+
+impl From<String> for OwnerError {
+    fn from(m: String) -> Self {
+        OwnerError::Failed(m)
+    }
+}
+
+fn arg<T: serde::de::DeserializeOwned>(a: &serde_json::Value, k: &str) -> Result<T, OwnerError> {
+    serde_json::from_value(a.get(k).cloned().unwrap_or(serde_json::Value::Null)).map_err(|e| OwnerError::Failed(format!("{k}: {e}")))
+}
+
+fn out<T: Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
+    serde_json::to_value(v).map_err(|e| OwnerError::Failed(e.to_string()))
+}
+
+/// The window's commands, by name, with their arguments as a JSON object: what `POST /owner/{command}` runs.
+pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<serde_json::Value, OwnerError> {
+    let a = &a;
+    match cmd {
+        "identity" => out(identity(node)?),
+        "node_info" => out(node_info(node)),
+        "sites" => out(sites()),
+        "sessions" => out(sessions()),
+        "forget_session" => out(forget_session(arg(a, "host")?)?),
+        "settings" => out(settings()),
+        "save_settings" => out(save_settings(arg(a, "settings")?)?),
+        "routes" => out(routes()),
+        "delete_route" => out(delete_route(arg(a, "id")?)?),
+        "call_route" => out(call_route(node, arg(a, "id")?, arg::<Option<_>>(a, "inputs")?.unwrap_or_default()).await?),
+        "activity" => out(activity(arg(a, "limit")?)),
+        "agents_list" => out(agents_list()),
+        "agent_create" => out(agent_create(node, arg(a, "name")?, arg(a, "cap_unb")?, arg(a, "days")?, arg(a, "approval_usd")?).await?),
+        "agent_revoke" => out(agent_revoke(node, arg(a, "index")?).await?),
+        "approvals" => out(approvals(node)),
+        "decide" => out(decide(node, arg(a, "id")?, arg(a, "approve")?)?),
+        "vault_list" => out(vault_list()),
+        "vault_add" => out(vault_add(arg(a, "site")?, arg(a, "account")?, arg(a, "kind")?, arg(a, "password")?)?),
+        "vault_remove" => out(vault_remove(arg(a, "site")?, arg(a, "account")?)?),
+        "vault_reveal" => out(vault_reveal(node, arg(a, "site")?, arg(a, "account")?)?),
+        "vault_rotate" => out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?),
+        "chain_status" => out(chain_status(node)),
+        "wallet" => out(wallet(node).await?),
+        "faucet" => out(faucet(node, arg(a, "amount")?).await?),
+        "deposit" => out(deposit(node, arg(a, "amount")?).await?),
+        "request_withdraw" => out(request_withdraw(node, arg(a, "amount")?).await?),
+        "withdraw" => out(withdraw(node).await?),
+        "pledge" => out(pledge(node, arg(a, "amount")?).await?),
+        "request_unpledge" => out(request_unpledge(node, arg(a, "amount")?).await?),
+        "unpledge" => out(unpledge(node).await?),
+        "advance_day" => out(advance_day(node).await?),
+        "list_route" => out(list_route(node, arg(a, "id")?).await?),
+        "set_pricing" => out(set_pricing(node, arg(a, "fee")?, arg(a, "auto")?, arg(a, "floor")?, arg(a, "ceiling")?).await?),
+        "delist_route" => out(delist_route(node, arg(a, "id")?).await?),
+        "hold_route" => out(hold_route(node, arg(a, "id")?, arg(a, "on")?).await?),
+        "routes_on_chain" => out(routes_on_chain(node).await?),
+        "agents_spend" => out(agents_spend(node).await?),
+        "claim_now" => out(claim_now(node).await?),
+        "board" => out(board(node).await?),
+        _ => Err(OwnerError::Unknown),
+    }
+}
+
+/// The node runs on its own, with no window: agents reach it on 127.0.0.1, and the owner's window (a separate,
+/// native app) watches it over the same port with the owner's token. Closing the window leaves the node working.
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
+        std::process::exit(agent_new(&args[3..]));
+    }
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let keys = match root_store() {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+        let port = store::load_settings().api_port;
+        let owner_token = match api::owner_token() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("writing the owner's token: {e}");
+                std::process::exit(1);
+            }
+        };
+        let node = Arc::new(Node {
+            keys,
+            identity: std::sync::RwLock::new(None),
+            info: NodeInfo { name: host_name(), version: env!("CARGO_PKG_VERSION").into(), api_port: port, dev: DEV },
+            approvals: agents::Approvals::default(),
+            walks: learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: api::Events::default(),
+        });
+        // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
+        // thread and nothing else holds for it.
+        let n = node.clone();
+        std::thread::spawn(move || {
+            let id = root_store().and_then(|k| open_identity(k.as_ref()));
+            *n.identity.write().unwrap() = Some(id);
+            n.events.emit("identity", ());
+        });
+        // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
+        // batched, always inside the payer's window).
+        let n = node.clone();
+        tokio::spawn(async move {
+            match n.chain.start().await {
+                Ok(_) => {
+                    n.events.emit("chain", ());
+                    // Wait for identity, then advertise this node so others on the network can reach it.
+                    while !n.unlocked() {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    if let Ok(addr) = chain::owner_address(n.keys.as_ref()) {
+                        if let Err(e) = network::advertise(&format!("{addr:#x}"), port, &n.info.name) {
+                            eprintln!("network: couldn't advertise: {e}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    *n.chain_error.lock().unwrap() = Some(e);
+                    n.events.emit("chain", ());
+                    return;
+                }
+            }
+            loop {
+                if !n.unlocked() {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
+                }
+                if let Err(e) = claim_all(&n).await {
+                    eprintln!("claims: {e}");
+                }
+                if let Err(e) = reprice(&n).await {
+                    eprintln!("pricing: {e}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+        eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
+        if let Err(e) = api::serve(node, port, owner_token).await {
+            eprintln!("agent API: {e}");
+            std::process::exit(1);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_only() {
+        assert!(is_host("www.carousell.sg"));
+        assert!(is_host("queue.sistic.com.sg"));
+        assert!(!is_host("hook-door"));
+        assert!(!is_host("../jars"));
+        assert!(!is_host("a/b.com"));
+        assert!(forget_session("../../etc/passwd".into()).is_err());
+        assert!(store::load_route("../x").is_none());
+    }
+
+    /// Reads this machine's real profiles and jars; prints what the window would get.
+    #[test]
+    fn reads_the_node_state() {
+        let sites = sites();
+        let sessions = sessions();
+        println!("{} sites walked: {:?}", sites.len(), sites.iter().map(|s| &s.host).collect::<Vec<_>>());
+        println!("{} live sessions: {:?}", sessions.len(), sessions.iter().map(|s| (&s.host, s.cookies)).collect::<Vec<_>>());
+        assert!(sites.iter().all(|s| is_host(&s.host)));
+    }
+
+    /// End to end on a real site: walk HN search in the node's browser, keep its API call, call it browserless
+    /// with a new query. Needs network and Chrome: `cargo test -p unbrowse-node-app -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn learns_and_calls_a_real_route() {
+        let walks = learn::Walks::default();
+        let view = learn::walk(&walks, "https://hn.algolia.com/?q=rust").expect("walk");
+        println!("walked: {} exchanges, {} candidates", view.exchanges, view.candidates.len());
+        for c in &view.candidates {
+            println!("  #{} {} {}{} {} {}b {:?}", c.index, c.method, c.host, c.path, c.status, c.bytes, c.keys);
+        }
+        let pick = view.candidates.iter().find(|c| c.keys.iter().any(|k| k == "hits" || k == "results")).expect("the search call");
+        let route = learn::keep(&walks, &view.walk, pick.index, "Search stories", &[]).expect("keep");
+        println!("route {} {} {} inputs {:?}", route.id, route.method, route.path, route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>());
+        let mut inputs = HashMap::new();
+        if let Some(q) = route.inputs.iter().find(|i| i.default.as_deref() == Some("rust")) {
+            inputs.insert(q.name.clone(), "tauri".to_string());
+        }
+        let r = run::call(&route.id, &inputs, "test").expect("call");
+        println!("call ok={} {}ms error={:?}", r.ok, r.ms, r.error);
+        assert!(r.ok);
+        assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["q"], "the page's query is the input");
+        let hits = r.data.as_ref().and_then(|d| d.get("hits")).and_then(|h| h.as_array()).expect("hits");
+        let first = hits.first().and_then(|h| h.get("title")).and_then(|t| t.as_str()).unwrap_or_default().to_string();
+        println!("first hit for \"tauri\": {first}");
+        assert!(hits.iter().any(|h| h.to_string().to_lowercase().contains("tauri")), "the new query was used");
+        store::delete_route(&route.id).unwrap();
+    }
+
+    /// The agent's path, no human choosing: walk a page with a goal, the node picks the call, keeps it, calls it.
+    #[test]
+    #[ignore]
+    fn learns_the_goal_without_a_human() {
+        let walks = learn::Walks::default();
+        let (route, by) = learn::learn_goal(&walks, "https://hn.algolia.com/?q=rust", "search Hacker News stories").expect("learn");
+        println!("hn: picked {} {} {} by {by}", route.method, route.site, route.path);
+        assert!(route.site.contains("algolia.net") && route.inputs.iter().any(|i| i.name == "q"));
+        let r = run::call(&route.id, &HashMap::from([("q".to_string(), "tauri".to_string())]), "test").unwrap();
+        assert!(r.ok);
+        store::delete_route(&route.id).unwrap();
+
+        let (route, by) = learn::learn_goal(&walks, "https://unbrowse.ai", "list the sites unbrowse supports").expect("learn");
+        println!("unbrowse.ai: picked {} {} {} by {by}", route.method, route.site, route.path);
+        assert!(route.path.starts_with("/api/v1/sites"), "picked {}", route.path);
+        store::delete_route(&route.id).unwrap();
+    }
 }

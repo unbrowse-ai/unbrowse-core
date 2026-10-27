@@ -15,7 +15,18 @@ The fork stays a thin patch so upstream updates rebase cleanly. Upstream code is
 
 Engines allowed: Chrome (default) and Lightpanda. Lightpanda always launches with `LIGHTPANDA_DISABLE_TELEMETRY=true` (`native/cdp/lightpanda.rs`).
 
-Why: the Unbrowse client identifies itself to websites and ships nothing that defeats a site's defences (Phase 1 spec §12), and browsing stays on the user's machine (Node app PRD FR-4).
+Why: browsing stays on the user's machine (Node app PRD FR-4), and the
+fork ships only Chrome's own settings, never third-party stealth engines.
+
+## Headless by default, headed when a person is needed
+
+The node runs Chrome headless. When the engine's `mint()` detects an
+unresolved challenge (a door it cannot pass), it escalates automatically:
+the headless browser closes and a headed instance launches in the same
+profile, so the person sees the challenge and the session values the
+headless walk earned carry over. A window appears only when a check
+genuinely needs a person; no window appears for sites whose door the
+headless browser clears.
 
 ## What the fork adds
 
