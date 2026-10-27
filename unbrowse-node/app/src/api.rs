@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agents::{self, Agent, Pending};
-use crate::{chain, learn, run, store, vault, Node};
+use crate::{chain, learn, network, run, store, vault, Node};
 
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
@@ -85,8 +85,33 @@ impl Events {
 
 // ---- the three verbs ----
 
-fn do_search(query: &str) -> Value {
-    json!({ "routes": learn::search(query).iter().map(route_json).collect::<Vec<_>>() })
+async fn do_search(node: &Node, query: &str) -> Value {
+    let local: Vec<Value> = learn::search(query).iter().map(route_json).collect();
+    if !local.is_empty() || query.trim().is_empty() {
+        return json!({ "routes": local });
+    }
+    // No local results and a non-empty query: try the network.
+    if !node.unlocked() {
+        return json!({ "routes": local });
+    }
+    match network::search_network(&node.chain, node.keys.as_ref(), query).await {
+        Ok(remote) if !remote.is_empty() => {
+            let all: Vec<Value> = remote.iter().map(network_route_json).collect();
+            json!({ "routes": all })
+        }
+        _ => json!({ "routes": local }),
+    }
+}
+
+fn network_route_json(r: &network::NetworkRoute) -> Value {
+    json!({ "id": r.entry_id, "site": r.domain, "what": r.description,
+            "contributor": r.contributor, "fee": r.fee, "remote": true })
+}
+
+/// Whether a route id is a hex entry id from the chain rather than a local route name.
+fn is_network_entry(id: &str) -> bool {
+    let s = id.strip_prefix("0x").unwrap_or(id);
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// One command in the node's browser, for an agent that has to act on a page by hand. The node learns from it
@@ -256,7 +281,16 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
-    let route = store::load_route(&id).ok_or((StatusCode::NOT_FOUND, "no such route; search or learn one".into()))?;
+    let route = match store::load_route(&id) {
+        Some(r) => r,
+        None if is_network_entry(&id) => {
+            if !pays && pays_usd.is_none() {
+                return Err((StatusCode::PAYMENT_REQUIRED, "network routes cost UNB; pass pays: true to acknowledge".into()));
+            }
+            return do_remote_call(node, a, &id, inputs).await;
+        }
+        None => return Err((StatusCode::NOT_FOUND, "no such route; search or learn one".into())),
+    };
     let pays = pays || pays_usd.is_some();
     if agents::needs_approval(a, pays_usd, pays) {
         let pending = Pending {
@@ -318,6 +352,116 @@ pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast:
     node.walks.1.follow(&walk, move |note| events.emit("frame", note))
 }
 
+/// Calls a route on a remote node when no local route matches the entry id.
+async fn do_remote_call(node: &Arc<Node>, a: &Agent, entry_id: &str, inputs: HashMap<String, String>) -> Result<Value, Fail> {
+    let id: alloy::primitives::FixedBytes<32> = entry_id.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad entry id".into()))?;
+    let (contributor, ev) = chain::entry_by_hash(&node.chain, id)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?
+        .ok_or((StatusCode::NOT_FOUND, "entry not on chain".into()))?;
+    if !ev.live {
+        return Err((StatusCode::NOT_FOUND, "entry has been delisted".into()));
+    }
+    let contributor_hex = format!("{contributor:#x}");
+
+    // Check spending allowance.
+    let (spent, cap) = chain::agent_spend(&node.chain, node.keys.as_ref(), a.index)
+        .await
+        .map_err(|_| (StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into()))?;
+    if cap <= 0.0 {
+        return Err((StatusCode::PAYMENT_REQUIRED, "this agent key has no spending cap".into()));
+    }
+    if spent + ev.fee > cap + 1e-9 {
+        return Err((StatusCode::PAYMENT_REQUIRED, format!("this would pass the key's cap of {cap} UNB for today")));
+    }
+
+    let result = network::call_remote(&node.chain, node.keys.as_ref(), a.index, entry_id, &contributor_hex, inputs)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // Log receipt on the calling side.
+    let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
+    let _ = chain::add_receipt(a.index, epoch, &format!("remote:{entry_id}"), ev.fee, ok, spent, cap);
+
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: contributor_hex,
+        what: format!("Called a remote route (entry {:.8}...)", entry_id.trim_start_matches("0x")),
+        kind: "remote-call".into(),
+        result: if ok { "passed" } else { "failed" }.into(),
+        ms: result.get("ms").and_then(|v| v.as_u64()),
+        unb: Some(ev.fee),
+        tx: None,
+        note: None,
+    });
+    let _ = node.events.emit("activity", ());
+
+    Ok(json!({ "ok": ok, "ms": result.get("ms"), "data": result.get("data"), "error": result.get("error"), "paid_unb": ev.fee, "remote": true }))
+}
+
+// ---- serving remote calls from other nodes ----
+
+#[derive(Deserialize)]
+struct RemoteCallBody {
+    #[serde(default)]
+    inputs: HashMap<String, String>,
+    voucher: network::Voucher,
+}
+
+async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Path<String>, Json(body): Json<RemoteCallBody>) -> Reply {
+    let entry_id = if entry_id_hex.starts_with("0x") { entry_id_hex.clone() } else { format!("0x{entry_id_hex}") };
+    // Find the local route whose listing matches this entry.
+    let route = match store::load_routes().into_iter().find(|r| r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.to_lowercase() == entry_id.to_lowercase())) {
+        Some(r) => r,
+        None => return refuse(StatusCode::NOT_FOUND, "this node doesn't serve that entry"),
+    };
+
+    // Verify the voucher and the caller's on-chain authorization.
+    let entry = match chain::entry(&node.chain, &route.id).await {
+        Ok(Some(e)) if e.live => e,
+        _ => return refuse(StatusCode::NOT_FOUND, "the entry is not live"),
+    };
+    if let Err(e) = network::verify_voucher_on_chain(&node.chain, &body.voucher, entry.fee).await {
+        return refuse(StatusCode::PAYMENT_REQUIRED, &e);
+    }
+
+    // Run the route.
+    let id = route.id.clone();
+    let inputs = body.inputs;
+    let who = format!("remote:{}", body.voucher.payer);
+    let r = match tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, &who, None))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)))
+    {
+        Ok(r) => r,
+        Err((s, m)) => return refuse(s, &m),
+    };
+
+    // Log the receipt on the serving side.
+    let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
+    let _ = chain::add_receipt(0, epoch, &route.id, entry.fee, r.ok, 0.0, f64::MAX);
+
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: format!("remote:{}", body.voucher.payer),
+        site: route.site.clone(),
+        what: format!("Served {} to a remote caller", route.what),
+        kind: "remote-call".into(),
+        result: if r.ok { "passed" } else { "failed" }.into(),
+        ms: Some(r.ms),
+        unb: Some(entry.fee),
+        tx: None,
+        note: None,
+    });
+    let _ = node.events.emit("activity", ());
+
+    (StatusCode::OK, Json(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error })))
+}
+
 // ---- HTTP ----
 
 async fn whoami(State(node): State<Arc<Node>>, headers: HeaderMap) -> Reply {
@@ -331,7 +475,10 @@ struct SearchQuery {
 }
 
 async fn routes(State(node): State<Arc<Node>>, headers: HeaderMap, Query(q): Query<SearchQuery>) -> Reply {
-    reply(agent(&node, &headers).map(|_| do_search(&q.q)))
+    if let Err((s, m)) = agent(&node, &headers) {
+        return refuse(s, &m);
+    }
+    (StatusCode::OK, Json(do_search(&node, &q.q).await))
 }
 
 #[derive(Deserialize)]
@@ -403,7 +550,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "unbrowse_search",
-            "description": "Find routes this node already knows: a route calls a website's own API directly, no browser. Search by what you want to do or the site's name. Empty query lists all.",
+            "description": "Find routes this node already knows, or discover routes on the network from other nodes (marked remote: true, cost UNB to call). Search by what you want to do or the site's name. Empty query lists all local routes.",
             "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
         },
         {
@@ -434,13 +581,14 @@ fn tools() -> Value {
         },
         {
             "name": "unbrowse_call",
-            "description": "Call a route with its inputs and get the site's JSON answer back. If the call spends money on the site, say how much in pays_usd: payments over your key's threshold wait for the owner's approval.",
+            "description": "Call a route with its inputs and get the site's JSON answer back. If the call spends money on the site, say how much in pays_usd: payments over your key's threshold wait for the owner's approval. For a network route (remote: true from search), pass pays: true to acknowledge the UNB fee.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "route_id": { "type": "string" },
                     "inputs": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "pays_usd": { "type": "number" }
+                    "pays_usd": { "type": "number" },
+                    "pays": { "type": "boolean", "description": "Acknowledge payment for a network route (UNB fee)." }
                 },
                 "required": ["route_id"]
             }
@@ -475,7 +623,7 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
             let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
             let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
             let r = match name {
-                "unbrowse_search" => Ok(do_search(&s("query"))),
+                "unbrowse_search" => Ok(do_search(&node, &s("query")).await),
                 "unbrowse_learn" => do_learn(&node, &a, s("url"), s("goal"), args.get("browsed").and_then(|b| b.as_bool()).unwrap_or(false)).await,
                 "unbrowse_browse" => {
                     let steps: Vec<String> = args
@@ -494,7 +642,8 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
                         .and_then(|i| i.as_object())
                         .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect())
                         .unwrap_or_default();
-                    do_call(&node, &a, s("route_id"), inputs, args.get("pays_usd").and_then(|v| v.as_f64()), false).await
+                    let pays = args.get("pays").and_then(|v| v.as_bool()).unwrap_or(false);
+                    do_call(&node, &a, s("route_id"), inputs, args.get("pays_usd").and_then(|v| v.as_f64()), pays).await
                 }
                 other => return err(-32602, format!("no tool {other}")),
             };
@@ -601,6 +750,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/learn", post(learn_route))
         .route("/v1/browse", post(browse_page))
         .route("/v1/routes/{id}/call", post(call))
+        .route("/v1/remote/call/{id}", post(serve_remote_call))
         .route("/v1/logins", get(logins))
         .route("/mcp", post(mcp))
         .with_state(node)
