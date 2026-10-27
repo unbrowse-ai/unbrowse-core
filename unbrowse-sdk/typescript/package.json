@@ -1,7 +1,7 @@
 {
   "name": "@unbrowse/node",
   "version": "0.1.0",
-  "description": "TypeScript client for the Unbrowse node on your machine: search, learn and call website routes, and drive the node's browser by hand.",
+  "description": "TypeScript client for the Unbrowse node on your machine: search, learn and call website routes, drive the node's browser by hand, and run the node as its owner.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/index.js",
@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./local": {
+      "types": "./dist/local.d.ts",
+      "default": "./dist/local.js"
     }
   },
   "files": [
@@ -21,10 +25,11 @@
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p .",
-    "test": "npm run build && node --test test/*.test.mjs",
+    "test": "npm run build && node --test --test-timeout=10000 test/*.test.mjs",
     "prepublishOnly": "npm test"
   },
   "devDependencies": {
-    "typescript": "^5.6.3"
+    "typescript": "^5.6.3",
+    "@types/node": "^22.10.0"
   }
 }

@@ -1,0 +1,226 @@
+// A fake node's owner door, answering as app/src/api.rs does: POST /owner/{cmd}, GET /owner/events, GET /owner/frame.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { UnbrowseOwner, UnbrowseError } from "../dist/index.js";
+import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
+
+const TOKEN = "owner-token";
+const seen = [];
+const streams = [];
+let server;
+let base;
+
+const COMMANDS = {
+  node_info: () => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
+  settings: () => ({ map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], auto_buy: false, auto_buy_level: 0 }),
+  save_settings: (a) => a.settings,
+  activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
+  agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, approval_usd: a.approval_usd, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
+  vault_add: (a) => ({ site: a.site, account: a.account, kind: a.kind, counter: 0, created: 1 }),
+  vault_reveal: () => "hunter2",
+  decide: () => null,
+  claim_now: () => 2,
+  identity: () => {
+    throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
+  },
+  wallet: () => {
+    throw [400, "the chain isn't up"];
+  },
+};
+
+before(async () => {
+  server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://x");
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : undefined;
+      seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+      const auth = req.headers.authorization;
+      // A request without a token stands for one a proxy in front of the node would have signed.
+      if (auth !== undefined && auth !== `Bearer ${TOKEN}`) return reply(res, 401, { error: "the owner's token only" });
+      if (req.method === "GET" && url.pathname === "/owner/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.flushHeaders(); // as axum does: the stream is open before the first event
+        streams.push(res);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/owner/frame") {
+        if (url.searchParams.get("walk") === "none") return reply(res, 404, { error: "no picture of that walk" });
+        res.writeHead(200, { "content-type": "image/jpeg" });
+        return res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      }
+      const cmd = url.pathname.replace(/^\/owner\//, "");
+      const run = COMMANDS[cmd];
+      if (!run) return reply(res, 404, { error: `no command ${cmd}` });
+      try {
+        reply(res, 200, run(body ?? {}));
+      } catch ([status, error]) {
+        reply(res, status, { error });
+      }
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(() => {
+  streams.forEach((s) => s.destroy());
+  server.closeAllConnections();
+  server.close();
+});
+
+function reply(res, status, json) {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(json));
+}
+
+const owner = (token = TOKEN) => new UnbrowseOwner({ token, baseUrl: base });
+const last = () => seen[seen.length - 1];
+const until = async (check, ms = 3000) => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
+
+test("a command posts its arguments to /owner/{cmd} with the owner's token", async () => {
+  const info = await owner().nodeInfo();
+  assert.equal(info.name, "lewis-mac");
+  assert.equal(last().method, "POST");
+  assert.equal(last().url, "/owner/node_info");
+  assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
+  assert.deepEqual(last().body, {});
+  assert.equal(await owner().command("claim_now"), 2);
+});
+
+test("named methods send the node's own argument names", async () => {
+  const o = owner();
+  await o.createAgent({ name: "claude", capUnb: 5, days: 30, approvalUsd: 20 });
+  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30, approval_usd: 20 });
+  await o.vaultAdd({ site: "example.com", account: "me", kind: "derived" });
+  assert.deepEqual(last().body, { site: "example.com", account: "me", kind: "derived", password: null });
+  assert.equal(await o.vaultReveal("example.com", "me"), "hunter2");
+  await o.decide("3-17", true);
+  assert.deepEqual(last().body, { id: "3-17", approve: true });
+  const [a] = await o.activity();
+  assert.equal(a.what, "limit none");
+  await o.activity(50);
+  assert.deepEqual(last().body, { limit: 50 });
+});
+
+test("settings go back as they came", async () => {
+  const o = owner();
+  const s = await o.settings();
+  const saved = await o.saveSettings({ ...s, paused: true });
+  assert.deepEqual(last().body, { settings: { ...s, paused: true } });
+  assert.equal(saved.paused, true);
+});
+
+test("without a token nothing is signed, for a proxy that signs it", async () => {
+  await new UnbrowseOwner({ baseUrl: base }).nodeInfo();
+  assert.equal(last().headers.authorization, undefined);
+});
+
+test("refusals throw with the node's reason", async () => {
+  await assert.rejects(owner().identity(), (e) => e instanceof UnbrowseError && e.code === "unavailable" && /Keychain/.test(e.message));
+  await assert.rejects(owner().wallet(), (e) => e.code === "bad_request" && e.message === "the chain isn't up");
+  await assert.rejects(owner().command("nope"), (e) => e.code === "not_found" && e.message === "no command nope");
+  await assert.rejects(owner("wrong").nodeInfo(), (e) => e.code === "unauthorized");
+});
+
+test("a walk's picture comes back as a JPEG", async () => {
+  const jpeg = await owner().frame("learn-1");
+  assert.equal(last().url, "/owner/frame?walk=learn-1");
+  assert.deepEqual([...new Uint8Array(await jpeg.arrayBuffer())], [0xff, 0xd8, 0xff, 0xd9]);
+  await assert.rejects(owner().frame("none"), (e) => e.code === "not_found");
+});
+
+test("events arrive by name, whole, however the stream is cut", async () => {
+  const stream = owner().events();
+  const got = [];
+  let opened = 0;
+  stream.on("open", () => opened++);
+  stream.on("activity", (p) => got.push(["activity", p]));
+  stream.on("call", (p) => got.push(["call", p]));
+  stream.on("eye", (p) => got.push(["eye", p]));
+  await until(() => opened === 1);
+  const s = streams[streams.length - 1];
+  assert.equal(seen.find((r) => r.url === "/owner/events").headers.accept, "text/event-stream");
+  s.write(": keep-alive\n\n");
+  s.write("event: activity\ndata: null\n\n");
+  s.write('event: call\ndata: {"phase":"start","rou');
+  s.write('te":"hn-search"}\n\nevent: eye\r\ndata: {"kind":"failed","walk":"w1","error":"x"}\r\n\r\n');
+  s.write("event: frame\ndata: {}\n\n"); // nobody listens: dropped
+  await until(() => got.length === 3);
+  assert.deepEqual(got, [
+    ["activity", null],
+    ["call", { phase: "start", route: "hn-search" }],
+    ["eye", { kind: "failed", walk: "w1", error: "x" }],
+  ]);
+  stream.close();
+});
+
+test("a stream that drops comes back and says so, until it is closed", async () => {
+  const errors = [];
+  const stream = owner().events({ onError: (e) => errors.push(e) });
+  let opened = 0;
+  const off = stream.on("open", () => opened++);
+  await until(() => opened === 1);
+  const before = streams.length;
+  streams[streams.length - 1].end(); // the node restarts
+  await until(() => opened === 2 && streams.length === before + 1);
+  stream.close();
+  off();
+  const after = streams.length;
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(streams.length, after, "a closed stream doesn't reconnect");
+  assert.equal(errors.length, 0, "a stream that ended cleanly isn't an error");
+});
+
+test("a stream refused by the node reports why and keeps trying", async () => {
+  const errors = [];
+  const stream = owner("wrong").events({ onError: (e) => errors.push(e) });
+  await until(() => errors.length >= 1);
+  stream.close();
+  assert.equal(errors[0].code, "unauthorized");
+});
+
+test("one listener's failure leaves the others listening", async () => {
+  const stream = owner().events();
+  const got = [];
+  stream.on("activity", () => {
+    throw new Error("a broken screen");
+  });
+  stream.on("activity", () => got.push(1));
+  let opened = false;
+  stream.on("open", () => (opened = true));
+  const swallowed = [];
+  const logged = console.error;
+  console.error = (e) => swallowed.push(e);
+  try {
+    await until(() => opened);
+    streams[streams.length - 1].write("event: activity\ndata: null\n\nevent: activity\ndata: null\n\n");
+    await until(() => got.length === 2 && swallowed.length === 2);
+  } finally {
+    console.error = logged;
+    stream.close();
+  }
+  assert.equal(swallowed[0].message, "a broken screen");
+});
+
+test("local reads the token and port where the node keeps them", () => {
+  const home = mkdtempSync(join(tmpdir(), "unbrowse-home-"));
+  assert.equal(ownerToken(home), undefined, "a node that never ran here has no token");
+  assert.equal(nodePort(home), 7788);
+  writeFileSync(join(home, "owner.token"), "abc123\n");
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ api_port: 7790 }));
+  assert.equal(ownerToken(home), "abc123");
+  assert.equal(nodePort(home), 7790);
+  assert.equal(nodeAddress(home), process.env.UNBROWSE_NODE || "http://127.0.0.1:7790");
+});
