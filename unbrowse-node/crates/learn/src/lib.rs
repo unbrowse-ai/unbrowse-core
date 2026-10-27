@@ -2,6 +2,7 @@
 //! comes from, and build the dependency graph that reproduces the route without recorded
 //! secrets.
 
+pub mod auth;
 pub mod client;
 pub mod graph;
 pub mod http;
@@ -19,10 +20,11 @@ pub mod slots;
 pub mod trace;
 pub mod walk;
 
+pub use auth::{Secrets, SignedInMarker, SignInRecipe};
 pub use graph::{build, Body, Class, Field, Graph, GraphError, PartTemplate, Step};
 pub use client::RouteClient;
 pub use mint::{BrowserMint, Mint, MintError, MintedSession, SolverMint};
-pub use replay::{replay_http, HttpReplay, ReplayError};
+pub use replay::{replay_http, replay_with_auth, AuthProvider, HttpReplay, ReplayError};
 pub use session::{Action, Segment, Session, SocketEvent};
 pub use slots::Loc;
 pub use trace::{Exchange, Input, Trace, TraceError};
