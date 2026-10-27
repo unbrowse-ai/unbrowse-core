@@ -104,7 +104,7 @@ fn main() {
 
     // Gates from the walk: the hosts of its door.
     if let Some(trace) = unbrowse_learn::walk::trace_from_walk(&std::env::temp_dir().join("site-probe-capture"), &session) {
-        let gates = trace.gates(&unbrowse_learn::walk::site_suffix(&host));
+        let gates = trace.gates(&unbrowse_learn::identity::site_of(&host));
         if !gates.is_empty() { println!("== gates from the walk: {}", gates.join(", ")); }
     }
     let mut chrome = ChromeFetch::new().unwrap().with_identity("unbrowse-node/0.1.0");
