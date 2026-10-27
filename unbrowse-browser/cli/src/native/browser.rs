@@ -969,6 +969,22 @@ impl BrowserManager {
         self.client
             .send_command_no_params("Network.enable", Some(session_id))
             .await?;
+        // The browser reports the product it is, not the switch it was started
+        // with: a page that reads the launch mode knows the session is
+        // machine-driven before any script runs.
+        if let Err(e) =
+            agent_browser_core::fingerprint::apply_browser_identity(&self.client, session_id).await
+        {
+            eprintln!("[identity] {e}");
+        }
+        // A window is never bigger than the screen it is on. Headless reports
+        // the opposite, which no real display produces.
+        if let Err(e) =
+            agent_browser_core::fingerprint::apply_window_metrics(&self.client, session_id, (1280, 720))
+                .await
+        {
+            eprintln!("[identity] {e}");
+        }
         let _ = self
             .client
             .send_command_no_params("WebMCP.enable", Some(session_id))

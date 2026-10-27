@@ -11,7 +11,10 @@
 pub mod ca_bundle;
 pub mod capture;
 pub mod connection;
+pub mod fingerprint;
+pub mod intercept;
 pub mod paths;
+pub mod screencast;
 pub mod session;
 pub mod cdp;
 

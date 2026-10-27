@@ -77,6 +77,10 @@ pub struct Step {
     pub response_shape: Option<Value>,
     /// Some value is computed by page code, so this step runs in a browser tab.
     pub needs_browser: bool,
+    /// The step's recorded answer set a cookie: the site's session bookkeeping, which a write's answer doing means
+    /// the write was a sign-in rather than the route's own state change.
+    #[serde(default)]
+    pub sets_cookie: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,8 +90,28 @@ pub enum Body {
     Json { template: Value, types: BTreeMap<String, String> },
     /// Field names in order, with the value only where it is constant.
     Form { fields: Vec<(String, Option<String>)> },
+    /// A multipart form, sent again on its recorded boundary: each part keeps its headers, and its value where it
+    /// is constant. A part holding JSON keeps a template, as a JSON body does.
+    Multipart { boundary: String, parts: Vec<PartTemplate> },
     /// A body that is neither JSON nor a form; not replayable yet.
     Other,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PartTemplate {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// The part's text, where it is constant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// For a part holding JSON: its template, non-constant leaves `null`, and their types by pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub types: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,21 +149,23 @@ fn build_with(
     is_target: impl Fn(&Exchange) -> bool,
     full: bool,
 ) -> Result<Graph, GraphError> {
-    // A route is the site's own API surface: the front door (queue providers,
-    // Cloudflare challenge probes) was passed by the browser at mint time and
-    // must never be replayed. Dropping those exchanges first lets their
-    // cookies classify as Minted — supplied by the session store. In `full`
-    // mode nothing is dropped: the walk's own sequence is the route.
+    // A route is the site's own API surface: the front door (a waiting room,
+    // a challenge and its probes, read from the walk by `Trace::door`) was
+    // passed by the browser at mint time and must never be replayed. Dropping
+    // those exchanges first lets their cookies classify as Minted — supplied
+    // by the session store. In `full` mode nothing is dropped: the walk's own
+    // sequence is the route.
     let cleaned: Vec<Trace> = if full {
         traces.to_vec()
     } else {
-        traces.iter().map(Trace::without_browser_world).collect()
+        traces.iter().map(|t| without_its_door(t, &is_target)).collect()
     };
     let first = cleaned.first().ok_or(GraphError::NoTrace)?;
     // Pages are the browser's job too: a route is the site's API calls. Keep
     // the goal page only when the goal itself is one (a server-rendered search
     // page); every other document is minted, never replayed.
     let goal = first.exchanges.iter().rposition(|e| is_target(e)).ok_or(GraphError::NoTarget)?;
+    let read = if full { BTreeSet::new() } else { pages_read(first, goal) };
     let kept: Vec<usize> = if full {
         // The browser's own sequence: everything it did, in order, up to and
         // including the goal — assets aside. This is what "trace from the
@@ -148,7 +174,7 @@ fn build_with(
         (0..=goal).filter(|&i| !first.exchanges[i].is_asset()).collect()
     } else {
         (0..first.exchanges.len())
-            .filter(|&i| i == goal || !is_document(&first.exchanges[i]))
+            .filter(|&i| i == goal || !is_document(&first.exchanges[i]) || read.contains(&i))
             .collect()
     };
     let remap = |i: usize| kept.iter().position(|&k| k == i).unwrap_or(usize::MAX);
@@ -158,6 +184,8 @@ fn build_with(
     };
     let cleaned: Vec<Trace> = cleaned.iter().map(reduce).collect();
     let traces = cleaned.as_slice();
+    // From here the traces are fixed until the graph is built: each response's values are read once.
+    let _memo = crate::provenance::Memo::start();
     let _ = (goal, remap);
     let a = traces.first().ok_or(GraphError::NoTrace)?;
     let b = traces.get(1);
@@ -171,7 +199,16 @@ fn build_with(
     let mut queue = vec![target];
     let mut fields_by_step = HashMap::new();
     while let Some(i) = queue.pop() {
-        let fields = classify(a, b, i, pairs.get(&i).copied(), host);
+        let mut fields = classify(a, b, i, pairs.get(&i).copied(), host);
+        // A cookie issued by a step plain HTTP cannot make is the browser's
+        // to earn: the jar supplies it, and the step stays out of the route.
+        for f in &mut fields {
+            if let (Loc::Cookie(name), Class::Derived { origin }) = (&f.loc, &f.class) {
+                if browser_made(a, b, origin.exchange, pairs.get(&origin.exchange).copied(), host) {
+                    f.class = Class::Minted { name: name.clone() };
+                }
+            }
+        }
         for f in &fields {
             if let Class::Derived { origin } = &f.class {
                 if needed.insert(origin.exchange) {
@@ -195,6 +232,7 @@ fn build_with(
                 body: body_template(ex, &fields),
                 response_shape: ex.json_body().map(|v| shape(&v)),
                 needs_browser: fields.iter().any(|f| f.class == Class::Computed),
+                sets_cookie: !ex.set_cookies().is_empty(),
                 fields,
             }
         })
@@ -266,6 +304,60 @@ fn is_document(e: &Exchange) -> bool {
         || e.response_mime.starts_with("text/html")
 }
 
+/// The pages the goal reads a value from: an identifier it sends that no API response before it carries, only a
+/// page's data on the goal's own site (an item's internal id, embedded in the item's page). Such a page is the
+/// route's to fetch; every other page stays the browser's.
+fn pages_read(t: &Trace, goal: usize) -> BTreeSet<usize> {
+    let target = &t.exchanges[goal];
+    let host = target.url.host_str();
+    let pages: Vec<usize> = (0..goal).filter(|&i| is_document(&t.exchanges[i]) && t.exchanges[i].url.host_str() == host).collect();
+    if pages.is_empty() {
+        return BTreeSet::new();
+    }
+    // Every trace searched is made before the memo starts and outlives it: the memo keys on where a trace lives.
+    let apis = Trace { exchanges: t.exchanges[..goal].iter().filter(|e| !is_document(e)).cloned().collect(), inputs: t.inputs.clone() };
+    let each: Vec<(usize, Trace)> = pages.iter().rev().map(|&i| (i, Trace { exchanges: vec![t.exchanges[i].clone()], inputs: Vec::new() })).collect();
+    let _memo = crate::provenance::Memo::start();
+    let typed = |v: &str| t.inputs.iter().any(|i| i.value == v);
+    // An identifier, not a word: words of the call's own address and headers turn up in any page's text.
+    let id_like = |v: &str| v.len() >= 8 && v.chars().any(|c| c.is_ascii_digit()) && !v.contains(char::is_whitespace);
+    slots(target)
+        .into_iter()
+        .filter(|s| id_like(&s.value) && !typed(&s.value) && !matches!(s.loc, Loc::Cookie(_)))
+        .filter(|s| find_origin_on(&apis, apis.exchanges.len(), &s.value, host).is_none())
+        .filter_map(|s| {
+            each.iter()
+                .find(|(_, one)| find_origin_on(one, 1, &s.value, host).is_some_and(|o| matches!(o.at, At::Json { .. } | At::Text { .. })))
+                .map(|(i, _)| *i)
+        })
+        .collect()
+}
+
+/// The trace without its front door, read against the site the walk landed on. The goal always stays: a door
+/// that would swallow it is no door of this route's.
+fn without_its_door(t: &Trace, is_target: &impl Fn(&Exchange) -> bool) -> Trace {
+    let Some(site) = crate::walk::landed_site(t) else { return t.clone() };
+    let door = t.door(&site);
+    match t.exchanges.iter().rposition(is_target) {
+        Some(goal) if !door.contains(&goal) => t.without_door(&site),
+        _ => t.clone(),
+    }
+}
+
+/// Whether a step is one only a browser makes: it takes nothing from the caller, and sends what plain HTTP cannot
+/// reproduce, a value with no source the walk can show (a challenge's answer, a sensor's reading) or a body it
+/// cannot read. Such a step is the door's, wherever it sits: what it issues is the session's.
+fn browser_made(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>) -> bool {
+    let fields = classify(a, b, i, j, host);
+    if fields.iter().any(|f| matches!(f.class, Class::Input { .. })) {
+        return false;
+    }
+    let ex = &a.exchanges[i];
+    let opaque = ex.request_body.as_deref().is_some_and(|b| !b.is_empty())
+        && matches!(crate::slots::body_kind(ex), crate::slots::BodyKind::Other);
+    opaque || fields.iter().any(|f| matches!(f.class, Class::Computed | Class::Unconfirmed { .. }))
+}
+
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>) -> Vec<Field> {
     let b_slots: Option<Vec<Slot>> = b.map(|b| j.map(|j| slots(&b.exchanges[j])).unwrap_or_default());
     slots(&a.exchanges[i])
@@ -273,8 +365,11 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
         .map(|slot| {
             // With a second trace: the value there, or `Some(None)` if it's missing there.
             let other = b_slots.as_ref().map(|b| b.iter().find(|s| s.loc == slot.loc).map(|s| s.value.as_str()));
-            // A path segment that doesn't change is part of the route's address, not a value.
-            let address = matches!(slot.loc, Loc::Path(_))
+            // A path segment that doesn't change is part of the route's address, not a value; unless it is a value
+            // the caller asked for (`/search/iphone%2015/`), which is an input wherever it sits.
+            let asked = a.inputs.iter().any(|inp| inp.value == slot.value);
+            let address = !asked
+                && matches!(slot.loc, Loc::Path(_))
                 && (other == Some(Some(slot.value.as_str())) || (other.is_none() && find_origin_on(a, i, &slot.value, host).is_none()));
             let class = if address {
                 Class::Constant { value: slot.value.clone(), origin: None }
@@ -348,11 +443,13 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
         Some(origin) => Class::Derived { origin },
         None if value.len() < MIN_TRACEABLE => Class::Constant { value: value.into(), origin: None },
         None => {
-            // No source from one sighting: a cookie the earlier visit minted, or a value
-            // the second sighting settles.
+            // No source from one sighting: a cookie the earlier visit minted, an anti-forgery header the session
+            // carries (the mint keeps both in the jar), or a value the second sighting settles.
             let ex = &a.exchanges[i];
-            match slots(ex).into_iter().find(|s| s.value == value && matches!(s.loc, Loc::Cookie(_))).map(|s| s.loc) {
+            let session_header = |n: &str| n.contains("csrf") || n.contains("xsrf");
+            match slots(ex).into_iter().find(|s| s.value == value && matches!(s.loc, Loc::Cookie(_) | Loc::Header(_))).map(|s| s.loc) {
                 Some(Loc::Cookie(name)) => Class::Minted { name },
+                Some(Loc::Header(name)) if session_header(&name) => Class::Minted { name },
                 _ => Class::Unconfirmed { value: value.into() },
             }
         }
@@ -438,12 +535,40 @@ fn body_template(ex: &Exchange, fields: &[Field]) -> Option<Body> {
             return Some(Body::Form { fields });
         }
         crate::slots::BodyKind::Json => {}
+        crate::slots::BodyKind::Multipart => {
+            let boundary = crate::slots::boundary(ex)?;
+            let parts = crate::slots::parts(ex)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    let json = (p.filename.is_none()).then(|| crate::slots::part_json(&p)).flatten();
+                    let mut t = PartTemplate { name: p.name.clone(), filename: p.filename.clone(), content_type: p.content_type.clone(), text: None, json: None, types: BTreeMap::new() };
+                    match json {
+                        Some(mut template) => {
+                            t.types = blank_variables(&mut template, |pointer| is_constant(fields, &Loc::Part(p.name.clone(), pointer.to_string())));
+                            t.json = Some(template);
+                        }
+                        None if p.filename.is_some() || is_constant(fields, &Loc::Part(p.name.clone(), String::new())) => t.text = Some(p.value),
+                        None => {}
+                    }
+                    t
+                })
+                .collect();
+            return Some(Body::Multipart { boundary, parts });
+        }
         crate::slots::BodyKind::Other => return Some(Body::Other),
     }
     let Ok(mut template) = serde_json::from_str::<Value>(body) else { return Some(Body::Other) };
+    let types = blank_variables(&mut template, |pointer| is_constant(fields, &Loc::Json(pointer.to_string())));
+    Some(Body::Json { template, types })
+}
+
+/// Blanks every leaf of `template` that isn't constant to `null`, and returns each blanked leaf's JSON type by
+/// pointer, so the replay can put a value of the same type back.
+fn blank_variables(template: &mut Value, constant: impl Fn(&str) -> bool) -> BTreeMap<String, String> {
     let mut types = BTreeMap::new();
     for (pointer, _) in crate::slots::json_leaves(&template.clone()) {
-        if is_constant(fields, &Loc::Json(pointer.clone())) {
+        if constant(&pointer) {
             continue;
         }
         if let Some(leaf) = template.pointer_mut(&pointer) {
@@ -451,7 +576,7 @@ fn body_template(ex: &Exchange, fields: &[Field]) -> Option<Body> {
             *leaf = Value::Null;
         }
     }
-    Some(Body::Json { template, types })
+    types
 }
 
 /// Keys and value types of a JSON value, without the values. Arrays keep the
@@ -546,6 +671,7 @@ mod tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: None,
+            main_frame: None,
         };
         let api = Exchange {
             method: "GET".into(),
@@ -557,6 +683,7 @@ mod tests {
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         Trace { exchanges: vec![page, api], inputs: vec![] }
     }
@@ -576,6 +703,59 @@ mod tests {
         assert!(!g.provisional);
     }
 
+    fn call(method: &str, url: &str, cookie: Option<&str>, body: Option<(&str, &str)>, set_cookie: Option<&str>) -> Exchange {
+        let mut request_headers: Vec<(String, String)> = cookie.map(|c| ("cookie".to_string(), c.to_string())).into_iter().collect();
+        if let Some((kind, _)) = body {
+            request_headers.push(("content-type".into(), kind.into()));
+        }
+        Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers,
+            request_body: body.map(|(_, b)| b.to_string()),
+            status: 200,
+            response_headers: set_cookie.map(|c| ("set-cookie".to_string(), format!("{c}; Path=/"))).into_iter().collect(),
+            response_body: Some(r#"{"items":[{"id":1}]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: Some(true),
+        }
+    }
+
+    /// A step that sends what only the page's code can make (here a body plain HTTP cannot read) and issues the
+    /// cookie the goal carries is the door's, whoever runs it: the cookie is the jar's and the step stays out. No
+    /// host or path is named; the rule reads what the step sends.
+    #[test]
+    fn a_cookie_from_a_step_only_a_browser_makes_is_minted() {
+        let trace = Trace {
+            exchanges: vec![
+                call("POST", "https://shop.example/x7f3/q9", None, Some(("text/plain", "aG9zdD1zaG9wJnQ9MTcwOTk5OTk5OSZtPTM4Mg==")), Some("clear=c_9f8e7d6c5b4a")),
+                call("GET", "https://shop.example/api/items", Some("clear=c_9f8e7d6c5b4a"), None, None),
+            ],
+            inputs: vec![],
+        };
+        let g = build(&[trace], |e| e.url.path() == "/api/items").unwrap();
+        assert_eq!(g.steps.len(), 1, "the door's step is not replayed");
+        let field = g.steps[0].fields.iter().find(|f| f.loc == Loc::Cookie("clear".into())).unwrap();
+        assert_eq!(field.class, Class::Minted { name: "clear".into() });
+    }
+
+    /// A step that takes what the caller typed is the caller's, not the door's: the session it opens is replayed.
+    #[test]
+    fn a_cookie_from_the_callers_own_step_is_derived() {
+        let trace = Trace {
+            exchanges: vec![
+                call("POST", "https://shop.example/account/enter", None, Some(("application/x-www-form-urlencoded", "user=ana_lim&pass=hunter22")), Some("sid=s_1a2b3c4d5e6f")),
+                call("GET", "https://shop.example/api/items", Some("sid=s_1a2b3c4d5e6f"), None, None),
+            ],
+            inputs: vec![crate::trace::Input::new("user", "ana_lim"), crate::trace::Input::new("pass", "hunter22")],
+        };
+        let g = build(&[trace], |e| e.url.path() == "/api/items").unwrap();
+        assert_eq!(g.steps.len(), 2, "the caller's step stays in the route");
+        let field = g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Cookie("sid".into())).unwrap();
+        assert!(matches!(field.class, Class::Derived { .. }));
+    }
+
     /// The two sightings issued their shared requests in a different order; the
     /// pairing must still match them, so the path segment they share is constant.
     #[test]
@@ -590,6 +770,7 @@ mod tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: None,
+            main_frame: None,
         };
         let api = Exchange {
             method: "GET".into(),
@@ -601,6 +782,7 @@ mod tests {
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         let a = Trace { exchanges: vec![page("AAA"), api.clone()], inputs: vec![] };
         let b = Trace { exchanges: vec![api, page("BBB")], inputs: vec![] };
@@ -630,6 +812,7 @@ mod header_minted_tests {
             response_body: Some("<html>shop</html>".into()),
             response_mime: "text/html".into(),
             resource_type: None,
+            main_frame: None,
         };
         let api = |csrf: &str| Exchange {
             method: "POST".into(),
@@ -641,6 +824,7 @@ mod header_minted_tests {
             response_body: Some(r#"{"items":[]}"#.into()),
             response_mime: "application/json".into(),
             resource_type: None,
+            main_frame: None,
         };
         let a = Trace { exchanges: vec![page.clone(), api("tok_aaa_111111")], inputs: vec![] };
         let b = Trace { exchanges: vec![page, api("tok_bbb_222222")], inputs: vec![] };
@@ -649,5 +833,83 @@ mod header_minted_tests {
         let field = target.fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
         assert_eq!(field.class, Class::Minted { name: "csrf-token".into() });
         assert!(!target.needs_browser, "a minted header does not send the step to a browser");
+    }
+
+    /// One sighting is enough for an anti-forgery header: it is the session's, not a value to confirm.
+    #[test]
+    fn one_sighting_of_a_csrf_header_is_minted() {
+        let api = Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/p/list".parse().unwrap(),
+            request_headers: vec![("csrf-token".into(), "tok_aaa_111111".into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: None,
+            main_frame: None,
+        };
+        let g = build(&[Trace { exchanges: vec![api], inputs: vec![] }], |e| e.url.path() == "/api/p/list").unwrap();
+        let field = g.steps[0].fields.iter().find(|f| f.loc == Loc::Header("csrf-token".into())).unwrap();
+        assert_eq!(field.class, Class::Minted { name: "csrf-token".into() });
+    }
+}
+
+#[cfg(test)]
+mod page_read_tests {
+    use super::*;
+
+    fn ex(method: &str, url: &str, mime: &str, body: &str, sent: Option<&str>) -> Exchange {
+        Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: sent.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body.into()),
+            response_mime: mime.into(),
+            resource_type: Some(if mime.starts_with("text/html") { "Document" } else { "Fetch" }.into()),
+            main_frame: None,
+        }
+    }
+
+    /// An item's internal id that only its page carries is read from the page: the page becomes the route's first
+    /// step, and the call takes the id from it. The page's words never pull it in, and an id an API also answers
+    /// with comes from the API.
+    #[test]
+    fn an_id_only_the_page_carries_is_read_from_the_page() {
+        let page = ex(
+            "GET",
+            "https://shop.example/p/77001/",
+            "text/html",
+            r#"<html><h1>product page</h1><script type="application/json">{"items":{"77001":{"uuid":"ab12cd34-0000-4b05-ae24-bb4d5b371117"}}}</script></html>"#,
+            None,
+        );
+        let me = ex("GET", "https://shop.example/api/me/", "application/json", r#"{"user":"bob"}"#, None);
+        let send = ex(
+            "POST",
+            "https://shop.example/api/product/ab12cd34-0000-4b05-ae24-bb4d5b371117/offer/",
+            "application/json",
+            r#"{"ok":true}"#,
+            Some(r#"{"message":"still available?"}"#),
+        );
+        let trace = Trace { exchanges: vec![page, me.clone(), send.clone()], inputs: vec![crate::trace::Input::new("message", "still available?")] };
+        let g = build(std::slice::from_ref(&trace), |e| e.method == "POST").unwrap();
+        assert_eq!(g.steps.len(), 2, "the page, then the call");
+        assert!(g.steps[0].url.contains("/p/77001/"));
+        let last = g.steps.last().unwrap();
+        let id = last.fields.iter().find(|f| f.loc == Loc::Path(2)).unwrap();
+        assert!(matches!(&id.class, Class::Derived { origin } if matches!(&origin.at, At::Json { pointer } if pointer == "/items/77001/uuid")), "{:?}", id.class);
+        let word = last.fields.iter().find(|f| f.loc == Loc::Path(1)).unwrap();
+        assert!(matches!(word.class, Class::Constant { .. }), "a word of the address stays the address");
+
+        // The same id answered by an API: the page stays the browser's.
+        let api = ex("GET", "https://shop.example/api/items/77001", "application/json", r#"{"uuid":"ab12cd34-0000-4b05-ae24-bb4d5b371117"}"#, None);
+        let mut both = trace.clone();
+        both.exchanges.insert(2, api);
+        let g = build(std::slice::from_ref(&both), |e| e.method == "POST").unwrap();
+        assert!(g.steps.iter().all(|s| !s.url.contains("/p/77001/")), "{:?}", g.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
     }
 }

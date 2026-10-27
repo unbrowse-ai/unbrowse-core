@@ -7,6 +7,7 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "https://www.carousell.sg/toys/q/".to_string());
     let mut mint = BrowserMint {
+        frames: None,
         browser: "unused-in-process".into(),
         cdp_endpoint: None,
         user_agent: Some("unbrowse-node/0.1.0".to_string()),

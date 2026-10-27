@@ -1,0 +1,263 @@
+//! My routes (Routes.tsx): what agents learned, how each call went, and
+//! listing on the chain; a route can be tried with its inputs, priced,
+//! held, delisted or deleted.
+const std = @import("std");
+const nanoui = @import("nanoui");
+const ui = nanoui.ui;
+const kit = nanoui.kit;
+const look = @import("../look.zig");
+const fmt = @import("../fmt.zig");
+const types = @import("../types.zig");
+const App = @import("../app.zig").App;
+
+const cols = [_]look.Col{
+    .{ .name = "Route" },
+    .{ .name = "Calls", .w = 48, .end = true },
+    .{ .name = "Passed", .w = 64, .end = true },
+    .{ .name = "Last call", .w = 84, .end = true },
+    .{ .name = "Detail fee", .w = 84, .end = true },
+    .{ .name = "State", .w = 128 },
+    .{ .name = "", .w = 176, .end = true },
+};
+
+fn find(a: *App, id: []const u8) ?types.Route {
+    for (a.store.list(.routes)) |r| if (std.mem.eql(u8, r.id, id)) return r;
+    return null;
+}
+
+fn chainOf(a: *App, id: []const u8) ?types.RouteChain {
+    for (a.store.list(.routes_on_chain)) |r| if (std.mem.eql(u8, r.id, id)) return r;
+    return null;
+}
+
+pub fn view(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const list = a.store.list(.routes);
+    var live: usize = 0;
+    for (list) |r| live += @intFromBool(if (chainOf(a, r.id)) |ch| ch.live else false);
+    {
+        const h = look.header(c, "My routes", if (list.len == 0) "No routes yet. Connect an agent: it learns the routes it needs as it works." else c.print("{d} route{s} learned, {d} listed for other agents to pay for.", .{ list.len, if (list.len == 1) "" else "s", live }));
+        h.end();
+    }
+    howRoutesArrive(a, c);
+    const t = look.tableHead(c, "Routes", fmt.count(fa, @floatFromInt(list.len)), &cols);
+    defer t.end();
+    if (a.store.err(.routes)) |e| if (!a.store.loaded(.routes)) {
+        look.rule(c);
+        const d = ui.div(c).wFull().p(16);
+        defer d.end();
+        return look.failText(c, e);
+    };
+    if (list.len == 0) {
+        look.rule(c);
+        return look.empty(c, "Nothing learned yet.");
+    }
+    for (list) |r| row(a, c, r);
+}
+
+fn row(a: *App, c: *ui.Context, r: types.Route) void {
+    const fa = c.alloc();
+    const x = look.x(c);
+    const ch = chainOf(a, r.id);
+    const tr = look.tableRow(c, r.id, r.broken());
+    defer tr.end();
+    {
+        const cell = look.cellBox(c, cols[0]);
+        defer cell.end();
+        {
+            const t = ui.div(c).row().gap(5);
+            defer t.end();
+            ui.text(c, r.what, .{ .size = 13.5, .weight = .medium });
+            ui.text(c, c.print("on {s}", .{r.site}), .{ .size = 13.5, .color = x.text2 });
+        }
+        ui.text(c, c.print("{s} {s}", .{ r.method, r.path }), .{ .size = 12, .mono = true, .wrap = true, .color = x.text3 });
+        var ins: std.ArrayList(u8) = .empty;
+        for (r.inputs, 0..) |in, i| {
+            if (i > 0) ins.appendSlice(fa, ", ") catch {};
+            ins.appendSlice(fa, in.name) catch {};
+        }
+        ui.text(c, c.print("{s}{s}{s}", .{
+            if (r.inputs.len > 0) c.print("Inputs: {s}", .{ins.items}) else "No inputs",
+            if (r.browser_assisted) ", one step in the browser" else "",
+            if (r.provisional) ", one sighting so far" else "",
+        }), .{ .size = 11.5, .color = x.text3 });
+    }
+    {
+        const cell = look.cellBox(c, cols[1]);
+        defer cell.end();
+        look.figure(c, fmt.count(fa, r.stats.calls), false);
+    }
+    {
+        const cell = look.cellBox(c, cols[2]);
+        defer cell.end();
+        if (r.stats.calls > 0) look.figure(c, fmt.pct(fa, r.stats.passed / r.stats.calls, 0), false) else look.figure(c, "None yet", true);
+    }
+    {
+        const cell = look.cellBox(c, cols[3]);
+        defer cell.end();
+        if (r.stats.last_ms) |ms| {
+            look.figure(c, c.print("{s} ms", .{fmt.count(fa, ms)}), false);
+            ui.text(c, fmt.ago(fa, r.stats.last_at, a.now), .{ .size = 11.5, .color = x.text3 });
+        } else look.figure(c, "Never", true);
+    }
+    {
+        const cell = look.cellBox(c, cols[4]);
+        defer cell.end();
+        if (ch != null and ch.?.live) look.figure(c, c.print("{s} UNB", .{fmt.unb(fa, ch.?.fee)}), false) else look.figure(c, "Not listed", true);
+    }
+    {
+        const cell = look.cellBox(c, cols[5]);
+        defer cell.end();
+        if (r.broken()) look.status(c, .fail, "Last call failed") //
+        else if (ch != null and ch.?.live) look.status(c, .ok, if (ch.?.held) "Listed, held here" else "Listed") //
+        else if (ch != null and ch.?.listed) look.status(c, .idle, "Delisted, unbonding") //
+        else if (r.yours) look.status(c, .idle, "Acts as you") //
+        else look.status(c, .idle, "Yours only");
+    }
+    const cell = look.cellBox(c, cols[6]);
+    defer cell.end();
+    const btns = ui.div(c).row().gap(4);
+    defer btns.end();
+    if (look.secondary(c, "Try it", .{ .size = .xs })) openRun(a, r);
+    // A route learned from the owner's own browsing acts as them: it is theirs, never offered to other agents.
+    if (!r.yours and look.secondary(c, if (ch != null and ch.?.live) "Manage" else "List", .{ .size = .xs, .disabled = !a.chainUp() })) {
+        a.open(.list_route);
+        a.target.set(r.id);
+    }
+    if (look.ghost(c, "Delete", .{})) {
+        a.open(.delete_route);
+        a.target.set(r.id);
+    }
+}
+
+pub fn openRun(a: *App, r: types.Route) void {
+    a.open(.run_route);
+    a.target.set(r.id);
+    for (r.inputs[0..@min(r.inputs.len, a.fields.len)], 0..) |in, i| a.fields[i].set(in.default orelse "");
+}
+
+/// Routes arrive from agents: how to connect one, not a form to fill.
+fn howRoutesArrive(a: *App, c: *ui.Context) void {
+    var live: usize = 0;
+    for (a.store.list(.agents_list)) |ag| live += @intFromBool(!ag.revoked);
+    const p = look.panel(c, "Your agents learn routes", if (live > 0) c.print("{d} agent{s} connected", .{ live, if (live == 1) "" else "s" }) else "No agent connected yet");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    ui.text(c, "An agent asks for what it wants. When no route fits, the node's browser walks a page that shows it, keeps the call that answers, and every call after goes straight to the site with no browser.", .{ .size = 13.5, .wrap = true });
+    look.well(c,
+        \\unbrowse_search  "hn stories"
+        \\unbrowse_learn   url: https://hn.algolia.com/?q=rust   goal: search Hacker News stories
+        \\unbrowse_call    route_id: <id>   inputs: { "q": "tauri" }
+    );
+    look.small(c, c.print("Tools on this node's MCP server at http://127.0.0.1:{d}/mcp, or the same through the unb command and the HTTP API. {s}", .{ a.port(), if (live > 0) "" else "Make an agent key on Wallet to get the setup." }));
+}
+
+pub fn dialogs(a: *App, c: *ui.Context) void {
+    const r = find(a, a.target.get()) orelse return;
+    switch (a.dialog) {
+        .run_route => runDialog(a, c, r),
+        .list_route => listDialog(a, c, r),
+        .delete_route => deleteDialog(a, c, r),
+        else => {},
+    }
+}
+
+fn runDialog(a: *App, c: *ui.Context, r: types.Route) void {
+    const fa = c.alloc();
+    const x = look.x(c);
+    const d = kit.dialog(c, "run", &a.dialog_open, .{ .title = r.what, .description = c.print("{s} {s}{s}", .{ r.method, r.site, r.path }), .ok = "", .cancel = "", .width = 560 }) orelse return;
+    if (r.inputs.len == 0) look.body(c, "This route takes no inputs.");
+    for (r.inputs[0..@min(r.inputs.len, a.fields.len)], 0..) |in, i| {
+        ui.key(c, c.print("in-{d}", .{i}));
+        const f = look.field(c, in.name, .{});
+        _ = ui.textField(c, &a.fields[i], .{ .width = .fill, .password = in.secret });
+        f.end();
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    if (a.run) |res| {
+        const st = ui.div(c).row().gap(12).itemsCenter();
+        look.status(c, if (res.ok) .ok else .fail, if (res.ok) "Passed" else "Failed");
+        ui.text(c, c.print("{s} ms, no browser", .{fmt.count(fa, res.ms)}), .{ .size = 12.5, .color = x.text2 });
+        st.end();
+        if (res.err.len > 0) look.failText(c, res.err);
+        if (res.text.len > 0) {
+            const sc = ui.div(c).wFull().maxH(320).scrollY().p(12).rounded(8).bg(x.well);
+            defer sc.end();
+            ui.text(c, res.text, .{ .size = 11.5, .mono = true, .wrap = true });
+        }
+    }
+    {
+        const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+        defer f.end();
+        if (look.secondary(c, "Close", .{ .size = .md })) a.close();
+        if (look.primary(c, if (a.store.isBusy("run")) "Calling" else "Call the route", .{ .size = .md, .loading = a.store.isBusy("run") })) {
+            var m: std.json.ObjectMap = .empty;
+            for (r.inputs[0..@min(r.inputs.len, a.fields.len)], 0..) |in, i| m.put(fa, in.name, .{ .string = a.fields[i].text() }) catch {};
+            a.err.len = 0;
+            a.store.actWith(.call_route, "run", "call_route", .{ .id = r.id, .inputs = std.json.Value{ .object = m } });
+        }
+    }
+    _ = d.end();
+}
+
+fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
+    const fa = c.alloc();
+    const ch = chainOf(a, r.id);
+    const live = ch != null and ch.?.live;
+    const d = kit.dialog(c, "list", &a.dialog_open, .{
+        .title = if (live) r.what else c.print("List {s}", .{r.what}),
+        .description = if (live) "Agents pay your node's fee per detail fetch that passes. 60% comes to you, 30% to the site, 10% to the nodes holding it." else "Listing lets other agents find and pay for this route. It locks a refundable listing pledge of 1,000 UNB from your pledged UNB; it never buys ranking.",
+        .ok = "",
+        .cancel = "",
+        .width = 500,
+    }) orelse return;
+    const wallet = a.store.get(.wallet) orelse types.Wallet{};
+    const n = wallet.fee;
+    {
+        const row_ = ui.div(c).row().wFull().gap(16).itemsCenter();
+        defer row_.end();
+        const col = ui.div(c).column().grow().gap(2);
+        look.label(c, if (n > 0) c.print("{s} UNB a fetch, your node's fee", .{fmt.unbd(fa, n, 3)}) else "Your node has no fee yet");
+        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. You earn {s} UNB each time an agent's fetch passes; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.unbd(fa, n * 0.6, 3) }) else "Set one on Wallet; it prices every route you list.");
+        col.end();
+        if (look.secondary(c, "Change on Wallet", .{})) {
+            a.close();
+            a.go(.wallet);
+        }
+    }
+    if (live) {
+        const row_ = ui.div(c).row().wFull().gap(16).itemsCenter();
+        defer row_.end();
+        const w = ui.div(c).column().grow().gap(2);
+        look.label(c, "Hold this route for the network");
+        look.small(c, "Locks a 100 UNB holding pledge; the holders share 10% of every fetch.");
+        w.end();
+        if (look.secondary(c, if (ch.?.held) "Stop holding" else "Hold it", .{ .loading = a.store.isBusy("hold") })) a.store.actWith(.close, "hold", "hold_route", .{ .id = r.id, .on = !ch.?.held });
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    look.chip(c, "Local devnet", false);
+    {
+        const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+        defer f.end();
+        if (live and look.danger(c, "Delist", .{ .loading = a.store.isBusy("delist") })) a.store.actWith(.close, "delist", "delist_route", .{ .id = r.id });
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        if (!live and look.primary(c, "List it", .{ .size = .md, .disabled = !(n > 0), .loading = a.store.isBusy("save") }))
+            a.store.actWith(.close, "save", "list_route", .{ .id = r.id });
+    }
+    _ = d.end();
+}
+
+fn deleteDialog(a: *App, c: *ui.Context, r: types.Route) void {
+    const ch = chainOf(a, r.id);
+    const d = kit.dialog(c, "delete", &a.dialog_open, .{ .title = c.print("Delete {s}?", .{r.what}), .description = "The route is removed from this node. If it is listed, delist it first so its pledge starts unbonding.", .ok = "", .cancel = "" }) orelse return;
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
+        defer f.end();
+        if (look.secondary(c, "Keep it", .{ .size = .md })) a.close();
+        if (look.danger(c, c.print("Delete {s}", .{r.what}), .{ .disabled = ch != null and ch.?.live, .loading = a.store.isBusy("delete") })) a.store.actWith(.close, "delete", "delete_route", .{ .id = r.id });
+    }
+    _ = d.end();
+}

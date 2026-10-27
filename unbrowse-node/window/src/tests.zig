@@ -1,0 +1,336 @@
+//! The window driven by ui.Tester against canned answers shaped like the
+//! node's: no network, no window. With UNB_SNAP_DIR set, each test also
+//! writes its frame there as a PNG.
+const std = @import("std");
+const nanoui = @import("nanoui");
+const ui = nanoui.ui;
+const App = @import("app.zig").App;
+const shell = @import("shell.zig");
+
+test {
+    _ = @import("types.zig");
+    _ = @import("fmt.zig");
+    _ = @import("api.zig");
+    _ = @import("store.zig");
+    _ = @import("live.zig");
+    _ = @import("burst.zig");
+    _ = @import("picture.zig");
+    _ = @import("screens/lanes.zig");
+}
+
+const canned = .{
+    .{ .node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true}" },
+    .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"auto_buy\":false,\"auto_buy_level\":0}" },
+    .{ .chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"http://127.0.0.1:8545\",\"deployment\":null}" },
+    .{ .routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/api/v1/crates?q={q}\",\"root\":\"crates.io\",\"inputs\":[{\"name\":\"q\",\"secret\":false,\"default\":null}],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}," ++
+        "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
+    .{ .sites, "[{\"host\":\"crates.io\",\"walked\":1},{\"host\":\"unbrowse.ai\",\"walked\":null}]" },
+    .{ .wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"earned\":{\"entries\":1.5,\"holding\":0.25,\"lines\":12,\"by_day\":[[20745,0.5],[20746,1.25]]}}" },
+    .{ .approvals, "[]" },
+};
+
+fn load(a: *App) void {
+    inline for (canned) |entry| a.store.put(entry[0], entry[1]);
+}
+
+fn snap(t: *ui.Tester, name: []const u8) void {
+    const dir = std.c.getenv("UNB_SNAP_DIR") orelse return;
+    var buf: [512]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/{s}.png", .{ std.mem.span(dir), name }) catch return;
+    t.screenshot(path) catch {};
+}
+
+fn scratch() std.heap.ArenaAllocator {
+    return .init(std.testing.allocator);
+}
+
+test "overview shows the node, its routes and what needs a look" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.hasText("studio-mac"));
+    try std.testing.expect(t.containsText("2 routes learned."));
+    try std.testing.expect(t.hasText("search npm packages failed its last call"));
+    try std.testing.expect(t.hasText("1.750"));
+    try std.testing.expect(t.hasText("Online"));
+    // Pause node saves the settings with paused set, keeping the rest.
+    try t.clickText("Pause node");
+    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "save_settings {\"settings\":{"));
+    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"paused\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"storage_gb\":5") != null);
+    snap(&t, "test-overview");
+}
+
+test "the agent's eye follows a walk and the calls" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
+    defer t.deinit();
+    a.event("eye", "{\"kind\":\"started\",\"walk\":\"w1\",\"url\":\"https://hn.algolia.com/?q=rust\",\"goal\":\"Search Hacker News stories\",\"agent\":\"Claude Code\"}", s);
+    a.event("eye", "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":1,\"method\":\"GET\",\"host\":\"hn.algolia.com\",\"path\":\"/\",\"status\":200,\"bytes\":30000,\"sort\":\"page\"}", s);
+    a.event("eye", "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":2,\"method\":\"POST\",\"host\":\"uj5wyc0l7x-dsn.algolia.net\",\"path\":\"/1/indexes/Item_dev/query\",\"status\":200,\"bytes\":48000,\"sort\":\"data\"}", s);
+    a.event("eye", "{\"kind\":\"seen\",\"walk\":\"w1\",\"n\":3,\"method\":\"GET\",\"host\":\"px.ads\",\"path\":\"/ping\",\"status\":204,\"bytes\":0,\"sort\":\"noise\"}", s);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Walking"));
+    try std.testing.expect(t.hasText("Claude Code wants to search Hacker News stories"));
+    try std.testing.expect(t.containsText("3 responses from hn.algolia.com: 1 with data"));
+    a.event("eye", "{\"kind\":\"picked\",\"walk\":\"w1\",\"index\":1,\"method\":\"POST\",\"host\":\"uj5wyc0l7x-dsn.algolia.net\",\"path\":\"/1/indexes/Item_dev/query\",\"by\":\"the scorer\",\"reasons\":[\"its answer holds the query's words\",\"it is JSON\"]}", s);
+    a.event("eye", "{\"kind\":\"saved\",\"walk\":\"w1\",\"route\":\"r9\",\"what\":\"search stories\",\"site\":\"hn.algolia.com\",\"steps\":1,\"inputs\":[\"q\"]}", s);
+    a.event("call", "{\"phase\":\"start\",\"route\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"agent\":\"Claude Code\",\"agent_index\":0,\"ok\":null,\"ms\":null,\"paid_unb\":null,\"at\":1}", s);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Calling"));
+    a.event("call", "{\"phase\":\"end\",\"route\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"agent\":\"Claude Code\",\"agent_index\":0,\"ok\":true,\"ms\":412,\"paid_unb\":null,\"at\":2}", s);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Kept a route"));
+    try std.testing.expect(t.hasText("Kept, picked by the scorer"));
+    try std.testing.expect(t.hasText("Its answer holds the query's words"));
+    try std.testing.expect(t.hasText("Saved as a route: 1 step, takes q"));
+    try std.testing.expect(t.hasText("412 ms"));
+    snap(&t, "test-eye");
+}
+
+test "an approval comes up at once, and Approve decides it" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.now = 1000;
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(!t.containsText("wants to pay"));
+    // The event alone brings the sheet, before any refetch.
+    a.event("approval", "{\"id\":\"p1\",\"agent\":\"Claude Code\",\"site\":\"www.booking.com\",\"what\":\"book a room\",\"amount_usd\":42.5,\"threshold_usd\":25,\"asked_at\":990,\"expires_at\":2000000000}", arena.allocator());
+    t.settle(1);
+    try std.testing.expect(a.approval_open);
+    try std.testing.expect(t.hasText("Claude Code wants to pay $42.50"));
+    try std.testing.expect(t.hasText("$42.50, over the key's $25.00 threshold"));
+    try std.testing.expect(t.hasText("Review approval"));
+    try std.testing.expect(t.hasText("Waiting on you"));
+    snap(&t, "test-approval");
+    try t.clickText("Approve");
+    try std.testing.expectEqualStrings("decide {\"id\":\"p1\",\"approve\":true}", a.store.lastLog());
+    // The node answers; the list it sends next is empty, and the sheet goes.
+    a.done(.{ .tag = .decide, .label = "approve", .ok = true, .text = "null", .arena = arena.allocator() });
+    a.store.put(.approvals, "[]");
+    t.settle(1);
+    try std.testing.expect(!a.approval_open);
+    try std.testing.expect(!t.containsText("wants to pay $42.50"));
+}
+
+test "Decline answers no, and an error stays in the sheet" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    defer t.deinit();
+    a.event("approval", "{\"id\":\"p2\",\"agent\":\"Scraper\",\"site\":\"x.com\",\"what\":\"post\",\"amount_usd\":null,\"threshold_usd\":0,\"asked_at\":1,\"expires_at\":2000000000}", arena.allocator());
+    t.settle(1);
+    try std.testing.expect(t.hasText("Scraper wants to make a payment"));
+    try t.clickText("Decline");
+    try std.testing.expectEqualStrings("decide {\"id\":\"p2\",\"approve\":false}", a.store.lastLog());
+    a.done(.{ .tag = .decide, .label = "decline", .ok = false, .text = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(a.approval_open);
+    try std.testing.expect(t.hasText("Waiting for Keychain access: allow Unbrowse in the macOS dialog."));
+}
+
+test "a new agent key's setup is shown once and wiped on close" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
+    defer t.deinit();
+    a.go(.wallet);
+    t.settle(1);
+    try t.clickText("New agent key");
+    t.settle(1);
+    try t.clickText("Claude Code"); // the name field's placeholder
+    t.typeText("Claude Code");
+    try t.clickText("Create key");
+    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "agent_create {\"name\":\"Claude Code\",\"cap_unb\":100,\"days\":30,\"approval_usd\":25}"));
+    a.done(.{ .tag = .agent_create, .label = "create", .ok = true, .text = "{\"agent\":{\"index\":0,\"name\":\"Claude Code\"},\"setup\":\"UNBROWSE_AGENT_TOKEN=secret-setup\"}", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(t.hasText("Claude Code's key is ready"));
+    try std.testing.expect(t.containsText("secret-setup"));
+    snap(&t, "test-new-key");
+    t.settle(2);
+    try t.clickText("Copy setup string");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("UNBROWSE_AGENT_TOKEN=secret-setup", t.clipboard.items);
+    try t.clickText("Done");
+    t.settle(1);
+    try std.testing.expect(a.setup == null);
+    try std.testing.expect(!t.containsText("secret-setup"));
+}
+
+// ---- Live ----
+
+const site_hosts = [_][]const u8{ "crates.io", "crates.io", "static.crates.io", "crates.io", "www.googletagmanager.com", "fonts.gstatic.com", "static.crates.io", "plausible.io" };
+
+/// A walk of crates.io's search as the node tells it: the page, its assets, its API calls, a tracker or two.
+fn walkEvents(a: *App, s: std.mem.Allocator, upto: usize) void {
+    a.event("eye", "{\"kind\":\"started\",\"walk\":\"w7\",\"url\":\"https://crates.io/search?q=tokio\",\"goal\":\"Search Rust crates\",\"agent\":\"Claude Code\"}", s);
+    var buf: [400]u8 = undefined;
+    for (0..upto) |i| {
+        const host = site_hosts[(i * 5 + 3) % site_hosts.len];
+        const sort = if (i == 0) "page" else if (i == 9 or i == 14) "data" else if (std.mem.eql(u8, host, "plausible.io") or std.mem.eql(u8, host, "www.googletagmanager.com")) "noise" else "asset";
+        const path = if (i == 9) "/api/v1/crates" else if (i == 14) "/api/v1/summary" else if (i == 0) "/search" else "/assets/x.js";
+        const bytes: usize = if (i == 9) 48000 else if (i == 14) 9000 else if (i == 0) 30000 else (i * 977) % 20000;
+        const ev = std.fmt.bufPrint(&buf, "{{\"kind\":\"seen\",\"walk\":\"w7\",\"n\":{d},\"method\":\"GET\",\"host\":\"{s}\",\"path\":\"{s}\",\"status\":200,\"bytes\":{d},\"sort\":\"{s}\"}}", .{ i + 1, if (i == 9 or i == 14 or i == 0) "crates.io" else host, path, bytes, sort }) catch return;
+        a.event("eye", ev, s);
+    }
+}
+
+fn picture(a: *App) !void {
+    const d = try @import("picture.zig").decode(std.testing.allocator, @embedFile("testdata/frame.jpg"));
+    a.picture.put("w7", 3, false, d.bgra, d.w, d.h);
+}
+
+fn calls(a: *App, s: std.mem.Allocator, n: usize, answered: usize) void {
+    var buf: [400]u8 = undefined;
+    const routes = [_][]const u8{ "r1", "r2", "r1", "r3" };
+    const whats = [_][]const u8{ "search Rust crates", "search npm packages", "search Rust crates", "search HN stories" };
+    const sites = [_][]const u8{ "crates.io", "www.npmjs.com", "crates.io", "hn.algolia.com" };
+    for (0..n) |i| {
+        const k = i % routes.len;
+        a.event("call", std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"start\",\"route\":\"{s}\",\"what\":\"{s}\",\"site\":\"{s}\",\"agent\":\"Claude Code\",\"at_ms\":{d}}}", .{ i + 1, routes[k], whats[k], sites[k], 100_000 + i * 35 }) catch return, s);
+    }
+    for (0..answered) |i| {
+        const ms = 380 + (i * 137) % 420;
+        const ok = i != 5;
+        a.event("call", std.fmt.bufPrint(&buf, "{{\"id\":{d},\"phase\":\"end\",\"route\":\"{s}\",\"ok\":{},\"ms\":{d},\"at_ms\":{d}}}", .{ i + 1, routes[i % routes.len], ok, ms, 100_000 + i * 35 + ms }) catch return, s);
+    }
+}
+
+fn liveApp(width: f32, height: f32, t: *ui.Tester) !*App {
+    const a = try std.testing.allocator.create(App);
+    a.init(std.testing.allocator, null, null);
+    load(a);
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = width, .height = height });
+    return a;
+}
+
+fn freeApp(a: *App) void {
+    a.deinit();
+    std.testing.allocator.destroy(a);
+}
+
+test "Live is quiet until something starts, and its sidebar item says so" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    t.settle(1);
+    try t.clickText("Live");
+    t.settle(1);
+    try std.testing.expect(t.hasText("The node's browser shows here while it walks a page."));
+    try std.testing.expect(t.containsText("When agents call routes"));
+    snap(&t, "live-idle");
+    a.go(.node);
+    walkEvents(a, arena.allocator(), 3);
+    try std.testing.expect(a.live_news);
+    a.go(.live);
+    try std.testing.expect(!a.live_news);
+}
+
+test "Live shows the walk landing, the browser's picture and calls in flight" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 1000, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.go(.live);
+    walkEvents(a, s, 22);
+    try picture(a);
+    calls(a, s, 9, 4);
+    a.now_ms = 100_000 + 640;
+    t.settle(1.5);
+    try std.testing.expect(t.hasText("Walking"));
+    try std.testing.expect(t.hasText("Claude Code wants to search Rust crates"));
+    try std.testing.expect(t.containsText("other hosts") or t.hasText("plausible.io"));
+    try std.testing.expect(t.hasText("5 in flight"));
+    snap(&t, "live-walking");
+    try std.testing.expect(t.hasText("search npm packages"));
+    try std.testing.expect(a.picture.of("w7"));
+}
+
+test "Live shows the calls weighed, the route kept with its slots, and the burst answered" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 1000, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.go(.live);
+    walkEvents(a, s, 40);
+    try picture(a);
+    a.picture.settled = true;
+    a.event("eye", "{\"kind\":\"scored\",\"walk\":\"w7\",\"exchanges\":40,\"candidates\":[{\"index\":9,\"method\":\"GET\",\"host\":\"crates.io\",\"path\":\"/api/v1/crates\",\"score\":21.4,\"noise\":false},{\"index\":14,\"method\":\"GET\",\"host\":\"crates.io\",\"path\":\"/api/v1/summary\",\"score\":9.2,\"noise\":false},{\"index\":0,\"method\":\"GET\",\"host\":\"crates.io\",\"path\":\"/search\",\"score\":6.1,\"noise\":false},{\"index\":3,\"method\":\"POST\",\"host\":\"plausible.io\",\"path\":\"/api/event\",\"score\":0,\"noise\":true}]}", s);
+    a.event("eye", "{\"kind\":\"picked\",\"walk\":\"w7\",\"index\":9,\"method\":\"GET\",\"host\":\"crates.io\",\"path\":\"/api/v1/crates\",\"by\":\"the rule\",\"reasons\":[\"its path says crates\",\"it sends the page's \\\"tokio\\\"\",\"46 KB of data\"]}", s);
+    t.settle(1.5);
+    try std.testing.expect(t.hasText("Weighed 4 of 40 calls against the goal"));
+    try std.testing.expect(t.hasText("21.4"));
+    snap(&t, "live-weighed");
+    a.event("eye", "{\"kind\":\"saved\",\"walk\":\"w7\",\"route\":\"r1\",\"what\":\"search Rust crates\",\"site\":\"crates.io\",\"steps\":1,\"inputs\":[\"q\"]}", s);
+    calls(a, s, 9, 9);
+    a.now_ms = 100_000 + 2000;
+    t.settle(1.5);
+    try std.testing.expect(t.hasText("Kept as a route"));
+    try std.testing.expect(t.hasText("/api/v1/crates?q="));
+    try std.testing.expect(t.hasText("q"));
+    try std.testing.expect(t.hasText("Answered"));
+    try std.testing.expect(t.containsText("faster at once"));
+    try std.testing.expect(t.hasText("1 failed"));
+    snap(&t, "live-kept");
+}
+
+test "Live fits a narrow window" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(900, 1300, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.go(.live);
+    walkEvents(a, s, 30);
+    try picture(a);
+    calls(a, s, 6, 6);
+    a.now_ms = 100_000 + 2000;
+    t.settle(1.5);
+    try std.testing.expect(t.hasText("The walk"));
+    snap(&t, "live-narrow");
+}

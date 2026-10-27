@@ -1,0 +1,188 @@
+//! The node at a glance (Overview.tsx): its name and pause, what it earned,
+//! the agent's eye, what it does, what it learned while you browsed, and
+//! what needs a look.
+const std = @import("std");
+const nanoui = @import("nanoui");
+const ui = nanoui.ui;
+const look = @import("../look.zig");
+const fmt = @import("../fmt.zig");
+const App = @import("../app.zig").App;
+const eye = @import("eye.zig");
+
+pub fn view(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const s = a.store.get(.settings);
+    const rs = a.store.list(.routes);
+    const acts = a.store.list(.activity);
+    const start = fmt.dayStart(a.now);
+    var today: f64 = 0;
+    var passed: f64 = 0;
+    for (acts) |x| if (std.mem.eql(u8, x.kind, "call") and x.at >= start) {
+        today += 1;
+        if (std.mem.eql(u8, x.result, "passed")) passed += 1;
+    };
+    {
+        const desc = if (a.paused())
+            "Paused: agents' calls are refused until you resume."
+        else
+            c.print("{s} routes learned. {s} calls today, {s} passed. Agents reach this node at 127.0.0.1:{d}.", .{ fmt.count(fa, @floatFromInt(rs.len)), fmt.count(fa, today), fmt.count(fa, passed), a.port() });
+        const h = look.header(c, a.nodeName(), desc);
+        defer h.end();
+        if (look.secondary(c, if (a.paused()) "Resume node" else "Pause node", .{ .disabled = s == null, .size = .md })) a.setPaused(!a.paused());
+    }
+    const cols = ui.div(c).row().wFull().gap(16).itemsStart();
+    defer cols.end();
+    {
+        const left = ui.div(c).column().grow().minW(0).gap(16);
+        defer left.end();
+        earned(a, c);
+        learned(a, c);
+    }
+    {
+        const right = ui.div(c).column().w(360).gap(16);
+        defer right.end();
+        eye.view(a, c);
+        needs(a, c);
+        does(a, c);
+    }
+}
+
+fn earned(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const w = a.store.get(.wallet);
+    const p = look.panel(c, "Earned", if (a.chainUp()) "From the chain's claims" else "Waiting for the chain");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c).gap(16);
+    defer b.end();
+    const e = if (w) |x| x.earned else @import("../types.zig").Earned{};
+    {
+        const r = ui.div(c).row().wFull().gap(16).itemsEnd();
+        defer r.end();
+        look.stat(c, "", fmt.unbd(fa, e.entries + e.holding, 3), "UNB", c.print("{s} paid fetches claimed, all time", .{fmt.count(fa, e.lines)}), true);
+        look.stat(c, "As contributor", fmt.unbd(fa, e.entries, 3), "", "", false);
+        look.stat(c, "As holder", fmt.unbd(fa, e.holding, 3), "", "", false);
+    }
+    if (a.store.err(.wallet)) |msg| if (w == null and !a.store.keychain) look.small(c, msg);
+    if (e.by_day.len > 0) {
+        const n = @min(e.by_day.len, 14);
+        const days = e.by_day[e.by_day.len - n ..];
+        const vals = fa.alloc(f64, n) catch return;
+        const labels = fa.alloc([]const u8, n) catch return;
+        for (days, 0..) |d, i| {
+            vals[i] = d[1];
+            labels[i] = fmt.day(fa, d[0] * 86400);
+        }
+        look.bars(c, vals, labels, 110);
+    } else look.body(c, "Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for earns you 60% of the fee.");
+}
+
+fn learned(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const sites = a.store.list(.sites);
+    const rs = a.store.list(.routes);
+    const p = look.panel(c, "Learned while you browsed", c.print("{s} sites", .{fmt.count(fa, @floatFromInt(sites.len))}));
+    defer p.end();
+    if (look.ghost(c, "All routes", .{ .size = .sm })) a.go(.routes);
+    look.panelBody(c);
+    if (sites.len == 0) return look.empty(c, "No sites walked yet. When your agents ask the node to learn a page, its browser walks it and the site shows here.");
+    for (sites[0..@min(sites.len, 6)], 0..) |site, i| {
+        if (i > 0) look.rule(c);
+        var whats: std.ArrayList(u8) = .empty;
+        var n: usize = 0;
+        var listed = false;
+        for (rs) |r| if (std.mem.eql(u8, r.site, site.host) or std.mem.indexOf(u8, r.root, site.host) != null) {
+            if (n > 0) whats.appendSlice(fa, ", ") catch {};
+            whats.appendSlice(fa, r.what) catch {};
+            n += 1;
+            if (r.listing) |l| listed = listed or l.live;
+        };
+        const it = look.item(c, site.host, site.host, if (n > 0) whats.items else "Pages only so far");
+        defer it.end();
+        it.right();
+        ui.text(c, fmt.ago(fa, site.walked, a.now), .{ .size = 12, .color = look.x(c).text3 });
+        const st: look.Status = if (n > 0) .ok else .idle;
+        look.status(c, st, if (listed) "Listed" else if (n > 0) c.print("{d} route{s}", .{ n, if (n == 1) "" else "s" }) else "No route yet");
+    }
+}
+
+fn needs(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const waiting = a.store.list(.approvals);
+    const rs = a.store.list(.routes);
+    var failing: usize = 0;
+    for (rs) |r| failing += @intFromBool(r.broken());
+    var near: usize = 0;
+    for (a.store.list(.agents_spend)) |x| near += @intFromBool(x.cap > 0 and x.spent / x.cap >= 0.8);
+    const chain_err = a.chainError();
+    const total = waiting.len + failing + near + @intFromBool(chain_err != null);
+    const p = look.panel(c, "Needs a look", c.print("{d}", .{total}));
+    defer p.end();
+    look.panelBody(c);
+    var first = true;
+    const sep = struct {
+        fn f(cc: *ui.Context, flag: *bool) void {
+            if (!flag.*) look.rule(cc);
+            flag.* = false;
+        }
+    }.f;
+    for (waiting) |w| {
+        sep(c, &first);
+        const it = look.item(c, w.id, c.print("{s} wants to pay {s}", .{ w.agent, if (w.amount_usd) |amt| fmt.usd(fa, amt) else "an unknown amount" }), w.site);
+        defer it.end();
+        it.right();
+        if (look.primary(c, "Review", .{ .size = .xs })) a.ask();
+    }
+    for (rs) |r| if (r.broken()) {
+        sep(c, &first);
+        const it = look.item(c, r.id, c.print("{s} failed its last call", .{r.what}), r.stats.last_error orelse "");
+        defer it.end();
+        it.right();
+        if (look.secondary(c, "Open", .{ .size = .xs })) a.go(.routes);
+    };
+    for (a.store.list(.agents_spend)) |x| if (x.cap > 0 and x.spent / x.cap >= 0.8) {
+        sep(c, &first);
+        const it = look.item(c, c.print("cap-{d}", .{x.index}), "An agent key is near its cap", c.print("{s} of {s} UNB this epoch", .{ fmt.unb(fa, x.spent), fmt.unb(fa, x.cap) }));
+        defer it.end();
+        it.right();
+        if (look.secondary(c, "Open", .{ .size = .xs })) a.go(.wallet);
+    };
+    if (chain_err) |e| {
+        sep(c, &first);
+        const it = look.item(c, "chain", "The local chain didn't start", e);
+        it.right();
+        it.end();
+    }
+    if (total == 0) look.empty(c, "Nothing needs you right now.");
+}
+
+fn does(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const s = a.store.get(.settings);
+    const p = look.panel(c, "What this node does", "");
+    defer p.end();
+    look.panelBody(c);
+    toggleRow(c, "Serve agents", c.print("Local API on port {d}", .{a.port()}), !(a.paused()), s != null, a, "paused", true);
+    look.rule(c);
+    toggleRow(c, "Map while browsing", c.print("{s} sites walked so far", .{fmt.count(fa, @floatFromInt(a.store.list(.sites).len))}), if (s) |x| x.map_while_browsing else true, s != null, a, "map_while_browsing", false);
+    look.rule(c);
+    {
+        const it = look.item(c, "claim", "Claim earnings", "Every minute, from agents' signed receipts");
+        defer it.end();
+        it.right();
+        ui.text(c, if (a.chainUp()) "On" else "Waiting", .{ .size = 12.5, .color = look.x(c).text2 });
+    }
+    look.rule(c);
+    toggleRow(c, "Relay for others", "Comes with the peer network; this node serves only agents on this machine", false, false, a, "", false);
+}
+
+/// An item with a switch; `inverted` saves the opposite (Serve agents is "not paused").
+pub fn toggleRow(c: *ui.Context, t: []const u8, hint: []const u8, on: bool, enabled: bool, a: *App, setting: []const u8, inverted: bool) void {
+    const it = look.item(c, t, t, hint);
+    defer it.end();
+    it.right();
+    var v = on;
+    const sw = ui.div(c).opacity(if (enabled) 1 else 0.45);
+    defer sw.end();
+    if (ui.toggle(c, "", &v) and enabled and setting.len > 0) a.saveSetting(setting, .{ .bool = if (inverted) !v else v });
+}
