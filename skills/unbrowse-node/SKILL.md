@@ -39,6 +39,17 @@ unb learn "https://hn.algolia.com/?q=rust" search Hacker News stories
 unb call <route id> q=tauri
 ```
 
+## TypeScript and Python
+
+`@unbrowse/node` and `unbrowse-node` (in `unbrowse-sdk/`) wrap the same API: `search`, `learn`, `call`, and
+`browser()` for driving pages by hand. Both read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN`.
+
+```ts
+const node = new UnbrowseNode();
+const [route] = await node.search("hn stories");
+const res = await node.call(route.id, { q: "tauri" }); // read res.retry before running a failed write again
+```
+
 ## When it fails
 
 - `the node is paused by its owner`: wait, or ask the owner.

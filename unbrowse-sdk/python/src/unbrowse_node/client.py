@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import json
+import os
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Mapping, Optional, Union
+
+from .browser import Browser
+from .models import BrowseReply, CallResult, LearnResult, Login, Route, Whoami
+
+DEFAULT_NODE = "http://127.0.0.1:7788"
+
+# Learning walks a page and a call may heal by walking it again: both can take minutes.
+DEFAULT_TIMEOUT = 330.0
+
+CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    402: "payment_required",
+    403: "forbidden",
+    404: "not_found",
+    422: "unprocessable",
+    502: "bad_gateway",
+    503: "unavailable",
+}
+
+
+class UnbrowseError(Exception):
+    """Why a request failed. ``code`` is read from the HTTP status, since the node answers ``{"error": "<why>"}``:
+
+    - ``bad_request`` (400): a call the node couldn't run with these inputs
+    - ``unauthorized`` (401): no token, or a key that is unknown, revoked or expired
+    - ``payment_required`` (402): a paid route this key isn't authorised for, or past its cap
+    - ``forbidden`` (403): the owner declined (or didn't answer in five minutes), or turned learning off
+    - ``not_found`` (404): no such route
+    - ``unprocessable`` (422): the browser or the learner couldn't do it; the message says why
+    - ``unavailable`` (503): the node is paused by its owner, or waiting for Keychain access
+    - ``unreachable`` / ``timeout`` (status 0): the node isn't running, or didn't answer in time
+    """
+
+    def __init__(self, message: str, status: int, code: str, body: Any = None):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.code = code
+        self.body = body
+
+
+Value = Union[str, int, float, bool]
+
+
+class UnbrowseNode:
+    """The Unbrowse node on this machine, as an agent sees it: find a route, learn one when none fits, call it.
+
+    Drive a page by hand with ``browser()`` when no route does the job yet; the node learns routes from that too.
+
+    ``token`` defaults to ``UNBROWSE_AGENT_TOKEN``; ``base_url`` to ``UNBROWSE_NODE``, then http://127.0.0.1:7788;
+    ``timeout`` (seconds) to 330.
+    """
+
+    def __init__(self, token: Optional[str] = None, base_url: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT):
+        self.base_url = (base_url or os.environ.get("UNBROWSE_NODE") or DEFAULT_NODE).rstrip("/")
+        self._token = token or os.environ.get("UNBROWSE_AGENT_TOKEN")
+        self.timeout = timeout
+
+    def __repr__(self) -> str:
+        # Never the token.
+        return f"UnbrowseNode(base_url={self.base_url!r})"
+
+    def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Any:
+        if not self._token:
+            raise UnbrowseError(
+                "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
+                401,
+                "unauthorized",
+            )
+        headers = {"authorization": f"Bearer {self._token}"}
+        data = None
+        if body is not None:
+            headers["content-type"] = "application/json"
+            data = json.dumps(body).encode()
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as res:
+                text = res.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", "replace")
+            parsed = _json(text)
+            why = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) else (text or e.reason)
+            raise UnbrowseError(str(why), e.code, CODES.get(e.code, f"http_{e.code}"), parsed if parsed is not None else text) from None
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (socket.timeout, TimeoutError)):
+                raise UnbrowseError(f"the node didn't answer within {self.timeout} s", 0, "timeout") from None
+            raise UnbrowseError(f"couldn't reach the node at {self.base_url}: is the Unbrowse app running? ({e.reason})", 0, "unreachable") from None
+        except (socket.timeout, TimeoutError):
+            raise UnbrowseError(f"the node didn't answer within {self.timeout} s", 0, "timeout") from None
+        except ConnectionError as e:
+            raise UnbrowseError(f"couldn't reach the node at {self.base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
+        return _json(text)
+
+    def whoami(self) -> Whoami:
+        """Which agent key this client holds, and the node it's live on. A cheap way to check the setup."""
+        r = self._request("GET", "/v1/whoami")
+        return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""))
+
+    def search(self, query: str = "") -> List[Route]:
+        """Routes for what you want, by plain words or the site's name.
+
+        This node's routes first; when it has none, routes other nodes serve (``remote=True``, cost UNB). An empty
+        query lists every local route.
+        """
+        r = self._request("GET", "/v1/routes?" + urllib.parse.urlencode({"q": query}, quote_via=urllib.parse.quote))
+        return [Route.of(x) for x in (r or {}).get("routes") or []]
+
+    def learn(self, goal: str, url: Optional[str] = None, browsed: bool = False) -> LearnResult:
+        """Have the node learn a route.
+
+        Given a ``url``, its browser walks the page once and keeps the request that answers ``goal``. Put what you'd
+        search for in the URL's query: that value becomes the route's input. With ``browsed=True``, it learns from
+        what you did in ``browser()`` instead (``url`` names the site; leave it out for the last one browsed).
+        Takes seconds to a minute.
+        """
+        r = self._request("POST", "/v1/learn", {"url": url or "", "goal": goal, "browsed": browsed})
+        return LearnResult(route=Route.of(r["route"]), picked_by=r.get("picked_by") or "", notes=list(r.get("notes") or []))
+
+    def call(
+        self,
+        route_id: str,
+        inputs: Optional[Mapping[str, Value]] = None,
+        *,
+        pays_usd: Optional[float] = None,
+        pays: bool = False,
+    ) -> CallResult:
+        """Call a route and get the site's answer.
+
+        Inputs go by the names in the route's ``inputs``; values are sent as strings. ``pays_usd`` is what the call
+        spends on the site, in dollars: above the key's threshold it waits for the owner's approval. ``pays=True``
+        says it spends money and you can't say how much, or accepts a network route's UNB fee.
+
+        A call that doesn't pass returns ``ok=False`` rather than raising: read ``retry`` before running a write
+        again.
+        """
+        body: Dict[str, Any] = {"inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
+        if pays_usd is not None:
+            body["pays_usd"] = pays_usd
+        if pays:
+            body["pays"] = True
+        r = self._request("POST", f"/v1/routes/{urllib.parse.quote(route_id, safe='')}/call", body)
+        return CallResult.of(r)
+
+    def logins(self) -> List[Login]:
+        """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
+        r = self._request("GET", "/v1/logins")
+        return [Login(ref=x.get("ref", ""), site=x.get("site", "")) for x in (r or {}).get("logins") or []]
+
+    def browser(self, goal: str = "", site: str = "") -> Browser:
+        """The node's browser, driven by hand, for what no route does yet.
+
+        Every step is recorded, and the node learns routes from it as you go: each reply names them in ``learned``.
+        """
+        return Browser(self, goal=goal, site=site)
+
+    def browse(self, args: List[str], site: str = "", goal: str = "") -> BrowseReply:
+        """One raw browse command, as ``POST /v1/browse`` takes it. ``browser()`` is the usual way in."""
+        return BrowseReply.of(self._request("POST", "/v1/browse", {"do": list(args), "site": site, "goal": goal}))
+
+    def mcp_server(self) -> Dict[str, Any]:
+        """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.
+
+        Tools ``unbrowse_search``, ``unbrowse_learn``, ``unbrowse_call`` and ``unbrowse_browse``. Carries the token:
+        keep it out of logs.
+        """
+        if not self._token:
+            raise UnbrowseError("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized")
+        return {"type": "http", "url": f"{self.base_url}/mcp", "headers": {"Authorization": f"Bearer {self._token}"}}
+
+
+def _json(text: str) -> Any:
+    try:
+        return json.loads(text) if text else None
+    except ValueError:
+        return None
+
+
+def _str(v: Value) -> str:
+    # The node takes strings; a bool goes as JavaScript would write it, so both SDKs send the same thing.
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return str(v)
