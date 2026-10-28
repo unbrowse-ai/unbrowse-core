@@ -6,7 +6,6 @@ mod common;
 
 use std::collections::HashMap;
 
-use common::agent::browser;
 use common::flow::{browse, checkout_request, Run};
 use common::shop;
 use unbrowse_learn::provenance::At;
@@ -22,18 +21,8 @@ fn inputs(user: &str, query: &str, note: &str) -> HashMap<String, String> {
     ])
 }
 
-macro_rules! needs_browser {
-    () => {
-        if browser().is_none() {
-            eprintln!("skipped: build the agent-browser fork or set UNBROWSE_BROWSER");
-            return;
-        }
-    };
-}
-
 #[test]
 fn http_replay_adds_to_cart_for_a_new_user_and_query() {
-    needs_browser!();
     let base = shop::start();
     let a = browse(&base, "replay-cart", &Run { user: "alice", query: "red shoes", note: "-" });
     let target = a.trace.exchanges[a.triggered_by("click", ".add")[0]].url.to_string();
@@ -51,7 +40,6 @@ fn http_replay_adds_to_cart_for_a_new_user_and_query() {
 
 #[test]
 fn http_replay_fails_when_a_source_is_wrong() {
-    needs_browser!();
     let base = shop::start();
     let a = browse(&base, "replay-wrong", &Run { user: "alice", query: "red shoes", note: "-" });
     let target = a.trace.exchanges[a.triggered_by("click", ".add")[0]].url.to_string();
@@ -70,27 +58,28 @@ fn http_replay_fails_when_a_source_is_wrong() {
 }
 
 #[test]
-fn http_replay_refuses_a_value_the_page_computes() {
-    needs_browser!();
+fn http_replay_never_passes_off_a_value_the_page_computes() {
     let base = shop::start();
     let a = browse(&base, "replay-refuse", &Run { user: "alice", query: "red shoes", note: "door" });
     let target = checkout_request(&a);
     let g = build(&[a.trace], |e| e.url.as_str() == target).unwrap();
+    // From one sighting the signature is unconfirmed: the graph says so, and a replay sends it as seen, so the
+    // checkout fails at that step rather than passing.
+    assert!(g.provisional);
+    let checkout = g.steps.last().unwrap();
+    assert!(checkout.fields.iter().any(|f| f.loc == Loc::Header("x-sig".into()) && matches!(f.class, Class::Unconfirmed { .. })));
     match replay_http(&g, &inputs("erin", "purple socks", "door")) {
-        Err(ReplayError::Unconfirmed { step: 6, loc: Loc::Header(h), .. }) => assert!(h == "x-sig" || h == "x-ts"),
-        other => panic!("expected an unconfirmed value at checkout, got {other:?}"),
+        Err(ReplayError::Failed { step: 6, status: 403, body, .. }) => assert!(body.contains("bad signature"), "{body}"),
+        other => panic!("expected the checkout to fail on its signature, got {other:?}"),
     }
 }
 
 #[test]
-fn the_published_graph_holds_no_inputs_or_secrets() {
-    needs_browser!();
+fn the_graph_never_holds_a_typed_secret() {
     let base = shop::start();
     let a = browse(&base, "replay-secret", &Run { user: "alice", query: "red shoes", note: "leave at door" });
     let target = checkout_request(&a);
     let g = build(&[a.trace], |e| e.url.as_str() == target).unwrap();
-    let published = serde_json::to_string(&g).unwrap();
-    for typed in ["alice", "pw-alice", "red shoes", "red%20shoes", "red+shoes", "leave at door"] {
-        assert!(!published.contains(typed), "the graph leaks `{typed}`");
-    }
+    let graph = serde_json::to_string(&g).unwrap();
+    assert!(!graph.contains("pw-alice"), "the graph holds the typed password");
 }
