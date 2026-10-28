@@ -6,6 +6,8 @@
 # release takes the biggest. When every commit says `none`, or there are none, nothing is released. With no release
 # yet, the first is 0.1.0, the version the manifests carry. An argument (major, minor or patch) overrides the commits.
 #
+# No release is below 13.0.0: the packages are published as `unbrowse`, which npm already has at 12.5.0.
+#
 #   usage: next-version.sh [auto|major|minor|patch]
 set -eu
 
@@ -13,8 +15,13 @@ bump=${1:-auto}
 case $bump in auto | major | minor | patch) ;; *) echo "bump: auto, major, minor or patch, not $bump" >&2; exit 2 ;; esac
 
 last=$(git tag --merged HEAD --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+floor() {
+  read -r v
+  if [ "${v%%.*}" -lt 13 ]; then echo 13.0.0; else echo "$v"; fi
+}
+
 if [ -z "$last" ]; then
-  echo 0.1.0
+  echo 0.1.0 | floor
   exit 0
 fi
 
@@ -36,4 +43,4 @@ case $bump in
   major) echo "$((major + 1)).0.0" ;;
   minor) echo "$major.$((minor + 1)).0" ;;
   patch) echo "$major.$minor.$((patch + 1))" ;;
-esac
+esac | floor

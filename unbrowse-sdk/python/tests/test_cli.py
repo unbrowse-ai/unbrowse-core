@@ -1,0 +1,66 @@
+"""The `unbrowse` command: which program each command goes to, that it runs the programs it finds with the caller's
+arguments and exit code, and that it puts the skill where it's asked."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parent.parent / "src"
+sys.path.insert(0, str(SRC))
+
+from unbrowse.cli import route  # noqa: E402
+
+
+def unbrowse(*args, bin_dir=None):
+    env = dict(os.environ, PYTHONPATH=str(SRC))
+    if bin_dir:
+        env["UNBROWSE_BIN"] = str(bin_dir)
+    return subprocess.run([sys.executable, "-m", "unbrowse.cli", *args], env=env, capture_output=True, text=True)
+
+
+class Cli(unittest.TestCase):
+    def test_start_and_the_nodes_commands_go_to_the_node_the_rest_to_unb(self):
+        self.assertEqual(route(["start"]), ("unbrowse-node", []))
+        self.assertEqual(route(["vault", "list"]), ("unbrowse-node", ["vault", "list"]))
+        self.assertEqual(route(["do", "search", "--url", "https://x.test"]), ("unb", ["do", "search", "--url", "https://x.test"]))
+
+    def test_runs_the_program_it_finds_with_the_callers_arguments_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            said = Path(d) / "said"
+            for p in ("unbrowse-node", "unb"):
+                f = Path(d) / p
+                f.write_text(f'#!/bin/sh\necho "{p} $*" > "{said}"\nexit 3\n')
+                f.chmod(0o644)
+            r = unbrowse("call", "hn-search", "q=tauri", bin_dir=d)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertEqual(said.read_text().strip(), "unb call hn-search q=tauri")
+            unbrowse("start", bin_dir=d)
+            self.assertEqual(said.read_text().strip(), "unbrowse-node")
+
+    def test_puts_the_skill_where_its_asked(self):
+        with tempfile.TemporaryDirectory() as d:
+            to = Path(d) / "unbrowse"
+            r = unbrowse("skill", str(to))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue((to / "SKILL.md").read_text().startswith("---\nname: unbrowse\n"))
+
+    def test_replaces_an_earlier_skill_of_the_same_name_whole(self):
+        with tempfile.TemporaryDirectory() as d:
+            to = Path(d) / "unbrowse"
+            (to / "references").mkdir(parents=True)
+            (to / "references" / "old.md").write_text("an earlier skill's page")
+            self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
+            self.assertFalse((to / "references").exists())
+            self.assertTrue((to / "SKILL.md").exists())
+
+    def test_a_missing_program_is_said_plainly(self):
+        r = unbrowse("whoami", bin_dir="/nonexistent/unbrowse-bin")
+        self.assertEqual(r.returncode, 127)
+        self.assertIn("can't run unb", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

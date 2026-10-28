@@ -6,8 +6,8 @@ page needs it, and the node learns routes from that too.
 
 | Language | Package | Directory |
 |---|---|---|
-| TypeScript (Node 20.3+, Bun, Deno) | `@unbrowse/node` | [typescript/](typescript) |
-| Python 3.9+ | `unbrowse-node` | [python/](python) |
+| TypeScript (Node 20.3+, Bun, Deno) | `unbrowse` | [typescript/](typescript) |
+| Python 3.9+ | `unbrowse` | [python/](python) |
 
 Both wrap the same agent API (`app/src/api.rs` in `unbrowse-node`) with the same verbs, and neither has
 dependencies. Both read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN` from the setup the Unbrowse app shows when it

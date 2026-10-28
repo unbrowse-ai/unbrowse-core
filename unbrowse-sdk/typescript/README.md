@@ -1,18 +1,24 @@
-# @unbrowse/node
+# unbrowse
 
-TypeScript client for the Unbrowse node running on your machine. Say what you want from a website and get the site's
-own answer back. Run the node as its owner, too.
-No browser on the calling side, no dependencies. Node 20.3+, Bun, Deno, or any runtime with `fetch`.
+Unbrowse on your machine: the node, its browser, the agent skill, and the TypeScript client for the node. Say what you
+want from a website and get the site's own answer back, and run the node as its owner. The client has no browser on the
+calling side and no dependencies: Node 20.3+, Bun, Deno, or any runtime with `fetch`.
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
-The node keeps the routes, the logins and the browser; this package is how an agent or a script talks to it.
+The node keeps the routes, the logins and the browser; the client is how an agent or a script talks to it.
 
 > This is the client for the **local node** (`http://127.0.0.1:7788`). For the hosted API at unbrowse.ai, use
 > [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk).
 
 ```bash
-npm install @unbrowse/node
+npm install -g unbrowse
+unbrowse start        # runs the node (or run the Unbrowse app, which carries the same node)
 ```
+
+On an Apple silicon Mac it brings the node, `unb` and the node's browser (in `@unbrowse/darwin-arm64`, which npm
+fetches only there), and a global install puts the agent skill in `~/.claude/skills/unbrowse` (`unbrowse skill [dir]`
+puts it anywhere). `unbrowse do …`, `unbrowse browse …` and the rest are `unb`'s commands. `npm install unbrowse` in a
+project gives you the client.
 
 ## Connect
 
@@ -25,7 +31,7 @@ export UNBROWSE_AGENT_TOKEN=<token>
 ```
 
 ```ts
-import { UnbrowseNode } from "@unbrowse/node";
+import { UnbrowseNode } from "unbrowse";
 
 const node = new UnbrowseNode(); // UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE
 console.log(await node.whoami()); // { agent, address, node }
@@ -188,8 +194,8 @@ passing through a terminal.
 Routes, agent keys and their approvals, the vault, settings, the wallet and the chain, and the node's live events.
 
 ```ts
-import { UnbrowseOwner } from "@unbrowse/node";
-import { ownerToken } from "@unbrowse/node/local"; // Node.js only
+import { UnbrowseOwner } from "unbrowse";
+import { ownerToken } from "unbrowse/local"; // Node.js only
 
 const owner = new UnbrowseOwner({ token: ownerToken() });
 
@@ -228,7 +234,7 @@ Events: `activity` (something changed: refetch), `approval`, `chain`, `identity`
 while learning), `call` (a call leaving and answering), `frame` (a new picture of a walk), and the stream's own
 `open`. A listener that throws is reported and the stream carries on.
 
-`@unbrowse/node/local` (Node.js only) reads what the node keeps on this machine: `nodeHome()` (`UNBROWSE_HOME`, else
+`unbrowse/local` (Node.js only) reads what the node keeps on this machine: `nodeHome()` (`UNBROWSE_HOME`, else
 `~/.unbrowse`), `ownerToken()`, `nodePort()`, `nodeAddress()`.
 
 ## Errors

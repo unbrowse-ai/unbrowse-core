@@ -104,7 +104,7 @@ const owner = {
 
 export default defineConfig({
   plugins: [ownerDoor(), react()],
-  resolve: { alias: { "@": path.resolve(import.meta.dirname, "src"), "@unbrowse/node": path.join(SDK, "index.ts") } },
+  resolve: { alias: { "@": path.resolve(import.meta.dirname, "src"), "unbrowse": path.join(SDK, "index.ts") } },
   clearScreen: false,
   // The SDK is served from its own source, beside the window: only its src, nothing else outside the window.
   server: { port: 1420, strictPort: true, proxy: owner, fs: { allow: [import.meta.dirname, SDK] } },
