@@ -178,4 +178,5 @@ export type {
   KeptRouteInput as RouteInput,
   OwnerCallResult as CallResult,
   VaultLogin as Login,
+  VaultImport,
 } from "@unbrowse/node";

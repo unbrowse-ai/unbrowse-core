@@ -22,6 +22,7 @@ const COMMANDS = {
   agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, approval_usd: a.approval_usd, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
   vault_add: (a) => ({ site: a.site, account: a.account, kind: a.kind, counter: 0, created: 1 }),
   vault_reveal: () => "hunter2",
+  vault_import: () => ({ added: 2, known: 1, skipped: [{ why: "no username", count: 1 }] }),
   decide: () => null,
   claim_now: () => 2,
   identity: () => {
@@ -106,6 +107,9 @@ test("named methods send the node's own argument names", async () => {
   await o.vaultAdd({ site: "example.com", account: "me", kind: "derived" });
   assert.deepEqual(last().body, { site: "example.com", account: "me", kind: "derived", password: null });
   assert.equal(await o.vaultReveal("example.com", "me"), "hunter2");
+  const imported = await o.vaultImport("url,username,password\nhttps://example.com,me,pw\n");
+  assert.deepEqual(last().body, { csv: "url,username,password\nhttps://example.com,me,pw\n" });
+  assert.equal(imported.added, 2);
   await o.decide("3-17", true);
   assert.deepEqual(last().body, { id: "3-17", approve: true });
   const [a] = await o.activity();
