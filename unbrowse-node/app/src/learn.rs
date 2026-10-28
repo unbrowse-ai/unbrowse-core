@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use sha3::{Digest, Keccak256};
+use unbrowse_learn::goal;
 use unbrowse_learn::mint::{BrowserMint, Mint};
 use unbrowse_learn::trace::{carries_text, Exchange, Input, Trace};
 use unbrowse_learn::identity::site_of;
@@ -112,7 +113,7 @@ fn sort_of(gate: bool, mime: &str, status: u16, reports: bool) -> &'static str {
 fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &AtomicBool, eye: Sink) {
     let mut methods: HashMap<String, String> = HashMap::new();
     let mut reporting: HashSet<String> = HashSet::new();
-    // The door as it happens (`Trace::door`): the main frame's pages open and close it.
+    // The door as it happens (`Trace::door`): the main frames' pages open and close it.
     let (mut main, mut pages, mut door) = (None::<String>, HashSet::<String>::new(), false);
     let mut pos = 0u64;
     let mut n = 0usize;
@@ -130,6 +131,8 @@ fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &Atomic
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
                         match v.get("type").and_then(|t| t.as_str()) {
+                            // A refused walk is tried again in another browser: its first page is a main frame too.
+                            Some("mint") => main = None,
                             Some("request") => {
                                 let body = v.get("postData").and_then(|b| b.as_str());
                                 if let (Some(p), Ok(u)) = (page, url::Url::parse(&s("url"))) {
@@ -137,7 +140,7 @@ fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &Atomic
                                         reporting.insert(s("requestId"));
                                     }
                                 }
-                                if s("resourceType") == "Document" && !s("frameId").is_empty() {
+                                if s("resourceType") == "Document" && !s("frameId").is_empty() && s("url").starts_with("http") {
                                     let frame = main.get_or_insert_with(|| s("frameId"));
                                     if *frame == s("frameId") {
                                         pages.insert(s("requestId"));
@@ -632,6 +635,42 @@ fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]
     query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.contains(w.as_str()) || keys.contains(w.as_str()))
 }
 
+/// What a call's answer holds of the goal, read the way its route will answer (`RouteClient`): its JSON, or a page's
+/// own JSON state when it ships one, else the page as the replay reads it (its text and its links). A page whose
+/// state is a scrap of config answers with that scrap, whatever it renders.
+fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::Holding {
+    let body = e.response_body.as_deref().unwrap_or_default();
+    if let Some(v) = e.json_body() {
+        return goal::holding(&v, fields, asked);
+    }
+    if unbrowse_learn::page::is_html(body) {
+        return goal::page_holding(&unbrowse_learn::page::read(body, &e.url), fields, asked);
+    }
+    goal::holding(&serde_json::Value::Null, fields, asked)
+}
+
+/// The rule's pick (`rule_scores` best first): of the calls whose answer holds the goal, the one whose records say
+/// back what the url asked for, then the one holding most of the goal, then the best score. An answer holds the goal
+/// when it carries every field the goal asks for that has a look of its own (a price, a link, a date), and either
+/// some of the goal's fields or the goal's words in its own name. The rule always has a best call; one that holds
+/// nothing of the goal is never kept for it, or it would be called for that goal from then on.
+fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String], scores: Vec<(f64, usize, bool, Vec<String>)>) -> Result<(usize, Vec<String>), String> {
+    let fields = goal::fields(goal);
+    let mut held: Vec<(goal::Holding, f64, usize, Vec<String>)> = Vec::new();
+    for (score, i, noise, reasons) in scores {
+        let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
+        let e = &trace.exchanges[i];
+        let h = holding_of(e, &fields, query_values);
+        if h.has_shapes() && (!h.covered.is_empty() || answers_goal(e, c, goal, query_values)) {
+            held.push((h, score, i, reasons));
+        }
+    }
+    held.sort_by(|a, b| (b.0.echoes, b.0.shaped, b.0.covered.len()).cmp(&(a.0.echoes, a.0.shaped, a.0.covered.len())).then(b.1.total_cmp(&a.1)));
+    let (h, _, i, mut reasons) = held.into_iter().next().ok_or("loading the page sends no call that answers the goal: it needs clicks or typing")?;
+    reasons.insert(0, h.said());
+    Ok((i, reasons))
+}
+
 /// The distinctive words of what the agent read: names, numbers, handles; not the goal's words, and not the short
 /// words any page has.
 fn read_words(read: &[String], goal: &[String]) -> Vec<String> {
@@ -714,12 +753,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     let (index, by, reasons) = match model_pick(trace, &view, goal) {
         Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
         None => {
-            let (_, i, _, reasons) = scores.into_iter().find(|s| !s.2).ok_or("the page made no call that answers with data")?;
-            // The rule always has a best call; kept for a goal it doesn't answer, it would be called for that goal
-            // from then on.
-            if !at(i).is_some_and(|c| answers_goal(&trace.exchanges[i], c, goal, &query_values)) {
-                return Err("loading the page sends no call that answers the goal: it needs clicks or typing".into());
-            }
+            let (i, reasons) = rule_pick(trace, &view, goal, &query_values, scores)?;
             (i, "the rule", reasons)
         }
     };
@@ -1416,6 +1450,120 @@ pub fn search(query: &str) -> Vec<Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule's pick from a walk already recorded, without a browser: `UNBROWSE_WALK` is a capture log
+    /// (`…/learn_<id>.jsonl`), `UNBROWSE_URL` the page it walked, `UNBROWSE_GOAL` the goal. Prints every candidate
+    /// with its score and what its answer holds, then the pick.
+    #[test]
+    #[ignore]
+    fn pick_from_a_recorded_walk() {
+        let (Ok(log), Ok(url), Ok(goal)) = (std::env::var("UNBROWSE_WALK"), std::env::var("UNBROWSE_URL"), std::env::var("UNBROWSE_GOAL")) else { return };
+        let log = std::path::PathBuf::from(log);
+        let session = log.file_stem().unwrap().to_string_lossy().into_owned();
+        let trace = trace_from_walk(log.parent().unwrap(), &session).expect("a walk");
+        let site = site_of(url::Url::parse(&url).unwrap().host_str().unwrap());
+        let view = view_of("offline", &url, &site, &trace, 0);
+        let (in_path, _) = path_inputs(&url, &goal, &trace);
+        let values: Vec<String> = walk_inputs(&url, &in_path).into_iter().map(|i| i.value).collect();
+        let scores = rule_scores(&trace, &view, &goal, &values, &[]);
+        let fields = goal::fields(&goal);
+        println!("{url}  asked={values:?}  door={} of {}", trace.door(&site).len(), trace.exchanges.len());
+        for (score, i, noise, _) in scores.iter().take(15) {
+            let c = view.candidates.iter().find(|c| c.index == *i).unwrap();
+            let h = holding_of(&trace.exchanges[*i], &fields, &values);
+            println!("  {score:6.1} {}{} {} {} | {}", if *noise { "noise " } else { "" }, c.method, c.host, bare(&c.path), h.said() + if h.has_shapes() { "" } else { " [missing a shaped field]" });
+        }
+        match rule_pick(&trace, &view, &goal, &values, scores) {
+            Ok((i, reasons)) => println!("PICK {} {}{}  ({})", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path(), reasons.join("; ")),
+            Err(e) => println!("NONE {e}"),
+        }
+    }
+
+    fn walked(method: &str, url: &str, body: &str, doc: bool) -> Exchange {
+        Exchange {
+            method: method.into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(body.into()),
+            response_mime: if doc { "text/html".into() } else { "application/json".into() },
+            resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
+            main_frame: Some(true),
+        }
+    }
+
+    /// The rule's pick for `goal` from a walk of `url` that saw `exchanges`, as `pick_and_keep` makes it.
+    fn picked(url: &str, goal: &str, exchanges: Vec<Exchange>) -> Result<String, String> {
+        let trace = Trace { exchanges, inputs: Vec::new() };
+        let site = site_of(url::Url::parse(url).unwrap().host_str().unwrap());
+        let view = view_of("t", url, &site, &trace, 0);
+        let (in_path, _) = path_inputs(url, goal, &trace);
+        let values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
+        let scores = rule_scores(&trace, &view, goal, &values, &[]);
+        rule_pick(&trace, &view, goal, &values, scores).map(|(i, _)| format!("{} {}", trace.exchanges[i].method, trace.exchanges[i].url.path()))
+    }
+
+    fn card(name: &str, price: &str) -> serde_json::Value {
+        serde_json::json!({"productCard": {"infoFields": [{"text": name}, {"text": format!("From {price}")}]}})
+    }
+
+    /// A search page and a promoted widget beside it both answer with priced things, and the widget's call even
+    /// says "search" and is the walk's favourite by the old score. Only the page's records say back what was searched
+    /// for, so only the page answers the goal (the walk of a marketplace's search, where the widget won).
+    #[test]
+    fn the_call_whose_records_say_back_the_search_wins() {
+        let url = "https://www.market.example/search/iphone%2015";
+        let goal = "search listings for a product, return listing title and price";
+        let widget = serde_json::json!({"results": (0..12).map(|i| card(&format!("Phone {i}"), "S$828")).collect::<Vec<_>>()});
+        let mut widget = walked("POST", "https://www.market.example/api/certified-search/", &widget.to_string(), false);
+        widget.request_body = Some(r#"{"query":"iphone 15"}"#.into());
+        let state = serde_json::json!({"Search": {"results": (0..40).map(|i| card(&format!("iPhone 15 {i}GB"), "S$650")).collect::<Vec<_>>()}});
+        let page = walked("GET", "https://www.market.example/search/iphone%2015/", &format!(r#"<html><body><script id="state" type="application/json">{state}</script></body></html>"#), true);
+        assert_eq!(picked(url, goal, vec![page, widget]).as_deref(), Ok("GET /search/iphone%2015/"));
+    }
+
+    /// Suggestions for the search box say the search back but carry no prices, so a goal asking for prices is never
+    /// answered by them; the results page, which shows a price per item, is (the walk of a resale catalog).
+    #[test]
+    fn an_answer_without_the_goals_prices_is_never_kept_for_it() {
+        let url = "https://www.resale.example/catalog?search_text=nike";
+        let goal = "search items, return item title and price";
+        let suggestions = serde_json::json!({"results": [{"title": "nike women"}, {"title": "nike men"}, {"title": "nike kids"}, {"title": "nike shoes"}]});
+        let suggest = || walked("GET", "https://api.resale.example/search-bar/suggestions?search_text=nike", &suggestions.to_string(), false);
+        let items: String = (0..20).map(|i| format!("<div><a href=\"/items/{i}\">Nike tee {i}</a><span>${i}.00</span></div>")).collect();
+        let page = walked("GET", url, &format!("<html><body>{items}</body></html>"), true);
+        assert_eq!(picked(url, goal, vec![page, suggest()]).as_deref(), Ok("GET /catalog"));
+        assert!(picked(url, goal, vec![suggest()]).is_err(), "suggestions alone answer nothing that asks for prices");
+    }
+
+    /// A page that ships a JSON state answers its route with that state, not with what it renders: a page whose state
+    /// is a scrap of config is no answer to a priced search, however many prices it shows (the walk of a big store's
+    /// results page, kept and then answering with 369 bytes of handler settings).
+    #[test]
+    fn a_page_is_judged_by_the_answer_its_route_gives() {
+        let url = "https://www.store.example/s?k=usb+c+cable";
+        let goal = "search products, return product title and price";
+        let items: String = (0..20).map(|i| format!("<div><a href=\"/dp/{i}\">USB C Cable {i}</a><span>S${i}.99</span></div>")).collect();
+        let scrap = r#"<script type="application/json">{"handlerParams":{"pageType":"Search","k":"usb c cable"}}</script>"#;
+        let page = walked("GET", url, &format!("<html><body>{items}{scrap}</body></html>"), true);
+        assert!(picked(url, goal, vec![page]).is_err());
+        let rendered = walked("GET", url, &format!("<html><body>{items}</body></html>"), true);
+        assert_eq!(picked(url, goal, vec![rendered]).as_deref(), Ok("GET /s"));
+    }
+
+    /// A page that ships no state and no data call is still the route when it renders what the goal asks for: thirty
+    /// stories are thirty links (the walk of a plain-HTML news front page, kept as a route on 27 Oct and lost on 28
+    /// Oct). A page that only mentions the goal's words still isn't.
+    #[test]
+    fn a_plain_html_page_that_renders_the_goal_is_kept() {
+        let stories: String = (1..=30).map(|i| format!("<tr><td>{i}.</td><td><a href=\"https://site{i}.example/post\">Story number {i}</a></td></tr>")).collect();
+        let front = walked("GET", "https://news.example/", &format!("<html><body><table>{stories}</table></body></html>"), true);
+        assert_eq!(picked("https://news.example/", "list front page stories with title and link", vec![front]).as_deref(), Ok("GET /"));
+        let signup = walked("GET", "https://shop.example/", "<html><body><p>Sign up for the newsletter: send us your email.</p></body></html>", true);
+        assert!(picked("https://shop.example/", "sign up for the newsletter", vec![signup]).is_err());
+    }
 
     /// A page's biggest answer isn't an answer to every goal: the call answers one when it sends what the url asked
     /// for, or its path or keys say the goal's words, never because it is the most data the page loaded.
