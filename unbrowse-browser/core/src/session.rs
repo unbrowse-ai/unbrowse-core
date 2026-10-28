@@ -267,6 +267,9 @@ pub struct MintOptions {
     /// HTTP/2 settings are read by the site — and a proxy that answers on its
     /// behalf advertises the proxy instead.
     pub intercept: bool,
+    /// The browser program to launch, any Chromium build; None: the engine's
+    /// own pick (`cdp::chrome::find_chrome`). Ignored with `cdp_endpoint`.
+    pub executable_path: Option<String>,
 }
 
 /// One nudge of the reader: scroll to the end, and press the first visible control whose words ask for more.
@@ -454,6 +457,7 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
             launch.headless = !opts.headed;
             launch.profile = opts.profile.clone();
             launch.args = opts.args.clone();
+            launch.executable_path = opts.executable_path.clone();
             let chrome = launch_chrome(&launch)?;
             (CdpClient::connect(&chrome.ws_url).await?, Some(chrome))
         }

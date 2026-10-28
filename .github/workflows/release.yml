@@ -188,7 +188,8 @@ jobs:
           **macOS (Apple silicon):** \`Unbrowse-$VERSION-macos-arm64.zip\` is the app: the window with the node, \`unb\` and
           the browser inside it. \`unbrowse-$VERSION-macos-arm64.tar.gz\` is the same three programs without the window.
           They are signed ad hoc, not notarized, so clear the download's quarantine before the first launch:
-          \`xattr -dr com.apple.quarantine Unbrowse.app\`. The node needs Chrome and Foundry's Anvil (\`foundryup\`).
+          \`xattr -dr com.apple.quarantine Unbrowse.app\`. The node browses in Chrome or another
+          Chromium browser on the Mac, and downloads Chrome for Testing when there's none. It needs Foundry's Anvil (\`foundryup\`).
 
           **SDKs:** \`@unbrowse/node\` (\`npm install unbrowse-node-$VERSION.tgz\`) and \`unbrowse-node\` for Python
           (\`pip install unbrowse_node-$VERSION-py3-none-any.whl\`).

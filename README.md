@@ -27,8 +27,9 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 
 ## Quick start
 
-The node runs on macOS (its keys live in the Keychain). You need Rust, Chrome, [Foundry](https://getfoundry.sh)
-(the node runs a local Anvil chain for payments) and, for the window, Zig 0.17 and Bun.
+The node runs on macOS (its keys live in the Keychain). You need Rust, [Foundry](https://getfoundry.sh) (the node
+runs a local Anvil chain for payments) and, for the window, Zig 0.17 and Bun. The node browses in Chrome or any other
+Chromium browser on the Mac, and downloads Chrome for Testing when there's none (Settings, Browser, picks one).
 
 ```bash
 # The browser's CLI, which the node runs for browsing by hand
