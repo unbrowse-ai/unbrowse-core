@@ -17,6 +17,7 @@ use unbrowse_learn::trace::{carries_text, Exchange, Input, Trace};
 use unbrowse_learn::identity::site_of;
 use unbrowse_learn::walk::trace_from_walk;
 
+use crate::rank;
 use crate::store::{self, Activity, Route};
 
 /// A walk the owner is choosing from.
@@ -1432,19 +1433,29 @@ fn kept_secret(session: &unbrowse_learn::session::Session, value: &str, after: f
     !sent_and_answered && !framed
 }
 
-/// Routes that match an agent's words: by what they do, their site and their path.
+/// Routes that match an agent's words, best first (`rank`): by what they do, their site, their path and the fields their
+/// answer holds. No words lists them all.
 pub fn search(query: &str) -> Vec<Route> {
-    let q = words(query);
-    let mut scored: Vec<(usize, Route)> = store::load_routes()
-        .into_iter()
-        .map(|r| {
-            let hay = format!("{} {} {}", r.what, r.site, r.path).to_lowercase();
-            (q.iter().filter(|w| hay.contains(w.as_str())).count(), r)
-        })
-        .filter(|(n, _)| q.is_empty() || *n > 0)
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    scored.into_iter().map(|(_, r)| r).collect()
+    rank::ranked(query, store::load_routes(), doc_of)
+}
+
+/// What a route is found by: what it does, its site and its path, and the names of the fields its recorded answer holds.
+pub fn doc_of(r: &Route) -> rank::Doc {
+    fn keys(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => m.iter().for_each(|(k, v)| {
+                out.push(k.clone());
+                keys(v, out)
+            }),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| keys(v, out)),
+            _ => {}
+        }
+    }
+    let mut fields = Vec::new();
+    if let Some(shape) = r.graph.steps.last().and_then(|s| s.response_shape.as_ref()) {
+        keys(shape, &mut fields);
+    }
+    rank::Doc::new(&format!("{} {} {}", r.what, r.site, r.path), fields)
 }
 
 #[cfg(test)]
