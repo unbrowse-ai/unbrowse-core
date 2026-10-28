@@ -74,8 +74,11 @@ pub struct Config {
     pub listing_sources: usize,
     pub provider_ttl: Duration,
     pub provider_refresh: Duration,
-    /// How long an admission verdict stands before the registry is read again.
+    /// How long an admission stands before the registry is read again.
     pub admission_ttl: Duration,
+    /// How long a refusal stands. Shorter: a peer refused because its identity hadn't yet said where it is should
+    /// count as soon as it has.
+    pub refusal_ttl: Duration,
     /// Where the routing table is saved, so a restart starts from it.
     pub saved: Option<PathBuf>,
 }
@@ -96,6 +99,7 @@ impl Config {
             provider_ttl: 2 * day,
             provider_refresh: day,
             admission_ttl: day,
+            refusal_ttl: Duration::from_secs(600),
             saved: None,
         }
     }
@@ -356,6 +360,7 @@ struct State {
     claim: Claim,
     rules: Rules,
     admission_ttl: Duration,
+    refusal_ttl: Duration,
     announce_listen: bool,
     kad_proto: StreamProtocol,
     saved: Option<PathBuf>,
@@ -380,6 +385,7 @@ impl State {
             claim: cfg.claim.clone(),
             rules: cfg.rules,
             admission_ttl: cfg.admission_ttl,
+            refusal_ttl: cfg.refusal_ttl,
             announce_listen: cfg.announce_listen,
             kad_proto,
             saved: cfg.saved.clone(),
@@ -403,7 +409,7 @@ impl State {
             }
         }
         match self.refused.get(peer) {
-            Some(at) if at.elapsed() < self.admission_ttl => Some(Standing::Refused),
+            Some(at) if at.elapsed() < self.refusal_ttl => Some(Standing::Refused),
             _ => None,
         }
     }
