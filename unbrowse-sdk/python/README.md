@@ -206,3 +206,7 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 ```bash
 python3 -m unittest discover -s tests   # against a fake node that answers in the API's shapes
 ```
+
+## Licence
+
+[Apache-2.0](../../LICENSE).

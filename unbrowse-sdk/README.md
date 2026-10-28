@@ -32,3 +32,7 @@ For the hosted API at unbrowse.ai, use [`@unbrowse/sdk`](https://www.npmjs.com/p
 
 When the node's agent API changes, change both clients and both fake nodes in their tests together. The fakes
 answer in the API's own shapes, so a test that still passes against a stale fake proves nothing.
+
+## Licence
+
+[Apache-2.0](../LICENSE).

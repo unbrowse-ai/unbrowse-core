@@ -45,3 +45,7 @@ forge script script/Deploy.s.sol --rpc-url arc_testnet --broadcast   # needs PRI
 - Escrow solvency is checked globally (`escrowPaidTotal <= escrowAccrued`), not per root.
 - Phase 2: verifier stake, random panels, and the 20% finder share on clawbacks.
 - Testing against Arc's Foundry fork and Arc's EVM differences. The build targets `cancun`.
+
+## Licence
+
+[Apache-2.0](../LICENSE). `lib/` vendors forge-std (MIT or Apache-2.0) and OpenZeppelin Contracts (MIT), each with its own licence file.

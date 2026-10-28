@@ -51,7 +51,7 @@ fn main() {
 
     let mut client = RouteClient::new(g)
         .with_session_store("/tmp/unbrowse-jar")
-        .with_browser("~/unbrowse/unbrowse-browser/cli/target/debug/agent-browser")
+        .with_browser(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../unbrowse-browser/cli/target/debug/agent-browser"))
         // If the site has drifted since the captures, the browser walks the root
         // again, the chain is recomputed from that sighting, and the call retries.
         .with_root(
