@@ -319,6 +319,24 @@ fn carries(e: &Exchange, typed: &[String]) -> bool {
     typed.iter().any(|t| carries_text(e.url.as_str(), t) || carries_text(body, t))
 }
 
+/// A third-party, empty-answer POST at its root reports an event rather than
+/// supplying data for the page. This also catches opaque text bodies that the
+/// JSON telemetry detector cannot parse.
+fn empty_third_party_event(e: &Exchange, site: &str) -> bool {
+    e.method == "POST"
+        && e.url.path() == "/"
+        && !unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), site)
+        && e.response_mime.starts_with("text/plain")
+        && e.response_body.as_deref().is_none_or(|b| b.trim().is_empty())
+}
+
+fn reports_an_event(e: &Exchange, site: &str) -> bool {
+    let request: Option<serde_json::Value> =
+        e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok());
+    empty_third_party_event(e, site)
+        || unbrowse_learn::verify::telemetry_endpoint(&e.url, request.as_ref(), None)
+}
+
 /// The page's own data: the site's page itself, and every call that answered with data, wherever its backend lives
 /// (many sites keep their API on another domain: hn.algolia.com searches through algolia.net). Never an asset or an
 /// empty answer; the walk's door is left out before this.
@@ -334,16 +352,14 @@ fn is_candidate(e: &Exchange, site: &str) -> bool {
     let html = e.resource_type.as_deref() == Some("Document") || e.response_mime.contains("html");
     let document = html && unbrowse_learn::identity::on_site(host, site);
     if !document {
+        if reports_an_event(e, site) {
+            return false;
+        }
         // A call that gates access is the puzzle the site set, and one that
         // reports the page rather than answering it is about the page, not for
         // the reader. Neither is the page's data.
         let answer = e.json_body().unwrap_or_default();
         if unbrowse_learn::verify::challenge_response(&e.url, &answer) {
-            return false;
-        }
-        let request: Option<serde_json::Value> =
-            e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok());
-        if unbrowse_learn::verify::telemetry_endpoint(&e.url, request.as_ref(), None) {
             return false;
         }
     }
@@ -455,6 +471,16 @@ fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
     Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()))
 }
 
+/// A goal explicitly asking to inspect data. A candidate labelled as a
+/// state-changing call cannot satisfy one of these goals.
+pub fn read_goal(goal: &str) -> bool {
+    let mut words = goal.split_whitespace();
+    let first = words.next().unwrap_or_default().trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+    let second = words.next().unwrap_or_default().to_ascii_lowercase();
+    (first == "check" && second != "out")
+        || matches!(first.as_str(), "read" | "list" | "search" | "find" | "show" | "view" | "look" | "get" | "fetch" | "inspect" | "browse")
+}
+
 /// Keeps candidate `index` of a walk as a route named `what`.
 #[cfg(test)]
 pub fn keep(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)]) -> Result<Route, String> {
@@ -467,6 +493,9 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     let mut trace = w.trace.clone();
     trace.inputs = walk_inputs(&w.url, extra);
     let route = route_of(&trace, index, what, &w.url)?;
+    if read_goal(what) && route.write {
+        return Err("the page's candidate changes state, so it cannot answer a read-only goal".into());
+    }
     drop(guard);
     save_learned(route, who)
 }
@@ -855,6 +884,12 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
     let ended = |m: &Marks| if let Some(end) = until { Marks::ended(&site, end).write(&site) } else { m.write(&site) };
     eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(Outcome::Nothing(w)) => format!("nothing: {w}"), Err(e) => format!("err: {e}") });
     let learned = match outcome {
+        Ok(Outcome::Route { route, .. }) if goal.as_deref().is_some_and(read_goal) && route.write => {
+            if until.is_some() {
+                ended(&marks);
+            }
+            None
+        }
         // A page only read is kept when what answered it is plain: the call that carries the page's own inputs, or
         // the one the agent's stated goal for the page picks.
         Ok(Outcome::Route { route, by, at, carries_page, notes, secrets }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
@@ -1326,7 +1361,7 @@ fn learn_from_session(
         let value = a.value.clone().unwrap_or_default();
         let call = (0..trace.exchanges.len()).find(|&i| {
             let (e, t) = (&trace.exchanges[i], session.time_of(i));
-            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e)
+            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site)
         });
         let frame = session.sockets.iter().position(|f| {
             f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
@@ -1632,6 +1667,71 @@ mod tests {
         assert_eq!(picked("https://news.example/", "list front page stories with title and link", vec![front]).as_deref(), Ok("GET /"));
         let signup = walked("GET", "https://shop.example/", "<html><body><p>Sign up for the newsletter: send us your email.</p></body></html>", true);
         assert!(picked("https://shop.example/", "sign up for the newsletter", vec![signup]).is_err());
+    }
+
+    #[test]
+    fn read_goals_do_not_authorize_background_writes() {
+        assert!(read_goal("list WordPress admin posts"));
+        assert!(read_goal("check guest access"));
+        assert!(!read_goal("send a message"));
+        assert!(!read_goal("check out"));
+    }
+
+    #[test]
+    fn empty_third_party_event_is_not_a_typed_route() {
+        let mut e = Exchange {
+            method: "POST".into(),
+            url: "https://event.example.net/".parse().unwrap(),
+            request_headers: vec![],
+            request_body: Some("opaque event containing typed word".into()),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(String::new()),
+            response_mime: "text/plain".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(false),
+        };
+        assert!(empty_third_party_event(&e, "shop.example"));
+        assert!(reports_an_event(&e, "shop.example"));
+        assert!(!is_candidate(&e, "shop.example"));
+        e.url = "https://api.example.net/collect".parse().unwrap();
+        e.response_body = Some(r#"{"accepted":true,"detail":"a response that is long enough to pass the candidate size check"}"#.into());
+        assert!(reports_an_event(&e, "shop.example"));
+        assert!(!is_candidate(&e, "shop.example"));
+        e.url = "https://api.example.net/search".parse().unwrap();
+        assert!(!empty_third_party_event(&e, "shop.example"));
+    }
+
+    #[test]
+    fn auto_learning_keeps_search_instead_of_later_empty_event() {
+        let action = |t: f64, kind: &str, value: &str| serde_json::json!({
+            "type": "action", "t": t, "action": kind, "selector": "@search",
+            "field": "Search", "value": value, "secret": false
+        }).to_string();
+        let exchange = |t: f64, method: &str, url: &str, post: Option<&str>, mime: &str, body: &str| {
+            let mut request = serde_json::json!({"method": method, "url": url, "headers": []});
+            if let Some(text) = post {
+                request["postData"] = serde_json::json!({"mimeType":"text/plain","text":text});
+            }
+            serde_json::json!({
+                "type":"exchange", "t":t, "resourceType":"XHR",
+                "entry":{"request":request, "response":{"status":200,"headers":[],"content":{"mimeType":mime,"text":body}}}
+            }).to_string()
+        };
+        let log = [
+            action(1.0, "navigate", "https://www.shop.example/"),
+            action(2.0, "fill", "serendipity"),
+            exchange(2.5, "GET", "https://www.shop.example/search?q=serendipity", None,
+                     "application/json", r#"{"results":[{"title":"serendipity definition"}]}"#),
+            exchange(3.0, "POST", "https://event.example.net/", Some("serendipity event data"),
+                     "text/plain", ""),
+        ].join("\n");
+        let session = browsed_session(&log).unwrap();
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", Some("search dictionary"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("expected route") };
+        assert_eq!(by, "what was typed");
+        assert_eq!(route.method, "GET");
+        assert_eq!(route.site, "www.shop.example");
+        assert!(route.inputs.iter().any(|i| i.default.as_deref() == Some("serendipity")));
     }
 
     /// A page's biggest answer isn't an answer to every goal: the call answers one when it sends what the url asked

@@ -343,7 +343,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     let page = cli(&site)?.args(["get", "url"]).output().map_err(|e| format!("the node's browser didn't answer: {e}"))?;
     let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
     let host = url::Url::parse(&page).ok().and_then(|u| u.host_str().map(String::from)).ok_or("open the login page first")?;
-    if !r.fits(&host) {
+    if !r.fits(&page) {
         return Err(format!("{} is the login for {}, and this page is on {host}: the node fills a login only into its own site", r.name(), r.site));
     }
     let password = crate::vault::secret_for(crate::DEV, keys, &r)?;
