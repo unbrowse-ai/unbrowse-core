@@ -120,5 +120,5 @@ fn toggle(a: *App, c: *ui.Context, t: []const u8, hint: []const u8, on: bool, ke
     look.small(c, hint);
     w.end();
     var v = on;
-    if (ui.toggle(c, "", &v)) a.saveSetting(key, .{ .bool = v });
+    if (look.toggle(c, &v)) a.saveSetting(key, .{ .bool = v });
 }

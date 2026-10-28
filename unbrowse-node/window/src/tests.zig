@@ -420,3 +420,23 @@ test "Live fits a narrow window" {
     try std.testing.expect(t.hasText("The walk"));
     snap(&t, "live-narrow");
 }
+
+test "every screen renders" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    // An agent with a key that has called a route: Uni stands in the city, a chalk arc to the door it used.
+    a.store.put(.agents_list, "[{\"index\":1,\"name\":\"Claude Code\",\"address\":\"0xa1c7\",\"cap_unb\":10,\"expires\":4102444800,\"approval_usd\":5,\"created\":1,\"revoked\":false}]");
+    a.store.put(.activity, "[{\"at\":1,\"who\":\"Claude Code\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"kind\":\"call\",\"result\":\"passed\",\"ms\":420}]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    for (std.enums.values(@import("app.zig").Screen)) |s| {
+        a.go(s);
+        t.settle(1);
+        var buf: [64]u8 = undefined;
+        snap(&t, std.fmt.bufPrint(&buf, "screen-{s}", .{@tagName(s)}) catch unreachable);
+    }
+}
