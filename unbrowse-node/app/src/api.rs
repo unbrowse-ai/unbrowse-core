@@ -95,6 +95,14 @@ async fn do_search(node: &Node, query: &str) -> Value {
     if !node.unlocked() {
         return json!({ "routes": local });
     }
+    // A query that names a site goes to that site's providers in the peer network.
+    if let Some((remote, checked)) = crate::peers::find(node, query).await {
+        if !remote.is_empty() {
+            let all: Vec<Value> = remote.iter().map(network_route_json).collect();
+            return json!({ "routes": all, "checked": checked });
+        }
+    }
+    // Otherwise every listed entry, matched on its words: the work an index node does for a query naming no site.
     match network::search_network(&node.chain, node.keys.as_ref(), query).await {
         Ok(remote) if !remote.is_empty() => {
             let all: Vec<Value> = remote.iter().map(network_route_json).collect();
@@ -641,7 +649,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "unbrowse_search",
-            "description": "Find routes this node already knows, or discover routes on the network from other nodes (marked remote: true, cost UNB to call). Search by what you want to do or the site's name. Empty query lists all local routes.",
+            "description": "Find routes this node already knows, or discover routes on the network from other nodes (marked remote: true, cost UNB to call). Search by what you want to do and name the site (example.com): other nodes' routes are found by site, and checked: true means more than one owner answered. Empty query lists all local routes.",
             "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
         },
         {
