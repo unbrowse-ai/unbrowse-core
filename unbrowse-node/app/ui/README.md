@@ -12,7 +12,11 @@ It runs two ways, from the same build.
 bun run build                                   # app/ui/dist, which the app reads at start
 cd ../../window && zig build run -- --web       # or: zig-out/bin/unbrowse-window --web
 zig build run -- --web=http://localhost:1420    # from the dev server instead, with reloads (bun run dev first)
+zig build app && open zig-out/Unbrowse.app --args --web   # the app with its icon, for the Dock and Finder
 ```
+
+The icons (the app's, and this page's favicon set in `public/`) are drawn from the U-magnet by
+`app/icons/make.sh`; run it again if the mark changes.
 
 **In a browser:**
 
