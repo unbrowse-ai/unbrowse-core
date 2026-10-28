@@ -451,9 +451,16 @@ async fn do_remote_call(node: &Arc<Node>, a: &Agent, entry_id: &str, inputs: Has
 
     let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    // Log receipt on the calling side.
+    // The line paying for the call names the serving node's entry and the node as its holder. A passed line goes to
+    // that node under the agent's running voucher, so it can claim it; the agent's own claims also carry it.
     let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
-    let _ = chain::add_receipt(a.index, epoch, &format!("remote:{entry_id}"), ev.fee, ok, spent, cap);
+    let line = chain::add_remote_receipt(a.index, epoch, id, contributor, ev.fee, ok, spent, cap).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    let mut note = None;
+    if ok {
+        if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, epoch, line.index, &contributor_hex).await {
+            note = Some(format!("The receipt didn't reach the serving node ({e}); this node's next claim pays it."));
+        }
+    }
 
     store::log_activity(&store::Activity {
         at: store::now(),
@@ -465,7 +472,7 @@ async fn do_remote_call(node: &Arc<Node>, a: &Agent, entry_id: &str, inputs: Has
         ms: result.get("ms").and_then(|v| v.as_u64()),
         unb: Some(ev.fee),
         tx: None,
-        note: None,
+        note,
     });
     let _ = node.events.emit("activity", ());
 
@@ -522,10 +529,7 @@ async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Pa
         Err((s, m)) => return refuse(s, &m),
     };
 
-    // Log the receipt on the serving side.
-    let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
-    let _ = chain::add_receipt(0, epoch, &route.id, entry.fee, r.ok, 0.0, f64::MAX);
-
+    // The caller pays: a passed call comes back as a line under its agent's running voucher (`serve_remote_receipt`).
     store::log_activity(&store::Activity {
         at: store::now(),
         who: format!("remote:{:#x}", body.voucher.payer),
@@ -541,6 +545,14 @@ async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Pa
     let _ = node.events.emit("activity", ());
 
     (StatusCode::OK, Json(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "possible_commit": r.possible_commit, "retry": r.retry })))
+}
+
+/// A line a caller's agent signed for a call this node served: checked, then kept for the node's next claim.
+async fn serve_remote_receipt(State(node): State<Arc<Node>>, Json(paid): Json<chain::PaidLine>) -> Reply {
+    match network::accept_receipt(&node.chain, node.keys.as_ref(), &paid).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
+    }
 }
 
 // ---- HTTP ----
@@ -850,6 +862,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/browse", post(browse_page))
         .route("/v1/routes/{id}/call", post(call))
         .route("/v1/remote/call/{id}", post(serve_remote_call))
+        .route("/v1/remote/receipt", post(serve_remote_receipt))
         .route("/v1/logins", get(logins))
         .route("/mcp", post(mcp))
         .with_state(node)

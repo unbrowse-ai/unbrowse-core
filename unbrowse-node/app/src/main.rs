@@ -461,7 +461,8 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
     Ok(out)
 }
 
-/// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch).
+/// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
+/// nodes' agents sent for calls this node served.
 async fn claim_all(node: &Node) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     let mut n = 0;
@@ -471,6 +472,9 @@ async fn claim_all(node: &Node) -> Result<u32, String> {
                 n += 1;
             }
         }
+    }
+    if chain::claim_owed(&node.chain, node.key()?).await?.is_some() {
+        n += 1;
     }
     if n > 0 {
         let _ = node.events.emit("activity", ());
