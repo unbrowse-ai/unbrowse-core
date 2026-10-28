@@ -33,6 +33,27 @@ Each part builds and tests on its own. CI runs the same commands ([.github/workf
 - Never commit a capture, HAR, jar or `.env`: walks carry live cookies and tokens. `.gitignore` keeps them out; check
   fixtures by hand.
 
+## Releases
+
+Every commit on `main` that CI passes is released by [release.yml](.github/workflows/release.yml): a `vX.Y.Z` tag
+and a GitHub Release with the macOS app (the window with the node, `unb` and the browser inside it), the same programs
+as a tarball, both SDK packages, and notes made from the pull requests since the last release.
+
+The version is semantic. Each commit since the last release asks for a bump with a `Release:` trailer beside its
+`Co-Authored-By:` lines, and the release takes the biggest; a commit without one asks for a patch:
+
+| Trailer | When | 1.4.2 becomes |
+|---|---|---|
+| `Release: major` | A change that breaks the agent API, the SDKs or what the node keeps on disk | 2.0.0 |
+| `Release: minor` | Something new that nothing existing has to change for | 1.5.0 |
+| `Release: patch` | A fix (the default) | 1.4.3 |
+| `Release: none` | Docs, tests or CI alone; when every commit says so, nothing is released | |
+
+To release by hand, run the Release workflow from the Actions tab and pick the bump. The rule lives in
+[next-version.sh](.github/scripts/next-version.sh); `sh .github/scripts/next-version.sh` prints what `main` would
+release now. The tag is the only place the version changes: the build stamps it into the node, `Unbrowse.app` and
+both SDK packages, and the manifests in the tree stay at `0.1.0`.
+
 ## Licence
 
 Contributions are licensed under [Apache-2.0](LICENSE), as section 5 of the licence says, with no separate agreement.

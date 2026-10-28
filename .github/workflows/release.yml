@@ -1,0 +1,203 @@
+# A release for every commit on main that CI passes: the next semantic version (.github/scripts/next-version.sh reads
+# it from the commits' `Release:` trailers), the macOS app and programs, and the two SDK packages, under a vX.Y.Z tag.
+# Run it by hand to force a major, minor or patch release of main's head. A pull request that changes the release
+# builds and packs everything without publishing.
+name: Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to raise (auto reads the commits' Release trailers)
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
+      - unbrowse-node/window/build.zig
+
+# One release at a time, each reading the tags the last one made; a pull request's dry run apart from them.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('release-{0}', github.ref) || 'release' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Version
+    # A CI run on main that passed (not one for a pull request from a branch named main), a run by hand on main, or
+    # a pull request's dry run.
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' ||
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      sha: ${{ steps.next.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - id: next
+        env:
+          BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          # A commit a later release already holds (CI on main finishing out of order) has nothing left to release.
+          if git tag --contains HEAD --list 'v*' | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "HEAD is already in a release"
+          else
+            version=$(sh .github/scripts/next-version.sh "$BUMP")
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "${version:+Releasing v$version}${version:-Nothing to release: every commit since the last release says Release: none}"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: macOS app and programs
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: blacksmith-6vcpu-macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v6
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          workspaces: |
+            unbrowse-node -> target
+            unbrowse-browser/cli -> target
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      # The node reports its version from the workspace's; the tag is the only place it changes.
+      - name: Build the node and unb
+        working-directory: unbrowse-node
+        run: |
+          sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          grep -qx "version = \"$VERSION\"" Cargo.toml
+          cargo build --release --bin unbrowse-node --bin unb
+      - name: Build the browser
+        working-directory: unbrowse-browser/cli
+        run: cargo build --release --locked
+      - name: Build the web window
+        working-directory: unbrowse-node/app/ui
+        run: bun install --frozen-lockfile && bun run build
+      - name: Build Unbrowse.app
+        working-directory: unbrowse-node/window
+        run: zig build app -Doptimize=ReleaseSafe -Dversion="$VERSION"
+      - name: Pack
+        run: sh .github/scripts/package-macos.sh "$VERSION" dist
+      - name: Check the packed programs run
+        run: |
+          tar -xzf dist/unbrowse-*.tar.gz -C "$RUNNER_TEMP"
+          UNBROWSE_AGENT_TOKEN=check "$RUNNER_TEMP"/unbrowse-*/unb 2>&1 | grep -q '^usage: unb'
+          "$RUNNER_TEMP"/unbrowse-*/agent-browser --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
+  sdks:
+    name: SDK packages
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: unbrowse-sdk/typescript/package-lock.json
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Pack @unbrowse/node
+        working-directory: unbrowse-sdk/typescript
+        run: |
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npm ci
+          npm run build
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          npm pack --pack-destination "$GITHUB_WORKSPACE/dist"
+      - name: Build unbrowse-node (Python)
+        working-directory: unbrowse-sdk/python
+        run: |
+          sed -i "s/^version = \".*\"/version = \"$VERSION\"/" pyproject.toml
+          grep -qx "version = \"$VERSION\"" pyproject.toml
+          python -m pip install --quiet build
+          python -m build --outdir "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdks
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [version, macos, sdks]
+    if: github.event_name != 'pull_request'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SHA: ${{ needs.version.outputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Tag and publish
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          **macOS (Apple silicon):** \`Unbrowse-$VERSION-macos-arm64.zip\` is the app: the window with the node, \`unb\` and
+          the browser inside it. \`unbrowse-$VERSION-macos-arm64.tar.gz\` is the same three programs without the window.
+          They are signed ad hoc, not notarized, so clear the download's quarantine before the first launch:
+          \`xattr -dr com.apple.quarantine Unbrowse.app\`. The node needs Chrome and Foundry's Anvil (\`foundryup\`).
+
+          **SDKs:** \`@unbrowse/node\` (\`npm install unbrowse-node-$VERSION.tgz\`) and \`unbrowse-node\` for Python
+          (\`pip install unbrowse_node-$VERSION-py3-none-any.whl\`).
+
+          EOF
+          gh release create "v$VERSION" * \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SHA" \
+            --title "v$VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --generate-notes \
+            --latest
