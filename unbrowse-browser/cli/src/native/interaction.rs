@@ -126,6 +126,10 @@ pub async fn hover(
     Ok((x + offset.0, y + offset.1))
 }
 
+/// Fills `value` into the element. With `on_site`, only if the element's own document, the frame it sits in and
+/// not the page around it, is on that site (the site itself or a host under it): a value meant for one site never
+/// goes into another site's frame embedded in its page.
+#[allow(clippy::too_many_arguments)]
 pub async fn fill(
     client: &CdpClient,
     session_id: &str,
@@ -133,6 +137,7 @@ pub async fn fill(
     selector_or_ref: &str,
     value: &str,
     iframe_sessions: &HashMap<String, String>,
+    on_site: Option<&str>,
 ) -> Result<(), String> {
     let (object_id, effective_session_id) = resolve_element_object_id(
         client,
@@ -142,6 +147,30 @@ pub async fn fill(
         iframe_sessions,
     )
     .await?;
+
+    if let Some(site) = on_site {
+        // The document's origin, not its address: a blank or srcdoc frame takes its creator's origin, and a sandboxed
+        // frame has none ("null"), which is on no site.
+        let origin: Value = client
+            .send_command_typed(
+                "Runtime.callFunctionOn",
+                &CallFunctionOnParams {
+                    function_declaration: "function() { const d = this.ownerDocument || document; return d.defaultView ? d.defaultView.origin : d.location.origin; }".to_string(),
+                    object_id: Some(object_id.clone()),
+                    arguments: None,
+                    return_by_value: Some(true),
+                    await_promise: Some(false),
+                },
+                Some(&effective_session_id),
+            )
+            .await?;
+        let origin = origin["result"]["value"].as_str().unwrap_or_default();
+        if !origin_on_site(origin, site) {
+            return Err(format!(
+                "the field is in a document from {origin}, not on {site}: nothing was filled"
+            ));
+        }
+    }
 
     // Focus the element
     client
@@ -1386,5 +1415,31 @@ mod tests {
         assert_eq!(key_text("ArrowUp"), None);
         assert_eq!(key_text("Backspace"), None);
         assert_eq!(key_text("Delete"), None);
+    }
+}
+
+/// Whether a serialized origin (`https://login.example.com`) is on `site`: the site's own host or a host under it.
+/// An opaque origin (`null`) is on no site.
+pub fn origin_on_site(origin: &str, site: &str) -> bool {
+    let site = site.trim().trim_matches('.').to_ascii_lowercase();
+    let Some(host) = url::Url::parse(origin).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else {
+        return false;
+    };
+    !site.is_empty() && (host == site || host.ends_with(&format!(".{site}")))
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::origin_on_site;
+
+    #[test]
+    fn a_field_is_on_its_site_only_from_that_site_or_under_it() {
+        assert!(origin_on_site("https://github.com", "github.com"));
+        assert!(origin_on_site("https://login.github.com:8443", "github.com"));
+        assert!(!origin_on_site("https://github.com.evil.example", "github.com"));
+        assert!(!origin_on_site("https://notgithub.com", "github.com"));
+        assert!(!origin_on_site("null", "github.com"), "a sandboxed frame is on no site");
+        assert!(!origin_on_site("", "github.com"));
+        assert!(!origin_on_site("https://github.com", ""));
     }
 }

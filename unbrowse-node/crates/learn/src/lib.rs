@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod decision;
+pub mod egress;
 pub mod graph;
 pub mod http;
 pub mod identity;
@@ -22,6 +23,7 @@ pub mod site;
 pub mod snapshot;
 pub mod solver;
 pub mod slots;
+pub mod tls;
 pub mod trace;
 pub mod verify;
 pub mod walk;

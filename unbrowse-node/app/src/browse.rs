@@ -58,19 +58,30 @@ fn no_script_near_a_login(site: &str, args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) != Some("eval") {
         return Ok(());
     }
-    let pages: Vec<String> = FILLED.lock().unwrap().iter().filter(|(s, ..)| s == site).map(|(.., page)| page.clone()).collect();
-    if pages.is_empty() {
+    if !FILLED.lock().unwrap().iter().any(|(s, ..)| s == site) {
         return Ok(());
     }
     let ask = |what: &[&str]| cli(site).ok()?.args(what).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     let now = ask(&["get", "url"]).unwrap_or_default();
-    if !now.is_empty() && !pages.contains(&now) {
-        return Ok(());
+    if holds_a_secret(site, &now, || ask(&["get", "count", "input[type=password]"])) {
+        return Err("the node filled a vault login into this page, so it runs no script here while it may still hold it: a script could read it. Submit the form or open another page first".into());
     }
-    if !now.is_empty() && ask(&["get", "count", "input[type=password]"]).as_deref() == Some("0") {
-        return Ok(());
+    Ok(())
+}
+
+/// Whether the page at `now` in `site`'s browser may still hold a secret the node typed. `password_fields` counts the
+/// page's password fields, asked only when it can decide: a password field that has gone took its password with it,
+/// but a one-time code sits in an ordinary field no count can tell from any other, so a page the node typed a code
+/// into holds it for as long as the agent is on it.
+fn holds_a_secret(site: &str, now: &str, password_fields: impl FnOnce() -> Option<String>) -> bool {
+    let filled = FILLED.lock().unwrap();
+    let here: Vec<&String> = filled.iter().filter(|(s, ..)| s == site).filter(|(.., page)| now.is_empty() || page == now).map(|(_, _, name, _)| name).collect();
+    if here.is_empty() {
+        return false;
     }
-    Err("the node filled a vault login into this page, so it runs no script here while it holds a password field: a script could read the password. Submit the form or open another page first".into())
+    let code = here.iter().any(|name| name.starts_with("vault:code:"));
+    drop(filled);
+    now.is_empty() || code || password_fields().as_deref() != Some("0")
 }
 
 /// What the agent read on `site`, with when.
@@ -317,8 +328,9 @@ pub fn vault_fill(args: &[String]) -> Option<crate::vault::Ref> {
     (args.len() == 3 && args[0] == "fill").then(|| crate::vault::Ref::parse(&args[2])).flatten()
 }
 
-/// Fills a login from the vault into `target`, for `who`. The node types the password itself, and only into a page
-/// on the login's own site: a page elsewhere (a lookalike, a frame, a redirect) gets nothing. The password goes to
+/// Fills a login from the vault into `target`, for `who`. The node types the password itself, and only into a field
+/// whose page and own frame are on the login's site: a page elsewhere (a lookalike, a redirect) or another site's
+/// frame inside the right page gets nothing. The password goes to
 /// the browser over its own socket, never on a command line, and the walk record says the login's name instead.
 pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
     let settings = store::load_settings();
@@ -334,8 +346,11 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     if !r.fits(&host) {
         return Err(format!("{} is the login for {}, and this page is on {host}: the node fills a login only into its own site", r.name(), r.site));
     }
-    let password = crate::vault::password_for(crate::DEV, keys, &r)?;
-    let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name() }));
+    let password = crate::vault::secret_for(crate::DEV, keys, &r)?;
+    // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
+    // another site inside a page of the right one gets nothing.
+    let on = unbrowse_learn::identity::site_of(&r.site);
+    let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on }));
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -486,6 +501,22 @@ mod tests {
 
     /// What the browser says back never shows a password the node filled from the vault: a field's value or a
     /// script's answer says the login's name.
+    /// A page the node typed a one-time code into runs no script while the agent is on it: the code's field is an
+    /// ordinary one, so no field count can say the code has gone.
+    #[test]
+    fn no_script_runs_where_a_code_was_typed() {
+        let page = "https://d.example/two-step";
+        FILLED.lock().unwrap().push(("d.example".into(), "492039".into(), "vault:code:d.example:me".into(), page.into()));
+        assert!(holds_a_secret("d.example", page, || Some("0".into())), "no password field, and still the code");
+        assert!(!holds_a_secret("d.example", "https://d.example/home", || Some("0".into())), "another address: the code went with the page");
+        assert!(no_script_near_a_login("d.example", &args(&["click", "@e1"])).is_ok(), "only scripts");
+        assert_eq!(unsaid("d.example", "code: 492039".into()), "code: vault:code:d.example:me");
+        // A password's page lets scripts back once its password field has gone.
+        FILLED.lock().unwrap().push(("e.example".into(), "Zq9-pass".into(), "vault:e.example:me".into(), "https://e.example/login".into()));
+        assert!(holds_a_secret("e.example", "https://e.example/login", || Some("1".into())));
+        assert!(!holds_a_secret("e.example", "https://e.example/login", || Some("0".into())));
+    }
+
     #[test]
     fn a_filled_password_never_comes_back() {
         FILLED.lock().unwrap().push(("b.example".into(), "Zq9-long-pass".into(), "vault:b.example:me".into(), "https://b.example/login".into()));

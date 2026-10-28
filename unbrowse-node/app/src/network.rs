@@ -227,7 +227,7 @@ pub async fn call_remote(
 
     let body = serde_json::json!({ "inputs": inputs, "voucher": voucher });
 
-    let client = reqwest::Client::new();
+    let client = unbrowse_learn::tls::client().build().map_err(|e| e.to_string())?;
     let resp = client
         .post(format!("{endpoint}/v1/remote/call/{entry_id_hex}"))
         .json(&body)

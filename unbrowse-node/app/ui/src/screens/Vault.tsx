@@ -19,6 +19,7 @@ export function Vault() {
   const [importing, setImporting] = useState(false);
   const [shown, setShown] = useState<{ key: string; value: string } | null>(null);
   const [removing, setRemoving] = useState<Login | null>(null);
+  const [coding, setCoding] = useState<Login | null>(null);
 
   async function reveal(l: Login) {
     const key = `${l.site}|${l.account}`;
@@ -62,12 +63,16 @@ export function Vault() {
                 <TableRow key={key}>
                   <TableCell className="type-label text-text-1">{l.site}</TableCell>
                   <TableCell className="type-label text-text-2">{l.account}</TableCell>
-                  <TableCell className="type-label text-text-2">{l.kind === "derived" ? `Derived, version ${l.counter + 1}` : "Stored in Keychain"}</TableCell>
+                  <TableCell className="type-label text-text-2">
+                    {l.kind === "derived" ? `Derived, version ${l.counter + 1}` : "Stored in Keychain"}
+                    {l.code && <span className="block type-body-sm text-text-3">With its two-step code key</span>}
+                  </TableCell>
                   <TableCell>{shown?.key === key ? <code className="type-code-sm text-text-1 select-all">{shown.value}</code> : <span className="type-label text-text-3">Hidden</span>}</TableCell>
                   <TableCell className="text-end">
                     <div className="flex justify-end gap-1.5">
                       <Button size="xs" variant="secondary" onClick={() => reveal(l)}>{shown?.key === key ? "Hide" : "Show"}</Button>
                       {l.kind === "derived" && <Button size="xs" variant="ghost" onClick={async () => { await act.run("rotate", "vault_rotate", { site: l.site, account: l.account }); setShown(null); logins.reload(); }}>Rotate</Button>}
+                      <Button size="xs" variant="ghost" onClick={() => setCoding(l)}>{l.code ? "Replace code key" : "Add code key"}</Button>
                       <Button size="xs" variant="ghost" onClick={() => setRemoving(l)}>Remove</Button>
                     </div>
                   </TableCell>
@@ -108,6 +113,7 @@ export function Vault() {
 
       {adding && <AddLogin onClose={() => { setAdding(false); logins.reload(); }} />}
       {importing && <ImportLogins onClose={() => { setImporting(false); logins.reload(); }} />}
+      {coding && <CodeKey login={coding} onClose={() => { setCoding(null); logins.reload(); }} />}
       <Dialog
         open={leaving != null}
         onOpenChange={(o) => !o && setLeaving(null)}
@@ -185,6 +191,42 @@ function AddLogin({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** A login's one-time code key, from the page where the site turned on two-step sign-in. */
+function CodeKey({ login, onClose }: { login: Login; onClose: () => void }) {
+  const [key, setKey] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function keep() {
+    setBusy(true);
+    setError(null);
+    try {
+      await call("vault_code", { site: login.site, account: login.account, key });
+      onClose();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title={`Two-step code for ${login.account} on ${login.site}`}
+      description="Paste the key the site showed when you turned on two-step sign-in: the otpauth:// address behind its QR code, or the secret it let you copy. It goes into your Keychain. When the site asks for a code, the node makes it and types it; agents never see the key or a code."
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button pending={busy} onClick={keep} disabled={!key.trim()}>{login.code ? "Replace code key" : "Keep code key"}</Button>
+        </>
+      }
+    >
+      <Field label="Code key" type="password" autoComplete="off" placeholder="otpauth://totp/… or JBSW Y3DP EHPK 3PXP" value={key} onChange={(e) => setKey(e.target.value)} />
+      {error && <p className="type-body text-fail-text">{error}</p>}
+    </Dialog>
+  );
+}
+
 /** Where each exporter keeps its export. Any CSV with the site's address, the username and the password works. */
 const SOURCES: [string, string][] = [
   ["Chrome, Edge, Brave, Arc", "Settings, then Passwords (or Password Manager), then Export passwords"],
@@ -246,6 +288,7 @@ function ImportLogins({ onClose }: { onClose: () => void }) {
         <div className="flex flex-col gap-2">
           <p className="type-body text-text-1">
             Imported {count(done.added)} {done.added === 1 ? "login" : "logins"} from {name}.
+            {(done.codes ?? 0) > 0 && ` ${count(done.codes!)} came with a two-step code key.`}
             {done.known > 0 && ` ${count(done.known)} already in the vault kept the vault's password.`}
           </p>
           {left > 0 && (

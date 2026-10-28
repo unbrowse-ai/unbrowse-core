@@ -17,6 +17,7 @@ import type {
   Session,
   Settings,
   Site,
+  Restored,
   VaultImport,
   VaultLogin,
   Wallet,
@@ -302,6 +303,26 @@ export class UnbrowseOwner {
    */
   vaultImport(csv: string): Promise<VaultImport> {
     return this.command("vault_import", { csv });
+  }
+
+  /**
+   * Keep a login's one-time code key: the `otpauth://` address or the secret the site showed when two-step sign-in
+   * was turned on. Agents then fill `vault:code:<site>:<account>` and the node types the code; no one reads it.
+   */
+  vaultCode(site: string, account: string, key: string): Promise<VaultLogin> {
+    return this.command("vault_code", { site, account, key });
+  }
+
+  // ---- the recovery phrase ----
+
+  /** The root key as 24 words, to write down and keep off this machine. Everything the node has is made from it. */
+  walletPhrase(): Promise<string> {
+    return this.command("wallet_phrase");
+  }
+
+  /** Bring back the root key its 24 words write out. The key it replaces is kept in the Keychain, never dropped. */
+  walletRestore(words: string): Promise<Restored> {
+    return this.command("wallet_restore", { words });
   }
 
   // ---- the chain and the wallet ----

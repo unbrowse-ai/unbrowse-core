@@ -20,6 +20,8 @@ pub fn view(a: *App, c: *ui.Context) void {
         const h = look.header(c, "Wallet", description);
         h.end();
         look.body(c, if (a.chainError()) |e| c.print("The local chain didn't start: {s}", .{e}) else "Starting the local chain…");
+        // The key doesn't wait on the chain: it can be written down or brought back with the chain down.
+        recovery(a, c);
         return;
     }
     const w = a.store.get(.wallet) orelse types.Wallet{};
@@ -138,6 +140,73 @@ pub fn view(a: *App, c: *ui.Context) void {
             it.right();
         }
     }
+    recovery(a, c);
+}
+
+/// The root key as 24 words: shown only while asked for, never kept anywhere but on screen, wiped on hide.
+fn recovery(a: *App, c: *ui.Context) void {
+    const p = look.panel(c, "Recovery phrase", "24 words, this node's root key");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    look.body(c, "These 24 words are this node's root key. Everything is made from it: your address, every agent key, every derived password. Write them down and keep them off this machine: anyone with them has all of it.");
+    look.small(c, "They bring back this node's key, here or on another Mac. Another wallet reading them makes a different address.");
+    if (a.phrase) |words| {
+        const grid = ui.div(c).row().wFull().gap(12).p(12).rounded(10).border(look.x(c).frame);
+        defer grid.end();
+        c.node(grid.index).style.selectable = true;
+        var it = std.mem.tokenizeScalar(u8, words, ' ');
+        var all: [24][]const u8 = undefined;
+        var n: usize = 0;
+        while (it.next()) |w| : (n += 1) {
+            if (n == all.len) break;
+            all[n] = w;
+        }
+        const rows = (n + 3) / 4;
+        for (0..4) |col_i| {
+            const col = ui.div(c).column().grow().gap(6);
+            defer col.end();
+            for (0..rows) |r| {
+                const i = col_i * rows + r;
+                if (i >= n) break;
+                const line = ui.div(c).row().gap(8);
+                defer line.end();
+                ui.text(c, c.print("{d}", .{i + 1}), .{ .size = 12, .color = look.x(c).text3, .mono = true });
+                ui.text(c, all[i], .{ .size = 13, .mono = true });
+            }
+        }
+    }
+    const r = ui.div(c).row().gap(8);
+    defer r.end();
+    if (a.phrase != null) {
+        if (look.secondary(c, "Hide", .{})) a.hidePhrase();
+    } else if (look.secondary(c, "Show recovery phrase", .{ .loading = a.store.isBusy("phrase") })) a.store.act(.wallet_phrase, "phrase", "wallet_phrase", "{}");
+    if (look.ghost(c, "Restore from phrase", .{})) a.open(.restore_key);
+}
+
+fn restoreKey(a: *App, c: *ui.Context) void {
+    const d = kit.dialog(c, "restorekey", &a.dialog_open, .{
+        .title = "Restore from a recovery phrase",
+        .description = "Restoring replaces this node's key. The current key is kept in your Keychain, not deleted.",
+        .ok = "",
+        .cancel = "",
+    }) orelse return;
+    {
+        const f = look.field(c, "The 24 words", .{});
+        _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .multiline = true, .max_lines = 4, .placeholder = "word word word …" });
+        f.end();
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        const words = a.field(0);
+        if (look.danger(c, "Replace this node's key", .{ .disabled = words.len == 0, .loading = a.store.isBusy("restore") }))
+            a.store.actWith(.wallet_restore, "restore", "wallet_restore", .{ .words = words });
+    }
+    _ = d.end();
 }
 
 /// The node's price: one fee for every route it lists, set by hand or moved with demand once an epoch.
@@ -320,6 +389,7 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
         .new_key => newKey(a, c),
         .revoke => revoke(a, c),
         .pricing => pricingDialog(a, c),
+        .restore_key => restoreKey(a, c),
         else => {},
     }
 }
