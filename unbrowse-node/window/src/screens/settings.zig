@@ -23,6 +23,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer sec.end();
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
         toggle(a, c, "Map while browsing", "Walks the node's browser makes can be kept as routes", s.map_while_browsing, "map_while_browsing");
+        toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
         if (!a.port_seeded) {
             a.port_field.set(c.print("{d}", .{s.api_port}));
             a.port_seeded = true;

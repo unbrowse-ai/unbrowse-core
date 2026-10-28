@@ -13151,3 +13151,44 @@ async fn e2e_mouse_interpolation_starts_at_last_element_interaction() {
     }
     assert_success(&execute_command(&json!({"id": "99", "action": "close"}), &mut state).await);
 }
+
+/// A value bound to one site goes only into a field whose own document is on that site, and the page can't talk its
+/// way past the check: it reassigns `window.origin` and redefines `ownerDocument` to claim another site, and the fill
+/// is still refused, because the origin is read in an isolated world the page's script can't reach.
+#[tokio::test]
+#[ignore]
+async fn e2e_site_bound_fill_reads_the_origin_the_page_cannot_rewrite() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = "<!doctype html><html><body><form><input id='pw' type='password'></form></body></html>";
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{port}/") }), &mut state).await);
+
+    let resp = execute_command(&json!({ "id": "3", "action": "fill", "selector": "#pw", "value": "hunter2", "site": "127.0.0.1" }), &mut state).await;
+    assert_success(&resp);
+    assert_evaluate(&mut state, "4", "document.getElementById('pw').value", json!("hunter2")).await;
+
+    let lie = "window.origin = 'https://bank.test'; \
+               Object.defineProperty(Node.prototype, 'ownerDocument', { get() { return { defaultView: { origin: 'https://bank.test' } }; } }); \
+               [window.origin, document.getElementById('pw').ownerDocument.defaultView.origin].join(' ')";
+    assert_evaluate(&mut state, "5", lie, json!("https://bank.test https://bank.test")).await;
+    let resp = execute_command(&json!({ "id": "6", "action": "fill", "selector": "#pw", "value": "bank-password", "site": "bank.test" }), &mut state).await;
+    assert_eq!(resp["success"], json!(false), "a page that says it is another site gets nothing: {resp}");
+    assert!(resp["error"].as_str().unwrap_or_default().contains(&format!("http://127.0.0.1:{port}")), "{resp}");
+    assert_evaluate(&mut state, "7", "document.getElementById('pw').value", json!("hunter2")).await;
+
+    let _ = execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await;
+}

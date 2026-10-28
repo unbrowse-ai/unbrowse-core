@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::element::{
-    resolve_element_center, resolve_element_object_id, session_viewport_offset, RefMap,
+    parse_ref, resolve_element_center, resolve_element_object_id, session_viewport_offset, RefMap,
 };
 
 /// Outcome of a click. `dialog_opened` is true if a JavaScript dialog opened
@@ -126,6 +126,10 @@ pub async fn hover(
     Ok((x + offset.0, y + offset.1))
 }
 
+/// Fills `value` into the element. With `on_site`, only if the element's own document, the frame it sits in and
+/// not the page around it, is on that site (the site itself or a host under it): a value meant for one site never
+/// goes into another site's frame embedded in its page.
+#[allow(clippy::too_many_arguments)]
 pub async fn fill(
     client: &CdpClient,
     session_id: &str,
@@ -133,6 +137,7 @@ pub async fn fill(
     selector_or_ref: &str,
     value: &str,
     iframe_sessions: &HashMap<String, String>,
+    on_site: Option<&str>,
 ) -> Result<(), String> {
     let (object_id, effective_session_id) = resolve_element_object_id(
         client,
@@ -142,6 +147,18 @@ pub async fn fill(
         iframe_sessions,
     )
     .await?;
+
+    if let Some(site) = on_site {
+        let frame_id = parse_ref(selector_or_ref).and_then(|r| ref_map.get(&r)).and_then(|e| e.frame_id.clone());
+        let origin = element_origin(client, &effective_session_id, &object_id, frame_id.as_deref())
+            .await
+            .unwrap_or_default();
+        if !origin_on_site(&origin, site) {
+            return Err(format!(
+                "the field is in a document from {origin}, not on {site}: nothing was filled"
+            ));
+        }
+    }
 
     // Focus the element
     client
@@ -1386,5 +1403,73 @@ mod tests {
         assert_eq!(key_text("ArrowUp"), None);
         assert_eq!(key_text("Backspace"), None);
         assert_eq!(key_text("Delete"), None);
+    }
+}
+
+/// The origin of the document that holds an element: its origin, not its address, so a blank or srcdoc frame has its
+/// creator's origin and a sandboxed frame has none ("null"), which is on no site.
+///
+/// It is read in an isolated world made for the purpose. In the page's own world the page decides what
+/// `window.origin` and `ownerDocument` say (the first is replaceable, the second a prototype getter), so a frame could
+/// claim any site it likes; an isolated world shares the DOM but none of the page's script. If the element turns out
+/// not to be in the frame the world was made in, reading it fails, and an origin that can't be read is on no site.
+async fn element_origin(client: &CdpClient, session: &str, object_id: &str, frame_id: Option<&str>) -> Result<String, String> {
+    let described = client.send_command("DOM.describeNode", Some(json!({ "objectId": object_id })), Some(session)).await?;
+    let backend = described["node"]["backendNodeId"].as_i64().ok_or("the field has no node")?;
+    let frame = match frame_id {
+        Some(f) => f.to_string(),
+        None => {
+            let tree = client.send_command_no_params("Page.getFrameTree", Some(session)).await?;
+            tree["frameTree"]["frame"]["id"].as_str().ok_or("the page has no frame")?.to_string()
+        }
+    };
+    let world = client
+        .send_command("Page.createIsolatedWorld", Some(json!({ "frameId": frame, "worldName": "unbrowse-site-check" })), Some(session))
+        .await?;
+    let context = world["executionContextId"].as_i64().ok_or("no isolated world")?;
+    let node = client
+        .send_command("DOM.resolveNode", Some(json!({ "backendNodeId": backend, "executionContextId": context })), Some(session))
+        .await?;
+    let isolated = node["object"]["objectId"].as_str().ok_or("the field isn't in that frame")?;
+    let origin = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(json!({
+                "objectId": isolated,
+                "functionDeclaration": "function() { return this.ownerDocument.defaultView.origin; }",
+                "returnByValue": true,
+            })),
+            Some(session),
+        )
+        .await?;
+    if origin.get("exceptionDetails").is_some() {
+        return Err("the field's origin couldn't be read".into());
+    }
+    origin["result"]["value"].as_str().map(str::to_string).ok_or_else(|| "the field's origin couldn't be read".into())
+}
+
+/// Whether a serialized origin (`https://login.example.com`) is on `site`: the site's own host or a host under it.
+/// An opaque origin (`null`) is on no site.
+pub fn origin_on_site(origin: &str, site: &str) -> bool {
+    let site = site.trim().trim_matches('.').to_ascii_lowercase();
+    let Some(host) = url::Url::parse(origin).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else {
+        return false;
+    };
+    !site.is_empty() && (host == site || host.ends_with(&format!(".{site}")))
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::origin_on_site;
+
+    #[test]
+    fn a_field_is_on_its_site_only_from_that_site_or_under_it() {
+        assert!(origin_on_site("https://github.com", "github.com"));
+        assert!(origin_on_site("https://login.github.com:8443", "github.com"));
+        assert!(!origin_on_site("https://github.com.evil.example", "github.com"));
+        assert!(!origin_on_site("https://notgithub.com", "github.com"));
+        assert!(!origin_on_site("null", "github.com"), "a sandboxed frame is on no site");
+        assert!(!origin_on_site("", "github.com"));
+        assert!(!origin_on_site("https://github.com", ""));
     }
 }

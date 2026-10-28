@@ -18,6 +18,8 @@ pub const Settings = struct {
     excluded: []const []const u8 = &.{},
     auto_buy: bool = false,
     auto_buy_level: f64 = 0,
+    /// Calls may follow a public name to an address inside this network.
+    private_network: bool = false,
 };
 
 pub const RouteInput = struct { name: []const u8 = "", secret: bool = false, default: ?[]const u8 = null };
@@ -86,7 +88,12 @@ pub const Pending = struct {
 };
 pub const NewAgent = struct { agent: Agent = .{}, setup: []const u8 = "" };
 
-pub const Login = struct { site: []const u8 = "", account: []const u8 = "", kind: []const u8 = "derived", counter: f64 = 0, created: f64 = 0 };
+/// `code`: the Keychain keeps the login's one-time code key (two-step sign-in).
+pub const Login = struct { site: []const u8 = "", account: []const u8 = "", kind: []const u8 = "derived", counter: f64 = 0, created: f64 = 0, code: bool = false };
+
+/// What `wallet_restore` did: `previous` is the key it replaced, kept in the Keychain; null when the words were this
+/// node's key already.
+pub const Restored = struct { address: []const u8 = "", previous: ?[]const u8 = null };
 
 pub const Deployment = struct { unb: []const u8 = "", settlement: []const u8 = "", chain_id: f64 = 0, block: f64 = 0 };
 pub const ChainStatus = struct { up: bool = false, @"error": ?[]const u8 = null, rpc: []const u8 = "", deployment: ?Deployment = null };

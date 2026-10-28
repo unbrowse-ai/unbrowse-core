@@ -583,7 +583,7 @@ impl SolverMint {
             api_key: api_key.to_string(),
             site_key: site_key.to_string(),
             api_base: "https://api.capsolver.com".into(),
-            client: reqwest::blocking::Client::new(),
+            client: crate::tls::blocking().build().expect("a client"),
         }
     }
 }
