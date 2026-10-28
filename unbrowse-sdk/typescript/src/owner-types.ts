@@ -67,6 +67,8 @@ export type Pending = { id: string; agent: string; site: string; what: string; a
 
 /** A login in the vault. The password stays in the Keychain; `vaultReveal` is the one way to read it. */
 export type VaultLogin = { site: string; account: string; kind: "derived" | "stored"; counter: number; created: number };
+/** What an import did. Rows it left out are counted by why, never listed. */
+export type VaultImport = { added: number; known: number; skipped: { why: string; count: number }[] };
 
 export type Deployment = { unb: string; settlement: string; chain_id: number; block: number };
 export type ChainStatus = { up: boolean; error: string | null; rpc: string; deployment: Deployment | null };

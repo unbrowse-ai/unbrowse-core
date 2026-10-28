@@ -59,8 +59,8 @@ unbrowse_browse  do: ["fill", "@e8", "vault:new:shop.example:me"]   # sign-up: a
 - The sign-in you drive becomes a route whose password input is the reference. Every later call (`unbrowse_do` or
   `unbrowse_call`) signs in again from the vault with no browser. You may also pass a reference yourself for a
   route's **secret** input on the login's own site; any other input refuses it.
-- A login the vault doesn't have: ask the owner to add it in the Unbrowse app (Vault), or
-  `unbrowse-node vault add <site> <account> [--stored]` on their machine.
+- A login the vault doesn't have: ask the owner to add it in the Unbrowse app (Vault), or to import their saved
+  passwords from a browser or password manager there (Import passwords, or `unbrowse-node vault import export.csv`).
 
 ## CLI
 

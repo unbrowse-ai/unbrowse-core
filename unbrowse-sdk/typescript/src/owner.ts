@@ -17,6 +17,7 @@ import type {
   Session,
   Settings,
   Site,
+  VaultImport,
   VaultLogin,
   Wallet,
 } from "./owner-types.js";
@@ -292,6 +293,15 @@ export class UnbrowseOwner {
 
   vaultRotate(site: string, account: string): Promise<VaultLogin> {
     return this.command("vault_rotate", { site, account });
+  }
+
+  /**
+   * Import the CSV a browser or a password manager exported (Chrome, Edge, Firefox, Safari, 1Password, Bitwarden,
+   * LastPass, Dashlane, KeePass, or any with columns for the address, username and password). Each login goes into
+   * the Keychain as a stored login; one the vault already has keeps the vault's password.
+   */
+  vaultImport(csv: string): Promise<VaultImport> {
+    return this.command("vault_import", { csv });
   }
 
   // ---- the chain and the wallet ----

@@ -216,7 +216,7 @@ Records come back in the node's own snake case (`cap_unb`, `map_while_browsing`)
 | Node | `identity()`, `nodeInfo()`, `settings()`, `saveSettings(s)`, `activity(limit?)` |
 | Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)` |
 | Agents | `agents()`, `createAgent({ name, capUnb, days, approvalUsd })`, `revokeAgent(index)`, `approvals()`, `decide(id, approve)`, `agentsSpend()` |
-| Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)` |
+| Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
 | Chain and wallet | `chainStatus()`, `wallet()`, `deposit(n)`, `requestWithdraw(n)`, `withdraw()`, `pledge(n)`, `requestUnpledge(n)`, `unpledge()`, `claimNow()`, `board()` |
 | The network | `listRoute(id)`, `delistRoute(id)`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`, `routesOnChain()` |
 | Devnet | `faucet(n)`, `advanceDay()` |

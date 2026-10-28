@@ -534,6 +534,7 @@ fn agent_new(args: &[String]) -> i32 {
 ///   unbrowse-node vault add <site> <account> --stored   the password read from stdin, kept in the Keychain
 ///   unbrowse-node vault remove <site> <account>
 ///   unbrowse-node vault rotate <site> <account>         a new derived password; the old one is gone
+///   unbrowse-node vault import <export.csv | ->         the logins a browser or a password manager exported
 fn vault_cli(args: &[String]) -> i32 {
     let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
     let done = match (a(0), args.len()) {
@@ -554,8 +555,25 @@ fn vault_cli(args: &[String]) -> i32 {
         }
         ("remove", 3) => vault::remove(DEV, a(1), a(2)).map(|_| println!("removed {} on {}", a(2), a(1))),
         ("rotate", 3) => vault::rotate(a(1), a(2)).map(|l| println!("rotated vault:{}:{}: the next password is new", l.site, l.account)),
+        ("import", 2) => {
+            let text = if a(1) == "-" {
+                let mut t = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut t).map(|_| t).map_err(|e| format!("couldn't read stdin: {e}"))
+            } else {
+                std::fs::read_to_string(a(1)).map_err(|e| format!("couldn't read {}: {e}", a(1)))
+            };
+            text.and_then(|t| vault::import(DEV, &t, "You")).map(|done| {
+                println!("imported {} logins into the Keychain; {} already in the vault", done.added, done.known);
+                for s in &done.skipped {
+                    println!("left out {}: {}", s.count, s.why);
+                }
+                if a(1) != "-" {
+                    println!("the export holds every password in plain text: delete {} now", a(1));
+                }
+            })
+        }
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account>");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | import <export.csv | ->");
             return 2;
         }
     };
@@ -612,6 +630,7 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "vault_remove" => out(vault_remove(arg(a, "site")?, arg(a, "account")?)?),
         "vault_reveal" => out(vault_reveal(node, arg(a, "site")?, arg(a, "account")?)?),
         "vault_rotate" => out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?),
+        "vault_import" => out(vault::import(DEV, &arg::<String>(a, "csv")?, "You")?),
         "chain_status" => out(chain_status(node)),
         "wallet" => out(wallet(node).await?),
         "faucet" => out(faucet(node, arg(a, "amount")?).await?),
