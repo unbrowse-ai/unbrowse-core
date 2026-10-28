@@ -14,15 +14,31 @@ async fn mint_rejects_challenges_and_preserves_attached_browser() {
     let stopped = Arc::new(AtomicBool::new(false));
     let stop = stopped.clone();
     let server = std::thread::spawn(move || {
+        // A thread per connection: a browser opens sockets it never uses, and
+        // one of those must not hold up the page's own request.
+        let mut workers = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             let (mut stream, _) = match listener.accept() {
                 Ok(connection) => connection,
                 Err(_) => { std::thread::sleep(std::time::Duration::from_millis(10)); continue; }
             };
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
-            let mut request = [0; 4096];
-            let count = stream.read(&mut request).unwrap_or(0);
-            let request = String::from_utf8_lossy(&request[..count]);
+            workers.push(std::thread::spawn(move || {
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            // Read the whole head: a request can arrive in fragments, and a
+            // truncated request line would be read as a different page.
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            // A connection that asked for nothing is answered with nothing.
+            if request.is_empty() {
+                return;
+            }
             let blocked = request.starts_with("GET /blocked ");
             let delayed = request.starts_with("GET /delayed ");
             let (status, body) = if blocked {
@@ -32,7 +48,13 @@ async fn mint_rejects_challenges_and_preserves_attached_browser() {
             } else {
                 ("200 OK", "<html><title>Captcha documentation</title><body>Ordinary page about captcha APIs.</body></html>")
             };
-            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nSet-Cookie: cf_clearance=fixture; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            // Never cacheable: a cached document opens without a network
+            // answer, and the status this fixture judges is the network's.
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nSet-Cookie: cf_clearance=fixture; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }));
+        }
+        for worker in workers {
+            let _ = worker.join();
         }
     });
     let profile = tempfile::tempdir().unwrap();
@@ -78,5 +100,7 @@ async fn mint_rejects_challenges_and_preserves_attached_browser() {
     client.send_command("Target.getTargets", None, None).await.unwrap();
     let _ = client.send_command("Browser.close", None, None).await;
     stopped.store(true, Ordering::Relaxed);
+    // Wake the accept loop so it can join the workers.
+    let _ = std::net::TcpStream::connect(address);
     server.join().unwrap();
 }

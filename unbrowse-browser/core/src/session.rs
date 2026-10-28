@@ -77,15 +77,67 @@ mod tests {
     fn sessions_absorb_over_their_own_values() {
         let mut base = MintedSession {
             cookies: HashMap::from([("a".into(), "1".into())]),
-            tokens: HashMap::new(),
+            ..Default::default()
         };
         base.absorb(MintedSession {
             cookies: HashMap::from([("a".into(), "2".into()), ("b".into(), "3".into())]),
             tokens: HashMap::from([("t".into(), "x".into())]),
+            ..Default::default()
         });
         assert_eq!(base.cookies.get("a").map(String::as_str), Some("2"));
         assert_eq!(base.cookies.len(), 2);
         assert_eq!(base.tokens.len(), 1);
+    }
+
+    /// Every refusal loses one thing it could be about: first the memory, then
+    /// the lack of a window. A refusal is never the site's answer while a
+    /// browser the walk could still be has not asked.
+    #[test]
+    fn a_refusal_is_asked_again_without_memory_then_with_a_window() {
+        let warm = MintOptions { profile: Some("/tmp/site-profile".into()), ..Default::default() };
+        // A browser that remembers is asked again with no memory, whether the
+        // refusal was a door to pass or the site's plain answer.
+        assert_eq!(next_after_refusal(&warm), Next::Clean);
+        let clean = MintOptions {
+            profile: Some("/tmp/profiles/6f1c".into()),
+            adopt: Some("/tmp/profiles/site.example".into()),
+            ..Default::default()
+        };
+        // A clean browser has already answered for its memory, and what is left
+        // to change is the window.
+        assert_eq!(next_after_refusal(&clean), Next::Person);
+        // No profile at all: there is no memory to blame, so the window is the
+        // first thing left to change.
+        assert_eq!(next_after_refusal(&MintOptions::default()), Next::Person);
+    }
+
+    /// A site accepts a browser with no past, so that browser is what the next
+    /// walk opens from; the refused one is kept, out of the profiles' way.
+    #[test]
+    fn the_accepted_browser_takes_the_refused_profiles_place() {
+        let dir = std::env::temp_dir().join(format!("core-adopt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let remembered = dir.join("site.example");
+        let accepted = fresh_beside(&remembered.to_string_lossy());
+        std::fs::create_dir_all(&remembered).unwrap();
+        std::fs::write(remembered.join("marker"), "old").unwrap();
+        std::fs::create_dir_all(&accepted).unwrap();
+        std::fs::write(std::path::Path::new(&accepted).join("marker"), "new").unwrap();
+        // The clean browser is opened beside the remembered profile, so a
+        // rename can put it in its place.
+        assert_eq!(std::path::Path::new(&accepted).parent(), Some(dir.as_path()));
+
+        replace_profile(&remembered.to_string_lossy(), &accepted);
+        assert_eq!(std::fs::read_to_string(remembered.join("marker")).unwrap(), "new");
+        assert!(!std::path::Path::new(&accepted).exists());
+        let kept: Vec<String> = std::fs::read_dir(dir.join("refused"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].starts_with("site.example."), "{kept:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -149,6 +201,12 @@ pub struct MintOptions {
     /// against the browser), so a walk that does not land here is tried once
     /// more in a browser that remembers nothing.
     pub profile: Option<String>,
+    /// The profile this walk's browser should take the place of once the site
+    /// accepts it. Set when `profile` is a throwaway opened to ask whether the
+    /// site's refusal was about what the remembered browser held: the answer is
+    /// kept by giving the clean browser the site's name. `Some` also says the
+    /// clean browser was already tried, so a refusal now leaves only a person.
+    pub adopt: Option<String>,
     /// Show the browser (front doors challenge headless far more readily).
     pub headed: bool,
     /// Extra Chrome arguments.
@@ -190,25 +248,137 @@ const NUDGE: &str = r#"(() => {
 // Cloudflare interstitial keeps the protected URL and can issue cookies while
 // still refusing navigation. Ordinary pages may load Turnstile widgets, so a
 // widget alone is not a blocked document.
+//
+// The document's own answer comes first: a door that refuses the page can say
+// so in nothing but its status, and answer with a shell that has no words at
+// all (a title, an iframe, an empty body). Read from the navigation entry, the
+// status is what the site told this browser, whatever the page then renders.
+//
+// A refusal is a door only if it shows a person something to do. Words that ask
+// for an act, a challenge script, or a widget the person can see and press are a
+// door a person can pass; a page that only states the site's decision ("access
+// denied", "you have been blocked", a bare 403 shell) is the site's answer, and
+// a window would show a person the same answer.
+//
+// A widget is a frame from another site that a person could actually meet: it
+// has a box on the page big enough to hold a control, and the page does not hide
+// it. The web is full of framed pixels — beacons, ad slots, social sign-in —
+// that are not doors, and a page that is not refusing is not a door whatever it
+// frames.
+//
+// A document the browser never received is not a page at all: Chrome answers an
+// address it could not reach with its own error page, which has a body and a
+// complete readyState, and nothing on it was written by the site.
 const PAGE_STATE: &str = r#"(() => {
+  if (document.querySelector('#main-frame-error')) return 'loading';
+  const nav = performance.getEntriesByType('navigation')[0];
+  const status = nav && nav.responseStatus;
+  const refused = status === 403 || status === 429 || status === 503;
   const title = document.title.toLowerCase();
   const text = (document.body?.innerText || '').slice(0, 16000).toLowerCase();
-  const blocked = !!window._cf_chl_opt
-    || /just a moment|human verification|performing security verification|access denied/.test(title)
+  const verdict = /access denied|you have been blocked|request blocked|too many requests|forbidden/.test(title);
+  // Words and scripts that ask for an act are a door on their own; a widget is
+  // one only where the site is refusing, and only if a person could meet it.
+  const asks = !!window._cf_chl_opt
+    || /just a moment|human verification|performing security verification/.test(title)
     || /performing security verification|verify you are human|verify you’re a human/.test(text);
-  if (blocked) return 'challenge';
+  if (asks) return 'challenge';
+  if (refused || verdict) {
+    const met = [...document.querySelectorAll('iframe')].some(f => {
+      try {
+        const u = new URL(f.src, location.href);
+        if (!((u.protocol === 'http:' || u.protocol === 'https:') && u.origin !== location.origin)) return false;
+        const box = f.getBoundingClientRect();
+        const style = getComputedStyle(f);
+        return box.width >= 100 && box.height >= 40
+          && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0;
+      } catch { return false; }
+    });
+    return met ? 'challenge' : 'refused';
+  }
   if (location.href === 'about:blank' || document.readyState === 'loading' || !document.body) return 'loading';
   return 'ready';
 })()"#;
 
 async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> String {
-    client.send_command(
-        "Runtime.evaluate",
-        Some(serde_json::json!({"expression": PAGE_STATE, "returnByValue": true})),
-        Some(session),
-    ).await.ok()
+    client
+        .send_command(
+            "Runtime.evaluate",
+            Some(serde_json::json!({"expression": PAGE_STATE, "returnByValue": true})),
+            Some(session),
+        )
+        .await
+        .ok()
         .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
         .unwrap_or_else(|| "loading".to_string())
+}
+
+/// What a walk that was refused headless does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// Try again in a browser that remembers nothing: a profile the site refused
+    /// may be the reason it refused, and a clean browser answers that question
+    /// without a window.
+    Clean,
+    /// Ask in a browser with a window: the last browser the walk can be.
+    Person,
+}
+
+/// How a refused walk continues. A refusal is the site's answer only once the
+/// page has been asked in every browser the walk can be: the one that remembers
+/// (it may hold a past the site is judging), one that remembers nothing (with
+/// nothing to blame, the refusal must be about something else), and one with a
+/// window. Headlessness is itself a thing a site can refuse — the same browser,
+/// same address, same memory, is a different ask with a window on it — so a
+/// windowless refusal is never the last question. What the page showed decides
+/// only what a window is for: a page offering a widget is a door for a person to
+/// pass, and a page that refuses outright is a question a window can still
+/// change the answer to. Only a browser the walk launched gets here: one it
+/// attached to is its owner's, and is left for them untouched.
+fn next_after_refusal(opts: &MintOptions) -> Next {
+    let remembers = matches!(&opts.profile, Some(_)) && opts.adopt.is_none();
+    if remembers { Next::Clean } else { Next::Person }
+}
+
+/// A throwaway profile beside the remembered one, for asking the site whether
+/// its refusal was about what the remembered browser held. It shares the
+/// remembered profile's directory, so a rename can put it in its place.
+fn fresh_beside(remembered: &str) -> String {
+    let parent = std::path::Path::new(remembered)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    parent.join(uuid::Uuid::new_v4().to_string()).to_string_lossy().into_owned()
+}
+
+/// What the site accepted takes the refused profile's place, so the next walk
+/// opens from a browser the site agreed with. The refused one is kept, moved
+/// under `refused/` in the same directory: it may hold a sign-in its owner wants
+/// back, and a folder that is not a profile name keeps it out of the way.
+fn replace_profile(remembered: &str, accepted: &str) {
+    let path = std::path::Path::new(remembered);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let aside = parent.join("refused").join(format!("{name}.{stamp}"));
+    if std::fs::create_dir_all(aside.parent().unwrap_or(parent)).is_err()
+        || std::fs::rename(remembered, &aside).is_err()
+    {
+        // Nothing to set aside (a first walk, or the profile already gone): the
+        // accepted browser simply takes the name.
+        let _ = std::fs::remove_dir_all(remembered);
+    }
+    let _ = std::fs::rename(accepted, remembered);
+    eprintln!(
+        "   [mint] the site refused this browser's memory; a clean browser took its place, the old one kept at {}",
+        aside.display()
+    );
 }
 
 /// Mint a session: walk one URL in a real browser and hand back everything the
@@ -584,26 +754,58 @@ async fn walk_tab(
                 c.preserve_until_closed();
                 format!("browser left open for verification; reconnect at {endpoint}")
             } else {
-                // Headless hit a door. Escalate: re-launch headed in the same
-                // profile so the person sees the challenge; session values the
-                // headless walk earned carry over through the profile.
                 drop(c);
-                let mut retry = opts.clone();
-                if opts.profile.is_some() {
-                    // The browser remembers the site, and the site refused it.
-                    // What it remembers may be the refusal: a clearance it has
-                    // since revoked, a history it holds against this browser.
-                    // A browser that remembers nothing is the honest retry, and
-                    // it costs no window; one that keeps a past the site has
-                    // already judged is not made better by asking a person to
-                    // look at it.
-                    retry.profile = None;
-                } else {
-                    // Headless hit a door with no memory to blame: escalate so
-                    // a person can pass it.
-                    retry.headed = true;
+                match next_after_refusal(opts) {
+                    // The site refused a browser that remembers. What it
+                    // remembers may be the refusal itself: a clearance it has
+                    // since revoked, a history it holds against this browser. A
+                    // browser that remembers nothing is the honest retry, and it
+                    // costs no window; a past the site has already judged is not
+                    // made better by asking a person to look at it.
+                    Next::Clean => {
+                        let remembered = opts.profile.clone().unwrap_or_default();
+                        // Beside the remembered profile, so what the site
+                        // accepts can take its place with one rename.
+                        let clean = fresh_beside(&remembered);
+                        let mut retry = opts.clone();
+                        retry.profile = Some(clean.clone());
+                        retry.adopt = Some(remembered);
+                        let walked = Box::pin(mint(retry)).await;
+                        // This browser was refused and closed. Even when the
+                        // walk goes on to leave a *headed* browser open for a
+                        // person, that is another browser and another profile:
+                        // this one remembers nothing the site wants, and no
+                        // walk will open from it.
+                        if walked.is_err() {
+                            let _ = std::fs::remove_dir_all(&clean);
+                        }
+                        return walked;
+                    }
+                    // What is left to change is the window. It is still asked
+                    // by a browser that carries nothing from the refusal: what a
+                    // refused browser holds — including the cookies the refusal
+                    // itself handed it — is one more thing the site may be
+                    // judging, and a window on a browser it has already judged
+                    // shows a person the same answer.
+                    Next::Person => {
+                        let mut retry = opts.clone();
+                        retry.headed = true;
+                        if let Some(remembered) = opts.adopt.clone().or_else(|| opts.profile.clone()) {
+                            let clean = fresh_beside(&remembered);
+                            retry.profile = Some(clean.clone());
+                            retry.adopt = Some(remembered);
+                            let walked = Box::pin(mint(retry)).await;
+                            // A refusal that ends the walk left no memory worth
+                            // keeping; one left open for a person keeps its
+                            // profile for whatever they finish there.
+                            if walked.as_ref().is_err_and(|e| !e.contains("browser left open")) {
+                                let _ = std::fs::remove_dir_all(&clean);
+                            }
+                            return walked;
+                        }
+                        return Box::pin(mint(retry)).await;
+                    }
                 }
-                return Box::pin(mint(retry)).await;
             }
         } else {
             "attached browser left open for verification".to_string()
@@ -662,8 +864,27 @@ async fn walk_tab(
         }
     }
 
-    if let Some(c) = chrome.as_mut() {
+    let ours = chrome.is_some();
+    if ours {
+        // Close through Chrome, not around it: what the site handed this
+        // browser (its cookies, its storage) is the profile, and a browser
+        // killed outright may not have written it. The memory is the point of
+        // walking in a profile at all.
+        let _ = client.send_command_no_params("Browser.close", None).await;
+        if let Some(c) = chrome.as_mut() {
+            c.wait_or_kill(std::time::Duration::from_secs(5));
+        }
+    } else if let Some(c) = chrome.as_mut() {
         c.kill();
+    }
+    // The site accepted a browser that remembered nothing, so what that browser
+    // remembers now is what the site agrees with: it takes the refused
+    // profile's place, and the next walk opens from it. Only a browser the walk
+    // launched is ours to move; one it attached to belongs to its owner.
+    if ours {
+        if let (Some(remembered), Some(clean)) = (&opts.adopt, &opts.profile) {
+            replace_profile(remembered, clean);
+        }
     }
     Ok(session)
 }
