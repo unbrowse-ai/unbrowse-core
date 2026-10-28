@@ -49,7 +49,9 @@ Make an agent key in the window (Wallet, New agent key), then connect an agent:
 claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
 ```
 
-Each directory's README covers its own build and tests. CI runs all of them ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+Each directory's README covers its own build and tests. CI runs all of them ([.github/workflows/ci.yml](.github/workflows/ci.yml)),
+and every commit on `main` that passes is released with a semantic version: the app and the SDK packages are on the
+[releases page](https://github.com/unbrowse-ai/unbrowse-core/releases) ([CONTRIBUTING.md](CONTRIBUTING.md#releases)).
 
 ## Contributing and security
 
