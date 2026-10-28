@@ -56,7 +56,8 @@ impl ChromeFetch {
             .dns_resolver(crate::egress::Resolver)
             // A browser follows the redirects a site hands it; so does the
             // call, or a 307 from a country redirect looks like a refusal.
-            .redirect(wreq::redirect::Policy::limited(10))
+            // None leads a call that began on the internet inside the network.
+            .redirect(crate::egress::wreq_redirects())
             .build()
             .map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         Ok(Self { client, rt, user_agent: None })
