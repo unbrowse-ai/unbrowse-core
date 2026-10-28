@@ -120,10 +120,15 @@ pub fn downloaded_chromium() -> Option<std::path::PathBuf> {
     agent_browser_core::paths::find_installed_chrome()
 }
 
-/// The CLI for a session, launching the chosen browser when it has to start one.
-fn cli(browser: &str, session: &str) -> Command {
+/// The CLI for a session, launching the chosen browser when it has to start one. The launch (the browser and its
+/// profile) goes with every command alike: a command that names a launch the browser isn't running, its profile left
+/// out included, relaunches it, and the page it had open is gone.
+fn cli(browser: &str, session: &str, profile: Option<&str>) -> Command {
     let mut cmd = Command::new(browser);
     cmd.args(["--session", session]);
+    if let Some(p) = profile {
+        cmd.args(["--profile", p]);
+    }
     if let Some(p) = chromium() {
         cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", p);
     }
@@ -214,7 +219,7 @@ impl BrowserMint {
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let out = cli(&self.browser, &self.session)
+            let out = cli(&self.browser, &self.session, self.profile.as_deref())
                 .args(args)
                 .output()
                 .map_err(|e| MintError::Browser(format!("{e}")))?;
@@ -342,13 +347,7 @@ impl BrowserMint {
         }
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let mut cmd = cli(&self.browser, &self.session);
-            if let Some(p) = &profile {
-                if args.first().is_some_and(|a| *a == "open") {
-                    cmd.args(["--profile", p]);
-                }
-            }
-            let out = cmd
+            let out = cli(&self.browser, &self.session, profile.as_deref())
                 .args(args)
                 .env("UNBROWSE_CAPTURE_DIR", &self.capture_dir)
                 .output()
@@ -530,15 +529,9 @@ impl Mint for BrowserMint {
         let _ = std::fs::remove_dir_all(&self.capture_dir);
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let mut cmd = cli(&self.browser, &self.session);
             // A persistent profile accumulates the site's cookies, history and
             // reputation, so a later mint's front door opens easier.
-            if let Some(p) = &profile {
-                if args.first().is_some_and(|a| *a == "open") {
-                    cmd.args(["--profile", p]);
-                }
-            }
-            let out = cmd
+            let out = cli(&self.browser, &self.session, profile.as_deref())
                 .args(args)
                 .env("UNBROWSE_CAPTURE_DIR", &self.capture_dir)
                 .output()
