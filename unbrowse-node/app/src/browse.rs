@@ -209,7 +209,7 @@ pub fn session_of(site: &str) -> String {
 /// The browser engine's CLI: `UNBROWSE_BROWSER`, else `agent-browser` beside the node, else the CLI built beside
 /// the engine the node links. Never the PATH's: an `agent-browser` there may be a build without capture, and
 /// browsing through it would teach the node nothing.
-fn binary() -> Result<PathBuf, String> {
+pub fn binary() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("UNBROWSE_BROWSER") {
         return Ok(PathBuf::from(p));
     }
@@ -431,14 +431,16 @@ fn sockets() -> PathBuf {
 }
 
 /// The browser CLI for a site's session. Every command the node gives goes through this, with capture on: the
-/// first command starts the session's browser, and a browser started without capture would record nothing for the
-/// node to learn.
+/// first command starts the session's browser (the one `browsers` picks), and a browser started without capture
+/// would record nothing for the node to learn.
 fn cli(site: &str) -> Result<Command, String> {
     let (dir, sockets) = (capture_dir(), sockets());
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::create_dir_all(&sockets);
+    let chromium = crate::browsers::current().ok_or_else(crate::browsers::missing)?;
     let mut cmd = Command::new(binary()?);
-    cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).args(["--session", &session_of(site)]);
+    cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
+    cmd.args(["--session", &session_of(site)]);
     Ok(cmd)
 }
 
