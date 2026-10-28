@@ -12,16 +12,16 @@ settings.
 Zig 0.17, macOS.
 
 ```bash
-zig build run                                  # the native screens
-zig build run -- --web                         # the web window (../app/ui/dist) in a webview
+zig build run                                  # the web window (../app/ui/dist) in a webview
 zig build run -- --web=http://localhost:1420   # the web window from its dev server, with reloads
+zig build run -- --native                      # the native screens
 zig build test
 zig build app                                  # zig-out/Unbrowse.app: the window with its icon, for the Dock and Finder (-Dversion=1.2.3 stamps it)
 ```
 
-`--web` needs the web window built first: `cd ../app/ui && bun install && bun run build`. In that mode the page
-reaches the node over nanoui's bridge and the window adds the owner's token, so the page never holds it
-(`src/web.zig`; [app/ui/README.md](../app/ui/README.md) has the details).
+The web window needs its build first: `cd ../app/ui && bun install && bun run build`; without it the window shows the
+native screens. The page reaches the node over nanoui's bridge and the window adds the owner's token, so the page never
+holds it (`src/web.zig`; [app/ui/README.md](../app/ui/README.md) has the details).
 
 `Unbrowse.app` carries the web window's build inside it (build that first), since an app Finder or `open` starts runs
 from `/`. Its icon, and the Dock icon the window sets when run bare, are drawn from the U-magnet by
