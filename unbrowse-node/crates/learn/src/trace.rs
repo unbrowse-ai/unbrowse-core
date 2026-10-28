@@ -60,6 +60,48 @@ impl Exchange {
             .collect()
     }
 
+    /// Whether the body answers with nothing but what the request sent: every value in it was in the request's own
+    /// body (an event the page reports, played back to it). The server made none of them, so none of them is a
+    /// value's origin; the response's headers and cookies are still the server's.
+    pub fn echoes_its_request(&self) -> bool {
+        use serde_json::Value;
+        fn leaves<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+            match v {
+                Value::Array(a) => a.iter().for_each(|v| leaves(v, out)),
+                Value::Object(o) => o.values().for_each(|v| leaves(v, out)),
+                Value::Bool(_) | Value::Null => {}
+                leaf => out.push(leaf),
+            }
+        }
+        let (Some(sent), Some(body)) = (self.request_body.as_deref(), self.response_body.as_deref()) else {
+            return false;
+        };
+        let Ok(answer) = serde_json::from_str::<Value>(body) else {
+            return false;
+        };
+        let mut said = Vec::new();
+        leaves(&answer, &mut said);
+        if !said.iter().any(|v| v.as_str().is_none_or(|s| !s.is_empty())) {
+            return false;
+        }
+        // A JSON request is compared value for value: a number prints its digits its own way on each side.
+        if let Ok(asked) = serde_json::from_str::<Value>(sent) {
+            let mut sent_values = Vec::new();
+            leaves(&asked, &mut sent_values);
+            // Read back, the same number may land an ulp apart.
+            let same = |a: &Value, b: &Value| match (a.as_f64(), b.as_f64()) {
+                (Some(x), Some(y)) => x == y || (x - y).abs() <= f64::EPSILON * 4.0 * x.abs().max(y.abs()),
+                _ => a == b,
+            };
+            return said.iter().all(|v| sent_values.iter().any(|s| same(v, s)));
+        }
+        // Otherwise a value the request sent shows in it as itself or JSON-escaped.
+        said.iter().all(|v| {
+            let text = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            sent.contains(text.as_str()) || serde_json::to_string(&text).is_ok_and(|q| sent.contains(&q[1..q.len() - 1]))
+        })
+    }
+
     /// Whether this exchange is a static asset (stylesheet, script, font, image, media).
     /// Asset bodies carry incidental text, so they are not value origins; a `Document`
     /// (the page itself) and API responses (`XHR`/`Fetch`) are not assets.
