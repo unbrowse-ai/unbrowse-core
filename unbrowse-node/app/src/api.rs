@@ -283,7 +283,9 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     }
     let url = body.url.trim().to_string();
     let routes = store::load_routes();
-    let found = routes_for(&routes, &goal, &url);
+    // A route learned on another page holds that page's item: it does this url only where the two differ in what the
+    // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
+    let found: Vec<&store::Route> = routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect();
     let sites: std::collections::BTreeSet<String> = found.iter().map(|r| unbrowse_learn::identity::site_of(&r.site)).collect();
     if sites.len() > 1 {
         let sites: Vec<String> = sites.into_iter().collect();
@@ -307,6 +309,10 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     }
     let mut reply = match learn_page(node, &a.name, &url, &goal).await {
         Ok((route, by)) => {
+            // A route that does the goal for the pages older ones were learned on too takes their place.
+            for old in routes_for(&routes, &goal, &url).into_iter().filter(|r| r.id != route.id && fits(&route, &r.root)) {
+                let _ = store::delete_route(&old.id);
+            }
             let inputs = inputs_for(&route, &url, body.inputs);
             let r = do_call(node, a, route.id.clone(), inputs, body.pays_usd, body.pays).await?;
             json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": r })
@@ -343,18 +349,72 @@ fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a 
         .collect()
 }
 
-fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
+pub(crate) fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
 }
 
-/// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`), then the agent's
-/// own, which win.
+/// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`), the url's path
+/// segments where a step of the route takes an input from its own path (`/c/shoes/` gives the input that step reads
+/// there), then the agent's own, which win.
 fn inputs_for(route: &store::Route, url: &str, given: HashMap<String, String>) -> HashMap<String, String> {
-    let mut inputs: HashMap<String, String> = url::Url::parse(url)
-        .map(|u| u.query_pairs().filter(|(k, _)| route.inputs.iter().any(|i| i.name == *k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
-        .unwrap_or_default();
+    let Ok(u) = url::Url::parse(url) else { return given };
+    let mut inputs: HashMap<String, String> =
+        u.query_pairs().filter(|(k, _)| route.inputs.iter().any(|i| i.name == *k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    inputs.extend(path_inputs(route, &u));
     inputs.extend(given);
     inputs
+}
+
+/// Whether `route` does `url`'s page: the page it was learned on, or one that differs from it only where a step of
+/// the route takes an input from its path.
+fn fits(route: &store::Route, url: &str) -> bool {
+    let (Ok(u), Ok(root)) = (url::Url::parse(url), url::Url::parse(&route.root)) else { return true };
+    let same_path = |a: &url::Url, b: &url::Url| a.path().trim_end_matches('/') == b.path().trim_end_matches('/');
+    u.host_str() != root.host_str() || same_path(&u, &root) || !path_inputs(route, &u).is_empty()
+}
+
+/// The inputs a route's step takes from its path, read from `url`'s path: a step on the url's host whose path has as
+/// many segments, the same as the route's own page wherever the step takes no input.
+fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<String, String> {
+    use unbrowse_learn::{slots::Loc, Class};
+    let pieces = |u: &url::Url| -> Vec<String> {
+        u.path_segments()
+            .map(|s| s.filter(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect())
+            .unwrap_or_default()
+    };
+    let segments = pieces(url);
+    let root = url::Url::parse(&route.root).ok().filter(|r| r.host_str() == url.host_str()).map(|r| pieces(&r));
+    for step in &route.graph.steps {
+        let Ok(at) = url::Url::parse(&step.url) else { continue };
+        if at.host_str() != url.host_str() {
+            continue;
+        }
+        let shape = pieces(&at);
+        let taken: HashMap<usize, &String> = step
+            .fields
+            .iter()
+            .filter_map(|f| match (&f.loc, &f.class) {
+                (Loc::Path(k), Class::Input { name, .. }) => Some((*k, name)),
+                _ => None,
+            })
+            .collect();
+        // A piece the step fills from elsewhere (an earlier answer) is the one its page had.
+        let fixed = |k: usize, want: &String| match (want.starts_with('{'), &root) {
+            (false, _) => Some(want.clone()),
+            (true, Some(r)) => r.get(k).cloned(),
+            (true, None) => None,
+        };
+        let fits = shape.len() == segments.len()
+            && shape.iter().enumerate().all(|(k, want)| taken.contains_key(&k) || fixed(k, want).is_some_and(|w| w == segments[k]));
+        if !fits {
+            continue;
+        }
+        let read: HashMap<String, String> = taken.iter().map(|(k, name)| ((*name).clone(), segments[*k].clone())).collect();
+        if !read.is_empty() {
+            return read;
+        }
+    }
+    HashMap::new()
 }
 
 /// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.
@@ -922,6 +982,74 @@ mod tests {
             "graph": { "steps": [], "provisional": false }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_value_in_the_pages_path_is_the_input_its_route_reads_there() {
+        let mut r = route("a", "shop.example", "list a category's newest items", &["c"]);
+        r.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/c/{path[1]}/new/", "fields": [
+                { "loc": { "in": "path", "key": 0 }, "class": "constant", "value": "c", "origin": null },
+                { "loc": { "in": "path", "key": 1 }, "class": "input", "name": "c", "secret": false, "default": "shoes" },
+                { "loc": { "in": "path", "key": 2 }, "class": "constant", "value": "new", "origin": null }
+            ], "needs_browser": false, "sets_cookie": false },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/more?name={name}", "fields": [
+                { "loc": { "in": "query", "key": "name" }, "class": "input", "name": "c", "secret": false, "default": "shoes" }
+            ], "needs_browser": false, "sets_cookie": false }
+        ]}))
+        .unwrap();
+        let got = |url: &str| inputs_for(&r, url, HashMap::new());
+        assert_eq!(got("https://shop.example/c/hats/new/"), HashMap::from([("c".to_string(), "hats".to_string())]));
+        assert_eq!(got("https://shop.example/c/red%20hats/new"), HashMap::from([("c".to_string(), "red hats".to_string())]));
+        // A path of another shape, or another host, says nothing; the agent's own value wins.
+        assert!(got("https://shop.example/c/hats/top/").is_empty());
+        assert!(got("https://other.example/c/hats/new/").is_empty());
+        let mine = inputs_for(&r, "https://shop.example/c/hats/new/", HashMap::from([("c".to_string(), "socks".to_string())]));
+        assert_eq!(mine["c"], "socks");
+    }
+
+    #[test]
+    fn a_route_holding_another_pages_item_never_answers_for_this_one() {
+        let mut held = route("a", "shop.example", "read an item's reviews", &[]);
+        held.root = "https://shop.example/item/a1b2c3/red-runner/".into();
+        held.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/item/a1b2c3/red-runner/", "fields": [],
+              "needs_browser": false, "sets_cookie": false }
+        ]}))
+        .unwrap();
+        assert!(fits(&held, "https://shop.example/item/a1b2c3/red-runner/"));
+        assert!(fits(&held, "https://shop.example/item/a1b2c3/red-runner"));
+        assert!(!fits(&held, "https://shop.example/item/z9y8x7/wool-cap/"));
+        // Taking the item and its name as inputs, it does any item's page.
+        let mut taken = held.clone();
+        taken.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/item/{path[1]}/{path[2]}/", "fields": [
+                { "loc": { "in": "path", "key": 0 }, "class": "constant", "value": "item", "origin": null },
+                { "loc": { "in": "path", "key": 1 }, "class": "input", "name": "item", "secret": false, "default": "a1b2c3" },
+                { "loc": { "in": "path", "key": 2 }, "class": "input", "name": "part2", "secret": false, "default": "red-runner" }
+            ], "needs_browser": false, "sets_cookie": false }
+        ]}))
+        .unwrap();
+        assert!(fits(&taken, "https://shop.example/item/z9y8x7/wool-cap/"));
+        assert!(fits(&taken, &held.root));
+        // A piece filled from an earlier answer is the page's own: another value there is another page.
+        let mut derived = taken.clone();
+        derived.root = "https://shop.example/shoes/item/a1b2c3/red-runner/".into();
+        derived.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/{path[0]}/item/{path[2]}/{path[3]}/", "fields": [
+                { "loc": { "in": "path", "key": 0 }, "class": "derived", "origin": { "exchange": 0, "url": "https://shop.example/", "at": { "from": "json", "pointer": "/c" } } },
+                { "loc": { "in": "path", "key": 2 }, "class": "input", "name": "item", "secret": false, "default": "a1b2c3" },
+                { "loc": { "in": "path", "key": 3 }, "class": "input", "name": "part3", "secret": false, "default": "red-runner" }
+            ], "needs_browser": false, "sets_cookie": false }
+        ]}))
+        .unwrap();
+        assert!(fits(&derived, "https://shop.example/shoes/item/z9y8x7/wool-cap/"));
+        assert!(!fits(&derived, "https://shop.example/hats/item/z9y8x7/wool-cap/"));
+        // A route on an API host, learned from a page, does that page's address with any query.
+        let mut api = route("b", "api.search.example", "search stories", &["q"]);
+        api.root = "https://news.example/?q=rust".into();
+        assert!(fits(&api, "https://news.example/?q=zig"));
+        assert!(!fits(&api, "https://news.example/item/42"));
     }
 
     #[test]
