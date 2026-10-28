@@ -463,7 +463,7 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     }
 
     let mut args = vec![
-        "--remote-debugging-port=0".to_string(),
+        format!("--remote-debugging-port={}", debugging_port()?),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-background-networking".to_string(),
@@ -915,43 +915,14 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     // Shared overall deadline so we don't double-wait (poll + stderr fallback).
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
-    // Primary path: use DevToolsActivePort written into user-data-dir.
-    // This is more reliable on Windows than scraping stderr for "DevTools listening on ...",
-    // which can be missing/empty depending on how Chrome is launched.
-    let ws_url = match wait_for_devtools_active_port(&mut child, &user_data_dir, deadline) {
+    let ws_url = match wait_for_devtools(&mut child, &user_data_dir, deadline) {
         Ok(url) => url,
-        Err(primary_err) => {
-            // Fallback: scrape stderr (legacy behavior) for better diagnostics.
-            let stderr = child.stderr.take().ok_or_else(|| {
-                terminate_launched_chrome(&mut child);
-                cleanup_temp_dir(&temp_user_data_dir);
-                "Failed to capture Chrome stderr".to_string()
-            })?;
-            let reader = BufReader::new(stderr);
-            match wait_for_ws_url_until(reader, deadline) {
-                Ok(url) => url,
-                Err(fallback_err) => {
-                    terminate_launched_chrome(&mut child);
-                    cleanup_temp_dir(&temp_user_data_dir);
-                    return Err(format!(
-                        "{}\n(also tried parsing stderr) {}",
-                        primary_err, fallback_err
-                    ));
-                }
-            }
+        Err(e) => {
+            terminate_launched_chrome(&mut child);
+            cleanup_temp_dir(&temp_user_data_dir);
+            return Err(e);
         }
     };
-
-    // Chrome blocks on stderr writes once the pipe buffer fills, so keep draining it
-    // after readiness. The fallback path has already taken stderr.
-    if let Some(stderr) = child.stderr.take() {
-        let _ = std::thread::Builder::new()
-            .name("chrome-stderr-drain".into())
-            .spawn(move || {
-                let mut stderr = stderr;
-                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            });
-    }
 
     #[cfg(unix)]
     let pgid = {
@@ -973,63 +944,104 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     })
 }
 
-fn wait_for_devtools_active_port(
+/// A port for the browser's debugger, chosen here rather than left to Chrome.
+/// Chrome takes `--remote-debugging-port=0` as being launched for automation
+/// and tells every page so (`navigator.webdriver` is true, with or without a
+/// window); a numbered port is how a person opens the same debugger, and the
+/// browser says nothing about it. If the port is taken by the time Chrome
+/// binds it, the launch fails fast and the next attempt picks another.
+fn debugging_port() -> Result<u16, String> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .map_err(|e| format!("no free port for the browser's debugger: {e}"))
+}
+
+/// Wait for the browser to say where its debugger listens. Chrome announces a
+/// numbered port on stderr, with the browser's own id in the path, so the
+/// socket found is this browser's and not whatever else holds the port.
+/// `DevToolsActivePort` is read too, for a Chrome that writes it, and written
+/// when Chrome does not: a surviving runtime Chrome is found again through it.
+fn wait_for_devtools(
     child: &mut Child,
     user_data_dir: &Path,
     deadline: std::time::Instant,
 ) -> Result<String, String> {
-    let poll_interval = Duration::from_millis(50);
-
+    let (said, heard) = std::sync::mpsc::channel::<Result<String, String>>();
+    if let Some(stderr) = child.stderr.take() {
+        // Chrome blocks on stderr writes once the pipe buffer fills, so this
+        // reader keeps draining for the life of the browser.
+        let _ = std::thread::Builder::new()
+            .name("chrome-stderr-drain".into())
+            .spawn(move || {
+                let prefix = "DevTools listening on ";
+                let mut lines_seen: Vec<String> = Vec::new();
+                let mut answered = false;
+                for line in BufReader::new(stderr).lines() {
+                    let Ok(line) = line else { break };
+                    if answered {
+                        continue;
+                    }
+                    if let Some(url) = line.strip_prefix(prefix) {
+                        let _ = said.send(Ok(url.trim().to_string()));
+                        answered = true;
+                    } else if line.contains("Cannot start http server for devtools") {
+                        // The port went to someone else between choosing it
+                        // and Chrome binding it.
+                        let _ = said.send(Err(format!("the browser's debugger could not listen: {line}")));
+                        answered = true;
+                    } else {
+                        lines_seen.push(line);
+                    }
+                }
+                if !answered {
+                    let _ = said.send(Err(chrome_launch_error(
+                        "Chrome exited before providing DevTools URL",
+                        &lines_seen,
+                    )));
+                }
+            });
+    }
     while std::time::Instant::now() <= deadline {
+        match heard.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(url)) => {
+                remember_devtools(user_data_dir, &url);
+                return Ok(url);
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {}
+        }
+        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
+            return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
+        }
         if let Ok(Some(status)) = child.try_wait() {
-            // Chrome exited before writing DevToolsActivePort -- report the
-            // exit code so the caller can surface it alongside stderr output.
+            // The reader may still hold Chrome's last words.
+            if let Ok(Err(e)) = heard.recv_timeout(Duration::from_millis(200)) {
+                return Err(e);
+            }
             let code = status
                 .code()
                 .map(|c| format!("{}", c))
                 .unwrap_or_else(|| "unknown".to_string());
             return Err(format!(
-                "Chrome exited early (exit code: {}) without writing DevToolsActivePort",
+                "Chrome exited early (exit code: {}) before its debugger listened",
                 code
             ));
         }
-
-        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
-            let ws_url = format!("ws://127.0.0.1:{}{}", port, ws_path);
-            return Ok(ws_url);
-        }
-
-        std::thread::sleep(poll_interval);
     }
-
-    Err("Timeout waiting for DevToolsActivePort".to_string())
+    Err("Timeout waiting for Chrome DevTools URL".to_string())
 }
 
-fn wait_for_ws_url_until(
-    reader: impl BufRead,
-    deadline: std::time::Instant,
-) -> Result<String, String> {
-    let prefix = "DevTools listening on ";
-    let mut stderr_lines: Vec<String> = Vec::new();
-
-    for line in reader.lines() {
-        if std::time::Instant::now() > deadline {
-            return Err(chrome_launch_error(
-                "Timeout waiting for Chrome DevTools URL",
-                &stderr_lines,
-            ));
-        }
-        let line = line.map_err(|e| format!("Failed to read Chrome stderr: {}", e))?;
-        if let Some(url) = line.strip_prefix(prefix) {
-            return Ok(url.trim().to_string());
-        }
-        stderr_lines.push(line);
-    }
-
-    Err(chrome_launch_error(
-        "Chrome exited before providing DevTools URL",
-        &stderr_lines,
-    ))
+/// Write `DevToolsActivePort` in Chrome's own shape (port, then path), so a
+/// browser launched on a numbered port can be found again the same way.
+fn remember_devtools(user_data_dir: &Path, ws_url: &str) {
+    let Some(rest) = ws_url.strip_prefix("ws://") else { return };
+    let Some((host, path)) = rest.split_once('/') else { return };
+    let Some((_, port)) = host.rsplit_once(':') else { return };
+    let _ = std::fs::write(
+        user_data_dir.join("DevToolsActivePort"),
+        format!("{port}\n/{path}\n"),
+    );
 }
 
 fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
