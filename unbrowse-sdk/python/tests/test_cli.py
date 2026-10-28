@@ -47,6 +47,15 @@ class Cli(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertTrue((to / "SKILL.md").read_text().startswith("---\nname: unbrowse\n"))
 
+    def test_replaces_an_earlier_skill_of_the_same_name_whole(self):
+        with tempfile.TemporaryDirectory() as d:
+            to = Path(d) / "unbrowse"
+            (to / "references").mkdir(parents=True)
+            (to / "references" / "old.md").write_text("an earlier skill's page")
+            self.assertEqual(unbrowse("skill", str(to)).returncode, 0)
+            self.assertFalse((to / "references").exists())
+            self.assertTrue((to / "SKILL.md").exists())
+
     def test_a_missing_program_is_said_plainly(self):
         r = unbrowse("whoami", bin_dir="/nonexistent/unbrowse-bin")
         self.assertEqual(r.returncode, 127)
