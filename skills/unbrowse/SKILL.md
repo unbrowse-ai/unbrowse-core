@@ -1,12 +1,18 @@
 ---
-name: unbrowse-node
+name: unbrowse
 description: Use websites through the Unbrowse node on this machine instead of a browser. Say what you want with unbrowse_do and the url of a page that does it - the node calls the route that does it, or its browser walks the page once, keeps the call that answers your goal and calls that - and get the site's JSON back. When a page needs clicks or typing, drive the node's browser with unbrowse_browse and it learns from every step. Use whenever a task needs data from, or an action on, a website.
 ---
 
-# unbrowse-node
+# unbrowse
 
 The Unbrowse app runs a node on this machine. A **route** is a website's own API call, learned once and replayed
 without a browser. You drive it; the owner only watches, approves big payments and handles the money.
+
+## Install (once)
+
+`npm install -g unbrowse` (or `pip install unbrowse`) brings everything on an Apple silicon Mac: the node, its browser,
+`unb`, the SDK and this skill. `unbrowse start` runs the node; `unbrowse do …`, `unbrowse browse …` and the rest are
+`unb`'s commands. The Unbrowse app carries the same node, so with the app running there's nothing to start.
 
 ## Connect (once)
 
@@ -80,7 +86,7 @@ unb call <route id> q=tauri
 
 ## TypeScript and Python
 
-`@unbrowse/node` and `unbrowse-node` (in `unbrowse-sdk/`) wrap the same API: `do`, `browser()` for driving pages by
+The `unbrowse` package, for TypeScript and Python (in `unbrowse-sdk/`), wraps the same API: `do`, `browser()` for driving pages by
 hand, `search` and `call`. Both read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN`.
 
 ```ts
