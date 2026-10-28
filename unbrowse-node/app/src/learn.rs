@@ -405,6 +405,47 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
     (out, "the rule")
 }
 
+/// The pages of `url`'s site where `goal` was learned before, other than `url` itself.
+fn pages_learned_for(url: &str, goal: &str) -> Vec<String> {
+    let said = crate::api::goal_words(goal);
+    let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of));
+    store::load_routes()
+        .into_iter()
+        .filter(|r| !said.is_empty() && crate::api::goal_words(&r.what) == said && r.root != url)
+        .filter(|r| url::Url::parse(&r.root).ok().and_then(|u| u.host_str().map(site_of)) == site)
+        .map(|r| r.root)
+        .collect()
+}
+
+/// The pieces of `url`'s path that are the caller's: those `found` holds, and those where the page differs from
+/// `others`, pages on its host with as many pieces where the same goal was learned before. Two pages that do one goal
+/// differ just where they were asked for different things (the item, its name) and agree on the site's own route
+/// words. Each is named for the route word before it, or for its place when an input stands there.
+pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[String]) -> Vec<(String, String)> {
+    let Ok(u) = url::Url::parse(url) else { return found };
+    let pieces = |u: &url::Url| -> Vec<String> {
+        u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default()
+    };
+    let segs = pieces(&u);
+    let mut differ = std::collections::BTreeSet::new();
+    for other in others.iter().filter_map(|o| url::Url::parse(o).ok()).filter(|o| o.host_str() == u.host_str()) {
+        let theirs = pieces(&other);
+        if theirs.len() == segs.len() {
+            differ.extend((0..segs.len()).filter(|&i| segs[i].len() >= 2 && segs[i] != theirs[i]));
+        }
+    }
+    let mut at: std::collections::BTreeSet<usize> = (0..segs.len()).filter(|&i| found.iter().any(|(_, v)| *v == segs[i])).collect();
+    if differ.is_subset(&at) {
+        return found;
+    }
+    at.extend(differ);
+    let named = |i: usize| match i.checked_sub(1).filter(|j| !at.contains(j)).map(|j| segs[j].to_lowercase()) {
+        Some(word) if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => word.replace('-', "_"),
+        _ => format!("part{i}"),
+    };
+    at.iter().map(|&i| (named(i), segs[i].clone())).collect()
+}
+
 /// Clef, the decision model, when this machine has a key for it: `TYPESAFE_API_KEY`, else the Keychain item
 /// `network.unbrowse.clef` / `api-key` (add it with `security add-generic-password -s network.unbrowse.clef -a api-key -w`).
 fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
@@ -736,6 +777,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     let guard = walks.0.lock().unwrap();
     let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
     let (in_path, inputs_by) = path_inputs(url, goal, trace);
+    let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
     let query_values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
     let scores = rule_scores(trace, &view, goal, &query_values, &[]);
     let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
@@ -1465,6 +1507,22 @@ mod tests {
     /// The rule's pick from a walk already recorded, without a browser: `UNBROWSE_WALK` is a capture log
     /// (`…/learn_<id>.jsonl`), `UNBROWSE_URL` the page it walked, `UNBROWSE_GOAL` the goal. Prints every candidate
     /// with its score and what its answer holds, then the pick.
+    #[test]
+    fn two_pages_of_one_goal_differ_where_they_are_asked_for_different_things() {
+        let earlier = ["https://shop.example/c/shoes/item/a1b2c3/red-runner/".to_string()];
+        let got = with_other_pages("https://shop.example/c/hats/item/z9y8x7/wool-cap/", Vec::new(), &earlier);
+        assert_eq!(
+            got,
+            [("c".to_string(), "hats".to_string()), ("item".to_string(), "z9y8x7".to_string()), ("part4".to_string(), "wool-cap".to_string())]
+        );
+        // What the walk found already stays as it was named when the other pages add nothing.
+        let found = vec![("q".to_string(), "hats".to_string())];
+        assert_eq!(with_other_pages("https://shop.example/c/hats/", found.clone(), &["https://shop.example/c/shoes/".to_string()][..0]), found);
+        // A page of another shape, or on another host, says nothing.
+        assert!(with_other_pages("https://shop.example/c/hats/item/z9y8x7/", Vec::new(), &earlier).is_empty());
+        assert!(with_other_pages("https://other.example/c/hats/item/z9y8x7/wool-cap/", Vec::new(), &earlier).is_empty());
+    }
+
     #[test]
     #[ignore]
     fn pick_from_a_recorded_walk() {
