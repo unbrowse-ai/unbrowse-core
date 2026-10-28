@@ -20,6 +20,8 @@ pub const Extra = struct {
     warn: Color,
     fail_text: Color,
     selected: Color,
+    /// A panel's outer frame, the grey its header sits on: lighter than the well (Quartz's --surface-frame).
+    panel: Color,
 };
 
 const ink = Color.hex(0x1f2550);
@@ -72,6 +74,7 @@ const extra_light: Extra = .{
     .warn = .hex(0x8a5a0a),
     .fail_text = .hex(0xb3302a),
     .selected = ink.alpha(0.09),
+    .panel = .hex(0xf5f7fb),
 };
 
 const extra_dark: Extra = .{
@@ -85,6 +88,7 @@ const extra_dark: Extra = .{
     .warn = .hex(0xe8b45a),
     .fail_text = .hex(0xf08a7c),
     .selected = cream.alpha(0.12),
+    .panel = .hex(0x232a5a),
 };
 
 /// The palette for the system's appearance: the window's theme follows it,
@@ -146,30 +150,62 @@ pub fn header(c: *ui.Context, t: []const u8, description: []const u8) Header {
     return .{ .row = r };
 }
 
-/// A panel: a framed sheet with a title and its meta on one line; draw the
-/// body, then `end`.
+/// A panel, as Quartz's: a grey frame with its header on the grey and the
+/// content in one white group 4px inside it. Draw the body, then `end`.
 pub const Panel = struct {
     box: ui.Div,
+    /// Ends the body `panelBody` opened, then the frame.
     pub fn end(p: Panel) void {
+        p.box.c.end();
         p.box.end();
     }
 };
 
 /// Opens a panel and its header row (title, meta, then whatever the caller
-/// puts on the right); `panelBody` closes the header, then the body, then `end`.
+/// puts on the right); `panelBody` closes the header and opens the body,
+/// then `end`.
 pub fn panel(c: *ui.Context, t: []const u8, meta: []const u8) Panel {
-    const box = ui.div(c).column().wFull().bg(c.theme.surface).border(x(c).frame).rounded(12).clip();
-    _ = ui.div(c).row().wFull().px(16).h(44).gap(10).itemsCenter();
-    ui.text(c, t, .{ .size = 14, .weight = .semibold });
-    if (meta.len > 0) ui.text(c, meta, .{ .size = 12.5, .color = x(c).text3 });
-    ui.spacer(c);
+    const box = frame(c);
+    head(c, t, meta);
     return .{ .box = box };
 }
 
-/// Ends a panel's header row and draws its rule: what follows is the body.
+/// Ends a panel's header row and opens its white body: what follows is in it.
 pub fn panelBody(c: *ui.Context) void {
     c.end();
-    rule(c);
+    _ = inset(c);
+}
+
+/// A panel that fills the height its column gives it, its body growing with it: one beside taller panels.
+pub fn panelFill(c: *ui.Context, t: []const u8, meta: []const u8) Panel {
+    const box = frame(c).grow();
+    head(c, t, meta);
+    return .{ .box = box };
+}
+
+/// `panelBody` for a `panelFill`.
+pub fn panelBodyFill(c: *ui.Context) void {
+    c.end();
+    _ = inset(c).grow();
+}
+
+/// The grey frame of a panel or a table; 4px of it shows around the white body.
+fn frame(c: *ui.Context) ui.Div {
+    return ui.div(c).column().wFull().bg(x(c).panel).border(x(c).frame).rounded(12).px(4).pb(4).clip();
+}
+
+/// A frame's 40px header on the grey, with no rule under it: the title, then its meta, quieter. Left open for an
+/// action on the right.
+fn head(c: *ui.Context, t: []const u8, meta: []const u8) void {
+    _ = ui.div(c).row().wFull().px(8).h(40).gap(8).itemsCenter();
+    ui.text(c, t, .{ .size = 13.5, .weight = .medium });
+    if (meta.len > 0) ui.text(c, meta, .{ .size = 13, .color = x(c).text3 });
+    ui.spacer(c);
+}
+
+/// The white group inside a frame, its corner the frame's less the gap.
+fn inset(c: *ui.Context) ui.Div {
+    return ui.div(c).column().wFull().bg(c.theme.surface).border(x(c).hair).rounded(8).clip();
 }
 
 /// A padded column inside a panel's body.
@@ -244,6 +280,15 @@ pub fn chip(c: *ui.Context, s: []const u8, warn: bool) void {
     ui.text(c, s, .{ .size = 11.5, .weight = .medium, .color = if (warn) x(c).warn else c.theme.text });
 }
 
+/// A switch, on in ink as Quartz's (the theme's success green is for status).
+pub fn toggle(c: *ui.Context, v: *bool) bool {
+    const saved = c.theme;
+    defer c.theme = saved;
+    c.theme.success = c.theme.accent;
+    if (c.theme.dark) c.theme.knob = c.theme.accent_text;
+    return ui.toggle(c, "", v);
+}
+
 // ---- buttons ----
 
 pub fn primary(c: *ui.Context, s: []const u8, opts: struct { disabled: bool = false, loading: bool = false, size: kit.Size = .sm }) bool {
@@ -267,34 +312,39 @@ pub fn danger(c: *ui.Context, s: []const u8, opts: struct { disabled: bool = fal
 /// A column of a table: its width (0 grows) and whether it's right-aligned.
 pub const Col = struct { name: []const u8, w: f32 = 0, end: bool = false };
 
+/// A table: its frame, the title on the grey, and the rows in the white body
+/// under their column names; `end` closes both.
+pub const Table = struct {
+    box: ui.Div,
+    pub fn end(t: Table) void {
+        t.box.c.end();
+        t.box.end();
+    }
+};
+
 /// A table's frame and header row; rows go in with `cell`.
-pub fn tableHead(c: *ui.Context, t: []const u8, n: []const u8, cols: []const Col) ui.Div {
+pub fn tableHead(c: *ui.Context, t: []const u8, n: []const u8, cols: []const Col) Table {
     return tableHeadAction(c, t, n, cols, "", null);
 }
 
 /// A table with a button in its header; `clicked` says whether it was.
-pub fn tableHeadAction(c: *ui.Context, t: []const u8, n: []const u8, cols: []const Col, action: []const u8, clicked: ?*bool) ui.Div {
-    const box = ui.div(c).column().wFull().bg(c.theme.surface).border(x(c).frame).rounded(12).clip();
-    {
-        const h = ui.div(c).row().wFull().px(16).h(44).gap(8).itemsCenter();
-        defer h.end();
-        ui.text(c, t, .{ .size = 14, .weight = .semibold });
-        if (n.len > 0) ui.text(c, n, .{ .size = 12.5, .color = x(c).text3 });
-        if (action.len > 0) {
-            ui.spacer(c);
-            const hit = secondary(c, action, .{ .size = .xs });
-            if (clicked) |p| p.* = hit;
-        }
+pub fn tableHeadAction(c: *ui.Context, t: []const u8, n: []const u8, cols: []const Col, action: []const u8, clicked: ?*bool) Table {
+    const box = frame(c);
+    head(c, t, n);
+    if (action.len > 0) {
+        const hit = secondary(c, action, .{ .size = .xs });
+        if (clicked) |p| p.* = hit;
     }
-    rule(c);
-    const r = ui.div(c).row().wFull().px(16).py(8).gap(12).bg(x(c).well.alpha(0.6));
+    c.end();
+    _ = inset(c);
+    const r = ui.div(c).row().wFull().px(12).py(8).gap(12);
     defer r.end();
     for (cols) |col| {
         const cell = cellBox(c, col);
         defer cell.end();
-        ui.text(c, col.name, .{ .size = 12, .weight = .medium, .color = x(c).text2 });
+        ui.text(c, col.name, .{ .size = 12, .weight = .medium, .color = x(c).text3 });
     }
-    return box;
+    return .{ .box = box };
 }
 
 /// A table cell's box for `col`.
@@ -309,7 +359,7 @@ pub fn cellBox(c: *ui.Context, col: Col) ui.Div {
 pub fn tableRow(c: *ui.Context, key: []const u8, failing: bool) ui.Div {
     ui.key(c, key);
     rule(c);
-    var r = ui.div(c).row().wFull().px(16).py(10).gap(12).itemsStart();
+    var r = ui.div(c).row().wFull().px(12).py(10).gap(12).itemsStart();
     if (failing) r = r.bg(c.theme.danger.alpha(0.05));
     return r;
 }
@@ -328,13 +378,13 @@ pub fn stat(c: *ui.Context, lbl: []const u8, value: []const u8, unit: []const u8
     {
         const r = ui.div(c).row().gap(6).itemsEnd();
         defer r.end();
-        ui.text(c, value, .{ .size = if (big) 30 else 22, .weight = .semibold, .color = if (big) x(c).run else c.theme.text });
+        ui.text(c, value, .{ .size = if (big) 36 else 22, .weight = .medium, .color = c.theme.text });
         if (unit.len > 0) ui.text(c, unit, .{ .size = 13, .weight = .medium, .color = x(c).text3 });
     }
     if (description.len > 0) small(c, description);
 }
 
-/// A bar chart of `values` with `labels` under them, drawn as boxes.
+/// A bar chart of `values` with `labels` under them, drawn as boxes in the run blue mark (Quartz's hue-3).
 pub fn bars(c: *ui.Context, values: []const f64, labels: []const []const u8, height: f32) void {
     var top: f64 = 0;
     for (values) |v| top = @max(top, v);
@@ -346,7 +396,7 @@ pub fn bars(c: *ui.Context, values: []const f64, labels: []const []const u8, hei
         const col = ui.div(c).column().grow().gap(4).itemsCenter();
         defer col.end();
         const h: f32 = @floatCast(@max(2, v / top * height));
-        const b = ui.div(c).wFull().h(h).rounded(3).bg(x(c).run.alpha(0.75));
+        const b = ui.div(c).wFull().h(h).rounded(3).bg(Color.hex(0x7ea4ff));
         b.end();
         ui.text(c, labels[i], .{ .size = 10, .color = x(c).text3 });
     }

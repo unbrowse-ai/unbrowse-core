@@ -3,10 +3,9 @@
 //! node if nothing answers, and leaves it running when it closes: agents
 //! keep working without the window.
 //!
-//! It shows the node's web window (app/ui) in a webview; `--web=<url>` loads
-//! it from there (its dev server, for reloads as you edit). `--native` (or
-//! `--screen=<name>`) shows the native screens instead, as does a window whose
-//! web window isn't built.
+//! `--web` shows the node's web window (app/ui) in a webview instead of the
+//! native screens; `--web=<url>` loads it from there (its dev server, for
+//! reloads as you edit). Without its build the native screens show instead.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const api = @import("api.zig");
@@ -110,14 +109,11 @@ pub fn main(init: std.process.Init) !void {
     dockIcon();
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var native = false;
-    var url: ?[]const u8 = null;
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--native") or std.mem.startsWith(u8, arg, "--screen=")) native = true;
-        if (std.mem.startsWith(u8, arg, "--web=")) url = arg["--web=".len..];
-    }
-    if (!native) {
-        if (openWeb(init, app, gpa, net.exe_dir, url)) |_| return app.run() else |_| {}
+        if (std.mem.eql(u8, arg, "--web") or std.mem.startsWith(u8, arg, "--web=")) {
+            const url = if (arg.len > "--web=".len) arg["--web=".len..] else null;
+            if (openWeb(init, app, gpa, net.exe_dir, url)) |_| return app.run() else |_| break;
+        }
     }
 
     state.init(gpa, init.io, &net);
