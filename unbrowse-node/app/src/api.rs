@@ -1,18 +1,19 @@
 //! The node's door for agents, on this machine only (127.0.0.1). An agent authenticates with the token from its
-//! setup string and does everything itself: finds a route by what it wants, has the node learn one when none fits
-//! (the node's browser walks the page and picks the call that answers the goal), and calls it. Logins are offered
-//! as references, never values. The owner's window only watches, approves and handles the money.
+//! setup string and says what it wants: the node calls the route that does it, or learns one from the page (its
+//! browser walks the page and keeps the call that answers the goal) and calls that, or opens the page for the
+//! agent to drive by hand when the page needs hands. Learning is never asked for: it happens on every walk and every
+//! step of browsing. Logins are offered as references, never values. The owner's window only watches, approves and
+//! handles the money.
 //!
-//! The same three verbs, two ways:
+//! The same verbs, two ways:
 //!
-//!   HTTP   GET  /v1/routes?q=hn+search
-//!          POST /v1/learn                {"url": "https://hn.algolia.com/?q=rust", "goal": "search HN stories"}
+//!   HTTP   POST /v1/do                   {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust"}
 //!          POST /v1/browse               {"do": ["open", "https://example.com"]}, then {"do": ["click", "@e3"]}
-//!          POST /v1/learn                {"browsed": true, "goal": "send a message"}: learn from that browsing
+//!          GET  /v1/routes?q=hn+search
 //!          POST /v1/routes/{id}/call     {"inputs": {"q": "tauri"}, "pays_usd": 12.5?}
 //!          GET  /v1/whoami, GET /v1/logins
-//!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_search, unbrowse_learn, unbrowse_call,
-//!          unbrowse_browse
+//!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_search,
+//!          unbrowse_call
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -137,6 +138,7 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
     };
     let (who2, eye2, goal2, verb2) = (who.clone(), eye.clone(), goal.clone(), verb.clone());
     let opened_for = goal.trim().to_string();
+    let n = node.clone();
     let out = tokio::task::spawn_blocking(move || {
         let goal = goal2;
         let named = Some(site.as_str()).filter(|s| !s.is_empty());
@@ -154,7 +156,10 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
         if closes {
             crate::browse::set_goal(&on, "");
         }
-        let done = crate::browse::act(&args, named, &who2);
+        let done = match crate::browse::vault_fill(&args) {
+            Some(_) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, keys)),
+            None => crate::browse::act(&args, named, &who2),
+        };
         if learning && acts && done.is_ok() {
             // The browser logs a finished request only once it has settled (most of a second, and the next event
             // after): a click that may send what was typed waits long enough to see it, a fill less.
@@ -223,21 +228,93 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
     Ok(reply)
 }
 
-async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String, browsed: bool) -> Result<Value, Fail> {
+/// What an agent wants, done the fastest way there is: the route that does it, called; else the call the page makes
+/// for it, learned from one walk of the page and called; else the page itself, open in the node's browser for the
+/// agent to drive (`unbrowse_browse`), which learns from every step. A write that fails is answered as it failed and
+/// never tried again another way: it may have landed.
+async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
+    let goal = body.goal.trim().to_string();
+    if goal.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'".into()));
+    }
+    let url = body.url.trim().to_string();
+    let routes = store::load_routes();
+    let found = routes_for(&routes, &goal, &url);
+    let sites: std::collections::BTreeSet<String> = found.iter().map(|r| unbrowse_learn::identity::site_of(&r.site)).collect();
+    if sites.len() > 1 {
+        let sites: Vec<String> = sites.into_iter().collect();
+        return Err((StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
+    }
+    // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
+    let mut failed = None;
+    if let Some(route) = found.first().map(|r| (*r).clone()) {
+        let inputs = inputs_for(&route, &url, body.inputs.clone());
+        let r = do_call(node, a, route.id.clone(), inputs, body.pays_usd, body.pays).await?;
+        if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() {
+            return Ok(json!({ "how": "called", "route": route_json(&route), "result": r }));
+        }
+        failed = Some(json!({ "route_id": route.id, "error": r["error"] }));
+    }
+    if url.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "no route does that yet: give url, a page that does it, and the node learns it".into()));
+    }
     if !store::load_settings().map_while_browsing {
-        return Err((StatusCode::FORBIDDEN, "the owner has turned learning off".into()));
+        return Err((StatusCode::FORBIDDEN, "no route does that, and the owner has turned learning off".into()));
     }
-    if goal.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "say what you want from the page in goal".into()));
+    let mut reply = match learn_page(node, &a.name, &url, &goal).await {
+        Ok((route, by)) => {
+            let inputs = inputs_for(&route, &url, body.inputs);
+            let r = do_call(node, a, route.id.clone(), inputs, body.pays_usd, body.pays).await?;
+            json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": r })
+        }
+        // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
+        // here, in the node's browser, and every step it takes is learned from.
+        Err(why) => {
+            let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone()).await?;
+            let site = opened["site"].as_str().unwrap_or_default().to_string();
+            let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new()).await?;
+            json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
+                    "next": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." })
+        }
+    };
+    if let Some(f) = failed {
+        reply["route_failed"] = f;
     }
-    if !browsed && url.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "give the url of a page that shows it, or browsed: true to learn from your browsing".into()));
-    }
-    let n = node.clone();
-    let who = a.name.clone();
+    Ok(reply)
+}
+
+/// The routes that do `goal`: what each does says the same words, in any order and case, on the site of `url` when
+/// one is given. Never a guess: a route that only shares some words with the goal isn't called for it.
+fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
+    let said = goal_words(goal);
+    let on = url::Url::parse(url).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of));
+    routes
+        .iter()
+        .filter(|r| !said.is_empty() && goal_words(&r.what) == said)
+        .filter(|r| on.as_ref().is_none_or(|s| &unbrowse_learn::identity::site_of(&r.site) == s))
+        .collect()
+}
+
+fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`), then the agent's
+/// own, which win.
+fn inputs_for(route: &store::Route, url: &str, given: HashMap<String, String>) -> HashMap<String, String> {
+    let mut inputs: HashMap<String, String> = url::Url::parse(url)
+        .map(|u| u.query_pairs().filter(|(k, _)| route.inputs.iter().any(|i| i.name == *k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
+        .unwrap_or_default();
+    inputs.extend(given);
+    inputs
+}
+
+/// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.
+async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), String> {
+    let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
     let out = tokio::task::spawn_blocking(move || {
         let events = n.events.clone();
         // Pictures are their own small event (the window fetches the bytes); the rest is the eye's.
@@ -245,21 +322,13 @@ async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String, browse
             learn::Eye::Frame(note) => events.emit("frame", note),
             _ => events.tell("eye", &e),
         };
-        let r = if browsed {
-            let site = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(String::from)).or_else(crate::browse::last_site);
-            match site {
-                Some(site) => learn::learn_browsed(&site, &goal, &who, &eye),
-                None => Err("browse a site with unbrowse_browse first".into()),
-            }
-        } else {
-            learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye).map(|(r, by)| (r, by, Vec::new()))
-        };
-        if let Ok((route, _, _)) = &r {
+        let r = learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye);
+        if let Ok((route, _)) = &r {
             store::log_activity(&store::Activity {
                 at: store::now(),
                 who,
                 site: route.site.clone(),
-                what: format!("Asked the node to learn {}", route.what),
+                what: format!("Learned {}", route.what),
                 kind: "learn".into(),
                 result: "done".into(),
                 ms: None,
@@ -271,10 +340,9 @@ async fn do_learn(node: &Arc<Node>, a: &Agent, url: String, goal: String, browse
         r
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| e.to_string())?;
     let _ = node.events.emit("activity", ());
-    let (route, by, notes) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    Ok(json!({ "route": route_json(&route), "picked_by": by, "notes": notes, "next": format!("call it: POST /v1/routes/{}/call", route.id) }))
+    out
 }
 
 async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, pays_usd: Option<f64>, pays: bool) -> Result<Value, Fail> {
@@ -289,7 +357,7 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
             }
             return do_remote_call(node, a, &id, inputs).await;
         }
-        None => return Err((StatusCode::NOT_FOUND, "no such route; search or learn one".into())),
+        None => return Err((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into())),
     };
     let pays = pays || pays_usd.is_some();
     if agents::needs_approval(a, pays_usd, pays) {
@@ -318,6 +386,8 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
             _ => return Err((StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into())),
         }
     }
+    let inputs = vault::fill_inputs(crate::DEV, node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?, &route, &inputs)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
     let who = a.name.clone();
     let route_id = id.clone();
     let started = run::CallEvent::start(&route, &a.name, Some(a.index));
@@ -492,13 +562,17 @@ async fn routes(State(node): State<Arc<Node>>, headers: HeaderMap, Query(q): Que
 }
 
 #[derive(Deserialize)]
-struct LearnBody {
+struct DoBody {
+    goal: String,
+    /// A page that does it, learned from when no route does yet.
     #[serde(default)]
     url: String,
-    goal: String,
-    /// Learn from the agent's own browsing through the node, rather than a fresh walk of `url`.
     #[serde(default)]
-    browsed: bool,
+    inputs: HashMap<String, String>,
+    #[serde(default)]
+    pays_usd: Option<f64>,
+    #[serde(default)]
+    pays: bool,
 }
 
 #[derive(Deserialize)]
@@ -520,12 +594,12 @@ async fn browse_page(State(node): State<Arc<Node>>, headers: HeaderMap, Json(bod
     reply(do_browse(&node, &a, body.args, body.site, body.goal).await)
 }
 
-async fn learn_route(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Json<LearnBody>) -> Reply {
+async fn do_it(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Json<DoBody>) -> Reply {
     let a = match agent(&node, &headers) {
         Ok(a) => a,
         Err((s, m)) => return refuse(s, &m),
     };
-    reply(do_learn(&node, &a, body.url, body.goal, body.browsed).await)
+    reply(do_goal(&node, &a, body).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -564,21 +638,23 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
         },
         {
-            "name": "unbrowse_learn",
-            "description": "When no route fits: the node's browser walks the page once, finds the request that answers your goal, and keeps it as a route you can call from then on without a browser. Put what you'd search for in the URL's query (it becomes the route's input). Takes a few seconds. After doing something by hand with unbrowse_browse (logging in, posting, sending a message), call this with browsed: true and the goal: what you typed becomes the route's inputs, and the route stays the owner's.",
+            "name": "unbrowse_do",
+            "description": "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. The reply's result is a call's (ok, data, retry); how says which way it went (called, learned, browse).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "A page that shows the data, e.g. https://hn.algolia.com/?q=rust. With browsed, any page of the site browsed, or leave it out for the last one." },
-                    "goal": { "type": "string", "description": "What you want from it, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'" },
-                    "browsed": { "type": "boolean", "description": "Learn from what you did with unbrowse_browse instead of a fresh walk." }
+                    "goal": { "type": "string", "description": "What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time." },
+                    "url": { "type": "string", "description": "A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs." },
+                    "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values by the route's input names; they win over the url's." },
+                    "pays_usd": { "type": "number", "description": "What the call spends on the site, if it pays: over your key's threshold it waits for the owner." },
+                    "pays": { "type": "boolean", "description": "The call pays, and you can't say how much." }
                 },
                 "required": ["goal"]
             }
         },
         {
             "name": "unbrowse_browse",
-            "description": "The node's browser, by hand, for what no route does yet: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. It runs in the site's own profile, so logins hold; a check only a person can pass shows in the node's window for the owner. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js>, screenshot, close.",
+            "description": "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. It runs in the site's own profile, so logins hold; a check only a person can pass shows in the node's window for the owner. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js>, screenshot, close.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -606,6 +682,13 @@ fn tools() -> Value {
     ])
 }
 
+/// A tool's object of values, each as a string (a number sent bare is its text).
+fn strings(v: Option<&Value>) -> HashMap<String, String> {
+    v.and_then(|i| i.as_object())
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect())
+        .unwrap_or_default()
+}
+
 async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<Value>) -> (StatusCode, Json<Value>) {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or_default();
@@ -620,7 +703,7 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
-            "instructions": "Unbrowse turns websites into calls. Search for a route first; if none fits, learn one from a page that shows the data; then call it. Calls go straight to the site's own API, no browser. When a task needs a page driven by hand, use unbrowse_browse, never another browser: the node learns from it as you go."
+            "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. When unbrowse_do says the page needs hands, drive it with unbrowse_browse, never another browser: the node learns from every step."
         })),
         "ping" => ok(json!({})),
         "tools/list" => ok(json!({ "tools": tools() })),
@@ -634,7 +717,16 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
             let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
             let r = match name {
                 "unbrowse_search" => Ok(do_search(&node, &s("query")).await),
-                "unbrowse_learn" => do_learn(&node, &a, s("url"), s("goal"), args.get("browsed").and_then(|b| b.as_bool()).unwrap_or(false)).await,
+                "unbrowse_do" => {
+                    let body = DoBody {
+                        goal: s("goal"),
+                        url: s("url"),
+                        inputs: strings(args.get("inputs")),
+                        pays_usd: args.get("pays_usd").and_then(|v| v.as_f64()),
+                        pays: args.get("pays").and_then(|v| v.as_bool()).unwrap_or(false),
+                    };
+                    do_goal(&node, &a, body).await
+                }
                 "unbrowse_browse" => {
                     let steps: Vec<String> = args
                         .get("do")
@@ -644,14 +736,10 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
                     do_browse(&node, &a, steps, s("site"), s("goal")).await
                 }
                 "unbrowse_call" if s("route_id").is_empty() => {
-                    return err(-32602, "unbrowse_call needs route_id: the id unbrowse_search or unbrowse_learn returned".into())
+                    return err(-32602, "unbrowse_call needs route_id: the id unbrowse_search or unbrowse_do returned".into())
                 }
                 "unbrowse_call" => {
-                    let inputs: HashMap<String, String> = args
-                        .get("inputs")
-                        .and_then(|i| i.as_object())
-                        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect())
-                        .unwrap_or_default();
+                    let inputs = strings(args.get("inputs"));
                     let pays = args.get("pays").and_then(|v| v.as_bool()).unwrap_or(false);
                     do_call(&node, &a, s("route_id"), inputs, args.get("pays_usd").and_then(|v| v.as_f64()), pays).await
                 }
@@ -757,7 +845,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
     let app = Router::new()
         .route("/v1/whoami", get(whoami))
         .route("/v1/routes", get(routes))
-        .route("/v1/learn", post(learn_route))
+        .route("/v1/do", post(do_it))
         .route("/v1/browse", post(browse_page))
         .route("/v1/routes/{id}/call", post(call))
         .route("/v1/remote/call/{id}", post(serve_remote_call))
@@ -767,4 +855,44 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .merge(owner);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| format!("port {port}: {e}"))?;
     axum::serve(listener, app).await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(id: &str, site: &str, what: &str, inputs: &[&str]) -> store::Route {
+        serde_json::from_value(json!({
+            "id": id, "site": site, "what": what, "method": "GET", "path": "/", "root": format!("https://{site}/"),
+            "inputs": inputs.iter().map(|n| json!({ "name": n, "secret": false, "default": null })).collect::<Vec<_>>(),
+            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 0,
+            "graph": { "steps": [], "provisional": false }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_route_does_a_goal_that_says_its_words() {
+        let routes = [route("a", "hn.algolia.com", "Search HN stories", &["q"]), route("b", "news.example", "search news stories", &[])];
+        let ids = |goal: &str, url: &str| routes_for(&routes, goal, url).iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids("search hn stories", ""), ["a"]);
+        assert_eq!(ids("stories, HN: search", ""), ["a"]);
+        // Sharing words isn't doing it: no guess.
+        assert!(ids("search stories", "").is_empty());
+        assert!(ids("search HN stories and comments", "").is_empty());
+        assert!(ids("", "").is_empty());
+        // A url keeps it to that site.
+        assert_eq!(ids("search hn stories", "https://hn.algolia.com/?q=rust"), ["a"]);
+        assert!(ids("search hn stories", "https://news.example/").is_empty());
+    }
+
+    #[test]
+    fn the_urls_query_fills_the_inputs_it_names_and_the_agents_win() {
+        let r = route("a", "hn.algolia.com", "search HN stories", &["q", "page"]);
+        let got = inputs_for(&r, "https://hn.algolia.com/?q=rust&utm=x", HashMap::new());
+        assert_eq!(got, HashMap::from([("q".to_string(), "rust".to_string())]));
+        let got = inputs_for(&r, "https://hn.algolia.com/?q=rust", HashMap::from([("q".to_string(), "zig".to_string())]));
+        assert_eq!(got["q"], "zig");
+        assert!(inputs_for(&r, "", HashMap::new()).is_empty());
+    }
 }

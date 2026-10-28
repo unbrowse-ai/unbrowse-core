@@ -1,0 +1,146 @@
+# Every part of the repository, built and tested on Blacksmith runners. The node and its window are macOS apps (the
+# Keychain, WebKit), so they run on macOS; everything else runs on Linux.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-typescript:
+    name: SDK (TypeScript)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: unbrowse-sdk/typescript
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: unbrowse-sdk/typescript/package-lock.json
+      - run: npm ci
+      - run: npm test
+
+  sdk-python:
+    name: SDK (Python ${{ matrix.python }})
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    defaults:
+      run:
+        working-directory: unbrowse-sdk/python
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+
+  ui:
+    name: Web window
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: unbrowse-node/app/ui
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
+      # Type-checks the window and the SDK source it imports, then bundles.
+      - run: bun run build
+
+  engine:
+    name: Browser engine
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            unbrowse-browser/core -> target
+            unbrowse-browser/cli -> target
+      - name: Test the engine
+        working-directory: unbrowse-browser/core
+        run: cargo test --locked
+      # Four tests time a fake browser or daemon against tight deadlines, two of them through a process-wide socket
+      # directory, which a full parallel run can trip: they run one at a time after the rest.
+      - name: Test the CLI
+        working-directory: unbrowse-browser/cli
+        run: >-
+          cargo test --locked --
+          --skip test_failed_local_initialization_disconnects_and_reaps
+          --skip test_failed_lightpanda_initialization_disconnects_before_retry
+          --skip cross_origin_command_post_is_rejected_without_relaying_to_daemon
+          --skip same_origin_command_post_relays_without_wildcard_cors
+      - name: Test the CLI's timed tests, one at a time
+        working-directory: unbrowse-browser/cli
+        run: >-
+          cargo test --locked -- --test-threads=1
+          test_failed_local_initialization_disconnects_and_reaps
+          test_failed_lightpanda_initialization_disconnects_before_retry
+          cross_origin_command_post_is_rejected_without_relaying_to_daemon
+          same_origin_command_post_relays_without_wildcard_cors
+
+  node:
+    name: Node
+    runs-on: blacksmith-6vcpu-macos-latest
+    defaults:
+      run:
+        working-directory: unbrowse-node
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # BoringSSL with Chrome's extensions, vendored by the script (vendor/ isn't committed): made once per patch.
+      - uses: actions/cache@v6
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        run: sh scripts/apply-tls-patch.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: unbrowse-node -> target
+      - run: cargo test --workspace --locked
+
+  window:
+    name: Window (nanoui)
+    runs-on: blacksmith-6vcpu-macos-latest
+    defaults:
+      run:
+        working-directory: unbrowse-node/window
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build test
+      - run: zig build
+
+  settlement:
+    name: Settlement contracts
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: unbrowse-settlement
+    steps:
+      - uses: actions/checkout@v7
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.8.5
+      - run: forge test

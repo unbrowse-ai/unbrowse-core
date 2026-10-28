@@ -1,12 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { call, inApp, on, type ChainStatus, type Identity, type NodeInfo, type Pending, type Settings } from "./core";
+import { call, on, type ChainStatus, type Identity, type NodeInfo, type Pending, type Settings } from "./core";
 
-// Live data from the core. A screen asks for a command's answer with useLive; it reloads when the core reports
-// something changed (activity, the chain coming up, an approval waiting) and on a slow tick for the chain's clock.
+// Live data from the node. A screen asks for a command's answer with useLive; it reloads when the node reports
+// something changed (activity, the chain coming up, an approval waiting), when the line to it comes back (open: what
+// it said while the line was down is gone), and on a slow tick for the chain's clock.
 
 export type Live<T> = { data: T | null; error: string | null; loading: boolean; reload: () => void };
 
-const EVENTS = ["activity", "chain", "approval", "identity"] as const;
+const EVENTS = ["activity", "chain", "approval", "identity", "open"] as const;
 
 export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: number): Live<T> {
   const [state, setState] = useState<{ data: T | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });
@@ -14,17 +15,12 @@ export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: 
   const argsRef = useRef(args);
   argsRef.current = args;
   const reload = useCallback(() => {
-    if (!inApp) {
-      setState({ data: null, error: "Open this in the Unbrowse app: the window talks to the node on this machine.", loading: false });
-      return;
-    }
     call<T>(cmd, argsRef.current)
       .then((data) => setState({ data, error: null, loading: false }))
       .catch((e) => setState((s) => ({ data: s.data, error: String(e), loading: false })));
   }, [cmd, key]);
   useEffect(() => {
     reload();
-    if (!inApp) return;
     const offs = EVENTS.map((e) => on(e, reload));
     const t = every ? setInterval(reload, every) : undefined;
     return () => {
@@ -35,8 +31,8 @@ export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: 
   return { ...state, reload };
 }
 
-/** Runs a core command for an action, with its pending state and its error, and refreshes nothing itself:
- *  the core emits "activity" when it changes something, and every live view reloads. */
+/** Runs a node command for an action, with its pending state and its error, and refreshes nothing itself:
+ *  the node emits "activity" when it changes something, and every live view reloads. */
 export function useAction() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -56,6 +52,7 @@ export function useAction() {
 }
 
 type NodeState = {
+  /** The node answers. Until it first does, assumed so: the window doesn't flash a warning while it asks. */
   live: boolean;
   info: NodeInfo;
   identity: Live<Identity>;
@@ -82,8 +79,8 @@ export function NodeProvider({ children }: { children: ReactNode }) {
     [settings.reload],
   );
   const value = useMemo(
-    () => ({ live: inApp, info: info.data ?? unknownInfo, identity, settings, chain, approvals, saveSettings }),
-    [info.data, identity, settings, chain, approvals, saveSettings],
+    () => ({ live: info.loading || (info.data !== null && info.error === null), info: info.data ?? unknownInfo, identity, settings, chain, approvals, saveSettings }),
+    [info.data, info.error, info.loading, identity, settings, chain, approvals, saveSettings],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

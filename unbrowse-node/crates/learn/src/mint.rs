@@ -442,6 +442,7 @@ impl BrowserMint {
             session: self.session.clone(),
             capture_dir: Some(self.capture_dir.clone()),
             profile: self.profile.clone(),
+            adopt: None,
             headed: false,
             args: {
                 // The browser presents the identity the caller chose: by
@@ -468,9 +469,10 @@ impl BrowserMint {
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,
             Err(e) => {
-                // An unresolved door is not a launch failure: keep the
-                // browser and capture intact instead of launching a second
-                // browser through the CLI and discarding the evidence.
+                // A refusal is not a launch failure: keep the browser and
+                // capture intact instead of launching a second browser through
+                // the CLI and discarding the evidence. The engine has said what
+                // happened, and the CLI would only ask the same question again.
                 if e.starts_with("mint unresolved (") {
                     return Err(MintError::Browser(e));
                 }

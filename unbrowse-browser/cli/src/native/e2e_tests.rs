@@ -1089,6 +1089,7 @@ async fn e2e_lightpanda_auto_launch_can_open_page() {
 }
 
 #[tokio::test]
+#[ignore = "the Unbrowse build refuses the Obscura engine; unbrowse_policy tests the refusal"]
 async fn test_obscura_launch_uses_request_proxy_bypass() {
     let env = EnvGuard::new(&["AGENT_BROWSER_PROXY_BYPASS"]);
     env.set("AGENT_BROWSER_PROXY_BYPASS", "stale-daemon-value");
@@ -1318,6 +1319,7 @@ fn test_obscura_e2e_clears_inherited_connection_modes() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "the Unbrowse build refuses the Obscura engine; unbrowse_policy tests the refusal"]
 async fn test_obscura_e2e_unlaunchable_binary_does_not_attach_to_inherited_cdp() {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;

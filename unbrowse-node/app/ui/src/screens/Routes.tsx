@@ -159,11 +159,11 @@ function HowRoutesArrive() {
       </PanelHeader>
       <PanelBody className="gap-3 p-4">
         <p className="type-body text-text-1">
-          An agent asks for what it wants. When no route fits, the node's browser walks a page that shows it, keeps the call that answers, and every call after goes straight to the site with no browser.
+          An agent says what it wants. When no route does it, the node's browser walks a page that does, keeps the call that answers, and every call after goes straight to the site with no browser.
         </p>
-        <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1">{`unbrowse_search  "hn stories"
-unbrowse_learn   url: https://hn.algolia.com/?q=rust   goal: search Hacker News stories
-unbrowse_call    route_id: <id>   inputs: { "q": "tauri" }`}</pre>
+        <pre className="overflow-x-auto rounded-md bg-well p-3 type-code text-text-1">{`unbrowse_do      goal: search Hacker News stories   url: https://hn.algolia.com/?q=rust
+unbrowse_do      goal: search Hacker News stories   inputs: { "q": "tauri" }
+unbrowse_browse  for a page that needs clicks or typing`}</pre>
         <p className="type-body-sm text-text-2">
           Tools on this node's MCP server at http://127.0.0.1:{port}/mcp, or the same through the unb command and the HTTP API. {live ? "" : "Make an agent key on Wallet to get the setup."}
         </p>

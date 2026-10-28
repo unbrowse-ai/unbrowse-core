@@ -1,0 +1,208 @@
+# unbrowse-node
+
+Python client for the Unbrowse node running on your machine. Say what you want from a website and get the site's
+own answer back.
+No browser on the calling side, no dependencies. Python 3.9+.
+
+A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
+The node keeps the routes, the logins and the browser; this package is how an agent or a script talks to it.
+
+```bash
+pip install unbrowse-node
+```
+
+## Connect
+
+The node's owner makes a key for each agent in the Unbrowse app (Wallet, New agent key). Its setup carries the
+node's address and the agent's token:
+
+```bash
+export UNBROWSE_NODE=http://127.0.0.1:7788
+export UNBROWSE_AGENT_TOKEN=<token>
+```
+
+```python
+from unbrowse_node import UnbrowseNode
+
+node = UnbrowseNode()  # UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE
+print(node.whoami())   # Whoami(agent=..., address=..., node=...)
+```
+
+`UnbrowseNode(token=None, base_url=None, timeout=330)`: `token` defaults to `UNBROWSE_AGENT_TOKEN`; `base_url` to
+`UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeout` is in seconds (`do` may walk a page, which can take a
+minute). The client is synchronous; in async code, wrap calls in `asyncio.to_thread`.
+
+## Say what you want
+
+```python
+r = node.do("search Hacker News stories", url="https://hn.algolia.com/?q=rust")
+
+if r.how == "browse":
+    pass  # The page needs clicks or typing: it's open in the node's browser. See "Drive the browser by hand".
+else:
+    print(r.result.data)  # the site's own JSON
+
+# The same goal again, with a new value: no browser this time.
+node.do("search Hacker News stories", inputs={"q": "tauri"})
+```
+
+`do(goal, url=None, inputs=None, pays_usd=None, pays=False)` takes the fastest way there is:
+
+| `how` | What the node did |
+|---|---|
+| `"called"` | A route already does this goal. It called it; `result` is the call's (tens to hundreds of milliseconds). |
+| `"learned"` | No route did. Its browser walked `url` once, kept the call that answers the goal as a route, and called it. `picked_by` says how it chose. |
+| `"browse"` | Loading the page doesn't answer the goal; it needs clicks or typing. The page is open in the node's browser: `site`, a snapshot in `page`, and `why`. |
+
+A route does a goal when what it does says the same words, in any order and case: keep using the words you started
+with. Put what you'd search for in the url's query (`?q=rust`): the value becomes the route's input, and `inputs`
+win over it. When routes on two sites do the goal, `do` raises `conflict`: pass `url` to say which.
+
+A read route that fails, even after the node walks its page again, is learned afresh from `url`, and `route_failed`
+names the route that broke. A write that fails is answered as it failed, never tried another way.
+
+`search(query)` and `call(route_id, inputs)` are there when you already hold a route id. `search` returns this
+node's routes first; when it has none, routes other nodes serve on the network, marked `remote=True` with a `fee`
+in UNB.
+
+### Writes and retries
+
+A route with `write=True` changes something on the site: it posts, books, buys or sends. Ask before calling one.
+
+A call that doesn't pass returns `ok=False` rather than raising, because what you do next depends on what reached
+the site. The node never sends a failed write twice; `retry` tells you whether you may:
+
+| `retry` | Meaning | Do |
+|---|---|---|
+| `"as_is"` | Nothing that changes the site was sent | Run it again as it was |
+| `"check_first"` | The site may hold the write (`possible_commit=True`) | Look at the site before running it again |
+| `"never"` | The write landed | Don't send it again |
+
+### Payments
+
+| Argument | When |
+|---|---|
+| `pays_usd=12.5` | The call spends money on the site. Above the key's threshold it waits for the owner's approval (up to five minutes; no answer declines). |
+| `pays=True` | It spends money and you can't say how much; or it's a network route and you accept its UNB fee. |
+
+```python
+node.call(route.id, {"seats": 2}, pays_usd=48)
+node.call(network_route.id, {"q": "SIN to NRT"}, pays=True)  # remote routes need this
+```
+
+A listed or network route charges its fee in UNB only when the call passes (`paid_unb` on the result).
+
+## Drive the browser by hand
+
+When `do` answers `how == "browse"` (a login, a form, a message), drive the node's browser. Use it instead of any
+other browser: every step is recorded, and the node learns routes from what you do. Each reply names them in
+`learned`; from then on, `do` with the same goal calls the route instead.
+
+```python
+with node.browser(goal="send a message") as b:  # or node.browser(site=r.site) after do; closes on exit
+    opened = b.open("https://chat.example.com/inbox")
+    if opened.route_for_goal:
+        # A route already does this: skip the clicking.
+        node.call(opened.route_for_goal.route_id, {"text": "on my way"})
+    else:
+        page = b.snapshot(interactive=True)  # page.output: elements with refs like @e4
+        b.fill("@e4", "on my way")
+        sent = b.click("@e5")
+        print(sent.learned)  # [LearnedRoute(route_id=..., what='send a message', inputs=['text'], write=True)]
+```
+
+Pages run in the site's own profile on the node, so logins hold between steps and between runs. The browser runs
+headless; a window appears in the Unbrowse app only when a check needs a person.
+
+| Method | Command |
+|---|---|
+| `open(url, goal=None)` | `open <url>` (a full `http(s)` URL) |
+| `snapshot(interactive=, compact=, depth=, selector=)` | `snapshot -i -c -d <n> -s <sel>` |
+| `click(t)`, `dblclick(t)`, `hover(t)`, `focus(t)` | same names |
+| `fill(t, text)`, `type(t, text)`, `press(key)` | `fill` clears first; `type` keeps what's there |
+| `select(t, value)`, `check(t)`, `uncheck(t)` | same names |
+| `scroll(direction, px=None, selector=None)`, `scroll_into_view(t)` | `scroll`, `scrollintoview` |
+| `upload(t, *files)` | file paths on the node's machine |
+| `get(what, t=None)`, `attr(t, name)`, `is_(state, t)` | `get text\|html\|value\|title\|url\|count\|box\|styles`, `get attr`, `is visible\|enabled\|checked` |
+| `find(by, value, action, action_value=None, name=None, exact=False)` | `find role button click --name Submit` |
+| `wait(target=None, text=, url=, load=, fn=, timeout_ms=)` | `wait`: a selector, a time in ms, or one condition |
+| `back()`, `forward()`, `reload()`, `eval(js)` | same names |
+| `screenshot(path=None, full=False, annotate=False)` | saved on the node's machine; `output` says where |
+| `run(*args)` | any command the node's browser takes, word by word |
+| `close()` | close the site's browser |
+
+`t` is a ref from `snapshot()` (`@e3`) or a CSS selector. Every method returns a `BrowseReply`
+(`site`, `output`, `learned`, `route_for_goal`, `note`). The `Browser` also keeps `site`, `goal`, every route it
+has `learned`, and the latest `route_for_goal`.
+
+The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.
+
+## Logins
+
+```python
+node.logins()  # [Login(ref='vault:example.com:me', site='example.com')]
+
+with node.browser(goal="sign in") as b:
+    b.open("https://example.com/login")
+    b.fill("@e6", "me")
+    b.fill("@e8", "vault:example.com:me")       # the node types the password itself
+    b.click("@e4")
+    # b.learned: a sign-in route whose password input is "vault:example.com:me"
+```
+
+Saved logins come back as references; the values never leave the node. Fill one into a page with `fill(target,
+"vault:<site>:<account>")`: the node types it only into a page on the login's own site, and what the browser says
+back (a field's value, a script's answer) shows the reference, never the password. `vault:new:<site>:<account>`
+makes a login with a fresh derived password, for signing up.
+
+A route learned from that sign-in keeps the reference as its secret input, so `do` and `call` sign in again from
+the vault with no browser. You can pass a reference yourself for a route's secret input on the login's own site;
+any other input refuses it (`forbidden`).
+
+## MCP
+
+The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
+`unbrowse_call`. `mcp_server()` returns the config agent frameworks take:
+
+```python
+node.mcp_server()  # {"type": "http", "url": "http://127.0.0.1:7788/mcp", "headers": {"Authorization": "Bearer …"}}
+```
+
+It carries the token: keep it out of logs. (`repr(node)` never shows it.)
+
+## Errors
+
+A request the node refuses raises `UnbrowseError` with `status`, `code`, `body` and the node's reason as `message`:
+
+| `code` | `status` | Why |
+|---|---|---|
+| `bad_request` | 400 | The node couldn't run the call with these inputs, or a field is missing |
+| `unauthorized` | 401 | No token, or a key that's unknown, revoked or expired |
+| `payment_required` | 402 | A paid route this key isn't authorised for, or past its cap |
+| `forbidden` | 403 | The owner declined (or didn't answer in five minutes), turned learning off, or a vault login can't go where it was sent |
+| `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
+| `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
+| `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
+| `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
+| `unreachable` | 0 | The node isn't running at `base_url` |
+| `timeout` | 0 | No answer within `timeout` |
+
+## HTTP
+
+Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`.
+
+| Method | Route |
+|---|---|
+| `whoami()` | `GET /v1/whoami` |
+| `search(query)` | `GET /v1/routes?q=` |
+| `do(goal, url=None, inputs=None, pays_usd=None, pays=False)` | `POST /v1/do` |
+| `call(id, inputs, pays_usd=None, pays=False)` | `POST /v1/routes/:id/call` |
+| `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal"}`) |
+| `logins()` | `GET /v1/logins` |
+| `mcp_server()` | `POST /mcp` |
+
+## Develop
+
+```bash
+python3 -m unittest discover -s tests   # against a fake node that answers in the API's shapes
+```

@@ -1,0 +1,95 @@
+export const DEFAULT_NODE = "http://127.0.0.1:7788";
+
+/**
+ * Why a request failed. `code` is read from the HTTP status, since the node answers `{ "error": "<why>" }`:
+ *
+ * - `bad_request` (400): a call the node couldn't run with these inputs; an owner command that failed
+ * - `unauthorized` (401): no token, or a key that is unknown, revoked or expired
+ * - `payment_required` (402): a paid route this key isn't authorised for, or past its cap
+ * - `forbidden` (403): the owner declined (or didn't answer in five minutes), or turned learning off
+ * - `not_found` (404): no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given
+ * - `conflict` (409): routes on more than one site do the goal: give `url` to say which
+ * - `unprocessable` (422): the browser or the learner couldn't do it; `message` says why
+ * - `unavailable` (503): the node is paused by its owner, or waiting for Keychain access
+ * - `unreachable` / `timeout` (status 0): the node isn't running, or didn't answer in time
+ */
+export class UnbrowseError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string,
+    readonly body?: unknown,
+  ) {
+    super(message);
+    this.name = "UnbrowseError";
+  }
+}
+
+const CODES: Record<number, string> = {
+  400: "bad_request",
+  401: "unauthorized",
+  402: "payment_required",
+  403: "forbidden",
+  404: "not_found",
+  409: "conflict",
+  422: "unprocessable",
+  502: "bad_gateway",
+  503: "unavailable",
+};
+
+export function env(name: string): string | undefined {
+  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
+}
+
+/** Where a client sends, and with what. */
+export type Line = {
+  baseUrl: string;
+  /** Sent as a Bearer token. Absent: sent without one (a proxy in front of the node adds it). */
+  token?: string;
+  timeoutMs: number;
+  fetch: typeof globalThis.fetch;
+};
+
+export function trimBase(url: string): string {
+  return url.replace(/\/+$/, "");
+}
+
+/**
+ * One request to the node. Answers are JSON unless `raw`, which hands back the response itself. `timeoutMs` 0 waits
+ * as long as the caller's signal lets it (a stream of events).
+ */
+export async function send(line: Line, method: "GET" | "POST", path: string, opts: { body?: unknown; signal?: AbortSignal; raw?: boolean; accept?: string; timeoutMs?: number } = {}): Promise<any> {
+  const limit = opts.timeoutMs ?? line.timeoutMs;
+  const timeout = limit > 0 ? AbortSignal.timeout(limit) : undefined;
+  const signals = [opts.signal, timeout].filter((s): s is AbortSignal => !!s);
+  let res: Response;
+  try {
+    res = await line.fetch(`${line.baseUrl}${path}`, {
+      method,
+      headers: {
+        ...(line.token && { authorization: `Bearer ${line.token}` }),
+        ...(opts.body !== undefined && { "content-type": "application/json" }),
+        ...(opts.accept && { accept: opts.accept }),
+      },
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
+    });
+  } catch (e) {
+    if (opts.signal?.aborted) throw e;
+    if (timeout?.aborted) throw new UnbrowseError(`the node didn't answer within ${limit} ms`, 0, "timeout");
+    throw new UnbrowseError(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+  }
+  if (res.ok && opts.raw) return res;
+  const text = await res.text();
+  let parsed: any = undefined;
+  try {
+    parsed = text ? JSON.parse(text) : undefined;
+  } catch {
+    // Not JSON: kept as text in the error below.
+  }
+  if (!res.ok) {
+    const why = typeof parsed?.error === "string" ? parsed.error : text || res.statusText;
+    throw new UnbrowseError(why, res.status, CODES[res.status] ?? `http_${res.status}`, parsed ?? text);
+  }
+  return parsed;
+}

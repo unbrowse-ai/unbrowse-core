@@ -666,8 +666,8 @@ impl CdpClient {
 
     /// Test-only: count of in-flight commands still awaiting a response, so a
     /// test can assert a cancelled command left no orphaned entry (#1528).
-    #[cfg(test)]
-    pub(crate) async fn pending_len(&self) -> usize {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn pending_len(&self) -> usize {
         self.pending.lock().await.len()
     }
 }

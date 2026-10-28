@@ -13,6 +13,10 @@ pub fn build(b: *std.Build) void {
     }) });
     // A window of its own on Windows, without a console window beside it.
     if (target.result.os.tag == .windows) exe.subsystem = .windows;
+    // The web window's build (app/ui/dist), for `--web` in a build run from this tree.
+    const options = b.addOptions();
+    options.addOptionPathUntracked("ui_dist", b.path("../app/ui/dist"));
+    exe.root_module.addOptions("build_options", options);
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();

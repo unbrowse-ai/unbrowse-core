@@ -1,0 +1,34 @@
+# Unbrowse node SDKs
+
+Clients for the Unbrowse node on your machine. Say what you want from a website and get the site's own answer: the
+node calls the route that does it, or learns one from the page and calls that. Drive the node's browser by hand when a
+page needs it, and the node learns routes from that too.
+
+| Language | Package | Directory |
+|---|---|---|
+| TypeScript (Node 20.3+, Bun, Deno) | `@unbrowse/node` | [typescript/](typescript) |
+| Python 3.9+ | `unbrowse-node` | [python/](python) |
+
+Both wrap the same agent API (`app/src/api.rs` in `unbrowse-node`) with the same verbs, and neither has
+dependencies. Both read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN` from the setup the Unbrowse app shows when it
+makes an agent key.
+
+```ts
+const node = new UnbrowseNode();
+const r = await node.do("search Hacker News stories", { url: "https://hn.algolia.com/?q=rust" });
+```
+
+```python
+node = UnbrowseNode()
+r = node.do("search Hacker News stories", url="https://hn.algolia.com/?q=rust")
+```
+
+The TypeScript package also has the owner's client (`UnbrowseOwner`): everything the Unbrowse window does, with the
+owner's token. The node's web window (`unbrowse-node/app/ui`) is built on it. Python has the agent client only.
+
+For the hosted API at unbrowse.ai, use [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk) instead.
+
+## Changing the API
+
+When the node's agent API changes, change both clients and both fake nodes in their tests together. The fakes
+answer in the API's own shapes, so a test that still passes against a stale fake proves nothing.

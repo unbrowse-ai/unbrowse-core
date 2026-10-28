@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
-import { inApp, onPayload, type Activity, type Agent, type CallEvent, type Route, type Site } from "../core";
+import { onPayload, type Activity, type Agent, type CallEvent, type Route, type Site } from "../core";
 import { uni, type Mood } from "./art";
 
 // This node as the film's city: every site an agent has walked is a building, every route a door on it with the
@@ -93,7 +93,6 @@ export function City({ sites, routes, agents, activity, className }: { sites: Si
   const figures: Figure[] = names.map((name, i) => ({ name, x: 22 + i * 68 }));
 
   useEffect(() => {
-    if (!inApp) return;
     const off = onPayload<CallEvent>("call", (e) =>
       setFlights((fs) => {
         const t = performance.now();

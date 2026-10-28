@@ -1,14 +1,19 @@
 //! What the browser says it is.
 //!
 //! A launch mode is not a product. Chrome's headless build labels itself
-//! `HeadlessChrome` in the user agent and reports a different brand list in
-//! its client hints, so a page learns the session is machine-driven before
-//! any script runs. The browser is Chrome; how it was started is an internal
-//! detail, not part of its identity.
+//! `HeadlessChrome` in the user agent, so a page learns the session is
+//! machine-driven before any script runs. The browser is Chrome; how it was
+//! started is an internal detail, not part of its identity.
 //!
 //! Nothing here names a site, and nothing pretends to be a different browser:
-//! the product and version reported are the ones this Chrome actually is,
-//! minus the launch switch.
+//! the product, brands and version reported are the ones this browser reports
+//! about itself, minus the launch switch. An identity worked out from the user
+//! agent string is a guess at what the browser is, and a guess that names a
+//! product the browser is not (a branded build it isn't, a brand list it never
+//! sends) is a browser no real one matches.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -19,104 +24,118 @@ pub fn honest_user_agent(ua: &str) -> String {
     ua.replace("HeadlessChrome/", "Chrome/")
 }
 
-/// Client hints that agree with `honest_user_agent`: the brands this build of
-/// Chrome actually is, read from its own version.
-pub fn honest_client_hints(ua: &str) -> Option<Value> {
-    let full = full_version(ua)?;
-    let major = full.split('.').next()?.to_string();
-    let platform = platform_of(ua)?;
-    Some(json!({
-        "brands": [
-            { "brand": "Google Chrome", "version": major },
-            { "brand": "Chromium", "version": major },
-            { "brand": "Not=A?Brand", "version": "24" }
-        ],
-        "fullVersionList": [
-            { "brand": "Google Chrome", "version": full },
-            { "brand": "Chromium", "version": full },
-            { "brand": "Not=A?Brand", "version": "24.0.0.0" }
-        ],
-        "fullVersion": full,
-        "platform": platform,
-        // Required by CDP. Read from the host, not guessed: the frozen user
-        // agent string cannot tell macOS 26 from macOS 11.
-        "platformVersion": platform_version(platform),
-        "architecture": architecture_of(ua),
-        "model": "",
-        "mobile": ua.contains("Mobile") || ua.contains("Android"),
-        "bitness": "64",
-        "wow64": false,
-        "formFactors": ["Desktop"]
-    }))
-}
+/// The browser's own account of itself, as a page of its own reads it: the
+/// brands, versions and platform it sends as client hints.
+const OWN_REPORT: &str = r#"(async () => {
+  const d = navigator.userAgentData;
+  if (!d) return null;
+  const h = await d.getHighEntropyValues(
+    ['architecture', 'bitness', 'formFactors', 'fullVersionList', 'model', 'platformVersion', 'wow64']);
+  return { brands: d.brands, mobile: d.mobile, platform: d.platform, ...h };
+})()"#;
 
-/// The host OS version, in the shape Chrome reports in `platformVersion`
-/// (dotted, three parts).
-fn platform_version(platform: &str) -> String {
-    match platform {
-        "macOS" => std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|v| pad_version(v.trim()))
-            .unwrap_or_else(|| "14.0.0".into()),
-        "Windows" => "10.0.0".into(),
-        "Linux" | "Chrome OS" => std::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .unwrap_or_else(|| "6.8.0".into()),
-        _ => "0.0.0".into(),
+/// Client hints for the override, taken from what the browser reported about
+/// itself. Every field is the browser's own; none is filled in.
+pub fn hints_from_report(report: &Value) -> Option<Value> {
+    let brands = report.get("brands")?.as_array()?;
+    if brands.is_empty() {
+        return None;
     }
-}
-
-fn pad_version(v: &str) -> String {
-    let mut parts: Vec<&str> = v.split('.').collect();
-    while parts.len() < 3 {
-        parts.push("0");
+    let mut hints = json!({
+        "brands": brands,
+        "platform": report.get("platform")?.as_str()?,
+        "mobile": report.get("mobile")?.as_bool()?,
+    });
+    for key in [
+        "fullVersionList",
+        "platformVersion",
+        "architecture",
+        "model",
+        "bitness",
+        "wow64",
+        "formFactors",
+    ] {
+        if let Some(value) = report.get(key) {
+            hints[key] = value.clone();
+        }
     }
-    parts.join(".")
-}
-
-fn full_version(ua: &str) -> Option<String> {
-    let at = ua.find("Chrome/")? + "Chrome/".len();
-    let rest = &ua[at..];
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(rest.len());
-    (!rest[..end].is_empty()).then(|| rest[..end].to_string())
-}
-
-/// `platformVersion` is read from the host, never guessed: the frozen macOS
-/// user agent string cannot tell macOS 26 from macOS 11.
-fn platform_of(ua: &str) -> Option<&'static str> {
-    if ua.contains("Android") {
-        Some("Android")
-    } else if ua.contains("iPhone") || ua.contains("iPad") {
-        Some("iOS")
-    } else if ua.contains("Mac OS X") {
-        Some("macOS")
-    } else if ua.contains("Windows") {
-        Some("Windows")
-    } else if ua.contains("CrOS") {
-        Some("Chrome OS")
-    } else if ua.contains("Linux") {
-        Some("Linux")
-    } else {
-        None
+    // CDP requires these three; a browser that reported none of them has said
+    // too little to be repeated faithfully.
+    for key in ["platformVersion", "architecture", "model"] {
+        hints.get(key)?;
     }
+    Some(hints)
 }
 
-fn architecture_of(ua: &str) -> &'static str {
-    if ua.contains("arm64") || ua.contains("aarch64") {
-        "arm"
-    } else {
-        "x86"
+/// What each browser build said about itself, keyed by the build. `None` while
+/// it is being asked: the page the browser is asked on is itself a new target,
+/// and a caller that prepares every new target must not ask again for it.
+fn reports() -> &'static Mutex<HashMap<String, Option<Value>>> {
+    static REPORTS: OnceLock<Mutex<HashMap<String, Option<Value>>>> = OnceLock::new();
+    REPORTS.get_or_init(Default::default)
+}
+
+/// Ask the browser what it is, on a page of its own. Client hints are only
+/// offered to secure documents, and the walked tab is not one yet; the
+/// browser's own `chrome://version` is, opens without the network, and is a
+/// browser page, not a tab anyone is driving.
+pub async fn own_identity(client: &CdpClient) -> Result<Value, String> {
+    let created = client
+        .send_command(
+            "Target.createTarget",
+            Some(json!({ "url": "chrome://version", "background": true })),
+            None,
+        )
+        .await?;
+    let target = created
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or("Target.createTarget returned no targetId")?
+        .to_string();
+    let read = async {
+        let attached = client
+            .send_command(
+                "Target.attachToTarget",
+                Some(json!({ "targetId": target, "flatten": true })),
+                None,
+            )
+            .await?;
+        let session = attached
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or("Target.attachToTarget returned no sessionId")?;
+        // A browser that holds new targets for its debugger holds this one too.
+        let _ = client
+            .send_command("Runtime.runIfWaitingForDebugger", None, Some(session))
+            .await;
+        for _ in 0..40 {
+            let evaluated = client
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(json!({ "expression": OWN_REPORT, "awaitPromise": true, "returnByValue": true })),
+                    Some(session),
+                )
+                .await?;
+            if let Some(report) = evaluated.pointer("/result/value").filter(|v| v.is_object()) {
+                return Ok(report.clone());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Err("the browser did not report its own identity".to_string())
     }
+    .await;
+    let _ = client
+        .send_command("Target.closeTarget", Some(json!({ "targetId": target })), None)
+        .await;
+    read
 }
 
-/// Make the session report the browser it is: the same product and version,
-/// without the launch mode.
+/// Make the session report the browser it is, without the launch mode.
+///
+/// A browser with a window already reports itself, and is left alone. A
+/// headless one is given its own report back with the switch taken out of the
+/// name; when it cannot say what it is, it is left as it is rather than made
+/// into something it is not.
 pub async fn apply_browser_identity(client: &CdpClient, session_id: &str) -> Result<(), String> {
     let version = client
         .send_command_no_params("Browser.getVersion", None)
@@ -127,12 +146,51 @@ pub async fn apply_browser_identity(client: &CdpClient, session_id: &str) -> Res
         .and_then(Value::as_str)
         .ok_or("Browser.getVersion returned no userAgent")?;
     let honest = honest_user_agent(ua);
-    let mut params = json!({ "userAgent": honest });
-    if let Some(hints) = honest_client_hints(&honest) {
-        params["userAgentMetadata"] = hints;
+    if honest == ua {
+        return Ok(());
     }
+    let build = format!(
+        "{} {} {ua}",
+        version.get("product").and_then(Value::as_str).unwrap_or_default(),
+        version.get("revision").and_then(Value::as_str).unwrap_or_default(),
+    );
+    let known = {
+        let mut reports = reports().lock().unwrap_or_else(|e| e.into_inner());
+        match reports.get(&build) {
+            Some(known) => Some(known.clone()),
+            None => {
+                reports.insert(build.clone(), None);
+                None
+            }
+        }
+    };
+    let report = match known {
+        Some(Some(report)) => report,
+        // Being asked right now: this is the page it is being asked on.
+        Some(None) => return Ok(()),
+        None => {
+            let asked = own_identity(client).await;
+            let mut reports = reports().lock().unwrap_or_else(|e| e.into_inner());
+            match asked {
+                Ok(report) => {
+                    reports.insert(build, Some(report.clone()));
+                    report
+                }
+                Err(e) => {
+                    reports.remove(&build);
+                    return Err(e);
+                }
+            }
+        }
+    };
+    let hints = hints_from_report(&report)
+        .ok_or_else(|| format!("the browser's own report is incomplete: {report}"))?;
     client
-        .send_command("Emulation.setUserAgentOverride", Some(params), Some(session_id))
+        .send_command(
+            "Emulation.setUserAgentOverride",
+            Some(json!({ "userAgent": honest, "userAgentMetadata": hints })),
+            Some(session_id),
+        )
         .await
         .map_err(|e| format!("Emulation.setUserAgentOverride: {e}"))?;
     Ok(())
@@ -182,6 +240,22 @@ mod tests {
     const HEADLESS: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36";
     const HEADED: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
 
+    /// What an unbranded Chrome build reported about itself on its own page.
+    fn report() -> Value {
+        json!({
+            "brands": [{ "brand": "Chromium", "version": "155" }, { "brand": "Not(A:Brand", "version": "24" }],
+            "mobile": false,
+            "platform": "macOS",
+            "architecture": "arm",
+            "bitness": "64",
+            "formFactors": ["Desktop"],
+            "fullVersionList": [{ "brand": "Chromium", "version": "155.0.8059.79" }, { "brand": "Not(A:Brand", "version": "24.0.0.0" }],
+            "model": "",
+            "platformVersion": "26.3.1",
+            "wow64": false
+        })
+    }
+
     #[test]
     fn a_launch_mode_leaves_the_product_name() {
         assert_eq!(honest_user_agent(HEADLESS), HEADED);
@@ -193,40 +267,32 @@ mod tests {
     }
 
     #[test]
-    fn hints_name_the_browser_not_the_build_flavour() {
-        let hints = honest_client_hints(&honest_user_agent(HEADLESS)).unwrap();
-        let brands = hints["brands"].as_array().unwrap();
-        assert!(brands.iter().any(|b| b["brand"] == "Google Chrome"));
-        assert!(!brands.iter().any(|b| b["brand"] == "HeadlessChrome"));
-        assert_eq!(hints["platform"], "macOS");
-        assert_eq!(hints["mobile"], false);
+    fn hints_are_the_brands_the_browser_reported_and_no_others() {
+        let hints = hints_from_report(&report()).unwrap();
+        assert_eq!(hints["brands"], report()["brands"]);
+        assert_eq!(hints["fullVersionList"], report()["fullVersionList"]);
     }
 
     #[test]
-    fn hints_carry_the_version_the_user_agent_reports() {
-        let hints = honest_client_hints(&honest_user_agent(HEADLESS)).unwrap();
-        assert_eq!(hints["fullVersion"], "155.0.0.0");
-        assert_eq!(hints["brands"][0]["version"], "155");
+    fn hints_carry_the_platform_the_browser_reported() {
+        let hints = hints_from_report(&report()).unwrap();
+        for key in ["platform", "platformVersion", "architecture", "bitness", "model", "mobile", "wow64", "formFactors"] {
+            assert_eq!(hints[key], report()[key], "{key}");
+        }
     }
 
     #[test]
-    fn platform_version_is_reported_in_chromes_shape() {
-        let hints = honest_client_hints(&honest_user_agent(HEADLESS)).unwrap();
-        let version = hints["platformVersion"].as_str().unwrap();
-        assert_eq!(version.split('.').count(), 3, "{version}");
-        assert!(version.chars().all(|c| c.is_ascii_digit() || c == '.'), "{version}");
+    fn a_report_without_brands_yields_no_hints() {
+        let mut silent = report();
+        silent["brands"] = json!([]);
+        assert!(hints_from_report(&silent).is_none());
+        assert!(hints_from_report(&json!({})).is_none());
     }
 
     #[test]
-    fn windows_and_linux_report_their_platform() {
-        let win = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36";
-        let linux = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36";
-        assert_eq!(honest_client_hints(win).unwrap()["platform"], "Windows");
-        assert_eq!(honest_client_hints(linux).unwrap()["platform"], "Linux");
-    }
-
-    #[test]
-    fn a_user_agent_without_a_version_yields_no_hints() {
-        assert!(honest_client_hints("something else entirely").is_none());
+    fn a_report_missing_what_cdp_requires_yields_no_hints() {
+        let mut partial = report();
+        partial.as_object_mut().unwrap().remove("platformVersion");
+        assert!(hints_from_report(&partial).is_none());
     }
 }
