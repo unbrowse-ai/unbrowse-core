@@ -140,7 +140,7 @@ fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &Atomic
                                         reporting.insert(s("requestId"));
                                     }
                                 }
-                                if s("resourceType") == "Document" && !s("frameId").is_empty() {
+                                if s("resourceType") == "Document" && !s("frameId").is_empty() && s("url").starts_with("http") {
                                     let frame = main.get_or_insert_with(|| s("frameId"));
                                     if *frame == s("frameId") {
                                         pages.insert(s("requestId"));
