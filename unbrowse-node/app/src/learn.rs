@@ -442,6 +442,14 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str) -> Result<Route
     if let Some(step) = graph.steps.last_mut() {
         drop_cursors(step, &cursors);
     }
+    // The graph rides on the route to disk: a secret input keeps no value there either, only a vault login's name.
+    for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+        if let unbrowse_learn::Class::Input { secret: true, default, .. } = &mut f.class {
+            if default.as_deref().is_some_and(|d| crate::vault::Ref::parse(d).is_none()) {
+                *default = None;
+            }
+        }
+    }
     let id = {
         let h = Keccak256::digest(format!("{} {}", target.method, target.url).as_bytes());
         hex::encode(&h[..8])
@@ -611,6 +619,19 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
     out
 }
 
+/// Whether a call the page made as it loaded, with nothing typed, answers `goal`: it sends a value the url asked
+/// for (`?q=rust`), or its own path or its answer's keys say one of the goal's words. Answering with the most data
+/// is the page loading, not an answer: a goal that needs clicks or typing gets nothing from it. The goal's short
+/// words are left out, since any path or key may hold them (`for` in `/forms`).
+fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]) -> bool {
+    let sent = |v: &String| {
+        let v = v.to_lowercase();
+        e.url.as_str().to_lowercase().contains(&v) || e.request_body.as_deref().unwrap_or_default().to_lowercase().contains(&v)
+    };
+    let (path, keys) = (bare(&c.path).to_lowercase(), c.keys.join(" ").to_lowercase());
+    query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.contains(w.as_str()) || keys.contains(w.as_str()))
+}
+
 /// The distinctive words of what the agent read: names, numbers, handles; not the goal's words, and not the short
 /// words any page has.
 fn read_words(read: &[String], goal: &[String]) -> Vec<String> {
@@ -694,6 +715,11 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
         None => {
             let (_, i, _, reasons) = scores.into_iter().find(|s| !s.2).ok_or("the page made no call that answers with data")?;
+            // The rule always has a best call; kept for a goal it doesn't answer, it would be called for that goal
+            // from then on.
+            if !at(i).is_some_and(|c| answers_goal(&trace.exchanges[i], c, goal, &query_values)) {
+                return Err("loading the page sends no call that answers the goal: it needs clicks or typing".into());
+            }
             (i, "the rule", reasons)
         }
     };
@@ -714,35 +740,6 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
     });
     Ok((route, by))
-}
-
-/// Learns from what an agent did by hand in the node's browser (`browse`), when it asks: the flow since the last
-/// learn is read as one walk (see `learn_from_session`). It runs with the owner's own session, so it is theirs
-/// alone and never listed. The notes say what the browser saw leave by no call it could record.
-pub fn learn_browsed(site: &str, goal: &str, who: &str, eye: Sink) -> Result<(Route, &'static str, Vec<String>), String> {
-    let site = site_of(site);
-    let id = walk_id(&site);
-    eye(Eye::Started { walk: id.clone(), url: site.clone(), goal: goal.to_string(), agent: who.to_string() });
-    let r = (|| {
-        let marks = Marks::read(&site);
-        let goal = Some(goal).filter(|g| !g.trim().is_empty());
-        let (outcome, end) = from_log(&site, marks.at, |session| {
-            let end = session.actions.iter().map(|a| a.t).chain((0..session.trace.exchanges.len()).map(|i| session.time_of(i))).fold(marks.flow, f64::max);
-            Ok((learn_from_session(session, &site, goal, marks.flow, marks.sent, f64::INFINITY, &id, eye)?, end))
-        })?;
-        match outcome {
-            Outcome::Route { route, by, notes, .. } => {
-                let route = keep_browsed(route, &site, who, &id, eye)?;
-                Marks::ended(&site, end).write(&site);
-                Ok((route, by, notes))
-            }
-            Outcome::Unsent(why) | Outcome::Nothing(why) => Err(why),
-        }
-    })();
-    if let Err(e) = &r {
-        eye(Eye::Failed { walk: id, error: e.clone() });
-    }
-    r
 }
 
 /// Learns as the agent browses, with nobody asking: run after every command in the node's browser. A call that
@@ -779,11 +776,11 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
     let goal = crate::browse::goal_of(&site);
     let outcome = from_log(&site, marks.at, |session| learn_from_session(session, &site, goal.as_deref(), marks.flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}));
     let ended = |m: &Marks| if let Some(end) = until { Marks::ended(&site, end).write(&site) } else { m.write(&site) };
-    eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(_) => "other".into(), Err(e) => format!("err: {e}") });
+    eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(Outcome::Nothing(w)) => format!("nothing: {w}"), Err(e) => format!("err: {e}") });
     let learned = match outcome {
         // A page only read is kept when what answered it is plain: the call that carries the page's own inputs, or
         // the one the agent's stated goal for the page picks.
-        Ok(Outcome::Route { route, by, at, carries_page, .. }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
+        Ok(Outcome::Route { route, by, at, carries_page, notes }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
             let kept = match known(&route) {
                 Some(old) => {
                     refresh_jar(&old.site, &site);
@@ -803,7 +800,24 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
                 }
                 None => {
                     eye(Eye::Started { walk: id.clone(), url: site.clone(), goal: route.what.clone(), agent: who.to_string() });
-                    keep_browsed(route, &site, who, &id, eye).ok()
+                    let kept = keep_browsed(route, &site, who, &id, eye).ok();
+                    // What the browser saw leave by no call it could record is the owner's to know: the route
+                    // may not carry all of it.
+                    if let (Some(r), false) = (&kept, notes.is_empty()) {
+                        store::log_activity(&Activity {
+                            at: store::now(),
+                            who: who.to_string(),
+                            site: r.site.clone(),
+                            what: format!("Learned {}, with something it can't send", r.what),
+                            kind: "learn".into(),
+                            result: "done".into(),
+                            ms: None,
+                            unb: None,
+                            tx: None,
+                            note: Some(notes.join(" ")),
+                        });
+                    }
+                    kept
                 }
             };
             if by == "what was typed" {
@@ -1390,6 +1404,38 @@ pub fn search(query: &str) -> Vec<Route> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page's biggest answer isn't an answer to every goal: the call answers one when it sends what the url asked
+    /// for, or its path or keys say the goal's words, never because it is the most data the page loaded.
+    #[test]
+    fn the_biggest_call_on_the_page_answers_only_a_goal_it_carries() {
+        let ex = |url: &str, body: &str, doc: bool| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(body.into()),
+            response_mime: if doc { "text/html".into() } else { "application/json".into() },
+            resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
+            main_frame: Some(true),
+        };
+        let answers = |e: &Exchange, goal: &str, asked: &[&str]| {
+            answers_goal(e, &candidate(0, e), goal, &asked.iter().map(|v| v.to_string()).collect::<Vec<_>>())
+        };
+        let search = ex("https://api.shop.example/1/query?term=desk", r#"{"hits":[{"title":"a desk"}]}"#, false);
+        assert!(answers(&search, "search the shop", &["desk"]), "it sends what the url asked for");
+        let listed = ex("https://shop.example/api/v1/listings", r#"{"items":[]}"#, false);
+        assert!(answers(&listed, "list the listings", &[]), "its path says the goal's word");
+        let keyed = ex("https://shop.example/api/v1/home", r#"{"stories":[],"next":1}"#, false);
+        assert!(answers(&keyed, "top stories", &[]), "its answer's keys say the goal's word");
+        // A page that only mentions the goal's words, or holds the most data, needs hands for a goal like this.
+        let page = ex("https://shop.example/", "<p>Sign up for the newsletter: send us your email.</p>", true);
+        assert!(!answers(&page, "sign up for the newsletter", &[]));
+        let config = ex("https://shop.example/api/config", r#"{"theme":"dark","forms":true}"#, false);
+        assert!(!answers(&config, "sign up for the newsletter", &[]), "short words in a path or key are no sign");
+    }
 
     /// Without Clef the walk finds the caller's values in the path: a piece with a space, or one the page hands on to
     /// its own API as a value. The site's own route words stay put, whatever they are.

@@ -1,9 +1,9 @@
-"""Python client for the Unbrowse node on your machine: search, learn and call website routes, and drive the node's
-browser by hand."""
+"""Python client for the Unbrowse node on your machine: say what you want from a website and get the site's own answer,
+and drive the node's browser by hand when a page needs it."""
 
 from .browser import Browser
 from .client import DEFAULT_NODE, UnbrowseError, UnbrowseNode
-from .models import BrowseReply, CallResult, LearnedRoute, LearnResult, Login, Retry, Route, RouteInput, Whoami
+from .models import BrowseReply, CallResult, DoResult, LearnedRoute, Login, Retry, Route, RouteFailure, RouteInput, Whoami
 
 __version__ = "0.1.0"
 
@@ -16,7 +16,8 @@ __all__ = [
     "RouteInput",
     "CallResult",
     "Retry",
-    "LearnResult",
+    "DoResult",
+    "RouteFailure",
     "LearnedRoute",
     "BrowseReply",
     "Whoami",

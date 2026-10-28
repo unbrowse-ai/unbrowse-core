@@ -22,9 +22,16 @@ function answer(req, body) {
         return [200, { routes: [{ id: "0x" + "a".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xdef", fee: 0.4, remote: true }] }];
       }
       return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] }] }];
-    case "POST /v1/learn":
-      if (!body.goal) return [400, { error: "say what you want from the page in goal" }];
-      return [200, { route: { id: "hn-search", site: "hn.algolia.com", what: body.goal, method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] }, picked_by: "judge", notes: [], next: "call it: POST /v1/routes/hn-search/call" }];
+    case "POST /v1/do": {
+      if (!body.goal) return [400, { error: "say what you want in goal, e.g. 'search Hacker News stories'" }];
+      const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
+      const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
+      if (body.goal === "search HN stories") return [200, { how: "called", route: hn, result: call }];
+      if (body.goal === "search HN comments") return [200, { how: "learned", picked_by: "judge", route: { ...hn, id: "hn-comments", what: body.goal }, result: call, route_failed: { route_id: "old-comments", error: "the site answered 404" } }];
+      if (body.goal === "search stories") return [409, { error: "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean" }];
+      if (!body.url) return [404, { error: "no route does that yet: give url, a page that does it, and the node learns it" }];
+      return [200, { how: "browse", site: "chat.example.com", page: '- textbox "Message" [ref=e3]', why: "no call on the page answers the goal", next: "drive it with unbrowse_browse" }];
+    }
     case "POST /v1/routes/hn-search/call":
       return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
     case "POST /v1/routes/post-listing/call":
@@ -47,7 +54,7 @@ function answer(req, body) {
       return [200, reply];
     }
   }
-  return [404, { error: "no such route; search or learn one" }];
+  return [404, { error: "no such route: search, or say what you want with unbrowse_do" }];
 }
 
 before(async () => {
@@ -100,12 +107,35 @@ test("search returns network routes with their fee", async () => {
   assert.deepEqual(await node().search("nothing here"), []);
 });
 
-test("learn sends a walk and reads picked_by", async () => {
-  const r = await node().learn({ url: "https://hn.algolia.com/?q=rust", goal: "search HN stories" });
-  assert.deepEqual(last().body, { url: "https://hn.algolia.com/?q=rust", goal: "search HN stories", browsed: false });
-  assert.equal(r.route.what, "search HN stories");
+test("do calls the route that does the goal, with the url and payment fields in snake case", async () => {
+  const r = await node().do("search HN stories", { url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: 2 }, paysUsd: 3 });
+  assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" }, pays_usd: 3 });
+  assert.equal(r.how, "called");
+  assert.equal(r.route.id, "hn-search");
+  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
+  assert.equal(r.pickedBy, null);
+  assert.equal(r.routeFailed, null);
+});
+
+test("do says when it learned the route, and which route failed first", async () => {
+  const r = await node().do("search HN comments", { url: "https://hn.algolia.com/?q=rust&type=comment" });
+  assert.equal(r.how, "learned");
   assert.equal(r.pickedBy, "judge");
-  assert.deepEqual(r.notes, []);
+  assert.equal(r.route.id, "hn-comments");
+  assert.deepEqual(r.routeFailed, { routeId: "old-comments", error: "the site answered 404" });
+});
+
+test("do hands over the page when it needs hands", async () => {
+  const r = await node().do("send a message", { url: "https://chat.example.com/" });
+  assert.equal(r.how, "browse");
+  assert.equal(r.site, "chat.example.com");
+  assert.match(r.page, /ref=e3/);
+  assert.equal(r.why, "no call on the page answers the goal");
+});
+
+test("do without a url or a route, or with routes on two sites, throws", async () => {
+  await assert.rejects(node().do("send a message"), (e) => e.code === "not_found" && /give url/.test(e.message));
+  await assert.rejects(node().do("search stories"), (e) => e.code === "conflict");
 });
 
 test("call sends inputs as strings and payment fields in snake case", async () => {
@@ -126,7 +156,7 @@ test("refusals throw UnbrowseError with the node's reason and a code from the st
   await assert.rejects(node().call("paused"), (e) => e instanceof UnbrowseError && e.status === 503 && e.code === "unavailable" && e.message === "the node is paused by its owner");
   await assert.rejects(node().call("nope"), (e) => e.code === "not_found");
   await assert.rejects(new UnbrowseNode({ token: "wrong", baseUrl: base }).whoami(), (e) => e.code === "unauthorized");
-  await assert.rejects(node().learn({ url: "https://x.example", goal: "" }), (e) => e.code === "bad_request");
+  await assert.rejects(node().do(""), (e) => e.code === "bad_request");
 });
 
 test("no token fails before reaching the node", async () => {
@@ -189,9 +219,6 @@ test("a browser keeps to its site and goal, and gathers what it learned", async 
   assert.deepEqual(last().body.do, ["scroll", "down", "400"]);
   await b.attr("@e2", "href");
   assert.deepEqual(last().body.do, ["get", "attr", "@e2", "href"]);
-
-  await b.learn();
-  assert.deepEqual(last().body, { url: "https://chat.example.com", goal: "send a message", browsed: true });
 
   await b.close();
   assert.deepEqual(last().body.do, ["close"]);

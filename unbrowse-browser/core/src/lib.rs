@@ -18,5 +18,5 @@ pub mod screencast;
 pub mod session;
 pub mod cdp;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;

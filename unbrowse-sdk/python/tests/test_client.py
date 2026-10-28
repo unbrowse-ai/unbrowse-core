@@ -34,10 +34,21 @@ def answer(method, path, query, headers, body):
         if q == "flights":
             return 200, {"routes": [{"id": "0x" + "a" * 64, "site": "example-air.com", "what": "search flights", "contributor": "0xdef", "fee": 0.4, "remote": True}]}
         return 200, {"routes": [HN]}
-    if route == "POST /v1/learn":
-        if not body.get("goal"):
-            return 400, {"error": "say what you want from the page in goal"}
-        return 200, {"route": dict(HN, what=body["goal"]), "picked_by": "judge", "notes": [], "next": "call it: POST /v1/routes/hn-search/call"}
+    if route == "POST /v1/do":
+        goal = body.get("goal")
+        if not goal:
+            return 400, {"error": "say what you want in goal, e.g. 'search Hacker News stories'"}
+        call = {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"].get("q", "rust")}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+        if goal == "search HN stories":
+            return 200, {"how": "called", "route": HN, "result": call}
+        if goal == "search HN comments":
+            failed = {"route_id": "old-comments", "error": "the site answered 404"}
+            return 200, {"how": "learned", "picked_by": "judge", "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
+        if goal == "search stories":
+            return 409, {"error": "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean"}
+        if not body.get("url"):
+            return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
+        return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
     if route == "POST /v1/routes/hn-search/call":
         return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
     if route == "POST /v1/routes/post-listing/call":
@@ -56,7 +67,7 @@ def answer(method, path, query, headers, body):
         if verb == "open" and body["goal"] == "send a message":
             reply["route_for_goal"] = SEND
         return 200, reply
-    return 404, {"error": "no such route; search or learn one"}
+    return 404, {"error": "no such route: search, or say what you want with unbrowse_do"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -129,11 +140,37 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.contributor, "0xdef")
         self.assertEqual(self.node().search("nothing here"), [])
 
-    def test_learn_sends_a_walk_and_reads_picked_by(self):
-        r = self.node().learn("search HN stories", url="https://hn.algolia.com/?q=rust")
-        self.assertEqual(last()["body"], {"url": "https://hn.algolia.com/?q=rust", "goal": "search HN stories", "browsed": False})
-        self.assertEqual(r.route.what, "search HN stories")
+    def test_do_calls_the_route_that_does_the_goal_with_the_url_and_payment_fields_in_snake_case(self):
+        r = self.node().do("search HN stories", url="https://hn.algolia.com/?q=rust", inputs={"q": "tauri", "page": 2}, pays_usd=3)
+        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}, "pays_usd": 3})
+        self.assertEqual(r.how, "called")
+        self.assertEqual(r.route.id, "hn-search")
+        self.assertTrue(r.result.ok)
+        self.assertEqual(r.result.data, {"hits": [{"title": "tauri"}]})
+        self.assertIsNone(r.picked_by)
+        self.assertIsNone(r.route_failed)
+
+    def test_do_says_when_it_learned_the_route_and_which_route_failed_first(self):
+        r = self.node().do("search HN comments", url="https://hn.algolia.com/?q=rust&type=comment")
+        self.assertEqual(r.how, "learned")
         self.assertEqual(r.picked_by, "judge")
+        self.assertEqual(r.route.id, "hn-comments")
+        self.assertEqual((r.route_failed.route_id, r.route_failed.error), ("old-comments", "the site answered 404"))
+
+    def test_do_hands_over_the_page_when_it_needs_hands(self):
+        r = self.node().do("send a message", url="https://chat.example.com/")
+        self.assertEqual((r.how, r.site, r.why), ("browse", "chat.example.com", "no call on the page answers the goal"))
+        self.assertIn("ref=e3", r.page)
+        self.assertIsNone(r.route)
+
+    def test_do_without_a_url_or_a_route_or_with_routes_on_two_sites_raises(self):
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().do("send a message")
+        self.assertEqual(e.exception.code, "not_found")
+        self.assertIn("give url", e.exception.message)
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().do("search stories")
+        self.assertEqual(e.exception.code, "conflict")
 
     def test_call_sends_inputs_as_strings_and_payment_fields_in_snake_case(self):
         r = self.node().call("hn-search", {"q": "tauri", "page": 2, "tags": True}, pays_usd=12.5)
@@ -163,7 +200,7 @@ class ClientTest(unittest.TestCase):
             UnbrowseNode(token="wrong", base_url=self.base).whoami()
         self.assertEqual(e.exception.code, "unauthorized")
         with self.assertRaises(UnbrowseError) as e:
-            self.node().learn("", url="https://x.example")
+            self.node().do("")
         self.assertEqual(e.exception.code, "bad_request")
 
     def test_no_token_fails_before_reaching_the_node(self):
@@ -233,9 +270,6 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(last()["body"]["do"], ["scroll", "down", "400"])
         b.attr("@e2", "href")
         self.assertEqual(last()["body"]["do"], ["get", "attr", "@e2", "href"])
-
-        b.learn()
-        self.assertEqual(last()["body"], {"url": "https://chat.example.com", "goal": "send a message", "browsed": True})
 
     def test_a_browser_used_as_a_context_closes_itself(self):
         with self.node().browser() as b:

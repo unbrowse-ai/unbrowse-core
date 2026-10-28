@@ -197,6 +197,7 @@ fn delete_route(id: String) -> Result<(), String> {
 
 async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
+    let inputs = vault::fill_inputs(DEV, node.key()?, &route, &inputs)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
@@ -266,7 +267,7 @@ fn vault_list() -> Vec<vault::Login> {
 }
 
 fn vault_add(site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
-    vault::add(DEV, &site, &account, &kind, password.as_deref())
+    vault::add(DEV, &site, &account, &kind, password.as_deref(), "You")
 }
 
 fn vault_remove(site: String, account: String) -> Result<(), String> {
@@ -525,6 +526,48 @@ fn agent_new(args: &[String]) -> i32 {
     0
 }
 
+/// `unbrowse-node vault …`: the owner's logins from a shell, the same ones the window's Vault shows. Revealing a
+/// password stays in the window: a shell's scrollback and history are no place for one.
+///
+///   unbrowse-node vault list
+///   unbrowse-node vault add <site> <account>            a derived password, made from the root key, never stored
+///   unbrowse-node vault add <site> <account> --stored   the password read from stdin, kept in the Keychain
+///   unbrowse-node vault remove <site> <account>
+///   unbrowse-node vault rotate <site> <account>         a new derived password; the old one is gone
+fn vault_cli(args: &[String]) -> i32 {
+    let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
+    let done = match (a(0), args.len()) {
+        ("list", 1) => {
+            for l in vault::list() {
+                println!("vault:{}:{}\t{}", l.site, l.account, l.kind);
+            }
+            Ok(())
+        }
+        ("add", 3) => vault::add(DEV, a(1), a(2), "derived", None, "You").map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
+        ("add", 4) if a(3) == "--stored" => {
+            let mut password = String::new();
+            match std::io::stdin().read_line(&mut password) {
+                Ok(_) => vault::add(DEV, a(1), a(2), "stored", Some(password.trim_end_matches(['\n', '\r'])), "You")
+                    .map(|l| println!("added vault:{}:{} (stored in the Keychain)", l.site, l.account)),
+                Err(e) => Err(format!("couldn't read the password from stdin: {e}")),
+            }
+        }
+        ("remove", 3) => vault::remove(DEV, a(1), a(2)).map(|_| println!("removed {} on {}", a(2), a(1))),
+        ("rotate", 3) => vault::rotate(a(1), a(2)).map(|l| println!("rotated vault:{}:{}: the next password is new", l.site, l.account)),
+        _ => {
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account>");
+            return 2;
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 pub enum OwnerError {
     Unknown,
     Failed(String),
@@ -597,6 +640,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
         std::process::exit(agent_new(&args[3..]));
+    }
+    if args.get(1).map(String::as_str) == Some("vault") {
+        std::process::exit(vault_cli(&args[2..]));
     }
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {

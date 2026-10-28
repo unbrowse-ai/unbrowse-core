@@ -2135,6 +2135,41 @@ impl DaemonState {
                                     .unwrap_or("")
                                     .to_string();
                                 if self.har_recording {
+                                    // Unbrowse fork: a redirect. Chrome reuses the request's id for the
+                                    // next hop and hands the hop's own answer over here, so the hop (a
+                                    // form's POST answered by a 302, which is how most sign-ins land)
+                                    // would be lost behind the next one. It is finished under an id of
+                                    // its own and queued like any request that finished.
+                                    if let Some(redirect) = event.params.get("redirectResponse") {
+                                        if let Some(pos) = self
+                                            .har_entries
+                                            .iter()
+                                            .rposition(|e| e.request_id == request_id && e.status.is_none())
+                                        {
+                                            let hop = format!("{request_id}:redirect:{}", self.har_entries.len());
+                                            let entry = &mut self.har_entries[pos];
+                                            entry.request_id = hop.clone();
+                                            entry.status = redirect.get("status").and_then(|v| v.as_i64());
+                                            entry.status_text = redirect
+                                                .get("statusText")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            entry.mime_type = redirect
+                                                .get("mimeType")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            entry.response_headers = har_extract_headers(redirect.get("headers"));
+                                            entry.redirect_url = url.clone();
+                                            entry.response_body_size = 0;
+                                            // A redirect has no body to fetch.
+                                            entry.response_body = Some(String::new());
+                                            if self.har_content_mode != HarContentMode::None {
+                                                har_finished_requests.push((hop, event.session_id.clone()));
+                                            }
+                                        }
+                                    }
                                     let wall_time = event
                                         .params
                                         .get("wallTime")
@@ -18684,5 +18719,38 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             let auto_handled = auto_dialog && matches!(*dialog_type, "beforeunload" | "alert");
             assert!(!auto_handled, "{dialog_type} should NOT be auto-handled");
         }
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    /// A request answered by a redirect is a request of its own in the walk: a sign-in form's POST answered by a 302
+    /// is written with its body and status, beside the page the redirect lands on, never lost behind it.
+    #[test]
+    fn a_redirected_request_is_kept_beside_where_it_lands() {
+        let mut state = DaemonState::new();
+        let (tx, rx) = broadcast::channel(16);
+        state.event_rx = Some(rx);
+        state.har_recording = true;
+        state.har_content_mode = HarContentMode::Text;
+        state.active_iframe_sessions.insert("s".to_string());
+        let send = |method: &str, params: Value| {
+            tx.send(CdpEvent { method: method.into(), params, session_id: Some("s".into()) }).unwrap();
+        };
+        send("Network.requestWillBeSent", json!({ "requestId": "1", "type": "Document", "wallTime": 1.0,
+            "request": { "method": "POST", "url": "https://shop.example/authenticate", "headers": {}, "postData": "username=me&password=secret%3A1" } }));
+        send("Network.requestWillBeSent", json!({ "requestId": "1", "type": "Document", "wallTime": 1.1,
+            "redirectResponse": { "status": 302, "statusText": "Found", "headers": { "Location": "/secure" }, "mimeType": "text/html" },
+            "request": { "method": "GET", "url": "https://shop.example/secure", "headers": {} } }));
+        let drained = state.drain_cdp_events();
+        let post = state.har_entries.iter().find(|e| e.method == "POST").expect("the POST is kept");
+        assert_eq!(post.status, Some(302));
+        assert_eq!(post.post_data.as_deref(), Some("username=me&password=secret%3A1"));
+        assert_eq!(post.redirect_url, "https://shop.example/secure");
+        assert!(drained.har_finished_requests.iter().any(|(id, _)| id == &post.request_id), "it is queued for the log");
+        let landed = state.har_entries.iter().find(|e| e.url.ends_with("/secure")).unwrap();
+        assert_eq!((landed.request_id.as_str(), landed.status), ("1", None), "the page it lands on carries on under the request's id");
     }
 }

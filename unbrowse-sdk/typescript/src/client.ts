@@ -1,8 +1,8 @@
 import { Browser, type BrowserOptions } from "./browser.js";
 import { DEFAULT_NODE, UnbrowseError, env, send, trimBase, type Line } from "./http.js";
-import type { BrowseReply, CallOptions, CallResult, Json, LearnRequest, LearnResult, LearnedRoute, Login, Route, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, DoOptions, DoResult, Json, LearnedRoute, Login, Route, Whoami } from "./types.js";
 
-/** Learning walks a page and a call may heal by walking it again: both can take minutes. */
+/** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
 
 export type UnbrowseNodeOptions = {
@@ -34,13 +34,29 @@ function toRoute(r: any): Route {
   };
 }
 
+function toCall<T>(r: any): CallResult<T> {
+  return {
+    ok: r.ok === true,
+    ms: r.ms ?? 0,
+    data: r.data ?? null,
+    error: str(r.error),
+    paidUnb: typeof r.paid_unb === "number" ? r.paid_unb : null,
+    possibleCommit: r.possible_commit === true,
+    retry: r.retry ?? null,
+    remote: r.remote === true,
+  };
+}
+
+const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
+
 function toLearned(r: any): LearnedRoute {
   return { routeId: r.route_id, what: r.what ?? "", inputs: r.inputs ?? [], write: r.write === true };
 }
 
 /**
- * The Unbrowse node on this machine, as an agent sees it: find a route, learn one when none fits, call it.
- * Drive a page by hand with `browser()` when no route does the job yet; the node learns routes from that too.
+ * The Unbrowse node on this machine, as an agent sees it. Say what you want with `do`: the node calls the route that
+ * does it, or learns one from the page and calls that. When the page needs hands, drive it with `browser()`; the
+ * node learns from every step.
  */
 export class UnbrowseNode {
   readonly baseUrl: string;
@@ -83,13 +99,20 @@ export class UnbrowseNode {
   }
 
   /**
-   * Have the node learn a route. Given a `url`, its browser walks the page once and keeps the request that answers
-   * `goal`. With `browsed: true`, it learns from what you did in `browser()` instead: what you typed becomes the
-   * route's inputs. Takes seconds to a minute.
+   * What you want, done: the route that does `goal` is called. When none does yet and you give `url` (a page that
+   * does it), the node's browser walks the page once, keeps the call that answers the goal, and calls that; the
+   * next `do` with the same goal skips the browser. When the page needs clicks or typing, `how` is `"browse"` and the
+   * page is open in the node's browser for you to drive. A write that fails is answered as it failed, never retried
+   * another way: read `result.retry`.
    */
-  async learn(request: LearnRequest, opts: { signal?: AbortSignal } = {}): Promise<LearnResult> {
-    const r = await this.request("POST", "/v1/learn", { url: request.url ?? "", goal: request.goal, browsed: request.browsed === true }, opts.signal);
-    return { route: toRoute(r.route), pickedBy: r.picked_by ?? "", notes: r.notes ?? [] };
+  async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
+    const body: Record<string, unknown> = { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}) };
+    if (opts.paysUsd !== undefined) body.pays_usd = opts.paysUsd;
+    if (opts.pays) body.pays = true;
+    const r = await this.request("POST", "/v1/do", body, opts.signal);
+    const routeFailed = r.route_failed ? { routeId: String(r.route_failed.route_id), error: str(r.route_failed.error) } : null;
+    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed };
+    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result ?? {}), pickedBy: str(r.picked_by), routeFailed };
   }
 
   /**
@@ -98,20 +121,10 @@ export class UnbrowseNode {
    * write again.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
-    const body: Record<string, unknown> = { inputs: Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)])) };
+    const body: Record<string, unknown> = { inputs: inputStrings(inputs) };
     if (opts.paysUsd !== undefined) body.pays_usd = opts.paysUsd;
     if (opts.pays) body.pays = true;
-    const r = await this.request("POST", `/v1/routes/${encodeURIComponent(routeId)}/call`, body, opts.signal);
-    return {
-      ok: r.ok === true,
-      ms: r.ms ?? 0,
-      data: r.data ?? null,
-      error: str(r.error),
-      paidUnb: typeof r.paid_unb === "number" ? r.paid_unb : null,
-      possibleCommit: r.possible_commit === true,
-      retry: r.retry ?? null,
-      remote: r.remote === true,
-    };
+    return toCall<T>(await this.request("POST", `/v1/routes/${encodeURIComponent(routeId)}/call`, body, opts.signal));
   }
 
   /** Logins saved on the node, as references (`vault:<site>:<account>`). Values never leave the node. */
@@ -121,7 +134,7 @@ export class UnbrowseNode {
   }
 
   /**
-   * The node's browser, driven by hand, for what no route does yet. Every step is recorded, and the node learns
+   * The node's browser, driven by hand, for a page that needs it (`do` says so with `how: "browse"`). Every step is recorded, and the node learns
    * routes from it as you go: each reply names them in `learned`.
    */
   browser(opts: BrowserOptions = {}): Browser {
@@ -141,8 +154,8 @@ export class UnbrowseNode {
   }
 
   /**
-   * The node as an MCP server (Streamable HTTP), for agent frameworks that take one: tools `unbrowse_search`,
-   * `unbrowse_learn`, `unbrowse_call` and `unbrowse_browse`. Carries the token: keep it out of logs.
+   * The node as an MCP server (Streamable HTTP), for agent frameworks that take one: tools `unbrowse_do`,
+   * `unbrowse_browse`, `unbrowse_search` and `unbrowse_call`. Carries the token: keep it out of logs.
    */
   mcpServer(): { type: "http"; url: string; headers: Record<string, string> } {
     if (!this.line.token) throw new UnbrowseError("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");

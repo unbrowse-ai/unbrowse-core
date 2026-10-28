@@ -9,11 +9,11 @@ import urllib.request
 from typing import Any, Dict, List, Mapping, Optional, Union
 
 from .browser import Browser
-from .models import BrowseReply, CallResult, LearnResult, Login, Route, Whoami
+from .models import BrowseReply, CallResult, DoResult, Login, Route, Whoami
 
 DEFAULT_NODE = "http://127.0.0.1:7788"
 
-# Learning walks a page and a call may heal by walking it again: both can take minutes.
+# do may walk a page, and a call may heal by walking it again: both can take minutes.
 DEFAULT_TIMEOUT = 330.0
 
 CODES = {
@@ -22,6 +22,7 @@ CODES = {
     402: "payment_required",
     403: "forbidden",
     404: "not_found",
+    409: "conflict",
     422: "unprocessable",
     502: "bad_gateway",
     503: "unavailable",
@@ -35,7 +36,8 @@ class UnbrowseError(Exception):
     - ``unauthorized`` (401): no token, or a key that is unknown, revoked or expired
     - ``payment_required`` (402): a paid route this key isn't authorised for, or past its cap
     - ``forbidden`` (403): the owner declined (or didn't answer in five minutes), or turned learning off
-    - ``not_found`` (404): no such route
+    - ``not_found`` (404): no such route; or nothing does the goal yet and no ``url`` was given
+    - ``conflict`` (409): routes on more than one site do the goal: give ``url`` to say which
     - ``unprocessable`` (422): the browser or the learner couldn't do it; the message says why
     - ``unavailable`` (503): the node is paused by its owner, or waiting for Keychain access
     - ``unreachable`` / ``timeout`` (status 0): the node isn't running, or didn't answer in time
@@ -53,9 +55,10 @@ Value = Union[str, int, float, bool]
 
 
 class UnbrowseNode:
-    """The Unbrowse node on this machine, as an agent sees it: find a route, learn one when none fits, call it.
+    """The Unbrowse node on this machine, as an agent sees it. Say what you want with ``do``: the node calls the route
+    that does it, or learns one from the page and calls that.
 
-    Drive a page by hand with ``browser()`` when no route does the job yet; the node learns routes from that too.
+    When the page needs hands, drive it with ``browser()``; the node learns from every step.
 
     ``token`` defaults to ``UNBROWSE_AGENT_TOKEN``; ``base_url`` to ``UNBROWSE_NODE``, then http://127.0.0.1:7788;
     ``timeout`` (seconds) to 330.
@@ -115,16 +118,31 @@ class UnbrowseNode:
         r = self._request("GET", "/v1/routes?" + urllib.parse.urlencode({"q": query}, quote_via=urllib.parse.quote))
         return [Route.of(x) for x in (r or {}).get("routes") or []]
 
-    def learn(self, goal: str, url: Optional[str] = None, browsed: bool = False) -> LearnResult:
-        """Have the node learn a route.
+    def do(
+        self,
+        goal: str,
+        url: Optional[str] = None,
+        inputs: Optional[Mapping[str, Value]] = None,
+        *,
+        pays_usd: Optional[float] = None,
+        pays: bool = False,
+    ) -> DoResult:
+        """What you want, done: the route that does ``goal`` is called.
 
-        Given a ``url``, its browser walks the page once and keeps the request that answers ``goal``. Put what you'd
-        search for in the URL's query: that value becomes the route's input. With ``browsed=True``, it learns from
-        what you did in ``browser()`` instead (``url`` names the site; leave it out for the last one browsed).
-        Takes seconds to a minute.
+        When none does yet and you give ``url`` (a page that does it), the node's browser walks the page once, keeps
+        the call that answers the goal, and calls that; the next ``do`` with the same goal skips the browser. Put what
+        you'd search for in the url's query (``https://hn.algolia.com/?q=rust``): it becomes the route's input.
+        ``inputs`` go by the route's input names and win over the url's.
+
+        When the page needs clicks or typing, ``how`` is ``"browse"`` and the page is open in the node's browser for
+        you to drive. A write that fails is answered as it failed, never retried another way: read ``result.retry``.
         """
-        r = self._request("POST", "/v1/learn", {"url": url or "", "goal": goal, "browsed": browsed})
-        return LearnResult(route=Route.of(r["route"]), picked_by=r.get("picked_by") or "", notes=list(r.get("notes") or []))
+        body: Dict[str, Any] = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
+        if pays_usd is not None:
+            body["pays_usd"] = pays_usd
+        if pays:
+            body["pays"] = True
+        return DoResult.of(self._request("POST", "/v1/do", body))
 
     def call(
         self,
@@ -157,7 +175,7 @@ class UnbrowseNode:
         return [Login(ref=x.get("ref", ""), site=x.get("site", "")) for x in (r or {}).get("logins") or []]
 
     def browser(self, goal: str = "", site: str = "") -> Browser:
-        """The node's browser, driven by hand, for what no route does yet.
+        """The node's browser, driven by hand, for a page that needs it (``do`` says so with ``how == "browse"``).
 
         Every step is recorded, and the node learns routes from it as you go: each reply names them in ``learned``.
         """
@@ -170,7 +188,7 @@ class UnbrowseNode:
     def mcp_server(self) -> Dict[str, Any]:
         """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.
 
-        Tools ``unbrowse_search``, ``unbrowse_learn``, ``unbrowse_call`` and ``unbrowse_browse``. Carries the token:
+        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search`` and ``unbrowse_call``. Carries the token:
         keep it out of logs.
         """
         if not self._token:

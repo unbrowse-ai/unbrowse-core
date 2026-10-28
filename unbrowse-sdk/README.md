@@ -1,7 +1,8 @@
 # Unbrowse node SDKs
 
-Clients for the Unbrowse node on your machine. Search for a route, learn one when none fits, call it. Drive the
-node's browser by hand when no route does the job yet, and the node learns routes from that too.
+Clients for the Unbrowse node on your machine. Say what you want from a website and get the site's own answer: the
+node calls the route that does it, or learns one from the page and calls that. Drive the node's browser by hand when a
+page needs it, and the node learns routes from that too.
 
 | Language | Package | Directory |
 |---|---|---|
@@ -14,14 +15,12 @@ makes an agent key.
 
 ```ts
 const node = new UnbrowseNode();
-const [route] = await node.search("hn stories");
-const res = await node.call(route.id, { q: "tauri" });
+const r = await node.do("search Hacker News stories", { url: "https://hn.algolia.com/?q=rust" });
 ```
 
 ```python
 node = UnbrowseNode()
-route = node.search("hn stories")[0]
-res = node.call(route.id, {"q": "tauri"})
+r = node.do("search Hacker News stories", url="https://hn.algolia.com/?q=rust")
 ```
 
 The TypeScript package also has the owner's client (`UnbrowseOwner`): everything the Unbrowse window does, with the
