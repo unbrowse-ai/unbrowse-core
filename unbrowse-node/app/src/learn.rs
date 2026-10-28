@@ -635,17 +635,18 @@ fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]
     query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.contains(w.as_str()) || keys.contains(w.as_str()))
 }
 
-/// What a call's answer holds of the goal, read the way its route would answer: a page as the replay reads it (its
-/// state, its text, its links), anything else as the JSON it is.
+/// What a call's answer holds of the goal, read the way its route will answer (`RouteClient`): its JSON, or a page's
+/// own JSON state when it ships one, else the page as the replay reads it (its text and its links). A page whose
+/// state is a scrap of config answers with that scrap, whatever it renders.
 fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::Holding {
     let body = e.response_body.as_deref().unwrap_or_default();
-    if e.resource_type.as_deref() == Some("Document") || e.response_mime.contains("html") {
+    if let Some(v) = e.json_body() {
+        return goal::holding(&v, fields, asked);
+    }
+    if unbrowse_learn::page::is_html(body) {
         return goal::page_holding(&unbrowse_learn::page::read(body, &e.url), fields, asked);
     }
-    match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(v) => goal::holding(&v, fields, asked),
-        Err(_) => goal::holding(&serde_json::Value::Null, fields, asked),
-    }
+    goal::holding(&serde_json::Value::Null, fields, asked)
 }
 
 /// The rule's pick (`rule_scores` best first): of the calls whose answer holds the goal, the one whose records say
@@ -1535,6 +1536,21 @@ mod tests {
         let page = walked("GET", url, &format!("<html><body>{items}</body></html>"), true);
         assert_eq!(picked(url, goal, vec![page, suggest()]).as_deref(), Ok("GET /catalog"));
         assert!(picked(url, goal, vec![suggest()]).is_err(), "suggestions alone answer nothing that asks for prices");
+    }
+
+    /// A page that ships a JSON state answers its route with that state, not with what it renders: a page whose state
+    /// is a scrap of config is no answer to a priced search, however many prices it shows (the walk of a big store's
+    /// results page, kept and then answering with 369 bytes of handler settings).
+    #[test]
+    fn a_page_is_judged_by_the_answer_its_route_gives() {
+        let url = "https://www.store.example/s?k=usb+c+cable";
+        let goal = "search products, return product title and price";
+        let items: String = (0..20).map(|i| format!("<div><a href=\"/dp/{i}\">USB C Cable {i}</a><span>S${i}.99</span></div>")).collect();
+        let scrap = r#"<script type="application/json">{"handlerParams":{"pageType":"Search","k":"usb c cable"}}</script>"#;
+        let page = walked("GET", url, &format!("<html><body>{items}{scrap}</body></html>"), true);
+        assert!(picked(url, goal, vec![page]).is_err());
+        let rendered = walked("GET", url, &format!("<html><body>{items}</body></html>"), true);
+        assert_eq!(picked(url, goal, vec![rendered]).as_deref(), Ok("GET /s"));
     }
 
     /// A page that ships no state and no data call is still the route when it renders what the goal asks for: thirty
