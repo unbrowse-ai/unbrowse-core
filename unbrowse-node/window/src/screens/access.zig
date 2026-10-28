@@ -33,9 +33,9 @@ pub fn view(a: *App, c: *ui.Context) void {
         \\claude mcp add --transport http unbrowse http://127.0.0.1:{d}/mcp --header "Authorization: Bearer $UNBROWSE_AGENT_TOKEN"
         \\
         \\# Any agent, or a script:
+        \\unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
+        \\unb do search Hacker News stories q=tauri
         \\unb search hn stories
-        \\unb learn "https://hn.algolia.com/?q=rust" search Hacker News stories
-        \\unb call <route id> q=tauri
     , .{port});
     const r = ui.div(c).row().wFull().gap(16).itemsStart();
     defer r.end();

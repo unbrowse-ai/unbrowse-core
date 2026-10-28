@@ -16,9 +16,9 @@ export function Access({ onReview }: { onReview: () => void }) {
 claude mcp add --transport http unbrowse http://127.0.0.1:${port}/mcp --header "Authorization: Bearer $UNBROWSE_AGENT_TOKEN"
 
 # Any agent, or a script:
-unb search hn stories
-unb learn "https://hn.algolia.com/?q=rust" search Hacker News stories
-unb call <route id> q=tauri`;
+unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
+unb do search Hacker News stories q=tauri
+unb search hn stories`;
   const live = (agents.data ?? []).filter((a) => !a.revoked && a.expires > Date.now() / 1000);
 
   return (

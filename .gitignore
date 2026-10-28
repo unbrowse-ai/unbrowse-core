@@ -19,3 +19,7 @@ captures/
 
 # design working files
 .taste-skill/
+
+# python
+__pycache__/
+*.pyc

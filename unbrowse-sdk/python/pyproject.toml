@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "unbrowse-node"
+version = "0.1.0"
+description = "Python client for the Unbrowse node on your machine: search, learn and call website routes, and drive the node's browser by hand."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/unbrowse_node"]

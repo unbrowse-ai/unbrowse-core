@@ -1,0 +1,229 @@
+// A fake node answering in the shapes app/src/api.rs produces, so the client is checked against the wire format.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { UnbrowseNode, UnbrowseError } from "../dist/index.js";
+
+const TOKEN = "agent-token";
+const seen = [];
+let server;
+let base;
+
+function answer(req, body) {
+  const url = new URL(req.url, "http://x");
+  if (req.headers.authorization !== `Bearer ${TOKEN}`) return [401, { error: "unknown, revoked or expired agent key" }];
+  const route = `${req.method} ${url.pathname}`;
+  switch (route) {
+    case "GET /v1/whoami":
+      return [200, { agent: "claude", address: "0xabc", node: "lewis-mac" }];
+    case "GET /v1/routes":
+      if (url.searchParams.get("q") === "nothing here") return [200, { routes: [] }];
+      if (url.searchParams.get("q") === "flights") {
+        return [200, { routes: [{ id: "0x" + "a".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xdef", fee: 0.4, remote: true }] }];
+      }
+      return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] }] }];
+    case "POST /v1/do": {
+      if (!body.goal) return [400, { error: "say what you want in goal, e.g. 'search Hacker News stories'" }];
+      const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
+      const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
+      if (body.goal === "search HN stories") return [200, { how: "called", route: hn, result: call }];
+      if (body.goal === "search HN comments") return [200, { how: "learned", picked_by: "judge", route: { ...hn, id: "hn-comments", what: body.goal }, result: call, route_failed: { route_id: "old-comments", error: "the site answered 404" } }];
+      if (body.goal === "search stories") return [409, { error: "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean" }];
+      if (!body.url) return [404, { error: "no route does that yet: give url, a page that does it, and the node learns it" }];
+      return [200, { how: "browse", site: "chat.example.com", page: '- textbox "Message" [ref=e3]', why: "no call on the page answers the goal", next: "drive it with unbrowse_browse" }];
+    }
+    case "POST /v1/routes/hn-search/call":
+      return [200, { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
+    case "POST /v1/routes/post-listing/call":
+      return [200, { ok: false, ms: 900, data: null, error: "the site answered 502", paid_unb: null, possible_commit: true, retry: "check_first" }];
+    case "POST /v1/routes/paused/call":
+      return [503, { error: "the node is paused by its owner" }];
+    case "GET /v1/logins":
+      return [200, { logins: [{ ref: "vault:example.com:me", site: "example.com" }] }];
+    case "POST /v1/browse": {
+      const [verb, arg] = body.do;
+      const site = verb === "open" ? new URL(arg).hostname : body.site || "last.example";
+      const reply = { site, output: `${verb} done` };
+      if (verb === "click") {
+        reply.learned = [{ route_id: "send-message", what: "send a message", inputs: ["text"], write: true }];
+        reply.note = "A route does this now";
+      }
+      if (verb === "open" && body.goal === "send a message") {
+        reply.route_for_goal = { route_id: "send-message", what: "send a message", inputs: ["text"], write: true };
+      }
+      return [200, reply];
+    }
+  }
+  return [404, { error: "no such route: search, or say what you want with unbrowse_do" }];
+}
+
+before(async () => {
+  server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : undefined;
+      seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+      const [status, json] = answer(req, body);
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(json));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(() => server.close());
+
+const node = () => new UnbrowseNode({ token: TOKEN, baseUrl: base + "/" });
+const last = () => seen[seen.length - 1];
+
+test("reads the token and address from the environment", async () => {
+  process.env.UNBROWSE_NODE = base;
+  process.env.UNBROWSE_AGENT_TOKEN = TOKEN;
+  try {
+    const who = await new UnbrowseNode().whoami();
+    assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac" });
+    assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
+  } finally {
+    delete process.env.UNBROWSE_NODE;
+    delete process.env.UNBROWSE_AGENT_TOKEN;
+  }
+});
+
+test("search encodes the query and marks local routes as not remote", async () => {
+  const routes = await node().search("hn stories & more");
+  assert.equal(last().url, "/v1/routes?q=hn%20stories%20%26%20more");
+  assert.equal(routes[0].id, "hn-search");
+  assert.equal(routes[0].remote, false);
+  assert.deepEqual(routes[0].inputs, [{ name: "q", default: "rust", secret: false }]);
+});
+
+test("search returns network routes with their fee", async () => {
+  const [r] = await node().search("flights");
+  assert.equal(r.remote, true);
+  assert.equal(r.fee, 0.4);
+  assert.equal(r.contributor, "0xdef");
+  assert.deepEqual(await node().search("nothing here"), []);
+});
+
+test("do calls the route that does the goal, with the url and payment fields in snake case", async () => {
+  const r = await node().do("search HN stories", { url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: 2 }, paysUsd: 3 });
+  assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" }, pays_usd: 3 });
+  assert.equal(r.how, "called");
+  assert.equal(r.route.id, "hn-search");
+  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
+  assert.equal(r.pickedBy, null);
+  assert.equal(r.routeFailed, null);
+});
+
+test("do says when it learned the route, and which route failed first", async () => {
+  const r = await node().do("search HN comments", { url: "https://hn.algolia.com/?q=rust&type=comment" });
+  assert.equal(r.how, "learned");
+  assert.equal(r.pickedBy, "judge");
+  assert.equal(r.route.id, "hn-comments");
+  assert.deepEqual(r.routeFailed, { routeId: "old-comments", error: "the site answered 404" });
+});
+
+test("do hands over the page when it needs hands", async () => {
+  const r = await node().do("send a message", { url: "https://chat.example.com/" });
+  assert.equal(r.how, "browse");
+  assert.equal(r.site, "chat.example.com");
+  assert.match(r.page, /ref=e3/);
+  assert.equal(r.why, "no call on the page answers the goal");
+});
+
+test("do without a url or a route, or with routes on two sites, throws", async () => {
+  await assert.rejects(node().do("send a message"), (e) => e.code === "not_found" && /give url/.test(e.message));
+  await assert.rejects(node().do("search stories"), (e) => e.code === "conflict");
+});
+
+test("call sends inputs as strings and payment fields in snake case", async () => {
+  const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
+  assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" }, pays_usd: 12.5 });
+  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
+});
+
+test("a call that does not pass resolves with what to do next", async () => {
+  const r = await node().call("post-listing", {}, { pays: true });
+  assert.deepEqual(last().body, { inputs: {}, pays: true });
+  assert.equal(r.ok, false);
+  assert.equal(r.possibleCommit, true);
+  assert.equal(r.retry, "check_first");
+});
+
+test("refusals throw UnbrowseError with the node's reason and a code from the status", async () => {
+  await assert.rejects(node().call("paused"), (e) => e instanceof UnbrowseError && e.status === 503 && e.code === "unavailable" && e.message === "the node is paused by its owner");
+  await assert.rejects(node().call("nope"), (e) => e.code === "not_found");
+  await assert.rejects(new UnbrowseNode({ token: "wrong", baseUrl: base }).whoami(), (e) => e.code === "unauthorized");
+  await assert.rejects(node().do(""), (e) => e.code === "bad_request");
+});
+
+test("no token fails before reaching the node", async () => {
+  const before = seen.length;
+  await assert.rejects(new UnbrowseNode({ baseUrl: base }).whoami(), (e) => e.code === "unauthorized" && /UNBROWSE_AGENT_TOKEN/.test(e.message));
+  assert.equal(seen.length, before);
+});
+
+test("a node that isn't running is unreachable, not a crash", async () => {
+  const closed = http.createServer();
+  await new Promise((r) => closed.listen(0, "127.0.0.1", r));
+  const port = closed.address().port;
+  await new Promise((r) => closed.close(r));
+  await assert.rejects(new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${port}` }).whoami(), (e) => e.code === "unreachable" && e.status === 0);
+});
+
+test("a node too slow to answer times out", async () => {
+  const slow = http.createServer(() => {});
+  await new Promise((r) => slow.listen(0, "127.0.0.1", r));
+  try {
+    const n = new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${slow.address().port}`, timeoutMs: 100 });
+    await assert.rejects(n.whoami(), (e) => e.code === "timeout");
+  } finally {
+    slow.closeAllConnections();
+    slow.close();
+  }
+});
+
+test("logins are references only", async () => {
+  assert.deepEqual(await node().logins(), [{ ref: "vault:example.com:me", site: "example.com" }]);
+});
+
+test("a browser keeps to its site and goal, and gathers what it learned", async () => {
+  const b = node().browser({ goal: "send a message" });
+  const opened = await b.open("https://chat.example.com/inbox");
+  assert.deepEqual(last().body, { do: ["open", "https://chat.example.com/inbox"], site: "", goal: "send a message" });
+  assert.equal(b.site, "chat.example.com");
+  assert.equal(opened.routeForGoal.routeId, "send-message");
+  assert.equal(b.routeForGoal.routeId, "send-message");
+
+  await b.snapshot({ interactive: true, depth: 3, selector: "#main" });
+  assert.deepEqual(last().body, { do: ["snapshot", "-i", "-d", "3", "-s", "#main"], site: "chat.example.com", goal: "send a message" });
+
+  await b.fill("@e4", "hello there");
+  const clicked = await b.click("@e5");
+  await b.click("@e5");
+  assert.equal(clicked.learned[0].routeId, "send-message");
+  assert.equal(clicked.note, "A route does this now");
+  assert.equal(b.learned.length, 1, "a route learned twice is listed once");
+
+  await b.wait({ text: "Sent", timeoutMs: 5000 });
+  assert.deepEqual(last().body.do, ["wait", "--text", "Sent", "--timeout", "5000"]);
+  await b.wait(500);
+  assert.deepEqual(last().body.do, ["wait", "500"]);
+  await b.find("role", "button", "click", undefined, { name: "Send", exact: true });
+  assert.deepEqual(last().body.do, ["find", "role", "button", "click", "--name", "Send", "--exact"]);
+  await b.find("label", "Email", "fill", "me@example.com");
+  assert.deepEqual(last().body.do, ["find", "label", "Email", "fill", "me@example.com"]);
+  await b.scroll("down", 400);
+  assert.deepEqual(last().body.do, ["scroll", "down", "400"]);
+  await b.attr("@e2", "href");
+  assert.deepEqual(last().body.do, ["get", "attr", "@e2", "href"]);
+
+  await b.close();
+  assert.deepEqual(last().body.do, ["close"]);
+});
+
+test("the MCP server config points at /mcp with the token", () => {
+  assert.deepEqual(node().mcpServer(), { type: "http", url: `${base}/mcp`, headers: { Authorization: `Bearer ${TOKEN}` } });
+});

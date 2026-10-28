@@ -5,6 +5,10 @@ edition = "2021"
 description = "The engine behind agent-browser: CDP transport, capture, session and mint primitives as a library, so the node links them instead of driving a daemon over a socket"
 license = "Apache-2.0"
 
+[features]
+# The engine's test helpers, for the CLI's own tests.
+test-utils = []
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

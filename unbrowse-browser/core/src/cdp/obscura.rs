@@ -20,8 +20,8 @@ pub struct ObscuraProcess {
 }
 
 impl ObscuraProcess {
-    #[cfg(test)]
-    pub(crate) fn for_test(child: Child, ws_url: String) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(child: Child, ws_url: String) -> Self {
         Self {
             child,
             ws_url,

@@ -9,8 +9,23 @@
 # Idempotent: safe to re-run.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
-src=$(ls -d ~/.cargo/registry/src/*/btls-sys-0.5.6 2>/dev/null | head -1)
-[ -n "$src" ] || { echo "btls-sys source not in the cargo registry; build once first"; exit 1; }
+version=0.5.6
+src=$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/btls-sys-$version 2>/dev/null | head -1)
+if [ -z "$src" ]; then
+    # A fresh clone (or CI) has no registry copy, and cargo can't fetch one while the workspace points at the vendored
+    # path this script makes. Fetch the crate from crates.io and check it against the index's checksum, as cargo would.
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    curl -fsSL "https://static.crates.io/crates/btls-sys/btls-sys-$version.crate" -o "$tmp/btls-sys.crate"
+    want=$(curl -fsSL "https://index.crates.io/bt/ls/btls-sys" | python3 -c '
+import json, sys
+v = sys.argv[1]
+print(next(e["cksum"] for e in map(json.loads, sys.stdin) if e["vers"] == v))' "$version")
+    got=$(shasum -a 256 "$tmp/btls-sys.crate" | cut -d" " -f1)
+    [ "$got" = "$want" ] || { echo "btls-sys-$version.crate checksum $got isn't crates.io's $want"; exit 1; }
+    tar -xzf "$tmp/btls-sys.crate" -C "$tmp"
+    src="$tmp/btls-sys-$version"
+fi
 
 rm -rf "$here/vendor/btls-sys"
 mkdir -p "$here/vendor"

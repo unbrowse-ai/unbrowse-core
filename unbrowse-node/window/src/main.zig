@@ -2,12 +2,18 @@
 //! It talks to the node over 127.0.0.1 with the owner's token, starts the
 //! node if nothing answers, and leaves it running when it closes: agents
 //! keep working without the window.
+//!
+//! `--web` shows the node's web window (app/ui) in a webview instead of the
+//! native screens; `--web=<url>` loads it from there (its dev server, for
+//! reloads as you edit).
 const std = @import("std");
 const nanoui = @import("nanoui");
 const api = @import("api.zig");
 const fmt = @import("fmt.zig");
 const App = @import("app.zig").App;
 const shell = @import("shell.zig");
+const web = @import("web.zig");
+const build_options = @import("build_options");
 
 /// The window only ever speaks plain HTTP to 127.0.0.1.
 pub const std_options: std.Options = .{ .http_disable_tls = true };
@@ -37,6 +43,39 @@ fn localOffset() i64 {
 
 var state: App = undefined;
 var net: api.Net = undefined;
+var owner: web.Owner = undefined;
+
+/// Where the built web window is read from: `ui/` beside this program (a
+/// packaged app), else the tree it was built from.
+fn uiDir(io: std.Io, arena: std.mem.Allocator, exe_dir: []const u8) []const u8 {
+    const beside = std.fmt.allocPrint(arena, "{s}/ui", .{exe_dir}) catch return build_options.ui_dist;
+    if (std.Io.Dir.cwd().access(io, beside, .{})) |_| return beside else |_| return build_options.ui_dist;
+}
+
+/// The web window: the page, its line to the node, and the node's events.
+fn openWeb(init: std.process.Init, app: *nanoui.App, gpa: std.mem.Allocator, exe_dir: []const u8, url: ?[]const u8) !void {
+    owner = .{ .net = &net, .gpa = gpa };
+    try app.bind(&owner);
+    try app.registerEvent(web.Reply);
+    try app.registerEvent(web.NodeEvent);
+    var page: nanoui.PageOptions = .{ .url = url orelse "/" };
+    if (url == null) {
+        const dir = uiDir(init.io, init.arena.allocator(), exe_dir);
+        page.assets = web.assets(gpa, init.io, dir) catch |e| {
+            std.debug.print("the web window isn't built at {s} ({s}): cd app/ui && bun run build\n", .{ dir, @errorName(e) });
+            return e;
+        };
+    }
+    owner.window = try app.newWindow(.{
+        .title = "Unbrowse",
+        .width = 1180,
+        .height = 780,
+        .min_width = 860,
+        .min_height = 560,
+        .content = .{ .page = page },
+    });
+    try web.listen(&owner);
+}
 
 pub fn main(init: std.process.Init) !void {
     // Jobs may still be out when the window closes: no leak checks at exit.
@@ -51,6 +90,16 @@ pub fn main(init: std.process.Init) !void {
 
     const app = try nanoui.App.create(init, .{ .name = "Unbrowse", .quit_on_last_window_closed = true });
     defer app.destroy();
+
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--web") or std.mem.startsWith(u8, arg, "--web=")) {
+            const url = if (arg.len > "--web=".len) arg["--web=".len..] else null;
+            try openWeb(init, app, gpa, net.exe_dir, url);
+            return app.run();
+        }
+    }
+
     state.init(gpa, init.io, &net);
     defer state.deinit();
 
@@ -64,7 +113,7 @@ pub fn main(init: std.process.Init) !void {
         .content = .{ .view = .init(&state, shell.view) },
     });
     // `--screen=live` opens on that screen (for measuring a screen at rest).
-    for (try init.minimal.args.toSlice(init.arena.allocator())) |arg| {
+    for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--screen=")) {
             if (std.meta.stringToEnum(@import("app.zig").Screen, arg["--screen=".len..])) |s| state.go(s);
         }

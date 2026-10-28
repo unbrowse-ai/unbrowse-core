@@ -1261,6 +1261,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "the Unbrowse build refuses plugins that change how the browser launches; unbrowse_policy tests the refusal"]
     async fn launch_mutator_plugin_returns_launch_changes() {
         use std::os::unix::fs::PermissionsExt;
 

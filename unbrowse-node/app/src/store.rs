@@ -134,7 +134,10 @@ impl Route {
             for f in &step.fields {
                 if let Class::Input { name, secret, default } = &f.class {
                     if !inputs.iter().any(|i| &i.name == name) {
-                        inputs.push(RouteInput { name: name.clone(), secret: *secret, default: if *secret { None } else { default.clone() } });
+                        // A secret's value is never kept, unless it is a login's name in the vault: then it is how
+                        // every later call signs in again.
+                        let kept = default.clone().filter(|d| !*secret || crate::vault::Ref::parse(d).is_some());
+                        inputs.push(RouteInput { name: name.clone(), secret: *secret, default: kept });
                     }
                 }
             }
@@ -371,5 +374,30 @@ mod label_tests {
         assert!(changes_state(&step("POST", "https://example.com/graphql", Some(serde_json::json!({ "query": "mutation M { a }" })))));
         assert!(changes_state(&step("POST", "https://example.com/api/cart/items", None)));
         assert!(changes_state(&step("DELETE", "https://example.com/api/search", None)));
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::Route;
+    use unbrowse_learn::{Class, Field, Graph, Loc, Step};
+
+    /// A route keeps no secret's value, but a vault login's name it keeps: that is how a later call signs in again.
+    #[test]
+    fn a_route_keeps_a_logins_name_and_no_secret() {
+        let mut step: Step = serde_json::from_value(serde_json::json!({
+            "exchange": 0, "method": "POST", "status": 200, "url": "https://example.com/session", "fields": [], "needs_browser": false,
+        }))
+        .unwrap();
+        let input = |name: &str, secret: bool, value: &str| Field {
+            loc: Loc::Header(name.into()),
+            class: Class::Input { name: name.into(), secret, default: Some(value.into()) },
+        };
+        step.fields = vec![input("user", false, "me"), input("password", true, "vault:example.com:me"), input("code", true, "secret:2")];
+        let route = Route::from_graph("r".into(), "sign in".into(), "https://example.com/".into(), Graph { steps: vec![step], provisional: false }).unwrap();
+        let default = |n: &str| route.inputs.iter().find(|i| i.name == n).unwrap().default.clone();
+        assert_eq!(default("user").as_deref(), Some("me"));
+        assert_eq!(default("password").as_deref(), Some("vault:example.com:me"));
+        assert_eq!(default("code"), None);
     }
 }

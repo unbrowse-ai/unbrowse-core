@@ -103,6 +103,11 @@ fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Opti
     if let Some(missing) = route.inputs.iter().find(|i| !values.contains_key(&i.name)) {
         return Err(format!("the route needs a value for {}", missing.name));
     }
+    // A login still named, not filled in, is a call nobody with the vault made (a remote caller): the reference
+    // never goes to the site.
+    if let Some(i) = route.inputs.iter().find(|i| values.get(&i.name).is_some_and(|v| crate::vault::Ref::parse(v).is_some())) {
+        return Err(format!("{} is a login from this node's vault: only its owner or an agent of theirs can call with it", i.name));
+    }
     let t0 = Instant::now();
     let (answer, ledger): (Result<serde_json::Value, String>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who);

@@ -4,6 +4,7 @@ import { Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbPage, BreadcrumbS
 import { Button } from "@/components/quartz/ui/button";
 import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
+import { hasKey } from "./core";
 import { useNode } from "./node";
 import { Mark, Uni } from "./parts/Uni";
 import { ApprovalDialog } from "./screens/Approval";
@@ -120,7 +121,11 @@ export function App() {
         <main className="sheet mx-0 mb-0 min-w-0 flex-1 md:me-2 md:mb-2">
           <div className="mx-auto flex w-full max-w-(--container) flex-col gap-6 px-(--gutter-sm) py-6 sm:px-(--gutter)">
             {!node.live && (
-              <p className="type-body text-text-2">This window talks to the node running on this machine. Open it in the Unbrowse app to see your node.</p>
+              <p className="type-body text-text-2">
+                {hasKey
+                  ? "Can't reach the node on this machine. Start the Unbrowse app; this window reconnects by itself."
+                  : "Open this window from the link its server printed (Window: …#key=…). The key in it is what lets this page reach your node."}
+              </p>
             )}
             {area === "node" && <Overview go={go} />}
             {area === "routes" && <Routes />}

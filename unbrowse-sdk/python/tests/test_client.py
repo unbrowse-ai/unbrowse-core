@@ -1,0 +1,285 @@
+"""A fake node answering in the shapes app/src/api.rs produces, so the client is checked against the wire format."""
+
+import json
+import os
+import socket
+import sys
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from unbrowse_node import Route, UnbrowseError, UnbrowseNode  # noqa: E402
+
+TOKEN = "agent-token"
+SEEN = []
+
+HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
+SEND = {"route_id": "send-message", "what": "send a message", "inputs": ["text"], "write": True}
+
+
+def answer(method, path, query, headers, body):
+    if headers.get("authorization") != f"Bearer {TOKEN}":
+        return 401, {"error": "unknown, revoked or expired agent key"}
+    route = f"{method} {path}"
+    if route == "GET /v1/whoami":
+        return 200, {"agent": "claude", "address": "0xabc", "node": "lewis-mac"}
+    if route == "GET /v1/routes":
+        q = query.get("q", [""])[0]
+        if q == "nothing here":
+            return 200, {"routes": []}
+        if q == "flights":
+            return 200, {"routes": [{"id": "0x" + "a" * 64, "site": "example-air.com", "what": "search flights", "contributor": "0xdef", "fee": 0.4, "remote": True}]}
+        return 200, {"routes": [HN]}
+    if route == "POST /v1/do":
+        goal = body.get("goal")
+        if not goal:
+            return 400, {"error": "say what you want in goal, e.g. 'search Hacker News stories'"}
+        call = {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"].get("q", "rust")}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+        if goal == "search HN stories":
+            return 200, {"how": "called", "route": HN, "result": call}
+        if goal == "search HN comments":
+            failed = {"route_id": "old-comments", "error": "the site answered 404"}
+            return 200, {"how": "learned", "picked_by": "judge", "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
+        if goal == "search stories":
+            return 409, {"error": "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean"}
+        if not body.get("url"):
+            return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
+        return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
+    if route == "POST /v1/routes/hn-search/call":
+        return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+    if route == "POST /v1/routes/post-listing/call":
+        return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_unb": None, "possible_commit": True, "retry": "check_first"}
+    if route == "POST /v1/routes/paused/call":
+        return 503, {"error": "the node is paused by its owner"}
+    if route == "GET /v1/logins":
+        return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}]}
+    if route == "POST /v1/browse":
+        verb, *rest = body["do"]
+        site = urlparse(rest[0]).hostname if verb == "open" else (body["site"] or "last.example")
+        reply = {"site": site, "output": f"{verb} done"}
+        if verb == "click":
+            reply["learned"] = [SEND]
+            reply["note"] = "A route does this now"
+        if verb == "open" and body["goal"] == "send a message":
+            reply["route_for_goal"] = SEND
+        return 200, reply
+    return 404, {"error": "no such route: search, or say what you want with unbrowse_do"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _handle(self):
+        u = urlparse(self.path)
+        n = int(self.headers.get("content-length") or 0)
+        body = json.loads(self.rfile.read(n)) if n else None
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        SEEN.append({"method": self.command, "url": self.path, "headers": headers, "body": body})
+        status, out = answer(self.command, u.path, parse_qs(u.query), headers, body)
+        data = json.dumps(out).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = _handle
+
+    def log_message(self, *args):
+        pass
+
+
+def last():
+    return SEEN[-1]
+
+
+class ClientTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def node(self):
+        return UnbrowseNode(token=TOKEN, base_url=self.base + "/")
+
+    def test_reads_the_token_and_address_from_the_environment(self):
+        env = {"UNBROWSE_NODE": self.base, "UNBROWSE_AGENT_TOKEN": TOKEN}
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            who = UnbrowseNode().whoami()
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.assertEqual((who.agent, who.address, who.node), ("claude", "0xabc", "lewis-mac"))
+        self.assertEqual(last()["headers"]["authorization"], f"Bearer {TOKEN}")
+
+    def test_the_token_never_shows_in_repr(self):
+        self.assertNotIn(TOKEN, repr(self.node()))
+
+    def test_search_encodes_the_query_and_marks_local_routes_as_not_remote(self):
+        routes = self.node().search("hn stories & more")
+        self.assertEqual(last()["url"], "/v1/routes?q=hn%20stories%20%26%20more")
+        self.assertIsInstance(routes[0], Route)
+        self.assertEqual(routes[0].id, "hn-search")
+        self.assertFalse(routes[0].remote)
+        self.assertEqual(routes[0].inputs[0].name, "q")
+        self.assertEqual(routes[0].inputs[0].default, "rust")
+
+    def test_search_returns_network_routes_with_their_fee(self):
+        [r] = self.node().search("flights")
+        self.assertTrue(r.remote)
+        self.assertEqual(r.fee, 0.4)
+        self.assertEqual(r.contributor, "0xdef")
+        self.assertEqual(self.node().search("nothing here"), [])
+
+    def test_do_calls_the_route_that_does_the_goal_with_the_url_and_payment_fields_in_snake_case(self):
+        r = self.node().do("search HN stories", url="https://hn.algolia.com/?q=rust", inputs={"q": "tauri", "page": 2}, pays_usd=3)
+        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}, "pays_usd": 3})
+        self.assertEqual(r.how, "called")
+        self.assertEqual(r.route.id, "hn-search")
+        self.assertTrue(r.result.ok)
+        self.assertEqual(r.result.data, {"hits": [{"title": "tauri"}]})
+        self.assertIsNone(r.picked_by)
+        self.assertIsNone(r.route_failed)
+
+    def test_do_says_when_it_learned_the_route_and_which_route_failed_first(self):
+        r = self.node().do("search HN comments", url="https://hn.algolia.com/?q=rust&type=comment")
+        self.assertEqual(r.how, "learned")
+        self.assertEqual(r.picked_by, "judge")
+        self.assertEqual(r.route.id, "hn-comments")
+        self.assertEqual((r.route_failed.route_id, r.route_failed.error), ("old-comments", "the site answered 404"))
+
+    def test_do_hands_over_the_page_when_it_needs_hands(self):
+        r = self.node().do("send a message", url="https://chat.example.com/")
+        self.assertEqual((r.how, r.site, r.why), ("browse", "chat.example.com", "no call on the page answers the goal"))
+        self.assertIn("ref=e3", r.page)
+        self.assertIsNone(r.route)
+
+    def test_do_without_a_url_or_a_route_or_with_routes_on_two_sites_raises(self):
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().do("send a message")
+        self.assertEqual(e.exception.code, "not_found")
+        self.assertIn("give url", e.exception.message)
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().do("search stories")
+        self.assertEqual(e.exception.code, "conflict")
+
+    def test_call_sends_inputs_as_strings_and_payment_fields_in_snake_case(self):
+        r = self.node().call("hn-search", {"q": "tauri", "page": 2, "tags": True}, pays_usd=12.5)
+        self.assertEqual(last()["body"], {"inputs": {"q": "tauri", "page": "2", "tags": "true"}, "pays_usd": 12.5})
+        self.assertTrue(r.ok)
+        self.assertEqual(r.data, {"hits": [{"title": "tauri"}]})
+        self.assertEqual(r.retry, "as_is")
+        self.assertFalse(r.possible_commit)
+        self.assertIsNone(r.paid_unb)
+
+    def test_a_call_that_does_not_pass_returns_what_to_do_next(self):
+        r = self.node().call("post-listing", pays=True)
+        self.assertEqual(last()["body"], {"inputs": {}, "pays": True})
+        self.assertFalse(r.ok)
+        self.assertTrue(r.possible_commit)
+        self.assertEqual(r.retry, "check_first")
+        self.assertEqual(r.error, "the site answered 502")
+
+    def test_refusals_raise_with_the_nodes_reason_and_a_code_from_the_status(self):
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().call("paused")
+        self.assertEqual((e.exception.status, e.exception.code, e.exception.message), (503, "unavailable", "the node is paused by its owner"))
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().call("nope")
+        self.assertEqual(e.exception.code, "not_found")
+        with self.assertRaises(UnbrowseError) as e:
+            UnbrowseNode(token="wrong", base_url=self.base).whoami()
+        self.assertEqual(e.exception.code, "unauthorized")
+        with self.assertRaises(UnbrowseError) as e:
+            self.node().do("")
+        self.assertEqual(e.exception.code, "bad_request")
+
+    def test_no_token_fails_before_reaching_the_node(self):
+        before = len(SEEN)
+        old = os.environ.pop("UNBROWSE_AGENT_TOKEN", None)
+        try:
+            with self.assertRaises(UnbrowseError) as e:
+                UnbrowseNode(base_url=self.base).whoami()
+        finally:
+            if old is not None:
+                os.environ["UNBROWSE_AGENT_TOKEN"] = old
+        self.assertEqual(e.exception.code, "unauthorized")
+        self.assertIn("UNBROWSE_AGENT_TOKEN", e.exception.message)
+        self.assertEqual(len(SEEN), before)
+
+    def test_a_node_that_isnt_running_is_unreachable(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        with self.assertRaises(UnbrowseError) as e:
+            UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{port}").whoami()
+        self.assertEqual((e.exception.code, e.exception.status), ("unreachable", 0))
+
+    def test_a_node_too_slow_to_answer_times_out(self):
+        silent = socket.socket()
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        try:
+            with self.assertRaises(UnbrowseError) as e:
+                UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{silent.getsockname()[1]}", timeout=0.2).whoami()
+            self.assertEqual(e.exception.code, "timeout")
+        finally:
+            silent.close()
+
+    def test_logins_are_references_only(self):
+        [login] = self.node().logins()
+        self.assertEqual((login.ref, login.site), ("vault:example.com:me", "example.com"))
+
+    def test_a_browser_keeps_to_its_site_and_goal_and_gathers_what_it_learned(self):
+        b = self.node().browser(goal="send a message")
+        opened = b.open("https://chat.example.com/inbox")
+        self.assertEqual(last()["body"], {"do": ["open", "https://chat.example.com/inbox"], "site": "", "goal": "send a message"})
+        self.assertEqual(b.site, "chat.example.com")
+        self.assertEqual(opened.route_for_goal.route_id, "send-message")
+        self.assertEqual(b.route_for_goal.route_id, "send-message")
+
+        b.snapshot(interactive=True, depth=3, selector="#main")
+        self.assertEqual(last()["body"], {"do": ["snapshot", "-i", "-d", "3", "-s", "#main"], "site": "chat.example.com", "goal": "send a message"})
+
+        b.fill("@e4", "hello there")
+        clicked = b.click("@e5")
+        b.click("@e5")
+        self.assertEqual(clicked.learned[0].route_id, "send-message")
+        self.assertEqual(clicked.note, "A route does this now")
+        self.assertEqual(len(b.learned), 1, "a route learned twice is listed once")
+
+        b.wait(text="Sent", timeout_ms=5000)
+        self.assertEqual(last()["body"]["do"], ["wait", "--text", "Sent", "--timeout", "5000"])
+        b.wait(500)
+        self.assertEqual(last()["body"]["do"], ["wait", "500"])
+        b.find("role", "button", "click", name="Send", exact=True)
+        self.assertEqual(last()["body"]["do"], ["find", "role", "button", "click", "--name", "Send", "--exact"])
+        b.find("label", "Email", "fill", "me@example.com")
+        self.assertEqual(last()["body"]["do"], ["find", "label", "Email", "fill", "me@example.com"])
+        b.scroll("down", 400)
+        self.assertEqual(last()["body"]["do"], ["scroll", "down", "400"])
+        b.attr("@e2", "href")
+        self.assertEqual(last()["body"]["do"], ["get", "attr", "@e2", "href"])
+
+    def test_a_browser_used_as_a_context_closes_itself(self):
+        with self.node().browser() as b:
+            b.open("https://shop.example.com/")
+        self.assertEqual(last()["body"]["do"], ["close"])
+        self.assertEqual(last()["body"]["site"], "shop.example.com")
+
+    def test_the_mcp_server_config_points_at_mcp_with_the_token(self):
+        self.assertEqual(self.node().mcp_server(), {"type": "http", "url": f"{self.base}/mcp", "headers": {"Authorization": f"Bearer {TOKEN}"}})
+
+
+if __name__ == "__main__":
+    unittest.main()

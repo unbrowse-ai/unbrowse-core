@@ -1,9 +1,14 @@
 //! `unb`: the node from a shell, for agents and scripts. It talks to the node app's local API with an agent's token
 //! (`UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN`, both from the setup the app shows when it makes the key).
 //!
+//!   unb do <goal words...> [--url <page>] [name=value ...] [--pays-usd 12.50]
+//!                                           what you want: the route that does it, or one learned from the page
 //!   unb search [words]                      routes this node knows
-//!   unb learn <url> <goal words...>         have the node's browser learn the call that answers the goal
 //!   unb call <route id> [name=value ...] [--pays-usd 12.50]
+//!   unb browse <command...> [--site <site>] [--goal <words>]
+//!                                           the node's browser by hand, for a page that needs it; a vault login
+//!                                           goes in with `unb browse fill @e3 vault:<site>:<account>`
+//!   unb logins                              the vault's logins, by reference (never a password)
 //!   unb whoami
 //!   unb connect [agent index]               register this node with Claude Code as agent `index` (default 0)
 
@@ -30,26 +35,33 @@ fn main() -> ExitCode {
 
     let res = match args.first().map(String::as_str) {
         Some("whoami") => get("/v1/whoami"),
+        Some("logins") => get("/v1/logins"),
+        Some("browse") if args.len() >= 2 => {
+            let (mut steps, mut site, mut goal) = (Vec::new(), String::new(), String::new());
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--site" => site = rest.next().cloned().unwrap_or_default(),
+                    "--goal" => goal = rest.next().cloned().unwrap_or_default(),
+                    _ => steps.push(a.clone()),
+                }
+            }
+            post("/v1/browse", json!({ "do": steps, "site": site, "goal": goal }))
+        }
         Some("search") => {
             let q = args[1..].join(" ");
             http.get(format!("{base}/v1/routes")).query(&[("q", q)]).bearer_auth(&token).send()
         }
-        Some("learn") if args.len() >= 3 => post("/v1/learn", json!({ "url": args[1], "goal": args[2..].join(" ") })),
+        Some("do") if args.len() >= 2 => {
+            let (goal, url, inputs, pays_usd) = parts(&args[1..]);
+            post("/v1/do", json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "pays_usd": pays_usd }))
+        }
         Some("call") if args.len() >= 2 => {
-            let mut inputs = serde_json::Map::new();
-            let mut pays_usd = None;
-            let mut rest = args[2..].iter();
-            while let Some(a) = rest.next() {
-                if a == "--pays-usd" {
-                    pays_usd = rest.next().and_then(|v| v.parse::<f64>().ok());
-                } else if let Some((k, v)) = a.split_once('=') {
-                    inputs.insert(k.to_string(), json!(v));
-                }
-            }
+            let (_, _, inputs, pays_usd) = parts(&args[2..]);
             post(&format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "pays_usd": pays_usd }))
         }
         _ => {
-            eprintln!("usage: unb search [words] | unb learn <url> <goal> | unb call <id> [name=value ...] [--pays-usd N] | unb whoami");
+            eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--pays-usd N] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--pays-usd N] | unb logins | unb whoami");
             return ExitCode::from(2);
         }
     };
@@ -63,6 +75,24 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// A command's words: the plain ones (a goal), `--url <page>`, `name=value` inputs and `--pays-usd <dollars>`.
+fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>, Option<f64>) {
+    let (mut words, mut url, mut inputs, mut pays_usd) = (Vec::new(), None, serde_json::Map::new(), None);
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        if a == "--pays-usd" {
+            pays_usd = rest.next().and_then(|v| v.parse::<f64>().ok());
+        } else if a == "--url" {
+            url = rest.next().cloned();
+        } else if let Some((k, v)) = a.split_once('=') {
+            inputs.insert(k.to_string(), json!(v));
+        } else {
+            words.push(a.clone());
+        }
+    }
+    (words, url, inputs, pays_usd)
 }
 
 /// Derive agent `index`'s token from the root key in the Keychain and hand it straight to `claude mcp add`, so the

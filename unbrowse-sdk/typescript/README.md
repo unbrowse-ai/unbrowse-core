@@ -1,0 +1,271 @@
+# @unbrowse/node
+
+TypeScript client for the Unbrowse node running on your machine. Say what you want from a website and get the site's
+own answer back. Run the node as its owner, too.
+No browser on the calling side, no dependencies. Node 20.3+, Bun, Deno, or any runtime with `fetch`.
+
+A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
+The node keeps the routes, the logins and the browser; this package is how an agent or a script talks to it.
+
+> This is the client for the **local node** (`http://127.0.0.1:7788`). For the hosted API at unbrowse.ai, use
+> [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk).
+
+```bash
+npm install @unbrowse/node
+```
+
+## Connect
+
+The node's owner makes a key for each agent in the Unbrowse app (Wallet, New agent key). Its setup carries the
+node's address and the agent's token:
+
+```bash
+export UNBROWSE_NODE=http://127.0.0.1:7788
+export UNBROWSE_AGENT_TOKEN=<token>
+```
+
+```ts
+import { UnbrowseNode } from "@unbrowse/node";
+
+const node = new UnbrowseNode(); // UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE
+console.log(await node.whoami()); // { agent, address, node }
+```
+
+`new UnbrowseNode({ token, baseUrl, timeoutMs, fetch })`: `token` defaults to `UNBROWSE_AGENT_TOKEN`; `baseUrl` to
+`UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeoutMs` to 330 000 (`do` may walk a page, which can take a
+minute).
+
+## Say what you want
+
+```ts
+const r = await node.do("search Hacker News stories", { url: "https://hn.algolia.com/?q=rust" });
+
+if (r.how === "browse") {
+  // The page needs clicks or typing: it's open in the node's browser. See "Drive the browser by hand".
+} else {
+  console.log(r.result.data); // the site's own JSON
+}
+
+// The same goal again, with a new value: no browser this time.
+await node.do("search Hacker News stories", { inputs: { q: "tauri" } });
+```
+
+`do(goal, { url?, inputs?, paysUsd?, pays? })` takes the fastest way there is:
+
+| `how` | What the node did |
+|---|---|
+| `called` | A route already does this goal. It called it; `result` is the call's (tens to hundreds of milliseconds). |
+| `learned` | No route did. Its browser walked `url` once, kept the call that answers the goal as a route, and called it. `pickedBy` says how it chose. |
+| `browse` | Loading the page doesn't answer the goal; it needs clicks or typing. The page is open in the node's browser: `site`, a snapshot in `page`, and `why`. |
+
+A route does a goal when what it does says the same words, in any order and case: keep using the words you started
+with. Put what you'd search for in the url's query (`?q=rust`): the value becomes the route's input, and `inputs`
+win over it. When routes on two sites do the goal, `do` throws `conflict`: pass `url` to say which.
+
+A read route that fails, even after the node walks its page again, is learned afresh from `url`, and `routeFailed`
+names the route that broke. A write that fails is answered as it failed, never tried another way.
+
+`search(query)` and `call(routeId, inputs)` are there when you already hold a route id. `search` returns this node's
+routes first; when it has none, routes other nodes serve on the network, marked `remote: true` with a `fee` in UNB.
+
+### Writes and retries
+
+A route with `write: true` changes something on the site: it posts, books, buys or sends. Ask before calling one.
+
+A call that doesn't pass resolves with `ok: false` rather than throwing, because what you do next depends on what
+reached the site. The node never sends a failed write twice; `retry` tells you whether you may:
+
+| `retry` | Meaning | Do |
+|---|---|---|
+| `as_is` | Nothing that changes the site was sent | Run it again as it was |
+| `check_first` | The site may hold the write (`possibleCommit: true`) | Look at the site before running it again |
+| `never` | The write landed | Don't send it again |
+
+```ts
+const r = await node.call("post-listing", { title: "Desk", price: "40" });
+if (!r.ok && r.retry === "as_is") await node.call("post-listing", { title: "Desk", price: "40" });
+```
+
+### Payments
+
+| Option | When |
+|---|---|
+| `paysUsd: 12.5` | The call spends money on the site. Above the key's threshold it waits for the owner's approval (up to five minutes; no answer declines). |
+| `pays: true` | It spends money and you can't say how much; or it's a network route and you accept its UNB fee. |
+
+```ts
+await node.call(route.id, { seats: "2" }, { paysUsd: 48 });
+await node.call(networkRoute.id, { q: "SIN to NRT" }, { pays: true }); // remote: true routes need this
+```
+
+A listed or network route charges its fee in UNB only when the call passes (`paidUnb` on the result).
+
+## Drive the browser by hand
+
+When `do` answers `how: "browse"` (a login, a form, a message), drive the node's browser. Use it instead of any other
+browser: every step is recorded, and the node learns routes from what you do. Each reply names them in `learned`;
+from then on, `do` with the same goal calls the route instead.
+
+```ts
+const b = node.browser({ goal: "send a message" }); // or node.browser({ site: r.site }) after do
+
+const opened = await b.open("https://chat.example.com/inbox");
+if (opened.routeForGoal) {
+  // A route already does this: skip the clicking.
+  await node.call(opened.routeForGoal.routeId, { text: "on my way" });
+} else {
+  const page = await b.snapshot({ interactive: true }); // page.output: elements with refs like @e4
+  await b.fill("@e4", "on my way");
+  const sent = await b.click("@e5");
+  console.log(sent.learned); // [{ routeId, what: "send a message", inputs: ["text"], write: true }]
+  await b.close(); // the node learns the flow before the browser closes
+}
+```
+
+Pages run in the site's own profile on the node, so logins hold between steps and between runs. The browser runs
+headless; a window appears in the Unbrowse app only when a check needs a person.
+
+| Method | Command |
+|---|---|
+| `open(url, { goal? })` | `open <url>` (a full `http(s)` URL) |
+| `snapshot({ interactive?, compact?, depth?, selector? })` | `snapshot -i -c -d <n> -s <sel>` |
+| `click(t)`, `dblclick(t)`, `hover(t)`, `focus(t)` | same names |
+| `fill(t, text)`, `type(t, text)`, `press(key)` | `fill` clears first; `type` keeps what's there |
+| `select(t, value)`, `check(t)`, `uncheck(t)` | same names |
+| `scroll(dir, px?, { selector? })`, `scrollIntoView(t)` | `scroll`, `scrollintoview` |
+| `upload(t, ...files)` | file paths on the node's machine |
+| `get(what, t?)`, `attr(t, name)`, `is(state, t)` | `get text\|html\|value\|title\|url\|count\|box\|styles`, `get attr`, `is visible\|enabled\|checked` |
+| `find(by, value, action, actionValue?, { name?, exact? })` | `find role button click --name Submit` |
+| `wait(ms \| target \| { text \| url \| load \| fn, timeoutMs? })` | `wait` |
+| `back()`, `forward()`, `reload()`, `eval(js)` | same names |
+| `screenshot({ path?, full?, annotate? })` | saved on the node's machine; `output` says where |
+| `run(...args)` | any command the node's browser takes, word by word |
+| `close()` | close the site's browser |
+
+`t` is a ref from `snapshot()` (`@e3`) or a CSS selector. Every method returns a `BrowseReply`:
+`{ site, output, learned, routeForGoal, note }`. The `Browser` also keeps `site`, `goal`, every route it has
+`learned`, and the latest `routeForGoal`.
+
+The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.
+
+## Logins
+
+```ts
+await node.logins(); // [{ ref: "vault:example.com:me", site: "example.com" }]
+
+const b = node.browser({ goal: "sign in" });
+await b.open("https://example.com/login");
+await b.fill("@e6", "me");
+await b.fill("@e8", "vault:example.com:me");      // the node types the password itself
+await b.click("@e4");
+// b.learned: a sign-in route whose password input is "vault:example.com:me"
+```
+
+Saved logins come back as references; the values never leave the node. Fill one into a page with `fill(target,
+"vault:<site>:<account>")`: the node types it only into a page on the login's own site, and what the browser says
+back (a field's value, a script's answer) shows the reference, never the password. `vault:new:<site>:<account>`
+makes a login with a fresh derived password, for signing up.
+
+A route learned from that sign-in keeps the reference as its secret input, so `do` and `call` sign in again from
+the vault with no browser. You can pass a reference yourself for a route's secret input on the login's own site;
+any other input refuses it (`forbidden`).
+
+## MCP
+
+The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
+`unbrowse_call`. `mcpServer()` returns the config agent frameworks take:
+
+```ts
+node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: { Authorization: "Bearer …" } }
+```
+
+It carries the token: keep it out of logs. For Claude Code, `unb connect` registers the node without the token ever
+passing through a terminal.
+
+## The owner
+
+`UnbrowseOwner` is the node as its owner sees it: everything the Unbrowse window does, over `POST /owner/{command}`.
+Routes, agent keys and their approvals, the vault, settings, the wallet and the chain, and the node's live events.
+
+```ts
+import { UnbrowseOwner } from "@unbrowse/node";
+import { ownerToken } from "@unbrowse/node/local"; // Node.js only
+
+const owner = new UnbrowseOwner({ token: ownerToken() });
+
+const { agent, setup } = await owner.createAgent({ name: "claude", capUnb: 5, days: 30, approvalUsd: 20 });
+// setup carries the agent's token and is shown once: hand it to the agent.
+
+const events = owner.events();
+events.on("open", () => refresh());             // (re)connected: refetch, events sent while down are gone
+events.on("approval", (p) => ask(p));           // a payment waiting for the owner
+events.on("call", (c) => console.log(c.phase, c.route));
+await owner.decide(pendingId, true);
+```
+
+The owner's token can do anything on the node, the vault included. The node writes a fresh one to
+`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `ownerToken()` when you need it, not once
+at startup. A page in a browser can't read it: serve the page beside a proxy that signs `/owner` requests and pass
+`baseUrl: ""` with no token. The node's own window does this (`unbrowse-node/app/ui`).
+
+Records come back in the node's own snake case (`cap_unb`, `map_while_browsing`), so a record goes back as it came:
+`saveSettings({ ...await owner.settings(), paused: true })`. Method arguments are camel case.
+
+| Area | Methods |
+|---|---|
+| Node | `identity()`, `nodeInfo()`, `settings()`, `saveSettings(s)`, `activity(limit?)` |
+| Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)` |
+| Agents | `agents()`, `createAgent({ name, capUnb, days, approvalUsd })`, `revokeAgent(index)`, `approvals()`, `decide(id, approve)`, `agentsSpend()` |
+| Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
+| Chain and wallet | `chainStatus()`, `wallet()`, `deposit(n)`, `requestWithdraw(n)`, `withdraw()`, `pledge(n)`, `requestUnpledge(n)`, `unpledge()`, `claimNow()`, `board()` |
+| The network | `listRoute(id)`, `delistRoute(id)`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`, `routesOnChain()` |
+| Devnet | `faucet(n)`, `advanceDay()` |
+| Anything | `command(name, args)`: any owner command by the node's name for it |
+| Live | `events({ onError? })`: one connection, back by itself after a restart; `frame(walk?)`: a walk's latest picture as a JPEG `Blob` |
+
+Events: `activity` (something changed: refetch), `approval`, `chain`, `identity`, `eye` (what the node's browser sees
+while learning), `call` (a call leaving and answering), `frame` (a new picture of a walk), and the stream's own
+`open`. A listener that throws is reported and the stream carries on.
+
+`@unbrowse/node/local` (Node.js only) reads what the node keeps on this machine: `nodeHome()` (`UNBROWSE_HOME`, else
+`~/.unbrowse`), `ownerToken()`, `nodePort()`, `nodeAddress()`.
+
+## Errors
+
+A request the node refuses throws `UnbrowseError` with `status`, `code` and the node's reason as `message`:
+
+| `code` | `status` | Why |
+|---|---|---|
+| `bad_request` | 400 | The node couldn't run the call with these inputs, or a field is missing |
+| `unauthorized` | 401 | No token, or a key that's unknown, revoked or expired |
+| `payment_required` | 402 | A paid route this key isn't authorised for, or past its cap |
+| `forbidden` | 403 | The owner declined (or didn't answer in five minutes), turned learning off, or a vault login can't go where it was sent |
+| `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
+| `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
+| `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
+| `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
+| `unreachable` | 0 | The node isn't running at `baseUrl` |
+| `timeout` | 0 | No answer within `timeoutMs` |
+
+## HTTP
+
+Each method is one request to the node's agent API, authenticated with `Authorization: Bearer <token>`. Request
+bodies use the API's snake case; results come back camel-cased.
+
+| Method | Route |
+|---|---|
+| `whoami()` | `GET /v1/whoami` |
+| `search(query)` | `GET /v1/routes?q=` |
+| `do(goal, { url?, inputs?, paysUsd?, pays? })` | `POST /v1/do` (`goal`, `url`, `inputs`, `pays_usd`, `pays`) |
+| `call(id, inputs, { paysUsd?, pays? })` | `POST /v1/routes/:id/call` (`pays_usd`, `pays`) |
+| `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
+| `logins()` | `GET /v1/logins` |
+| `mcpServer()` | `POST /mcp` |
+| `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
+
+## Develop
+
+```bash
+npm install
+npm test   # builds, then runs the tests against fake nodes that answer in the API's shapes
+```

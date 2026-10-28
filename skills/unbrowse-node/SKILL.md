@@ -1,6 +1,6 @@
 ---
 name: unbrowse-node
-description: Use websites through the Unbrowse node on this machine instead of a browser. Search the node's routes for what you need, have it learn a new route from a page when none fits (its browser walks the page once and keeps the call that answers your goal), then call the route for the site's JSON. Use whenever a task needs data from, or an action on, a website.
+description: Use websites through the Unbrowse node on this machine instead of a browser. Say what you want with unbrowse_do and the url of a page that does it - the node calls the route that does it, or its browser walks the page once, keeps the call that answers your goal and calls that - and get the site's JSON back. When a page needs clicks or typing, drive the node's browser with unbrowse_browse and it learns from every step. Use whenever a task needs data from, or an action on, a website.
 ---
 
 # unbrowse-node
@@ -20,28 +20,79 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
 
 ## Work
 
-1. **Search first.** `unbrowse_search` with what you want ("hn stories", "carousell listings"). A route that fits
-   is the fastest path: tens to hundreds of milliseconds, no browser.
-2. **Learn when nothing fits.** `unbrowse_learn` with a `url` of a page that shows the data and a `goal` in plain
-   words. Put the thing you'd search for in the URL's query (`https://hn.algolia.com/?q=rust`): that value becomes
-   the route's input. The node's browser walks the page, picks the request that answers the goal and keeps it.
-3. **Call.** `unbrowse_call` with the `route_id` and `inputs` (by name, from the route's `inputs`). You get the
-   site's JSON back. Reuse the route for every later call with new inputs.
+1. **Say what you want.** `unbrowse_do` with a `goal` in plain words and the `url` of a page that does it. Put the
+   thing you'd search for in the URL's query (`https://hn.algolia.com/?q=rust`): that value becomes the route's
+   input. The reply's `how` says what the node did:
+   - `called`: a route already does this goal. `result` is the site's JSON (tens to hundreds of milliseconds, no
+     browser).
+   - `learned`: no route did, so the node's browser walked the page once, kept the call that answers the goal, and
+     called it. Every later `unbrowse_do` with the same goal skips the browser.
+   - `browse`: loading the page isn't enough; it needs clicks or typing. The page is open in the node's browser and
+     `page` is a snapshot of it. Go to step 2.
+2. **Drive the page when it needs hands.** `unbrowse_browse` (`click`, `fill`, `press`, `snapshot -i`), never another
+   browser. The node learns from every step: the call your steps send becomes a route, named in the reply's
+   `learned`. From then on, `unbrowse_do` with the same goal calls it.
+3. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
+   `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
+   hold the id; `unbrowse_search` lists what the node knows.
+
+The same goal words find the same route, so keep using the words you started with. If routes on two sites do the
+goal, the node asks for `url` to say which.
 
 If a call spends money on the site, pass `pays_usd`: above your key's threshold it waits for the owner (up to five
-minutes; no answer declines). A listed route costs its detail fee in UNB, charged only if the call passes.
+minutes; no answer declines). A listed route costs its detail fee in UNB, charged only if the call passes. A write
+that fails is never retried for you: read `result.retry` (`as_is`, `check_first`, `never`) before sending it again.
+
+## Logins
+
+Passwords stay in the owner's vault on the node. You get references, never passwords: `GET /v1/logins`,
+`unb logins`, or `logins()` in the SDKs. To sign in, fill the password field with the reference and the node types
+the password itself:
+
+```
+unbrowse_browse  do: ["fill", "@e8", "vault:github.com:me"]
+unbrowse_browse  do: ["fill", "@e8", "vault:new:shop.example:me"]   # sign-up: a fresh password, kept in the vault
+```
+
+- The node fills a login only into a page on its own site, and only with `fill`. Nothing it returns (a field's
+  value, a snapshot, a script's answer) shows you the password; you see the reference.
+- The sign-in you drive becomes a route whose password input is the reference. Every later call (`unbrowse_do` or
+  `unbrowse_call`) signs in again from the vault with no browser. You may also pass a reference yourself for a
+  route's **secret** input on the login's own site; any other input refuses it.
+- A login the vault doesn't have: ask the owner to add it in the Unbrowse app (Vault), or to import their saved
+  passwords from a browser or password manager there (Import passwords, or `unbrowse-node vault import export.csv`).
 
 ## CLI
 
 ```sh
+unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
+unb do search Hacker News stories q=tauri
+unb browse fill @e8 vault:github.com:me     # the node's browser by hand; --site picks the site's browser
+unb logins
 unb search hn stories
-unb learn "https://hn.algolia.com/?q=rust" search Hacker News stories
 unb call <route id> q=tauri
+```
+
+## TypeScript and Python
+
+`@unbrowse/node` and `unbrowse-node` (in `unbrowse-sdk/`) wrap the same API: `do`, `browser()` for driving pages by
+hand, `search` and `call`. Both read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN`.
+
+```ts
+const node = new UnbrowseNode();
+const r = await node.do("search Hacker News stories", { url: "https://hn.algolia.com/?q=rust" });
+if (r.how === "browse") {
+  // the page is open in the node's browser: drive it with node.browser({ site: r.site })
+} else {
+  console.log(r.result.data); // read r.result.retry before running a failed write again
+}
 ```
 
 ## When it fails
 
 - `the node is paused by its owner`: wait, or ask the owner.
-- A call that fails is never charged. Try `unbrowse_learn` again on the page: a site that changed is relearned.
+- `no route does that yet: give url`: pass the url of a page that does it.
+- A read that fails is walked again by the node, and learned afresh from `url` if it still fails (`route_failed`
+  says which route broke). A call that fails is never charged.
 - `this agent key isn't authorised to pay`: the route is listed (paid) and your key has no cap on the chain yet;
   ask the owner.

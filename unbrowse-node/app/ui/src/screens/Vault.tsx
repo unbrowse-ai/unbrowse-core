@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { Login, Session } from "../core";
+import type { Login, Session, VaultImport } from "../core";
 import { call } from "../core";
 import { useAction, useLive } from "../node";
 import { Dialog } from "../parts/Dialog";
@@ -16,6 +16,7 @@ export function Vault() {
   const act = useAction();
   const [leaving, setLeaving] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [shown, setShown] = useState<{ key: string; value: string } | null>(null);
   const [removing, setRemoving] = useState<Login | null>(null);
 
@@ -35,6 +36,7 @@ export function Vault() {
             <PageHeaderDescription>Agents get a reference to a login, never its value. Sessions stay on this node; passwords stay in your Keychain or are derived and never stored.</PageHeaderDescription>
           </PageHeaderContent>
           <PageHeaderActions>
+            <Button variant="secondary" onClick={() => setImporting(true)}>Import passwords</Button>
             <Button onClick={() => setAdding(true)}>Add login</Button>
           </PageHeaderActions>
         </PageHeaderRow>
@@ -105,6 +107,7 @@ export function Vault() {
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
 
       {adding && <AddLogin onClose={() => { setAdding(false); logins.reload(); }} />}
+      {importing && <ImportLogins onClose={() => { setImporting(false); logins.reload(); }} />}
       <Dialog
         open={leaving != null}
         onOpenChange={(o) => !o && setLeaving(null)}
@@ -178,6 +181,84 @@ function AddLogin({ onClose }: { onClose: () => void }) {
       {kind === "stored" && <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />}
       {error && <p className="type-body text-fail-text">{error}</p>}
       <p className="type-body-sm text-text-2">Added {date(Date.now() / 1000)}. Agents see only a reference to it.</p>
+    </Dialog>
+  );
+}
+
+/** Where each exporter keeps its export. Any CSV with the site's address, the username and the password works. */
+const SOURCES: [string, string][] = [
+  ["Chrome, Edge, Brave, Arc", "Settings, then Passwords (or Password Manager), then Export passwords"],
+  ["Firefox", "about:logins, then the menu, then Export passwords"],
+  ["Safari", "File, then Export, then Passwords"],
+  ["1Password, Bitwarden, LastPass, Dashlane, KeePass", "Export your vault or items as CSV"],
+];
+
+function ImportLogins({ onClose }: { onClose: () => void }) {
+  const file = useRef<HTMLInputElement>(null);
+  const [name, setName] = useState<string | null>(null);
+  const [done, setDone] = useState<VaultImport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function read(f: File | undefined) {
+    if (!f) return;
+    setBusy(true);
+    setError(null);
+    setName(f.name);
+    try {
+      setDone(await call<VaultImport>("vault_import", { csv: await f.text() }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+      if (file.current) file.current.value = "";
+    }
+  }
+  const left = (done?.skipped ?? []).reduce((n, s) => n + s.count, 0);
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title="Import passwords"
+      description="Export your passwords as a CSV from your browser or password manager, then choose the file. Each login goes into your Keychain; agents only ever get a reference to it."
+      footer={
+        done ? (
+          <Button onClick={onClose}>Done</Button>
+        ) : (
+          <>
+            <Button variant="secondary" onClick={onClose}>Cancel</Button>
+            <Button pending={busy} onClick={() => file.current?.click()}>Choose export file</Button>
+          </>
+        )
+      }
+    >
+      <input ref={file} type="file" accept=".csv,text/csv" className="sr-only" tabIndex={-1} aria-hidden onChange={(e) => read(e.target.files?.[0])} />
+      {!done && (
+        <ul className="flex flex-col gap-2">
+          {SOURCES.map(([who, where]) => (
+            <li key={who} className="flex flex-col">
+              <span className="type-label text-text-1">{who}</span>
+              <span className="type-body-sm text-text-2">{where}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {done && (
+        <div className="flex flex-col gap-2">
+          <p className="type-body text-text-1">
+            Imported {count(done.added)} {done.added === 1 ? "login" : "logins"} from {name}.
+            {done.known > 0 && ` ${count(done.known)} already in the vault kept the vault's password.`}
+          </p>
+          {left > 0 && (
+            <ul className="flex flex-col gap-1">
+              {done.skipped.map((s) => (
+                <li key={s.why} className="type-body-sm text-text-2">Left out {count(s.count)}: {s.why}</li>
+              ))}
+            </ul>
+          )}
+          <p className="type-body text-text-1">Delete {name} now: it holds every password in plain text.</p>
+        </div>
+      )}
+      {error && <p className="type-body text-fail-text">{error}</p>}
     </Dialog>
   );
 }

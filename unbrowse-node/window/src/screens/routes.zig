@@ -145,11 +145,11 @@ fn howRoutesArrive(a: *App, c: *ui.Context) void {
     look.panelBody(c);
     const b = look.pad(c);
     defer b.end();
-    ui.text(c, "An agent asks for what it wants. When no route fits, the node's browser walks a page that shows it, keeps the call that answers, and every call after goes straight to the site with no browser.", .{ .size = 13.5, .wrap = true });
+    ui.text(c, "An agent says what it wants. When no route does it, the node's browser walks a page that does, keeps the call that answers, and every call after goes straight to the site with no browser.", .{ .size = 13.5, .wrap = true });
     look.well(c,
-        \\unbrowse_search  "hn stories"
-        \\unbrowse_learn   url: https://hn.algolia.com/?q=rust   goal: search Hacker News stories
-        \\unbrowse_call    route_id: <id>   inputs: { "q": "tauri" }
+        \\unbrowse_do      goal: search Hacker News stories   url: https://hn.algolia.com/?q=rust
+        \\unbrowse_do      goal: search Hacker News stories   inputs: { "q": "tauri" }
+        \\unbrowse_browse  for a page that needs clicks or typing
     );
     look.small(c, c.print("Tools on this node's MCP server at http://127.0.0.1:{d}/mcp, or the same through the unb command and the HTTP API. {s}", .{ a.port(), if (live > 0) "" else "Make an agent key on Wallet to get the setup." }));
 }

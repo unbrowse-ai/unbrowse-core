@@ -7,9 +7,10 @@
     "jsx": "react-jsx",
     "strict": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "paths": { "@/*": ["./src/*"] }
+    "paths": { "@/*": ["./src/*"], "@unbrowse/node": ["../../../unbrowse-sdk/typescript/src/index.ts"] }
   },
   "include": ["src", "vite.config.ts"]
 }
