@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// `unbrowse`: the one command the package installs. It runs the node and fronts its programs, which come in the
-// platform package beside this one (`@unbrowse/darwin-arm64`): the node, `unb` and the browser, kept together because
-// each looks for the next beside itself.
+// `unbrowse`: the one command the package installs. It opens the window and runs the node and its programs, which come
+// in the platform package beside this one (`@unbrowse/darwin-arm64`) as Unbrowse.app: the window, with the node, `unb`
+// and the browser beside it in Contents/MacOS, kept together because each looks for the next beside itself.
 //
-//   unbrowse start                  run the node
+//   unbrowse app                    open the window (it starts the node when none is running)
+//   unbrowse start                  run the node without the window
 //   unbrowse agent|vault|wallet …   the node's own commands
 //   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
 //   unbrowse where                  where the programs are
@@ -25,23 +26,36 @@ export function platformPackage(platform = process.platform, arch = process.arch
   return `@unbrowse/${platform}-${arch}`;
 }
 
+/** The platform package's folder, when it is installed for this machine. */
+function platformDir(): string | undefined {
+  try {
+    return dirname(createRequire(import.meta.url).resolve(`${platformPackage()}/package.json`));
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Where the programs are: `UNBROWSE_BIN`, else the platform package, else the Unbrowse app. `undefined` when none has
- * them, and the programs are then looked up on PATH.
+ * The Unbrowse app: `UNBROWSE_APP`, else the one the platform package brings, else one installed in Applications.
+ * `undefined` when there is none.
+ */
+export function appBundle(): string | undefined {
+  const env = process.env.UNBROWSE_APP;
+  const pkg = platformDir();
+  const places = env ? [env] : [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
+  return places.filter((a): a is string => !!a).find((a) => existsSync(join(a, "Contents", "MacOS", "unbrowse-window")));
+}
+
+/**
+ * Where the programs are: `UNBROWSE_BIN`, else inside the Unbrowse app (the platform package's, else an installed one).
+ * `undefined` when none has them, and the programs are then looked up on PATH.
  */
 export function binDir(): string | undefined {
-  const holds = (dir: string) => existsSync(join(dir, "unbrowse-node"));
   const env = process.env.UNBROWSE_BIN;
   if (env) return env;
-  try {
-    const pkg = createRequire(import.meta.url).resolve(`${platformPackage()}/package.json`);
-    const dir = join(dirname(pkg), "bin");
-    if (holds(dir)) return dir;
-  } catch {
-    // Not installed for this machine.
-  }
-  const app = "/Applications/Unbrowse.app/Contents/MacOS";
-  return holds(app) ? app : undefined;
+  const app = appBundle();
+  const dir = app && join(app, "Contents", "MacOS");
+  return dir && existsSync(join(dir, "unbrowse-node")) ? dir : undefined;
 }
 
 /** The skill the package carries, else the one in the repository this runs from. */
@@ -67,17 +81,38 @@ function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse")): st
   return to;
 }
 
+/** Opens the window, which starts the node itself when none is running. */
+function openApp(): number {
+  const app = appBundle();
+  if (!app) {
+    console.error(
+      `unbrowse: there's no Unbrowse app here. This package brings it for ${platformPackage("darwin", "arm64")}; ` +
+        "elsewhere, install it from the release or set UNBROWSE_APP.",
+    );
+    return 1;
+  }
+  makeRunnable(join(app, "Contents", "MacOS"), [...PROGRAMS, "unbrowse-window"]);
+  const r = spawnSync("open", [app], { stdio: "inherit" });
+  if (r.error) {
+    console.error(`unbrowse: can't open ${app} (${r.error.message})`);
+    return 1;
+  }
+  return r.status ?? 1;
+}
+
+/** A package manager may unpack the programs without their mode. */
+function makeRunnable(dir: string, programs: string[]) {
+  try {
+    for (const p of programs) if (existsSync(join(dir, p))) chmodSync(join(dir, p), 0o755);
+  } catch {
+    // Read-only: they keep the mode they came with.
+  }
+}
+
 function run(program: string, args: string[]): number {
   const dir = binDir();
   const path = dir ? join(dir, program) : program;
-  if (dir) {
-    // A package manager may unpack the programs without their mode.
-    try {
-      for (const p of PROGRAMS) if (existsSync(join(dir, p))) chmodSync(join(dir, p), 0o755);
-    } catch {
-      // Read-only: they keep the mode they came with.
-    }
-  }
+  if (dir) makeRunnable(dir, PROGRAMS);
   const r = spawnSync(path, args, { stdio: "inherit" });
   if (r.error) {
     console.error(
@@ -96,7 +131,7 @@ function main(args: string[]): number {
     case "--help":
     case "-h":
       console.log(
-        "usage: unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +
+        "usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +
           "       unbrowse call <id> [name=value …] | unbrowse logins | unbrowse whoami | unbrowse connect\n" +
           "       unbrowse agent new | unbrowse vault … | unbrowse wallet … | unbrowse skill [dir] | unbrowse where",
       );
@@ -104,6 +139,8 @@ function main(args: string[]): number {
     case "where":
       console.log(binDir() ?? "on PATH");
       return 0;
+    case "app":
+      return openApp();
     case "skill":
       console.log(`the unbrowse skill is in ${installSkill(args[1])}`);
       return 0;
