@@ -1,4 +1,4 @@
-import { UnbrowseOwner, type EventStream, type OwnerEvents } from "@unbrowse/node";
+import { UnbrowseOwner, type EventStream, type OwnerEvents } from "unbrowse";
 
 // The window's only way to the node: the SDK's owner client, over one of two lines.
 //
@@ -181,4 +181,4 @@ export type {
   VaultImport,
   Restored,
   Browsers,
-} from "@unbrowse/node";
+} from "unbrowse";

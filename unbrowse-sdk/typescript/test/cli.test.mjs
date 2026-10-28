@@ -1,0 +1,49 @@
+// The `unbrowse` command: which program each command goes to, that it runs the programs it finds with the caller's
+// arguments and exit code, and that it puts the skill where it's asked.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { route, platformPackage } from "../dist/cli.js";
+
+const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+
+test("start and the node's own commands go to the node; the rest to unb", () => {
+  assert.deepEqual(route(["start"]), { program: "unbrowse-node", args: [] });
+  assert.deepEqual(route(["wallet", "show"]), { program: "unbrowse-node", args: ["wallet", "show"] });
+  assert.deepEqual(route(["do", "search", "--url", "https://x.test"]), {
+    program: "unb",
+    args: ["do", "search", "--url", "https://x.test"],
+  });
+  assert.equal(platformPackage("darwin", "arm64"), "@unbrowse/darwin-arm64");
+});
+
+test("runs the program it finds, with the caller's arguments and exit code", () => {
+  const bin = mkdtempSync(join(tmpdir(), "unbrowse-bin-"));
+  const said = join(bin, "said");
+  for (const p of ["unbrowse-node", "unb"]) {
+    writeFileSync(join(bin, p), `#!/bin/sh\necho "${p} $*" > "${said}"\nexit 3\n`, { mode: 0o644 });
+  }
+  const r = spawnSync(process.execPath, [cli, "do", "search", "hn"], { env: { ...process.env, UNBROWSE_BIN: bin } });
+  assert.equal(r.status, 3);
+  assert.equal(readFileSync(said, "utf8").trim(), "unb do search hn");
+  spawnSync(process.execPath, [cli, "start"], { env: { ...process.env, UNBROWSE_BIN: bin } });
+  assert.equal(readFileSync(said, "utf8").trim(), "unbrowse-node");
+});
+
+test("puts the skill where it's asked", () => {
+  const to = join(mkdtempSync(join(tmpdir(), "unbrowse-skill-")), "unbrowse");
+  const r = spawnSync(process.execPath, [cli, "skill", to]);
+  assert.equal(r.status, 0, r.stderr.toString());
+  assert.match(readFileSync(join(to, "SKILL.md"), "utf8"), /^---\nname: unbrowse\n/);
+});
+
+test("a missing program is said plainly", () => {
+  const r = spawnSync(process.execPath, [cli, "whoami"], { env: { ...process.env, UNBROWSE_BIN: join(tmpdir(), "nowhere") } });
+  assert.equal(r.status, 127);
+  assert.match(r.stderr.toString(), /can't run unb/);
+  assert.ok(!existsSync(join(tmpdir(), "nowhere")));
+});

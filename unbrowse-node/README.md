@@ -59,7 +59,7 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 
 MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the owner's token from
 `~/.unbrowse/owner.token`. Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions:
-[`skills/unbrowse-node`](../skills/unbrowse-node/SKILL.md).
+[`skills/unbrowse`](../skills/unbrowse/SKILL.md).
 
 ## What never leaves the node
 
