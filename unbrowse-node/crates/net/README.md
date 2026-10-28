@@ -34,16 +34,17 @@ A peer that fails can still ask questions; it never enters a routing table and i
 ## Joining
 
 The saved routing table first; the registry's seeds only if none of those peers counts any more; then a lookup of the
-node's own ID, which fills its buckets. The registry is a trait: ERC-8004 identities and their metadata on Arc, the
-folder of node ads on devnet.
+node's own ID, which fills its buckets. The registry is a trait: the node implements it with ERC-8004 identities and
+their metadata (`app/src/erc8004.rs`), and with a folder of node ads on a devnet that forks nothing.
 
 ## Not built yet
 
 - AutoNAT, circuit relay v2 and DCUtR. Today a node serves the table or only asks it as configured (`Serve`), and the
   devnet's nodes share one machine.
 - Rate limits on provider queries per peer.
-- The ERC-8004 registry. The devnet stand-in draws each node's anchor from its address, so a devnet node is placed
-  but nothing stops a devnet identity from choosing its address.
+- A real anchor without ERC-8004. On a devnet that forks nothing, the folder stand-in draws each node's anchor from
+  its address, so a node there is placed but nothing stops an identity from choosing its address.
+- One identity with several nodes publishing at once: the node writes index 0 of its identity's metadata.
 - Remote calls still go over the contributor's HTTP endpoint, not a libp2p protocol.
 
 ```bash

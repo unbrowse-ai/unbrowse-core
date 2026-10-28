@@ -85,8 +85,11 @@ matching every listed entry, the work an index node does.
 
 A peer enters the routing table, and its provider records are kept, only if the registry lists its peer ID under the
 identity it names and it sits where that identity's node must; several nodes of one identity count as one source.
-On devnet the registry is the folder of node ads in `~/.unbrowse-network` (`UNBROWSE_NETWORK_DIR` moves it) and the
-identity is the wallet address; on Arc it is the ERC-8004 IdentityRegistry. The design is spec §53 in the papers.
+The registry is Arc's ERC-8004 IdentityRegistry (`app/src/erc8004.rs`): the node registers its owner's identity once,
+and its metadata names the node's peer ID and addresses; the block the identity was registered in fixes where its
+nodes sit. A new devnet forks Arc testnet, so it uses the real registry. A devnet that forks nothing
+(`UNBROWSE_DEVNET_FORK=none`, or offline) has no registry: there the identity is the wallet address and the folder of
+node ads in `~/.unbrowse-network` (`UNBROWSE_NETWORK_DIR` moves it) stands in. The design is spec §53 in the papers.
 
 ## Tests
 

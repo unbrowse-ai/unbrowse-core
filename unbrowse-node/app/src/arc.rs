@@ -7,6 +7,8 @@
 
 use alloy::primitives::{address, Address};
 
+// USDC and the Reputation registry are read by the payments and ratings that move onto them next.
+#[allow(dead_code)]
 pub struct Network {
     pub name: &'static str,
     pub chain_id: u64,
