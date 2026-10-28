@@ -29,6 +29,8 @@ pub const App = struct {
     store: store_mod.Store,
     window: ?*nanoui.Window = null,
     screen: Screen = .node,
+    /// The city's width last frame, in points: it is drawn to it (screens/city.zig).
+    city_width: f32 = 720,
     /// Wall-clock seconds, read at the top of each frame.
     now: f64 = 0,
     /// The same in milliseconds, for the Live screen's lanes.

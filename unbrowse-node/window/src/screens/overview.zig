@@ -1,6 +1,6 @@
-//! The node at a glance (Overview.tsx): its name and pause, what it earned,
-//! the agent's eye, what it does, what it learned while you browsed, and
-//! what needs a look.
+//! The node at a glance (Overview.tsx): its name and pause, its city, what
+//! it earned, the agent's eye, what it does, what it learned while you
+//! browsed, and what needs a look.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -8,6 +8,8 @@ const look = @import("../look.zig");
 const fmt = @import("../fmt.zig");
 const App = @import("../app.zig").App;
 const eye = @import("eye.zig");
+const city = @import("city.zig");
+const art = @import("../art.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
@@ -30,21 +32,32 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer h.end();
         if (look.secondary(c, if (a.paused()) "Resume node" else "Pause node", .{ .disabled = s == null, .size = .md })) a.setPaused(!a.paused());
     }
-    const cols = ui.div(c).row().wFull().gap(16).itemsStart();
-    defer cols.end();
+    // The web window's grid of three: the city and what it earned across two, the agent's eye beside them; then
+    // what the node does, and what it learned across two; then what needs a look.
     {
-        const left = ui.div(c).column().grow().minW(0).gap(16);
-        defer left.end();
-        earned(a, c);
-        learned(a, c);
-    }
-    {
-        const right = ui.div(c).column().w(360).gap(16);
+        const row = ui.div(c).row().wFull().gap(16).itemsStretch();
+        defer row.end();
+        {
+            const left = ui.div(c).column().grow().minW(0).gap(16);
+            defer left.end();
+            city.view(a, c);
+            earned(a, c);
+        }
+        const right = ui.div(c).column().w(340).gap(16);
         defer right.end();
         eye.view(a, c);
-        needs(a, c);
-        does(a, c);
     }
+    const row = ui.div(c).row().wFull().gap(16).itemsStart();
+    defer row.end();
+    {
+        const left = ui.div(c).column().w(340).gap(16);
+        defer left.end();
+        does(a, c);
+        needs(a, c);
+    }
+    const right = ui.div(c).column().grow().minW(0).gap(16);
+    defer right.end();
+    learned(a, c);
 }
 
 fn earned(a: *App, c: *ui.Context) void {
@@ -97,12 +110,19 @@ fn learned(a: *App, c: *ui.Context) void {
             n += 1;
             if (r.listing) |l| listed = listed or l.live;
         };
+        // A listed site wears the mark.
+        const r = ui.div(c).row().wFull().itemsCenter().pl(12);
+        defer r.end();
+        {
+            const media = ui.div(c).w(24).center();
+            defer media.end();
+            if (listed) art.mark(c, 20);
+        }
         const it = look.item(c, site.host, site.host, if (n > 0) whats.items else "Pages only so far");
         defer it.end();
         it.right();
-        ui.text(c, fmt.ago(fa, site.walked, a.now), .{ .size = 12, .color = look.x(c).text3 });
-        const st: look.Status = if (n > 0) .ok else .idle;
-        look.status(c, st, if (listed) "Listed" else if (n > 0) c.print("{d} route{s}", .{ n, if (n == 1) "" else "s" }) else "No route yet");
+        ui.text(c, fmt.ago(fa, site.walked, a.now), .{ .size = 12.5, .color = look.x(c).text3 });
+        ui.text(c, if (listed) "Listed" else if (n > 0) c.print("{d} route{s}", .{ n, if (n == 1) "" else "s" }) else "No route yet", .{ .size = 12.5, .color = look.x(c).text3 });
     }
 }
 
@@ -184,5 +204,5 @@ pub fn toggleRow(c: *ui.Context, t: []const u8, hint: []const u8, on: bool, enab
     var v = on;
     const sw = ui.div(c).opacity(if (enabled) 1 else 0.45);
     defer sw.end();
-    if (ui.toggle(c, "", &v) and enabled and setting.len > 0) a.saveSetting(setting, .{ .bool = if (inverted) !v else v });
+    if (look.toggle(c, &v) and enabled and setting.len > 0) a.saveSetting(setting, .{ .bool = if (inverted) !v else v });
 }
