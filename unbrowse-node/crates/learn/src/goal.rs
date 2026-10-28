@@ -198,7 +198,7 @@ fn lists<'a>(v: &'a Value, depth: usize, out: &mut Vec<Vec<&'a Value>>) {
 /// What one list holds: a field counts when at least half its records carry it, and the list says back what was
 /// asked when at least half of its records do (a list of three or more; one object saying it back is only the
 /// search repeated).
-fn held(records: &[&Value], fields: &[Field], asked: &[Vec<String>]) -> Holding {
+fn held(records: &[&Value], fields: &[Field], asked: &[String]) -> Holding {
     let reads: Vec<Read> = records.iter().map(|r| Read::of(r)).collect();
     let half = |n: usize| n * 2 >= reads.len();
     let mut h = empty(fields);
@@ -269,19 +269,22 @@ impl Read {
     }
 }
 
-/// What the caller asked for, as the words each value is made of: `iphone 15` is said back by "Apple iPhone 15 Pro"
-/// and `usb c cable` by "USB-C Cable". A single letter is too common to tell anything.
-fn asked_words(asked: &[String]) -> Vec<Vec<String>> {
+/// What the caller asked for, each value by its most telling word, its longest: a search for `iphone 15` is said
+/// back by "Apple iPhone 14 Pro" as well (a site answers a search with near things too), and `usb c cable` by
+/// "USB-C Cable". A single letter or a short number would turn up anywhere.
+fn asked_words(asked: &[String]) -> Vec<String> {
     asked
         .iter()
-        .map(|a| a.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2).map(String::from).collect::<Vec<_>>())
-        .filter(|w| !w.is_empty())
+        .filter_map(|a| {
+            let a = a.to_lowercase();
+            a.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2).max_by_key(|w| w.chars().count()).map(String::from)
+        })
         .collect()
 }
 
-/// Whether `text` (lowercase) holds every word of an asked value.
-fn says(text: &str, words: &[String]) -> bool {
-    words.iter().all(|w| text.contains(w.as_str()))
+/// Whether `text` (lowercase) says an asked word.
+fn says(text: &str, word: &str) -> bool {
+    text.contains(word)
 }
 
 const SIGNS: [char; 9] = ['$', '€', '£', '¥', '₹', '₩', '₱', '฿', '₫'];
@@ -393,7 +396,7 @@ mod tests {
         let asked = vec!["iphone 15".to_string()];
         let card = |name: &str, price: &str| json!({"productCard": {"infoFields": [{"text": name}, {"text": format!("From {price}")}]}});
         let widget = json!({"results": [card("OnePlus 15 5G", "S$828"), card("Galaxy S25", "S$900"), card("Pixel 10", "S$700")]});
-        let search = json!({"results": [card("iPhone 15 128GB", "S$650"), card("Apple iPhone 15 Pro", "S$900"), card("iphone 15 case", "S$5")]});
+        let search = json!({"results": [card("iPhone 15 128GB", "S$650"), card("Apple iPhone 14 Pro", "S$900"), card("iphone 15 case", "S$5")]});
         let w = holding(&widget, &goal, &asked);
         let s = holding(&search, &goal, &asked);
         assert!(w.has_shapes() && s.has_shapes(), "both carry prices");
