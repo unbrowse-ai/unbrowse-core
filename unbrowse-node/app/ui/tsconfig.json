@@ -10,7 +10,7 @@
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "paths": { "@/*": ["./src/*"], "@unbrowse/node": ["../../../unbrowse-sdk/typescript/src/index.ts"] }
+    "paths": { "@/*": ["./src/*"], "unbrowse": ["../../../unbrowse-sdk/typescript/src/index.ts"] }
   },
   "include": ["src", "vite.config.ts"]
 }

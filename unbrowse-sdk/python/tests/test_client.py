@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from unbrowse_node import Route, UnbrowseError, UnbrowseNode  # noqa: E402
+from unbrowse import Route, UnbrowseError, UnbrowseNode  # noqa: E402
 
 TOKEN = "agent-token"
 SEEN = []
