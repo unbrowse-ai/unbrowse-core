@@ -16,7 +16,7 @@ zig build run                                  # the native screens
 zig build run -- --web                         # the web window (../app/ui/dist) in a webview
 zig build run -- --web=http://localhost:1420   # the web window from its dev server, with reloads
 zig build test
-zig build app                                  # zig-out/Unbrowse.app: the window with its icon, for the Dock and Finder
+zig build app                                  # zig-out/Unbrowse.app: the window with its icon, for the Dock and Finder (-Dversion=1.2.3 stamps it)
 ```
 
 `--web` needs the web window built first: `cd ../app/ui && bun install && bun run build`. In that mode the page
