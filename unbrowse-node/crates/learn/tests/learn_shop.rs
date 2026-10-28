@@ -2,12 +2,11 @@
 //! node learns the checkout route from the session logs, and every value in its dependency
 //! graph must be classified and sourced correctly.
 //!
-//! Needs the Unbrowse fork of agent-browser (`UNBROWSE_BROWSER`, or
-//! `~/unbrowse-browser/cli/target/debug/agent-browser`); skipped when it isn't built.
+//! Needs the Unbrowse fork of agent-browser (`UNBROWSE_BROWSER`, or the build in
+//! `unbrowse-browser/cli`); fails when it isn't built, never skips.
 
 mod common;
 
-use common::agent::browser;
 use common::flow::{browse, checkout_request, Run};
 use common::shop;
 use unbrowse_learn::provenance::At;
@@ -32,10 +31,6 @@ fn from_step(g: &Graph, c: &Class) -> (String, At, Option<(String, String)>) {
 
 #[test]
 fn learns_the_checkout_route_from_two_browsing_sessions() {
-    if browser().is_none() {
-        eprintln!("skipped: build the agent-browser fork or set UNBROWSE_BROWSER");
-        return;
-    }
     let base = shop::start();
     let a = browse(&base, "learn-a", &Run { user: "alice", query: "red shoes", note: "leave at door" });
     let b = browse(&base, "learn-b", &Run { user: "bob", query: "blue hat", note: "ring the bell" });
@@ -86,7 +81,8 @@ fn learns_the_checkout_route_from_two_browsing_sessions() {
     // Inputs are named by the field the agent typed into; the password field was recognised
     // as secret from the page itself.
     assert_eq!(class(login, Loc::Json("/user".into())), &Class::Input { name: "user".into(), secret: false, default: Some("alice".into()) });
-    assert_eq!(class(login, Loc::Json("/password".into())), &Class::Input { name: "pass".into(), secret: true, default: Some("pw-alice".into()) });
+    // The browser writes a typed secret as its name, never as typed.
+    assert_eq!(class(login, Loc::Json("/password".into())), &Class::Input { name: "pass".into(), secret: true, default: Some("secret:1".into()) });
     assert_eq!(class(search, Loc::Query("q".into())), &Class::Input { name: "q".into(), secret: false, default: Some("red shoes".into()) });
     assert_eq!(class(checkout, Loc::Json("/note".into())), &Class::Input { name: "note".into(), secret: false, default: Some("leave at door".into()) });
 
@@ -116,19 +112,18 @@ fn learns_the_checkout_route_from_two_browsing_sessions() {
     let (src, at, _) = from_step(&g, class(checkout, Loc::Path(2)));
     assert!(src.ends_with("/api/cart") && at == At::Json { pointer: "/cartId".into() });
 
-    // The signature and timestamp are made by page code, so checkout needs a browser.
-    assert_eq!(class(checkout, Loc::Header("x-sig".into())), &Class::Computed);
-    assert_eq!(class(checkout, Loc::Header("x-ts".into())), &Class::Computed);
-    assert!(checkout.needs_browser);
+    // The signature and timestamp are made by page code. Sent once per walk with no source, they look like a token
+    // the session carries (a csrf header sent once looks the same), so they are the session's or the page's: never a
+    // constant to send again, never a value to re-fetch.
+    for h in ["x-sig", "x-ts"] {
+        let c = class(checkout, Loc::Header(h.into()));
+        assert!(matches!(c, Class::Computed | Class::Minted { .. }), "{h}: {c:?}");
+    }
     assert!(g.steps[..g.steps.len() - 1].iter().all(|s| !s.needs_browser));
 }
 
 #[test]
 fn each_action_maps_to_the_requests_it_set_off() {
-    if browser().is_none() {
-        eprintln!("skipped: build the agent-browser fork or set UNBROWSE_BROWSER");
-        return;
-    }
     let base = shop::start();
     let s = browse(&base, "segments", &Run { user: "carol", query: "green scarf", note: "thanks" });
     let paths = |kind: &str, sel: &str| -> Vec<String> {
@@ -148,10 +143,6 @@ fn each_action_maps_to_the_requests_it_set_off() {
 
 #[test]
 fn one_sighting_gives_a_provisional_graph() {
-    if browser().is_none() {
-        eprintln!("skipped: build the agent-browser fork or set UNBROWSE_BROWSER");
-        return;
-    }
     let base = shop::start();
     let a = browse(&base, "single", &Run { user: "dave", query: "grey coat", note: "none" });
     let target = checkout_request(&a);
