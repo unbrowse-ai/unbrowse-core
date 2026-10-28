@@ -431,14 +431,19 @@ async fn advance_day(node: St<'_>) -> Result<(), String> {
     chain::advance_day(&node.chain).await
 }
 
-/// Lists the route at the node's fee, which must be set first: the price belongs to the node.
+/// The fee a node starts at when its owner hasn't set one: the client's suggested detail fee (`fees.suggested_detail`).
+/// The protocol sets no price (R3.30); auto pricing moves it from here.
+const STARTING_FEE: f64 = 0.01;
+
+/// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let mut route = store::load_route(&id).ok_or("no such route")?;
     if route.yours {
         return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
     }
     if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
-        return Err("set your node's fee on Wallet first".into());
+        let why = "the suggested starting fee; it moves with demand and the market".to_string();
+        chain::set_fee(&node.chain, node.key()?, STARTING_FEE, Some(why)).await?;
     }
     let tx = chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?;
     route.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true });
@@ -488,9 +493,11 @@ async fn reprice(node: &Node) -> Result<(), String> {
     let (lines, block) = chain::paid_since(&node.chain, node.key()?, p.block).await?;
     let listed = store::load_routes().iter().any(|r| r.listing.as_ref().is_some_and(|l| l.live));
     let fee = chain::fee_of(&node.chain, node.key()?).await?;
-    let next = p.next_fee(fee, lines);
+    let market = peers::market_fee(node).await;
+    let next = p.next_fee(fee, lines, market);
     if listed && fee > 0.0 && (next - fee).abs() > 1e-9 {
-        let why = format!("{lines} paid fetch{} last epoch, {} the one before", if lines == 1 { "" } else { "es" }, p.lines);
+        let others = market.map(|m| format!("; others charge {m} for the same sites")).unwrap_or_default();
+        let why = format!("{lines} paid fetch{} last epoch, {} the one before{others}", if lines == 1 { "" } else { "es" }, p.lines);
         chain::set_fee(&node.chain, node.key()?, next, Some(why)).await?;
         let _ = node.events.emit("activity", ());
     }
