@@ -45,9 +45,11 @@ var state: App = undefined;
 var net: api.Net = undefined;
 var owner: web.Owner = undefined;
 
-/// Where the built web window is read from: `ui/` beside this program (a
-/// packaged app), else the tree it was built from.
+/// Where the built web window is read from: the app's Resources/ui (Unbrowse.app, where code signing wants
+/// everything that isn't code), else `ui/` beside this program, else the tree it was built from.
 fn uiDir(io: std.Io, arena: std.mem.Allocator, exe_dir: []const u8) []const u8 {
+    const resources = std.fmt.allocPrint(arena, "{s}/../Resources/ui", .{exe_dir}) catch return build_options.ui_dist;
+    if (std.Io.Dir.cwd().access(io, resources, .{})) |_| return resources else |_| {}
     const beside = std.fmt.allocPrint(arena, "{s}/ui", .{exe_dir}) catch return build_options.ui_dist;
     if (std.Io.Dir.cwd().access(io, beside, .{})) |_| return beside else |_| return build_options.ui_dist;
 }
