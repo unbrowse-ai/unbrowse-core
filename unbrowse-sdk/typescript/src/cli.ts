@@ -10,7 +10,7 @@
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, realpathSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -61,6 +61,8 @@ export function route(args: string[]): { program: string; args: string[] } {
 function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse")): string {
   const from = skillDir();
   if (!from) throw new Error("this package carries no skill");
+  // Replaced whole: a file an earlier skill of this name left would read as part of this one.
+  rmSync(to, { recursive: true, force: true });
   cpSync(from, to, { recursive: true });
   return to;
 }
