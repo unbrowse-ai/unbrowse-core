@@ -53,7 +53,7 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 |---|---|---|
 | `POST /v1/do` `{"goal", "url"}` | `unbrowse_do` | Calls the route for the goal, or learns one from `url` and calls it, or opens the page for the agent to drive |
 | `POST /v1/browse` `{"do": ["click", "@e3"]}` | `unbrowse_browse` | Drives the node's browser by hand; the node learns a route from the steps |
-| `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows; with none, other nodes' routes for the site the query names |
+| `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows and other nodes' routes for the query, ranked together (BM25 over what each does, its site, path and answer's fields) |
 | `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs |
 | `GET /v1/logins`, `GET /v1/whoami` | | Vault logins by reference, the agent's identity |
 
@@ -80,10 +80,12 @@ capped by the key's limit; a call over the key's approval threshold waits for th
 ## The peer network
 
 No node holds the whole map. Once its identity is unlocked, the node joins a Kademlia table (`crates/net`) and
-announces every site it has listed routes for under that site's key, its registrable domain. A search that finds
-nothing locally and names a site asks the table for that site's providers, fetches their listings, and keeps each
-listing the chain shows as live and as that contributor's (`app/src/peers.rs`). A query naming no site falls back to
-matching every listed entry, the work an index node does.
+announces every site it has listed routes for under that site's key, its registrable domain. Every search with
+words also asks the network: a query naming a site asks the table for that site's providers, fetches their listings,
+and keeps each listing the chain shows as live and as that contributor's (`app/src/peers.rs`); a query naming no site
+falls back to matching every listed entry, the work an index node does. What comes back is ranked with the node's own
+routes as one list; the network gets 3 seconds when the node has a route of its own to answer with (15 when it has
+none), and a slower answer is left out.
 
 A peer enters the routing table, and its provider records are kept, only if the registry lists its peer ID under the
 identity it names and it sits where that identity's node must; several nodes of one identity count as one source.

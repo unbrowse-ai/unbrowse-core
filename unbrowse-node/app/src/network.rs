@@ -1,8 +1,8 @@
 //! Network route discovery and remote calls (Phase 3).
 //!
-//! When a local search finds nothing, the node first asks the peer network for the site the agent
-//! named (`peers`), and otherwise queries the chain for entries other nodes listed, ranked by how
-//! well they match the agent's words and by price, cheapest first: the role an index node plays.
+//! Alongside its own routes, a search asks the peer network for the site the agent named (`peers`),
+//! and otherwise queries the chain for entries other nodes listed, ranked by how well they match
+//! the agent's words and by price, cheapest first: the role an index node plays.
 //! A call to a network route goes through the holder node's HTTP API, paid by a signed voucher the
 //! serving node verifies before running the route.
 //!
@@ -19,7 +19,7 @@ use alloy::sol_types::{Eip712Domain, SolStruct};
 use serde::{Deserialize, Serialize};
 use unbrowse_core::KeyStore;
 
-use crate::{chain, store};
+use crate::{chain, rank, store};
 
 // ---- node discovery ----
 
@@ -115,36 +115,29 @@ pub struct NetworkRoute {
     pub fee: f64,
 }
 
-fn words(s: &str) -> Vec<String> {
-    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3).map(String::from).collect()
+/// What a network route is found by: its site and what it does. Its answer's fields aren't listed, so they don't count.
+pub fn doc_of(r: &NetworkRoute) -> rank::Doc {
+    rank::Doc::plain(&format!("{} {}", r.domain, r.description))
 }
 
-/// Searches the chain for live entries that match the query, excluding this node's own.
+/// Searches the chain for live entries that match the query, excluding this node's own: best match first
+/// (`rank`), the cheapest first among equals.
 pub async fn search_network(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), query: &str) -> Result<Vec<NetworkRoute>, String> {
     let me = chain::owner_address(keys)?;
-    let entries = chain::listed_entries(chain).await?;
-    let q = words(query);
-
-    let mut scored: Vec<(usize, NetworkRoute)> = entries
+    let mut routes: Vec<NetworkRoute> = chain::listed_entries(chain)
+        .await?
         .into_iter()
         .filter(|e| e.live && e.contributor != me)
-        .map(|e| {
-            let hay = format!("{} {}", e.domain, e.description).to_lowercase();
-            let score = q.iter().filter(|w| hay.contains(w.as_str())).count();
-            let nr = NetworkRoute {
-                entry_id: format!("{:#x}", e.entry_id),
-                domain: e.domain,
-                description: e.description,
-                contributor: format!("{:#x}", e.contributor),
-                fee: e.fee,
-            };
-            (score, nr)
+        .map(|e| NetworkRoute {
+            entry_id: format!("{:#x}", e.entry_id),
+            domain: e.domain,
+            description: e.description,
+            contributor: format!("{:#x}", e.contributor),
+            fee: e.fee,
         })
-        .filter(|(n, _)| q.is_empty() || *n > 0)
         .collect();
-
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.fee.total_cmp(&b.1.fee)));
-    Ok(scored.into_iter().map(|(_, r)| r).collect())
+    routes.sort_by(|a, b| a.fee.total_cmp(&b.fee));
+    Ok(rank::ranked(query, routes, doc_of))
 }
 
 // ---- voucher signing and verification ----
