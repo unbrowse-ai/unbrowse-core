@@ -62,7 +62,7 @@ fn main() {
     // from. The old SESSION is long expired; without this the chain 401s.
     let mut mint = BrowserMint {
         frames: None,
-        browser: "~/unbrowse/unbrowse-browser/cli/target/debug/agent-browser".into(),
+        browser: concat!(env!("CARGO_MANIFEST_DIR"), "/../../../unbrowse-browser/cli/target/debug/agent-browser").into(),
         cdp_endpoint: None,
         user_agent: Some("unbrowse-node/0.1.0".to_string()),
         session: "sistic-call".into(),
@@ -173,7 +173,7 @@ fn main() {
     let mut client = RouteClient::new(g)
         .with_chrome_transport()
         .with_session_store("/tmp/unbrowse-jar")
-        .with_browser("~/unbrowse/unbrowse-browser/cli/target/debug/agent-browser")
+        .with_browser(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../unbrowse-browser/cli/target/debug/agent-browser"))
         .with_root("https://ticketing.sistic.com.sg/sistic/booking/ke0327", "POST", "confirmorder");
 
     match client.call(&HashMap::new()) {

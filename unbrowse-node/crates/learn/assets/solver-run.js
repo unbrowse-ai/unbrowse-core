@@ -11,7 +11,7 @@ process.on('uncaughtException', (e) => {
   console.log('UNCAUGHT:', String(e && e.stack || e).split(String.fromCharCode(10)).slice(0, 2).join(' || ').slice(0, 200));
   finish();
 });
-require('~/unbrowse/unbrowse-node/crates/learn/assets/solver-env.js');
+require('./solver-env.js');
 const html = require('fs').readFileSync(process.argv[2], 'utf8');
 const m = html.match(/_cf_chl_opt\s*=\s*(\{[\s\S]*?\})\s*;/);
 globalThis._cf_chl_opt = (0, eval)('(' + m[1] + ')');

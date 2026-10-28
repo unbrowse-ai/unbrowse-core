@@ -1,0 +1,87 @@
+# Unbrowse node
+
+The node on your machine. An agent says what it wants from a website; the node calls the route that does it, or
+learns one from the page and calls that. Routes, logins, sessions and keys stay on this machine.
+
+It runs headless. The window (native, or the web window inside it) only watches, approves payments and handles the
+money; closing it leaves the node working for agents.
+
+## What's here
+
+| Path | What it is |
+|---|---|
+| [`app/`](app) | The node itself (`unbrowse-node`) and its shell client (`unb`): the agent API, browsing, the vault, running routes, the chain |
+| [`app/ui/`](app/ui) | The web window, built on the TypeScript SDK's owner client |
+| [`crates/core/`](crates/core) | Keys: the root key in the Keychain, agent keys derived from it, the vault key |
+| [`crates/learn/`](crates/learn) | The learner: walk a page, trace every value to its source, build and replay the route |
+| [`window/`](window) | The native window, in Zig on [nanoui](https://github.com/justrach/nanoui) |
+| [`scripts/`](scripts) | The TLS patch and macOS dev signing |
+| `design/` | Screen mockups |
+| `third-party/` | Licences of code ported in |
+
+## Build and run
+
+macOS only for now: the root key lives in the Keychain. You need Rust, Chrome and [Foundry](https://getfoundry.sh)
+(`~/.foundry/bin/anvil`: the node runs a local chain for payments).
+
+```bash
+sh scripts/apply-tls-patch.sh            # once: vendor BoringSSL with Chrome's ClientHello extensions
+sh scripts/dev-identity.sh               # optional, once: signs dev builds so Keychain access survives rebuilds
+cargo build --release --manifest-path ../unbrowse-browser/cli/Cargo.toml   # the browser the node drives
+cargo run --bin unbrowse-node
+```
+
+The node listens on `127.0.0.1:7788` and keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves it). The first
+start creates the root key and asks the Keychain for access.
+
+From a shell, without the window:
+
+```bash
+cargo run --bin unbrowse-node -- agent new my-agent      # an agent key; prints its setup once
+cargo run --bin unbrowse-node -- vault list              # logins, by reference
+cargo run --bin unbrowse-node -- vault import export.csv # a browser's or password manager's export
+cargo run --bin unb -- connect                           # register agent 0 with Claude Code
+```
+
+## The agent API
+
+On 127.0.0.1 only. Every request carries the agent's token from its setup.
+
+| HTTP | MCP tool | What it does |
+|---|---|---|
+| `POST /v1/do` `{"goal", "url"}` | `unbrowse_do` | Calls the route for the goal, or learns one from `url` and calls it, or opens the page for the agent to drive |
+| `POST /v1/browse` `{"do": ["click", "@e3"]}` | `unbrowse_browse` | Drives the node's browser by hand; the node learns a route from the steps |
+| `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows |
+| `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs |
+| `GET /v1/logins`, `GET /v1/whoami` | | Vault logins by reference, the agent's identity |
+
+MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the owner's token from
+`~/.unbrowse/owner.token`. Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions:
+[`skills/unbrowse-node`](../skills/unbrowse-node/SKILL.md).
+
+## What never leaves the node
+
+- **Passwords.** Agents name a login as `vault:<site>:<account>`; the node types the password itself, only into a page
+  of that login's site. Walk records and routes keep the reference.
+- **Sessions.** The window and agents see how many cookies a site holds, never their values.
+- **Keys.** Everything that touches key material is in `crates/core`; the window gets public values only.
+
+## Payments
+
+The node runs Anvil in `~/.unbrowse/devnet`, deploys the test UNB token and the lean Settlement contract
+(`app/contracts/`), and signs with the owner's root key. An agent's paid calls are running vouchers signed by its key,
+capped by the key's limit; a call over the key's approval threshold waits for the owner. The full contracts are in
+[`unbrowse-settlement`](../unbrowse-settlement). Devnet only for now: the faucet mints test UNB.
+
+## Tests
+
+```bash
+cargo test --workspace
+```
+
+Tests run their own chain (`UNBROWSE_DEVNET_PORT`) and their own home (`UNBROWSE_HOME`), so they never touch the
+owner's data. Tests that need a live browser or network are `#[ignore]`d.
+
+## Licence
+
+[Apache-2.0](../LICENSE).

@@ -47,3 +47,7 @@ Events arrive over `GET /owner/events` on one connection that comes back by itse
 screen refetches when it does.
 
 Without `--web`, the app shows its native screens, which talk to the same `/owner` API directly.
+
+## Licence
+
+[Apache-2.0](../../../LICENSE).

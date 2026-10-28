@@ -1,6 +1,6 @@
 # The challenge channel, measured (2026-10-19)
 
-Artifacts: `challenge-hooks{,2,3,4}.js`, `fingerprint-noise.js`, samples in
+Artifacts: `challenge-hooks{,2,3,4,5,6}.js`, `fingerprint-noise.js`, samples in
 `/tmp/orch2.js`; captures in `~/unbrowse/captures/` (fresh file per run —
 the tracer appends per session name, so counts from mixed runs lie).
 

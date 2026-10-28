@@ -269,3 +269,7 @@ bodies use the API's snake case; results come back camel-cased.
 npm install
 npm test   # builds, then runs the tests against fake nodes that answer in the API's shapes
 ```
+
+## Licence
+
+[Apache-2.0](../../LICENSE).
