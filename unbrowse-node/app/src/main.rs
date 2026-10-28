@@ -5,6 +5,7 @@ mod chain;
 mod frames;
 mod learn;
 mod network;
+mod peers;
 mod run;
 mod socket;
 mod store;
@@ -52,6 +53,8 @@ pub struct Node {
     /// Why the chain isn't up, if it isn't.
     chain_error: std::sync::Mutex<Option<String>>,
     events: api::Events,
+    /// The peer network, once the node has joined it.
+    net: std::sync::OnceLock<unbrowse_net::Net>,
 }
 
 type St<'a> = &'a Arc<Node>;
@@ -350,6 +353,7 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let tx = chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?;
     route.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true });
     store::save_route(&route)?;
+    peers::provide(node, &route.site).await;
     let _ = node.events.emit("activity", ());
     Ok(route)
 }
@@ -689,6 +693,7 @@ fn main() {
             chain: chain::Chain::default(),
             chain_error: std::sync::Mutex::new(None),
             events: api::Events::default(),
+            net: std::sync::OnceLock::new(),
         });
         // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
         // thread and nothing else holds for it.
@@ -712,6 +717,12 @@ fn main() {
                     if let Ok(addr) = chain::owner_address(n.keys.as_ref()) {
                         if let Err(e) = network::advertise(&format!("{addr:#x}"), port, &n.info.name) {
                             eprintln!("network: couldn't advertise: {e}");
+                        }
+                        match peers::start(n.clone()).await {
+                            Ok(net) => {
+                                let _ = n.net.set(net);
+                            }
+                            Err(e) => eprintln!("peers: couldn't join the peer network: {e}"),
                         }
                     }
                 }
