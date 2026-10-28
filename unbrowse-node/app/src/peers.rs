@@ -145,6 +145,33 @@ pub async fn provide(node: &Node, domain: &str) {
     }
 }
 
+/// What other contributors charge for routes to the sites this node lists: the median of their fees, as the peer
+/// network returns them, checked against the chain. None when nobody else lists them.
+pub async fn market_fee(node: &Node) -> Option<f64> {
+    let sites: std::collections::BTreeSet<String> = store::load_routes()
+        .iter()
+        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live))
+        .filter_map(|r| unbrowse_net::site_of(&r.site))
+        .collect();
+    let mut fees = Vec::new();
+    for site in sites {
+        if let Some((routes, _)) = find(node, &site).await {
+            fees.extend(routes.iter().map(|r| r.fee).filter(|f| *f > 0.0));
+        }
+    }
+    median(fees)
+}
+
+fn median(mut xs: Vec<f64>) -> Option<f64> {
+    xs.sort_by(|a, b| a.total_cmp(b));
+    let n = xs.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(xs[n / 2]),
+        _ => Some((xs[n / 2 - 1] + xs[n / 2]) / 2.0),
+    }
+}
+
 /// Other nodes' live routes for the site a query names, each checked against the chain: an entry the chain doesn't
 /// hold, or holds as delisted or as another contributor's, is dropped. `checked` says whether enough distinct
 /// identities answered to catch one leaving routes out.
@@ -168,6 +195,13 @@ pub async fn find(node: &Node, query: &str) -> Option<(Vec<network::NetworkRoute
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_market_is_the_middle_fee() {
+        assert_eq!(median(vec![]), None);
+        assert_eq!(median(vec![0.03, 0.01, 0.02]), Some(0.02));
+        assert_eq!(median(vec![0.04, 0.01, 0.02, 0.03]), Some(0.025));
+    }
 
     fn node(keys: unbrowse_core::MemoryStore, name: &str) -> Arc<Node> {
         let id = unbrowse_core::load_or_create(&keys).unwrap();
