@@ -1,10 +1,11 @@
 import { useState, type ReactNode } from "react";
 import { Button } from "@/components/quartz/ui/button";
-import { Item, ItemActions, ItemContent, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
+import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
 import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
+import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
-import type { Settings as SettingsData } from "../core";
-import { useNode } from "../node";
+import type { Browsers, Settings as SettingsData } from "../core";
+import { useAction, useLive, useNode } from "../node";
 import { Field } from "../parts/Input";
 
 /** Two columns per section: what it is on the left, its controls on the right. Every control saves itself. */
@@ -43,6 +44,8 @@ export function Settings() {
           <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="Takes effect the next time the app starts." />
         </Section>
 
+        <BrowserSection />
+
         <Section title="Mapping" description="Sites your node never learns from: a walk there is refused before the browser opens." last>
           <ItemGroup className="frame rounded-xl">
             {s.excluded.length === 0 && <p className="p-3 type-body text-text-2">No sites excluded.</p>}
@@ -59,6 +62,62 @@ export function Settings() {
         </Section>
       </div>
     </>
+  );
+}
+
+/** The browser the node walks and browses in: the Chromium browsers on this Mac, and Chrome for Testing to download. */
+function BrowserSection() {
+  const b = useLive<Browsers>("browsers");
+  const act = useAction();
+  const v = b.data;
+  const choose = async (path: string | null) => {
+    if (await act.run("choose", "choose_browser", { path })) b.reload();
+  };
+  const download = async () => {
+    if (await act.run("download", "download_browser")) b.reload();
+  };
+  const hasDownload = v?.found.some((f) => f.downloaded) ?? false;
+  return (
+    <Section
+      title="Browser"
+      description="The browser the node walks and browses in. Any Chromium browser works: Chrome, Brave, Edge, Arc, Vivaldi. Safari and Firefox can't be driven the way the node records. A new choice applies to the next browser the node starts."
+    >
+      {!v && <p className="type-body text-text-2">{b.error ?? "Looking for browsers…"}</p>}
+      {v && v.using === null && !v.downloading && (
+        <Status status="fail">No browser: agents can't browse until you install Chrome or download Chrome for Testing</Status>
+      )}
+      {v && v.found.length > 0 && (
+        <ItemGroup className="frame rounded-xl">
+          {v.found.map((f) => (
+            <Item key={f.path}>
+              <ItemContent>
+                <ItemTitle>{f.name}</ItemTitle>
+                <ItemDescription className="font-mono break-all">{f.path}</ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                {f.path === v.using ? (
+                  <Status status="ok">{v.chosen === f.path ? "In use, your choice" : "In use"}</Status>
+                ) : (
+                  <Button size="xs" variant="secondary" disabled={act.busy !== null} onClick={() => choose(f.path)}>Use {f.name}</Button>
+                )}
+              </ItemActions>
+            </Item>
+          ))}
+        </ItemGroup>
+      )}
+      {v && (
+        <div className="flex flex-wrap items-center gap-2">
+          {v.chosen !== null && <Button size="sm" variant="ghost" disabled={act.busy !== null} onClick={() => choose(null)}>Let the node pick</Button>}
+          {v.downloading ? (
+            <Status status="running">Downloading Chrome for Testing</Status>
+          ) : (
+            !hasDownload && <Button size="sm" variant="secondary" disabled={act.busy !== null} onClick={download}>Download Chrome for Testing</Button>
+          )}
+        </div>
+      )}
+      {v?.download_error && <Status status="fail">The download failed: {v.download_error}</Status>}
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+    </Section>
   );
 }
 

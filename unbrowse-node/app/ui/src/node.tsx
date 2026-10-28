@@ -7,7 +7,7 @@ import { call, on, type ChainStatus, type Identity, type NodeInfo, type Pending,
 
 export type Live<T> = { data: T | null; error: string | null; loading: boolean; reload: () => void };
 
-const EVENTS = ["activity", "chain", "approval", "identity", "open"] as const;
+const EVENTS = ["activity", "chain", "approval", "identity", "browser", "open"] as const;
 
 export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: number): Live<T> {
   const [state, setState] = useState<{ data: T | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });

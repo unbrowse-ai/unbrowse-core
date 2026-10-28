@@ -214,6 +214,7 @@ Records come back in the node's own snake case (`cap_unb`, `map_while_browsing`)
 | Area | Methods |
 |---|---|
 | Node | `identity()`, `nodeInfo()`, `settings()`, `saveSettings(s)`, `activity(limit?)` |
+| Browser | `browsers()`: the one in use and the Chromium browsers on this Mac; `chooseBrowser(path \| null)`; `downloadBrowser()`: Chrome for Testing, ending with a `browser` event |
 | Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)` |
 | Agents | `agents()`, `createAgent({ name, capUnb, days, approvalUsd })`, `revokeAgent(index)`, `approvals()`, `decide(id, approve)`, `agentsSpend()` |
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
