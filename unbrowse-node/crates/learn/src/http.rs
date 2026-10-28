@@ -52,9 +52,12 @@ impl ChromeFetch {
         }
         let client = wreq::Client::builder()
             .emulation(emulation)
+            // A public name that resolves inside the owner's network is refused before anything is sent.
+            .dns_resolver(crate::egress::Resolver)
             // A browser follows the redirects a site hands it; so does the
             // call, or a 307 from a country redirect looks like a refusal.
-            .redirect(wreq::redirect::Policy::limited(10))
+            // None leads a call that began on the internet inside the network.
+            .redirect(crate::egress::wreq_redirects())
             .build()
             .map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         Ok(Self { client, rt, user_agent: None })
@@ -118,7 +121,7 @@ impl ChromeFetch {
         let resp = self
             .rt
             .block_on(builder.send())
-            .map_err(|e| ReplayError::Transport(format!("{e}")))?;
+            .map_err(|e| ReplayError::Transport(with_causes(&e)))?;
         let status = resp.status().as_u16();
         let mut response_headers = Vec::new();
         for (k, v) in resp.headers().iter() {
@@ -143,4 +146,20 @@ impl ChromeFetch {
             main_frame: None,
         })
     }
+}
+
+/// An error with what caused it, down the chain: a failed connect says why it failed (a refused name, a bad
+/// certificate), not only that it did.
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let said = c.to_string();
+        if !out.contains(&said) {
+            out.push_str(": ");
+            out.push_str(&said);
+        }
+        cause = c.source();
+    }
+    out
 }

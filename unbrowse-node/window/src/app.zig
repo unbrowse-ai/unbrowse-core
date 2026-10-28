@@ -16,7 +16,7 @@ const Res = types.Res;
 pub const Screen = enum { node, live, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
-pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing };
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing, code_key, restore_key };
 pub const Move = enum { faucet, deposit, withdraw, pledge, unpledge };
 
 pub const Text = live.Text;
@@ -64,6 +64,8 @@ pub const App = struct {
     /// A revealed password and whose it is ("site|account"); wiped on hide.
     revealed: ?[]u8 = null,
     revealed_key: Text = .{},
+    /// The recovery phrase while it is shown; wiped on hide, on leaving the screen, and with every dialog's close.
+    phrase: ?[]u8 = null,
 
     activity_tab: usize = 0,
     exclude: ui.TextBuffer = .{},
@@ -118,6 +120,7 @@ pub const App = struct {
 
     pub fn go(a: *App, s: Screen) void {
         if (a.screen == s) return;
+        a.hidePhrase();
         a.screen = s;
         a.err.len = 0;
         for (wants(s)) |r| a.store.fetch(r);
@@ -176,6 +179,11 @@ pub const App = struct {
     pub fn forgetSecrets(a: *App) void {
         a.wipe(&a.setup);
         a.hideReveal();
+        a.hidePhrase();
+    }
+
+    pub fn hidePhrase(a: *App) void {
+        a.wipe(&a.phrase);
     }
 
     pub fn hideReveal(a: *App) void {
@@ -304,6 +312,23 @@ pub const App = struct {
                 a.wipe(&a.revealed);
                 a.revealed = a.gpa.dupe(u8, v) catch null;
                 std.crypto.secureZero(u8, @constCast(v));
+            },
+            .wallet_phrase => {
+                const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return;
+                a.wipe(&a.phrase);
+                a.phrase = a.gpa.dupe(u8, v) catch null;
+                std.crypto.secureZero(u8, @constCast(v));
+            },
+            .wallet_restore => {
+                const r = std.json.parseFromSliceLeaky(types.Restored, d.arena, d.text, types.parse_options) catch {
+                    a.fail("The node's answer couldn't be read.");
+                    return;
+                };
+                a.close();
+                if (r.previous) |p| {
+                    a.toaster.push(.{ .status = .success, .title = std.fmt.allocPrint(d.arena, "Restored {s}", .{r.address}) catch "Restored", .message = std.fmt.allocPrint(d.arena, "The key for {s} is kept in your Keychain.", .{p}) catch "", .duration = 8 });
+                } else a.toaster.push(.{ .status = .success, .title = "That's this node's key already", .duration = 4 });
+                for ([_]Res{ .identity, .wallet, .agents_list }) |res| a.store.fetch(res);
             },
         }
     }

@@ -1,6 +1,7 @@
 //! Vault (Vault.tsx): logins agents get references to (never values) and
 //! the live sessions on this node. A revealed password is held only while
-//! shown, never logged, and wiped when hidden.
+//! shown, never logged, and wiped when hidden. A login can keep its site's
+//! one-time code key, so agents fill the code by reference too.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -15,7 +16,7 @@ const login_cols = [_]look.Col{
     .{ .name = "Account" },
     .{ .name = "Kind", .w = 150 },
     .{ .name = "Password", .w = 170 },
-    .{ .name = "", .w = 176, .end = true },
+    .{ .name = "", .w = 290, .end = true },
 };
 
 const session_cols = [_]look.Col{
@@ -65,7 +66,10 @@ pub fn view(a: *App, c: *ui.Context) void {
             {
                 const cell = look.cellBox(c, login_cols[2]);
                 defer cell.end();
+                const col = ui.div(c).column().gap(2);
+                defer col.end();
                 ui.text(c, if (derived) c.print("Derived, version {d}", .{l.counter + 1}) else "Stored in Keychain", .{ .size = 12.5, .color = x.text2 });
+                if (l.code) ui.text(c, "Two-step code: kept", .{ .size = 12, .color = x.text3 });
             }
             {
                 const cell = look.cellBox(c, login_cols[3]);
@@ -87,6 +91,12 @@ pub fn view(a: *App, c: *ui.Context) void {
                     a.revealed_key.set(k);
                     a.store.actWith(.vault_reveal, k, "vault_reveal", .{ .site = l.site, .account = l.account });
                 }
+            }
+            if (look.ghost(c, if (l.code) "Replace code key" else "Add code key", .{})) {
+                a.open(.code_key);
+                a.target.set(l.site);
+                a.target2.set(l.account);
+                a.login_kind = @intFromBool(l.code);
             }
             if (derived and look.ghost(c, "Rotate", .{})) {
                 a.hideReveal();
@@ -138,6 +148,7 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
     switch (a.dialog) {
         .add_login => addLogin(a, c),
         .remove_login => removeLogin(a, c),
+        .code_key => codeKey(a, c),
         .forget_session => forget(a, c),
         else => {},
     }
@@ -184,6 +195,35 @@ fn addLogin(a: *App, c: *ui.Context) void {
         if (look.primary(c, "Add login", .{ .size = .md, .disabled = site.len == 0 or account.len == 0 or (stored and pw.len == 0), .loading = a.store.isBusy("add") })) {
             a.store.actWith(.close, "add", "vault_add", .{ .site = site, .account = account, .kind = if (stored) "stored" else "derived", .password = if (stored) @as(?[]const u8, pw) else null });
         }
+    }
+    _ = d.end();
+}
+
+/// The key the site showed when two-step sign-in was turned on: the node keeps it in the Keychain and makes each code
+/// when an agent fills `vault:code:<site>:<account>`.
+fn codeKey(a: *App, c: *ui.Context) void {
+    const site = a.target.get();
+    const account = a.target2.get();
+    const d = kit.dialog(c, "codekey", &a.dialog_open, .{
+        .title = c.print("{s} code key for {s} on {s}", .{ if (a.login_kind == 1) "Replace the" else "Add a", account, site }),
+        .description = "Paste the otpauth:// address or the secret the site showed when you turned on two-step sign-in. The key stays in your Keychain; agents fill the code by reference and never see it.",
+        .ok = "",
+        .cancel = "",
+    }) orelse return;
+    {
+        const f = look.field(c, "Code key", .{});
+        _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .password = true, .placeholder = "otpauth://totp/… or JBSW Y3DP EHPK 3PXP" });
+        f.end();
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    look.small(c, c.print("Agents fill it as vault:code:{s}:{s}.", .{ site, account }));
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        const key = a.field(0);
+        if (look.primary(c, "Keep code key", .{ .size = .md, .disabled = key.len == 0, .loading = a.store.isBusy("code") }))
+            a.store.actWith(.close, "code", "vault_code", .{ .site = site, .account = account, .key = key });
     }
     _ = d.end();
 }
