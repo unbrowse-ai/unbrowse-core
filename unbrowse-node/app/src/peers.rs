@@ -1,9 +1,10 @@
 //! The node in the peer network (spec §53): it joins the Kademlia table under its owner's identity, announces the
 //! sites it has listed routes for, and finds other nodes' routes for a site the agent names.
 //!
-//! On devnet the identity is the owner's wallet address and the registry is the folder of node ads (`network`). On
-//! Arc the registry is the ERC-8004 IdentityRegistry: the identity's `agentId`, its metadata for peer IDs and
-//! addresses, and the hash of the block that registered it as the anchor that fixes each node's position.
+//! On Arc, and on a devnet that forks it, the registry is the ERC-8004 IdentityRegistry (`erc8004`): the identity is
+//! the owner's `agentId`, its metadata says where its nodes are, and the hash of the block that registered it is the
+//! anchor that fixes each node's position. A devnet that forks nothing has no registry, so there the identity is the
+//! owner's wallet address and the folder of node ads stands in.
 
 use std::sync::Arc;
 
@@ -11,19 +12,19 @@ use alloy::primitives::{keccak256, Address, FixedBytes};
 use serde::{Deserialize, Serialize};
 use unbrowse_net::{Claim, Config, Identity, Keypair, Listing, Listings, Multiaddr, Net, PeerId, Registry};
 
+use crate::erc8004::{self, Erc8004Registry};
 use crate::{chain, network, store, Node};
 
 /// Which of the owner's nodes this is. A devnet identity runs one.
 const INDEX: u32 = 0;
 
-/// The anchor that fixes where an identity's nodes sit. On Arc it is the hash of the block that registered the
-/// identity, which nobody knew while choosing keys. The devnet has no registration to draw it from, so it is drawn from
-/// the address alone: a devnet node can be placed, but nothing stops a devnet identity from choosing its address.
+/// The anchor on a devnet that forks nothing. It has no registration to draw one from, so it is drawn from the address
+/// alone: a node there can be placed, but nothing stops an identity from choosing its address.
 pub fn anchor(identity: &str) -> [u8; 32] {
     keccak256(format!("unbrowse/devnet-anchor\n{}", identity.to_lowercase())).0
 }
 
-/// The registry, read from the node ads on this machine.
+/// The registry on a devnet that forks nothing, read from the node ads on this machine.
 pub struct DevnetRegistry;
 
 impl Registry for DevnetRegistry {
@@ -40,6 +41,28 @@ impl Registry for DevnetRegistry {
             .filter_map(|ad| Some((ad.peer_id.parse::<PeerId>().ok()?, ad.addrs)))
             .flat_map(|(p, addrs)| addrs.into_iter().filter_map(move |a| Some((p, a.parse().ok()?))))
             .collect()
+    }
+}
+
+/// The registry the node reads: ERC-8004 where the chain has it, the folder of node ads where it doesn't.
+pub enum Registries {
+    Erc8004(Erc8004Registry),
+    Devnet(DevnetRegistry),
+}
+
+impl Registry for Registries {
+    async fn identity(&self, id: &str) -> Option<Identity> {
+        match self {
+            Registries::Erc8004(r) => r.identity(id).await,
+            Registries::Devnet(r) => r.identity(id).await,
+        }
+    }
+
+    async fn seeds(&self) -> Vec<(PeerId, Multiaddr)> {
+        match self {
+            Registries::Erc8004(r) => r.seeds().await,
+            Registries::Devnet(r) => r.seeds().await,
+        }
     }
 }
 
@@ -68,41 +91,51 @@ impl Listings for OwnListings {
 #[derive(Default, Serialize, Deserialize)]
 struct PeerKey {
     identity: String,
+    #[serde(default)]
+    anchor: String,
     index: u32,
     bits: u32,
     key: String,
 }
 
 /// The key for this identity's slot: the saved one if it still sits there, else a new one, ground once.
-fn key_for(identity: &str, bits: u32) -> Result<Keypair, String> {
+fn key_for(identity: &str, anchor: [u8; 32], bits: u32) -> Result<Keypair, String> {
     let path = store::home().join("peer-key.json");
     let saved: PeerKey = store::read_json(&path);
-    if saved.identity == identity && saved.index == INDEX && saved.bits == bits {
+    if saved.identity == identity && saved.anchor == hex::encode(anchor) && saved.index == INDEX && saved.bits == bits {
         if let Some(k) = hex::decode(&saved.key).ok().and_then(|b| Keypair::from_protobuf_encoding(&b).ok()) {
-            if unbrowse_net::placed(&k.public().to_peer_id(), identity, &anchor(identity), INDEX, bits) {
+            if unbrowse_net::placed(&k.public().to_peer_id(), identity, &anchor, INDEX, bits) {
                 return Ok(k);
             }
         }
     }
-    let k = unbrowse_net::grind(identity, &anchor(identity), INDEX, bits);
+    let k = unbrowse_net::grind(identity, &anchor, INDEX, bits);
     let bytes = k.to_protobuf_encoding().map_err(|e| e.to_string())?;
-    store::write_json(&path, &PeerKey { identity: identity.into(), index: INDEX, bits, key: hex::encode(bytes) })?;
+    let saved = PeerKey { identity: identity.into(), anchor: hex::encode(anchor), index: INDEX, bits, key: hex::encode(bytes) };
+    store::write_json(&path, &saved)?;
     Ok(k)
 }
 
 /// Joins the peer network as the owner's identity and announces every site the node has listed routes for.
 pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     let me = format!("{:#x}", chain::owner_address(node.keys.as_ref())?);
-    let mut cfg = Config::new(Claim { identity: me.clone(), index: INDEX });
+    let (identity, anchor, registry, registration) = match erc8004::registry_of(&node.chain) {
+        Some(net) => {
+            let r = erc8004::ensure(&node.chain, node.keys.as_ref(), &node.info.name).await?;
+            let from_block = node.chain.deployed()?.block;
+            (r.agent_id.clone(), r.anchor.0, Registries::Erc8004(Erc8004Registry { registry: net.identity, from_block }), Some(r))
+        }
+        None => (me.clone(), anchor(&me), Registries::Devnet(DevnetRegistry), None),
+    };
+    let mut cfg = Config::new(Claim { identity: identity.clone(), index: INDEX });
     // The devnet's nodes share one machine: they listen on loopback and every address they listen on is reachable.
     // On Arc a node listens on every interface and AutoNAT decides whether it serves the table or only asks it.
     cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().map_err(|e| format!("{e}"))?];
     cfg.announce_listen = true;
     cfg.saved = Some(store::home().join("peer-table.json"));
     let bits = cfg.rules.position_bits;
-    let id = me.clone();
-    let key = tokio::task::spawn_blocking(move || key_for(&id, bits)).await.map_err(|e| e.to_string())??;
-    let net = Net::start(key, cfg, Arc::new(DevnetRegistry), Arc::new(OwnListings(node.clone()))).await?;
+    let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
+    let net = Net::start(key, cfg, Arc::new(registry), Arc::new(OwnListings(node.clone()))).await?;
 
     let mut addrs = Vec::new();
     for _ in 0..50 {
@@ -114,6 +147,9 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     }
     let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
     network::advertise_peer(&me, &net.peer_id().to_string(), &addrs)?;
+    if let Some(r) = &registration {
+        erc8004::publish(node.keys.as_ref(), r, &node.info.name, &net.peer_id(), &addrs).await?;
+    }
 
     let n = net.clone();
     let owner: Address = me.parse().map_err(|e| format!("{e}"))?;
@@ -224,6 +260,12 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         let (routes, checked) = found.expect("b finds a's route by naming the site");
+        // On a fork of Arc the identities are ERC-8004 ones: the claim names an agentId, which the folder of node ads
+        // can't answer for, so finding the route means the registry admitted the peer.
+        assert!(erc8004::registry_of(&a.chain).is_some(), "the devnet forks Arc testnet (this test needs the network)");
+        let owner = chain::owner_address(a.keys.as_ref()).unwrap();
+        let r: erc8004::Registration = store::read_json(&store::home().join(format!("erc8004-{owner:#x}.json")));
+        assert!(r.agent_id.parse::<u64>().is_ok(), "a registered as an ERC-8004 identity: {r:?}");
         let a_addr = format!("{:#x}", chain::owner_address(a.keys.as_ref()).unwrap());
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].entry_id, format!("{:#x}", chain::entry_id("route-flights")));
