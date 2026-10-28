@@ -34,7 +34,7 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
    `learned`. From then on, `unbrowse_do` with the same goal calls it.
 3. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
    `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
-   hold the id; `unbrowse_search` lists what the node knows.
+   hold the id; `unbrowse_search` lists what the node knows, and other nodes' routes for a site you name in the query.
 
 The same goal words find the same route, so keep using the words you started with. If routes on two sites do the
 goal, the node asks for `url` to say which.

@@ -14,6 +14,7 @@ money; closing it leaves the node working for agents.
 | [`app/ui/`](app/ui) | The web window, built on the TypeScript SDK's owner client |
 | [`crates/core/`](crates/core) | Keys: the root key in the Keychain, agent keys derived from it, the vault key |
 | [`crates/learn/`](crates/learn) | The learner: walk a page, trace every value to its source, build and replay the route |
+| [`crates/net/`](crates/net) | The peer network: a Kademlia table keyed by site, who may enter it, where each node sits in it |
 | [`window/`](window) | The native window, in Zig on [nanoui](https://github.com/justrach/nanoui) |
 | [`scripts/`](scripts) | The TLS patch and macOS dev signing |
 | `design/` | Screen mockups |
@@ -50,7 +51,7 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 |---|---|---|
 | `POST /v1/do` `{"goal", "url"}` | `unbrowse_do` | Calls the route for the goal, or learns one from `url` and calls it, or opens the page for the agent to drive |
 | `POST /v1/browse` `{"do": ["click", "@e3"]}` | `unbrowse_browse` | Drives the node's browser by hand; the node learns a route from the steps |
-| `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows |
+| `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows; with none, other nodes' routes for the site the query names |
 | `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs |
 | `GET /v1/logins`, `GET /v1/whoami` | | Vault logins by reference, the agent's identity |
 
@@ -74,10 +75,24 @@ The node runs Anvil in `~/.unbrowse/devnet`, deploys the test UNB token and the 
 capped by the key's limit; a call over the key's approval threshold waits for the owner. The full contracts are in
 [`unbrowse-settlement`](../unbrowse-settlement). Devnet only for now: the faucet mints test UNB.
 
+## The peer network
+
+No node holds the whole map. Once its identity is unlocked, the node joins a Kademlia table (`crates/net`) and
+announces every site it has listed routes for under that site's key, its registrable domain. A search that finds
+nothing locally and names a site asks the table for that site's providers, fetches their listings, and keeps each
+listing the chain shows as live and as that contributor's (`app/src/peers.rs`). A query naming no site falls back to
+matching every listed entry, the work an index node does.
+
+A peer enters the routing table, and its provider records are kept, only if the registry lists its peer ID under the
+identity it names and it sits where that identity's node must; several nodes of one identity count as one source.
+On devnet the registry is the folder of node ads in `~/.unbrowse-network` (`UNBROWSE_NETWORK_DIR` moves it) and the
+identity is the wallet address; on Arc it is the ERC-8004 IdentityRegistry. The design is spec §53 in the papers.
+
 ## Tests
 
 ```bash
 cargo test --workspace
+cargo test -p unbrowse-node-app peers -- --ignored   # two nodes on a local chain find each other's routes by site
 ```
 
 Tests run their own chain (`UNBROWSE_DEVNET_PORT`) and their own home (`UNBROWSE_HOME`), so they never touch the
