@@ -17,7 +17,37 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOptionPathUntracked("ui_dist", b.path("../app/ui/dist"));
     exe.root_module.addOptions("build_options", options);
+    // The U-magnet (app/icons, drawn by make.sh): the Dock's icon while the window runs.
+    exe.root_module.addAnonymousImport("app_icon", .{ .root_source_file = b.path("../app/icons/icon.png") });
     b.installArtifact(exe);
+
+    // `zig build app`: Unbrowse.app in zig-out, for the Dock and Finder: the window, its icon, and the web window's
+    // build beside it (run `bun run build` in app/ui first), since an app the Finder or `open` starts runs from /.
+    const bundle = b.addWriteFiles();
+    _ = bundle.addCopyFile(exe.getEmittedBin(), "Contents/MacOS/unbrowse-window");
+    _ = bundle.addCopyDirectory(b.path("../app/ui/dist"), "Contents/MacOS/ui", .{});
+    _ = bundle.addCopyFile(b.path("../app/icons/AppIcon.icns"), "Contents/Resources/AppIcon.icns");
+    _ = bundle.add("Contents/Info.plist",
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        \\<plist version="1.0">
+        \\<dict>
+        \\  <key>CFBundleName</key><string>Unbrowse</string>
+        \\  <key>CFBundleDisplayName</key><string>Unbrowse</string>
+        \\  <key>CFBundleIdentifier</key><string>network.unbrowse.window</string>
+        \\  <key>CFBundleExecutable</key><string>unbrowse-window</string>
+        \\  <key>CFBundleIconFile</key><string>AppIcon</string>
+        \\  <key>CFBundlePackageType</key><string>APPL</string>
+        \\  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+        \\  <key>CFBundleVersion</key><string>1</string>
+        \\  <key>LSMinimumSystemVersion</key><string>13.0</string>
+        \\  <key>NSHighResolutionCapable</key><true/>
+        \\</dict>
+        \\</plist>
+        \\
+    );
+    const app = b.addInstallDirectory(.{ .source_dir = bundle.getDirectory(), .install_dir = .prefix, .install_subdir = "Unbrowse.app" });
+    b.step("app", "Build Unbrowse.app (the window with its icon) into zig-out").dependOn(&app.step);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Run the Unbrowse window (opens its window)").dependOn(&run.step);

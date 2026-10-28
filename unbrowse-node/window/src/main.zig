@@ -52,6 +52,19 @@ fn uiDir(io: std.Io, arena: std.mem.Allocator, exe_dir: []const u8) []const u8 {
     if (std.Io.Dir.cwd().access(io, beside, .{})) |_| return beside else |_| return build_options.ui_dist;
 }
 
+/// The U-magnet in the Dock (app/icons/icon.png). Unbrowse.app names its own icon; a window run from zig-out has no
+/// bundle to name one, so it sets it here either way.
+fn dockIcon() void {
+    if (@import("builtin").os.tag != .macos) return;
+    const objc = nanoui.objc;
+    const png = @embedFile("app_icon");
+    const data = objc.msg(objc.Object, objc.class("NSData"), "dataWithBytes:length:", .{ png.ptr, png.len });
+    const image = objc.msg(?objc.Object, objc.alloc("NSImage"), "initWithData:", .{data}) orelse return;
+    const nsapp = objc.msg(objc.Object, objc.class("NSApplication"), "sharedApplication", .{});
+    objc.msg(void, nsapp, "setApplicationIconImage:", .{image});
+    objc.release(image);
+}
+
 /// The web window: the page, its line to the node, and the node's events.
 fn openWeb(init: std.process.Init, app: *nanoui.App, gpa: std.mem.Allocator, exe_dir: []const u8, url: ?[]const u8) !void {
     owner = .{ .net = &net, .gpa = gpa };
@@ -90,6 +103,7 @@ pub fn main(init: std.process.Init) !void {
 
     const app = try nanoui.App.create(init, .{ .name = "Unbrowse", .quit_on_last_window_closed = true });
     defer app.destroy();
+    dockIcon();
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     for (args) |arg| {
