@@ -120,6 +120,9 @@ fn find_structured(trace: &Trace, i: usize, value: &str) -> Option<At> {
 }
 
 fn find_in_text(trace: &Trace, i: usize, value: &str) -> Option<At> {
+    if trace.exchanges[i].echoes_its_request() {
+        return None;
+    }
     let body = trace.exchanges[i].response_body.as_deref()?;
     let pos = find_delimited(body, value)?;
     let start = floor_char_boundary(body, pos.saturating_sub(TEXT_CONTEXT));
@@ -189,7 +192,7 @@ fn read_values(trace: &Trace, i: usize) -> Vec<(String, At)> {
             out.push((v.clone(), At::Header { name: name.to_ascii_lowercase() }));
         }
     }
-    if let Some(json) = ex.json_body() {
+    if let Some(json) = ex.json_body().filter(|_| !ex.echoes_its_request()) {
         for (pointer, v) in json_leaves(&json) {
             out.push((v, At::Json { pointer }));
         }
@@ -305,6 +308,27 @@ mod tests {
 
     fn trace(exchanges: Vec<Exchange>) -> Trace {
         Trace { exchanges, inputs: vec![] }
+    }
+
+    #[test]
+    fn a_response_that_plays_back_its_request_is_no_values_origin() {
+        // A page reports a view and the server answers with the report itself: the feed id in it is the page's own.
+        let sent = r#"{"info":[{"action":"view","request":{"canonical_url":"https://shop.example/c/shoes/"},"feed":{"correlation_id":"40d7a83a-01c0-4b1e"},"seen":0.97014925373134330}]}"#;
+        // Played back with its number printed its own way.
+        let played = sent[8..sent.len() - 1].replace("0.97014925373134330", "0.9701492537313433");
+        let mut report = ex(&played, &[("Set-Cookie", "sid=s_abcdef; Path=/")]);
+        report.method = "POST".into();
+        report.request_body = Some(sent.into());
+        assert!(report.echoes_its_request());
+        let t = trace(vec![report]);
+        assert!(find_origin(&t, 1, "40d7a83a-01c0-4b1e").is_none());
+        // Its cookie is still the server's.
+        assert_eq!(find_origin(&t, 1, "s_abcdef").unwrap().at, At::SetCookie { name: "sid".into() });
+        // A response that adds anything of its own answers the request.
+        let mut answer = ex(r#"{"id":"o_778899","name":"shoes"}"#, &[]);
+        answer.request_body = Some(r#"{"name":"shoes"}"#.into());
+        assert!(!answer.echoes_its_request());
+        assert_eq!(find_origin(&trace(vec![answer]), 1, "o_778899").unwrap().at, At::Json { pointer: "/id".into() });
     }
 
     #[test]
