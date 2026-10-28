@@ -3,13 +3,21 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "unbrowse-node"
+name = "unbrowse"
 version = "0.1.0"
-description = "Python client for the Unbrowse node on your machine: search, learn and call website routes, and drive the node's browser by hand."
+description = "Unbrowse on your machine: the node, its browser, the agent skill and the Python client. Search, learn and call website routes, and drive the node's browser by hand."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.9"
 dependencies = []
 
+[project.scripts]
+unbrowse = "unbrowse.cli:main"
+
 [tool.hatch.build.targets.wheel]
-packages = ["src/unbrowse_node"]
+packages = ["src/unbrowse"]
+# The release puts the programs and the skill here before building; they aren't committed.
+artifacts = ["src/unbrowse/bin/*", "src/unbrowse/skill/**"]
+
+# A wheel carrying the programs is for the machine they were built for (hatch_build.py).
+[tool.hatch.build.targets.wheel.hooks.custom]

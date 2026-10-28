@@ -30,7 +30,7 @@ const DEFAULT_TIMEOUT_MS = 330_000;
 export type UnbrowseOwnerOptions = {
   /**
    * The owner's token. The node writes a fresh one to `~/.unbrowse/owner.token` (mode 0600) every start; read it with
-   * `ownerToken()` from `@unbrowse/node/local`. Defaults to `UNBROWSE_OWNER_TOKEN`. Leave it out when a proxy in front
+   * `ownerToken()` from `unbrowse/local`. Defaults to `UNBROWSE_OWNER_TOKEN`. Leave it out when a proxy in front
    * of the node adds it (a page served beside the node: pass `baseUrl: ""`).
    */
   token?: string;

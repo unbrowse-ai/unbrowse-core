@@ -1,15 +1,20 @@
-# unbrowse-node
+# unbrowse
 
-Python client for the Unbrowse node running on your machine. Say what you want from a website and get the site's
-own answer back.
-No browser on the calling side, no dependencies. Python 3.9+.
+Unbrowse on your machine: the node, its browser, the agent skill, and the Python client for the node. Say what you want
+from a website and get the site's own answer back. The client has no browser on the calling side and no dependencies.
+Python 3.9+.
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
-The node keeps the routes, the logins and the browser; this package is how an agent or a script talks to it.
+The node keeps the routes, the logins and the browser; the client is how an agent or a script talks to it.
 
 ```bash
-pip install unbrowse-node
+pip install unbrowse
+unbrowse start        # runs the node (or run the Unbrowse app, which carries the same node)
+unbrowse skill        # puts the agent skill in ~/.claude/skills/unbrowse
 ```
+
+On an Apple silicon Mac the wheel carries the node, `unb` and the node's browser; `unbrowse do …`, `unbrowse browse …`
+and the rest are `unb`'s commands. Elsewhere it is the client alone.
 
 ## Connect
 
@@ -22,7 +27,7 @@ export UNBROWSE_AGENT_TOKEN=<token>
 ```
 
 ```python
-from unbrowse_node import UnbrowseNode
+from unbrowse import UnbrowseNode
 
 node = UnbrowseNode()  # UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE
 print(node.whoami())   # Whoami(agent=..., address=..., node=...)

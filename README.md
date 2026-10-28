@@ -12,7 +12,7 @@ values as inputs. An agent says what it wants; the node calls the route that doe
 |---|---|---|
 | [`unbrowse-node/`](unbrowse-node) | The node: the agent API (HTTP and MCP on 127.0.0.1), the route learner, the vault, the wallet, and the window | Rust, Zig, TypeScript |
 | [`unbrowse-browser/`](unbrowse-browser) | The browser the node learns from: a fork of agent-browser that records every request and typed value | Rust |
-| [`unbrowse-sdk/`](unbrowse-sdk) | Clients for the node: `@unbrowse/node` and `unbrowse-node` | TypeScript, Python |
+| [`unbrowse-sdk/`](unbrowse-sdk) | `unbrowse` for npm and PyPI: the node, its browser, the agent skill and the client in one package | TypeScript, Python |
 | [`unbrowse-settlement/`](unbrowse-settlement) | The settlement contracts that pay contributors, sites and the network for each call | Solidity |
 | [`skills/`](skills) | Agent skills that teach an agent to use the node | Markdown |
 
@@ -26,6 +26,9 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 [CLAUDE.md](CLAUDE.md) adds the one rule every change follows: fixes are general, never written for one site.
 
 ## Quick start
+
+To use it: `npm install -g unbrowse` (or `pip install unbrowse`) on an Apple silicon Mac, then `unbrowse start`. That
+brings the node, its browser, `unb`, the agent skill and the client. To build it:
 
 The node runs on macOS (its keys live in the Keychain). You need Rust, [Foundry](https://getfoundry.sh) (the node
 runs a local Anvil chain for payments) and, for the window, Zig 0.17 and Bun. The node browses in Chrome or any other

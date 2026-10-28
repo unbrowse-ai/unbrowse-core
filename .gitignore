@@ -23,3 +23,8 @@ captures/
 # python
 __pycache__/
 *.pyc
+
+# the programs and the skill a release packs into the SDKs
+unbrowse-sdk/python/src/unbrowse/bin/
+unbrowse-sdk/python/src/unbrowse/skill/
+unbrowse-sdk/typescript/skill/
