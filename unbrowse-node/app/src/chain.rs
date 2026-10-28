@@ -209,6 +209,62 @@ macro_rules! send {
     }};
 }
 
+/// The most blocks one `eth_getLogs` may span: Arc's RPC refuses a wider range, so a history longer than this is
+/// read in windows of it.
+const LOG_WINDOW: u64 = 10_000;
+
+/// Inclusive block windows covering `from..=to`, none wider than `LOG_WINDOW`.
+fn log_windows(from: u64, to: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut start = from;
+    while start <= to {
+        let end = start.saturating_add(LOG_WINDOW - 1).min(to);
+        out.push((start, end));
+        if end == u64::MAX {
+            break;
+        }
+        start = end + 1;
+    }
+    out
+}
+
+/// Every `event` the Settlement contract logged from block `from` to `to` (the head when `None`), read in windows
+/// the RPC accepts. A window refused because the RPC hasn't caught up with the head is retried after a backoff.
+async fn settlement_logs(
+    p: &impl Provider,
+    d: &Deployment,
+    event: FixedBytes<32>,
+    from: u64,
+    to: Option<u64>,
+) -> Result<Vec<alloy::rpc::types::Log>, String> {
+    use alloy::rpc::types::Filter;
+    /// What a load-balanced RPC answers when the node it reached is behind the head.
+    const BEHIND_HEAD: i64 = -32014;
+    let to = match to {
+        Some(t) => t,
+        None => p.get_block_number().await.map_err(|e| e.to_string())?,
+    };
+    let mut out = Vec::new();
+    for (start, end) in log_windows(from, to) {
+        let filter = Filter::new().address(d.settlement).event_signature(event).from_block(start).to_block(end);
+        let mut tries = 0u32;
+        loop {
+            match p.get_logs(&filter).await {
+                Ok(logs) => {
+                    out.extend(logs);
+                    break;
+                }
+                Err(e) if tries < 3 && e.as_error_resp().is_some_and(|r| r.code == BEHIND_HEAD) => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(250 << tries)).await;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn log(what: &str, kind: &str, unb_amount: Option<f64>, tx: &str, note: Option<String>) {
     store::log_activity(&Activity {
         at: store::now(),
@@ -301,13 +357,9 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
 
 /// What this identity earned, read back from the Claimed events and the transfers they made.
 async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
-    use alloy::rpc::types::Filter;
     use alloy::sol_types::SolEvent;
     let s = LeanSettlement::new(d.settlement, p);
-    let claimed = p
-        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::Claimed::SIGNATURE_HASH).from_block(d.block))
-        .await
-        .map_err(|e| e.to_string())?;
+    let claimed = settlement_logs(p, d, LeanSettlement::Claimed::SIGNATURE_HASH, d.block, None).await?;
     let mut out = Earned::default();
     let mut days: std::collections::BTreeMap<u64, f64> = Default::default();
     for l in claimed {
@@ -447,7 +499,6 @@ pub async fn latest_block(chain: &Chain) -> Result<u64, String> {
 
 /// The paid fetches of this node's entries claimed after `from_block`, and the block the count ends on.
 pub async fn paid_since(chain: &Chain, keys: &(dyn KeyStore + Sync), from_block: u64) -> Result<(u64, u64), String> {
-    use alloy::rpc::types::Filter;
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
@@ -458,10 +509,7 @@ pub async fn paid_since(chain: &Chain, keys: &(dyn KeyStore + Sync), from_block:
     if from > latest {
         return Ok((0, latest));
     }
-    let logs = p
-        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::Claimed::SIGNATURE_HASH).from_block(from).to_block(latest))
-        .await
-        .map_err(|e| e.to_string())?;
+    let logs = settlement_logs(&p, &d, LeanSettlement::Claimed::SIGNATURE_HASH, from, Some(latest)).await?;
     let mut mine: std::collections::HashMap<FixedBytes<32>, bool> = Default::default();
     let mut lines = 0;
     for l in logs {
@@ -691,16 +739,13 @@ pub struct BoardRow {
 
 /// The leaderboard, from the chain's own logs: who listed entries and what their claimed lines paid them.
 pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
-    use alloy::rpc::types::Filter;
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     let mut rows: std::collections::HashMap<Address, (u64, u64, f64, std::collections::HashSet<String>)> = Default::default();
-    let listed = p
-        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::EntryListed::SIGNATURE_HASH).from_block(d.block))
-        .await
-        .map_err(|e| e.to_string())?;
+    let head = p.get_block_number().await.map_err(|e| e.to_string())?;
+    let listed = settlement_logs(&p, &d, LeanSettlement::EntryListed::SIGNATURE_HASH, d.block, Some(head)).await?;
     for l in listed {
         if let Ok(ev) = LeanSettlement::EntryListed::decode_log(&l.inner) {
             let r = rows.entry(ev.contributor).or_default();
@@ -708,10 +753,7 @@ pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
             r.3.insert(ev.domain.clone());
         }
     }
-    let claimed = p
-        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::Claimed::SIGNATURE_HASH).from_block(d.block))
-        .await
-        .map_err(|e| e.to_string())?;
+    let claimed = settlement_logs(&p, &d, LeanSettlement::Claimed::SIGNATURE_HASH, d.block, Some(head)).await?;
     for l in claimed {
         if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
             let e = s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?;
@@ -747,16 +789,12 @@ pub struct ListedEntry {
 
 /// All entries on the chain, from their listing events enriched with each entry's current state.
 pub async fn listed_entries(chain: &Chain) -> Result<Vec<ListedEntry>, String> {
-    use alloy::rpc::types::Filter;
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
 
-    let logs = p
-        .get_logs(&Filter::new().address(d.settlement).event_signature(LeanSettlement::EntryListed::SIGNATURE_HASH).from_block(d.block))
-        .await
-        .map_err(|e| e.to_string())?;
+    let logs = settlement_logs(&p, &d, LeanSettlement::EntryListed::SIGNATURE_HASH, d.block, None).await?;
 
     // Keep the latest event per entry (a re-listing replaces the old one).
     let mut by_id: std::collections::HashMap<FixedBytes<32>, (Address, String, String)> = Default::default();
@@ -782,6 +820,17 @@ pub async fn entry_by_hash(chain: &Chain, id: FixedBytes<32>) -> Result<Option<(
     let p = ProviderBuilder::new().connect_http(url());
     let e = LeanSettlement::new(d.settlement, &p).entry(id).call().await.map_err(|e| e.to_string())?;
     Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: to_f(e.fee) })))
+}
+
+/// The EIP-712 domain the Settlement contract signs under: its name and version, this chain and its own address. A
+/// signature made under it holds on no other chain and for no other deployment.
+pub fn domain(d: &Deployment) -> alloy::sol_types::Eip712Domain {
+    alloy::sol_types::eip712_domain! {
+        name: "Unbrowse Settlement",
+        version: "1",
+        chain_id: d.chain_id,
+        verifying_contract: d.settlement,
+    }
 }
 
 /// Checks that `agent` is authorized by `payer` on the chain and hasn't been revoked.
@@ -824,6 +873,18 @@ mod tests {
     }
 
     #[test]
+    fn a_log_read_longer_than_the_cap_pages() {
+        assert_eq!(log_windows(5, 5), vec![(5, 5)]);
+        assert_eq!(log_windows(0, 9_999), vec![(0, 9_999)]);
+        assert_eq!(log_windows(0, 25_000), vec![(0, 9_999), (10_000, 19_999), (20_000, 25_000)]);
+        assert!(log_windows(10, 9).is_empty(), "nothing to read before the start");
+        for (a, b) in log_windows(123, 1_000_000) {
+            assert!(b - a < LOG_WINDOW, "window {a}..={b} is wider than the RPC allows");
+        }
+        assert_eq!(log_windows(u64::MAX - 3, u64::MAX), vec![(u64::MAX - 3, u64::MAX)], "the last block ends the read");
+    }
+
+    #[test]
     fn amounts_round_trip() {
         assert_eq!(to_f(unb(1234.567891)), 1234.567891);
         assert_eq!(unb(1.0), U256::from(10u64).pow(U256::from(18u64)));
@@ -858,6 +919,23 @@ mod tests {
 
         authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
         let epoch = current_epoch(&chain).await.unwrap();
+
+        // The node's EIP-712 domain is the contract's: a voucher hashed here is the digest the contract checks.
+        {
+            use alloy::sol_types::SolStruct;
+            alloy::sol! { struct Voucher { address payer; address agent; uint64 epoch; uint256 cumulative; bytes32 receiptsRoot; } }
+            let p = ProviderBuilder::new().connect_http(url());
+            let me = owner_address(&keys).unwrap();
+            let agent = agent_signer(&keys, 0).unwrap().address();
+            let root = keccak256(b"receipts");
+            let ours = Voucher { payer: me, agent, epoch, cumulative: unb(1.5), receiptsRoot: root }.eip712_signing_hash(&domain(&d));
+            let theirs = LeanSettlement::new(d.settlement, &p)
+                .voucherDigest(LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: unb(1.5), receiptsRoot: root })
+                .call()
+                .await
+                .unwrap();
+            assert_eq!(ours, theirs, "the node and the contract agree on a voucher's digest");
+        }
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0).unwrap();
         add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0).unwrap();
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0).unwrap();

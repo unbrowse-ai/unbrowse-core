@@ -5,6 +5,7 @@
 pub mod client;
 pub mod decision;
 pub mod egress;
+pub mod goal;
 pub mod graph;
 pub mod http;
 pub mod identity;
