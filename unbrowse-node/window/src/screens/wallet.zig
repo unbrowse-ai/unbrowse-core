@@ -212,7 +212,7 @@ fn restoreKey(a: *App, c: *ui.Context) void {
 /// The node's price: one fee for every route it lists, set by hand or moved with demand once an epoch.
 fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
     const fa = c.alloc();
-    const p = look.panel(c, "Your price", if (w.pricing.auto) c.print("Follows demand between {s} and {s} UNB", .{ fmt.unbd(fa, w.pricing.floor, 3), fmt.unbd(fa, w.pricing.ceiling, 3) }) else "Set by you");
+    const p = look.panel(c, "Your price", if (w.pricing.auto) c.print("Follows demand and the market between {s} and {s} UNB", .{ fmt.unbd(fa, w.pricing.floor, 4), fmt.unbd(fa, w.pricing.ceiling, 4) }) else "Set by you");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
