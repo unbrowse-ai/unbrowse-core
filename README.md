@@ -27,8 +27,9 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 
 ## Quick start
 
-To use it: `npm install -g unbrowse` (or `pip install unbrowse`) on an Apple silicon Mac, then `unbrowse start`. That
-brings the node, its browser, `unb`, the agent skill and the client. To build it:
+To use it: `npm install -g unbrowse` (or `pip install unbrowse`) on an Apple silicon Mac, then `unbrowse app` to open
+the window (or `unbrowse start` for the node without it). That brings the app, the node, its browser, `unb`, the agent
+skill and the client. To build it:
 
 The node runs on macOS (its keys live in the Keychain). You need Rust, [Foundry](https://getfoundry.sh) (the node
 runs a local Anvil chain for payments) and, for the window, Zig 0.17 and Bun. The node browses in Chrome or any other
