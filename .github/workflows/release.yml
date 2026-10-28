@@ -124,9 +124,10 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # `unbrowse` for npm and PyPI, each with the skill, the client and the macOS programs.
   sdks:
-    name: SDK packages
-    needs: version
+    name: unbrowse packages
+    needs: [version, macos]
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
@@ -143,21 +144,14 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - name: Pack @unbrowse/node
-        working-directory: unbrowse-sdk/typescript
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos
+          path: macos
+      - name: Pack unbrowse
         run: |
-          npm version "$VERSION" --no-git-tag-version --allow-same-version
-          npm ci
-          npm run build
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          npm pack --pack-destination "$GITHUB_WORKSPACE/dist"
-      - name: Build unbrowse-node (Python)
-        working-directory: unbrowse-sdk/python
-        run: |
-          sed -i "s/^version = \".*\"/version = \"$VERSION\"/" pyproject.toml
-          grep -qx "version = \"$VERSION\"" pyproject.toml
-          python -m pip install --quiet build
-          python -m build --outdir "$GITHUB_WORKSPACE/dist"
+          tar -xzf "macos/unbrowse-$VERSION-macos-arm64.tar.gz" -C "$RUNNER_TEMP"
+          sh .github/scripts/pack-sdks.sh "$VERSION" "$RUNNER_TEMP/unbrowse-$VERSION-macos-arm64" dist
       - uses: actions/upload-artifact@v7
         with:
           name: sdks
@@ -191,8 +185,10 @@ jobs:
           \`xattr -dr com.apple.quarantine Unbrowse.app\`. The node browses in Chrome or another
           Chromium browser on the Mac, and downloads Chrome for Testing when there's none. It needs Foundry's Anvil (\`foundryup\`).
 
-          **SDKs:** \`@unbrowse/node\` (\`npm install unbrowse-node-$VERSION.tgz\`) and \`unbrowse-node\` for Python
-          (\`pip install unbrowse_node-$VERSION-py3-none-any.whl\`).
+          **\`unbrowse\`**, the node, its browser, the agent skill and the client in one package, run as \`unbrowse start\`:
+          for npm, \`npm install -g unbrowse-darwin-arm64-$VERSION.tgz unbrowse-$VERSION.tgz\`; for Python,
+          \`pip install unbrowse-$VERSION-py3-none-macosx_11_0_arm64.whl\` (\`unbrowse-$VERSION-py3-none-any.whl\` is the
+          client alone, for any other machine).
 
           EOF
           gh release create "v$VERSION" * \
