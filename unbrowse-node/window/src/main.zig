@@ -3,9 +3,10 @@
 //! node if nothing answers, and leaves it running when it closes: agents
 //! keep working without the window.
 //!
-//! `--web` shows the node's web window (app/ui) in a webview instead of the
-//! native screens; `--web=<url>` loads it from there (its dev server, for
-//! reloads as you edit).
+//! It shows the node's web window (app/ui) in a webview; `--web=<url>` loads
+//! it from there (its dev server, for reloads as you edit). `--native` (or
+//! `--screen=<name>`) shows the native screens instead, as does a window whose
+//! web window isn't built.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const api = @import("api.zig");
@@ -67,20 +68,21 @@ fn dockIcon() void {
     objc.release(image);
 }
 
-/// The web window: the page, its line to the node, and the node's events.
+/// The web window: the page, its line to the node, and the node's events. Its build is read before anything is
+/// bound, so a window without one goes on to the native screens.
 fn openWeb(init: std.process.Init, app: *nanoui.App, gpa: std.mem.Allocator, exe_dir: []const u8, url: ?[]const u8) !void {
-    owner = .{ .net = &net, .gpa = gpa };
-    try app.bind(&owner);
-    try app.registerEvent(web.Reply);
-    try app.registerEvent(web.NodeEvent);
     var page: nanoui.PageOptions = .{ .url = url orelse "/" };
     if (url == null) {
         const dir = uiDir(init.io, init.arena.allocator(), exe_dir);
         page.assets = web.assets(gpa, init.io, dir) catch |e| {
-            std.debug.print("the web window isn't built at {s} ({s}): cd app/ui && bun run build\n", .{ dir, @errorName(e) });
+            std.debug.print("the web window isn't built at {s} ({s}): the native screens instead (cd app/ui && bun run build)\n", .{ dir, @errorName(e) });
             return e;
         };
     }
+    owner = .{ .net = &net, .gpa = gpa };
+    try app.bind(&owner);
+    try app.registerEvent(web.Reply);
+    try app.registerEvent(web.NodeEvent);
     owner.window = try app.newWindow(.{
         .title = "Unbrowse",
         .width = 1180,
@@ -108,12 +110,14 @@ pub fn main(init: std.process.Init) !void {
     dockIcon();
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var native = false;
+    var url: ?[]const u8 = null;
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--web") or std.mem.startsWith(u8, arg, "--web=")) {
-            const url = if (arg.len > "--web=".len) arg["--web=".len..] else null;
-            try openWeb(init, app, gpa, net.exe_dir, url);
-            return app.run();
-        }
+        if (std.mem.eql(u8, arg, "--native") or std.mem.startsWith(u8, arg, "--screen=")) native = true;
+        if (std.mem.startsWith(u8, arg, "--web=")) url = arg["--web=".len..];
+    }
+    if (!native) {
+        if (openWeb(init, app, gpa, net.exe_dir, url)) |_| return app.run() else |_| {}
     }
 
     state.init(gpa, init.io, &net);

@@ -10,9 +10,9 @@ It runs two ways, from the same build.
 
 ```bash
 bun run build                                   # app/ui/dist, which the app reads at start
-cd ../../window && zig build run -- --web       # or: zig-out/bin/unbrowse-window --web
+cd ../../window && zig build run                # or: zig-out/bin/unbrowse-window
 zig build run -- --web=http://localhost:1420    # from the dev server instead, with reloads (bun run dev first)
-zig build app && open zig-out/Unbrowse.app --args --web   # the app with its icon, for the Dock and Finder
+zig build app && open zig-out/Unbrowse.app      # the app with its icon, for the Dock and Finder
 ```
 
 The icons (the app's, and this page's favicon set in `public/`) are drawn from the U-magnet by
@@ -50,7 +50,7 @@ long command never holds the window (`unbrowse-node/window/src/web.zig`). It sen
 Events arrive over `GET /owner/events` on one connection that comes back by itself when the node restarts; every
 screen refetches when it does.
 
-Without `--web`, the app shows its native screens, which talk to the same `/owner` API directly.
+With `--native`, the app shows its native screens instead, which talk to the same `/owner` API directly.
 
 ## Licence
 
