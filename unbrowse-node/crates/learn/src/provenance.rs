@@ -98,6 +98,19 @@ pub fn find_origin_on(trace: &Trace, before: usize, value: &str, host: Option<&s
     None
 }
 
+/// Where a value sits in a script or stylesheet the page loaded before `before`. Never a step
+/// to re-fetch (a bundle's text moves on every deploy, see [`find_origin_on`]); it says the site
+/// ships the value to everyone, so it is a constant, with the place it came from kept.
+pub fn find_in_static(trace: &Trace, before: usize, value: &str) -> Option<Origin> {
+    if value.len() < MIN_TRACEABLE {
+        return None;
+    }
+    let n = before.min(trace.exchanges.len());
+    (0..n)
+        .filter(|&i| trace.exchanges[i].is_static_code())
+        .find_map(|i| find_in_text(trace, i, value).map(|at| origin(trace, i, at, None)))
+}
+
 fn origin(trace: &Trace, i: usize, at: At, wrap: Option<(String, String)>) -> Origin {
     Origin { exchange: i, url: without_query(&trace.exchanges[i].url), at, wrap }
 }
