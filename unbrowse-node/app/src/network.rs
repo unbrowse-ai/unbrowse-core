@@ -1,12 +1,13 @@
 //! Network route discovery and remote calls (Phase 3).
 //!
-//! When a local search finds nothing, the node queries the chain for entries other nodes listed,
-//! ranked by how well they match the agent's words and by price, cheapest first.  A call to a
-//! network route goes through the holder node's HTTP API, paid by a signed voucher the serving
-//! node verifies before running the route.
+//! When a local search finds nothing, the node first asks the peer network for the site the agent
+//! named (`peers`), and otherwise queries the chain for entries other nodes listed, ranked by how
+//! well they match the agent's words and by price, cheapest first: the role an index node plays.
+//! A call to a network route goes through the holder node's HTTP API, paid by a signed voucher the
+//! serving node verifies before running the route.
 //!
-//! Node discovery lives in a shared folder on devnet; on Arc it moves to on-chain ERC-8004
-//! metadata (`setMetadata`).
+//! Node ads live in a shared folder on devnet, standing in for each identity's ERC-8004 metadata
+//! (`unbrowse.peerId`, `unbrowse.addrs`); on Arc they move on chain (`setMetadata`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ use crate::{chain, store};
 // ---- node discovery ----
 
 /// Where nodes on this machine advertise their endpoints, so other nodes can find them.
-fn network_dir() -> PathBuf {
+pub fn network_dir() -> PathBuf {
     std::env::var_os("UNBROWSE_NETWORK_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -39,29 +40,60 @@ pub struct NodeAd {
     pub endpoint: String,
     pub name: String,
     pub at: u64,
+    /// The node's peer ID in the peer network, once it has joined.
+    #[serde(default)]
+    pub peer_id: String,
+    /// Where the node listens in the peer network.
+    #[serde(default)]
+    pub addrs: Vec<String>,
+}
+
+fn ad_path(address: &str) -> PathBuf {
+    network_dir().join(format!("{}.json", address.to_lowercase().trim_start_matches("0x")))
+}
+
+/// Every node ad on this machine.
+pub fn ads() -> Vec<NodeAd> {
+    let Ok(dir) = std::fs::read_dir(network_dir()) else { return vec![] };
+    dir.flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .map(|e| store::read_json::<NodeAd>(&e.path()))
+        .filter(|ad| !ad.address.is_empty())
+        .collect()
+}
+
+/// The ad of the node run by this address, if it has one.
+pub fn ad_of(address: &str) -> Option<NodeAd> {
+    let ad: NodeAd = store::read_json(&ad_path(address));
+    Some(ad).filter(|a| !a.address.is_empty())
 }
 
 /// Announces this node's endpoint so other nodes on this machine can find it.
 pub fn advertise(address: &str, port: u16, name: &str) -> Result<(), String> {
-    let dir = network_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(network_dir()).map_err(|e| e.to_string())?;
     let addr = address.to_lowercase();
     let ad = NodeAd {
         address: addr.clone(),
         endpoint: format!("http://127.0.0.1:{port}"),
         name: name.into(),
         at: store::now(),
+        ..Default::default()
     };
-    store::write_json(&dir.join(format!("{}.json", addr.trim_start_matches("0x"))), &ad)
+    store::write_json(&ad_path(&addr), &ad)
+}
+
+/// Adds the node's peer ID and listen addresses to its ad: on Arc, `setMetadata` with `unbrowse.peerId` and
+/// `unbrowse.addrs` (R1.15).
+pub fn advertise_peer(address: &str, peer_id: &str, addrs: &[String]) -> Result<(), String> {
+    let mut ad = ad_of(address).ok_or("advertise the node first")?;
+    ad.peer_id = peer_id.into();
+    ad.addrs = addrs.to_vec();
+    store::write_json(&ad_path(address), &ad)
 }
 
 /// Finds a node's HTTP endpoint by its on-chain address.
 pub fn find_endpoint(address: &str) -> Option<String> {
-    let dir = network_dir();
-    let addr = address.to_lowercase();
-    let clean = addr.trim_start_matches("0x");
-    let ad: NodeAd = store::read_json(&dir.join(format!("{clean}.json")));
-    Some(ad.endpoint).filter(|e| !e.is_empty())
+    ad_of(address).map(|ad| ad.endpoint).filter(|e| !e.is_empty())
 }
 
 // ---- network route search ----
