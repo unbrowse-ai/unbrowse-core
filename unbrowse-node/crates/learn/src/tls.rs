@@ -27,12 +27,18 @@ pub fn os_verified() -> rustls::ClientConfig {
 /// A blocking client builder whose TLS is checked by the operating system, and whose public names never lead inside
 /// the owner's network (`egress`).
 pub fn blocking() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder().use_preconfigured_tls(os_verified()).dns_resolver(Arc::new(crate::egress::Resolver))
+    reqwest::blocking::Client::builder()
+        .use_preconfigured_tls(os_verified())
+        .dns_resolver(Arc::new(crate::egress::Resolver))
+        .redirect(crate::egress::reqwest_redirects())
 }
 
 /// The same, async.
 pub fn client() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().use_preconfigured_tls(os_verified()).dns_resolver(Arc::new(crate::egress::Resolver))
+    reqwest::Client::builder()
+        .use_preconfigured_tls(os_verified())
+        .dns_resolver(Arc::new(crate::egress::Resolver))
+        .redirect(crate::egress::reqwest_redirects())
 }
 
 #[cfg(test)]
