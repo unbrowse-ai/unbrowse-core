@@ -98,6 +98,38 @@ pub fn harvest_capture(raw: &str) -> MintedSession {
     session
 }
 
+/// The browser program walks launch, any Chromium build: the node's pick (`set_chromium`), else the engine's own.
+static CHROMIUM: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Sets the browser every walk from here on launches; None: the engine's own pick.
+pub fn set_chromium(path: Option<String>) {
+    *CHROMIUM.write().unwrap() = path;
+}
+
+pub fn chromium() -> Option<String> {
+    CHROMIUM.read().unwrap().clone()
+}
+
+/// The browser the engine launches on its own: the Chrome for Testing it downloaded, else a Chrome installed here.
+pub fn engine_chromium() -> Option<std::path::PathBuf> {
+    agent_browser_core::cdp::chrome::find_chrome()
+}
+
+/// The Chrome for Testing the engine downloaded (its `install` command), if it has.
+pub fn downloaded_chromium() -> Option<std::path::PathBuf> {
+    agent_browser_core::paths::find_installed_chrome()
+}
+
+/// The CLI for a session, launching the chosen browser when it has to start one.
+fn cli(browser: &str, session: &str) -> Command {
+    let mut cmd = Command::new(browser);
+    cmd.args(["--session", session]);
+    if let Some(p) = chromium() {
+        cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", p);
+    }
+    cmd
+}
+
 /// The fork's browser as the door-passer: it opens `url` (challenge included,
 /// retrying if one is served), reads the cookie jar that came out, and hands it
 /// back as the session. The browser must be given time; a challenge takes a few
@@ -182,8 +214,7 @@ impl BrowserMint {
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let out = Command::new(&self.browser)
-                .args(["--session", &self.session])
+            let out = cli(&self.browser, &self.session)
                 .args(args)
                 .output()
                 .map_err(|e| MintError::Browser(format!("{e}")))?;
@@ -311,8 +342,7 @@ impl BrowserMint {
         }
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let mut cmd = Command::new(&self.browser);
-            cmd.args(["--session", &self.session]);
+            let mut cmd = cli(&self.browser, &self.session);
             if let Some(p) = &profile {
                 if args.first().is_some_and(|a| *a == "open") {
                     cmd.args(["--profile", p]);
@@ -465,6 +495,7 @@ impl BrowserMint {
             // browser the identity above claims to be. The proxy is for the
             // caller who asked for address pinning, not for every walk.
             intercept: false,
+            executable_path: chromium(),
         };
         let session = match rt.block_on(agent_browser_core::session::mint(opts)) {
             Ok(s) => s,
@@ -499,8 +530,7 @@ impl Mint for BrowserMint {
         let _ = std::fs::remove_dir_all(&self.capture_dir);
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let mut cmd = Command::new(&self.browser);
-            cmd.args(["--session", &self.session]);
+            let mut cmd = cli(&self.browser, &self.session);
             // A persistent profile accumulates the site's cookies, history and
             // reputation, so a later mint's front door opens easier.
             if let Some(p) = &profile {

@@ -180,4 +180,5 @@ export type {
   VaultLogin as Login,
   VaultImport,
   Restored,
+  Browsers,
 } from "@unbrowse/node";
