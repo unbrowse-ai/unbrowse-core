@@ -52,10 +52,15 @@ the password itself:
 ```
 unbrowse_browse  do: ["fill", "@e8", "vault:github.com:me"]
 unbrowse_browse  do: ["fill", "@e8", "vault:new:shop.example:me"]   # sign-up: a fresh password, kept in the vault
+unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step sign-in: the one-time code
 ```
 
-- The node fills a login only into a page on its own site, and only with `fill`. Nothing it returns (a field's
-  value, a snapshot, a script's answer) shows you the password; you see the reference.
+- The node fills a login only into a field whose page and own frame are on the login's site, and only with `fill`.
+  Nothing it returns (a field's value, a snapshot, a script's answer) shows you the password; you see the reference.
+- A login listed with a `code` reference has its one-time code key in the vault. When the site asks for the code,
+  fill that reference: the node makes the code and types it, and you never see it. Don't read a code from an email or
+  a text to type it yourself when the vault has the key. The page you filled a code into runs no `eval` until you
+  open another page.
 - The sign-in you drive becomes a route whose password input is the reference. Every later call (`unbrowse_do` or
   `unbrowse_call`) signs in again from the vault with no browser. You may also pass a reference yourself for a
   route's **secret** input on the login's own site; any other input refuses it.

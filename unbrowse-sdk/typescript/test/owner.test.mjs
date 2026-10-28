@@ -23,6 +23,9 @@ const COMMANDS = {
   vault_add: (a) => ({ site: a.site, account: a.account, kind: a.kind, counter: 0, created: 1 }),
   vault_reveal: () => "hunter2",
   vault_import: () => ({ added: 2, known: 1, skipped: [{ why: "no username", count: 1 }] }),
+  vault_code: (a) => ({ site: a.site, account: a.account, kind: "stored", counter: 0, created: 1, code: true }),
+  wallet_phrase: () => "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title",
+  wallet_restore: () => ({ address: "0xNew", previous: "0xOld" }),
   decide: () => null,
   claim_now: () => 2,
   identity: () => {
@@ -110,6 +113,12 @@ test("named methods send the node's own argument names", async () => {
   const imported = await o.vaultImport("url,username,password\nhttps://example.com,me,pw\n");
   assert.deepEqual(last().body, { csv: "url,username,password\nhttps://example.com,me,pw\n" });
   assert.equal(imported.added, 2);
+  const coded = await o.vaultCode("example.com", "me", "otpauth://totp/x?secret=GEZDGNBV");
+  assert.deepEqual(last().body, { site: "example.com", account: "me", key: "otpauth://totp/x?secret=GEZDGNBV" });
+  assert.equal(coded.code, true);
+  assert.equal((await o.walletPhrase()).split(" ").length, 24);
+  assert.deepEqual(await o.walletRestore("legal winner …"), { address: "0xNew", previous: "0xOld" });
+  assert.deepEqual(last().body, { words: "legal winner …" });
   await o.decide("3-17", true);
   assert.deepEqual(last().body, { id: "3-17", approve: true });
   const [a] = await o.activity();

@@ -60,8 +60,10 @@ MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the own
 
 ## What never leaves the node
 
-- **Passwords.** Agents name a login as `vault:<site>:<account>`; the node types the password itself, only into a page
-  of that login's site. Walk records and routes keep the reference.
+- **Passwords and one-time codes.** Agents name a login as `vault:<site>:<account>` and its two-step code as
+  `vault:code:<site>:<account>`; the node types the password or makes the code itself, only into a field whose page
+  and frame are on that login's site. Walk records and routes keep the reference. See
+  [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
 - **Sessions.** The window and agents see how many cookies a site holds, never their values.
 - **Keys.** Everything that touches key material is in `crates/core`; the window gets public values only.
 

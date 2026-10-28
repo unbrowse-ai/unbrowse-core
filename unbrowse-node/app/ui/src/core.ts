@@ -179,4 +179,5 @@ export type {
   OwnerCallResult as CallResult,
   VaultLogin as Login,
   VaultImport,
+  Restored,
 } from "@unbrowse/node";

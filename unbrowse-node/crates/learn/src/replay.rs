@@ -116,7 +116,7 @@ pub struct HttpFetch {
 impl HttpFetch {
     pub fn new() -> Result<Self, ReplayError> {
         Ok(Self {
-            client: reqwest::blocking::Client::builder()
+            client: crate::tls::blocking()
                 // The client identifies itself (Phase 1 spec §12): sites such as
                 // Wikimedia answer 403 to callers with no user-agent at all.
                 .user_agent(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")))
