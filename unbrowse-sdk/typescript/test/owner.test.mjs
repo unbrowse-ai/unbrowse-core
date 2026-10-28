@@ -26,6 +26,9 @@ const COMMANDS = {
   vault_code: (a) => ({ site: a.site, account: a.account, kind: "stored", counter: 0, created: 1, code: true }),
   wallet_phrase: () => "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title",
   wallet_restore: () => ({ address: "0xNew", previous: "0xOld" }),
+  browsers: () => ({ using: "/Applications/Chromium.app/Contents/MacOS/Chromium", chosen: null, found: [{ name: "Chromium", path: "/Applications/Chromium.app/Contents/MacOS/Chromium", downloaded: false }], downloading: false, download_error: null }),
+  choose_browser: (a) => ({ using: a.path, chosen: a.path, found: [], downloading: false, download_error: null }),
+  download_browser: () => ({ using: null, chosen: null, found: [], downloading: true, download_error: null }),
   decide: () => null,
   claim_now: () => 2,
   identity: () => {
@@ -119,6 +122,10 @@ test("named methods send the node's own argument names", async () => {
   assert.equal((await o.walletPhrase()).split(" ").length, 24);
   assert.deepEqual(await o.walletRestore("legal winner …"), { address: "0xNew", previous: "0xOld" });
   assert.deepEqual(last().body, { words: "legal winner …" });
+  assert.equal((await o.browsers()).found[0].name, "Chromium");
+  await o.chooseBrowser(null);
+  assert.deepEqual(last().body, { path: null });
+  assert.equal((await o.downloadBrowser()).downloading, true);
   await o.decide("3-17", true);
   assert.deepEqual(last().body, { id: "3-17", approve: true });
   const [a] = await o.activity();

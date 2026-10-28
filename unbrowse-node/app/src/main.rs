@@ -2,6 +2,7 @@ mod agents;
 mod api;
 mod arc;
 mod browse;
+mod browsers;
 mod chain;
 mod frames;
 mod learn;
@@ -751,6 +752,12 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "agents_spend" => out(agents_spend(node).await?),
         "claim_now" => out(claim_now(node).await?),
         "board" => out(board(node).await?),
+        "browsers" => out(browsers::view()),
+        "choose_browser" => out(browsers::choose(arg(a, "path")?)?),
+        "download_browser" => {
+            browsers::download(node.clone());
+            out(browsers::view())
+        }
         _ => Err(OwnerError::Unknown),
     }
 }
@@ -797,6 +804,11 @@ fn main() {
             events: api::Events::default(),
             net: std::sync::OnceLock::new(),
         });
+        // The browser walks and browsing launch: the one found, or Chrome for Testing downloaded when there's none.
+        browsers::apply();
+        if browsers::current().is_none() {
+            browsers::download(node.clone());
+        }
         // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
         // thread and nothing else holds for it.
         let n = node.clone();

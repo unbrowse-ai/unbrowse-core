@@ -74,6 +74,14 @@ export type Pending = { id: string; agent: string; site: string; what: string; a
 export type VaultLogin = { site: string; account: string; kind: "derived" | "stored"; counter: number; created: number; code?: boolean };
 /** What an import did. Rows it left out are counted by why, never listed. */
 export type VaultImport = { added: number; codes?: number; known: number; skipped: { why: string; count: number }[] };
+/** A Chromium browser on this Mac the node can drive. `downloaded`: the Chrome for Testing the node downloaded. */
+export type BrowserFound = { name: string; path: string; downloaded: boolean };
+/**
+ * The browser the node walks and browses in: the one in `using`, which is the owner's `chosen` one when set and
+ * otherwise the node's own pick (the downloaded Chrome for Testing, then Chrome, then any other Chromium browser).
+ * `using` is null when the Mac has none; the node then downloads Chrome for Testing (`downloading`).
+ */
+export type Browsers = { using: string | null; chosen: string | null; found: BrowserFound[]; downloading: boolean; download_error: string | null };
 /** What a restore from the recovery phrase did: `previous` is the key it replaced, kept in the Keychain. */
 export type Restored = { address: string; previous: string | null };
 
@@ -145,5 +153,7 @@ export type OwnerEvents = {
   call: CallEvent;
   /** A new picture of a walk: fetch it with `frame(walk)`. */
   frame: FrameNote;
+  /** A browser download started or ended: refetch `browsers`. */
+  browser: null;
   open: null;
 };
