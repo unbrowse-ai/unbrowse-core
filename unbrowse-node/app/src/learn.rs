@@ -112,7 +112,7 @@ fn sort_of(gate: bool, mime: &str, status: u16, reports: bool) -> &'static str {
 fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &AtomicBool, eye: Sink) {
     let mut methods: HashMap<String, String> = HashMap::new();
     let mut reporting: HashSet<String> = HashSet::new();
-    // The door as it happens (`Trace::door`): the main frame's pages open and close it.
+    // The door as it happens (`Trace::door`): the main frames' pages open and close it.
     let (mut main, mut pages, mut door) = (None::<String>, HashSet::<String>::new(), false);
     let mut pos = 0u64;
     let mut n = 0usize;
@@ -130,6 +130,8 @@ fn follow(path: &Path, walk: &str, site: &str, page: Option<&str>, done: &Atomic
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
                         match v.get("type").and_then(|t| t.as_str()) {
+                            // A refused walk is tried again in another browser: its first page is a main frame too.
+                            Some("mint") => main = None,
                             Some("request") => {
                                 let body = v.get("postData").and_then(|b| b.as_str());
                                 if let (Some(p), Ok(u)) = (page, url::Url::parse(&s("url"))) {
