@@ -15,7 +15,7 @@ implements: mint, walk, trace, route, call.
 | Trace | `trace`, `slots`, `provenance`, `identity` | The walk as HTTP exchanges plus what was typed; every value a request carries, and where it came from (an earlier response, a cookie, the caller) |
 | Route | `graph`, `schema`, `page`, `judge` | The dependency graph from the page to the target call; value-free schemas of its answers; a page as an answer when the goal is the page |
 | Call | `client`, `http`, `replay`, `ledger`, `verify` | Replay over a Chrome-shaped TLS and HTTP/2 transport; a clean re-run in a fresh session; what a call did to the site and whether it may run again |
-| Sessions | `auth`, `site`, `solver`, `robots`, `decision` | Signed-in markers and re-sign-in, secret masking, the site's door, robots.txt policy, checks on automated decisions |
+| Sessions | `site`, `solver`, `robots`, `decision` | The site's door, robots.txt policy, checks on automated decisions |
 | Snapshots | `snapshot` (`snapshot.js`) | The page's interactive elements, indexed for an agent to drive |
 
 ## Rules the code follows
