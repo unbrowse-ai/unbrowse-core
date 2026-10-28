@@ -184,6 +184,42 @@ mod tests {
         assert_eq!(walk_page(&dir, "w").map(|(_, _, body)| body).as_deref(), Some("<html>the page</html>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A walk the site refused is tried again in another browser, whose page is a new frame. That page is still the
+    /// walk's, so the door closes on it and what the site answered after it is the site's data, not the door's; a
+    /// frame inside the second browser is still a frame, and so is the browser's own new-tab page, which can load before
+    /// the walk's.
+    #[test]
+    fn a_retried_walk_has_a_main_frame_per_browser() {
+        let dir = std::env::temp_dir().join(format!("core-retry-frames-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let req = |id: &str, url: &str, ty: &str, frame: &str| {
+            serde_json::json!({"type": "request", "requestId": id, "method": "GET", "url": url, "headers": {}, "resourceType": ty, "frameId": frame})
+        };
+        let resp = |id: &str, url: &str, status: u16, mime: &str, body: &str| {
+            serde_json::json!({"type": "response", "requestId": id, "url": url, "status": status, "mimeType": mime, "headers": {}, "body": body})
+        };
+        let walk = [
+            serde_json::json!({"type": "mint", "url": "https://shop.example/search?q=desk"}),
+            req("1", "https://shop.example/search?q=desk", "Document", "FIRST"),
+            resp("1", "https://shop.example/search?q=desk", 403, "text/html", "<html>denied</html>"),
+            serde_json::json!({"type": "mint", "url": "https://shop.example/search?q=desk"}),
+            req("0", "chrome-untrusted://new-tab-page/one-google-bar", "Document", "NEWTAB"),
+            req("2", "https://shop.example/search?q=desk", "Document", "SECOND"),
+            resp("2", "https://shop.example/search?q=desk", 200, "text/html", "<html>results</html>"),
+            req("3", "https://shop.example/api/search", "XHR", "SECOND"),
+            resp("3", "https://shop.example/api/search", 200, "application/json", "{\"items\":[]}"),
+            req("4", "https://widget.test/frame", "Document", "CHILD"),
+            resp("4", "https://widget.test/frame", 200, "text/html", "<html>a widget</html>"),
+        ];
+        let text: String = walk.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(capture_path(&dir, "w"), text).unwrap();
+        let har = walk_har(&dir, "w");
+        let main: Vec<bool> = har["log"]["entries"].as_array().unwrap().iter().map(|e| e["_mainFrame"].as_bool().unwrap()).collect();
+        assert_eq!(main, [true, true, true, false]);
+        assert_eq!(walk_page(&dir, "w").map(|(status, _, body)| (status, body)), Some((200, "<html>results</html>".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The mint's settings: where to walk and where the walk's log lands.
@@ -938,7 +974,7 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     let mut pending: std::collections::HashMap<String, serde_json::Value> =
         std::collections::HashMap::new();
     let mut entries: Vec<serde_json::Value> = Vec::new();
-    let main = main_frame(&lines);
+    let main = main_frames(&lines);
     for v in lines {
         match v.get("type").and_then(|t| t.as_str()) {
             Some("request") => {
@@ -982,7 +1018,7 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 };
                 entries.push(serde_json::json!({
                     "_resourceType": resource_type,
-                    "_mainFrame": in_main_frame(&req, main.as_deref()),
+                    "_mainFrame": in_main_frame(&req, &main),
                     "request": {
                         "method": req.get("method").cloned().unwrap_or_default(),
                         "url": url,
@@ -1005,20 +1041,40 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     serde_json::json!({ "log": { "entries": entries } })
 }
 
-/// The walk's main frame: the frame of its first document, the navigation the walk made. `None` for logs that
+/// The walk's main frames: the frame of each browser's first document, the navigation the walk made in it. A walk
+/// the site refused is tried again in another browser (see `next_after_refusal`), and each try starts with its own
+/// `mint` line: its page is a new frame, and still the walk's page, not a frame inside it. A browser's own pages
+/// (`chrome-untrusted://new-tab-page/…`, loading as it opens) are never the walk's navigation. Empty for logs that
 /// predate frames.
-fn main_frame(lines: &[serde_json::Value]) -> Option<String> {
-    lines
-        .iter()
-        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("request"))
-        .find(|v| v.get("resourceType").and_then(|t| t.as_str()) == Some("Document"))
-        .and_then(|v| v.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty()).map(String::from))
+fn main_frames(lines: &[serde_json::Value]) -> Vec<String> {
+    let mut frames = Vec::new();
+    let mut opened = true;
+    for v in lines {
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("mint") => opened = true,
+            Some("request")
+                if opened
+                    && v.get("resourceType").and_then(|t| t.as_str()) == Some("Document")
+                    && v.get("url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")) =>
+            {
+                if let Some(f) = v.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {
+                    frames.push(f.to_string());
+                }
+                opened = false;
+            }
+            _ => {}
+        }
+    }
+    frames
 }
 
-/// Whether a request was made by the main frame; `None` when the log does not say.
-fn in_main_frame(request: &serde_json::Value, main: Option<&str>) -> Option<bool> {
+/// Whether a request was made by a main frame; `None` when the log does not say.
+fn in_main_frame(request: &serde_json::Value, main: &[String]) -> Option<bool> {
     let frame = request.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty())?;
-    Some(frame == main?)
+    if main.is_empty() {
+        return None;
+    }
+    Some(main.iter().any(|m| m == frame))
 }
 
 /// What the walk recorded for a URL: status, mime and body. The browser
@@ -1068,7 +1124,7 @@ pub fn walk_response(
 /// consent banner) load their own documents and are never the page.
 pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, String)> {
     let lines = read_capture(&capture_path(capture_dir, session));
-    let main = main_frame(&lines);
+    let main = main_frames(&lines);
     let requests: std::collections::HashMap<&str, &serde_json::Value> = lines
         .iter()
         .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("request"))
@@ -1085,7 +1141,7 @@ pub fn walk_page(capture_dir: &Path, session: &str) -> Option<(u16, String, Stri
             continue;
         }
         let request = v.get("requestId").and_then(|r| r.as_str()).and_then(|id| requests.get(id));
-        if request.is_some_and(|r| in_main_frame(r, main.as_deref()) == Some(false)) {
+        if request.is_some_and(|r| in_main_frame(r, &main) == Some(false)) {
             continue;
         }
         let mime = v.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
