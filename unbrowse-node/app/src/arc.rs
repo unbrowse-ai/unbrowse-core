@@ -1,0 +1,93 @@
+//! The networks the node runs on, and the addresses on each that it uses but doesn't deploy. Nothing outside this
+//! table names a chain ID or an address the node didn't deploy itself.
+//!
+//! Every value here was read from the chain it names on 28 October 2026: the chain ID from its RPC, USDC's decimals
+//! and name, and the ERC-8004 registries' code and `name()` ("AgentIdentity"). `the_table_matches_the_live_chains`
+//! reads them again.
+
+use alloy::primitives::{address, Address};
+
+pub struct Network {
+    pub name: &'static str,
+    pub chain_id: u64,
+    pub rpc: &'static str,
+    /// USDC's ERC-20 interface to Arc's native gas token: 6 decimals, EIP-3009 authorisations.
+    pub usdc: Address,
+    /// The ERC-8004 IdentityRegistry: one identity per wallet, its metadata, its agent wallet.
+    pub identity: Address,
+    /// The ERC-8004 ReputationRegistry.
+    pub reputation: Address,
+}
+
+pub const ARC_MAINNET: Network = Network {
+    name: "arc-mainnet",
+    chain_id: 5042,
+    rpc: "https://rpc.mainnet.arc.io",
+    usdc: address!("3600000000000000000000000000000000000000"),
+    identity: address!("8004A169FB4a3325136EB29fA0ceB6D2e539a432"),
+    reputation: address!("8004BAa17C55a88189AE136b182e5fdA19dE9b63"),
+};
+
+pub const ARC_TESTNET: Network = Network {
+    name: "arc-testnet",
+    chain_id: 5042002,
+    rpc: "https://rpc.testnet.arc.io",
+    usdc: address!("3600000000000000000000000000000000000000"),
+    identity: address!("8004A818BFB912233c491871b3d84c89A494BD9e"),
+    reputation: address!("8004B663056A597Dffe9eCcC1965A193B7388713"),
+};
+
+/// The chain ID of a devnet that forks nothing: Anvil's own, on which no Arc contract exists.
+pub const LOCAL_CHAIN_ID: u64 = 31337;
+
+/// Arc's base fee never falls below 20 Gwei. A devnet that forks nothing starts at the same base fee, so its fees
+/// behave as Arc's do.
+pub const BASE_FEE_FLOOR: u128 = 20_000_000_000;
+
+/// The Arc network with this chain ID, if it is one.
+pub fn by_chain_id(id: u64) -> Option<&'static Network> {
+    [&ARC_MAINNET, &ARC_TESTNET].into_iter().find(|n| n.chain_id == id)
+}
+
+/// The Arc network with this name, if it is one.
+pub fn by_name(name: &str) -> Option<&'static Network> {
+    [&ARC_MAINNET, &ARC_TESTNET].into_iter().find(|n| n.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::providers::{Provider, ProviderBuilder};
+    use alloy::sol;
+
+    sol! {
+        #[sol(rpc)]
+        interface Named {
+            function name() external view returns (string);
+            function decimals() external view returns (uint8);
+        }
+    }
+
+    #[test]
+    fn a_network_is_found_by_its_id_and_its_name() {
+        assert_eq!(by_chain_id(5042002).map(|n| n.name), Some("arc-testnet"));
+        assert_eq!(by_name("arc-mainnet").map(|n| n.chain_id), Some(5042));
+        assert!(by_chain_id(LOCAL_CHAIN_ID).is_none(), "a plain devnet is no Arc network");
+    }
+
+    /// Reads every value in the table from the chain it names. Needs the network:
+    /// `cargo test -p unbrowse-node-app arc -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn the_table_matches_the_live_chains() {
+        for n in [&ARC_MAINNET, &ARC_TESTNET] {
+            let p = ProviderBuilder::new().connect_http(n.rpc.parse().unwrap());
+            assert_eq!(p.get_chain_id().await.unwrap(), n.chain_id, "{}", n.name);
+            let usdc = Named::new(n.usdc, &p);
+            assert_eq!(usdc.decimals().call().await.unwrap(), 6, "{} USDC", n.name);
+            assert_eq!(usdc.name().call().await.unwrap(), "USDC", "{} USDC", n.name);
+            assert_eq!(Named::new(n.identity, &p).name().call().await.unwrap(), "AgentIdentity", "{} identity", n.name);
+            assert!(!p.get_code_at(n.reputation).await.unwrap().is_empty(), "{} reputation", n.name);
+        }
+    }
+}
