@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agents::{self, Agent, Pending};
-use crate::{chain, learn, network, run, store, vault, Node};
+use crate::{chain, learn, network, rank, run, store, vault, Node};
 
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
@@ -86,30 +86,63 @@ impl Events {
 
 // ---- the three verbs ----
 
+/// How long a search waits on other nodes when this node has routes of its own to answer with, and when it has none.
+const NETWORK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const NETWORK_WAIT_ALONE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The routes for an agent's words: this node's and other nodes', ranked as one list. No words lists this node's own.
 async fn do_search(node: &Node, query: &str) -> Value {
-    let local: Vec<Value> = learn::search(query).iter().map(route_json).collect();
-    if !local.is_empty() || query.trim().is_empty() {
-        return json!({ "routes": local });
+    let local = learn::search(query);
+    if query.trim().is_empty() || !node.unlocked() {
+        return json!({ "routes": local.iter().map(route_json).collect::<Vec<_>>() });
     }
-    // No local results and a non-empty query: try the network.
-    if !node.unlocked() {
-        return json!({ "routes": local });
-    }
+    let wait = if local.is_empty() { NETWORK_WAIT_ALONE } else { NETWORK_WAIT };
+    with_network(query, local, ask_network(node, query), wait).await
+}
+
+/// Other nodes' routes for an agent's words, and, when the peer network answered, whether enough owners did to catch
+/// one leaving routes out.
+async fn ask_network(node: &Node, query: &str) -> (Vec<network::NetworkRoute>, Option<bool>) {
     // A query that names a site goes to that site's providers in the peer network.
     if let Some((remote, checked)) = crate::peers::find(node, query).await {
         if !remote.is_empty() {
-            let all: Vec<Value> = remote.iter().map(network_route_json).collect();
-            return json!({ "routes": all, "checked": checked });
+            return (remote, Some(checked));
         }
     }
     // Otherwise every listed entry, matched on its words: the work an index node does for a query naming no site.
-    match network::search_network(&node.chain, node.keys.as_ref(), query).await {
-        Ok(remote) if !remote.is_empty() => {
-            let all: Vec<Value> = remote.iter().map(network_route_json).collect();
-            json!({ "routes": all })
-        }
-        _ => json!({ "routes": local }),
+    (network::search_network(&node.chain, node.keys.as_ref(), query).await.unwrap_or_default(), None)
+}
+
+/// This node's routes and whatever the network answers within `wait`, ranked together. A network slower than that is
+/// left out, so a slow one never holds up a route this node already has.
+async fn with_network(query: &str, local: Vec<store::Route>, network: impl std::future::Future<Output = (Vec<network::NetworkRoute>, Option<bool>)>, wait: std::time::Duration) -> Value {
+    let (remote, checked) = tokio::time::timeout(wait, network).await.unwrap_or_default();
+    let mut out = json!({ "routes": merged(query, local, remote) });
+    if let Some(checked) = checked {
+        out["checked"] = json!(checked);
     }
+    out
+}
+
+/// This node's routes and other nodes' for one query as one list, scored together: a route of this node's goes ahead
+/// of a network route that scores no better than it, and behind one that scores better.
+fn merged(query: &str, local: Vec<store::Route>, remote: Vec<network::NetworkRoute>) -> Vec<Value> {
+    enum Found {
+        Local(store::Route),
+        Remote(network::NetworkRoute),
+    }
+    let all = local.into_iter().map(Found::Local).chain(remote.into_iter().map(Found::Remote)).collect();
+    let doc = |f: &Found| match f {
+        Found::Local(r) => learn::doc_of(r),
+        Found::Remote(r) => network::doc_of(r),
+    };
+    rank::ranked(query, all, doc)
+        .iter()
+        .map(|f| match f {
+            Found::Local(r) => route_json(r),
+            Found::Remote(r) => network_route_json(r),
+        })
+        .collect()
 }
 
 fn network_route_json(r: &network::NetworkRoute) -> Value {
@@ -650,7 +683,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "unbrowse_search",
-            "description": "Find routes this node already knows, or discover routes on the network from other nodes (marked remote: true, cost UNB to call). Search by what you want to do and name the site (example.com): other nodes' routes are found by site, and checked: true means more than one owner answered. Empty query lists all local routes.",
+            "description": "Find routes by what you want to do: this node's own and other nodes' on the network (marked remote: true, cost UNB to call), ranked together, best match first. Name the site (example.com) to reach other nodes' routes for it; checked: true means more than one owner answered. Empty query lists all local routes.",
             "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
         },
         {
@@ -900,6 +933,55 @@ mod tests {
         // A url keeps it to that site.
         assert_eq!(ids("search hn stories", "https://hn.algolia.com/?q=rust"), ["a"]);
         assert!(ids("search hn stories", "https://news.example/").is_empty());
+    }
+
+    fn listed(id: &str, domain: &str, description: &str) -> network::NetworkRoute {
+        network::NetworkRoute { entry_id: id.into(), domain: domain.into(), description: description.into(), contributor: "0xc".into(), fee: 1.0 }
+    }
+
+    fn found(v: &Value) -> Vec<(String, bool)> {
+        v["routes"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap().to_string(), r["remote"] == true)).collect()
+    }
+
+    #[test]
+    fn a_weak_local_match_never_hides_a_strong_network_route() {
+        let local = vec![route("news", "news.example", "search news stories", &["q"])];
+        let remote = vec![listed("0xf", "flights.example", "search flights by date"), listed("0xh", "hotels.example", "list hotels")];
+        let got = merged("search flights", local.clone(), remote);
+        let ids: Vec<_> = got.iter().map(|r| (r["id"].as_str().unwrap(), r["remote"] == true)).collect();
+        // The network route holding the rarer word comes first, this node's own still answers after it, and one holding
+        // none of the words is left out.
+        assert_eq!(ids, [("0xf", true), ("news", false)]);
+        // A network route that scores no better than this node's own goes behind it.
+        let got = merged("news stories", local, vec![listed("0xn", "news.example", "search news stories")]);
+        assert_eq!(got.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["news", "0xn"]);
+    }
+
+    #[test]
+    fn a_route_is_found_by_the_fields_its_answer_holds() {
+        let mut r = route("hn", "hn.algolia.com", "search HN stories", &["q"]);
+        r.graph.steps.push(
+            serde_json::from_value(json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://hn.algolia.com/api/v1/search?query={q}",
+                "fields": [], "needs_browser": false, "response_shape": { "hits": [{ "title": "string", "points": "number" }] } }))
+            .unwrap(),
+        );
+        let ids = |q: &str| merged(q, vec![r.clone(), route("other", "news.example", "list news", &[])], vec![]).iter().map(|v| v["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids("story points"), ["hn"]);
+        assert!(ids("comments").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slow_network_leaves_the_local_routes() {
+        let local = vec![route("news", "news.example", "search news stories", &["q"])];
+        let never = std::future::pending::<(Vec<network::NetworkRoute>, Option<bool>)>();
+        let got = with_network("search stories", local.clone(), never, std::time::Duration::from_millis(20)).await;
+        assert_eq!(found(&got), [("news".to_string(), false)]);
+        assert!(got.get("checked").is_none());
+        // One that answers in time is ranked in, and says whether it was checked.
+        let answered = async { (vec![listed("0xs", "stories.example", "search stories")], Some(true)) };
+        let got = with_network("search stories", local, answered, std::time::Duration::from_secs(1)).await;
+        assert_eq!(found(&got), [("0xs".to_string(), true), ("news".to_string(), false)]);
+        assert_eq!(got["checked"], true);
     }
 
     #[test]
