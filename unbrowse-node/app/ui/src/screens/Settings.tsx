@@ -39,6 +39,7 @@ export function Settings() {
         <Section title="This node" description={`${node.info.name}, version ${node.info.version}. Pausing stops agents' calls through the local API until you resume.`}>
           <ToggleRow label="Paused" hint="Agents get a clear refusal while paused" checked={s.paused} onChange={(v) => save({ paused: v })} />
           <ToggleRow label="Map while browsing" hint="Walks the node's browser makes can be kept as routes" checked={s.map_while_browsing} onChange={(v) => save({ map_while_browsing: v })} />
+          <ToggleRow label="Reach private networks" hint="Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused." checked={s.private_network ?? false} onChange={(v) => save({ private_network: v })} />
           <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="Takes effect the next time the app starts." />
         </Section>
 

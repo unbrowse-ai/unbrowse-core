@@ -6717,9 +6717,14 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .get("value")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'value' parameter")?;
+    // The site the field's own frame must be on, for a value that belongs to one site (a login from a vault).
+    let on_site = cmd.get("site").and_then(|v| v.as_str());
 
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
+            if on_site.is_some() {
+                return Err("this backend can't tell which frame a field is in, so it fills no site-bound value".into());
+            }
             wb.fill(selector, value).await?;
             return Ok(json!({ "filled": selector }));
         }
@@ -6735,6 +6740,7 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         selector,
         value,
         &state.iframe_sessions,
+        on_site,
     )
     .await?;
     Ok(json!({ "filled": selector }))
@@ -10396,6 +10402,7 @@ async fn execute_subaction(
                 selector,
                 value,
                 &state.iframe_sessions,
+                None,
             )
             .await?;
             Ok(json!({ "filled": selector }))

@@ -7,6 +7,10 @@
 //! site; the walk record says the reference, never the password. A route learned from that typing keeps the
 //! reference as its secret input, so every later call signs in again from the vault. `vault:new:<site>:<account>`
 //! makes a login on the spot with a derived password, for signing up.
+//!
+//! A login can keep the key for its site's one-time codes too (two-step sign-in). `vault:code:<site>:<account>` names
+//! the code: the node makes it from the key when it types it, so an agent gets past both steps holding neither the
+//! key nor a code. A code an agent could read is one it could be talked into handing over.
 
 use serde::{Deserialize, Serialize};
 use unbrowse_core::{KeyStore, RootKey};
@@ -22,6 +26,9 @@ pub struct Login {
     #[serde(default)]
     pub counter: u32,
     pub created: u64,
+    /// Whether the Keychain holds a one-time code key for this login.
+    #[serde(default)]
+    pub code: bool,
 }
 
 fn path() -> std::path::PathBuf {
@@ -38,6 +45,11 @@ fn service(dev: bool) -> &'static str {
 
 fn entry(dev: bool, site: &str, account: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(service(dev), &format!("{site}|{account}")).map_err(|e| e.to_string())
+}
+
+/// Where a login's one-time code key is kept: a Keychain item of its own, apart from the password.
+fn code_entry(dev: bool, site: &str, account: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(&format!("{}.code", service(dev)), &format!("{site}|{account}")).map_err(|e| e.to_string())
 }
 
 fn clean_site(site: &str) -> Result<String, String> {
@@ -66,7 +78,7 @@ pub fn add(dev: bool, site: &str, account: &str, kind: &str, password: Option<&s
         "derived" => {}
         _ => return Err("a login is derived or stored".into()),
     }
-    let login = Login { site: site.clone(), account, kind: kind.to_string(), counter: 0, created: store::now() };
+    let login = Login { site: site.clone(), account, kind: kind.to_string(), counter: 0, created: store::now(), code: false };
     all.push(login.clone());
     store::write_json(&path(), &all)?;
     store::log_activity(&Activity {
@@ -92,7 +104,33 @@ pub fn remove(dev: bool, site: &str, account: &str) -> Result<(), String> {
         return Err("no such login".into());
     }
     let _ = entry(dev, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
+    let _ = code_entry(dev, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
     store::write_json(&path(), &all)
+}
+
+/// Keeps the one-time code key for a login: the `otpauth://` address or the secret the site showed when two-step
+/// sign-in was turned on. Read before it is kept, so a key that makes no codes is refused here, not at sign-in.
+pub fn set_code(dev: bool, site: &str, account: &str, key: &str, who: &str) -> Result<Login, String> {
+    unbrowse_core::CodeKey::parse(key).ok_or("that isn't a one-time code key: paste the otpauth:// address or the secret the site showed")?;
+    let mut all = list();
+    let l = all.iter_mut().find(|l| l.site == site && l.account == account).ok_or("no such login")?;
+    code_entry(dev, site, account)?.set_password(key.trim()).map_err(|e| e.to_string())?;
+    l.code = true;
+    let out = l.clone();
+    store::write_json(&path(), &all)?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.into(),
+        site: site.to_string(),
+        what: "Kept a one-time code key".into(),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(out)
 }
 
 /// The password, for the owner who asked to see it. Never sent to an agent.
@@ -118,29 +156,36 @@ pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
     Ok(out)
 }
 
-/// A login as agents name it: `vault:<site>:<account>`, or `vault:new:<site>:<account>` for one the node makes.
+/// A login as agents name it: `vault:<site>:<account>`, `vault:new:<site>:<account>` for one the node makes, or
+/// `vault:code:<site>:<account>` for its one-time code.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ref {
     pub site: String,
     pub account: String,
     pub new: bool,
+    /// The login's one-time code, not its password.
+    pub code: bool,
 }
 
 impl Ref {
     pub fn parse(s: &str) -> Option<Ref> {
         let rest = s.trim().strip_prefix("vault:")?;
-        let (new, rest) = match rest.strip_prefix("new:") {
-            Some(r) => (true, r),
-            None => (false, rest),
+        let (new, code, rest) = match (rest.strip_prefix("new:"), rest.strip_prefix("code:")) {
+            (Some(r), _) => (true, false, r),
+            (_, Some(r)) => (false, true, r),
+            _ => (false, false, rest),
         };
         let (site, account) = rest.split_once(':')?;
         let site = clean_site(site).ok()?;
         let account = account.trim();
-        (!account.is_empty()).then(|| Ref { site, account: account.to_string(), new })
+        (!account.is_empty()).then(|| Ref { site, account: account.to_string(), new, code })
     }
 
     /// The reference as the walk record and a route keep it.
     pub fn name(&self) -> String {
+        if self.code {
+            return format!("vault:code:{}:{}", self.site, self.account);
+        }
         format!("vault:{}:{}", self.site, self.account)
     }
 
@@ -151,9 +196,17 @@ impl Ref {
     }
 }
 
-/// The password `r` names, for the node to type or send itself. A `vault:new:` login that isn't in the vault yet
-/// gets its derived password here, and is kept by [`keep_new`] once that password went in.
-pub fn password_for(dev: bool, keys: &dyn KeyStore, r: &Ref) -> Result<String, String> {
+/// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
+/// A `vault:new:` login that isn't in the vault yet gets its derived password here, and is kept by [`keep_new`] once
+/// that password went in.
+pub fn secret_for(dev: bool, keys: &dyn KeyStore, r: &Ref) -> Result<String, String> {
+    if r.code {
+        let l = list().into_iter().find(|l| l.site == r.site && l.account == r.account && l.code);
+        l.ok_or(format!("{} has no one-time code key in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()))?;
+        let key = code_entry(dev, &r.site, &r.account)?.get_password().map_err(|e| e.to_string())?;
+        let key = unbrowse_core::CodeKey::parse(&key).ok_or("the kept one-time code key no longer reads")?;
+        return Ok(key.now().to_string());
+    }
     if list().iter().any(|l| l.site == r.site && l.account == r.account) {
         return reveal(dev, keys, &r.site, &r.account);
     }
@@ -204,7 +257,7 @@ pub fn fill_inputs(
         if !bound && !r.fits(&route.site) {
             return Err(format!("{} is the login for {}, and this route calls {}: a login goes only to its own site", r.name(), r.site, route.site));
         }
-        out.insert(i.name.clone(), password_for(dev, keys, &r)?);
+        out.insert(i.name.clone(), secret_for(dev, keys, &r)?);
     }
     Ok(out)
 }
@@ -215,12 +268,16 @@ pub struct Exported {
     pub site: String,
     pub account: String,
     pub password: String,
+    /// The one-time code key the exporter kept with the login, if it kept one.
+    pub code: Option<String>,
 }
 
 /// What an import did. Rows it left out are counted by why, never listed: a row is a password.
 #[derive(Debug, Default, Serialize)]
 pub struct Imported {
     pub added: usize,
+    /// Of those, the logins that came with a one-time code key.
+    pub codes: usize,
     /// Already in the vault, or in the file twice: the vault's own is kept.
     pub known: usize,
     pub skipped: Vec<Skipped>,
@@ -253,6 +310,8 @@ pub fn read_export(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), 
     let password = column(&["password", "loginpassword", "pass", "passwd"], &["password"], &[]);
     let url = column(&["url", "loginuri", "uri", "website", "websiteurl", "site", "origin", "address"], &["url", "uri", "website"], &[password]);
     let account = column(&["username", "loginusername", "user", "login", "loginname", "email", "emailaddress", "account"], &["username", "user", "email", "login"], &[password, url]);
+    // The one-time code key, where an exporter keeps one: `totp`, `login_totp`, `OTPAuth`, `otpSecret`.
+    let code = column(&["totp", "logintotp", "otpauth", "otpsecret", "otp"], &["totp", "otp"], &[password, url, account]);
     let (Some(url), Some(account), Some(password)) = (url, account, password) else {
         return Err("this isn't a password export: it needs columns for the site's address, the username and the password".into());
     };
@@ -276,7 +335,8 @@ pub fn read_export(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), 
             skip("no password");
             continue;
         }
-        out.push(Exported { site, account: cell(account).to_string(), password: pw.to_string() });
+        let code = code.map(cell).filter(|c| !c.is_empty()).map(String::from);
+        out.push(Exported { site, account: cell(account).to_string(), password: pw.to_string(), code });
     }
     Ok((out, skipped))
 }
@@ -335,7 +395,11 @@ pub fn import(dev: bool, text: &str, who: &str) -> Result<Imported, String> {
             }
             continue;
         }
-        all.push(Login { site: l.site, account: l.account, kind: "stored".into(), counter: 0, created: store::now() });
+        // A code key that makes no codes (a counter-based or vendor one) leaves the login, without it.
+        let code = l.code.as_deref().filter(|c| unbrowse_core::CodeKey::parse(c).is_some());
+        let code = code.is_some_and(|c| code_entry(dev, &l.site, &l.account).and_then(|e| e.set_password(c).map_err(|e| e.to_string())).is_ok());
+        done.codes += code as usize;
+        all.push(Login { site: l.site, account: l.account, kind: "stored".into(), counter: 0, created: store::now(), code });
         done.added += 1;
     }
     done.skipped = skipped.into_iter().map(|(why, count)| Skipped { why, count }).collect();
@@ -374,7 +438,7 @@ mod tests {
         ];
         for text in exports {
             let (logins, skipped) = read_export(text).unwrap();
-            assert_eq!(logins, [Exported { site: "github.com".into(), account: "me".into(), password: "pw1".into() }], "{text}");
+            assert_eq!(logins, [Exported { site: "github.com".into(), account: "me".into(), password: "pw1".into(), code: None }], "{text}");
             assert!(skipped.is_empty(), "{text}");
         }
     }
@@ -384,14 +448,40 @@ mod tests {
     fn an_export_keeps_passwords_whole_and_counts_what_it_leaves() {
         let text = "url,username,password\nhttps://a.example,me,\"p,w \"\"x\"\" \"\nandroid://app,me,pw\nhttps://b.example,,pw\nhttps://c.example,me,\n\n";
         let (logins, skipped) = read_export(text).unwrap();
-        assert_eq!(logins, [Exported { site: "a.example".into(), account: "me".into(), password: "p,w \"x\" ".into() }]);
+        assert_eq!(logins, [Exported { site: "a.example".into(), account: "me".into(), password: "p,w \"x\" ".into(), code: None }]);
         assert_eq!(skipped.iter().map(|(_, n)| n).sum::<usize>(), 3);
         assert!(read_export("title,notes\nx,y\n").is_err(), "not a password export");
     }
 
+    /// The code key comes along whichever column an exporter keeps it in, as the address or the bare secret.
+    #[test]
+    fn an_export_keeps_the_code_key_beside_the_login() {
+        let exports = [
+            ("Title,URL,Username,Password,Notes,OTPAuth\nGitHub,https://github.com/,me,pw1,,otpauth://totp/GitHub:me?secret=GEZDGNBV\n", "otpauth://totp/GitHub:me?secret=GEZDGNBV"),
+            ("folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,GitHub,,,0,https://github.com/,me,pw1,GEZDGNBV\n", "GEZDGNBV"),
+            ("username,username2,username3,title,password,note,url,category,otpSecret\nme,,,GitHub,pw1,,https://www.github.com,,GEZDGNBV\n", "GEZDGNBV"),
+        ];
+        for (text, key) in exports {
+            let (logins, _) = read_export(text).unwrap();
+            assert_eq!(logins[0].code.as_deref(), Some(key), "{text}");
+            assert_eq!(logins[0].password, "pw1", "{text}");
+        }
+    }
+
+    /// A vault index written before code keys existed still reads, each login without one.
+    #[test]
+    fn an_older_vault_index_reads() {
+        let old = r#"[{"site":"github.com","account":"me","kind":"stored","counter":0,"created":1}]"#;
+        let logins: Vec<Login> = serde_json::from_str(old).unwrap();
+        assert!(!logins[0].code);
+    }
+
     #[test]
     fn a_reference_names_a_site_and_an_account() {
-        assert_eq!(Ref::parse("vault:GitHub.com:me@x.com"), Some(Ref { site: "github.com".into(), account: "me@x.com".into(), new: false }));
+        assert_eq!(Ref::parse("vault:GitHub.com:me@x.com"), Some(Ref { site: "github.com".into(), account: "me@x.com".into(), new: false, code: false }));
+        let code = Ref::parse("vault:code:github.com:me").unwrap();
+        assert!(code.code && !code.new);
+        assert_eq!(code.name(), "vault:code:github.com:me");
         assert_eq!(Ref::parse("vault:new:shop.example:me").map(|r| (r.new, r.name())), Some((true, "vault:shop.example:me".into())));
         assert_eq!(Ref::parse("vault:github.com:"), None);
         assert_eq!(Ref::parse("vault:localhost:me"), None, "a site has a dot");

@@ -9,7 +9,8 @@ import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/componen
 import { Progress } from "@/components/quartz/ui/progress";
 import { Stat, StatDescription, StatGroup, StatLabel, StatUnit, StatValue } from "@/components/quartz/ui/stat";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { Agent, AgentSpend, Wallet as WalletData } from "../core";
+import type { Agent, AgentSpend, Restored, Wallet as WalletData } from "../core";
+import { call } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
@@ -33,6 +34,7 @@ export function Wallet() {
       <>
         <Header />
         <p className="type-body text-text-2">{node.chain.data?.error ? `The local chain didn't start: ${node.chain.data.error}` : "Starting the local chain…"}</p>
+        <RecoveryPhrase onRestored={() => w.reload()} />
       </>
     );
   }
@@ -218,6 +220,7 @@ export function Wallet() {
           </PanelBody>
         </Panel>
       </div>
+      <RecoveryPhrase onRestored={() => w.reload()} />
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
 
       {move && <MoveDialog move={move} wallet={d} onClose={() => setMove(null)} />}
@@ -330,6 +333,100 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
       <Field label="Expires after" suffix="days" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
       <Field label="Ask me for payments above" suffix="USD" inputMode="decimal" value={ask} onChange={(e) => setAsk(e.target.value)} hint="Bigger payments wait up to five minutes for you in this window; no answer declines them." />
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+    </Dialog>
+  );
+}
+
+/**
+ * The root key as 24 words. The words live in this component's state only while shown: hiding them or leaving the
+ * screen drops them, and nothing caches them.
+ */
+function RecoveryPhrase({ onRestored }: { onRestored: () => void }) {
+  const [words, setWords] = useState<string[] | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function show() {
+    if (words) return setWords(null);
+    setBusy(true);
+    setError(null);
+    try {
+      setWords((await call<string>("wallet_phrase")).split(" "));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Panel>
+      <PanelHeader>
+        <PanelTitle>Recovery phrase</PanelTitle>
+      </PanelHeader>
+      <PanelBody className="gap-3 p-4">
+        <p className="type-body text-text-2">
+          These 24 words are this node's root key. Your wallet, every agent key and every derived password are made from it, and your Keychain holds the only copy. Write them down and keep them off this machine: anyone with them has all of it. They bring back this node's key; another wallet reading them shows a different address.
+        </p>
+        {words && (
+          <ol className="grid grid-cols-2 gap-x-4 gap-y-1 rounded-lg bg-well p-3 sm:grid-cols-4">
+            {words.map((w, i) => (
+              <li key={i} className="type-code-sm text-text-1 select-all"><span className="text-text-3">{i + 1}.</span> {w}</li>
+            ))}
+          </ol>
+        )}
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="secondary" pending={busy} onClick={show}>{words ? "Hide recovery phrase" : "Show recovery phrase"}</Button>
+          <Button size="sm" variant="ghost" onClick={() => { setWords(null); setRestoring(true); }}>Restore from phrase</Button>
+        </div>
+        {error && <p className="type-body text-fail-text">{error}</p>}
+      </PanelBody>
+      {restoring && <RestoreDialog onClose={(done) => { setRestoring(false); if (done) onRestored(); }} />}
+    </Panel>
+  );
+}
+
+function RestoreDialog({ onClose }: { onClose: (restored: boolean) => void }) {
+  const [words, setWords] = useState("");
+  const [done, setDone] = useState<Restored | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const n = words.trim() ? words.trim().split(/\s+/).length : 0;
+  async function restore() {
+    setBusy(true);
+    setError(null);
+    try {
+      setDone(await call<Restored>("wallet_restore", { words }));
+      setWords("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose(done != null)}
+      title="Restore from a recovery phrase"
+      description="Restoring replaces this node's key. The current key is kept in your Keychain, not deleted."
+      footer={
+        done ? (
+          <Button onClick={() => onClose(true)}>Done</Button>
+        ) : (
+          <>
+            <Button variant="secondary" onClick={() => onClose(false)}>Cancel</Button>
+            <Button pending={busy} onClick={restore} disabled={n !== 24}>Restore this key</Button>
+          </>
+        )
+      }
+    >
+      {!done && <Field label="Your 24 words" autoComplete="off" spellCheck={false} value={words} onChange={(e) => setWords(e.target.value)} hint={`${n} of 24 words`} />}
+      {done && (
+        <p className="type-body text-text-1">
+          {done.previous ? `Restored ${done.address}. The key for ${done.previous} is kept in your Keychain.` : `That's this node's key already: ${done.address}.`}
+        </p>
+      )}
+      {error && <p className="type-body text-fail-text">{error}</p>}
     </Dialog>
   );
 }

@@ -14,6 +14,8 @@ percent-encoding = "2"
 psl = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
@@ -25,6 +27,8 @@ wreq-util = "3.0.0-rc.14"
 scraper = "0.20"
 
 [dev-dependencies]
+webpki-roots = "1.0.11"
+webpki-root-certs = "1.0.11"
 axum = "0.8"
 rand = "0.9"
 

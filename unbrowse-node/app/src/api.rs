@@ -633,7 +633,14 @@ async fn call(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: He
 
 async fn logins(State(node): State<Arc<Node>>, headers: HeaderMap) -> Reply {
     reply(agent(&node, &headers).map(|_| {
-        json!({ "logins": vault::list().into_iter().map(|l| json!({ "ref": format!("vault:{}:{}", l.site, l.account), "site": l.site })).collect::<Vec<_>>() })
+        // References only: a login's password and its one-time code are typed by the node, never told.
+        json!({ "logins": vault::list().into_iter().map(|l| {
+            let mut v = json!({ "ref": format!("vault:{}:{}", l.site, l.account), "site": l.site });
+            if l.code {
+                v["code"] = json!(format!("vault:code:{}:{}", l.site, l.account));
+            }
+            v
+        }).collect::<Vec<_>>() })
     }))
 }
 
