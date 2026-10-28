@@ -7,7 +7,8 @@
 //!   unb call <route id> [name=value ...] [--pays-usd 12.50]
 //!   unb browse <command...> [--site <site>] [--goal <words>]
 //!                                           the node's browser by hand, for a page that needs it; a vault login
-//!                                           goes in with `unb browse fill @e3 vault:<site>:<account>`
+//!                                           goes in with `unb browse fill @e3 vault:<site>:<account>`, and
+//!                                           its one-time code with `vault:code:<site>:<account>`
 //!   unb logins                              the vault's logins, by reference (never a password)
 //!   unb whoami
 //!   unb connect [agent index]               register this node with Claude Code as agent `index` (default 0)

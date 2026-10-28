@@ -20,6 +20,8 @@ export type Settings = {
   excluded: string[];
   auto_buy: boolean;
   auto_buy_level: number;
+  /** Whether calls may follow a public name to an address inside this network (an intranet). Off by default. */
+  private_network?: boolean;
 };
 
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
@@ -65,10 +67,15 @@ export type AgentSpend = { index: number; spent: number; cap: number };
 /** A payment waiting for the owner's word. */
 export type Pending = { id: string; agent: string; site: string; what: string; amount_usd: number | null; threshold_usd: number; asked_at: number; expires_at: number };
 
-/** A login in the vault. The password stays in the Keychain; `vaultReveal` is the one way to read it. */
-export type VaultLogin = { site: string; account: string; kind: "derived" | "stored"; counter: number; created: number };
+/**
+ * A login in the vault. The password stays in the Keychain; `vaultReveal` is the one way to read it. `code` says the
+ * Keychain also holds its one-time code key, which agents fill as `vault:code:<site>:<account>`.
+ */
+export type VaultLogin = { site: string; account: string; kind: "derived" | "stored"; counter: number; created: number; code?: boolean };
 /** What an import did. Rows it left out are counted by why, never listed. */
-export type VaultImport = { added: number; known: number; skipped: { why: string; count: number }[] };
+export type VaultImport = { added: number; codes?: number; known: number; skipped: { why: string; count: number }[] };
+/** What a restore from the recovery phrase did: `previous` is the key it replaced, kept in the Keychain. */
+export type Restored = { address: string; previous: string | null };
 
 export type Deployment = { unb: string; settlement: string; chain_id: number; block: number };
 export type ChainStatus = { up: boolean; error: string | null; rpc: string; deployment: Deployment | null };

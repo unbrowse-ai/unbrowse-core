@@ -263,6 +263,10 @@ pub struct Settings {
     pub excluded: Vec<String>,
     pub auto_buy: bool,
     pub auto_buy_level: f64,
+    /// Whether the node's calls may follow a public name to an address inside this network (an intranet whose
+    /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
+    #[serde(default)]
+    pub private_network: bool,
 }
 
 impl Default for Settings {
@@ -277,6 +281,7 @@ impl Default for Settings {
             excluded: Vec::new(),
             auto_buy: true,
             auto_buy_level: 10_000.0,
+            private_network: false,
         }
     }
 }
@@ -399,5 +404,20 @@ mod secret_tests {
         assert_eq!(default("user").as_deref(), Some("me"));
         assert_eq!(default("password").as_deref(), Some("vault:example.com:me"));
         assert_eq!(default("code"), None);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::Settings;
+
+    /// A settings file written before a setting existed keeps every value it has, and the new one starts off.
+    #[test]
+    fn an_older_settings_file_keeps_its_values() {
+        let old = r#"{"map_while_browsing":false,"hold_routes":true,"signed_in_calls":true,"paused":true,"api_port":7790,"storage_gb":2.0,"excluded":["a.example"],"auto_buy":false,"auto_buy_level":5.0}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert!(s.paused && s.hold_routes && !s.map_while_browsing);
+        assert_eq!(s.api_port, 7790);
+        assert!(!s.private_network);
     }
 }

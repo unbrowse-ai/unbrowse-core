@@ -191,6 +191,92 @@ test "a new agent key's setup is shown once and wiped on close" {
     try std.testing.expect(!t.containsText("secret-setup"));
 }
 
+test "a login's code key is kept by reference, and the toggle saves private_network" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.vault_list, "[{\"site\":\"github.com\",\"account\":\"me\",\"kind\":\"stored\",\"counter\":0,\"created\":1,\"code\":true},{\"site\":\"shop.example\",\"account\":\"me\",\"kind\":\"derived\",\"counter\":0,\"created\":1}]");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });
+    defer t.deinit();
+    a.go(.vault);
+    t.settle(1);
+    // The node's answer carries `code`; an older one leaves it out.
+    try std.testing.expect(a.store.list(.vault_list)[0].code);
+    try std.testing.expect(!a.store.list(.vault_list)[1].code);
+    try std.testing.expect(t.hasText("Two-step code: kept"));
+    try std.testing.expect(t.hasText("Replace code key"));
+    try t.clickText("Add code key");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Agents fill it as vault:code:shop.example:me."));
+    try t.clickText("otpauth://totp/… or JBSW Y3DP EHPK 3PXP");
+    t.typeText("JBSWY3DPEHPK3PXP");
+    try t.clickText("Keep code key");
+    try std.testing.expectEqualStrings("vault_code {\"site\":\"shop.example\",\"account\":\"me\",\"key\":\"JBSWY3DPEHPK3PXP\"}", a.store.lastLog());
+    snap(&t, "test-code-key");
+
+    // Settings: old answers have no private_network; the toggle patches it in, keeping the rest.
+    try std.testing.expect(!a.store.get(.settings).?.private_network);
+    a.close();
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Reach private networks"));
+}
+
+test "the recovery phrase is shown on ask and wiped on hide; a restore says what it kept" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1400 });
+    defer t.deinit();
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.containsText("These 24 words are this node's root key."));
+    try t.clickText("Show recovery phrase");
+    try std.testing.expectEqualStrings("wallet_phrase {}", a.store.lastLog());
+    const words = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+    a.done(.{ .tag = .wallet_phrase, .label = "phrase", .ok = true, .text = "\"" ++ words ++ "\"", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(t.hasText("title"));
+    try std.testing.expect(t.hasText("24"));
+    snap(&t, "test-phrase");
+    try t.clickText("Hide");
+    t.settle(1);
+    try std.testing.expect(a.phrase == null);
+    try std.testing.expect(!t.hasText("title"));
+    // Leaving the screen wipes a phrase left showing.
+    a.done(.{ .tag = .wallet_phrase, .label = "phrase", .ok = true, .text = "\"" ++ words ++ "\"", .arena = arena.allocator() });
+    a.go(.vault);
+    try std.testing.expect(a.phrase == null);
+    a.go(.wallet);
+    t.settle(1);
+
+    try t.clickText("Restore from phrase");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Restoring replaces this node's key. The current key is kept in your Keychain, not deleted."));
+    try t.clickText("word word word …");
+    t.typeText(words);
+    t.settle(1);
+    try t.clickText("Replace this node's key");
+    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "wallet_restore {\"words\":\"legal winner"));
+    // A wrong phrase: the node's reason stays in the dialog.
+    a.done(.{ .tag = .wallet_restore, .label = "restore", .ok = false, .text = "the words don't check out: one of them is wrong or out of place", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(t.containsText("the words don't check out"));
+    a.done(.{ .tag = .wallet_restore, .label = "restore", .ok = true, .text = "{\"address\":\"0xNEW\",\"previous\":\"0xOLD\"}", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(!a.dialog_open);
+    try std.testing.expect(t.containsText("Restored 0xNEW"));
+    try std.testing.expect(t.containsText("The key for 0xOLD is kept in your Keychain."));
+}
+
 // ---- Live ----
 
 const site_hosts = [_][]const u8{ "crates.io", "crates.io", "static.crates.io", "crates.io", "www.googletagmanager.com", "fonts.gstatic.com", "static.crates.io", "plausible.io" };

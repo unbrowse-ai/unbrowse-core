@@ -182,6 +182,7 @@ fn settings() -> store::Settings {
 
 fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
     store::save_settings(&settings)?;
+    unbrowse_learn::egress::allow_private(settings.private_network);
     Ok(settings)
 }
 
@@ -280,6 +281,91 @@ fn vault_reveal(node: St, site: String, account: String) -> Result<String, Strin
 
 fn vault_rotate(site: String, account: String) -> Result<vault::Login, String> {
     vault::rotate(&site, &account)
+}
+
+// ---- the recovery phrase ----
+
+/// The root key as 24 words, for the owner to write down and keep off this machine. Shown in the window on the
+/// owner's ask; no agent can ask for it, and the shell never prints it.
+fn wallet_phrase(node: St) -> Result<String, String> {
+    let root = unbrowse_core::RootKey::load(node.key()?).map_err(|e| e.to_string())?;
+    let words = unbrowse_core::recovery::phrase(&root);
+    log_key_event("Showed the recovery phrase");
+    Ok(words.to_string())
+}
+
+#[derive(Serialize)]
+struct RestoreView {
+    address: String,
+    /// The address of the key the restore replaced, now kept in the Keychain under its own name.
+    previous: Option<String>,
+}
+
+/// Brings back the root key its 24 words write out. The key it replaces is kept in the Keychain first.
+fn wallet_restore(node: St, words: String) -> Result<RestoreView, String> {
+    let keys = node.key()?;
+    let done = restore_root(keys, &words)?;
+    *node.identity.write().unwrap() = Some(open_identity(keys));
+    Ok(done)
+}
+
+fn restore_root(keys: &dyn KeyStore, words: &str) -> Result<RestoreView, String> {
+    use unbrowse_core::Restored;
+    let aside = |previous: &unbrowse_core::Address| -> Result<Box<dyn KeyStore>, unbrowse_core::RecoveryError> {
+        Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &format!("{KEYCHAIN_ACCOUNT}.replaced.{previous}"))?))
+    };
+    let view = match unbrowse_core::recovery::restore(keys, aside, words).map_err(|e| e.to_string())? {
+        Restored::Same(a) => RestoreView { address: a.to_checksum(), previous: None },
+        Restored::Replaced { address, previous } => RestoreView { address: address.to_checksum(), previous: Some(previous.to_checksum()) },
+    };
+    log_key_event(&match &view.previous {
+        Some(p) => format!("Restored the root key from its recovery phrase; the key for {p} is kept in the Keychain"),
+        None => "Checked the recovery phrase: it is this node's key".into(),
+    });
+    Ok(view)
+}
+
+fn log_key_event(what: &str) {
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: String::new(),
+        what: what.into(),
+        kind: "wallet".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+}
+
+/// `unbrowse-node wallet restore`: the root key from its 24 words, read from stdin, for a machine where no one opens
+/// the window. Run it with the node stopped: a running node keeps the key it started with until it restarts.
+fn wallet_cli(args: &[String]) -> i32 {
+    if args != ["restore"] {
+        eprintln!("usage: unbrowse-node wallet restore    (the 24 words on stdin; the recovery phrase is shown in the window, never here)");
+        return 2;
+    }
+    let mut words = zeroize::Zeroizing::new(String::new());
+    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut words) {
+        eprintln!("couldn't read the words from stdin: {e}");
+        return 1;
+    }
+    match root_store().and_then(|keys| restore_root(keys.as_ref(), &words)) {
+        Ok(RestoreView { address, previous: Some(p) }) => {
+            println!("restored {address}; the key for {p} is kept in the Keychain");
+            0
+        }
+        Ok(RestoreView { address, previous: None }) => {
+            println!("{address}: that is this node's key already");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 // ---- the chain ----
@@ -534,6 +620,7 @@ fn agent_new(args: &[String]) -> i32 {
 ///   unbrowse-node vault add <site> <account> --stored   the password read from stdin, kept in the Keychain
 ///   unbrowse-node vault remove <site> <account>
 ///   unbrowse-node vault rotate <site> <account>         a new derived password; the old one is gone
+///   unbrowse-node vault code <site> <account>           the one-time code key read from stdin (otpauth:// or secret)
 ///   unbrowse-node vault import <export.csv | ->         the logins a browser or a password manager exported
 fn vault_cli(args: &[String]) -> i32 {
     let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
@@ -555,6 +642,13 @@ fn vault_cli(args: &[String]) -> i32 {
         }
         ("remove", 3) => vault::remove(DEV, a(1), a(2)).map(|_| println!("removed {} on {}", a(2), a(1))),
         ("rotate", 3) => vault::rotate(a(1), a(2)).map(|l| println!("rotated vault:{}:{}: the next password is new", l.site, l.account)),
+        ("code", 3) => {
+            let mut key = String::new();
+            match std::io::stdin().read_line(&mut key) {
+                Ok(_) => vault::set_code(DEV, a(1), a(2), &key, "You").map(|l| println!("kept the code key: agents fill vault:code:{}:{}", l.site, l.account)),
+                Err(e) => Err(format!("couldn't read the key from stdin: {e}")),
+            }
+        }
         ("import", 2) => {
             let text = if a(1) == "-" {
                 let mut t = String::new();
@@ -563,7 +657,7 @@ fn vault_cli(args: &[String]) -> i32 {
                 std::fs::read_to_string(a(1)).map_err(|e| format!("couldn't read {}: {e}", a(1)))
             };
             text.and_then(|t| vault::import(DEV, &t, "You")).map(|done| {
-                println!("imported {} logins into the Keychain; {} already in the vault", done.added, done.known);
+                println!("imported {} logins into the Keychain ({} with a one-time code key); {} already in the vault", done.added, done.codes, done.known);
                 for s in &done.skipped {
                     println!("left out {}: {}", s.count, s.why);
                 }
@@ -630,7 +724,10 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "vault_remove" => out(vault_remove(arg(a, "site")?, arg(a, "account")?)?),
         "vault_reveal" => out(vault_reveal(node, arg(a, "site")?, arg(a, "account")?)?),
         "vault_rotate" => out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?),
+        "vault_code" => out(vault::set_code(DEV, &arg::<String>(a, "site")?, &arg::<String>(a, "account")?, &arg::<String>(a, "key")?, "You")?),
         "vault_import" => out(vault::import(DEV, &arg::<String>(a, "csv")?, "You")?),
+        "wallet_phrase" => out(wallet_phrase(node)?),
+        "wallet_restore" => out(wallet_restore(node, arg(a, "words")?)?),
         "chain_status" => out(chain_status(node)),
         "wallet" => out(wallet(node).await?),
         "faucet" => out(faucet(node, arg(a, "amount")?).await?),
@@ -663,6 +760,10 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("vault") {
         std::process::exit(vault_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("wallet") {
+        std::process::exit(wallet_cli(&args[2..]));
+    }
+    unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
         let keys = match root_store() {

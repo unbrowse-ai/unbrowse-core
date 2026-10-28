@@ -114,7 +114,7 @@ impl TypesafeJudge {
                 .unwrap_or_else(|_| "https://gateway.codegraff.com".into()),
             model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "clef".into()),
             api_key: Some(api_key.to_string()),
-            client: reqwest::blocking::Client::new(),
+            client: crate::tls::blocking().build().expect("a client"),
             probability_bar: 0.7,
             confidence_bar: 0.5,
         }
