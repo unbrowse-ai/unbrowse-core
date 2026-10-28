@@ -17,7 +17,6 @@ money; closing it leaves the node working for agents.
 | [`window/`](window) | The native window, in Zig on [nanoui](https://github.com/justrach/nanoui) |
 | [`scripts/`](scripts) | The TLS patch and macOS dev signing |
 | `design/` | Screen mockups |
-| `third-party/` | Licences of code ported in |
 
 ## Build and run
 

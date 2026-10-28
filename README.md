@@ -61,5 +61,5 @@ never in a public issue.
 [Apache-2.0](LICENSE). Copies and forks keep the [NOTICE](NOTICE) file. The licence covers the code, not the name:
 a fork ships under its own name ([TRADEMARKS.md](TRADEMARKS.md)).
 
-Third-party code keeps its own licence: agent-browser (Apache-2.0) in `unbrowse-browser/`; forge-std (MIT or Apache-2.0) and OpenZeppelin (MIT) in
-`unbrowse-settlement/lib/`.
+Third-party code keeps its own licence: agent-browser (Apache-2.0) in `unbrowse-browser/`; forge-std (MIT or
+Apache-2.0) and OpenZeppelin (MIT) in `unbrowse-settlement/lib/`.
