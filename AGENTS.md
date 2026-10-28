@@ -87,6 +87,26 @@ instrument, and each has a cheap verifier:
 the site's own account of what it does, in order, with the values it issued.
 Learn from it; do not reconstruct it.
 
+## The network
+
+No node holds the whole map. A node keeps the routes it holds and uses, and
+finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
+
+- **The key is the site.** Routes are announced and found under
+  `/unbrowse/site/<registrable domain>`. Agents name a page, so a lookup is an
+  exact key; ranking by meaning runs on the node over one site's listings.
+- **Standing is read from the registry, never from the peer.** A peer counts
+  when the registry lists its peer ID under the identity it names and it sits
+  where that identity's node must. One that doesn't count may still ask; it
+  never enters a routing table and its provider records are dropped.
+- **Positions are fixed, not chosen.** A node's position starts with bits drawn
+  from its identity and the block that registered it, so grinding keys can't
+  put a node next to one site's key.
+- **One owner is one source.** Several nodes of one identity answering a lookup
+  count once, so one owner can't supply both copies being compared.
+- **A listing is checked before an agent sees it.** It must be for the site
+  asked about, and the chain must show it live and as that contributor's.
+
 ## Operating rules
 
 - **One identity end to end.** The browser mints under the same user agent the
@@ -112,3 +132,4 @@ Learn from it; do not reconstruct it.
 - Replaying one bare request at a page that expects a sequence.
 - Hard-coding a site's shape into the engine: site knowledge belongs in the
   walk, the jar and the route, never in the transport.
+- Trusting what a peer says about itself, or a listing because a peer sent it.
