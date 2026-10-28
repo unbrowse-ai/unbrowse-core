@@ -79,6 +79,15 @@ impl Exchange {
             || self.response_mime.starts_with("video/")
     }
 
+    /// Whether this exchange is code or style the page loaded: a script or a stylesheet.
+    pub fn is_static_code(&self) -> bool {
+        if let Some(rt) = &self.resource_type {
+            return matches!(rt.as_str(), "Script" | "Stylesheet");
+        }
+        let mime = self.response_mime.to_ascii_lowercase();
+        mime.contains("javascript") || mime.contains("ecmascript") || mime.starts_with("text/css")
+    }
+
     /// Cookies the response set: the name and value of each `Set-Cookie`.
     pub fn set_cookies(&self) -> Vec<(String, String)> {
         self.response_headers
