@@ -11,6 +11,7 @@ import type {
   NodeInfo,
   OwnerCallResult,
   OwnerEvents,
+  Browsers,
   Pending,
   Pricing,
   RouteChain,
@@ -209,6 +210,24 @@ export class UnbrowseOwner {
 
   saveSettings(settings: Settings): Promise<Settings> {
     return this.command("save_settings", { settings });
+  }
+
+  /** The browser the node walks and browses in, and the Chromium browsers on this Mac it could use instead. */
+  browsers(): Promise<Browsers> {
+    return this.command("browsers");
+  }
+
+  /**
+   * Use one of the browsers `browsers()` found, by its `path`; null lets the node pick again. A browser already
+   * running keeps going; the next one the node starts is the new choice.
+   */
+  chooseBrowser(path: string | null): Promise<Browsers> {
+    return this.command("choose_browser", { path });
+  }
+
+  /** Download Chrome for Testing for the node. It runs on the node; a `browser` event says when it ends. */
+  downloadBrowser(): Promise<Browsers> {
+    return this.command("download_browser");
   }
 
   /** What happened on the node, newest first. */
