@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +39,15 @@ test("puts the skill where it's asked", () => {
   const r = spawnSync(process.execPath, [cli, "skill", to]);
   assert.equal(r.status, 0, r.stderr.toString());
   assert.match(readFileSync(join(to, "SKILL.md"), "utf8"), /^---\nname: unbrowse\n/);
+});
+
+test("replaces an earlier skill of the same name whole", () => {
+  const to = join(mkdtempSync(join(tmpdir(), "unbrowse-skill-")), "unbrowse");
+  mkdirSync(join(to, "references"), { recursive: true });
+  writeFileSync(join(to, "references", "old.md"), "an earlier skill's page");
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  assert.ok(!existsSync(join(to, "references")));
+  assert.ok(existsSync(join(to, "SKILL.md")));
 });
 
 test("a missing program is said plainly", () => {

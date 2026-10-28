@@ -61,7 +61,9 @@ def install_skill(to: Optional[str] = None) -> Path:
     if source is None:
         raise SystemExit("unbrowse: this package carries no skill")
     dest = Path(to) if to else Path.home() / ".claude" / "skills" / "unbrowse"
-    shutil.copytree(source, dest, dirs_exist_ok=True)
+    # Replaced whole: a file an earlier skill of this name left would read as part of this one.
+    shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(source, dest)
     return dest
 
 
