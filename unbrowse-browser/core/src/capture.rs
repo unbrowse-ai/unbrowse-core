@@ -38,6 +38,7 @@ pub struct CaptureLog {
     /// How many secrets have been named, replaced or not, and the file beside the log that keeps the count.
     named: usize,
     count: PathBuf,
+    path: PathBuf,
 }
 
 impl CaptureLog {
@@ -74,7 +75,7 @@ impl CaptureLog {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        Some(Self { file, pending: Vec::new(), secrets, named, count })
+        Some(Self { file, pending: Vec::new(), secrets, named, count, path })
     }
 
     /// The session's log inside the configured capture directory
@@ -152,7 +153,7 @@ impl CaptureLog {
 /// so a new one never repeats an old one. A log can run to
 /// gigabytes, so it is read a line at a time, and only a line that can hold a secret is parsed.
 fn settle_past(path: &Path) -> (Vec<(String, String)>, usize) {
-    use std::io::{BufRead, BufReader, BufWriter};
+    use std::io::{BufRead, BufReader};
     let lines = || File::open(path).ok().map(|f| BufReader::new(f).lines().map_while(Result::ok));
     let Some(all) = lines() else { return (Vec::new(), 0) };
     let (mut named, mut secrets) = (0, Vec::<(String, String)>::new());
@@ -175,15 +176,23 @@ fn settle_past(path: &Path) -> (Vec<(String, String)>, usize) {
         named += 1;
         *name = format!("secret:{named}");
     }
+    let _ = rewrite(path, &secrets);
+    (secrets, named)
+}
+
+/// Rewrites the log with each of `secrets` said as its name, a line at a time, and replaces the file.
+fn rewrite(path: &Path, secrets: &[(String, String)]) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, BufWriter};
     let forms: Vec<String> = secrets.iter().flat_map(|(s, n)| forms(s, n)).map(|(f, _)| f).collect();
     let tmp = path.with_extension("jsonl.settling");
     let written = (|| -> std::io::Result<()> {
         let mut out = BufWriter::new(File::create(&tmp)?);
-        for line in lines().into_iter().flatten() {
+        for line in BufReader::new(File::open(path)?).lines() {
+            let line = line?;
             let holds = forms.iter().any(|f| !f.is_empty() && line.contains(f.as_str()));
             match serde_json::from_str::<Value>(&line) {
                 Ok(mut v) if holds => {
-                    scrub(&mut v, &secrets);
+                    scrub(&mut v, secrets);
                     writeln!(out, "{v}")?;
                 }
                 _ => writeln!(out, "{line}")?,
@@ -191,22 +200,37 @@ fn settle_past(path: &Path) -> (Vec<(String, String)>, usize) {
         }
         out.flush()
     })();
-    if written.is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        let _ = std::fs::rename(&tmp, path);
-    } else {
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    (secrets, named)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)
 }
 
 /// The highest `secret:<n>` a line says.
 fn used_names(text: &str) -> usize {
     text.match_indices("secret:").filter_map(|(i, _)| text[i + 7..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).max().unwrap_or(0)
+}
+
+impl CaptureLog {
+    /// Names `value` from now on and in everything the log already holds: for a value found to be secret after it
+    /// was written (the learner sees a site only checks a code that was typed into a plain field). Returns its name.
+    pub fn forget(&mut self, value: &str) -> String {
+        let name = self.keep_secret(value, None);
+        let Some((_, named)) = self.secrets.iter().find(|(v, _)| v == value).cloned() else { return name };
+        let _ = self.file.flush();
+        if rewrite(&self.path, &[(value.to_string(), named)]).is_ok() {
+            if let Ok(f) = OpenOptions::new().append(true).open(&self.path) {
+                self.file = f;
+            }
+        }
+        name
+    }
 }
 
 /// The shortest value kept out of the log by replacing it.
@@ -318,6 +342,21 @@ mod tests {
         assert!(!text.contains("hunter2-old"), "{text}");
         assert!(text.contains("pw=secret:2") && text.contains("q=a+search"), "{text}");
         assert_eq!(text.lines().count(), 5, "nothing lost, the new line kept");
+    }
+
+    /// A value found secret after it was written (a code typed into a plain field) leaves the whole log, and the
+    /// log keeps going to the same file.
+    #[test]
+    fn a_value_found_secret_later_leaves_the_log() {
+        let (mut log, path) = log();
+        log.write(serde_json::json!({ "type": "action", "action": "fill", "value": "553201", "secret": false }));
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "request": { "postData": { "text": "code=553201" } },
+                                                                       "response": { "content": { "text": "ok" } } } }));
+        assert_eq!(log.forget("553201"), "secret:1");
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "request": { "url": "https://x.example/?c=553201" } } }));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("553201"), "{text}");
+        assert_eq!(text.matches("secret:1").count(), 3, "{text}");
     }
 
     /// A short value is named, but too short to replace without hiding what else a page sends.

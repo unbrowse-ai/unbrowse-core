@@ -780,7 +780,11 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
     let learned = match outcome {
         // A page only read is kept when what answered it is plain: the call that carries the page's own inputs, or
         // the one the agent's stated goal for the page picks.
-        Ok(Outcome::Route { route, by, at, carries_page, notes }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
+        Ok(Outcome::Route { route, by, at, carries_page, notes, secrets }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
+            // A value the walk shows the site only checks leaves the record, now that it is known to be one.
+            for value in &secrets {
+                crate::browse::forget(&site, value);
+            }
             let kept = match known(&route) {
                 Some(old) => {
                     refresh_jar(&old.site, &site);
@@ -1001,7 +1005,8 @@ fn browsed_session(raw: &str) -> Result<unbrowse_learn::session::Session, String
 enum Outcome {
     /// A route: the call that sent what was typed (`by` "what was typed", sent at `at`), or for a flow that only
     /// read, the call that answered (`carries_page`: it sent the page's own inputs).
-    Route { route: Route, by: &'static str, notes: Vec<String>, at: f64, carries_page: bool },
+    /// `secrets`: what was typed that the walk shows the site only checks, still written as typed in the record.
+    Route { route: Route, by: &'static str, notes: Vec<String>, at: f64, carries_page: bool, secrets: Vec<String> },
     /// Something was typed, but it left by no call the browser records.
     Unsent(String),
     /// Nothing to learn.
@@ -1264,7 +1269,8 @@ fn learn_from_session(
     if let Some(Sent::Frame(j)) = latest {
         let route = socket_route(session, j, since, until, &page, goal)?;
         eye(Eye::Picked { walk: id.to_string(), index: j, method: "WS".into(), host: route.site.clone(), path: route.path.clone(), by: "what was typed", reasons: vec!["it sent the latest thing typed, over the page's socket".into()] });
-        return Ok(Outcome::Route { route, by: "what was typed", notes, at: session.sockets[j].t, carries_page: false });
+        let secrets = unnamed(frame_values(session, since, until, &page).into_iter().filter(|(_, _, secret)| *secret).map(|(_, v, _)| v));
+        return Ok(Outcome::Route { route, by: "what was typed", notes, at: session.sockets[j].t, carries_page: false, secrets });
     }
     let latest = latest.map(|s| match s {
         Sent::Call(i) => i,
@@ -1364,11 +1370,17 @@ fn learn_from_session(
             .collect(),
         inputs,
     };
+    let secrets = unnamed(upto.inputs.iter().filter(|i| i.secret).map(|i| i.value.clone()));
     let mut route = route_of(&upto, flow.len() - 1, goal.unwrap_or_default(), &page)?;
     if goal.is_none_or(|g| g.trim().is_empty()) {
         route.what = name_of(target, route.write);
     }
-    Ok(Outcome::Route { route, by, notes, at: session.time_of(index), carries_page })
+    Ok(Outcome::Route { route, by, notes, at: session.time_of(index), carries_page, secrets })
+}
+
+/// The secrets among `values` the record still holds as typed: not already a name the engine or the vault gave it.
+fn unnamed(values: impl Iterator<Item = String>) -> Vec<String> {
+    values.filter(|v| !v.starts_with("secret:") && crate::vault::Ref::parse(v).is_none()).collect()
 }
 
 /// Whether a value typed at `after` is one the site only checks: a password, a code, a card's security number. Its
@@ -1648,8 +1660,9 @@ mod tests {
         .join("\n");
         let session = browsed_session(&log).unwrap();
         assert!(session.trace.inputs.iter().any(|i| i.secret && i.value == "381191"), "the code is a secret input");
-        let Outcome::Route { route, by, notes, .. } = learn_from_session(&session, "shop.example", Some("send a chat message"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, by, notes, secrets, .. } = learn_from_session(&session, "shop.example", Some("send a chat message"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
+        assert_eq!(secrets, ["381191"], "the code the record still holds as typed is the one to forget, never the message");
         assert!(notes.is_empty());
         assert_eq!((route.method.as_str(), route.path.starts_with("/chat/")), ("POST", true), "{}", route.path);
         assert!(route.inputs.iter().any(|i| !i.secret && i.default.as_deref() == Some("can do 620, collect today?")), "what was typed is the input");

@@ -52,7 +52,8 @@ fn unsaid(site: &str, text: String) -> String {
 
 /// Refuses a script on a page the node filled a vault password into: a script can read the field and send it
 /// anywhere, which no scrubbing of what comes back can stop. Once the browser is on another address (the sign-in
-/// went through, or the agent opened something else), scripts run again.
+/// went through, or the agent opened something else), or the page holds no password field any more (an app that
+/// signs in without changing its address takes the form away), scripts run again.
 fn no_script_near_a_login(site: &str, args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) != Some("eval") {
         return Ok(());
@@ -61,11 +62,15 @@ fn no_script_near_a_login(site: &str, args: &[String]) -> Result<(), String> {
     if pages.is_empty() {
         return Ok(());
     }
-    let now = cli(site)?.args(["get", "url"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    if now.is_empty() || pages.contains(&now) {
-        return Err("the node filled a vault login into this page, so it runs no script here: a script could read the password. Submit the form or open another page first".into());
+    let ask = |what: &[&str]| cli(site).ok()?.args(what).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let now = ask(&["get", "url"]).unwrap_or_default();
+    if !now.is_empty() && !pages.contains(&now) {
+        return Ok(());
     }
-    Ok(())
+    if !now.is_empty() && ask(&["get", "count", "input[type=password]"]).as_deref() == Some("0") {
+        return Ok(());
+    }
+    Err("the node filled a vault login into this page, so it runs no script here while it holds a password field: a script could read the password. Submit the form or open another page first".into())
 }
 
 /// What the agent read on `site`, with when.
@@ -363,6 +368,15 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
         typed.drain(..n - TYPED_KEPT);
     }
     Ok(format!("Filled {target} with {}", r.name()))
+}
+
+/// Has `site`'s browser name `value` in its walk record, in what it already wrote and from now on: for a value the
+/// learner found the site only checks. A browser that isn't running has nothing open to rewrite; its record is
+/// read again only by the learner, which keeps no secret's value.
+pub fn forget(site: &str, value: &str) {
+    if sockets().join(format!("{}.sock", session_of(site))).exists() {
+        let _ = send(site, serde_json::json!({ "id": format!("forget-{}", store::now()), "action": "capture_forget", "value": value }));
+    }
 }
 
 /// One request to a site's browser over its socket, as the CLI sends it: for what must never be on a command line.
