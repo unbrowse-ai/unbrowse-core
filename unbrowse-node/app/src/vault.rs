@@ -175,8 +175,14 @@ impl Ref {
             (_, Some(r)) => (false, true, r),
             _ => (false, false, rest),
         };
-        let (site, account) = rest.split_once(':')?;
-        let site = clean_site(site).ok()?;
+        let (host, tail) = rest.split_once(':')?;
+        // A stored login may be scoped to a non-default HTTPS port. Keep that
+        // port in the site, rather than treating it as part of the account.
+        let (site, account) = match tail.split_once(':') {
+            Some((port, account)) if port.parse::<u16>().ok().is_some_and(|p| p > 0) => (format!("{host}:{port}"), account),
+            _ => (host.to_string(), tail),
+        };
+        let site = clean_site(&site).ok()?;
         let account = account.trim();
         (!account.is_empty()).then(|| Ref { site, account: account.to_string(), new, code })
     }
@@ -191,6 +197,12 @@ impl Ref {
 
     /// Whether this login may go to `host`: a page or a call on the login's own site.
     pub fn fits(&self, host: &str) -> bool {
+        if self.site.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok()) {
+            let expected = url::Url::parse(&format!("https://{}/", self.site)).ok();
+            let actual = url::Url::parse(if host.contains("://") { host.to_string() } else { format!("https://{host}/") }.as_str()).ok();
+            return matches!((expected, actual), (Some(e), Some(a))
+                if a.scheme() == "https" && a.host_str() == e.host_str() && a.port() == e.port());
+        }
         let site = unbrowse_learn::identity::site_of(&self.site);
         !site.is_empty() && unbrowse_learn::identity::site_of(host) == site
     }
@@ -483,6 +495,8 @@ mod tests {
         assert!(code.code && !code.new);
         assert_eq!(code.name(), "vault:code:github.com:me");
         assert_eq!(Ref::parse("vault:new:shop.example:me").map(|r| (r.new, r.name())), Some((true, "vault:shop.example:me".into())));
+        assert_eq!(Ref::parse("vault:github.com:team:admin").map(|r| r.account), Some("team:admin".into()));
+        assert_eq!(Ref::parse("vault:example.org:2083:admin").map(|r| (r.site, r.account)), Some(("example.org:2083".into(), "admin".into())));
         assert_eq!(Ref::parse("vault:github.com:"), None);
         assert_eq!(Ref::parse("vault:localhost:me"), None, "a site has a dot");
         assert_eq!(Ref::parse("hunter22"), None);
@@ -494,5 +508,15 @@ mod tests {
         let r = Ref::parse("vault:github.com:me").unwrap();
         assert!(r.fits("github.com") && r.fits("api.github.com"));
         assert!(!r.fits("github.com.evil.example") && !r.fits("gitlab.com"));
+    }
+
+    #[test]
+    fn a_port_scoped_login_fits_only_that_https_origin() {
+        let r = Ref::parse("vault:example.org:2083:admin").unwrap();
+        assert!(r.fits("https://example.org:2083/"));
+        assert!(!r.fits("https://example.org/"));
+        assert!(!r.fits("https://example.org:2082/"));
+        assert!(!r.fits("https://other.example.org:2083/"));
+        assert!(!r.fits("http://example.org:2083/"));
     }
 }
