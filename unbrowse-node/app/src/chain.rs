@@ -176,7 +176,7 @@ pub(crate) fn agent_signer(keys: &(dyn KeyStore + Sync), index: u32) -> Result<P
     PrivateKeySigner::from_slice(&*root.agent(index).secret()).map_err(|e| e.to_string())
 }
 
-fn url() -> reqwest_url::Url {
+pub(crate) fn url() -> reqwest_url::Url {
     format!("http://127.0.0.1:{}", port()).parse().expect("static url")
 }
 
@@ -248,7 +248,7 @@ impl Chain {
 }
 
 /// A provider that signs as `signer`, paying its own gas (devnet: topped up from the deployer when it runs low).
-async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + Clone, String> {
+pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + Clone, String> {
     let me = signer.address();
     let p = ProviderBuilder::new().wallet(EthereumWallet::from(signer)).connect_http(url());
     let bal = p.get_balance(me).await.map_err(|e| e.to_string())?;
@@ -297,7 +297,7 @@ fn log_windows(from: u64, to: u64) -> Vec<(u64, u64)> {
 }
 
 /// Every `event` the Settlement contract logged from block `from` to `to` (the head when `None`), read in windows
-/// the RPC accepts. A window refused because the RPC hasn't caught up with the head is retried after a backoff.
+/// the RPC accepts.
 async fn settlement_logs(
     p: &impl Provider,
     d: &Deployment,
@@ -305,7 +305,17 @@ async fn settlement_logs(
     from: u64,
     to: Option<u64>,
 ) -> Result<Vec<alloy::rpc::types::Log>, String> {
-    use alloy::rpc::types::Filter;
+    logs(p, alloy::rpc::types::Filter::new().address(d.settlement).event_signature(event), from, to).await
+}
+
+/// Every log `filter` matches from block `from` to `to` (the head when `None`), read in windows the RPC accepts. A
+/// window refused because the RPC hasn't caught up with the head is retried after a backoff.
+pub(crate) async fn logs(
+    p: &impl Provider,
+    filter: alloy::rpc::types::Filter,
+    from: u64,
+    to: Option<u64>,
+) -> Result<Vec<alloy::rpc::types::Log>, String> {
     /// What a load-balanced RPC answers when the node it reached is behind the head.
     const BEHIND_HEAD: i64 = -32014;
     let to = match to {
@@ -314,7 +324,7 @@ async fn settlement_logs(
     };
     let mut out = Vec::new();
     for (start, end) in log_windows(from, to) {
-        let filter = Filter::new().address(d.settlement).event_signature(event).from_block(start).to_block(end);
+        let filter = filter.clone().from_block(start).to_block(end);
         let mut tries = 0u32;
         loop {
             match p.get_logs(&filter).await {

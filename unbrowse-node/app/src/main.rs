@@ -4,6 +4,7 @@ mod arc;
 mod browse;
 mod browsers;
 mod chain;
+mod erc8004;
 mod frames;
 mod learn;
 mod network;
