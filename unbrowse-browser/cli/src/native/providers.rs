@@ -1206,6 +1206,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the Unbrowse build refuses remote browser providers; unbrowse_policy tests the refusal"]
     fn test_connect_provider_unknown() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_PLUGINS"]);
         guard.remove("AGENT_BROWSER_PLUGINS");
@@ -1276,6 +1277,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the Unbrowse build refuses remote browser providers; unbrowse_policy tests the refusal"]
     fn test_connect_provider_with_supplied_registry_does_not_fallback_to_env_plugins() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_PLUGINS"]);
         guard.set(
@@ -1388,6 +1390,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "the Unbrowse build refuses remote browser providers; unbrowse_policy tests the refusal"]
     fn test_plugin_provider_falsey_headed_env_is_false() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1434,6 +1437,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "the Unbrowse build refuses remote browser providers; unbrowse_policy tests the refusal"]
     fn test_plugin_provider_receives_command_launch_options() {
         use std::os::unix::fs::PermissionsExt;
 

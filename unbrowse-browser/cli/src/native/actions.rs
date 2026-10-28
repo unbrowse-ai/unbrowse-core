@@ -3002,6 +3002,17 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 
     let cmd_start = std::time::Instant::now();
 
+    // Unbrowse fork: the node names a value its learner found the site only checks (a code typed into a plain
+    // field), so the walk record says the name, in what it already holds and from now on. Never launches anything.
+    if action == "capture_forget" {
+        super::capture::ensure(state);
+        return match (cmd.get("value").and_then(Value::as_str), state.capture.as_mut()) {
+            (Some(value), Some(log)) => success_response(&id, json!({ "named": log.forget(value) })),
+            (None, _) => error_response(&id, "capture_forget needs a value"),
+            (_, None) => success_response(&id, json!({ "named": null })),
+        };
+    }
+
     if let Err(err) = validate_restore_config_from_command(cmd) {
         return error_response(&id, &err);
     }
@@ -15922,6 +15933,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     }
 
     #[test]
+    #[ignore = "the Unbrowse build refuses remote browser providers; unbrowse_policy tests the refusal"]
     fn test_browser_use_canceled_setup_and_stop_preserve_state() {
         use std::io::Read;
         let vars = [
@@ -17573,6 +17585,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "the Unbrowse build refuses plugins that change how the browser launches; unbrowse_policy tests the refusal"]
     async fn test_allowed_domains_reject_plugin_profile_args() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -17624,6 +17637,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"launch":{"arg
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "the Unbrowse build refuses remote browser providers; unbrowse_policy tests the refusal"]
     async fn test_allowed_domains_reject_direct_page_provider_plugins() {
         use std::os::unix::fs::PermissionsExt;
 

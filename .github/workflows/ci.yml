@@ -77,10 +77,24 @@ jobs:
       - name: Test the engine
         working-directory: unbrowse-browser/core
         run: cargo test --locked
-      # The CLI's own tests lean on test-only helpers the engine doesn't export to other crates: build it, for now.
-      - name: Build the CLI
+      # Four tests time a fake browser or daemon against tight deadlines, two of them through a process-wide socket
+      # directory, which a full parallel run can trip: they run one at a time after the rest.
+      - name: Test the CLI
         working-directory: unbrowse-browser/cli
-        run: cargo build --locked
+        run: >-
+          cargo test --locked --
+          --skip test_failed_local_initialization_disconnects_and_reaps
+          --skip test_failed_lightpanda_initialization_disconnects_before_retry
+          --skip cross_origin_command_post_is_rejected_without_relaying_to_daemon
+          --skip same_origin_command_post_relays_without_wildcard_cors
+      - name: Test the CLI's timed tests, one at a time
+        working-directory: unbrowse-browser/cli
+        run: >-
+          cargo test --locked -- --test-threads=1
+          test_failed_local_initialization_disconnects_and_reaps
+          test_failed_lightpanda_initialization_disconnects_before_retry
+          cross_origin_command_post_is_rejected_without_relaying_to_daemon
+          same_origin_command_post_relays_without_wildcard_cors
 
   node:
     name: Node
