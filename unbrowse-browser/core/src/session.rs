@@ -187,7 +187,8 @@ mod tests {
 
     /// A walk the site refused is tried again in another browser, whose page is a new frame. That page is still the
     /// walk's, so the door closes on it and what the site answered after it is the site's data, not the door's; a
-    /// frame inside the second browser is still a frame.
+    /// frame inside the second browser is still a frame, and so is the browser's own new-tab page, which can load before
+    /// the walk's.
     #[test]
     fn a_retried_walk_has_a_main_frame_per_browser() {
         let dir = std::env::temp_dir().join(format!("core-retry-frames-test-{}", std::process::id()));
@@ -203,6 +204,7 @@ mod tests {
             req("1", "https://shop.example/search?q=desk", "Document", "FIRST"),
             resp("1", "https://shop.example/search?q=desk", 403, "text/html", "<html>denied</html>"),
             serde_json::json!({"type": "mint", "url": "https://shop.example/search?q=desk"}),
+            req("0", "chrome-untrusted://new-tab-page/one-google-bar", "Document", "NEWTAB"),
             req("2", "https://shop.example/search?q=desk", "Document", "SECOND"),
             resp("2", "https://shop.example/search?q=desk", 200, "text/html", "<html>results</html>"),
             req("3", "https://shop.example/api/search", "XHR", "SECOND"),
@@ -1041,7 +1043,8 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
 
 /// The walk's main frames: the frame of each browser's first document, the navigation the walk made in it. A walk
 /// the site refused is tried again in another browser (see `next_after_refusal`), and each try starts with its own
-/// `mint` line: its page is a new frame, and still the walk's page, not a frame inside it. Empty for logs that
+/// `mint` line: its page is a new frame, and still the walk's page, not a frame inside it. A browser's own pages
+/// (`chrome-untrusted://new-tab-page/…`, loading as it opens) are never the walk's navigation. Empty for logs that
 /// predate frames.
 fn main_frames(lines: &[serde_json::Value]) -> Vec<String> {
     let mut frames = Vec::new();
@@ -1049,7 +1052,11 @@ fn main_frames(lines: &[serde_json::Value]) -> Vec<String> {
     for v in lines {
         match v.get("type").and_then(|t| t.as_str()) {
             Some("mint") => opened = true,
-            Some("request") if opened && v.get("resourceType").and_then(|t| t.as_str()) == Some("Document") => {
+            Some("request")
+                if opened
+                    && v.get("resourceType").and_then(|t| t.as_str()) == Some("Document")
+                    && v.get("url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")) =>
+            {
                 if let Some(f) = v.get("frameId").and_then(|f| f.as_str()).filter(|f| !f.is_empty()) {
                     frames.push(f.to_string());
                 }
