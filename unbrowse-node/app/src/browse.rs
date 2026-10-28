@@ -3,7 +3,7 @@
 //! browser, in the site's own profile, with capture on, so the flow is the node's to learn from
 //! (`learn::learn_auto`): the call the agent's typing set off becomes a route, and the logins it used stay here.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -275,13 +275,13 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
         return Err(format!("{site} is excluded from mapping in Settings"));
     }
     no_script_near_a_login(&site, args)?;
-    let mut cmd = cli(&site)?;
     if let Some(u) = &opened {
-        let host = u.host_str().unwrap_or_default();
-        let profile = store::home().join("profiles").join(host);
-        cmd.args(["--profile"]).arg(profile).args(["--args", "--disable-blink-features=AutomationControlled"]);
+        runs_in(&sockets(), &site, &store::home().join("profiles").join(u.host_str().unwrap_or_default()));
     }
-    let out = cmd.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))?;
+    let out = cli(&site)?.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))?;
+    if args.first().is_some_and(|v| v == "close") {
+        closed(&sockets(), &site);
+    }
     *LAST.lock().unwrap() = Some(site.clone());
     let text = unsaid(&site, String::from_utf8_lossy(&out.stdout).trim_end().to_string());
     let err = unsaid(&site, String::from_utf8_lossy(&out.stderr).trim_end().to_string());
@@ -430,6 +430,37 @@ fn sockets() -> PathBuf {
     store::home().join("browser")
 }
 
+/// Where a site's session keeps the profile its browser runs in, beside its socket in `sockets`.
+fn profile_file(sockets: &Path, site: &str) -> PathBuf {
+    sockets.join(format!("{}.profile", session_of(site)))
+}
+
+/// Has a site's browser run in `profile` from the next command until it is closed. A session already running in a
+/// profile keeps it: a page of another host on the same site opens in the browser that is open.
+fn runs_in(sockets: &Path, site: &str, profile: &Path) {
+    let file = profile_file(sockets, site);
+    if !file.exists() {
+        let _ = std::fs::create_dir_all(sockets);
+        let _ = std::fs::write(&file, profile.to_string_lossy().as_bytes());
+    }
+}
+
+/// A closed browser is launched afresh by the next page opened.
+fn closed(sockets: &Path, site: &str) {
+    let _ = std::fs::remove_file(profile_file(sockets, site));
+}
+
+/// How a site's browser is launched, given on every command alike: a command that names a launch the browser isn't
+/// running, its profile left out included, relaunches it, and the page it had open is gone.
+fn launch(sockets: &Path, site: &str) -> Vec<String> {
+    match std::fs::read_to_string(profile_file(sockets, site)) {
+        Ok(profile) if !profile.trim().is_empty() => {
+            vec!["--profile".into(), profile.trim().into(), "--args".into(), "--disable-blink-features=AutomationControlled".into()]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The browser CLI for a site's session. Every command the node gives goes through this, with capture on: the
 /// first command starts the session's browser (the one `browsers` picks), and a browser started without capture
 /// would record nothing for the node to learn.
@@ -440,7 +471,7 @@ fn cli(site: &str) -> Result<Command, String> {
     let chromium = crate::browsers::current().ok_or_else(crate::browsers::missing)?;
     let mut cmd = Command::new(binary()?);
     cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
-    cmd.args(["--session", &session_of(site)]);
+    cmd.args(["--session", &session_of(site)]).args(launch(&sockets, site));
     Ok(cmd)
 }
 
@@ -496,6 +527,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn every_command_after_a_page_opens_launches_the_browser_the_same() {
+        let sockets = std::env::temp_dir().join(format!("unbrowse-launch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sockets);
+        // Before a page opens, a command names no launch of its own.
+        assert!(launch(&sockets, "shop.example").is_empty());
+        runs_in(&sockets, "shop.example", Path::new("/p/www.shop.example"));
+        let first = launch(&sockets, "shop.example");
+        assert_eq!(first[..2], ["--profile".to_string(), "/p/www.shop.example".to_string()]);
+        // A page of another host of the site opens in the browser that is open, and the next command says the same.
+        runs_in(&sockets, "shop.example", Path::new("/p/help.shop.example"));
+        assert_eq!(launch(&sockets, "shop.example"), first);
+        // Another site's browser is its own.
+        assert!(launch(&sockets, "news.example").is_empty());
+        closed(&sockets, "shop.example");
+        assert!(launch(&sockets, "shop.example").is_empty());
+        let _ = std::fs::remove_dir_all(&sockets);
+    }
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
