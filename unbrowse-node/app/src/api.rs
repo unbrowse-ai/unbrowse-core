@@ -331,11 +331,15 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
 /// one is given. Never a guess: a route that only shares some words with the goal isn't called for it.
 fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
     let said = goal_words(goal);
-    let on = url::Url::parse(url).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of));
+    let site_of_url = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of));
+    let on = site_of_url(url);
+    // A route is on the site it calls and on the site of the page it was learned from: a page often answers from an
+    // API on another site, and that page must find the route again.
+    let is_on = |r: &store::Route, s: &String| &unbrowse_learn::identity::site_of(&r.site) == s || site_of_url(&r.root).as_ref() == Some(s);
     routes
         .iter()
         .filter(|r| !said.is_empty() && goal_words(&r.what) == said)
-        .filter(|r| on.as_ref().is_none_or(|s| &unbrowse_learn::identity::site_of(&r.site) == s))
+        .filter(|r| on.as_ref().is_none_or(|s| is_on(r, s)))
         .collect()
 }
 
@@ -933,6 +937,18 @@ mod tests {
         // A url keeps it to that site.
         assert_eq!(ids("search hn stories", "https://hn.algolia.com/?q=rust"), ["a"]);
         assert!(ids("search hn stories", "https://news.example/").is_empty());
+    }
+
+    #[test]
+    fn a_route_is_found_again_from_the_page_it_was_learned_on() {
+        // The page is on one site and answers from an API on another.
+        let mut r = route("a", "search-dsn.api.example", "search stories", &["q"]);
+        r.root = "https://news.example/?q=rust".into();
+        let routes = [r];
+        let ids = |url: &str| routes_for(&routes, "search stories", url).iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids("https://news.example/?q=zig"), ["a"]);
+        assert_eq!(ids("https://api.example/"), ["a"]);
+        assert!(ids("https://other.example/").is_empty());
     }
 
     fn listed(id: &str, domain: &str, description: &str) -> network::NetworkRoute {
