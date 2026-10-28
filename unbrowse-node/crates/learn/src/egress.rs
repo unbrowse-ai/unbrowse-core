@@ -50,6 +50,54 @@ pub fn check(host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
     }
 }
 
+/// Whether a redirect may take a call from `from` to `to`. A call that began at a public name is a call to the
+/// internet, and a site's redirect can't turn it into one inside the owner's network: a hop to an address that isn't
+/// public, or to a name no public suffix lists (`localhost`, `printer.lan`), is refused. A hop to a public name is
+/// let through and checked again when that name resolves. A call addressed plainly to a private place may redirect
+/// anywhere, and so may every call when the owner has turned on Reach private networks.
+pub fn hop_allowed(from: &str, to: &str) -> bool {
+    if ALLOW_PRIVATE.load(Ordering::Relaxed) || !public_name(from) {
+        return true;
+    }
+    match to.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        Ok(ip) => is_public_ip(ip),
+        Err(_) => public_name(to),
+    }
+}
+
+/// Redirects a call follows: a browser's limit, and none that leads a call that began on the internet inside.
+const MAX_REDIRECTS: usize = 10;
+
+/// The redirect rule for the Chrome-shaped client.
+pub fn wreq_redirects() -> wreq::redirect::Policy {
+    wreq::redirect::Policy::custom(|a| {
+        let from = a.previous.first().and_then(|u| u.host()).unwrap_or_default().to_string();
+        let to = a.uri.host().unwrap_or_default().to_string();
+        if a.previous.len() >= MAX_REDIRECTS {
+            a.error("too many redirects")
+        } else if !hop_allowed(&from, &to) {
+            a.error(format!("{from} redirected to {to}, inside this network: the node doesn't follow a public name in"))
+        } else {
+            a.follow()
+        }
+    })
+}
+
+/// The redirect rule for the node's other clients.
+pub fn reqwest_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|a| {
+        let from = a.previous().first().and_then(|u| u.host_str()).unwrap_or_default().to_string();
+        let to = a.url().host_str().unwrap_or_default().to_string();
+        if a.previous().len() >= MAX_REDIRECTS {
+            a.error("too many redirects")
+        } else if !hop_allowed(&from, &to) {
+            a.error(format!("{from} redirected to {to}, inside this network: the node doesn't follow a public name in"))
+        } else {
+            a.follow()
+        }
+    })
+}
+
 async fn resolve(host: String) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
     check(&host, &addrs)?;
@@ -109,6 +157,42 @@ mod tests {
         let allowed = check("intranet.example.com", &at("10.0.0.5")).is_ok();
         allow_private(false);
         assert!(allowed);
+    }
+
+    /// A redirect can't take a call that began on the internet inside the network, by address or by local name;
+    /// a call that began inside goes where it is sent.
+    #[test]
+    fn a_redirect_never_leads_a_public_call_inside() {
+        for inside in ["169.254.169.254", "127.0.0.1", "10.0.0.5", "[::1]", "::ffff:127.0.0.1", "localhost", "printer.lan"] {
+            assert!(!hop_allowed("shop.example.com", inside), "{inside}");
+        }
+        assert!(hop_allowed("shop.example.com", "93.184.215.14"));
+        assert!(hop_allowed("shop.example.com", "login.example.org"), "a public name is checked when it resolves");
+        assert!(hop_allowed("localhost", "127.0.0.1"));
+        assert!(hop_allowed("10.0.0.5", "printer.lan"));
+        allow_private(true);
+        let allowed = hop_allowed("intranet.example.com", "10.0.0.5");
+        allow_private(false);
+        assert!(allowed);
+    }
+
+    /// The node's client, sent to a public name that answers with a redirect to the owner's loopback, refuses the
+    /// hop. The name is pinned to a local server, so this needs no DNS.
+    #[test]
+    fn the_node_s_client_refuses_a_redirect_inside() {
+        use std::io::{Read, Write};
+        let inside = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (to, at) = (inside.local_addr().unwrap().port(), site.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = site.accept() {
+                let _ = s.read(&mut [0u8; 1024]);
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{to}/\r\ncontent-length: 0\r\n\r\n");
+            }
+        });
+        let client = crate::tls::blocking().resolve("shop.example.com", at).build().unwrap();
+        let err = client.get(format!("http://shop.example.com:{}/", at.port())).send().unwrap_err();
+        assert!(format!("{err:?}").contains("inside this network"), "{err:?}");
     }
 
     /// Both transports, against a public name whose DNS answers 127.0.0.1. Needs DNS, so it runs on request.

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::element::{
-    resolve_element_center, resolve_element_object_id, session_viewport_offset, RefMap,
+    parse_ref, resolve_element_center, resolve_element_object_id, session_viewport_offset, RefMap,
 };
 
 /// Outcome of a click. `dialog_opened` is true if a JavaScript dialog opened
@@ -149,23 +149,11 @@ pub async fn fill(
     .await?;
 
     if let Some(site) = on_site {
-        // The document's origin, not its address: a blank or srcdoc frame takes its creator's origin, and a sandboxed
-        // frame has none ("null"), which is on no site.
-        let origin: Value = client
-            .send_command_typed(
-                "Runtime.callFunctionOn",
-                &CallFunctionOnParams {
-                    function_declaration: "function() { const d = this.ownerDocument || document; return d.defaultView ? d.defaultView.origin : d.location.origin; }".to_string(),
-                    object_id: Some(object_id.clone()),
-                    arguments: None,
-                    return_by_value: Some(true),
-                    await_promise: Some(false),
-                },
-                Some(&effective_session_id),
-            )
-            .await?;
-        let origin = origin["result"]["value"].as_str().unwrap_or_default();
-        if !origin_on_site(origin, site) {
+        let frame_id = parse_ref(selector_or_ref).and_then(|r| ref_map.get(&r)).and_then(|e| e.frame_id.clone());
+        let origin = element_origin(client, &effective_session_id, &object_id, frame_id.as_deref())
+            .await
+            .unwrap_or_default();
+        if !origin_on_site(&origin, site) {
             return Err(format!(
                 "the field is in a document from {origin}, not on {site}: nothing was filled"
             ));
@@ -1416,6 +1404,48 @@ mod tests {
         assert_eq!(key_text("Backspace"), None);
         assert_eq!(key_text("Delete"), None);
     }
+}
+
+/// The origin of the document that holds an element: its origin, not its address, so a blank or srcdoc frame has its
+/// creator's origin and a sandboxed frame has none ("null"), which is on no site.
+///
+/// It is read in an isolated world made for the purpose. In the page's own world the page decides what
+/// `window.origin` and `ownerDocument` say (the first is replaceable, the second a prototype getter), so a frame could
+/// claim any site it likes; an isolated world shares the DOM but none of the page's script. If the element turns out
+/// not to be in the frame the world was made in, reading it fails, and an origin that can't be read is on no site.
+async fn element_origin(client: &CdpClient, session: &str, object_id: &str, frame_id: Option<&str>) -> Result<String, String> {
+    let described = client.send_command("DOM.describeNode", Some(json!({ "objectId": object_id })), Some(session)).await?;
+    let backend = described["node"]["backendNodeId"].as_i64().ok_or("the field has no node")?;
+    let frame = match frame_id {
+        Some(f) => f.to_string(),
+        None => {
+            let tree = client.send_command_no_params("Page.getFrameTree", Some(session)).await?;
+            tree["frameTree"]["frame"]["id"].as_str().ok_or("the page has no frame")?.to_string()
+        }
+    };
+    let world = client
+        .send_command("Page.createIsolatedWorld", Some(json!({ "frameId": frame, "worldName": "unbrowse-site-check" })), Some(session))
+        .await?;
+    let context = world["executionContextId"].as_i64().ok_or("no isolated world")?;
+    let node = client
+        .send_command("DOM.resolveNode", Some(json!({ "backendNodeId": backend, "executionContextId": context })), Some(session))
+        .await?;
+    let isolated = node["object"]["objectId"].as_str().ok_or("the field isn't in that frame")?;
+    let origin = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(json!({
+                "objectId": isolated,
+                "functionDeclaration": "function() { return this.ownerDocument.defaultView.origin; }",
+                "returnByValue": true,
+            })),
+            Some(session),
+        )
+        .await?;
+    if origin.get("exceptionDetails").is_some() {
+        return Err("the field's origin couldn't be read".into());
+    }
+    origin["result"]["value"].as_str().map(str::to_string).ok_or_else(|| "the field's origin couldn't be read".into())
 }
 
 /// Whether a serialized origin (`https://login.example.com`) is on `site`: the site's own host or a host under it.
