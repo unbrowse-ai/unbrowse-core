@@ -6,6 +6,7 @@ mod frames;
 mod learn;
 mod network;
 mod peers;
+mod rank;
 mod run;
 mod socket;
 mod store;
