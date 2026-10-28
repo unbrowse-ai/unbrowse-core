@@ -1,7 +1,12 @@
 //! The money, on a local chain (PRD §3 Figure 3, US-003, US-004, US-009, US-010, US-017, US-026; spec §27).
 //!
 //! The node runs Anvil with its state kept in `~/.unbrowse/devnet`, deploys the test UNB token and the lean
-//! Settlement contract the first time, and signs every write with the owner's root key. Agents' payments are real
+//! Settlement contract the first time, and signs every write with the owner's root key. A new devnet forks Arc
+//! testnet (`arc`), so the real USDC and ERC-8004 registries sit at their real addresses; it forks nothing when
+//! `UNBROWSE_DEVNET_FORK=none` or Arc testnet doesn't answer. Stock Anvil can't reproduce Arc's own rules (the base
+//! fee's 20 Gwei floor, the blocklist, its precompiles): its fork lets the base fee fall below the floor, so a devnet
+//! is cheaper than Arc, never dearer. The node never sets fees by hand; its estimates are twice the base fee Arc
+//! reports plus a tip, which clears the floor. Agents' payments are real
 //! running vouchers: each paid detail fetch adds a receipt line, the agent's key signs the voucher, and the node
 //! claims the passed lines from the contract, which splits each one 60% contributor, 30% the site's escrow, 10%
 //! holders. Arc testnet is the same contracts at another RPC URL.
@@ -23,6 +28,7 @@ use alloy::sol;
 use serde::{Deserialize, Serialize};
 use unbrowse_core::{KeyStore, RootKey};
 
+use crate::arc;
 use crate::store::{self, Activity};
 
 sol!(
@@ -41,9 +47,6 @@ sol!(
 fn port() -> u16 {
     std::env::var("UNBROWSE_DEVNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8546)
 }
-const CHAIN_ID: u64 = 31337;
-/// Anvil's first account: deploys the contracts and runs the devnet faucet. Its key is public by design.
-const DEPLOYER_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 /// Spec values (§26): a 24-hour epoch, a listing pledge worth $1 and a holding pledge worth $0.10 at the assumed
 /// price of $0.001 a UNB, released two epochs after the entry leaves.
 const EPOCH: u64 = 86_400;
@@ -101,6 +104,64 @@ impl Drop for Chain {
     }
 }
 
+/// The key that deploys the devnet's contracts and runs its faucet, made for each devnet and kept in it. Anvil's own
+/// accounts are not used: their keys are public, and on a fork of Arc anyone may already have changed them (account
+/// #0 carries an EIP-7702 delegation on Arc testnet, so the ERC-8004 registry refuses to mint to it).
+fn deployer() -> Result<PrivateKeySigner, String> {
+    let path = dir().join("deployer.key");
+    if let Ok(hex) = std::fs::read_to_string(&path) {
+        return hex.trim().parse().map_err(|e: alloy::signers::local::LocalSignerError| e.to_string());
+    }
+    let key = PrivateKeySigner::random();
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, format!("{:#x}", key.to_bytes())).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
+/// What a devnet forks, recorded when it is made.
+#[derive(Default, Serialize, Deserialize)]
+struct DevnetNetwork {
+    fork: Option<String>,
+}
+
+/// What this devnet forks, decided when it is made and kept for its life: Arc testnet, unless
+/// `UNBROWSE_DEVNET_FORK=none`, or another Arc network named there, or nothing when that network doesn't answer. A
+/// devnet made before this was recorded forks nothing.
+async fn devnet_fork() -> Option<&'static arc::Network> {
+    let path = dir().join("network.json");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let saved: DevnetNetwork = serde_json::from_str(&text).unwrap_or_default();
+        return saved.fork.as_deref().and_then(arc::by_name);
+    }
+    let wanted = if dir().join("state.json").exists() {
+        None
+    } else {
+        match std::env::var("UNBROWSE_DEVNET_FORK").ok().as_deref() {
+            Some("none") | Some("") => None,
+            Some(name) => arc::by_name(name),
+            None => Some(&arc::ARC_TESTNET),
+        }
+    };
+    let fork = match wanted {
+        Some(n) if answers(n).await => Some(n),
+        _ => None,
+    };
+    let _ = store::write_json(&path, &DevnetNetwork { fork: fork.map(|n| n.name.to_string()) });
+    fork
+}
+
+/// Whether a network's RPC answers, as the chain it says it is.
+async fn answers(n: &arc::Network) -> bool {
+    let Ok(url) = n.rpc.parse() else { return false };
+    let p = ProviderBuilder::new().connect_http(url);
+    matches!(tokio::time::timeout(Duration::from_secs(5), p.get_chain_id()).await, Ok(Ok(id)) if id == n.chain_id)
+}
+
 fn anvil_bin() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".foundry/bin/anvil")
 }
@@ -133,8 +194,14 @@ impl Chain {
             if !bin.exists() {
                 return Err("Anvil isn't installed (~/.foundry/bin/anvil); run foundryup".into());
             }
-            let child = Command::new(bin)
-                .args(["--port", &port().to_string(), "--chain-id", &CHAIN_ID.to_string(), "--silent", "--state-interval", "5"])
+            let mut anvil = Command::new(bin);
+            anvil.args(["--port", &port().to_string(), "--silent", "--state-interval", "5"]);
+            match devnet_fork().await {
+                // The fork brings the network's chain ID, base fee and contracts.
+                Some(n) => anvil.args(["--fork-url", n.rpc]),
+                None => anvil.args(["--chain-id", &arc::LOCAL_CHAIN_ID.to_string(), "--base-fee", &arc::BASE_FEE_FLOOR.to_string()]),
+            };
+            let child = anvil
                 .arg("--state")
                 .arg(dir().join("state.json"))
                 .stdout(Stdio::null())
@@ -142,7 +209,8 @@ impl Chain {
                 .spawn()
                 .map_err(|e| format!("couldn't start Anvil: {e}"))?;
             *self.anvil.lock().unwrap() = Some(child);
-            for _ in 0..50 {
+            // A fork reads its first state over the network.
+            for _ in 0..300 {
                 if probe.get_chain_id().await.is_ok() {
                     break;
                 }
@@ -164,14 +232,14 @@ impl Chain {
     }
 
     async fn deploy(&self) -> Result<Deployment, String> {
-        let deployer: PrivateKeySigner = DEPLOYER_KEY.parse().map_err(|e: alloy::signers::local::LocalSignerError| e.to_string())?;
-        let p = ProviderBuilder::new().wallet(EthereumWallet::from(deployer)).connect_http(url());
+        let p = as_signer(deployer()?).await?;
         let token = UNB::deploy(&p).await.map_err(|e| format!("deploy UNB: {e}"))?;
         let settlement = LeanSettlement::deploy(&p, *token.address(), EPOCH, unb(P_LIST as f64), unb(P_HOLD as f64), UNBOND)
             .await
             .map_err(|e| format!("deploy Settlement: {e}"))?;
         let block = p.get_block_number().await.map_err(|e| e.to_string())?;
-        Ok(Deployment { unb: *token.address(), settlement: *settlement.address(), chain_id: CHAIN_ID, block, code: code_hash() })
+        let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
+        Ok(Deployment { unb: *token.address(), settlement: *settlement.address(), chain_id, block, code: code_hash() })
     }
 
     pub fn deployed(&self) -> Result<Deployment, String> {
@@ -388,8 +456,7 @@ async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned
 pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
-    let deployer: PrivateKeySigner = DEPLOYER_KEY.parse().map_err(|e: alloy::signers::local::LocalSignerError| e.to_string())?;
-    let p = as_signer(deployer).await?;
+    let p = as_signer(deployer()?).await?;
     let t = UNB::new(d.unb, &p);
     let tx = send!(t.faucet(me, unb(amount)), "the faucet");
     log("Test UNB from the devnet faucet", "deposit", Some(amount), &tx, Some("Devnet only: on Arc the node buys UNB through the pool".into()));
@@ -888,6 +955,29 @@ mod tests {
     fn amounts_round_trip() {
         assert_eq!(to_f(unb(1234.567891)), 1234.567891);
         assert_eq!(unb(1.0), U256::from(10u64).pow(U256::from(18u64)));
+    }
+
+    /// A new devnet forks Arc testnet: the chain is Arc testnet's, the real ERC-8004 IdentityRegistry and USDC are at
+    /// their real addresses, and the contracts are deployed by the devnet's own key, never one of Anvil's public
+    /// accounts. Needs the network:
+    /// `cargo test -p unbrowse-node-app a_new_devnet_forks_arc -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the network"]
+    async fn a_new_devnet_forks_arc_testnet() {
+        let scratch = std::env::temp_dir().join(format!("unbrowse-fork-test-{}", std::process::id()));
+        std::env::set_var("UNBROWSE_HOME", &scratch);
+        std::env::set_var("UNBROWSE_DEVNET_PORT", "8597");
+        let chain = Chain::default();
+        let d = chain.start().await.expect("chain");
+        let p = ProviderBuilder::new().connect_http(url());
+        assert_eq!(d.chain_id, arc::ARC_TESTNET.chain_id);
+        assert!(!p.get_code_at(arc::ARC_TESTNET.identity).await.unwrap().is_empty(), "the real IdentityRegistry");
+        assert!(!p.get_code_at(arc::ARC_TESTNET.usdc).await.unwrap().is_empty(), "the real USDC");
+        let me = deployer().unwrap().address();
+        assert_ne!(me, "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266".parse::<Address>().unwrap(), "not Anvil's account #0");
+        assert!(!p.get_code_at(d.settlement).await.unwrap().is_empty(), "Settlement deployed on the fork");
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// The whole money path on a real Anvil chain, in a scratch folder: faucet, deposit, pledge, list, authorise an

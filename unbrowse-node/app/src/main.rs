@@ -1,5 +1,6 @@
 mod agents;
 mod api;
+mod arc;
 mod browse;
 mod chain;
 mod frames;
