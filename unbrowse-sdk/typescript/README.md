@@ -1,7 +1,7 @@
 # @unbrowse/node
 
-TypeScript client for the Unbrowse node running on your machine. Find a route, learn one when none fits, call it.
-Run the node as its owner, too.
+TypeScript client for the Unbrowse node running on your machine. Say what you want from a website and get the site's
+own answer back. Run the node as its owner, too.
 No browser on the calling side, no dependencies. Node 20.3+, Bun, Deno, or any runtime with `fetch`.
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
@@ -32,27 +32,41 @@ console.log(await node.whoami()); // { agent, address, node }
 ```
 
 `new UnbrowseNode({ token, baseUrl, timeoutMs, fetch })`: `token` defaults to `UNBROWSE_AGENT_TOKEN`; `baseUrl` to
-`UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeoutMs` to 330 000 (learning walks a page and can take a minute).
+`UNBROWSE_NODE`, then `http://127.0.0.1:7788`; `timeoutMs` to 330 000 (`do` may walk a page, which can take a
+minute).
 
-## Search, learn, call
+## Say what you want
 
 ```ts
-// 1. Search first: a route that fits is the fastest path.
-let [route] = await node.search("hacker news stories");
+const r = await node.do("search Hacker News stories", { url: "https://hn.algolia.com/?q=rust" });
 
-// 2. Nothing fits: learn one from a page that shows the data. Put what you'd search for in the
-//    URL's query; that value becomes the route's input.
-if (!route) {
-  ({ route } = await node.learn({ url: "https://hn.algolia.com/?q=rust", goal: "search Hacker News stories" }));
+if (r.how === "browse") {
+  // The page needs clicks or typing: it's open in the node's browser. See "Drive the browser by hand".
+} else {
+  console.log(r.result.data); // the site's own JSON
 }
 
-// 3. Call it, with inputs by the names in route.inputs. Reuse it for every later call.
-const res = await node.call(route.id, { q: "tauri" });
-if (res.ok) console.log(res.data);
+// The same goal again, with a new value: no browser this time.
+await node.do("search Hacker News stories", { inputs: { q: "tauri" } });
 ```
 
-`search` returns this node's routes first. When the node has none for the query, it returns routes other nodes
-serve on the network, marked `remote: true` with a `fee` in UNB. An empty query lists every local route.
+`do(goal, { url?, inputs?, paysUsd?, pays? })` takes the fastest way there is:
+
+| `how` | What the node did |
+|---|---|
+| `called` | A route already does this goal. It called it; `result` is the call's (tens to hundreds of milliseconds). |
+| `learned` | No route did. Its browser walked `url` once, kept the call that answers the goal as a route, and called it. `pickedBy` says how it chose. |
+| `browse` | Loading the page doesn't answer the goal; it needs clicks or typing. The page is open in the node's browser: `site`, a snapshot in `page`, and `why`. |
+
+A route does a goal when what it does says the same words, in any order and case: keep using the words you started
+with. Put what you'd search for in the url's query (`?q=rust`): the value becomes the route's input, and `inputs`
+win over it. When routes on two sites do the goal, `do` throws `conflict`: pass `url` to say which.
+
+A read route that fails, even after the node walks its page again, is learned afresh from `url`, and `routeFailed`
+names the route that broke. A write that fails is answered as it failed, never tried another way.
+
+`search(query)` and `call(routeId, inputs)` are there when you already hold a route id. `search` returns this node's
+routes first; when it has none, routes other nodes serve on the network, marked `remote: true` with a `fee` in UNB.
 
 ### Writes and retries
 
@@ -88,12 +102,12 @@ A listed or network route charges its fee in UNB only when the call passes (`pai
 
 ## Drive the browser by hand
 
-When no route does the job yet (a login, a form, a message), drive the node's browser. Use it instead of any other
+When `do` answers `how: "browse"` (a login, a form, a message), drive the node's browser. Use it instead of any other
 browser: every step is recorded, and the node learns routes from what you do. Each reply names them in `learned`;
-from then on, call the route instead of clicking through the flow again.
+from then on, `do` with the same goal calls the route instead.
 
 ```ts
-const b = node.browser({ goal: "send a message" });
+const b = node.browser({ goal: "send a message" }); // or node.browser({ site: r.site }) after do
 
 const opened = await b.open("https://chat.example.com/inbox");
 if (opened.routeForGoal) {
@@ -126,7 +140,6 @@ headless; a window appears in the Unbrowse app only when a check needs a person.
 | `back()`, `forward()`, `reload()`, `eval(js)` | same names |
 | `screenshot({ path?, full?, annotate? })` | saved on the node's machine; `output` says where |
 | `run(...args)` | any command the node's browser takes, word by word |
-| `learn(goal?)` | learn a route from this browsing (`POST /v1/learn` with `browsed: true`) |
 | `close()` | close the site's browser |
 
 `t` is a ref from `snapshot()` (`@e3`) or a CSS selector. Every method returns a `BrowseReply`:
@@ -139,14 +152,28 @@ The node takes page-driving commands only. It refuses flags that would pick anot
 
 ```ts
 await node.logins(); // [{ ref: "vault:example.com:me", site: "example.com" }]
+
+const b = node.browser({ goal: "sign in" });
+await b.open("https://example.com/login");
+await b.fill("@e6", "me");
+await b.fill("@e8", "vault:example.com:me");      // the node types the password itself
+await b.click("@e4");
+// b.learned: a sign-in route whose password input is "vault:example.com:me"
 ```
 
-Saved logins come back as references. The values never leave the node.
+Saved logins come back as references; the values never leave the node. Fill one into a page with `fill(target,
+"vault:<site>:<account>")`: the node types it only into a page on the login's own site, and what the browser says
+back (a field's value, a script's answer) shows the reference, never the password. `vault:new:<site>:<account>`
+makes a login with a fresh derived password, for signing up.
+
+A route learned from that sign-in keeps the reference as its secret input, so `do` and `call` sign in again from
+the vault with no browser. You can pass a reference yourself for a route's secret input on the login's own site;
+any other input refuses it (`forbidden`).
 
 ## MCP
 
-The node is also an MCP server (Streamable HTTP) with tools `unbrowse_search`, `unbrowse_learn`, `unbrowse_call`
-and `unbrowse_browse`. `mcpServer()` returns the config agent frameworks take:
+The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
+`unbrowse_call`. `mcpServer()` returns the config agent frameworks take:
 
 ```ts
 node.mcpServer(); // { type: "http", url: "http://127.0.0.1:7788/mcp", headers: { Authorization: "Bearer …" } }
@@ -212,8 +239,9 @@ A request the node refuses throws `UnbrowseError` with `status`, `code` and the 
 | `bad_request` | 400 | The node couldn't run the call with these inputs, or a field is missing |
 | `unauthorized` | 401 | No token, or a key that's unknown, revoked or expired |
 | `payment_required` | 402 | A paid route this key isn't authorised for, or past its cap |
-| `forbidden` | 403 | The owner declined (or didn't answer in five minutes), or turned learning off |
-| `not_found` | 404 | No such route: search or learn one |
+| `forbidden` | 403 | The owner declined (or didn't answer in five minutes), turned learning off, or a vault login can't go where it was sent |
+| `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
+| `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
 | `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
 | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
 | `unreachable` | 0 | The node isn't running at `baseUrl` |
@@ -228,7 +256,7 @@ bodies use the API's snake case; results come back camel-cased.
 |---|---|
 | `whoami()` | `GET /v1/whoami` |
 | `search(query)` | `GET /v1/routes?q=` |
-| `learn({ url, goal } \| { browsed: true, goal, url? })` | `POST /v1/learn` |
+| `do(goal, { url?, inputs?, paysUsd?, pays? })` | `POST /v1/do` (`goal`, `url`, `inputs`, `pays_usd`, `pays`) |
 | `call(id, inputs, { paysUsd?, pays? })` | `POST /v1/routes/:id/call` (`pays_usd`, `pays`) |
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
 | `logins()` | `GET /v1/logins` |

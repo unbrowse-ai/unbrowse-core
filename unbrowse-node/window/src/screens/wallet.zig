@@ -362,7 +362,7 @@ fn newKey(a: *App, c: *ui.Context) void {
             c.clipboard.write(c.clipboard.ctx, setup);
             a.toaster.push(.{ .status = .success, .title = "Copied the setup string", .duration = 2 });
         }
-        look.small(c, "The agent then searches, learns and calls routes by itself: tools unbrowse_search, unbrowse_learn and unbrowse_call.");
+        look.small(c, "The agent then says what it wants and the node does it, learning routes as it goes: tools unbrowse_do, unbrowse_browse, unbrowse_search and unbrowse_call.");
         {
             const f = footer(c);
             defer f.end();

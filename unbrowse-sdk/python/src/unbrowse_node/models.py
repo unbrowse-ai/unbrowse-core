@@ -109,12 +109,46 @@ class CallResult:
 
 
 @dataclass
-class LearnResult:
-    route: Route
-    picked_by: str
-    """How the node chose the request that answers the goal."""
-    notes: List[str] = field(default_factory=list)
-    """What the node noticed while learning from your browsing."""
+class RouteFailure:
+    """A route that was tried for the goal and failed, before the node learned from the page afresh."""
+
+    route_id: str
+    error: Optional[str]
+
+
+@dataclass
+class DoResult:
+    """What ``do`` did, in ``how``:
+
+    - ``"called"``: a route the node had does the goal; ``result`` is the call's.
+    - ``"learned"``: the node learned the route from the page just now (``picked_by`` says how) and called it.
+    - ``"browse"``: the page needs clicks or typing, and is open in the node's browser. Carry on with
+      ``browser(site=...)``; ``page`` is a snapshot of its interactive elements and ``why`` says why loading it wasn't
+      enough. The call your steps send becomes the route, and the next ``do`` with this goal calls it.
+    """
+
+    how: str
+    route: Optional[Route] = None
+    result: Optional[CallResult] = None
+    picked_by: Optional[str] = None
+    site: str = ""
+    page: str = ""
+    why: str = ""
+    route_failed: Optional[RouteFailure] = None
+
+    @classmethod
+    def of(cls, d: Dict[str, Any]) -> "DoResult":
+        f = d.get("route_failed")
+        failed = RouteFailure(route_id=str(f.get("route_id", "")), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
+        if d.get("how") == "browse":
+            return cls(how="browse", site=d.get("site") or "", page=d.get("page") or "", why=d.get("why") or "", route_failed=failed)
+        return cls(
+            how="learned" if d.get("how") == "learned" else "called",
+            route=Route.of(d["route"]),
+            result=CallResult.of(d.get("result") or {}),
+            picked_by=d.get("picked_by") if isinstance(d.get("picked_by"), str) else None,
+            route_failed=failed,
+        )
 
 
 @dataclass

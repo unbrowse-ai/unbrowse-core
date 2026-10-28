@@ -76,8 +76,8 @@ fn bundle(mut certs: Vec<CertificateDer<'static>>) -> CaBundle {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_bundle(identity: &[u8]) -> CaBundle {
+#[cfg(any(test, feature = "test-utils"))]
+pub fn test_bundle(identity: &[u8]) -> CaBundle {
     let mut hasher = Sha256::new();
     hasher.update(identity);
     CaBundle {

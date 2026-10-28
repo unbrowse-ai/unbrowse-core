@@ -7,7 +7,8 @@ export const DEFAULT_NODE = "http://127.0.0.1:7788";
  * - `unauthorized` (401): no token, or a key that is unknown, revoked or expired
  * - `payment_required` (402): a paid route this key isn't authorised for, or past its cap
  * - `forbidden` (403): the owner declined (or didn't answer in five minutes), or turned learning off
- * - `not_found` (404): no such route, owner command or walk picture
+ * - `not_found` (404): no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given
+ * - `conflict` (409): routes on more than one site do the goal: give `url` to say which
  * - `unprocessable` (422): the browser or the learner couldn't do it; `message` says why
  * - `unavailable` (503): the node is paused by its owner, or waiting for Keychain access
  * - `unreachable` / `timeout` (status 0): the node isn't running, or didn't answer in time
@@ -30,6 +31,7 @@ const CODES: Record<number, string> = {
   402: "payment_required",
   403: "forbidden",
   404: "not_found",
+  409: "conflict",
   422: "unprocessable",
   502: "bad_gateway",
   503: "unavailable",

@@ -1,7 +1,7 @@
 //! The node's browser, driven by hand: an agent that has to act on a page (log in, fill a form, send a message)
 //! opens, reads, clicks and types through the node, never a browser of its own. Every action runs in the node's
 //! browser, in the site's own profile, with capture on, so the flow is the node's to learn from
-//! (`learn::learn_browsed`): the call the agent's typing set off becomes a route, and the logins it used stay here.
+//! (`learn::learn_auto`): the call the agent's typing set off becomes a route, and the logins it used stay here.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -38,6 +38,35 @@ static READS: Mutex<Vec<(String, f64, String)>> = Mutex::new(Vec::new());
 /// How much of one read is kept, and how many reads.
 const READ_LIMIT: usize = 32 << 10;
 const READS_KEPT: usize = 40;
+
+/// The passwords the node filled from the vault on each site, with the login's name and the page they went into:
+/// what the browser says back (a field's value, a snapshot) never shows one to the agent, and no script runs on
+/// that page while it may hold one. Kept in memory only.
+static FILLED: Mutex<Vec<(String, String, String, String)>> = Mutex::new(Vec::new());
+const FILLED_KEPT: usize = 16;
+
+/// `text` from `site`'s browser, with every password the node filled there from the vault said as its login's name.
+fn unsaid(site: &str, text: String) -> String {
+    FILLED.lock().unwrap().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| t.replace(password.as_str(), name))
+}
+
+/// Refuses a script on a page the node filled a vault password into: a script can read the field and send it
+/// anywhere, which no scrubbing of what comes back can stop. Once the browser is on another address (the sign-in
+/// went through, or the agent opened something else), scripts run again.
+fn no_script_near_a_login(site: &str, args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) != Some("eval") {
+        return Ok(());
+    }
+    let pages: Vec<String> = FILLED.lock().unwrap().iter().filter(|(s, ..)| s == site).map(|(.., page)| page.clone()).collect();
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let now = cli(site)?.args(["get", "url"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if now.is_empty() || pages.contains(&now) {
+        return Err("the node filled a vault login into this page, so it runs no script here: a script could read the password. Submit the form or open another page first".into());
+    }
+    Ok(())
+}
 
 /// What the agent read on `site`, with when.
 pub fn reads(site: &str) -> Vec<(f64, String)> {
@@ -199,6 +228,10 @@ fn site_for(args: &[String], site: Option<&str>) -> Result<(String, Option<url::
             return Err("only http and https pages can be browsed".into());
         }
     }
+    // A vault login is typed by the node, into its own field: anywhere else its name would go to the page as text.
+    if args.iter().enumerate().any(|(n, a)| crate::vault::Ref::parse(a).is_some() && !(verb == "fill" && n == 2 && args.len() == 3)) {
+        return Err("a vault login goes in with fill <ref> vault:<site>:<account>, one field at a time".into());
+    }
     let site = match (&opened, site.filter(|s| !s.trim().is_empty())) {
         (Some(u), _) => u.host_str().map(site_of),
         (None, Some(s)) => Some(site_of(s.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(s))),
@@ -225,6 +258,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
     if settings.excluded.iter().any(|e| at_or_under(&site, e)) {
         return Err(format!("{site} is excluded from mapping in Settings"));
     }
+    no_script_near_a_login(&site, args)?;
     let mut cmd = cli(&site)?;
     if let Some(u) = &opened {
         let host = u.host_str().unwrap_or_default();
@@ -233,8 +267,8 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
     }
     let out = cmd.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))?;
     *LAST.lock().unwrap() = Some(site.clone());
-    let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-    let err = String::from_utf8_lossy(&out.stderr).trim_end().to_string();
+    let text = unsaid(&site, String::from_utf8_lossy(&out.stdout).trim_end().to_string());
+    let err = unsaid(&site, String::from_utf8_lossy(&out.stderr).trim_end().to_string());
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -271,6 +305,81 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
         }
     }
     Ok(text)
+}
+
+/// The vault login a command fills, if it is `fill <target> vault:…`.
+pub fn vault_fill(args: &[String]) -> Option<crate::vault::Ref> {
+    (args.len() == 3 && args[0] == "fill").then(|| crate::vault::Ref::parse(&args[2])).flatten()
+}
+
+/// Fills a login from the vault into `target`, for `who`. The node types the password itself, and only into a page
+/// on the login's own site: a page elsewhere (a lookalike, a frame, a redirect) gets nothing. The password goes to
+/// the browser over its own socket, never on a command line, and the walk record says the login's name instead.
+pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+    let settings = store::load_settings();
+    if settings.paused {
+        return Err("the node is paused by its owner".into());
+    }
+    let r = vault_fill(args).ok_or("fill <target> vault:<site>:<account>")?;
+    let (site, _) = site_for(args, site)?;
+    let target = &args[1];
+    let page = cli(&site)?.args(["get", "url"]).output().map_err(|e| format!("the node's browser didn't answer: {e}"))?;
+    let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
+    let host = url::Url::parse(&page).ok().and_then(|u| u.host_str().map(String::from)).ok_or("open the login page first")?;
+    if !r.fits(&host) {
+        return Err(format!("{} is the login for {}, and this page is on {host}: the node fills a login only into its own site", r.name(), r.site));
+    }
+    let password = crate::vault::password_for(crate::DEV, keys, &r)?;
+    let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name() }));
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.to_string(),
+        site: site.clone(),
+        what: format!("Filled the vault login {} into {target}", r.name()),
+        kind: "vault".into(),
+        result: if sent.is_ok() { "done" } else { "failed" }.into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
+    });
+    sent?;
+    crate::vault::keep_new(crate::DEV, &r, who)?;
+    {
+        let mut filled = FILLED.lock().unwrap();
+        filled.retain(|(s, p, ..)| !(s == &site && p == &password));
+        filled.push((site.clone(), password, r.name(), page.clone()));
+        let n = filled.len();
+        if n > FILLED_KEPT {
+            filled.drain(..n - FILLED_KEPT);
+        }
+    }
+    *LAST.lock().unwrap() = Some(site.clone());
+    // What a request carries of this typing is the login's name, as the walk record writes it.
+    let mut typed = TYPED.lock().unwrap();
+    typed.push((site, r.name()));
+    let n = typed.len();
+    if n > TYPED_KEPT {
+        typed.drain(..n - TYPED_KEPT);
+    }
+    Ok(format!("Filled {target} with {}", r.name()))
+}
+
+/// One request to a site's browser over its socket, as the CLI sends it: for what must never be on a command line.
+fn send(site: &str, cmd: serde_json::Value) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let path = sockets().join(format!("{}.sock", session_of(site)));
+    let mut stream = std::os::unix::net::UnixStream::connect(&path).map_err(|_| "open the login page first: the site's browser isn't running".to_string())?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+    stream.write_all(format!("{cmd}\n").as_bytes()).map_err(|e| format!("the node's browser didn't take it: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).map_err(|e| format!("the node's browser didn't answer: {e}"))?;
+    let reply: serde_json::Value = serde_json::from_str(&line).map_err(|_| "the node's browser answered with something else".to_string())?;
+    if reply["success"].as_bool() == Some(true) {
+        Ok(reply["data"].clone())
+    } else {
+        Err(reply["error"].as_str().unwrap_or("the browser couldn't fill it").to_string())
+    }
 }
 
 /// The action as the activity log shows it: what was done and where, never what was typed or run.
@@ -359,6 +468,27 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// What the browser says back never shows a password the node filled from the vault: a field's value or a
+    /// script's answer says the login's name.
+    #[test]
+    fn a_filled_password_never_comes_back() {
+        FILLED.lock().unwrap().push(("b.example".into(), "Zq9-long-pass".into(), "vault:b.example:me".into(), "https://b.example/login".into()));
+        assert_eq!(unsaid("b.example", "value: Zq9-long-pass".into()), "value: vault:b.example:me");
+        assert_eq!(unsaid("c.example", "Zq9-long-pass".into()), "Zq9-long-pass", "only the site it was filled on");
+    }
+
+    /// A vault login goes into one field by fill, never as text anywhere else, where the page would get its name.
+    #[test]
+    fn a_vault_login_goes_in_only_by_fill() {
+        let refused = |a: &[&str]| site_for(&args(a), Some("a.example")).is_err();
+        assert!(!refused(&["fill", "@e3", "vault:a.example:me"]));
+        assert!(vault_fill(&args(&["fill", "@e3", "vault:a.example:me"])).is_some());
+        assert!(refused(&["type", "@e3", "vault:a.example:me"]));
+        assert!(refused(&["find", "label", "Password", "fill", "vault:a.example:me"]));
+        assert!(refused(&["fill", "@e3", "vault:a.example:me", "extra"]));
+        assert!(vault_fill(&args(&["fill", "@e3", "hunter22"])).is_none());
     }
 
     /// An agent drives pages; the browser, its profile and its session are the node's.

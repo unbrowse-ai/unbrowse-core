@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Optional, Union
 
-from .models import BrowseReply, LearnedRoute, LearnResult
+from .models import BrowseReply, LearnedRoute
 
 if TYPE_CHECKING:
     from .client import UnbrowseNode
@@ -219,13 +219,6 @@ class Browser:
         if annotate:
             args.append("--annotate")
         return self.run(*args)
-
-    def learn(self, goal: Optional[str] = None) -> LearnResult:
-        """Learn a route from this browsing for ``goal`` (default: the browser's goal): what you typed is its inputs.
-
-        The node also learns on its own as you go; this names one flow explicitly.
-        """
-        return self._node.learn(goal if goal is not None else self.goal, url=f"https://{self.site}" if self.site else None, browsed=True)
 
     def close(self) -> BrowseReply:
         """Close the site's browser. The node learns the flow first, while the browser still holds its session."""

@@ -1,5 +1,5 @@
 import type { UnbrowseNode } from "./client.js";
-import type { BrowseReply, LearnResult, LearnedRoute } from "./types.js";
+import type { BrowseReply, LearnedRoute } from "./types.js";
 
 export type BrowserOptions = {
   /** What you're doing, e.g. "post a listing": the node names the routes it learns from this browsing after it. */
@@ -212,15 +212,6 @@ export class Browser {
     if (opts.full) args.push("--full");
     if (opts.annotate) args.push("--annotate");
     return this.run(...args);
-  }
-
-  /**
-   * Learn a route from this browsing for `goal` (default: the browser's goal): what you typed becomes its inputs.
-   * The node also learns on its own as you go; this names one flow explicitly.
-   */
-  learn(goal?: string): Promise<LearnResult> {
-    const g = goal ?? this.goal;
-    return this.node.learn({ browsed: true, goal: g, ...(this.site && { url: `https://${this.site}` }) });
   }
 
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */

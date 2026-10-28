@@ -69,19 +69,45 @@ export type CallOptions = {
   signal?: AbortSignal;
 };
 
-export type LearnRequest =
-  /** Walk a page that shows the data. Put what you'd search for in its query: that value becomes the route's input. */
-  | { url: string; goal: string; browsed?: false }
-  /** Learn from what you did by hand in `browser()`. `url` names the site; leave it out for the last one browsed. */
-  | { browsed: true; goal: string; url?: string };
-
-export type LearnResult = {
-  route: Route;
-  /** How the node chose the request that answers the goal. */
-  pickedBy: string;
-  /** What the node noticed while learning from your browsing. */
-  notes: string[];
+export type DoOptions = CallOptions & {
+  /**
+   * A page that does it, walked when no route does yet. Put what you'd search for in its query
+   * (`https://hn.algolia.com/?q=rust`): the value becomes the route's input.
+   */
+  url?: string;
+  /** Values by the route's input names. They win over the url's query values. */
+  inputs?: Record<string, string | number | boolean>;
 };
+
+/** A route that was tried for the goal and failed, before the node learned from the page afresh. */
+export type RouteFailure = { routeId: string; error: string | null };
+
+export type DoResult<T = Json> =
+  /**
+   * A route did it: one the node already had (`called`), or one it learned from the page just now (`learned`).
+   * `result` is the call's, as `call` gives it.
+   */
+  | {
+      how: "called" | "learned";
+      route: Route;
+      result: CallResult<T>;
+      /** For `learned`: how the node chose the call that answers the goal. */
+      pickedBy: string | null;
+      routeFailed: RouteFailure | null;
+    }
+  /**
+   * The page needs clicks or typing: it is open in the node's browser. Carry on with `browser({ site })`; the call
+   * your steps send becomes the route, and the next `do` with this goal calls it.
+   */
+  | {
+      how: "browse";
+      site: string;
+      /** A snapshot of the page's interactive elements, with refs to click and fill. */
+      page: string;
+      /** Why the node couldn't learn it from loading the page. */
+      why: string;
+      routeFailed: RouteFailure | null;
+    };
 
 /** A route that browsing has learned, as a browse reply names it. */
 export type LearnedRoute = {

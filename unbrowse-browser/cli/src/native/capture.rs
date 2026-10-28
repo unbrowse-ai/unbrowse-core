@@ -56,7 +56,8 @@ pub fn flush(state: &mut DaemonState, all: bool) {
 }
 
 /// Logs a page-driving action, stamped with the moment before it runs. For typed text, also
-/// whether the field is a password or one-time code, so the node keeps that value secret. A value
+/// whether the field is a password or one-time code; such a value is written as its name
+/// (`secret:<n>`, or the vault reference the node filled it from), never as typed. A value
 /// is only typed once the typing finished: for `fill`, `type` and `select` the line is handed back
 /// to be written when the command succeeds ([`log_done`]), so a fill aimed at a field that wasn't
 /// there never reads as typed. Every other action is written at once.
@@ -73,10 +74,20 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
         "navigate" => cmd.get("url").cloned(),
         _ => None,
     };
+    // A login the node fills from its vault comes with its reference (`as`), which the log says instead of the
+    // password. Agents can't send one: it isn't a flag the CLI parses, only a field the node puts on the request.
+    let named = cmd.get("as").and_then(Value::as_str).filter(|_| matches!(action, "fill" | "type"));
     let secret = match (action, selector) {
+        _ if named.is_some() => true,
         ("fill" | "type", Some(sel)) => field_is_secret(state, sel).await,
         _ => false,
     };
+    // From here on the log, and every request that sends it, carries the secret's name, never the secret.
+    if secret {
+        if let (Some(text), Some(log)) = (value.as_ref().and_then(Value::as_str), state.capture.as_mut()) {
+            log.keep_secret(text, named);
+        }
+    }
     let t = now_secs();
     // The field's own name for the learner: its name attribute, id, aria-label,
     // label text or placeholder, so routes name inputs the way a person would
