@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::provenance::{find_origin_on, At, Origin, MIN_TRACEABLE};
+use crate::provenance::{find_in_static, find_origin_on, At, Origin, MIN_TRACEABLE};
 use crate::slots::{slots, Loc, Slot};
 use crate::trace::{Exchange, Trace};
 
@@ -411,7 +411,9 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
         // A value from an API response is re-fetched at call time even if it didn't change.
         Some(origin) if !same || !matches!(origin.at, At::Text { .. }) => Class::Derived { origin },
         Some(origin) => Class::Constant { value: value.into(), origin: Some(origin) },
-        None if same || value.len() < MIN_TRACEABLE => Class::Constant { value: value.into(), origin: None },
+        None if same || value.len() < MIN_TRACEABLE => {
+            Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
+        }
         None => minted_or_computed(a, i, value),
     }
 }
@@ -432,17 +434,17 @@ fn minted_or_computed(a: &Trace, i: usize, value: &str) -> Class {
     }
 }
 
-/// From one sighting: a value found in static JS or CSS is constant; found anywhere else it is
-/// re-fetched each time; found nowhere, a cookie is minted by an earlier visit and anything
-/// else is unconfirmed.
+/// From one sighting: a value found in the page or an API response is re-fetched each time;
+/// found only in static JS or CSS it is constant; found nowhere, a cookie is minted by an
+/// earlier visit and anything else is unconfirmed.
 fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Class {
     match find_origin_on(a, i, value, host) {
-        Some(origin) if matches!(origin.at, At::Text { .. }) && is_static_asset(&a.exchanges[origin.exchange]) => {
-            Class::Constant { value: value.into(), origin: Some(origin) }
-        }
         Some(origin) => Class::Derived { origin },
         None if value.len() < MIN_TRACEABLE => Class::Constant { value: value.into(), origin: None },
         None => {
+            if let Some(origin) = find_in_static(a, i, value) {
+                return Class::Constant { value: value.into(), origin: Some(origin) };
+            }
             // No source from one sighting: a cookie the earlier visit minted, an anti-forgery header the session
             // carries (the mint keeps both in the jar), or a value the second sighting settles.
             let ex = &a.exchanges[i];
@@ -454,11 +456,6 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
             }
         }
     }
-}
-
-fn is_static_asset(ex: &Exchange) -> bool {
-    let mime = ex.response_mime.to_ascii_lowercase();
-    mime.contains("javascript") || mime.contains("ecmascript") || mime.starts_with("text/css")
 }
 
 /// Pairs each exchange in `a` with the same request in `b`: same method, host and

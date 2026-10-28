@@ -115,7 +115,14 @@ jobs:
         run: sh scripts/apply-tls-patch.sh
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: unbrowse-node -> target
+          workspaces: |
+            unbrowse-node -> target
+            unbrowse-browser/cli -> target
+      # The learner's end-to-end tests drive the real browser through a test shop; without a build they fail, never
+      # skip. The browser fetches Chrome for Testing when the runner has no Chrome.
+      - name: Build the browser
+        working-directory: unbrowse-browser/cli
+        run: cargo build --locked && ./target/debug/agent-browser install
       - run: cargo test --workspace --locked
 
   window:
