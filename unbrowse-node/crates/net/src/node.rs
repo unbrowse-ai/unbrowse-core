@@ -1,0 +1,669 @@
+//! The running network: one libp2p swarm per node, and a handle the node talks to it through.
+//!
+//! The swarm speaks four protocols on every connection: Kademlia under Unbrowse's own name, so it never joins the
+//! public IPFS table; Identify, which swaps listen addresses and says whether a peer serves the table; `hello`, where
+//! each side names the identity it runs under; and `listings`, where a seeker asks a provider for a site's listings.
+//! The routing table takes peers only by hand (`BucketInserts::Manual`) and provider records only through the node
+//! (`StoreInserts::FilterBoth`), so both pass the admission check first.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use libp2p::identity::Keypair;
+use libp2p::kad::store::RecordStore as _;
+use libp2p::kad::{self, store::MemoryStore, BucketInserts, GetProvidersOk, Mode, ProviderRecord, QueryId, QueryResult, RecordKey, StoreInserts};
+use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use libp2p::swarm::dial_opts::DialOpts;
+use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
+use libp2p::{identify, noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::admission::{self, Claim, Refusal, Registry, Rules};
+use crate::site;
+
+/// The table's protocol name. A private name keeps Unbrowse peers in their own table.
+pub const KAD_PROTOCOL: &str = "/unbrowse/kad/1.0.0";
+const IDENTIFY_PROTOCOL: &str = "/unbrowse/id/1.0.0";
+const HELLO_PROTOCOL: &str = "/unbrowse/hello/1";
+const LISTINGS_PROTOCOL: &str = "/unbrowse/listings/1";
+/// Providers whose listings one lookup fetches, at most.
+const MAX_SOURCES: usize = 8;
+
+/// One route as the network carries it between nodes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Listing {
+    pub entry_id: String,
+    pub site: String,
+    pub description: String,
+    pub contributor: String,
+    pub fee: f64,
+}
+
+/// Where a node's own listings for a site come from when a seeker asks it.
+pub trait Listings: Send + Sync + 'static {
+    fn site(&self, site: &str) -> impl Future<Output = Vec<Listing>> + Send;
+}
+
+/// Whether the node serves the table for others or only asks it. A node in light mode, or one others can't dial,
+/// asks only: it stores no records and answers no lookups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Serve {
+    Server,
+    Client,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub listen: Vec<Multiaddr>,
+    /// Treat every address the node listens on as reachable (a devnet or a test on one machine).
+    pub announce_listen: bool,
+    pub claim: Claim,
+    pub serve: Serve,
+    pub rules: Rules,
+    /// Peers per bucket and copies of each record.
+    pub k: usize,
+    /// Lookups in flight at once.
+    pub alpha: usize,
+    /// Distinct identities a site's listings must come from before a lookup counts as checked.
+    pub listing_sources: usize,
+    pub provider_ttl: Duration,
+    pub provider_refresh: Duration,
+    /// How long an admission verdict stands before the registry is read again.
+    pub admission_ttl: Duration,
+    /// Where the routing table is saved, so a restart starts from it.
+    pub saved: Option<PathBuf>,
+}
+
+impl Config {
+    /// The protocol's values (spec §53): k = 20, α = 3, two sources, records valid two epochs and refreshed every epoch.
+    pub fn new(claim: Claim) -> Config {
+        let day = Duration::from_secs(24 * 3600);
+        Config {
+            listen: vec!["/ip4/0.0.0.0/udp/0/quic-v1".parse().expect("static"), "/ip4/0.0.0.0/tcp/0".parse().expect("static")],
+            announce_listen: false,
+            claim,
+            serve: Serve::Server,
+            rules: Rules { position_bits: 16, nodes_per_identity: 16 },
+            k: 20,
+            alpha: 3,
+            listing_sources: 2,
+            provider_ttl: 2 * day,
+            provider_refresh: day,
+            admission_ttl: day,
+            saved: None,
+        }
+    }
+}
+
+/// What a site lookup found.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    /// The site's listings, one per entry, only for the site asked about.
+    pub listings: Vec<Listing>,
+    /// The identities that answered. Several nodes of one identity are one source.
+    pub sources: Vec<String>,
+    /// Whether enough distinct identities answered to catch one of them leaving listings out.
+    pub checked: bool,
+}
+
+/// Where a peer stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Counts(String),
+    Refused,
+    Unreachable,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Hello {}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ListingsAsk {
+    site: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ListingsAnswer {
+    listings: Vec<Listing>,
+}
+
+#[derive(NetworkBehaviour)]
+struct Behaviour {
+    kad: kad::Behaviour<MemoryStore>,
+    identify: identify::Behaviour,
+    hello: request_response::json::Behaviour<Hello, Claim>,
+    listings: request_response::json::Behaviour<ListingsAsk, ListingsAnswer>,
+}
+
+enum Cmd {
+    Provide(RecordKey, oneshot::Sender<Result<(), String>>),
+    Providers(RecordKey, oneshot::Sender<HashSet<PeerId>>),
+    Locate(PeerId, oneshot::Sender<Vec<Multiaddr>>),
+    Admit(PeerId, Vec<Multiaddr>, oneshot::Sender<Standing>),
+    Fetch(PeerId, String, oneshot::Sender<Result<Vec<Listing>, String>>),
+    Dial(Multiaddr),
+    Table(oneshot::Sender<Vec<(PeerId, Vec<Multiaddr>)>>),
+    Listening(oneshot::Sender<Vec<Multiaddr>>),
+    Bootstrap,
+    Save,
+}
+
+enum Inner {
+    Judged(PeerId, Claim, Result<(), Refusal>),
+    Answer(ResponseChannel<ListingsAnswer>, Vec<Listing>),
+}
+
+/// The node's handle on its network.
+#[derive(Clone)]
+pub struct Net {
+    tx: mpsc::Sender<Cmd>,
+    peer_id: PeerId,
+    sources: usize,
+}
+
+impl Net {
+    /// Starts the network under `key`, which must sit where `cfg.claim` says (see `position::grind`).
+    pub async fn start<R: Registry, L: Listings>(key: Keypair, cfg: Config, registry: Arc<R>, listings: Arc<L>) -> Result<Net, String> {
+        let peer_id = key.public().to_peer_id();
+        let kad_proto = StreamProtocol::new(KAD_PROTOCOL);
+        let mut kcfg = kad::Config::new(kad_proto.clone());
+        kcfg.set_replication_factor(NonZeroUsize::new(cfg.k).ok_or("k must be positive")?)
+            .set_parallelism(NonZeroUsize::new(cfg.alpha).ok_or("alpha must be positive")?)
+            .disjoint_query_paths(true)
+            .set_kbucket_inserts(BucketInserts::Manual)
+            .set_record_filtering(StoreInserts::FilterBoth)
+            .set_provider_record_ttl(Some(cfg.provider_ttl))
+            .set_provider_publication_interval(Some(cfg.provider_refresh));
+        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(key)
+            .with_tokio()
+            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+            .map_err(|e| e.to_string())?
+            .with_quic()
+            .with_behaviour(|k| Behaviour {
+                kad: kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg),
+                identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public())),
+                hello: request_response::json::Behaviour::new([(StreamProtocol::new(HELLO_PROTOCOL), ProtocolSupport::Full)], request_response::Config::default()),
+                listings: request_response::json::Behaviour::new([(StreamProtocol::new(LISTINGS_PROTOCOL), ProtocolSupport::Full)], request_response::Config::default()),
+            })
+            .map_err(|e| e.to_string())?
+            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
+            .build();
+        swarm.behaviour_mut().kad.set_mode(Some(match cfg.serve {
+            Serve::Server => Mode::Server,
+            Serve::Client => Mode::Client,
+        }));
+        for a in &cfg.listen {
+            swarm.listen_on(a.clone()).map_err(|e| e.to_string())?;
+        }
+
+        let (tx, rx) = mpsc::channel(256);
+        let (itx, irx) = mpsc::unbounded_channel();
+        let state = State::new(&cfg, kad_proto);
+        tokio::spawn(run(swarm, state, registry.clone(), listings, rx, itx, irx));
+        let net = Net { tx, peer_id, sources: cfg.listing_sources };
+        tokio::spawn(join(net.clone(), registry, cfg.saved.clone()));
+        Ok(net)
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.peer_id
+    }
+
+    async fn ask<T>(&self, cmd: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Result<T, String> {
+        let (reply, answer) = oneshot::channel();
+        self.tx.send(cmd(reply)).await.map_err(|_| "the network has stopped".to_string())?;
+        answer.await.map_err(|_| "the network has stopped".to_string())
+    }
+
+    /// Announces this node as a provider of a site's listings. Refreshed by the table until the node stops.
+    pub async fn provide(&self, site: &str) -> Result<(), String> {
+        self.ask(|r| Cmd::Provide(site::site_key(site), r)).await?
+    }
+
+    /// Finds a site's listings: its providers from the table, kept only if they count, at most one per identity,
+    /// each asked for the site's listings.
+    pub async fn find(&self, site: &str) -> Result<Found, String> {
+        let providers = self.ask(|r| Cmd::Providers(site::site_key(site), r)).await?;
+        let standings = futures::future::join_all(providers.into_iter().filter(|p| *p != self.peer_id).map(|p| async move { (p, self.admit(p).await) })).await;
+        let mut by_identity: Vec<(String, PeerId)> = Vec::new();
+        for (p, s) in standings {
+            if let Standing::Counts(id) = s {
+                if !by_identity.iter().any(|(i, _)| *i == id) {
+                    by_identity.push((id, p));
+                }
+            }
+        }
+        let fetched = futures::future::join_all(by_identity.into_iter().take(MAX_SOURCES).map(|(id, p)| async move { (id, self.fetch(p, site).await) })).await;
+        let mut found = Found::default();
+        for (id, answer) in fetched {
+            let Ok(listings) = answer else { continue };
+            found.sources.push(id);
+            // A provider answers for the site it was asked about; anything else it sends is dropped.
+            for l in listings.into_iter().filter(|l| l.site == site) {
+                if !found.listings.iter().any(|m| m.entry_id == l.entry_id) {
+                    found.listings.push(l);
+                }
+            }
+        }
+        found.checked = found.sources.len() >= self.sources;
+        Ok(found)
+    }
+
+    /// Where a peer stands, meeting it first if need be.
+    pub async fn admit(&self, peer: PeerId) -> Standing {
+        let wait = Duration::from_secs(10);
+        let first = tokio::time::timeout(wait, self.ask(|r| Cmd::Admit(peer, vec![], r))).await;
+        match first {
+            Ok(Ok(Standing::Unreachable)) | Err(_) => {}
+            Ok(Ok(s)) => return s,
+            Ok(Err(_)) => return Standing::Unreachable,
+        }
+        // No address for it yet: ask the table where it is, then try once more.
+        let addrs = self.ask(|r| Cmd::Locate(peer, r)).await.unwrap_or_default();
+        if addrs.is_empty() {
+            return Standing::Unreachable;
+        }
+        match tokio::time::timeout(wait, self.ask(|r| Cmd::Admit(peer, addrs, r))).await {
+            Ok(Ok(s)) => s,
+            _ => Standing::Unreachable,
+        }
+    }
+
+    async fn fetch(&self, peer: PeerId, site: &str) -> Result<Vec<Listing>, String> {
+        let site = site.to_string();
+        tokio::time::timeout(Duration::from_secs(15), self.ask(|r| Cmd::Fetch(peer, site, r)))
+            .await
+            .map_err(|_| "the provider didn't answer".to_string())??
+    }
+
+    pub async fn dial(&self, addr: Multiaddr) -> Result<(), String> {
+        self.tx.send(Cmd::Dial(addr)).await.map_err(|_| "the network has stopped".to_string())
+    }
+
+    /// The peers in the routing table, with their addresses.
+    pub async fn table(&self) -> Vec<(PeerId, Vec<Multiaddr>)> {
+        self.ask(Cmd::Table).await.unwrap_or_default()
+    }
+
+    pub async fn listening(&self) -> Vec<Multiaddr> {
+        self.ask(Cmd::Listening).await.unwrap_or_default()
+    }
+
+    pub async fn save(&self) {
+        let _ = self.tx.send(Cmd::Save).await;
+    }
+}
+
+/// First contact: the saved routing table first, the registry's seeds only if none of those peers counts any more,
+/// then a lookup of the node's own ID, which fills its buckets. Repeated, with a save, every ten minutes.
+async fn join<R: Registry>(net: Net, registry: Arc<R>, saved: Option<PathBuf>) {
+    for (_, addrs) in saved.as_deref().map(load_table).unwrap_or_default() {
+        for a in addrs {
+            let _ = net.dial(a).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    if net.table().await.is_empty() {
+        for (peer, addr) in registry.seeds().await {
+            if peer != net.peer_id {
+                let _ = net.dial(addr).await;
+            }
+        }
+    }
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if !net.table().await.is_empty() {
+            let _ = net.tx.send(Cmd::Bootstrap).await;
+            break;
+        }
+    }
+    loop {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let _ = net.tx.send(Cmd::Bootstrap).await;
+        net.save().await;
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedPeer {
+    peer: String,
+    addrs: Vec<String>,
+}
+
+fn load_table(path: &std::path::Path) -> Vec<(PeerId, Vec<Multiaddr>)> {
+    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
+    let saved: Vec<SavedPeer> = serde_json::from_str(&text).unwrap_or_default();
+    saved
+        .into_iter()
+        .filter_map(|s| Some((s.peer.parse().ok()?, s.addrs.iter().filter_map(|a| a.parse().ok()).collect())))
+        .collect()
+}
+
+fn save_table(path: &std::path::Path, table: &[(PeerId, Vec<Multiaddr>)]) {
+    let saved: Vec<SavedPeer> = table.iter().map(|(p, a)| SavedPeer { peer: p.to_string(), addrs: a.iter().map(|a| a.to_string()).collect() }).collect();
+    if let Ok(text) = serde_json::to_string_pretty(&saved) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+struct State {
+    claim: Claim,
+    rules: Rules,
+    admission_ttl: Duration,
+    announce_listen: bool,
+    kad_proto: StreamProtocol,
+    saved: Option<PathBuf>,
+    admitted: HashMap<PeerId, (String, Instant)>,
+    refused: HashMap<PeerId, Instant>,
+    /// Peers asked who they are and not yet judged.
+    asking: HashSet<PeerId>,
+    /// Addresses of peers that serve the table, from Identify.
+    routable: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Provider records from peers not yet judged.
+    held: HashMap<PeerId, Vec<ProviderRecord>>,
+    waiting: HashMap<PeerId, Vec<oneshot::Sender<Standing>>>,
+    providing: HashMap<QueryId, oneshot::Sender<Result<(), String>>>,
+    finding: HashMap<QueryId, (HashSet<PeerId>, oneshot::Sender<HashSet<PeerId>>)>,
+    locating: HashMap<QueryId, (PeerId, oneshot::Sender<Vec<Multiaddr>>)>,
+    fetching: HashMap<OutboundRequestId, oneshot::Sender<Result<Vec<Listing>, String>>>,
+}
+
+impl State {
+    fn new(cfg: &Config, kad_proto: StreamProtocol) -> State {
+        State {
+            claim: cfg.claim.clone(),
+            rules: cfg.rules,
+            admission_ttl: cfg.admission_ttl,
+            announce_listen: cfg.announce_listen,
+            kad_proto,
+            saved: cfg.saved.clone(),
+            admitted: HashMap::new(),
+            refused: HashMap::new(),
+            asking: HashSet::new(),
+            routable: HashMap::new(),
+            held: HashMap::new(),
+            waiting: HashMap::new(),
+            providing: HashMap::new(),
+            finding: HashMap::new(),
+            locating: HashMap::new(),
+            fetching: HashMap::new(),
+        }
+    }
+
+    fn standing(&self, peer: &PeerId) -> Option<Standing> {
+        if let Some((id, at)) = self.admitted.get(peer) {
+            if at.elapsed() < self.admission_ttl {
+                return Some(Standing::Counts(id.clone()));
+            }
+        }
+        match self.refused.get(peer) {
+            Some(at) if at.elapsed() < self.admission_ttl => Some(Standing::Refused),
+            _ => None,
+        }
+    }
+
+    fn tell(&mut self, peer: &PeerId, s: Standing) {
+        for w in self.waiting.remove(peer).unwrap_or_default() {
+            let _ = w.send(s.clone());
+        }
+    }
+}
+
+fn ask_who(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
+    if st.asking.insert(peer) {
+        swarm.behaviour_mut().hello.send_request(&peer, Hello {});
+    }
+}
+
+fn into_table(swarm: &mut Swarm<Behaviour>, st: &State, peer: &PeerId) {
+    for a in st.routable.get(peer).cloned().unwrap_or_default() {
+        swarm.behaviour_mut().kad.add_address(peer, a);
+    }
+}
+
+async fn run<R: Registry, L: Listings>(
+    mut swarm: Swarm<Behaviour>,
+    mut st: State,
+    registry: Arc<R>,
+    listings: Arc<L>,
+    mut rx: mpsc::Receiver<Cmd>,
+    itx: mpsc::UnboundedSender<Inner>,
+    mut irx: mpsc::UnboundedReceiver<Inner>,
+) {
+    loop {
+        tokio::select! {
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                command(&mut swarm, &mut st, cmd);
+            }
+            Some(inner) = irx.recv() => match inner {
+                Inner::Judged(peer, claim, verdict) => judged(&mut swarm, &mut st, peer, claim, verdict),
+                Inner::Answer(channel, ls) => {
+                    let _ = swarm.behaviour_mut().listings.send_response(channel, ListingsAnswer { listings: ls });
+                }
+            },
+            event = swarm.select_next_some() => event_of(&mut swarm, &mut st, &registry, &listings, &itx, event),
+        }
+    }
+}
+
+fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) {
+    let kad = &mut swarm.behaviour_mut().kad;
+    match cmd {
+        Cmd::Provide(key, reply) => match kad.start_providing(key) {
+            Ok(q) => {
+                st.providing.insert(q, reply);
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e.to_string()));
+            }
+        },
+        Cmd::Providers(key, reply) => {
+            let q = kad.get_providers(key);
+            st.finding.insert(q, (HashSet::new(), reply));
+        }
+        Cmd::Locate(peer, reply) => {
+            let q = kad.get_closest_peers(peer);
+            st.locating.insert(q, (peer, reply));
+        }
+        Cmd::Admit(peer, addrs, reply) => {
+            if let Some(s) = st.standing(&peer) {
+                let _ = reply.send(s);
+                return;
+            }
+            st.waiting.entry(peer).or_default().push(reply);
+            if swarm.is_connected(&peer) {
+                ask_who(swarm, st, peer);
+            } else if swarm.dial(DialOpts::peer_id(peer).addresses(addrs).extend_addresses_through_behaviour().build()).is_err() {
+                st.tell(&peer, Standing::Unreachable);
+            }
+        }
+        Cmd::Fetch(peer, site, reply) => {
+            let id = swarm.behaviour_mut().listings.send_request(&peer, ListingsAsk { site });
+            st.fetching.insert(id, reply);
+        }
+        Cmd::Dial(addr) => {
+            let _ = swarm.dial(addr);
+        }
+        Cmd::Table(reply) => {
+            let _ = reply.send(table_of(swarm));
+        }
+        Cmd::Listening(reply) => {
+            let _ = reply.send(swarm.listeners().cloned().collect());
+        }
+        Cmd::Bootstrap => {
+            let _ = swarm.behaviour_mut().kad.bootstrap();
+        }
+        Cmd::Save => {
+            if let Some(path) = st.saved.clone() {
+                save_table(&path, &table_of(swarm));
+            }
+        }
+    }
+}
+
+fn table_of(swarm: &mut Swarm<Behaviour>) -> Vec<(PeerId, Vec<Multiaddr>)> {
+    let mut out = Vec::new();
+    for bucket in swarm.behaviour_mut().kad.kbuckets() {
+        for e in bucket.iter() {
+            out.push((*e.node.key.preimage(), e.node.value.iter().cloned().collect()));
+        }
+    }
+    out
+}
+
+fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, claim: Claim, verdict: Result<(), Refusal>) {
+    st.asking.remove(&peer);
+    match verdict {
+        Ok(()) => {
+            st.admitted.insert(peer, (claim.identity.clone(), Instant::now()));
+            st.refused.remove(&peer);
+            into_table(swarm, st, &peer);
+            for rec in st.held.remove(&peer).unwrap_or_default() {
+                let _ = swarm.behaviour_mut().kad.store_mut().add_provider(rec);
+            }
+            st.tell(&peer, Standing::Counts(claim.identity));
+        }
+        Err(_) => {
+            st.refused.insert(peer, Instant::now());
+            st.admitted.remove(&peer);
+            st.held.remove(&peer);
+            swarm.behaviour_mut().kad.remove_peer(&peer);
+            st.tell(&peer, Standing::Refused);
+        }
+    }
+}
+
+fn event_of<R: Registry, L: Listings>(
+    swarm: &mut Swarm<Behaviour>,
+    st: &mut State,
+    registry: &Arc<R>,
+    listings: &Arc<L>,
+    itx: &mpsc::UnboundedSender<Inner>,
+    event: SwarmEvent<BehaviourEvent>,
+) {
+    match event {
+        SwarmEvent::NewListenAddr { address, .. } => {
+            if st.announce_listen {
+                swarm.add_external_address(address);
+            }
+        }
+        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+            if st.standing(&peer_id).is_none() {
+                ask_who(swarm, st, peer_id);
+            }
+        }
+        SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } => {
+            if !swarm.is_connected(&peer) && !st.asking.contains(&peer) {
+                st.tell(&peer, Standing::Unreachable);
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+            // Only a peer that serves the table belongs in a routing table; Identify says whether it does.
+            if info.protocols.contains(&st.kad_proto) {
+                st.routable.insert(peer_id, info.listen_addrs);
+                if matches!(st.standing(&peer_id), Some(Standing::Counts(_))) {
+                    into_table(swarm, st, &peer_id);
+                }
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Hello(request_response::Event::Message { peer, message, .. })) => match message {
+            request_response::Message::Request { channel, .. } => {
+                let _ = swarm.behaviour_mut().hello.send_response(channel, st.claim.clone());
+            }
+            request_response::Message::Response { response: claim, .. } => {
+                let (registry, itx, rules) = (registry.clone(), itx.clone(), st.rules);
+                tokio::spawn(async move {
+                    let identity = registry.identity(&claim.identity).await;
+                    let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
+                    let _ = itx.send(Inner::Judged(peer, claim, verdict));
+                });
+            }
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::Hello(request_response::Event::OutboundFailure { peer, .. })) => {
+            st.asking.remove(&peer);
+            st.tell(&peer, Standing::Unreachable);
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Listings(request_response::Event::Message { message, .. })) => match message {
+            request_response::Message::Request { request, channel, .. } => {
+                let (listings, itx) = (listings.clone(), itx.clone());
+                tokio::spawn(async move {
+                    let ls = listings.site(&request.site).await;
+                    let _ = itx.send(Inner::Answer(channel, ls));
+                });
+            }
+            request_response::Message::Response { request_id, response } => {
+                if let Some(reply) = st.fetching.remove(&request_id) {
+                    let _ = reply.send(Ok(response.listings));
+                }
+            }
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::Listings(request_response::Event::OutboundFailure { request_id, error, .. })) => {
+            if let Some(reply) = st.fetching.remove(&request_id) {
+                let _ = reply.send(Err(error.to_string()));
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Kad(e)) => kad_event(swarm, st, e),
+        _ => {}
+    }
+}
+
+fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, e: kad::Event) {
+    match e {
+        kad::Event::InboundRequest { request: kad::InboundRequest::AddProvider { record: Some(rec) } } => {
+            let peer = rec.provider;
+            match st.standing(&peer) {
+                Some(Standing::Counts(_)) => {
+                    let _ = swarm.behaviour_mut().kad.store_mut().add_provider(rec);
+                }
+                Some(_) => {}
+                None => {
+                    st.held.entry(peer).or_default().push(rec);
+                    if swarm.is_connected(&peer) {
+                        ask_who(swarm, st, peer);
+                    }
+                }
+            }
+        }
+        kad::Event::OutboundQueryProgressed { id, result, step, .. } => match result {
+            QueryResult::StartProviding(r) => {
+                if let Some(reply) = st.providing.remove(&id) {
+                    let _ = reply.send(r.map(|_| ()).map_err(|e| e.to_string()));
+                }
+            }
+            QueryResult::GetProviders(r) => {
+                let done = match r {
+                    Ok(GetProvidersOk::FoundProviders { providers, .. }) => {
+                        if let Some((found, _)) = st.finding.get_mut(&id) {
+                            found.extend(providers);
+                        }
+                        step.last
+                    }
+                    _ => true,
+                };
+                if done {
+                    if let Some((found, reply)) = st.finding.remove(&id) {
+                        let _ = reply.send(found);
+                    }
+                    if let Some(mut q) = swarm.behaviour_mut().kad.query_mut(&id) {
+                        q.finish();
+                    }
+                }
+            }
+            QueryResult::GetClosestPeers(r) => {
+                if let Some((target, reply)) = st.locating.remove(&id) {
+                    let addrs = r.ok().and_then(|ok| ok.peers.into_iter().find(|p| p.peer_id == target)).map(|p| p.addrs).unwrap_or_default();
+                    let _ = reply.send(addrs);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
