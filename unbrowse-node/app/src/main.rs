@@ -3,6 +3,7 @@ mod api;
 mod arc;
 mod browse;
 mod chain;
+mod erc8004;
 mod frames;
 mod learn;
 mod network;
