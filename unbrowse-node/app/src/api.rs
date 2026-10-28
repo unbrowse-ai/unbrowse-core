@@ -504,14 +504,15 @@ async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Pa
         Ok(Some(e)) if e.live => e,
         _ => return refuse(StatusCode::NOT_FOUND, "the entry is not live"),
     };
-    if let Err(e) = network::verify_voucher_on_chain(&node.chain, &body.voucher, entry.fee).await {
+    let Ok(paid_for) = entry_id.parse() else { return refuse(StatusCode::BAD_REQUEST, "bad entry id") };
+    if let Err(e) = network::verify_voucher_on_chain(&node.chain, &body.voucher, paid_for, entry.fee).await {
         return refuse(StatusCode::PAYMENT_REQUIRED, &e);
     }
 
     // Run the route.
     let id = route.id.clone();
     let inputs = body.inputs;
-    let who = format!("remote:{}", body.voucher.payer);
+    let who = format!("remote:{:#x}", body.voucher.payer);
     let r = match tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, &who, None))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -527,7 +528,7 @@ async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Pa
 
     store::log_activity(&store::Activity {
         at: store::now(),
-        who: format!("remote:{}", body.voucher.payer),
+        who: format!("remote:{:#x}", body.voucher.payer),
         site: route.site.clone(),
         what: format!("Served {} to a remote caller", route.what),
         kind: "remote-call".into(),

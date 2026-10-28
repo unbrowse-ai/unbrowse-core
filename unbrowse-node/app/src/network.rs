@@ -10,9 +10,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
-use alloy::primitives::{keccak256, Address, FixedBytes, Signature as PrimitiveSig};
+use alloy::primitives::{keccak256, Address, FixedBytes, Signature as PrimitiveSig, U256};
 use alloy::signers::SignerSync;
+use alloy::sol_types::{Eip712Domain, SolStruct};
 use serde::{Deserialize, Serialize};
 use unbrowse_core::KeyStore;
 
@@ -115,48 +117,82 @@ pub async fn search_network(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
 
 // ---- voucher signing and verification ----
 
+alloy::sol! {
+    /// One remote call an agent pays for, as EIP-712 typed data under Settlement's domain (`chain::domain`). It is
+    /// its own type, so its signature can never be redeemed as a running voucher, nor a running voucher's passed off
+    /// as one of these.
+    struct RemoteCall {
+        address payer;
+        address agent;
+        bytes32 entryId;
+        uint256 amount;
+        uint64 epoch;
+        bytes32 nonce;
+    }
+}
+
 /// A signed authorization for one remote call: the calling node's agent proves it authorized the
 /// payment for one entry at one fee.  The serving node verifies the signature and the agent's
 /// authorization on chain before running the route.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Voucher {
-    pub payer: String,
-    pub agent: String,
-    pub entry_id: String,
-    pub amount: f64,
+    pub payer: Address,
+    pub agent: Address,
+    pub entry_id: FixedBytes<32>,
+    /// UNB in its smallest unit, as the contract counts it.
+    pub amount: U256,
     pub epoch: u64,
-    pub nonce: u64,
+    /// Unique per voucher, so the serving node can refuse one it has already run a call for.
+    pub nonce: FixedBytes<32>,
     pub signature: String,
 }
 
-fn voucher_hash(payer: &str, agent: &str, entry_id: &str, amount: f64, epoch: u64, nonce: u64) -> FixedBytes<32> {
-    let msg = format!("unbrowse/remote-call\n{payer}\n{agent}\n{entry_id}\n{amount}\n{epoch}\n{nonce}");
-    keccak256(msg.as_bytes())
+impl Voucher {
+    fn signing_hash(&self, domain: &Eip712Domain) -> FixedBytes<32> {
+        RemoteCall {
+            payer: self.payer,
+            agent: self.agent,
+            entryId: self.entry_id,
+            amount: self.amount,
+            epoch: self.epoch,
+            nonce: self.nonce,
+        }
+        .eip712_signing_hash(domain)
+    }
 }
 
-/// Signs a voucher for a remote call using the agent's key.
+/// A nonce no other voucher from this node carries: the clock in nanoseconds, the process and a counter, hashed.
+fn fresh_nonce() -> FixedBytes<32> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    keccak256([&nanos.to_be_bytes()[..], &std::process::id().to_be_bytes(), &n.to_be_bytes()].concat())
+}
+
+/// Signs a voucher for a remote call using the agent's key, under `domain`.
 pub fn sign_voucher(
     keys: &(dyn KeyStore + Sync),
     agent_index: u32,
-    payer: &str,
-    entry_id: &str,
-    amount: f64,
+    domain: &Eip712Domain,
+    payer: Address,
+    entry_id: FixedBytes<32>,
+    amount: U256,
     epoch: u64,
-    nonce: u64,
 ) -> Result<Voucher, String> {
     let agent_key = chain::agent_signer(keys, agent_index)?;
-    let agent_addr = format!("{:#x}", agent_key.address());
-    let hash = voucher_hash(payer, &agent_addr, entry_id, amount, epoch, nonce);
-    let sig = agent_key.sign_hash_sync(&hash).map_err(|e| e.to_string())?;
-    Ok(Voucher {
-        payer: payer.to_string(),
-        agent: agent_addr,
-        entry_id: entry_id.to_string(),
+    let mut v = Voucher {
+        payer,
+        agent: agent_key.address(),
+        entry_id,
         amount,
         epoch,
-        nonce,
-        signature: format!("0x{}", hex::encode(sig.as_bytes())),
-    })
+        nonce: fresh_nonce(),
+        signature: String::new(),
+    };
+    let sig = agent_key.sign_hash_sync(&v.signing_hash(domain)).map_err(|e| e.to_string())?;
+    v.signature = format!("0x{}", hex::encode(sig.as_bytes()));
+    Ok(v)
 }
 
 /// Recovers the signer's address from a message hash and a hex-encoded 65-byte signature.
@@ -171,35 +207,52 @@ fn recover_signer(hash: &FixedBytes<32>, sig_hex: &str) -> Result<Address, Strin
     sig.recover_address_from_prehash(hash).map_err(|e| format!("signature recovery: {e}"))
 }
 
-/// Verifies a voucher's signature and returns the recovered agent address.
-pub fn verify_voucher(v: &Voucher) -> Result<Address, String> {
-    let hash = voucher_hash(&v.payer, &v.agent, &v.entry_id, v.amount, v.epoch, v.nonce);
-    let recovered = recover_signer(&hash, &v.signature)?;
-    let claimed: Address = v.agent.parse().map_err(|_| "bad agent address in voucher".to_string())?;
-    if recovered != claimed {
+/// Verifies a voucher's signature under `domain` and returns the recovered agent address. A voucher signed for
+/// another chain or another Settlement deployment recovers a different key, so it is refused.
+pub fn verify_voucher(v: &Voucher, domain: &Eip712Domain) -> Result<Address, String> {
+    let recovered = recover_signer(&v.signing_hash(domain), &v.signature)?;
+    if recovered != v.agent {
         return Err("voucher signature doesn't match the claimed agent".into());
     }
     Ok(recovered)
 }
 
-/// Verifies the voucher's signature and checks the agent's authorization on chain.
-pub async fn verify_voucher_on_chain(chain: &chain::Chain, v: &Voucher, entry_fee: f64) -> Result<(), String> {
-    verify_voucher(v)?;
+/// The vouchers this node has run a call for, by agent and nonce, with the epoch each was for. Kept while the epoch
+/// is still accepted, so a voucher pays for one call, not for every call it is resent with.
+static SPENT: Mutex<Vec<(Address, FixedBytes<32>, u64)>> = Mutex::new(Vec::new());
 
-    if v.amount < entry_fee - 1e-9 {
-        return Err(format!("voucher amount {} doesn't cover the fee {}", v.amount, entry_fee));
+/// Marks a voucher spent, unless it already was. Entries for epochs no longer accepted are dropped.
+fn spend(v: &Voucher, epoch: u64) -> Result<(), String> {
+    let mut spent = SPENT.lock().unwrap();
+    spent.retain(|(_, _, e)| e + 1 >= epoch);
+    if spent.iter().any(|(a, n, _)| *a == v.agent && *n == v.nonce) {
+        return Err("this voucher has already paid for a call".into());
+    }
+    spent.push((v.agent, v.nonce, v.epoch));
+    Ok(())
+}
+
+/// Verifies the voucher's signature, that it pays for `entry_id` at its fee, and the agent's authorization on chain,
+/// then marks it spent.
+pub async fn verify_voucher_on_chain(chain: &chain::Chain, v: &Voucher, entry_id: FixedBytes<32>, entry_fee: f64) -> Result<(), String> {
+    let d = chain.deployed()?;
+    verify_voucher(v, &chain::domain(&d))?;
+
+    if v.entry_id != entry_id {
+        return Err("the voucher pays for another entry".into());
+    }
+    if v.amount < chain::unb(entry_fee) {
+        return Err(format!("voucher amount {} doesn't cover the fee {}", chain::to_f(v.amount), entry_fee));
     }
 
-    let payer: Address = v.payer.parse().map_err(|_| "bad payer address in voucher".to_string())?;
-    let agent: Address = v.agent.parse().map_err(|_| "bad agent address in voucher".to_string())?;
-    chain::check_agent(chain, payer, agent).await?;
+    chain::check_agent(chain, v.payer, v.agent).await?;
 
     let epoch = chain::current_epoch(chain).await.unwrap_or(0);
     if v.epoch != epoch && v.epoch + 1 != epoch {
         return Err("voucher epoch is too old".into());
     }
 
-    Ok(())
+    spend(v, epoch)
 }
 
 // ---- remote call (calling side) ----
@@ -216,14 +269,13 @@ pub async fn call_remote(
     let endpoint = find_endpoint(contributor).ok_or_else(|| format!("can't reach the node at {contributor}"))?;
 
     let epoch = chain::current_epoch(chain).await.unwrap_or(0);
-    let nonce = store::now();
     let me = chain::owner_address(keys)?;
-    let payer = format!("{me:#x}");
 
     let entry_id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
     let (_, ev) = chain::entry_by_hash(chain, entry_id).await?.ok_or("the entry isn't on the chain")?;
 
-    let voucher = sign_voucher(keys, agent_index, &payer, entry_id_hex, ev.fee, epoch, nonce)?;
+    let domain = chain::domain(&chain.deployed()?);
+    let voucher = sign_voucher(keys, agent_index, &domain, me, entry_id, chain::unb(ev.fee), epoch)?;
 
     let body = serde_json::json!({ "inputs": inputs, "voucher": voucher });
 
@@ -246,4 +298,64 @@ pub async fn call_remote(
     }
 
     resp.json().await.map_err(|e| format!("bad response from remote node: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn domain(chain_id: u64, settlement: Address) -> Eip712Domain {
+        chain::domain(&chain::Deployment { settlement, chain_id, ..Default::default() })
+    }
+
+    fn signed(d: &Eip712Domain) -> Voucher {
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let payer = chain::owner_address(&keys).unwrap();
+        sign_voucher(&keys, 0, d, payer, FixedBytes::repeat_byte(7), chain::unb(0.5), 3).unwrap()
+    }
+
+    #[test]
+    fn a_voucher_verifies_under_the_domain_it_was_signed_for() {
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        assert_eq!(verify_voucher(&v, &d).unwrap(), v.agent);
+    }
+
+    #[test]
+    fn a_voucher_signed_for_another_chain_is_refused() {
+        let v = signed(&domain(5042002, Address::repeat_byte(1)));
+        assert!(verify_voucher(&v, &domain(5042, Address::repeat_byte(1))).is_err());
+    }
+
+    #[test]
+    fn a_voucher_signed_for_another_settlement_is_refused() {
+        let v = signed(&domain(5042, Address::repeat_byte(1)));
+        assert!(verify_voucher(&v, &domain(5042, Address::repeat_byte(2))).is_err());
+    }
+
+    #[test]
+    fn a_voucher_whose_terms_were_changed_is_refused() {
+        let d = domain(5042, Address::repeat_byte(1));
+        let mut v = signed(&d);
+        v.amount = chain::unb(5.0);
+        assert!(verify_voucher(&v, &d).is_err(), "a raised amount");
+        let mut v = signed(&d);
+        v.entry_id = FixedBytes::repeat_byte(8);
+        assert!(verify_voucher(&v, &d).is_err(), "another entry");
+    }
+
+    #[test]
+    fn a_voucher_pays_for_one_call() {
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        spend(&v, 3).unwrap();
+        assert!(spend(&v, 3).is_err(), "resent");
+        assert!(spend(&signed(&d), 3).is_ok(), "a fresh voucher from the same agent");
+    }
+
+    #[test]
+    fn two_vouchers_signed_at_once_differ() {
+        assert_ne!(fresh_nonce(), fresh_nonce());
+    }
 }
