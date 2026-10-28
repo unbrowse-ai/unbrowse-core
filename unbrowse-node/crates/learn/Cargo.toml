@@ -22,8 +22,10 @@ sha2 = "0.10"
 thiserror = "2"
 url = "2"
 dirs = "5"
-wreq = "6.0.0-rc.31"
-wreq-util = "3.0.0-rc.14"
+# A browser always asks for a compressed body, and so does the replay: the profile's accept-encoding with the
+# decoders behind it. A body asked for uncompressed is a different client, and some sites send it at a crawl.
+wreq = { version = "6.0.0-rc.31", features = ["gzip", "deflate", "brotli", "zstd"] }
+wreq-util = { version = "3.0.0-rc.14", features = ["emulation-compression"] }
 scraper = "0.20"
 
 [dev-dependencies]
