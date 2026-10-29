@@ -16,7 +16,7 @@ const Res = types.Res;
 pub const Screen = enum { node, live, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
-pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing, code_key, restore_key };
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing, code_key, restore_key, import_logins };
 pub const Move = enum { faucet, deposit, withdraw, pledge, unpledge };
 
 pub const Text = live.Text;
@@ -68,6 +68,8 @@ pub const App = struct {
     revealed_key: Text = .{},
     /// The recovery phrase while it is shown; wiped on hide, on leaving the screen, and with every dialog's close.
     phrase: ?[]u8 = null,
+    /// What the last password import did, as the node answered (counts only, no passwords).
+    imported: ?[]u8 = null,
 
     activity_tab: usize = 0,
     exclude: ui.TextBuffer = .{},
@@ -89,6 +91,7 @@ pub const App = struct {
     pub fn deinit(a: *App) void {
         a.forgetSecrets();
         a.clearRun();
+        a.wipe(&a.imported);
         a.eye.deinit();
         a.picture.deinit();
         a.toaster.deinit();
@@ -110,7 +113,7 @@ pub const App = struct {
             .wallet => &.{ .wallet, .agents_list, .agents_spend },
             .vault => &.{ .sessions, .vault_list },
             .board => &.{ .board, .wallet },
-            .settings => &.{},
+            .settings => &.{.browsers},
         };
     }
 
@@ -145,6 +148,7 @@ pub const App = struct {
         a.dialog_open = true;
         a.err.len = 0;
         a.clearRun();
+        a.wipe(&a.imported);
         for (&a.fields) |*f| f.clear();
     }
 
@@ -246,6 +250,8 @@ pub const App = struct {
         } else if (is(name, "frame")) {
             a.picture.note(scratch, data);
             a.fetchPicture();
+        } else if (is(name, "browser")) {
+            a.store.fetch(.browsers);
         } else if (is(name, "identity") or is(name, "chain")) {
             for ([_]Res{ .identity, .chain_status, .wallet, .agents_spend, .routes_on_chain }) |r| a.store.fetch(r);
         }
@@ -314,6 +320,11 @@ pub const App = struct {
                 a.wipe(&a.revealed);
                 a.revealed = a.gpa.dupe(u8, v) catch null;
                 std.crypto.secureZero(u8, @constCast(v));
+            },
+            .vault_import => {
+                a.wipe(&a.imported);
+                a.imported = a.gpa.dupe(u8, d.text) catch null;
+                a.store.fetch(.vault_list);
             },
             .wallet_phrase => {
                 const v = std.json.parseFromSliceLeaky([]const u8, d.arena, d.text, types.parse_options) catch return;

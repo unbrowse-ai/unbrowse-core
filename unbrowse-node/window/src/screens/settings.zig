@@ -38,6 +38,8 @@ pub fn view(a: *App, c: *ui.Context) void {
         f.end();
     }
     look.rule(c);
+    browser(a, c);
+    look.rule(c);
     const sec = section(c, "Mapping", "Sites your node never learns from: a walk there is refused before the browser opens.");
     defer sec.end();
     {
@@ -68,6 +70,54 @@ pub fn view(a: *App, c: *ui.Context) void {
         setExcluded(a, s.excluded, host, null);
         a.exclude.clear();
     }
+}
+
+/// The browser the node walks and browses in: the Chromium browsers on this Mac, and Chrome for Testing to download.
+fn browser(a: *App, c: *ui.Context) void {
+    const sec = section(c, "Browser", "The browser the node walks and browses in. Any Chromium browser works: Chrome, Brave, Edge, Arc, Vivaldi. Safari and Firefox can't be driven the way the node records. A new choice applies to the next browser the node starts.");
+    defer sec.end();
+    const v = a.store.get(.browsers) orelse return look.body(c, a.store.err(.browsers) orelse "Looking for browsers…");
+    const busy = a.store.busy().len > 0;
+    if (v.using == null and !v.downloading) look.status(c, .fail, "No browser: agents can't browse until you install Chrome or download Chrome for Testing");
+    var has_download = false;
+    if (v.found.len > 0) {
+        const box = ui.div(c).column().wFull().bg(c.theme.surface).rounded(10).border(look.x(c).frame).clip();
+        defer box.end();
+        for (v.found, 0..) |f, i| {
+            has_download = has_download or f.downloaded;
+            if (i > 0) look.rule(c);
+            ui.key(c, f.path);
+            const r = ui.div(c).row().wFull().px(12).py(8).gap(12).itemsCenter();
+            defer r.end();
+            {
+                const w = ui.div(c).column().grow().minW(0).gap(2);
+                defer w.end();
+                look.label(c, f.name);
+                ui.text(c, f.path, .{ .size = 12, .mono = true, .color = look.x(c).text2, .wrap = true });
+            }
+            if (same(v.using, f.path)) {
+                look.status(c, .ok, if (same(v.chosen, f.path)) "In use, your choice" else "In use");
+            } else if (look.secondary(c, c.print("Use {s}", .{f.name}), .{ .size = .xs, .disabled = busy })) {
+                a.store.actWith(.generic, "choose", "choose_browser", .{ .path = f.path });
+            }
+        }
+    }
+    {
+        const r = ui.div(c).row().gap(8).itemsCenter();
+        defer r.end();
+        if (v.chosen != null and look.ghost(c, "Let the node pick", .{ .size = .sm, .disabled = busy }))
+            a.store.actWith(.generic, "choose", "choose_browser", .{ .path = @as(?[]const u8, null) });
+        if (v.downloading) {
+            look.status(c, .running, "Downloading Chrome for Testing");
+        } else if (!has_download and look.secondary(c, "Download Chrome for Testing", .{ .disabled = busy })) {
+            a.store.act(.generic, "download", "download_browser", "{}");
+        }
+    }
+    if (v.download_error) |e| look.status(c, .fail, c.print("The download failed: {s}", .{e}));
+}
+
+fn same(a: ?[]const u8, b: []const u8) bool {
+    return if (a) |s| std.mem.eql(u8, s, b) else false;
 }
 
 /// "https://www.ocbc.com/x" → "www.ocbc.com".

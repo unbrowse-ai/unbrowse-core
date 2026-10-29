@@ -440,3 +440,54 @@ test "every screen renders" {
         snap(&t, std.fmt.bufPrint(&buf, "screen-{s}", .{@tagName(s)}) catch unreachable);
     }
 }
+
+test "settings choose the browser; an import says what it kept and what to delete" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var arena = scratch();
+    defer arena.deinit();
+    a.store.put(.browsers, "{\"using\":\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\",\"chosen\":null,\"found\":[" ++
+        "{\"name\":\"Google Chrome\",\"path\":\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\",\"downloaded\":false}," ++
+        "{\"name\":\"Brave\",\"path\":\"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\",\"downloaded\":false}],\"downloading\":false,\"download_error\":null}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1100 });
+    defer t.deinit();
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.hasText("In use"));
+    try std.testing.expect(t.hasText("Download Chrome for Testing"));
+    try std.testing.expect(!t.hasText("Let the node pick"));
+    snap(&t, "test-browser");
+    try t.clickText("Use Brave");
+    try std.testing.expectEqualStrings("choose_browser {\"path\":\"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\"}", a.store.lastLog());
+    a.store.busy_len = 0;
+    // The owner's choice: it says so, and the node can be given the pick back.
+    a.store.put(.browsers, "{\"using\":\"/b\",\"chosen\":\"/b\",\"found\":[{\"name\":\"Brave\",\"path\":\"/b\",\"downloaded\":false},{\"name\":\"Chrome for Testing\",\"path\":\"/t\",\"downloaded\":true}],\"downloading\":false,\"download_error\":null}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("In use, your choice"));
+    try std.testing.expect(!t.hasText("Download Chrome for Testing"));
+    try t.clickText("Let the node pick");
+    try std.testing.expectEqualStrings("choose_browser {\"path\":null}", a.store.lastLog());
+    a.store.busy_len = 0;
+
+    a.go(.vault);
+    t.settle(1);
+    try t.clickText("Import passwords");
+    t.settle(1);
+    try std.testing.expect(t.hasText("Firefox"));
+    @import("screens/vault.zig").importText(a, "Chrome Passwords.csv", "url,username,password\nhttps://x.example,me,pw\n");
+    try std.testing.expectEqualStrings("vault_import {\"csv\":\"url,username,password\\nhttps://x.example,me,pw\\n\"}", a.store.lastLog());
+    a.done(.{ .tag = .vault_import, .label = "import", .ok = true, .text = "{\"added\":12,\"codes\":1,\"known\":2,\"skipped\":[{\"why\":\"no address on the web\",\"count\":3}]}", .arena = arena.allocator() });
+    t.settle(1);
+    try std.testing.expect(t.containsText("Imported 12 logins from Chrome Passwords.csv."));
+    try std.testing.expect(t.hasText("Left out 3: no address on the web"));
+    try std.testing.expect(t.hasText("Delete Chrome Passwords.csv now: it holds every password in plain text."));
+    snap(&t, "test-import");
+    t.settle(2);
+    try t.clickText("Done");
+    t.settle(1);
+    try std.testing.expect(!a.dialog_open);
+}
