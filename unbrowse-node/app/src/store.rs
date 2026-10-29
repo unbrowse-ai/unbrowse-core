@@ -172,7 +172,25 @@ pub struct Route {
     /// what to send. Its `graph` is then empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<SocketRoute>,
+    /// For a route made from another contributor's listed body (`recipe::into_route`): where it came from. Such a route
+    /// runs under this node's own session and is never this node's to list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<Fetched>,
     pub graph: Graph,
+}
+
+/// The listing a fetched route's body came from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Fetched {
+    /// The entry on the Settlement contract (hex), and the route it lists.
+    pub entry_id: String,
+    pub route_id: String,
+    /// The contributor's identity: its ERC-8004 `agentId`, or its wallet on a devnet with no registry.
+    pub agent_id: String,
+    pub content_id: String,
+    /// What the contributor says the route does: their words, kept as data (R2.25).
+    pub listed_as: String,
+    pub fetched_at: u64,
 }
 
 /// A frame sent over a page's socket, as a route: the socket's address and the headers the page chose to open it
@@ -233,6 +251,7 @@ impl Route {
             listing: None,
             yours: false,
             socket: None,
+            fetched: None,
             graph,
         })
     }

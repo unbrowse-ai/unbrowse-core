@@ -981,13 +981,40 @@ pub async fn holding(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str
 pub struct EntryView {
     pub live: bool,
     pub fee: f64,
+    /// The hash of the entry's domain in its canonical form (`domain_hash`).
+    #[serde(skip)]
+    pub domain_hash: FixedBytes<32>,
+}
+
+/// The hash the contract keys an entry's domain by: its `canonicalDomain` (ASCII lowercase, no trailing dot), hashed.
+pub fn domain_hash(domain: &str) -> FixedBytes<32> {
+    let d = domain.strip_suffix('.').unwrap_or(domain);
+    keccak256(d.to_ascii_lowercase().as_bytes())
 }
 
 pub async fn entry(chain: &Chain, route_id: &str) -> Result<Option<EntryView>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let e = LeanSettlement::new(d.settlement, &p).entry(entry_id(route_id)).call().await.map_err(|e| e.to_string())?;
-    Ok((e.contributor != Address::ZERO).then(|| EntryView { live: e.live, fee: to_f(e.fee) }))
+    Ok((e.contributor != Address::ZERO).then(|| EntryView { live: e.live, fee: to_f(e.fee), domain_hash: e.domainHash }))
+}
+
+/// Posts a listing root (R2.17, R2.19): anyone may, with no bond. Returns the transaction and the block the root is
+/// first recorded in, which a root posted before keeps.
+pub async fn post_root(chain: &Chain, keys: &(dyn KeyStore + Sync), root: FixedBytes<32>) -> Result<(String, u64), String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let tx = send!(s.postRoot(root), "posting the listing root");
+    let block = s.rootBlock(root).call().await.map_err(|e| e.to_string())?;
+    Ok((tx, block))
+}
+
+/// The block a listing root was first posted in; zero when it never was.
+pub async fn root_block(chain: &Chain, root: FixedBytes<32>) -> Result<u64, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).rootBlock(root).call().await.map_err(|e| e.to_string())
 }
 
 pub async fn authorize(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32, cap: f64, expiry: u64) -> Result<String, String> {
@@ -1211,7 +1238,7 @@ pub fn voucher_digest(d: &Deployment, v: &LeanSettlement::Voucher) -> FixedBytes
 
 /// Sorted-pair Merkle tree over already-hashed leaves (OpenZeppelin's MerkleProof convention). Returns the root
 /// and each leaf's proof.
-fn merkle(leaves: &[FixedBytes<32>]) -> (FixedBytes<32>, Vec<Vec<FixedBytes<32>>>) {
+pub(crate) fn merkle(leaves: &[FixedBytes<32>]) -> (FixedBytes<32>, Vec<Vec<FixedBytes<32>>>) {
     let pair = |a: FixedBytes<32>, b: FixedBytes<32>| if a <= b { keccak256([a.as_slice(), b.as_slice()].concat()) } else { keccak256([b.as_slice(), a.as_slice()].concat()) };
     let mut proofs: Vec<Vec<FixedBytes<32>>> = vec![Vec::new(); leaves.len()];
     let mut level: Vec<(FixedBytes<32>, Vec<usize>)> = leaves.iter().enumerate().map(|(i, l)| (*l, vec![i])).collect();
@@ -1610,7 +1637,7 @@ pub async fn entry_by_hash(chain: &Chain, id: FixedBytes<32>) -> Result<Option<(
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let e = LeanSettlement::new(d.settlement, &p).entry(id).call().await.map_err(|e| e.to_string())?;
-    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: to_f(e.fee) })))
+    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: to_f(e.fee), domain_hash: e.domainHash })))
 }
 
 /// The EIP-712 domain the Settlement contract signs under: its name and version, this chain and its own address. A

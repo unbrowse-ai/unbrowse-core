@@ -69,6 +69,10 @@ pub struct Listing {
     pub description: String,
     pub contributor: String,
     pub fee: f64,
+    /// The contributor's signed listing with its proof of inclusion in a posted root, which the network carries as it
+    /// is: the node that reads it checks it. Absent from a node that predates signed listings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<serde_json::Value>,
 }
 
 /// Where a node's own listings for a site come from when a seeker asks it.
@@ -989,7 +993,7 @@ mod tests {
     use super::*;
 
     fn listing(id: &str, site: &str) -> Listing {
-        Listing { entry_id: id.into(), site: site.into(), description: String::new(), contributor: "0xc".into(), fee: 1.0 }
+        Listing { entry_id: id.into(), site: site.into(), description: String::new(), contributor: "0xc".into(), fee: 1.0, signed: None }
     }
 
     #[test]

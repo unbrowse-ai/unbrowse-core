@@ -9,10 +9,12 @@ mod frames;
 mod hands;
 mod import;
 mod learn;
+mod listing;
 mod network;
 mod passkey;
 mod peers;
 mod rank;
+mod recipe;
 mod run;
 mod socket;
 mod store;
@@ -514,11 +516,27 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     if route.yours {
         return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
     }
-    if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
-        let why = "the suggested starting fee; it moves with demand and the market".to_string();
-        chain::set_fee(&node.chain, node.key()?, STARTING_FEE, Some(why)).await?;
+    if route.fetched.is_some() {
+        return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
     }
-    let tx = chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?;
+    // The body others will fetch, with nothing of the owner's in it; a route that can't be shared is refused here,
+    // before anything is written to the chain.
+    let body = recipe::of_route(&route)?;
+    let me = chain::owner_address(node.key()?)?;
+    let entry = chain::entry_by_hash(&node.chain, chain::entry_id(&id)).await?;
+    // A route listed and still live is listed again only as a new version of its body (R2.6): the entry stands.
+    let tx = match entry {
+        Some((by, e)) if e.live && by == me => route.listing.as_ref().map(|l| l.tx.clone()).unwrap_or_default(),
+        _ => {
+            if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
+                let why = "the suggested starting fee; it moves with demand and the market".to_string();
+                chain::set_fee(&node.chain, node.key()?, STARTING_FEE, Some(why)).await?;
+            }
+            chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?
+        }
+    };
+    // Signed, and under a posted root, before the network hears of it (R2.19).
+    listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body).await?;
     // Set on the record as it is now: a call that ran meanwhile keeps its stats.
     let listing = store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true };
     let route = store::update_route(&id, |r| r.listing = Some(listing))?.ok_or("the route was deleted while it was listed; delist the entry")?;
