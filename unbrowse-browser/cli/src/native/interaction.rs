@@ -127,8 +127,10 @@ pub async fn hover(
 }
 
 /// Fills `value` into the element. With `on_site`, only if the element's own document, the frame it sits in and
-/// not the page around it, is on that site (the site itself or a host under it): a value meant for one site never
-/// goes into another site's frame embedded in its page.
+/// not the page around it, is on that site (the site itself or a host under it, and the scheme and port when the
+/// site is given as an origin): a value meant for one site never goes into another site's frame embedded in its
+/// page. A site-bound value is written into the checked element itself, never sent as keyboard input, which lands
+/// wherever focus is when it arrives.
 #[allow(clippy::too_many_arguments)]
 pub async fn fill(
     client: &CdpClient,
@@ -158,6 +160,7 @@ pub async fn fill(
                 "the field is in a document from {origin}, not on {site}: nothing was filled"
             ));
         }
+        return write_into_element(client, &effective_session_id, &object_id, value).await;
     }
 
     // Focus the element
@@ -207,6 +210,54 @@ pub async fn fill(
         .await?;
 
     Ok(())
+}
+
+/// Writes `value` into the element `object_id` names, through its own value setter, then tells the page with the
+/// events typing would fire. The write is bound to that object: no other element, and no other frame, can receive
+/// it. A field that is disabled, read-only or holds no text value gets nothing.
+async fn write_into_element(
+    client: &CdpClient,
+    session: &str,
+    object_id: &str,
+    value: &str,
+) -> Result<(), String> {
+    let written = client
+        .send_command_typed::<_, Value>(
+            "Runtime.callFunctionOn",
+            &CallFunctionOnParams {
+                function_declaration: r#"function(v) {
+                    if (this.disabled || this.readOnly) return 'the field is not editable';
+                    // The prototype's setter, not an instance override, so frameworks that track the
+                    // value see the change.
+                    let p = Object.getPrototypeOf(this), d;
+                    while (p && !(d = Object.getOwnPropertyDescriptor(p, 'value'))) p = Object.getPrototypeOf(p);
+                    if (!d || !d.set) return 'the field holds no text value';
+                    this.focus();
+                    d.set.call(this, v);
+                    this.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: v }));
+                    this.dispatchEvent(new Event('change', { bubbles: true }));
+                    return this.value === v ? '' : 'the field did not take the value';
+                }"#
+                .to_string(),
+                object_id: Some(object_id.to_string()),
+                arguments: Some(vec![CallArgument {
+                    value: Some(Value::String(value.to_string())),
+                    object_id: None,
+                }]),
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(session),
+        )
+        .await?;
+    if written.get("exceptionDetails").is_some() {
+        return Err("the field could not be filled".into());
+    }
+    match written["result"]["value"].as_str() {
+        Some("") => Ok(()),
+        Some(why) => Err(format!("{why}: nothing was filled")),
+        None => Err("the field could not be filled".into()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1449,13 +1500,27 @@ async fn element_origin(client: &CdpClient, session: &str, object_id: &str, fram
 }
 
 /// Whether a serialized origin (`https://login.example.com`) is on `site`: the site's own host or a host under it.
+/// A site given as an origin (`https://example.org:2083`) also pins the scheme and port the login was saved for.
 /// An opaque origin (`null`) is on no site.
 pub fn origin_on_site(origin: &str, site: &str) -> bool {
-    let site = site.trim().trim_matches('.').to_ascii_lowercase();
-    let Some(host) = url::Url::parse(origin).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else {
+    let Ok(field) = url::Url::parse(origin) else { return false };
+    let Some(host) = field.host_str().map(str::to_ascii_lowercase) else {
         return false;
     };
-    !site.is_empty() && (host == site || host.ends_with(&format!(".{site}")))
+    let site = site.trim();
+    let site_host = if site.contains("://") {
+        let Ok(login) = url::Url::parse(site) else { return false };
+        if login.scheme() != field.scheme() || login.port_or_known_default() != field.port_or_known_default() {
+            return false;
+        }
+        match login.host_str() {
+            Some(h) => h.to_ascii_lowercase(),
+            None => return false,
+        }
+    } else {
+        site.trim_matches('.').to_ascii_lowercase()
+    };
+    !site_host.is_empty() && (host == site_host || host.ends_with(&format!(".{site_host}")))
 }
 
 #[cfg(test)]
@@ -1465,11 +1530,23 @@ mod origin_tests {
     #[test]
     fn a_field_is_on_its_site_only_from_that_site_or_under_it() {
         assert!(origin_on_site("https://github.com", "github.com"));
+        assert!(origin_on_site("https://example.org:2083", "https://example.org:2083"));
+        assert!(origin_on_site("https://login.example.org:2083", "https://example.org:2083"));
         assert!(origin_on_site("https://login.github.com:8443", "github.com"));
         assert!(!origin_on_site("https://github.com.evil.example", "github.com"));
         assert!(!origin_on_site("https://notgithub.com", "github.com"));
         assert!(!origin_on_site("null", "github.com"), "a sandboxed frame is on no site");
         assert!(!origin_on_site("", "github.com"));
         assert!(!origin_on_site("https://github.com", ""));
+    }
+
+    #[test]
+    fn a_login_given_as_an_origin_fills_only_its_scheme_and_port() {
+        assert!(!origin_on_site("http://example.org:2083", "https://example.org:2083"));
+        assert!(!origin_on_site("https://example.org", "https://example.org:2083"));
+        assert!(!origin_on_site("https://example.org:8443", "https://example.org"));
+        assert!(origin_on_site("https://example.org:443", "https://example.org"));
+        assert!(!origin_on_site("https://example.org.evil.test", "https://example.org"));
+        assert!(!origin_on_site("https://example.org", "not a url://"));
     }
 }
