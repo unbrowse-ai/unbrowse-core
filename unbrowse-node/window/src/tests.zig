@@ -236,7 +236,7 @@ test "the recovery phrase is shown on ask and wiped on hide; a restore says what
     var arena = scratch();
     defer arena.deinit();
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1400 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1900 });
     defer t.deinit();
     a.go(.wallet);
     t.settle(1);
