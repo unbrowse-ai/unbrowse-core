@@ -16,6 +16,7 @@ test {
     _ = @import("live.zig");
     _ = @import("burst.zig");
     _ = @import("picture.zig");
+    _ = @import("hands.zig");
     _ = @import("screens/lanes.zig");
 }
 
@@ -420,6 +421,107 @@ test "Live fits a narrow window" {
     t.settle(1.5);
     try std.testing.expect(t.hasText("The walk"));
     snap(&t, "live-narrow");
+}
+
+/// The picture's place on the Browser screen, as last laid out.
+fn pictureRect(t: *ui.Tester) ?ui.Rect {
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .texture => return n.rect,
+        else => {},
+    };
+    return null;
+}
+
+/// The value of a number field in the store log's last JSON body.
+fn logged(a: *App, s: std.mem.Allocator, field: []const u8) ?f64 {
+    const line = a.store.lastLog();
+    const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, s, line[sp + 1 ..], .{}) catch return null;
+    return switch (v.object.get(field) orelse return null) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+test "an agent's ask brings the owner to the page: clicks and keys on its picture go to it, and Done gives it back" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    const ask = "{\"id\":\"ask-1\",\"site\":\"linkedin.com\",\"why\":\"sign in to LinkedIn\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290}";
+    a.store.put(.hands, "{\"browsers\":[{\"site\":\"linkedin.com\",\"url\":\"https://www.linkedin.com/login\",\"held\":false,\"walk\":\"hands:linkedin.com\"}],\"asks\":[" ++ ask ++ "],\"watching\":null}");
+    a.event("hands", "{\"kind\":\"ask\",\"site\":\"linkedin.com\",\"ask\":" ++ ask ++ "}", s);
+    t.settle(1);
+    // From any screen, the top bar says who needs the owner, and takes them there.
+    try std.testing.expect(t.hasText("Claude Code needs you on linkedin.com"));
+    try t.clickText("Claude Code needs you on linkedin.com");
+    t.settle(1);
+    try std.testing.expect(a.screen == .hands);
+    try std.testing.expectEqualStrings("hands_watch {\"site\":\"linkedin.com\"}", a.store.lastLog());
+    try std.testing.expect(t.hasText("Claude Code asks you to sign in to LinkedIn"));
+    try std.testing.expect(t.containsText("waits 4:50 more"));
+    try std.testing.expect(t.hasText("Waiting for the page's picture."));
+    const d = try @import("picture.zig").decode(std.testing.allocator, @embedFile("testdata/frame.jpg"));
+    a.hands_pic.put("hands:linkedin.com", 1, false, d.bgra, d.w, d.h);
+    t.settle(1);
+    const r = pictureRect(&t) orelse return error.NoPicture;
+    // A click a quarter of the way across and three quarters down is that point on the page.
+    t.click(r.x + r.w * 0.25, r.y + r.h * 0.75);
+    t.settle(0.2);
+    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "hands_input {\"site\":\"linkedin.com\",\"kind\":\"click\""));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), logged(a, s, "x").?, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), logged(a, s, "y").?, 0.01);
+    try std.testing.expect(t.containsText("Typing goes to the page"));
+    // The click focused the picture: typing and keys go to the page.
+    t.typeText("me@example.com");
+    try std.testing.expectEqualStrings("hands_input {\"site\":\"linkedin.com\",\"kind\":\"text\",\"text\":\"me@example.com\"}", a.store.lastLog());
+    t.key(.tab);
+    try std.testing.expectEqualStrings("hands_input {\"site\":\"linkedin.com\",\"kind\":\"key\",\"key\":\"Tab\"}", a.store.lastLog());
+    t.key(.backspace);
+    try std.testing.expectEqualStrings("hands_input {\"site\":\"linkedin.com\",\"kind\":\"key\",\"key\":\"Backspace\"}", a.store.lastLog());
+    t.key(.enter);
+    try std.testing.expectEqualStrings("hands_input {\"site\":\"linkedin.com\",\"kind\":\"key\",\"key\":\"Enter\"}", a.store.lastLog());
+    // The wheel over the picture scrolls the page, not the window.
+    t.scroll(r.x + r.w * 0.5, r.y + r.h * 0.5, -40);
+    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"kind\":\"scroll\"") != null);
+    try std.testing.expect(logged(a, s, "dy").? > 0);
+    snap(&t, "hands-ask");
+    // The node says the owner has the page now; Done gives it back and offers to keep the login.
+    a.store.put(.hands, "{\"browsers\":[{\"site\":\"linkedin.com\",\"url\":\"https://www.linkedin.com/feed/\",\"held\":true,\"walk\":\"hands:linkedin.com\"}],\"asks\":[" ++ ask ++ "],\"watching\":\"linkedin.com\"}");
+    t.settle(0.5);
+    try std.testing.expect(t.hasText("You have the page"));
+    try t.clickText("Done, give it back");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"linkedin.com\",\"done\":true}", a.store.lastLog());
+    a.store.put(.hands, "{\"browsers\":[{\"site\":\"linkedin.com\",\"url\":\"https://www.linkedin.com/feed/\",\"held\":false,\"walk\":\"hands:linkedin.com\"}],\"asks\":[],\"watching\":\"linkedin.com\"}");
+    t.settle(0.5);
+    try std.testing.expect(t.hasText("Keep this login for linkedin.com?"));
+    try t.clickText("Save login");
+    t.settle(0.5);
+    try std.testing.expect(a.dialog == .add_login and a.dialog_open);
+    try std.testing.expectEqualStrings("linkedin.com", a.fields[0].text());
+    try std.testing.expect(a.login_kind == 1);
+    // Leaving the screen stops the picture.
+    a.close();
+    a.go(.node);
+    try std.testing.expectEqualStrings("hands_stop {}", a.store.lastLog());
+}
+
+test "Browser with no browser open says how one opens" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    a.store.put(.hands, "{\"browsers\":[],\"asks\":[],\"watching\":null}");
+    try t.clickText("Browser");
+    t.settle(1);
+    try std.testing.expect(a.screen == .hands);
+    try std.testing.expect(t.containsText("A site's browser opens when an agent browses it"));
 }
 
 test "every screen renders" {

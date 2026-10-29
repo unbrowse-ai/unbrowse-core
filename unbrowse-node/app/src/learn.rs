@@ -1064,6 +1064,14 @@ impl Marks {
     }
 }
 
+/// Ends `site`'s flow now: the learner's next flow starts here, and nothing before it is read with what comes after.
+/// For a stretch of browsing that is the owner's alone (`hands`), never a route's.
+pub fn end_flow(site: &str) {
+    let site = site_of(site);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    Marks::ended(&site, now).write(&site);
+}
+
 fn log_of(site: &str) -> std::path::PathBuf {
     crate::browse::capture_dir().join(format!("{}.jsonl", crate::browse::session_of(site)))
 }

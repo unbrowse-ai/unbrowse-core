@@ -21,6 +21,7 @@ const vault = @import("screens/vault.zig");
 const settings = @import("screens/settings.zig");
 const board = @import("screens/board.zig");
 const live_screen = @import("screens/live.zig");
+const hands_screen = @import("screens/hands.zig");
 
 pub fn view(a: *App, c: *ui.Context) void {
     look.apply(c);
@@ -39,12 +40,12 @@ pub fn view(a: *App, c: *ui.Context) void {
         topbar(a, c);
         const sheet = ui.div(c).column().grow().wFull().minW(0).bg(c.theme.surface).border(x.frame).rounded(12).clip();
         defer sheet.end();
-        // Activity scrolls its own list; the rest scroll the page.
-        if (a.screen == .activity) {
+        // Activity scrolls its own list, and Browser's wheel goes to the page it shows; the rest scroll the page.
+        if (a.screen == .activity or a.screen == .hands) {
             const page = ui.div(c).column().sizeFull().px(28).pt(24).gap(18);
             defer page.end();
             banners(a, c);
-            activity.view(a, c);
+            if (a.screen == .activity) activity.view(a, c) else hands_screen.view(a, c);
         } else {
             const sc = ui.div(c).column().sizeFull().scrollY().px(28).py(24).gap(18);
             defer sc.end();
@@ -58,7 +59,7 @@ pub fn view(a: *App, c: *ui.Context) void {
                 .access => access.view(a, c),
                 .board => board.view(a, c),
                 .settings => settings.view(a, c),
-                .activity => {},
+                .activity, .hands => {},
             }
         }
     }
@@ -91,6 +92,7 @@ fn sidebar(a: *App, c: *ui.Context) void {
         ui.text(c, label, .{ .size = 13.5, .weight = if (on) .semibold else .medium, .color = if (on) c.theme.text else x.text2 });
         ui.spacer(c);
         if (s == .access and waiting > 0) look.chip(c, c.print("{d}", .{waiting}), true);
+        if (s == .hands and a.asks().len > 0) look.chip(c, c.print("{d}", .{a.asks().len}), true);
         // Something started while Live was closed: a quiet dot, no motion.
         if (s == .live and !on and a.live_news) {
             const dot = ui.div(c).w(7).h(7).roundedFull().bg(x.run);
@@ -131,6 +133,15 @@ fn topbar(a: *App, c: *ui.Context) void {
     const waiting = a.store.list(.approvals).len;
     if (waiting > 0) {
         if (look.primary(c, if (waiting == 1) "Review approval" else c.print("Review {d} approvals", .{waiting}), .{})) a.ask();
+    }
+    // An agent waits on the owner for a page, or the owner holds one: one click to it from anywhere.
+    if (a.screen != .hands) {
+        const asks = a.asks();
+        if (asks.len > 0) {
+            if (look.primary(c, c.print("{s} needs you on {s}", .{ asks[0].agent, asks[0].site }), .{})) a.show(asks[0].site);
+        } else if (a.holding()) |site| {
+            if (look.secondary(c, c.print("You have {s}'s page", .{site}), .{})) a.show(site);
+        }
     }
 }
 

@@ -128,6 +128,11 @@ export type BrowseReply = {
   /** On `open` with a goal: a route that already does it. */
   routeForGoal: LearnedRoute | null;
   note: string | null;
+  /** On `askOwner`: how the owner answered. `done`: they did it and gave the page back; `declined`: they gave it back
+   * without doing it; `no_answer`: nobody answered in time. */
+  owner: "done" | "declined" | "no_answer" | null;
+  /** On `askOwner`: the page's address once the owner gave it back. */
+  url: string | null;
 };
 
 export type Whoami = {

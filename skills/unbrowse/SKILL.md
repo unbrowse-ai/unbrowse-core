@@ -6,7 +6,8 @@ description: Use websites through the Unbrowse node on this machine instead of a
 # unbrowse
 
 The Unbrowse app runs a node on this machine. A **route** is a website's own API call, learned once and replayed
-without a browser. You drive it; the owner only watches, approves big payments and handles the money.
+without a browser. You drive it; the owner watches, approves big payments, handles the money, and steps in on a page only they can
+get past when you ask.
 
 ## Install (once)
 
@@ -71,8 +72,33 @@ unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step s
 - The sign-in you drive becomes a route whose password input is the reference. Every later call (`unbrowse_do` or
   `unbrowse_call`) signs in again from the vault with no browser. You may also pass a reference yourself for a
   route's **secret** input on the login's own site; any other input refuses it.
-- A login the vault doesn't have: ask the owner to add it in the Unbrowse app (Vault), or to import their saved
-  passwords from a browser or password manager there (Import passwords, or `unbrowse-node vault import export.csv`).
+- A login the vault doesn't have: ask the owner to sign in on the page themselves (below), or to add it in the
+  Unbrowse app (Vault) or import their saved passwords there (Import passwords, or
+  `unbrowse-node vault import export.csv`).
+
+## When the page needs the owner
+
+Some pages only the owner can get past: a sign-in the vault has no login for, a two-step code the vault has no key
+for, a check that wants a person. Don't type a password you were given in chat, and don't give up. Open the page,
+then ask:
+
+```
+unbrowse_browse  do: ["open", "https://www.linkedin.com/messaging/"]
+unbrowse_browse  do: ["ask_owner", "sign in to LinkedIn so I can read your messages"]
+unbrowse_browse  do: ["ask_owner", "pass the check", "--timeout", "900"]   # wait longer (up to 1800 s)
+```
+
+The page shows in the Unbrowse app (Browser), where the owner clicks and types on a live picture of it. The call
+waits until they give it back, 5 minutes by default, and the reply's `owner` says how it went:
+
+- `done`: they did it. You're on the same page in the same profile, signed in if they signed in: `snapshot -i` and
+  carry on, or `unbrowse_do` the goal again. The session stays in the site's profile for later calls too.
+- `declined`: they gave it back without doing it. Tell the user what you needed rather than asking again at once.
+- `no_answer`: nobody answered in time. The page is as it was.
+
+You never see what the owner types: a password or code they type shows as `[typed by the owner]` in anything the
+browser returns, and the page runs no `eval` while it may still hold it. While the owner has the page, your other
+commands on that site wait. Say plainly what you need in the ask: it is what the owner reads.
 
 ## CLI
 
