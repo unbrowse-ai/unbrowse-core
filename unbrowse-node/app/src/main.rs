@@ -68,27 +68,31 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
     Ok(IdentityView { address: id.address.to_checksum(), created: id.created })
 }
 
-/// Where the root key lives: the Keychain in a release build. A dev build's key is the devnet's test identity, kept
-/// in a file only this user can read: the Keychain asks for the login password again after every rebuild of a dev
-/// binary, and the first read moves the old Keychain item into the file so the identity stays the same.
+/// Where the root key lives: the system's keystore in a release build. A dev build's key is the devnet's test
+/// identity, kept in a file only this user can read: the Keychain asks for the login password again after every
+/// rebuild of a dev binary, and the first read moves the old Keychain item into the file so the identity stays the
+/// same. A Linux machine with no desktop session has no Secret Service to keep the key, so it is kept the same way;
+/// once that file exists it is the key, so the identity never moves between the two.
 fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
     if DEV {
-        Ok(Box::new(FileStore::new(store::home().join("devnet").join("root.key"), Some(keychain))))
-    } else {
-        Ok(Box::new(keychain))
+        return Ok(Box::new(FileStore::new(store::home().join("devnet").join("root.key"), Some(keychain))));
     }
+    let file = store::home().join("root.key");
+    if cfg!(target_os = "linux") && (file.exists() || keychain.get().is_err()) {
+        return Ok(Box::new(FileStore::new(file, Some(keychain))));
+    }
+    Ok(Box::new(keychain))
 }
 
+/// The machine's name: the Mac's local host name, else what the system calls it.
 fn host_name() -> String {
-    std::process::Command::new("scutil")
-        .args(["--get", "LocalHostName"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
+    let named = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let mac = cfg!(target_os = "macos").then(|| std::process::Command::new("scutil").args(["--get", "LocalHostName"]).output().ok()).flatten();
+    mac.and_then(|o| String::from_utf8(o.stdout).ok()).and_then(named)
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().and_then(named))
+        .or_else(|| std::env::var("COMPUTERNAME").ok().and_then(named))
+        .or_else(|| std::env::var("HOSTNAME").ok().and_then(named))
         .unwrap_or_else(|| "this-node".into())
         .to_lowercase()
 }

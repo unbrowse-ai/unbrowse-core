@@ -872,14 +872,18 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
 /// The owner's token, made fresh each start and kept where only this user can read it: the window on this machine
 /// reads it, nothing else is told it.
 pub fn owner_token() -> std::io::Result<String> {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::Write;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
     let token = hex::encode(bytes);
     let path = store::home().join("owner.token");
     let _ = std::fs::remove_file(&path);
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(token.as_bytes())?;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    // Windows keeps a file in the user's profile to that user already.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(&path)?.write_all(token.as_bytes())?;
     Ok(token)
 }
 
