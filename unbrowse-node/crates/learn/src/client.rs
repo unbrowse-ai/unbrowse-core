@@ -94,6 +94,16 @@ impl RouteClient {
         self
     }
 
+    /// Keeps the browser's per-site profiles under `dir` rather than the node's own, so a heal walks in a profile no
+    /// one else's browsing has touched.
+    pub fn with_profiles(mut self, dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        if let Some(b) = self.browser.as_mut() {
+            b.profile = Some(dir.join(&b._host).to_string_lossy().into_owned());
+        }
+        self
+    }
+
     /// Walks in a browser already running, at its DevTools address, rather than launching one: the site's profile
     /// can only be open in one browser at a time.
     pub fn with_cdp(mut self, endpoint: Option<String>) -> Self {
