@@ -91,8 +91,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         its epoch can complete: claims never race the payer's exit.
     uint64 public constant CLAIM_WINDOW = 1;
 
+    // The detail-fee split (spec §47.2, 27 Oct 2026): 55 contributor / 30 website escrow / 5 platform / 5 the
+    // holders that served / 5 bought-and-burned (the remainder). Pre-§41 the fee is UNB, so the burn share is UNB
+    // sent out of circulation; under §41 (USDC fees) it becomes buy-and-burn.
+    uint256 private constant CONTRIB_PCT = 55;
     uint256 private constant SITE_PCT = 30;
-    uint256 private constant HOLDERS_PCT = 10;
+    uint256 private constant PLATFORM_PCT = 5;
+    uint256 private constant HOLDERS_PCT = 5;
+    /// @notice Where the burn share goes: out of circulation, no key.
+    address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     // ─────────────────────────────────────────────────────────────── state
 
@@ -104,6 +111,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Binds domains to owners. Devnet only: the network design proves domains with
     ///         DNSSEC (§27.8), and this role goes away with that.
     address public immutable admin;
+    /// @notice The platform share's recipient (spec §47.2).
+    address public immutable platform;
 
     mapping(address => Account) private _accounts;
     mapping(address => mapping(address => AgentKey)) private _agents;
@@ -180,10 +189,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error InsufficientDeposit();
     error LengthMismatch();
 
-    constructor(IERC20 unb_, uint64 epochLength_, uint256 pList_, uint256 pHold_, uint64 unbondEpochs_)
+    constructor(IERC20 unb_, uint64 epochLength_, uint256 pList_, uint256 pHold_, uint64 unbondEpochs_, address platform_)
         EIP712("Unbrowse Settlement", "1")
     {
-        if (address(unb_) == address(0)) revert ZeroAddress();
+        if (address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
         unb = unb_;
         epochLength = epochLength_;
@@ -191,6 +200,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         pHold = pHold_;
         unbondEpochs = unbondEpochs_;
         admin = msg.sender;
+        platform = platform_;
     }
 
     /// @notice The current epoch. A clock only: nothing is posted per epoch.
@@ -419,7 +429,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── holding
 
-    /// @notice Starts holding a route, locking pHold. Only pledged holders share the 10%.
+    /// @notice Starts holding a route, locking pHold. Only pledged holders share the 5%.
     function holdRoute(bytes32 routeId) external {
         if (holding[msg.sender][routeId]) revert AlreadyHolding();
         _lock(msg.sender, pHold);
@@ -553,10 +563,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
         uint256 site = amount * SITE_PCT / 100;
         escrow[e.domainHash] += site;
+        uint256 platformCut = amount * PLATFORM_PCT / 100;
+        if (platformCut != 0) unb.safeTransfer(platform, platformCut);
         uint256 paidHolders = _payHolders(line.entryId, line.holders, amount * HOLDERS_PCT / 100);
-        // 60%, plus rounding dust, plus the holders' 10% when none of them qualifies.
-        uint256 toContributor = amount - site - paidHolders;
+        uint256 toContributor = amount * CONTRIB_PCT / 100;
         if (toContributor != 0) unb.safeTransfer(contributor, toContributor);
+        // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
+        // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves).
+        uint256 burned = amount - site - platformCut - paidHolders - toContributor;
+        if (burned != 0) unb.safeTransfer(BURN, burned);
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
     }
