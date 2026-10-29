@@ -266,11 +266,11 @@ pub fn status(c: *ui.Context, s: Status, word: []const u8) void {
         .running => x(c).run,
         .warn => Color.hex(0xd99a1e),
     };
-    const r = ui.div(c).row().gap(6).itemsCenter();
+    const r = ui.div(c).row().minW(0).gap(6).itemsCenter();
     defer r.end();
     const dot = ui.div(c).w(7).h(7).roundedFull().bg(col);
     dot.end();
-    ui.text(c, word, .{ .size = 12.5, .weight = .medium, .color = if (s == .fail) x(c).fail_text else x(c).text2 });
+    ui.text(c, word, .{ .size = 12.5, .weight = .medium, .color = if (s == .fail) x(c).fail_text else x(c).text2, .wrap = true });
 }
 
 /// A small chip: a count or a word.
