@@ -622,15 +622,14 @@ mod tests {
         let hung = hung_worker();
         for url in [hung.clone(), closed, "http://telemetry.invalid/v1/events".into()] {
             let t = Telemetry::new(true, ID, "1.4.2", fast(url.clone()));
-            // Each call is timed on its own: a call that waited on the worker would take the send's timeout (500 ms
-            // here). A total over 10,000 calls measures the runner's speed instead, and failed on a busy one.
-            let mut slowest = Duration::ZERO;
+            // Calls that waited for the sender would go at its pace behind a hung worker: one batch of 50 per 500 ms
+            // timeout, about 100 s for these 10,000. Not waiting takes well under a second, and a busy test runner
+            // can pause any thread for a few hundred ms, so the line is drawn far from both.
+            let started = Instant::now();
             for _ in 0..10_000 {
-                let started = Instant::now();
                 t.tool_call("unbrowse_do", Duration::from_millis(5), &Err((StatusCode::NOT_FOUND, "no route".into())));
-                slowest = slowest.max(started.elapsed());
             }
-            assert!(slowest < Duration::from_millis(250), "{url}: one recording took {slowest:?}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{url}: recording took {:?}", started.elapsed());
             if url == hung {
                 // The sender is stuck on its first batch: what couldn't be queued was dropped, not kept.
                 assert!(t.dropped.load(Ordering::Relaxed) >= (10_000 - BUFFER - 2 * BATCH) as u64);
