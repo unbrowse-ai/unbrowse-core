@@ -43,12 +43,21 @@ Replaced the per-route `pledge`/`listEntry`/`holdRoute` pledges with **one bond 
   is OPEN (owner) in the spec and no on-chain oracle decides it. Forcing it would require a privileged seize, which the
   immutable contract forbids by design. Lands with the fraud-proof mechanism, never as an admin power.
 
-## Increment 3 — the holder-serving role (§27.8, §47.2 holder share)
+## Increment 3 — the holder-serving role (§7, §27.8, §47.2 holder share) ← done
 
-The contract already pays serving holders 5% (the receipt `holders` field). Build the node side:
-- Opt-in (`hold_routes`), re-add the "Keep my routes available / Relay for others" control as a real switch.
-- The node fetches routes near its DHT position, stores them (bounded by `storage_gb`), and serves them over the `listings`/fetch protocol so a seeker's receipt lists it in `holders`.
-- Eviction, the `holdRoute` bond (increment 2), and the earnings view.
+The contract already pays serving holders 5% (the receipt `holders` field). Built the node side:
+- Opt-in wired to the dormant `hold_routes` setting, with a real "Serve routes for others" switch in Settings.
+- A `hold_tick` on the per-minute loop: when on, the node finds other contributors' routes for the sites it engages
+  (its own routes, the hosts it has walked, and what it already holds), registers as a holder on-chain
+  (`holdRoute`), and stores each (`held.json`) so `ServedListings` serves them — a seeker that routes through the node
+  then names it a holder and it earns the serving share. Over the `storage_gb` bound it drops the oldest and releases
+  it on-chain; turned off, it releases everything.
+- Tests: `max_held` bounds by the setting; the two-node integration test (forked-Arc, `#[ignore]`) holds, serves and
+  then releases a peer's route; the contract's holder-payment tests already prove a held route is paid.
+
+**Pilot limitation (documented):** discovery is by the sites the node engages, not by its exact DHT position — holding
+by position (a node near a site's key serving it) is a follow-up (§26, §53). Byte accounting is a per-route estimate,
+not a true `storage_gb` count (§7 leaves the accounting to the owner, R7.3).
 
 ## Out of scope
 Bounties (§42). Buy-and-burn swap mechanics (treasury, above the contract). The §41.4 open items (D-fee3, D-own, bond re-pricing after a crash).
