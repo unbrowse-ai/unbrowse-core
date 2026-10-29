@@ -16,8 +16,9 @@ unbrowse app          # opens the window, which starts the node
 unbrowse start        # or runs the node without the window
 ```
 
-On an Apple silicon Mac it brings Unbrowse.app: the window, the node, `unb` and the node's browser (in
-`@unbrowse/darwin-arm64`, which npm fetches only there), and a global install puts the agent skill in
+On macOS, Linux and Windows it brings the window, the node, `unb` and the node's browser (in the machine's own
+package, `@unbrowse/darwin-arm64`, `@unbrowse/linux-x64`, `@unbrowse/win32-x64` and so on, which npm fetches only
+there; on a Mac as Unbrowse.app), and a global install puts the agent skill in
 `~/.claude/skills/unbrowse` (`unbrowse skill [dir]` puts it anywhere). `unbrowse do …`, `unbrowse browse …` and the rest are `unb`'s commands. `npm install unbrowse` in a
 project gives you the client.
 

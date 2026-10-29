@@ -16,7 +16,7 @@ const Res = types.Res;
 pub const Screen = enum { node, live, routes, wallet, vault, access, activity, board, settings };
 pub const screen_labels = [_][]const u8{ "Node", "Live", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
-pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing, code_key, restore_key, import_logins };
+pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw, pledge, unpledge };
 
 pub const Text = live.Text;
@@ -113,7 +113,7 @@ pub const App = struct {
             .wallet => &.{ .wallet, .agents_list, .agents_spend },
             .vault => &.{ .sessions, .vault_list },
             .board => &.{ .board, .wallet },
-            .settings => &.{.browsers},
+            .settings => &.{ .browsers, .update_status },
         };
     }
 
@@ -204,6 +204,7 @@ pub const App = struct {
         const w = a.window orelse return;
         if (w.app.flags.hidden) return;
         if (!w.isVisible()) w.show();
+        if (@import("builtin").os.tag != .macos) return;
         const objc = nanoui.objc;
         _ = objc.msg(objc.NSInteger, w.app.nsapp, "requestUserAttention:", .{@as(objc.NSUInteger, 10)});
     }
@@ -252,6 +253,8 @@ pub const App = struct {
             a.fetchPicture();
         } else if (is(name, "browser")) {
             a.store.fetch(.browsers);
+        } else if (is(name, "update")) {
+            a.store.fetch(.update_status);
         } else if (is(name, "identity") or is(name, "chain")) {
             for ([_]Res{ .identity, .chain_status, .wallet, .agents_spend, .routes_on_chain }) |r| a.store.fetch(r);
         }

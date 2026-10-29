@@ -1,65 +1,64 @@
 #!/bin/sh
-# Packs `unbrowse` for npm and PyPI from the macOS app: each carries the agent skill and the client, and Unbrowse.app
-# rides along for Apple silicon Macs: the window, with the node, unb and the browser beside it in Contents/MacOS, which
-# the `unbrowse` command runs from there (`unbrowse app` opens the window). On npm the app is a package of its own
-# (`@unbrowse/darwin-arm64`) that `unbrowse` names as an optional dependency, so npm fetches it only on a machine it runs
-# on. On PyPI the wheel that holds it is tagged for that machine, and a plain wheel is the client for any other.
+# Packs `unbrowse` for npm and PyPI around the machines' packages pack-platforms.sh made: each carries the agent skill
+# and the client. On npm, `unbrowse` names each machine's package as an optional dependency, so npm fetches only the one
+# that runs where it installs, and carries the release's signed manifest (manifest.json, manifest.sig), which nodes read
+# to update. On PyPI each machine has a wheel tagged for it, with its programs inside (on a Mac Unbrowse.app, elsewhere
+# `bin`), and a plain wheel is the client for any other.
 #
-#   usage: pack-sdks.sh <version> <Unbrowse.app> <out-dir>
+#   usage: pack-sdks.sh <version> <out-dir>
 #
-# <Unbrowse.app> is the signed bundle the release's macOS job makes (unpacked from Unbrowse-<version>-macos-arm64.zip).
+# <out-dir> holds pack-platforms.sh's packages and manifest (and the signature, when the release signed it).
 set -eu
 
 version=$1
-app=$(cd "$2" && pwd)
-mkdir -p "$3"
-out=$(cd "$3" && pwd)
+out=$(cd "$2" && pwd)
 root=$(git rev-parse --show-toplevel)
-platform=darwin-arm64
 
-for p in unbrowse-window unbrowse-node unb agent-browser; do test -x "$app/Contents/MacOS/$p"; done
-
-# npm: the app, then the package that names it.
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/$platform"
-cp -Rp "$app" "$stage/$platform/Unbrowse.app"
-cp "$root/LICENSE" "$stage/$platform/"
-cat > "$stage/$platform/package.json" <<EOF
-{
-  "name": "@unbrowse/$platform",
-  "version": "$version",
-  "description": "Unbrowse.app for Apple silicon Macs: the window, the node, unb and the node's browser. Installed by the unbrowse package.",
-  "license": "Apache-2.0",
-  "os": ["darwin"],
-  "cpu": ["arm64"],
-  "files": ["Unbrowse.app", "LICENSE"]
-}
-EOF
-(cd "$stage/$platform" && npm pack --pack-destination "$out" >/dev/null)
 
+# platform  wheel tag. Linux is built on Ubuntu 22.04, whose glibc is 2.35.
+tags="darwin-arm64 macosx_11_0_arm64
+darwin-x64 macosx_11_0_x86_64
+linux-x64 manylinux_2_35_x86_64
+linux-arm64 manylinux_2_35_aarch64
+win32-x64 win_amd64"
+echo "$tags" | while read -r platform tag; do
+  [ -f "$out/unbrowse-$platform-$version.tgz" ] && echo "$platform $tag" >> "$stage/machines"
+done
+[ -s "$stage/machines" ] || { echo "pack-sdks.sh: no machines' packages in $out"; exit 1; }
+
+# npm: the package that names each machine's programs, with the manifest.
 ts=$root/unbrowse-sdk/typescript
-rm -rf "$ts/skill" && cp -R "$root/skills/unbrowse" "$ts/skill"
+rm -rf "$ts/skill" "$ts/manifest.json" "$ts/manifest.sig"
+cp -R "$root/skills/unbrowse" "$ts/skill"
+cp "$out/manifest.json" "$ts/"
+[ -f "$out/manifest.sig" ] && cp "$out/manifest.sig" "$ts/"
 (
   cd "$ts"
   npm ci --ignore-scripts
   npm run build
-  # Named after the install, which would otherwise look for a platform package not yet published.
+  # Named after the install, which would otherwise look for platform packages not yet published.
   npm version "$version" --no-git-tag-version --allow-same-version >/dev/null
-  npm pkg set "optionalDependencies.@unbrowse/$platform=$version"
+  while read -r platform tag; do npm pkg set "optionalDependencies.@unbrowse/$platform=$version"; done < "$stage/machines"
   npm pack --pack-destination "$out" >/dev/null
 )
 
-# PyPI: the client for any Python 3, and the wheel for Apple silicon Macs with the app in it.
+# PyPI: the client for any Python 3, then a wheel for each machine with its programs in it.
 py=$root/unbrowse-sdk/python
-rm -rf "$py/src/unbrowse/skill" "$py/src/unbrowse/Unbrowse.app"
+rm -rf "$py/src/unbrowse/skill" "$py/src/unbrowse/Unbrowse.app" "$py/src/unbrowse/bin"
 cp -R "$root/skills/unbrowse" "$py/src/unbrowse/skill"
 sed -i.bak "s/^version = \".*\"/version = \"$version\"/" "$py/pyproject.toml" && rm "$py/pyproject.toml.bak"
 grep -qx "version = \"$version\"" "$py/pyproject.toml"
 python3 -m pip install --quiet build
 python3 -m build --outdir "$out" "$py"
-cp -Rp "$app" "$py/src/unbrowse/Unbrowse.app"
-python3 -m build --wheel --outdir "$out" "$py"
-rm -rf "$py/src/unbrowse/Unbrowse.app"
+while read -r platform tag; do
+  mkdir "$stage/$platform"
+  tar -xzf "$out/unbrowse-$platform-$version.tgz" -C "$stage/$platform"
+  what=bin; [ -d "$stage/$platform/package/Unbrowse.app" ] && what=Unbrowse.app
+  cp -Rp "$stage/$platform/package/$what" "$py/src/unbrowse/$what"
+  UNBROWSE_WHEEL_TAG="py3-none-$tag" python3 -m build --wheel --outdir "$out" "$py"
+  rm -rf "$py/src/unbrowse/$what"
+done < "$stage/machines"
 
 ls -1 "$out"

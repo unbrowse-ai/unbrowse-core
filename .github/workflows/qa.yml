@@ -1,0 +1,143 @@
+# QA by an agent: a node built from the pull request runs on a Mac, and Claude uses it the way every agent does,
+# through its MCP tools, working through .github/qa/checklist.md (learn and call a route, browse a page that needs
+# hands, sign in from the vault without seeing the password, the refusals). The report goes on the pull request; a
+# check that fails fails the job.
+#
+# Needs a Claude credential as a repository secret: ANTHROPIC_API_KEY (an API key) or CLAUDE_CODE_OAUTH_TOKEN (a
+# subscription, from `claude setup-token`). `/install-github-app` in Claude Code adds either. Without one the job says
+# so and passes.
+name: QA
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: qa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+jobs:
+  qa:
+    name: Claude QA
+    if: github.event.pull_request.draft != true
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 45
+    steps:
+      - id: auth
+        env:
+          API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -n "$API_KEY$OAUTH_TOKEN" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Claude QA didn't run: add ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN as a repository secret (/install-github-app in Claude Code)"
+          fi
+
+      - if: steps.auth.outputs.ok == 'true'
+        uses: actions/checkout@v7
+      - if: steps.auth.outputs.ok == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.auth.outputs.ok == 'true'
+        uses: actions/cache@v6
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+      - if: steps.auth.outputs.ok == 'true' && steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - if: steps.auth.outputs.ok == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: qa
+          workspaces: |
+            unbrowse-node -> target
+            unbrowse-browser/cli -> target
+      - name: Build the node and its browser
+        if: steps.auth.outputs.ok == 'true'
+        run: |
+          cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml
+          cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node --bin unb
+
+      # A node of its own, as an agent's machine would have: an agent key, a login in the vault for the sign-in check,
+      # and a browser (the node downloads Chrome for Testing when the runner has none).
+      - name: Start the node
+        if: steps.auth.outputs.ok == 'true'
+        run: |
+          node=unbrowse-node/target/debug/unbrowse-node
+          export UNBROWSE_HOME="$RUNNER_TEMP/unbrowse"
+          echo "UNBROWSE_HOME=$UNBROWSE_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$UNBROWSE_HOME"
+
+          if printf 'SuperSecretPassword!\n' | "$node" vault add the-internet.herokuapp.com tomsmith --stored; then
+            echo "VAULT_READY=yes" >> "$GITHUB_ENV"
+          else
+            echo "VAULT_READY=no" >> "$GITHUB_ENV"
+          fi
+          token=$("$node" agent new qa 2>/dev/null | grep -o 'unb_[A-Za-z0-9_.-]*' | head -n 1)
+          [ -n "$token" ] || { echo "::error::couldn't make an agent key"; exit 1; }
+          echo "::add-mask::$token"
+
+          nohup "$node" > "$RUNNER_TEMP/node.log" 2>&1 &
+          for _ in $(seq 60); do
+            curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:7788/v1/whoami > /dev/null && break
+            sleep 2
+          done
+          curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:7788/v1/whoami > /dev/null || { cat "$RUNNER_TEMP/node.log"; exit 1; }
+
+          owner=$(cat "$UNBROWSE_HOME/owner.token")
+          echo "::add-mask::$owner"
+          for _ in $(seq 120); do
+            using=$(curl -s -X POST -H "Authorization: Bearer $owner" -H 'content-type: application/json' -d '{}' \
+              http://127.0.0.1:7788/owner/browsers | jq -r '.using // empty')
+            [ -n "$using" ] && break
+            sleep 5
+          done
+          [ -n "$using" ] || { echo "::error::the node has no browser"; cat "$RUNNER_TEMP/node.log"; exit 1; }
+          echo "Browsing in $using"
+
+          jq -n --arg auth "Bearer $token" \
+            '{mcpServers: {unbrowse: {type: "http", url: "http://127.0.0.1:7788/mcp", headers: {Authorization: $auth}}}}' \
+            > "$RUNNER_TEMP/mcp.json"
+
+      - name: QA
+        if: steps.auth.outputs.ok == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            Read .github/qa/checklist.md and do what it says. VAULT_READY: ${{ env.VAULT_READY }}.
+          claude_args: >-
+            --mcp-config ${{ runner.temp }}/mcp.json
+            --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,Read,Write"
+            --max-turns 80
+
+      - name: Report
+        if: always() && steps.auth.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          [ -f qa-report.md ] || echo "Claude QA wrote no report: see the QA step's log." > qa-report.md
+          { echo "## Claude QA"; echo; cat qa-report.md; } > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$PR" ]; then
+            gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md" --edit-last --create-if-none
+          fi
+          jq -e '.pass == true' qa-verdict.json > /dev/null || { echo "::error::Claude QA found a failing check"; exit 1; }
+
+      - if: always() && steps.auth.outputs.ok == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: qa-node-log
+          path: ${{ runner.temp }}/node.log
+          if-no-files-found: ignore

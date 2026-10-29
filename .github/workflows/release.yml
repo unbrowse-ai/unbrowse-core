@@ -1,7 +1,8 @@
 # A release for every commit on main that CI passes: the next semantic version (.github/scripts/next-version.sh reads
-# it from the commits' `Release:` trailers), the macOS app and programs, and the two SDK packages, under a vX.Y.Z tag.
-# Run it by hand to force a major, minor or patch release of main's head. A pull request that changes the release
-# builds and packs everything without publishing.
+# it from the commits' `Release:` trailers), the programs for every machine (the Mac app on Apple silicon and Intel,
+# Linux on x64 and arm64, Windows on x64), and `unbrowse` for npm and PyPI, under a vX.Y.Z tag; `unbrowse` and each
+# machine's `@unbrowse/<platform>` go to npm. Run it by hand to force a major, minor or patch release of main's head. A
+# pull request that changes the release builds and packs everything without publishing.
 name: Release
 
 on:
@@ -21,6 +22,8 @@ on:
       - .github/workflows/release.yml
       - .github/scripts/**
       - unbrowse-node/window/build.zig
+      - unbrowse-sdk/typescript/src/cli.ts
+      - unbrowse-sdk/python/hatch_build.py
 
 # One release at a time, each reading the tags the last one made; a pull request's dry run apart from them.
 concurrency:
@@ -62,18 +65,34 @@ jobs:
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  macos:
-    name: macOS app and programs
+  # The programs for each machine, built on it: the node, `unb`, the browser and the window. A Mac's are Unbrowse.app
+  # (with the web window's build inside); Linux's and Windows' the four programs in one folder.
+  programs:
+    name: Programs (${{ matrix.platform }})
     needs: version
     if: needs.version.outputs.version != ''
-    runs-on: blacksmith-6vcpu-macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, runner: blacksmith-6vcpu-macos-latest }
+          - { platform: darwin-x64, runner: macos-15-intel }
+          # Ubuntu 22.04's glibc (2.35) is the oldest a Linux machine needs; the wheels are tagged for it.
+          - { platform: linux-x64, runner: blacksmith-4vcpu-ubuntu-2204 }
+          - { platform: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2204-arm }
+          - { platform: win32-x64, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      EXE: ${{ startsWith(matrix.platform, 'win32') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: actions/cache@v6
         id: vendor
         with:
@@ -82,16 +101,13 @@ jobs:
       - if: steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release
+          key: release-${{ matrix.platform }}
           workspaces: |
             unbrowse-node -> target
             unbrowse-browser/cli -> target
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.3
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
 
@@ -99,35 +115,53 @@ jobs:
       - name: Build the node and unb
         working-directory: unbrowse-node
         run: |
-          sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+          sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml && rm Cargo.toml.bak
           grep -qx "version = \"$VERSION\"" Cargo.toml
-          cargo build --release --bin unbrowse-node --bin unb
+          # A build the release makes keeps itself up to date (app/src/update.rs); one built from source doesn't.
+          UNBROWSE_RELEASE=1 cargo build --release --bin unbrowse-node --bin unb
       - name: Build the browser
         working-directory: unbrowse-browser/cli
         run: cargo build --release --locked
-      - name: Build the web window
+
+      - if: startsWith(matrix.platform, 'darwin')
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - if: startsWith(matrix.platform, 'darwin')
+        name: Build the web window
         working-directory: unbrowse-node/app/ui
         run: bun install --frozen-lockfile && bun run build
-      - name: Build Unbrowse.app
+      - if: startsWith(matrix.platform, 'darwin')
+        name: Build Unbrowse.app
         working-directory: unbrowse-node/window
         run: zig build app -Doptimize=ReleaseSafe -Dversion="$VERSION"
-      - name: Pack
+      - if: startsWith(matrix.platform, 'darwin')
+        name: Pack the Mac app
         run: sh .github/scripts/package-macos.sh "$VERSION" dist
-      - name: Check the packed programs run
+
+      - if: ${{ !startsWith(matrix.platform, 'darwin') }}
+        name: Build the window
+        working-directory: unbrowse-node/window
+        run: zig build -Doptimize=ReleaseSafe
+      - if: ${{ !startsWith(matrix.platform, 'darwin') }}
+        name: Pack the programs
+        run: sh .github/scripts/package-programs.sh "$VERSION" "${{ matrix.platform }}" dist
+
+      - name: Check the programs run
         run: |
-          tar -xzf dist/unbrowse-*.tar.gz -C "$RUNNER_TEMP"
-          UNBROWSE_AGENT_TOKEN=check "$RUNNER_TEMP"/unbrowse-*/unb 2>&1 | grep -q '^usage: unb'
-          "$RUNNER_TEMP"/unbrowse-*/agent-browser --version
+          # unb says its usage and exits 2.
+          { UNBROWSE_AGENT_TOKEN=check unbrowse-node/target/release/unb$EXE 2>&1 || true; } | grep -q '^usage: unb'
+          unbrowse-browser/cli/target/release/agent-browser$EXE --version
       - uses: actions/upload-artifact@v7
         with:
-          name: macos
+          name: programs-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
 
-  # `unbrowse` for npm and PyPI, each with the skill, the client and Unbrowse.app.
+  # `unbrowse` for npm and PyPI, each with the skill and the client, and each machine's programs beside it.
   sdks:
     name: unbrowse packages
-    needs: [version, macos]
+    needs: [version, programs]
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
@@ -146,12 +180,23 @@ jobs:
           python-version: "3.13"
       - uses: actions/download-artifact@v8
         with:
-          name: macos
-          path: macos
-      - name: Pack unbrowse
+          pattern: programs-*
+          path: programs
+          merge-multiple: true
+      # Each machine's package and the manifest of their hashes, before anything from a package registry runs here.
+      - name: Pack each machine's programs
         run: |
-          unzip -q "macos/Unbrowse-$VERSION-macos-arm64.zip" -d "$RUNNER_TEMP"
-          sh .github/scripts/pack-sdks.sh "$VERSION" "$RUNNER_TEMP/Unbrowse.app" dist
+          sh .github/scripts/pack-platforms.sh "$VERSION" programs dist
+          # Every machine made it into the packages.
+          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do test -f "dist/unbrowse-$p-$VERSION.tgz"; done
+      # The release key is in this step alone, and only for a release of main: a pull request's run never sees it.
+      - name: Sign the manifest
+        if: github.event_name != 'pull_request'
+        env:
+          UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
+        run: node .github/scripts/sign-manifest.mjs dist/manifest.json unbrowse-node/app/src/update.rs
+      - name: Pack unbrowse
+        run: sh .github/scripts/pack-sdks.sh "$VERSION" dist
       - uses: actions/upload-artifact@v7
         with:
           name: sdks
@@ -160,7 +205,7 @@ jobs:
 
   release:
     name: Release
-    needs: [version, macos, sdks]
+    needs: [version, programs, sdks]
     if: github.event_name != 'pull_request'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
@@ -179,17 +224,24 @@ jobs:
           cd dist
           sha256sum -- * > SHA256SUMS
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          **macOS (Apple silicon):** \`Unbrowse-$VERSION-macos-arm64.zip\` is the app: the window with the node, \`unb\` and
-          the browser inside it. \`unbrowse-$VERSION-macos-arm64.tar.gz\` is the same three programs without the window.
-          They are signed ad hoc, not notarized, so clear the download's quarantine before the first launch:
-          \`xattr -dr com.apple.quarantine Unbrowse.app\`. The node browses in Chrome or another
-          Chromium browser on the Mac, and downloads Chrome for Testing when there's none. It needs Foundry's Anvil (\`foundryup\`).
+          **\`unbrowse\`**, the app, the node, its browser, the agent skill and the client in one package:
+          \`npm install -g unbrowse\` (or \`pip install unbrowse-$VERSION-py3-none-<your machine>.whl\` from below), then
+          \`unbrowse app\` opens the window and \`unbrowse start\` runs the node without it. npm fetches the programs for
+          the machine it installs on: macOS (Apple silicon and Intel), Linux (x64 and arm64, glibc 2.35 or later) and
+          Windows (x64). \`unbrowse-$VERSION-py3-none-any.whl\` is the client alone, for any other machine.
 
-          **\`unbrowse\`**, the app, the node, its browser, the agent skill and the client in one package: \`unbrowse app\` opens
-          the window, \`unbrowse start\` runs the node without it. Installed this way nothing is quarantined:
-          for npm, \`npm install -g unbrowse-darwin-arm64-$VERSION.tgz unbrowse-$VERSION.tgz\`; for Python,
-          \`pip install unbrowse-$VERSION-py3-none-macosx_11_0_arm64.whl\` (\`unbrowse-$VERSION-py3-none-any.whl\` is the
-          client alone, for any other machine).
+          **The programs alone**, for each machine:
+          - macOS: \`Unbrowse-$VERSION-macos-arm64.zip\` and \`Unbrowse-$VERSION-macos-x64.zip\` are the app, the window with
+            the node, \`unb\` and the browser inside it. They are signed ad hoc, not notarized, so clear the download's
+            quarantine before the first launch: \`xattr -dr com.apple.quarantine Unbrowse.app\`. The
+            \`unbrowse-$VERSION-macos-<arch>.tar.gz\` are the same three programs without the window.
+          - Linux: \`unbrowse-$VERSION-linux-<arch>.tar.gz\`, the window, the node, \`unb\` and the browser in one folder.
+            The window needs GTK 4 (or 3); on a machine without a desktop the node keeps its key in
+            \`~/.unbrowse/root.key\`, readable by its user alone.
+          - Windows: \`unbrowse-$VERSION-windows-x64.zip\`, the same four programs (\`.exe\`).
+
+          The node browses in Chrome or another Chromium browser on the machine, and downloads Chrome for Testing when
+          there's none. It needs Foundry's Anvil (\`foundryup\`).
 
           EOF
           gh release create "v$VERSION" * \
@@ -199,3 +251,42 @@ jobs:
             --notes-file "$RUNNER_TEMP/notes.md" \
             --generate-notes \
             --latest
+
+  # npm: each machine's programs first, then `unbrowse`, which names them. Published by trusted publishing: npm takes
+  # this workflow's GitHub identity (OIDC) for each package, set on npmjs.com, so no npm token is kept anywhere. That
+  # works from GitHub's own runners only. A version npm already has is left as it is, so a rerun finishes what an
+  # earlier run started.
+  npm:
+    name: Publish to npm
+    needs: [version, sdks, release]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdks
+          path: dist
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@latest
+      - name: Publish
+        run: |
+          publish() {
+            name=$(tar -xzOf "$1" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).name')
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "$name@$VERSION is on npm already"
+            elif ! npm publish "$1" --access public; then
+              echo "::error::npm refused $name: on npmjs.com, give $name a trusted publisher (GitHub Actions, $GITHUB_REPOSITORY, workflow release.yml), then rerun this job"
+              return 1
+            fi
+          }
+          for p in dist/unbrowse-*-"$VERSION".tgz; do publish "$p"; done
+          publish "dist/unbrowse-$VERSION.tgz"
