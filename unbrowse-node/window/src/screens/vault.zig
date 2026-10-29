@@ -36,6 +36,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     {
         const h = look.header(c, "Vault", "Agents get a reference to a login, never its value. Sessions stay on this node; passwords stay in your Keychain or are derived and never stored.");
         defer h.end();
+        if (look.secondary(c, "Import passwords", .{ .size = .md })) a.open(.import_logins);
         if (look.primary(c, "Add login", .{ .size = .md })) a.open(.add_login);
     }
     if (a.err.len > 0 and !a.dialog_open) look.failText(c, a.err.get());
@@ -150,6 +151,7 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
         .remove_login => removeLogin(a, c),
         .code_key => codeKey(a, c),
         .forget_session => forget(a, c),
+        .import_logins => importLogins(a, c),
         else => {},
     }
 }
@@ -263,4 +265,75 @@ fn forget(a: *App, c: *ui.Context) void {
         if (look.danger(c, c.print("Sign out of {s}", .{host}), .{ .loading = a.store.isBusy("forget") })) a.store.actWith(.close, "forget", "forget_session", .{ .host = host });
     }
     _ = d.end();
+}
+
+/// Where each exporter keeps its export. Any CSV with the site's address, the username and the password works.
+const sources = [_][2][]const u8{
+    .{ "Chrome, Edge, Brave, Arc", "Settings, then Passwords (or Password Manager), then Export passwords" },
+    .{ "Firefox", "about:logins, then the menu, then Export passwords" },
+    .{ "Safari", "File, then Export, then Passwords" },
+    .{ "1Password, Bitwarden, LastPass, Dashlane, KeePass", "Export your vault or items as CSV" },
+};
+
+/// Imports a CSV a browser or password manager exported: each login goes into the Keychain, as the node reads it.
+/// The file's name is kept in `target` to say what to delete after.
+fn importLogins(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const done: ?types.VaultImport = if (a.imported) |raw| std.json.parseFromSliceLeaky(types.VaultImport, fa, raw, types.parse_options) catch null else null;
+    const d = kit.dialog(c, "import", &a.dialog_open, .{
+        .title = "Import passwords",
+        .description = "Export your passwords as a CSV from your browser or password manager, then choose the file. Each login goes into your Keychain; agents only ever get a reference to it.",
+        .ok = "",
+        .cancel = "",
+    }) orelse return;
+    const name = a.target.get();
+    if (done) |r| {
+        const codes = if (r.codes > 0) c.print(" {s} came with a two-step code key.", .{fmt.count(fa, r.codes)}) else "";
+        const known = if (r.known > 0) c.print(" {s} already in the vault kept the vault's password.", .{fmt.count(fa, r.known)}) else "";
+        ui.text(c, c.print("Imported {s} {s} from {s}.{s}{s}", .{ fmt.count(fa, r.added), if (r.added == 1) "login" else "logins", name, codes, known }), .{ .size = 13.5, .wrap = true, .leading = 1.25 });
+        for (r.skipped) |sk| if (sk.count > 0) look.body(c, c.print("Left out {s}: {s}", .{ fmt.count(fa, sk.count), sk.why }));
+        ui.text(c, c.print("Delete {s} now: it holds every password in plain text.", .{name}), .{ .size = 13.5, .wrap = true, .leading = 1.25 });
+    } else for (sources) |src| {
+        const col = ui.div(c).column().wFull();
+        defer col.end();
+        look.label(c, src[0]);
+        look.body(c, src[1]);
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (done != null) {
+            if (look.primary(c, "Done", .{ .size = .md })) a.close();
+        } else {
+            if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+            if (look.primary(c, "Choose export file", .{ .size = .md, .loading = a.store.isBusy("import") })) pickExport(a);
+        }
+    }
+    _ = d.end();
+}
+
+fn pickExport(a: *App) void {
+    const io = a.io orelse return;
+    const w = a.window orelse return;
+    if (w.app.flags.hidden) return;
+    const paths = (nanoui.dialog.open(a.gpa, .{ .title = "Import passwords", .button = "Import", .extensions = &.{"csv"} }) catch null) orelse return;
+    defer nanoui.dialog.freePaths(a.gpa, paths);
+    if (paths.len == 0) return;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, paths[0], a.gpa, .limited(16 << 20)) catch {
+        a.fail("That file couldn't be read.");
+        return;
+    };
+    defer {
+        std.crypto.secureZero(u8, text);
+        a.gpa.free(text);
+    }
+    importText(a, std.fs.path.basename(paths[0]), text);
+}
+
+/// Sends an export's text to the node; `name` is what the dialog calls the file.
+pub fn importText(a: *App, name: []const u8, text: []const u8) void {
+    a.err.len = 0;
+    a.target.set(name);
+    a.store.actWith(.vault_import, "import", "vault_import", .{ .csv = text });
 }
