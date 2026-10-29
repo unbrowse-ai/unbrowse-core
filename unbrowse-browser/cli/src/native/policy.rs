@@ -76,8 +76,17 @@ impl ActionPolicy {
     pub fn load_if_exists() -> Option<Self> {
         let path = env::var("AGENT_BROWSER_ACTION_POLICY")
             .or_else(|_| env::var("AGENT_BROWSER_POLICY"))
-            .ok()?;
-        Self::load(&path).ok()
+            .ok()
+            .filter(|path| !path.trim().is_empty())?;
+        // A policy the owner named but that cannot be read denies every
+        // action until it can be: a missing or broken file never fails open.
+        Some(Self::load(&path).unwrap_or_else(|_| Self {
+            path: PathBuf::from(&path),
+            default: Some("deny".to_string()),
+            allow: None,
+            deny: None,
+            confirm: None,
+        }))
     }
 
     /// Check whether an action is allowed, denied, or requires confirmation.
@@ -136,6 +145,17 @@ impl ActionPolicy {
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[test]
+    fn a_named_policy_that_cannot_be_read_denies() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_ACTION_POLICY", "AGENT_BROWSER_POLICY"]);
+        guard.set("AGENT_BROWSER_ACTION_POLICY", "/nonexistent/policy.json");
+        let policy = ActionPolicy::load_if_exists().expect("a named policy is in force");
+        assert!(matches!(policy.check("click"), PolicyResult::Deny(_)));
+        guard.set("AGENT_BROWSER_ACTION_POLICY", "");
+        guard.remove("AGENT_BROWSER_POLICY");
+        assert!(ActionPolicy::load_if_exists().is_none());
+    }
 
     #[test]
     fn test_policy_allow_whitelist() {

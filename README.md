@@ -1,21 +1,15 @@
 # Unbrowse
 
-Agents use websites without a browser. The node on your machine learns a site's own API call once, from a page its
+**Agents use websites without a browser.** The node on your machine learns a site's own API call once, from a page its
 browser walks, and calls it directly after that: plain HTTP, the way the site's own app talks to it.
+
+[Releases](https://github.com/unbrowse-ai/unbrowse-core/releases) ·
+[Architecture (AGENTS.md)](AGENTS.md) ·
+[Contributing](CONTRIBUTING.md) ·
+[Security](SECURITY.md)
 
 A **route** is one learned call: the request, every value it needs traced to where it comes from, and the caller's
 values as inputs. An agent says what it wants; the node calls the route that does it, or learns one and calls that.
-
-## What's here
-
-| Directory | What it is | Language |
-|---|---|---|
-| [`unbrowse-node/`](unbrowse-node) | The node: the agent API (HTTP and MCP on 127.0.0.1), the route learner, the vault, the wallet, and the window | Rust, Zig, TypeScript |
-| [`unbrowse-browser/`](unbrowse-browser) | The browser the node learns from: a fork of agent-browser that records every request and typed value | Rust |
-| [`unbrowse-sdk/`](unbrowse-sdk) | `unbrowse` for npm and PyPI: the node, its browser, the agent skill and the client in one package | TypeScript, Python |
-| [`unbrowse-settlement/`](unbrowse-settlement) | The settlement contracts that pay contributors, sites and the network for each call | Solidity |
-| [`unbrowse-telemetry/`](unbrowse-telemetry) | The worker that takes nodes' anonymous usage events ([what is sent](#usage-telemetry)) | JavaScript |
-| [`skills/`](skills) | Agent skills that teach an agent to use the node | Markdown |
 
 ```
 agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API      (a route, plain HTTP)
@@ -23,8 +17,116 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
                             └── links unbrowse-browser/core ──▶ Chrome   (once, to learn the route)
 ```
 
-[AGENTS.md](AGENTS.md) explains the pipeline (mint, walk, trace, route, call) and the rules learned building it.
-[CLAUDE.md](CLAUDE.md) adds the one rule every change follows: fixes are general, never written for one site.
+## Choose a starting point
+
+| Goal | Start here |
+|---|---|
+| Use it | Install a [release](#install): `npm install -g unbrowse`, or download the programs for your machine |
+| Build from this repo | [Run from source](#run-from-source) |
+| Connect an agent (Claude Code, Cursor, …) | [Connect an agent](#connect-an-agent) |
+| Change the code | The [repository map](#whats-here), then the `README.md` in the directory you are touching |
+| Understand how it works | [AGENTS.md](AGENTS.md): the pipeline (mint, walk, trace, route, call) and the rules learned building it |
+| Contribute | [CONTRIBUTING.md](CONTRIBUTING.md); report vulnerabilities privately per [SECURITY.md](SECURITY.md) |
+
+## Install
+
+Install the latest [release](https://github.com/unbrowse-ai/unbrowse-core/releases). A release build keeps itself up to
+date; every install needs Foundry's Anvil (`foundryup`), since the node runs a local chain for payments.
+
+- **Any machine with Node 20.3+:** `npm install -g unbrowse`, then `unbrowse app` opens the window (or `unbrowse start`
+  runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
+  Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, its browser, `unb`, the
+  agent skill and the client. `pip install` with the release's wheel for your machine does the same.
+- **macOS, without npm:** `Unbrowse-<version>-macos-<arch>.zip` is the app. It is signed ad hoc, not notarized: run
+  `xattr -dr com.apple.quarantine Unbrowse.app` once before the first launch.
+- **Linux or Windows, without npm:** `unbrowse-<version>-linux-<arch>.tar.gz` or `unbrowse-<version>-windows-x64.zip`
+  holds the node, `unb`, the browser and the window in one folder, with a README that says how to start them. Check the
+  download against the release's `SHA256SUMS`.
+
+## Run from source
+
+The node runs on macOS, Linux and Windows. Its root key lives in the system's keystore (the Keychain, Windows'
+Credential Manager, or the Secret Service on Linux; on a Linux machine with no desktop session,
+`~/.unbrowse/root.key`, readable by its user alone). The node browses in Chrome or any other Chromium browser on the
+machine, and downloads Chrome for Testing when there's none.
+
+Toolchain, the versions CI pins ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
+
+| Tool | Version | For |
+|---|---|---|
+| Rust | stable | the node, `unb`, the browser |
+| [Foundry](https://getfoundry.sh) (`anvil`) | latest (`foundryup`) | the node's local payment chain |
+| Zig | 0.17.0 | the window |
+| Bun | 1.4.3 | the web window (macOS) and the TypeScript SDK |
+| Node | 22 | the TypeScript SDK and skill |
+
+```bash
+# The browser the node drives (its own build and tests: unbrowse-browser/)
+cargo build --release --manifest-path unbrowse-browser/cli/Cargo.toml
+
+# The node. Its TLS stack is BoringSSL patched to match Chrome's handshake, vendored once by a script
+cd unbrowse-node
+sh scripts/apply-tls-patch.sh
+cargo run --bin unbrowse-node
+
+# The window, in another terminal (it starts the node itself if nothing answers)
+cd unbrowse-node/window && zig build run
+```
+
+The node listens on `127.0.0.1:7788` and keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves it).
+
+A release install puts **one command, `unbrowse`**, on `PATH`: it runs the node and forwards the node's own commands to
+it (`unbrowse vault …`, `unbrowse agent …`, `unbrowse passkey …`, `unbrowse session …`, `unbrowse telemetry …`), and an
+agent's `do`/`browse`/`search`/`connect` to `unb`.
+
+```bash
+unbrowse agent new my-agent        # an agent key; prints its setup once
+unbrowse vault import export.csv   # a browser's or password manager's login export
+unbrowse session import github.com # a site's signed-in session (add --from cookies.txt for an exported file)
+unbrowse passkey import keys.json  # passkeys a password manager exported
+```
+
+From this source build there is no `unbrowse` wrapper (it ships in the `unbrowse` npm package): run the binaries the build
+left at `target/release/` — `unbrowse-node <command>` and `unb <command>`. Each directory has its own build and tests;
+[unbrowse-node/README.md](unbrowse-node/README.md) is the one to read next, and lists every node command.
+
+## Connect an agent
+
+Make an agent key (in the window: Wallet, New agent key; or `unbrowse agent new <name>`), then point an MCP client
+at the node with the key's token:
+
+```bash
+# Claude Code
+claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
+
+# Any other MCP client, or the CLI
+export UNBROWSE_NODE=http://127.0.0.1:7788
+export UNBROWSE_AGENT_TOKEN=<token>
+unbrowse connect                        # registers agent 0 with Claude Code for you
+```
+
+The node serves MCP at `POST /mcp` and the same actions over HTTP on `127.0.0.1:7788`
+([unbrowse-node/README.md](unbrowse-node/README.md#the-agent-api)). A global `npm install` also puts the agent skill in
+`~/.claude/skills/unbrowse`.
+
+## What's here
+
+A polyglot repository, not a single-language monorepo. Each directory is its own build with its own `README.md` —
+**read the nearest one before changing the code there.**
+
+| Directory | What it is | Language | Guide |
+|---|---|---|---|
+| [`unbrowse-node/`](unbrowse-node) | The node: the agent API (HTTP and MCP on 127.0.0.1), the route learner, the vault, the wallet, and the window | Rust, Zig, TypeScript | [README](unbrowse-node/README.md) |
+| [`unbrowse-browser/`](unbrowse-browser) | The browser the node learns from: a fork of agent-browser that records every request and typed value | Rust | [AGENTS](unbrowse-browser/AGENTS.md) |
+| [`unbrowse-sdk/`](unbrowse-sdk) | `unbrowse` for npm and PyPI: the node, its browser, the agent skill and the client in one package | TypeScript, Python | [README](unbrowse-sdk/README.md) |
+| [`unbrowse-settlement/`](unbrowse-settlement) | The settlement contracts that pay contributors, sites and the network for each call | Solidity | [README](unbrowse-settlement/README.md) |
+| [`unbrowse-telemetry/`](unbrowse-telemetry) | The worker that takes nodes' anonymous usage events ([what is sent](#usage-telemetry)) | JavaScript | [README](unbrowse-telemetry/README.md) |
+| [`skills/`](skills) | Agent skills that teach an agent to use the node | Markdown | [README](skills/README.md) |
+
+The two repository-wide guides sit at the root: [AGENTS.md](AGENTS.md) explains the pipeline and the rules learned
+building it; [CLAUDE.md](CLAUDE.md) adds the one rule every change follows — fixes are general, never written for one
+site. CI runs every directory's tests ([.github/workflows/ci.yml](.github/workflows/ci.yml)); every commit on `main`
+that passes is released with a semantic version ([CONTRIBUTING.md](CONTRIBUTING.md#releases)).
 
 ## Usage telemetry
 
@@ -57,55 +159,14 @@ reads or keeps the caller's IP address.
 Telemetry never slows the node: an event is queued without waiting, a full queue drops it, and a batch the worker
 doesn't take within a few seconds is dropped, never retried. With the worker down, everything works the same.
 
-## Quick start
+## When a page needs you
 
-To use it, install the latest [release](https://github.com/unbrowse-ai/unbrowse-core/releases):
-
-- **Any machine with Node 20.3+:** `npm install -g unbrowse`, then `unbrowse app` opens the window (or `unbrowse start`
-  runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
-  Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, its browser, `unb`, the
-  agent skill and the client. `pip install` with the release's wheel for your machine does the same.
-- **macOS, without npm:** `Unbrowse-<version>-macos-<arch>.zip` is the app. It is signed ad hoc, not notarized: run
-  `xattr -dr com.apple.quarantine Unbrowse.app` once before the first launch.
-- **Linux or Windows, without npm:** `unbrowse-<version>-linux-<arch>.tar.gz` or `unbrowse-<version>-windows-x64.zip`
-  holds the node, `unb`, the browser and the window in one folder, with a README that says how to start them. Check
-  the download against the release's `SHA256SUMS`.
-
-Every install needs Foundry's Anvil (`foundryup`): the node runs a local chain for payments. A release build keeps
-itself up to date.
-
-To build it:
-
-The node runs on macOS, Linux and Windows (its root key lives in the system's keystore; [unbrowse-node](unbrowse-node#build-and-run) says where). You need Rust, [Foundry](https://getfoundry.sh) (the node
-runs a local Anvil chain for payments) and, for the window, Zig 0.17 and Bun. The node browses in Chrome or any other
-Chromium browser on the machine, and downloads Chrome for Testing when there's none (Settings, Browser, picks one).
-
-```bash
-# The browser's CLI, which the node runs for browsing by hand
-cargo build --release --manifest-path unbrowse-browser/cli/Cargo.toml
-
-# The node. Its TLS stack is BoringSSL patched to match Chrome's handshake, vendored once by a script
-cd unbrowse-node
-sh scripts/apply-tls-patch.sh
-cargo run --bin unbrowse-node
-
-# The window, in another terminal (it starts the node itself if nothing answers)
-cd unbrowse-node/window && zig build run
-```
-
-Passwords, a site's cookies and passkeys import from the window's Vault or from a shell with no window
-(`unbrowse vault import export.csv`, `unbrowse session import <host>`, `unbrowse passkey import <file>`):
-[unbrowse-node/README.md](unbrowse-node/README.md#imports-from-the-window-or-a-shell).
-
-Make an agent key in the window (Wallet, New agent key), then connect an agent:
-
-```bash
-claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
-```
-
-Each directory's README covers its own build and tests. CI runs all of them ([.github/workflows/ci.yml](.github/workflows/ci.yml)),
-and every commit on `main` that passes is released with a semantic version: the app and the SDK packages are on the
-[releases page](https://github.com/unbrowse-ai/unbrowse-core/releases) ([CONTRIBUTING.md](CONTRIBUTING.md#releases)).
+Some pages only you can get past: a sign-in your vault has no login for, a two-step code, a check that wants a
+person. An agent asks with `unbrowse_browse ["ask_owner", "sign in to LinkedIn"]`, and the app's **Browser** screen
+shows you that page live: click and type on the picture as if it were the page, then press **Done, give it back**.
+You can open Browser any time without being asked. Agents never see what you type, and the session stays in the
+site's profile, so the agent carries on signed in
+([unbrowse-node/README.md](unbrowse-node/README.md#the-owners-hands-on-a-page)).
 
 ## Website passkeys (on by default)
 
@@ -138,13 +199,6 @@ too, or the site keeps accepting it; on Google that is `https://myaccount.google
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes,
 never in a public issue.
-
-## Terms and privacy
-
-Running a node is governed by the [Terms of Service](TERMS.md) and [Privacy Policy](PRIVACY.md). Like a BitTorrent
-client, the node is a tool you run: routes travel straight between nodes run by independent people, Unbrowse doesn't
-host or control them, and what your node shares, serves and calls is your responsibility. The node stays off the peer
-network until you accept the current terms, in the window's welcome screen or with `unbrowse-node terms accept`.
 
 ## Licence
 

@@ -142,7 +142,10 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
     // another local user pre-create them as symlinks and redirect the
     // writes; the page file additionally uses create_new so an existing
     // path is never followed.
-    let work_dir = env::temp_dir().join(format!(
+    // Inside the daemon's file root, where its screenshot may be written.
+    let file_root = crate::native::file_root::root();
+    let _ = std::fs::create_dir_all(&file_root);
+    let work_dir = file_root.join(format!(
         "agent-browser-doctor-webgpu-{}",
         uuid::Uuid::new_v4()
     ));

@@ -23,6 +23,8 @@ contract LeanSettlementTest is Test {
     address holder3 = makeAddr("holder3");
     address siteOwner = makeAddr("siteOwner");
     address relayer = makeAddr("relayer");
+    address platform = makeAddr("platform");
+    address constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     uint256 agentPk = 0xA11CE;
     uint256 otherPk = 0xB0B;
@@ -39,7 +41,7 @@ contract LeanSettlementTest is Test {
     function setUp() public {
         vm.warp(1_790_000_000);
         unb = new UNB();
-        s = new LeanSettlement(unb, EPOCH, P_LIST, P_HOLD, UNBOND);
+        s = new LeanSettlement(unb, EPOCH, P_LIST, P_HOLD, UNBOND, platform);
         agent = vm.addr(agentPk);
         other = vm.addr(otherPk);
         e0 = s.epoch();
@@ -159,6 +161,13 @@ contract LeanSettlementTest is Test {
         out.leaves = _tree(out.lines);
         out.v = _voucher(e0, 22 ether, Merkle.root(out.leaves));
         out.sig = _sign(agentPk, out.v);
+    }
+
+    /// The same voucher, for and signed by another key of the payer's.
+    function _signedBy(address a, uint256 pk) internal view returns (Signed memory out) {
+        out = _signed();
+        out.v.agent = a;
+        out.sig = _sign(pk, out.v);
     }
 
     function _claim(Signed memory x, uint256 i) internal {
@@ -306,8 +315,8 @@ contract LeanSettlementTest is Test {
     }
 
     function test_claim_overCap_rejected() public {
-        _authorize(payer, agent, 15 ether, 0);
-        Signed memory x = _signed();
+        _authorize(payer, other, 15 ether, 0);
+        Signed memory x = _signedBy(other, otherPk);
         _claim(x, 0); // 10
         _expectClaimRevert(x, 2, LeanSettlement.OverCap.selector); // 10 + 7 > 15
     }
@@ -329,14 +338,69 @@ contract LeanSettlementTest is Test {
 
     function test_claim_expiredAtVoucherEpoch_rejected() public {
         uint256 epochStart = uint256(e0) * EPOCH;
-        _authorize(payer, agent, 100 ether, uint64(epochStart)); // expired as e0 began
-        Signed memory x = _signed();
+        _authorize(payer, other, 100 ether, uint64(epochStart)); // expired as e0 began
+        Signed memory x = _signedBy(other, otherPk);
         _expectClaimRevert(x, 0, LeanSettlement.AgentExpired.selector);
 
         // Live during e0, expired by claim time: still claimable.
-        _authorize(payer, agent, 100 ether, uint64(epochStart + 1));
+        _authorize(payer, other, 100 ether, uint64(epochStart + 1));
         _warpEpochs(1);
         _claim(x, 0);
+    }
+
+    /// A payer that lowers its key's terms after the key signed cannot void what it signed, nor
+    /// withdraw the deposit that backs it.
+    function test_reauthorize_neverVoidsSignedVouchers() public {
+        Signed memory x = _signed(); // signed in e0 under a 100 cap and no expiry
+        vm.startPrank(payer);
+        s.requestWithdraw(1_000 ether);
+        s.authorizeAgent(agent, 100 ether, 1); // expired long ago
+        vm.stopPrank();
+        _claim(x, 0);
+        _authorize(payer, agent, 1, 0); // a cap of 1 wei
+        _warpEpochs(1);
+        _claim(x, 2);
+        assertEq(s.claimedOf(payer, agent, e0), 17 ether);
+        (uint256 cap, uint64 expiry) = s.termsFor(payer, agent, e0);
+        assertEq(cap, 100 ether);
+        assertEq(expiry, 0);
+        _warpEpochs(1);
+        vm.prank(payer);
+        s.withdraw();
+        assertEq(unb.balanceOf(payer), 1_000 ether - 17 ether, "only what was not signed for leaves");
+    }
+
+    /// Terms raised and lowered again within an epoch: that epoch's vouchers keep the highest.
+    function test_reauthorize_keepsTheMostGenerousTermsOfTheEpoch() public {
+        _authorize(payer, agent, 30 ether, 0);
+        _authorize(payer, agent, 5 ether, uint64(block.timestamp + 10));
+        Signed memory x = _signed();
+        _claim(x, 0);
+        _claim(x, 2);
+        assertEq(s.claimedOf(payer, agent, e0), 17 ether);
+    }
+
+    /// Lower terms set in e0 judge the vouchers of e0 + 1 on.
+    function test_reauthorize_lowerTermsApplyFromTheNextEpoch() public {
+        _authorize(payer, agent, 5 ether, 0);
+        _warpEpochs(1);
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, 10 ether, true, _noHolders());
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = _voucher(e0 + 1, 10 ether, Merkle.root(leaves));
+        bytes memory sig = _sign(agentPk, v);
+        bytes32[] memory p0 = Merkle.proof(leaves, 0);
+        vm.expectRevert(LeanSettlement.OverCap.selector);
+        s.claim(v, sig, ls[0], p0);
+
+        // Raised at once; then an expiry set in e0 + 1 leaves e0 + 1's vouchers alone and judges e0 + 2's.
+        _authorize(payer, agent, 100 ether, 1);
+        s.claim(v, sig, ls[0], p0);
+        _warpEpochs(1);
+        v = _voucher(e0 + 2, 10 ether, Merkle.root(leaves));
+        sig = _sign(agentPk, v);
+        vm.expectRevert(LeanSettlement.AgentExpired.selector);
+        s.claim(v, sig, ls[0], p0);
     }
 
     /// PRD US-004: vouchers signed before revocation can still be claimed.
@@ -431,32 +495,37 @@ contract LeanSettlementTest is Test {
         emit LeanSettlement.Claimed(payer, agent, ENTRY_A, 10 ether, 0);
         _claim(x, 0);
 
-        assertEq(unb.balanceOf(contributor), 6 ether);
-        assertEq(s.escrow(keccak256(bytes(DOMAIN))), 3 ether);
-        assertEq(unb.balanceOf(holder1), 0.5 ether);
-        assertEq(unb.balanceOf(holder2), 0.5 ether);
+        assertEq(unb.balanceOf(contributor), 5.5 ether); // 55%
+        assertEq(s.escrow(keccak256(bytes(DOMAIN))), 3 ether); // 30%
+        assertEq(unb.balanceOf(platform), 0.5 ether); // 5%
+        assertEq(unb.balanceOf(holder1), 0.25 ether); // 5% split between two holders
+        assertEq(unb.balanceOf(holder2), 0.25 ether);
+        assertEq(unb.balanceOf(BURN), 0.5 ether); // 5% burned
         assertEq(unb.balanceOf(relayer), 0);
         (uint256 bal,,) = s.account(payer);
         assertEq(bal, 990 ether);
         assertEq(s.claimedOf(payer, agent, e0), 10 ether);
     }
 
-    function test_claim_noHolders_tenPercentToContributor() public {
+    function test_claim_noHolders_theirShareBurns() public {
         Signed memory x = _signed();
         _claim(x, 2);
-        assertEq(unb.balanceOf(contributor2), 7 ether * 70 / 100);
-        assertEq(s.escrow(keccak256(bytes(DOMAIN_B))), 7 ether * 30 / 100);
+        assertEq(unb.balanceOf(contributor2), 7 ether * 55 / 100); // 55%, never the holders' share
+        assertEq(s.escrow(keccak256(bytes(DOMAIN_B))), 7 ether * 30 / 100); // 30%
+        assertEq(unb.balanceOf(platform), 7 ether * 5 / 100); // 5%
+        // No holder served, so the holders' 5% joins the 5% burn: 10% burned.
+        assertEq(unb.balanceOf(BURN), 7 ether * 10 / 100);
     }
 
     function test_claim_onlyPledgedHoldersShare() public {
-        // holder2 stops holding: holder1 takes the whole 10%.
+        // holder2 stops holding: holder1 takes the whole 5%.
         vm.prank(holder2);
         s.releaseHold(ENTRY_A);
         Signed memory x = _signed();
         _claim(x, 0);
-        assertEq(unb.balanceOf(holder1), 1 ether);
+        assertEq(unb.balanceOf(holder1), 0.5 ether);
         assertEq(unb.balanceOf(holder2), 0);
-        assertEq(unb.balanceOf(contributor), 6 ether);
+        assertEq(unb.balanceOf(contributor), 5.5 ether);
     }
 
     function test_claim_listedNonHoldersAndDuplicatesIgnored() public {
@@ -470,28 +539,30 @@ contract LeanSettlementTest is Test {
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, 10 ether, Merkle.root(leaves));
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
-        assertEq(unb.balanceOf(holder1), 0.5 ether);
-        assertEq(unb.balanceOf(holder2), 0.5 ether);
+        assertEq(unb.balanceOf(holder1), 0.25 ether);
+        assertEq(unb.balanceOf(holder2), 0.25 ether);
         assertEq(unb.balanceOf(holder3), 0);
     }
 
-    function test_claim_roundingDustToContributor() public {
+    function test_claim_roundingDustToBurn() public {
         _hold(holder3, ENTRY_A);
         address[] memory hs = new address[](3);
         hs[0] = holder1;
         hs[1] = holder2;
         hs[2] = holder3;
-        uint256 amount = 1001; // site 300, holders' pool 100 -> 33 each, contributor 1001-300-99
+        uint256 amount = 1001; // site 300, platform 50, holders' pool 50 -> 16 each (48), contributor 550, burn 53
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
         ls[0] = LeanSettlement.Line(0, ENTRY_A, amount, true, hs);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, amount, Merkle.root(leaves));
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), 300);
-        assertEq(unb.balanceOf(holder1), 33);
-        assertEq(unb.balanceOf(holder2), 33);
-        assertEq(unb.balanceOf(holder3), 33);
-        assertEq(unb.balanceOf(contributor), 602);
+        assertEq(unb.balanceOf(platform), 50);
+        assertEq(unb.balanceOf(holder1), 16);
+        assertEq(unb.balanceOf(holder2), 16);
+        assertEq(unb.balanceOf(holder3), 16);
+        assertEq(unb.balanceOf(contributor), 550); // exactly 55%, never the dust
+        assertEq(unb.balanceOf(BURN), 53); // 5% plus the holders' and rounding remainder
         // Conservation: everything taken from the deposit is accounted for.
         (uint256 bal,,) = s.account(payer);
         assertEq(1_000 ether - bal, amount);
@@ -619,7 +690,7 @@ contract LeanSettlementTest is Test {
         vm.prank(contributor);
         s.delistEntry(ENTRY_A);
         _claim(x, 0);
-        assertEq(unb.balanceOf(contributor), 6 ether);
+        assertEq(unb.balanceOf(contributor), 5.5 ether);
     }
 
     function test_claim_window() public {
@@ -656,9 +727,9 @@ contract LeanSettlementTest is Test {
         vm.prank(relayer);
         s.claimBatch(vs, sigs, ls, proofs);
 
-        assertEq(unb.balanceOf(contributor), 6 ether);
-        assertEq(unb.balanceOf(contributor2), 4.9 ether);
-        assertEq(unb.balanceOf(holder1), 0.5 ether);
+        assertEq(unb.balanceOf(contributor), 5.5 ether);
+        assertEq(unb.balanceOf(contributor2), 3.85 ether);
+        assertEq(unb.balanceOf(holder1), 0.25 ether);
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), 3 ether);
         assertEq(s.escrow(keccak256(bytes(DOMAIN_B))), 2.1 ether);
         assertEq(s.claimedOf(payer, agent, e0), 17 ether);
@@ -734,6 +805,59 @@ contract LeanSettlementTest is Test {
 
         vm.expectRevert(LeanSettlement.ZeroAmount.selector);
         s.claimEscrow(DOMAIN);
+    }
+
+    /// Lists `id` under `domain` and claims one passed 10 UNB line on it: 3 UNB accrue to its escrow.
+    function _accrueOn(bytes32 id, string memory domain) internal {
+        _list(contributor, id, domain, 1 ether);
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(0, id, 10 ether, true, _noHolders());
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = _voucher(e0 + 1, 10 ether, Merkle.root(leaves));
+        _warpEpochs(1);
+        s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
+    }
+
+    function test_escrow_everySpellingOfAHostKeysOneEscrow() public {
+        _accrueOn(keccak256("c"), "Shop.Example.");
+        bytes32 h = keccak256(bytes(DOMAIN));
+        (, bytes32 dh,,) = s.entry(keccak256("c"));
+        assertEq(dh, h);
+        assertEq(s.escrow(h), 3 ether);
+
+        s.bindDomain("SHOP.example", siteOwner);
+        assertEq(s.domainOwner(h), siteOwner);
+        s.claimEscrow("shop.EXAMPLE.");
+        assertEq(unb.balanceOf(siteOwner), 3 ether);
+    }
+
+    function test_escrow_aHostsEscrowPaysItsDomainsOwner() public {
+        _accrueOn(keccak256("c"), "www.shop.example");
+        vm.expectRevert(LeanSettlement.DomainUnbound.selector);
+        s.claimEscrow("www.shop.example");
+
+        s.bindDomain(DOMAIN, siteOwner);
+        assertEq(s.escrowOwnerOf("www.shop.example"), siteOwner);
+        s.claimEscrow("www.shop.example");
+        assertEq(unb.balanceOf(siteOwner), 3 ether);
+
+        // A host bound on its own is paid to its own owner.
+        address hostOwner = makeAddr("hostOwner");
+        s.bindDomain("api.shop.example", hostOwner);
+        assertEq(s.escrowOwnerOf("v2.api.shop.example"), hostOwner);
+        assertEq(s.escrowOwnerOf("shop.example"), siteOwner);
+        assertEq(s.escrowOwnerOf("other.example"), address(0));
+    }
+
+    function test_listEntry_refusesANameThatIsNotAHostname() public {
+        string[6] memory bad = ["", ".", "shop..example", ".shop.example", "shop example", unicode"shöp.example"];
+        for (uint256 i; i < bad.length; ++i) {
+            vm.prank(contributor);
+            vm.expectRevert(LeanSettlement.BadDomain.selector);
+            s.listEntry(keccak256("c"), bad[i], "a route");
+        }
+        vm.expectRevert(LeanSettlement.BadDomain.selector);
+        s.bindDomain("shop..example", siteOwner);
     }
 
     // ─────────────────────────────────────────── pledges, listing, holding
@@ -947,7 +1071,7 @@ contract LeanSettlementTest is Test {
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), 10 ether, Merkle.root(leaves));
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
-        assertEq(unb.balanceOf(contributor2), 7 ether);
+        assertEq(unb.balanceOf(contributor2), 5.5 ether);
     }
 
     function test_constructorViews() public view {

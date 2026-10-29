@@ -60,6 +60,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 revokedAt;
     }
 
+    /// @notice The most generous terms a key held while vouchers for one epoch could be signed: a
+    ///         re-authorisation never judges them by lower terms set later.
+    struct Terms {
+        uint256 capPerEpoch; // zero means nothing kept for that epoch
+        uint64 expiry;
+    }
+
     struct Pledge {
         uint256 free;
         uint256 locked; // live listings and holdings, plus their unbonding
@@ -91,8 +98,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         its epoch can complete: claims never race the payer's exit.
     uint64 public constant CLAIM_WINDOW = 1;
 
+    // The detail-fee split (spec §47.2, 27 Oct 2026): 55 contributor / 30 website escrow / 5 platform / 5 the
+    // holders that served / 5 bought-and-burned (the remainder). Pre-§41 the fee is UNB, so the burn share is UNB
+    // sent out of circulation; under §41 (USDC fees) it becomes buy-and-burn.
+    uint256 private constant CONTRIB_PCT = 55;
     uint256 private constant SITE_PCT = 30;
-    uint256 private constant HOLDERS_PCT = 10;
+    uint256 private constant PLATFORM_PCT = 5;
+    uint256 private constant HOLDERS_PCT = 5;
+    /// @notice Where the burn share goes: out of circulation, no key.
+    address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     // ─────────────────────────────────────────────────────────────── state
 
@@ -104,9 +118,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Binds domains to owners. Devnet only: the network design proves domains with
     ///         DNSSEC (§27.8), and this role goes away with that.
     address public immutable admin;
+    /// @notice The platform share's recipient (spec §47.2).
+    address public immutable platform;
 
     mapping(address => Account) private _accounts;
     mapping(address => mapping(address => AgentKey)) private _agents;
+    /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
+    mapping(address => mapping(address => mapping(uint64 => Terms))) private _kept;
     /// @dev payer => agent => epoch => total claimed under that epoch's vouchers.
     mapping(address => mapping(address => mapping(uint64 => uint256))) private _claimed;
     /// @dev keccak256(payer, agent, epoch, leaf) => spent. Keyed by voucher stream because two
@@ -179,11 +197,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error OverCap();
     error InsufficientDeposit();
     error LengthMismatch();
+    error BadDomain();
 
-    constructor(IERC20 unb_, uint64 epochLength_, uint256 pList_, uint256 pHold_, uint64 unbondEpochs_)
+    constructor(IERC20 unb_, uint64 epochLength_, uint256 pList_, uint256 pHold_, uint64 unbondEpochs_, address platform_)
         EIP712("Unbrowse Settlement", "1")
     {
-        if (address(unb_) == address(0)) revert ZeroAddress();
+        if (address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
         unb = unb_;
         epochLength = epochLength_;
@@ -191,6 +210,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         pHold = pHold_;
         unbondEpochs = unbondEpochs_;
         admin = msg.sender;
+        platform = platform_;
     }
 
     /// @notice The current epoch. A clock only: nothing is posted per epoch.
@@ -250,11 +270,47 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Authorises (or re-authorises) an agent key to sign vouchers against the caller's
     ///         deposit, up to `capPerEpoch` a voucher epoch. `expiry` is unix seconds, 0 for none.
     ///         Re-authorising clears a revocation: the payer has chosen to trust the key again.
+    ///         A higher cap or later expiry applies at once; a lower cap or earlier expiry only to
+    ///         vouchers for later epochs, so, as with revokeAgent, a payer cannot re-authorise its
+    ///         way out of vouchers the key has already signed.
     function authorizeAgent(address agent, uint256 capPerEpoch, uint64 expiry) external {
         if (agent == address(0)) revert ZeroAddress();
         if (capPerEpoch == 0) revert BadCap();
+        AgentKey storage k = _agents[msg.sender][agent];
+        if (k.capPerEpoch != 0) {
+            // Every voucher epoch still claimable keeps the terms its vouchers were signed under.
+            uint64 now_ = epoch();
+            for (uint64 ep = now_ > CLAIM_WINDOW ? now_ - CLAIM_WINDOW : 0; ep <= now_; ++ep) {
+                _keep(_kept[msg.sender][agent][ep], k);
+            }
+        }
         _agents[msg.sender][agent] = AgentKey(capPerEpoch, expiry, false, 0);
         emit AgentAuthorized(msg.sender, agent, capPerEpoch, expiry);
+    }
+
+    /// @dev Folds the key's current terms into those kept for an epoch, keeping the more generous.
+    function _keep(Terms storage t, AgentKey storage k) private {
+        if (t.capPerEpoch == 0) {
+            (t.capPerEpoch, t.expiry) = (k.capPerEpoch, k.expiry);
+            return;
+        }
+        if (k.capPerEpoch > t.capPerEpoch) t.capPerEpoch = k.capPerEpoch;
+        if (t.expiry != 0 && (k.expiry == 0 || k.expiry > t.expiry)) t.expiry = k.expiry;
+    }
+
+    /// @notice The terms a voucher for `epoch_` is judged by: the key's current ones, or those it
+    ///         held for that epoch before a re-authorisation lowered them, whichever is more generous.
+    function termsFor(address payer, address agent, uint64 epoch_)
+        public
+        view
+        returns (uint256 capPerEpoch, uint64 expiry)
+    {
+        AgentKey storage k = _agents[payer][agent];
+        (capPerEpoch, expiry) = (k.capPerEpoch, k.expiry);
+        Terms storage t = _kept[payer][agent][epoch_];
+        if (t.capPerEpoch == 0) return (capPerEpoch, expiry);
+        if (t.capPerEpoch > capPerEpoch) capPerEpoch = t.capPerEpoch;
+        if (expiry != 0 && (t.expiry == 0 || t.expiry > expiry)) expiry = t.expiry;
     }
 
     /// @notice Revokes an agent key from the next epoch on. Vouchers for this epoch and earlier
@@ -378,16 +434,19 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice Lists an entry in the live set, locking pList from the caller's free pledge.
     ///         The first lister of an id is its contributor; only it can relist after delisting.
-    ///         The event is the registry: description and domain live in the log (§25.3).
+    ///         The event is the registry: description and domain live in the log (§25.3). The
+    ///         domain is kept in its canonical form (`canonicalDomain`), so every spelling of one
+    ///         host accrues to the same escrow.
     function listEntry(bytes32 entryId, string calldata domain, string calldata description) external {
         Entry storage e = _entries[entryId];
         if (e.live) revert EntryTaken();
         if (e.contributor != address(0) && e.contributor != msg.sender) revert EntryTaken();
+        bytes memory name = canonicalDomain(domain);
         _lock(msg.sender, pList);
         e.contributor = msg.sender;
-        e.domainHash = keccak256(bytes(domain));
+        e.domainHash = keccak256(name);
         e.live = true;
-        emit EntryListed(entryId, msg.sender, domain, description);
+        emit EntryListed(entryId, msg.sender, string(name), description);
     }
 
     /// @notice Sets the caller's detail fee in UNB, for every entry it contributes at once.
@@ -419,7 +478,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── holding
 
-    /// @notice Starts holding a route, locking pHold. Only pledged holders share the 10%.
+    /// @notice Starts holding a route, locking pHold. Only pledged holders share the 5%.
     function holdRoute(bytes32 routeId) external {
         if (holding[msg.sender][routeId]) revert AlreadyHolding();
         _lock(msg.sender, pHold);
@@ -437,18 +496,68 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── domains
 
+    /// @notice A domain name in the one form escrow is keyed by: ASCII lowercase, without a
+    ///         trailing dot. Names must already be ASCII (an internationalised name in its
+    ///         punycode form): letters, digits, '-' and '_' in non-empty labels between dots.
+    function canonicalDomain(string calldata domain) public pure returns (bytes memory name) {
+        bytes calldata d = bytes(domain);
+        uint256 n = d.length;
+        if (n != 0 && d[n - 1] == ".") --n;
+        if (n == 0 || n > 253) revert BadDomain();
+        name = new bytes(n);
+        bool labelStart = true;
+        for (uint256 i; i < n; ++i) {
+            bytes1 c = d[i];
+            if (c == ".") {
+                if (labelStart) revert BadDomain();
+                labelStart = true;
+            } else {
+                if (c >= "A" && c <= "Z") c = bytes1(uint8(c) + 32);
+                else if (!((c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c == "-" || c == "_")) revert BadDomain();
+                labelStart = false;
+            }
+            name[i] = c;
+        }
+        if (labelStart) revert BadDomain();
+    }
+
     function bindDomain(string calldata domain, address owner) external {
         if (msg.sender != admin) revert NotAdmin();
         if (owner == address(0)) revert ZeroAddress();
-        bytes32 h = keccak256(bytes(domain));
+        bytes memory name = canonicalDomain(domain);
+        bytes32 h = keccak256(name);
         domainOwner[h] = owner;
-        emit DomainBound(h, domain, owner);
+        emit DomainBound(h, string(name), owner);
     }
 
-    /// @notice Pays a domain's escrow to its bound owner. Anyone may trigger it.
+    /// @notice Whom a domain's escrow pays: the owner bound to the name itself, or else to its
+    ///         nearest bound parent. Whoever owns a domain owns its hosts' escrow, unless a host
+    ///         is bound on its own.
+    function escrowOwnerOf(string calldata domain) external view returns (address) {
+        return _ownerOf(canonicalDomain(domain));
+    }
+
+    function _ownerOf(bytes memory name) private view returns (address owner) {
+        uint256 n = name.length;
+        uint256 i;
+        while (true) {
+            bytes32 h;
+            assembly ("memory-safe") {
+                h := keccak256(add(add(name, 32), i), sub(n, i))
+            }
+            owner = domainOwner[h];
+            if (owner != address(0)) return owner;
+            while (i < n && name[i] != ".") ++i;
+            if (i == n) return address(0);
+            ++i;
+        }
+    }
+
+    /// @notice Pays a domain's escrow to its owner (`escrowOwnerOf`). Anyone may trigger it.
     function claimEscrow(string calldata domain) external nonReentrant {
-        bytes32 h = keccak256(bytes(domain));
-        address owner = domainOwner[h];
+        bytes memory name = canonicalDomain(domain);
+        bytes32 h = keccak256(name);
+        address owner = _ownerOf(name);
         if (owner == address(0)) revert DomainUnbound();
         uint256 amount = escrow[h];
         if (amount == 0) revert ZeroAmount();
@@ -519,7 +628,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         // Revoked from k.revokedAt on; vouchers for earlier epochs were signed before it.
         if (k.revokedAt != 0 && v.epoch >= k.revokedAt) revert AgentRevokedKey();
         // Expired at v.epoch: the key's expiry falls at or before that epoch's start.
-        if (k.expiry != 0 && k.expiry <= uint256(v.epoch) * epochLength) revert AgentExpired();
+        (, uint64 expiry) = termsFor(v.payer, v.agent, v.epoch);
+        if (expiry != 0 && expiry <= uint256(v.epoch) * epochLength) revert AgentExpired();
 
         uint64 now_ = epoch();
         if (now_ < v.epoch || now_ > v.epoch + CLAIM_WINDOW) revert OutsideClaimWindow();
@@ -537,7 +647,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 amount = line.amount;
         uint256 claimed = _claimed[v.payer][v.agent][v.epoch] + amount;
         if (claimed > v.cumulative) revert OverCumulative();
-        if (claimed > _agents[v.payer][v.agent].capPerEpoch) revert OverCap();
+        (uint256 cap,) = termsFor(v.payer, v.agent, v.epoch);
+        if (claimed > cap) revert OverCap();
         _claimed[v.payer][v.agent][v.epoch] = claimed;
 
         // The whole balance backs signed vouchers, pending withdrawals included: that is what
@@ -553,10 +664,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
         uint256 site = amount * SITE_PCT / 100;
         escrow[e.domainHash] += site;
+        uint256 platformCut = amount * PLATFORM_PCT / 100;
+        if (platformCut != 0) unb.safeTransfer(platform, platformCut);
         uint256 paidHolders = _payHolders(line.entryId, line.holders, amount * HOLDERS_PCT / 100);
-        // 60%, plus rounding dust, plus the holders' 10% when none of them qualifies.
-        uint256 toContributor = amount - site - paidHolders;
+        uint256 toContributor = amount * CONTRIB_PCT / 100;
         if (toContributor != 0) unb.safeTransfer(contributor, toContributor);
+        // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
+        // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves).
+        uint256 burned = amount - site - platformCut - paidHolders - toContributor;
+        if (burned != 0) unb.safeTransfer(BURN, burned);
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
     }
