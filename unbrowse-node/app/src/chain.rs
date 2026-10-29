@@ -53,12 +53,12 @@ sol!(
 fn port() -> u16 {
     std::env::var("UNBROWSE_DEVNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8546)
 }
-/// Spec values (§26): a 24-hour epoch, a listing pledge worth $1 and a holding pledge worth $0.10 at the assumed
-/// price of $0.001 a UNB, released two epochs after the entry leaves.
+/// Spec values (§26, protocol/params.toml [bond], [claims]): a 24-hour epoch, one entry bond per wallet with a
+/// 50,000 UNB floor and a 250,000 UNB opening price, unbonding over 30 epochs (it must outlast the 14-epoch vesting).
 const EPOCH: u64 = 86_400;
-pub const P_LIST: u64 = 1_000;
-pub const P_HOLD: u64 = 100;
-const UNBOND: u64 = 2;
+pub const BOND_FLOOR: u64 = 50_000;
+pub const BOND_OPEN: u64 = 250_000;
+const UNBOND: u64 = 30;
 
 fn dir() -> PathBuf {
     store::home().join("devnet")
@@ -246,7 +246,7 @@ impl Chain {
         let usdc = USDC::deploy(&p).await.map_err(|e| format!("deploy USDC: {e}"))?;
         let token = UNB::deploy(&p).await.map_err(|e| format!("deploy UNB: {e}"))?;
         // Fees settle in USDC, the bond in UNB (spec §41). On a devnet the deployer is the platform-share recipient.
-        let settlement = LeanSettlement::deploy(&p, *usdc.address(), *token.address(), EPOCH, unb(P_LIST as f64), unb(P_HOLD as f64), UNBOND, platform)
+        let settlement = LeanSettlement::deploy(&p, *usdc.address(), *token.address(), EPOCH, unb(BOND_FLOOR as f64), unb(BOND_OPEN as f64), UNBOND, platform)
             .await
             .map_err(|e| format!("deploy Settlement: {e}"))?;
         let block = p.get_block_number().await.map_err(|e| e.to_string())?;
@@ -386,13 +386,15 @@ pub struct WalletView {
     pub deposit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
-    pub pledged: f64,
-    pub locked: f64,
-    pub free: f64,
-    pub unpledging: f64,
-    pub unpledge_epoch: u64,
-    pub p_list: f64,
-    pub p_hold: f64,
+    /// The wallet's one entry bond (§33.2), all in UNB: what it has posted and withheld, its target, its base (join)
+    /// price, and any stake on its way out. The network join price is what a new wallet would pay to join now.
+    pub bond_filled: f64,
+    pub bond_target: f64,
+    pub bond_base: f64,
+    pub bond_unbonding: f64,
+    pub bond_unbond_epoch: u64,
+    pub bond_join_epoch: u64,
+    pub join_price: f64,
     pub earned: Earned,
     /// Earnings still vesting (locked until §33's vesting window passes) and those vested and withdrawable now, in USDC.
     pub vesting: f64,
@@ -420,8 +422,8 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let epoch: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
     let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
-    let pl = s.pledges(me).call().await.map_err(|e| e.to_string())?;
-    let unp = s.unpledging(me).call().await.map_err(|e| e.to_string())?;
+    let bond = s.bondOf(me).call().await.map_err(|e| e.to_string())?;
+    let join_price = s.joinPriceNow().call().await.map_err(|e| e.to_string())?;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let vesting = s.vestingOf(me).call().await.map_err(|e| e.to_string())?;
@@ -441,13 +443,13 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         deposit: to_f(acct.balance),
         pending_withdrawal: to_f(acct.pending),
         withdraw_epoch: acct.availableAt,
-        pledged: to_f(pl.total),
-        locked: to_f(pl.locked),
-        free: to_f(pl.free),
-        unpledging: to_f(unp.amount),
-        unpledge_epoch: unp.availableAt,
-        p_list: P_LIST as f64,
-        p_hold: P_HOLD as f64,
+        bond_filled: to_f(bond.filled),
+        bond_target: to_f(bond.target),
+        bond_base: to_f(bond.base),
+        bond_unbonding: to_f(bond.unbonding),
+        bond_unbond_epoch: bond.unbondAt,
+        bond_join_epoch: bond.joinedEpoch,
+        join_price: to_f(join_price),
         earned: earned(&p, &d, me).await.unwrap_or_default(),
         vesting: to_f(vesting),
         vested: to_f(vested),
@@ -534,30 +536,30 @@ pub async fn withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Str
     Ok(tx)
 }
 
-pub async fn pledge(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
+pub async fn post_bond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
     let me = signer.address();
     let p = as_signer(signer).await?;
     approve(&p, d.settlement, d.unb, me, unb(amount)).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).pledge(unb(amount)), "the pledge");
-    log("Pledged UNB", "pledge", Some(-amount), &tx, Some("Lets the node list entries and hold routes; never raises what it earns".into()));
+    let tx = send!(LeanSettlement::new(d.settlement, &p).postBond(unb(amount)), "posting the bond");
+    log("Posted UNB to the bond", "bond", Some(-amount), &tx, Some("One bond backs every entry; a full bond stops claims being withheld, and it never raises what you earn".into()));
     Ok(tx)
 }
 
-pub async fn request_unpledge(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
+pub async fn request_unbond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).requestUnpledge(unb(amount)), "the unpledge request");
-    log("Asked to unpledge UNB", "pledge", None, &tx, None);
+    let tx = send!(LeanSettlement::new(d.settlement, &p).requestUnbond(unb(amount)), "the unbond request");
+    log("Asked to unbond UNB", "bond", None, &tx, Some("Only bond above the target can leave; it returns after the unbonding delay".into()));
     Ok(tx)
 }
 
-pub async fn unpledge(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
+pub async fn unbond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).unpledge(), "the unpledge");
-    log("Unpledged UNB", "pledge", None, &tx, None);
+    let tx = send!(LeanSettlement::new(d.settlement, &p).unbond(), "the unbond");
+    log("Unbonded UNB", "bond", None, &tx, None);
     Ok(tx)
 }
 
@@ -572,7 +574,7 @@ pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &
     let s = LeanSettlement::new(d.settlement, &p);
     let id = entry_id(route_id);
     let tx = send!(s.listEntry(id, domain.to_ascii_lowercase(), what.to_string()), "listing the entry");
-    log(&format!("Listed {what}"), "list", Some(-(P_LIST as f64)), &tx, Some(format!("{P_LIST} UNB listing pledge locked")));
+    log(&format!("Listed {what}"), "list", None, &tx, Some("Lists at the node's fee; the first listing joins the network and fixes the bond's base price (no bond up front)".into()));
     Ok(tx)
 }
 
@@ -631,7 +633,7 @@ pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id:
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).delistEntry(entry_id(route_id)), "delisting the entry");
-    log(&format!("Delisted {what}"), "list", None, &tx, Some(format!("The {P_LIST} UNB pledge unbonds for {UNBOND} epochs")));
+    log(&format!("Delisted {what}"), "list", None, &tx, Some("One bond stands behind all your entries, so delisting unbonds nothing".into()));
     Ok(tx)
 }
 
@@ -641,7 +643,7 @@ pub async fn hold(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, o
     let s = LeanSettlement::new(d.settlement, &p);
     let id = entry_id(route_id);
     let tx = if on { send!(s.holdRoute(id), "holding the route") } else { send!(s.releaseHold(id), "releasing the route") };
-    log(if on { "Started holding a route" } else { "Stopped holding a route" }, "pledge", None, &tx, Some(format!("{P_HOLD} UNB holding pledge")));
+    log(if on { "Started holding a route" } else { "Stopped holding a route" }, "bond", None, &tx, Some("Holding locks nothing: one bond per wallet backs serving too".into()));
     Ok(tx)
 }
 
@@ -1299,17 +1301,21 @@ mod tests {
         let d = chain.start().await.expect("chain");
         println!("deployed UNB {:#x} Settlement {:#x}", d.unb, d.settlement);
 
-        faucet(&chain, &keys, 50_000.0).await.unwrap();
+        // Enough UNB to fill the entry bond so claims aren't withheld; USDC for the deposit.
+        faucet(&chain, &keys, 300_000.0).await.unwrap();
         deposit(&chain, &keys, 20_000.0).await.unwrap();
-        pledge(&chain, &keys, 2_000.0).await.unwrap();
         set_fee(&chain, &keys, 0.5, None).await.unwrap();
         list_entry(&chain, &keys, "route-a", "hn.algolia.com", "Search stories").await.unwrap();
         assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5, "the entry is priced at the node's fee");
+        // Listing joined the node at the opening price; fill the bond to its target so earnings vest in full.
+        let target = wallet(&chain, &keys).await.unwrap().bond_target;
+        assert_eq!(target, BOND_OPEN as f64, "the node joins at the opening price on a fresh devnet");
+        post_bond(&chain, &keys, target).await.unwrap();
         hold(&chain, &keys, "route-a", true).await.unwrap();
         let w = wallet(&chain, &keys).await.unwrap();
-        println!("held {} deposit {} pledged {} locked {} free {}", w.held, w.deposit, w.pledged, w.locked, w.free);
+        println!("held {} deposit {} bond_filled {} target {}", w.held, w.deposit, w.bond_filled, w.bond_target);
         assert_eq!(w.deposit, 20_000.0);
-        assert_eq!(w.locked, 1_100.0);
+        assert_eq!(w.bond_filled, BOND_OPEN as f64, "bond filled to target");
 
         authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
         let epoch = current_epoch(&chain).await.unwrap();
@@ -1340,9 +1346,10 @@ mod tests {
         println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
         // Two passed lines of 0.5: 1.0 left the deposit. The node is this route's contributor and holder, so it earns
         // 0.55 + 0.05 = 0.6 USDC — but earnings vest (§33), so they sit in the contract, not the wallet. 0.3 went to the
-        // site escrow, 0.05 to the platform, 0.05 burned. The pledge is UNB, so the USDC balance is just faucet − deposit.
+        // site escrow, 0.05 to the platform, 0.05 burned. The bond is full, so nothing is withheld; its UNB is apart
+        // from the USDC balance, which is just faucet − deposit.
         assert!((w.deposit - 19_999.0).abs() < 1e-9);
-        assert!((w.held - (50_000.0 - 20_000.0)).abs() < 1e-9, "held {} (earnings vest; pledge is UNB)", w.held);
+        assert!((w.held - (300_000.0 - 20_000.0)).abs() < 1e-9, "held {} (earnings vest; the bond is UNB)", w.held);
         assert!((w.vesting - 0.6).abs() < 1e-9, "contributor + holder shares vesting: {}", w.vesting);
         assert_eq!(w.vested, 0.0, "nothing vested yet");
         assert_eq!(w.earned.lines, 2);
@@ -1353,10 +1360,10 @@ mod tests {
         let server = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&server).unwrap();
         let s_addr = owner_address(&server).unwrap();
-        faucet(&chain, &server, 5_000.0).await.unwrap();
-        pledge(&chain, &server, 2_000.0).await.unwrap();
+        faucet(&chain, &server, 300_000.0).await.unwrap();
         set_fee(&chain, &server, 0.25, None).await.unwrap();
         list_entry(&chain, &server, "route-r", "news.example", "Search news").await.unwrap();
+        post_bond(&chain, &server, wallet(&chain, &server).await.unwrap().bond_target).await.unwrap();
         hold(&chain, &server, "route-r", true).await.unwrap();
         let s_held = wallet(&chain, &server).await.unwrap().held;
         let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;

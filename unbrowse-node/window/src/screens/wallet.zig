@@ -34,7 +34,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     if (a.store.err(.wallet)) |e| if (!a.store.keychain) look.failText(c, e);
     if (a.err.len > 0 and !a.dialog_open) look.failText(c, a.err.get());
     const withdraw_ready = w.pending_withdrawal > 0 and w.epoch >= w.withdraw_epoch;
-    const unpledge_ready = w.unpledging > 0 and w.epoch >= w.unpledge_epoch;
+    const unbond_ready = w.bond_unbonding > 0 and w.epoch >= w.bond_unbond_epoch;
     {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
         defer r.end();
@@ -83,21 +83,21 @@ pub fn view(a: *App, c: *ui.Context) void {
         {
             const col = ui.div(c).column().grow().minW(0);
             defer col.end();
-            const p = look.panel(c, "Pledges", c.print("{s} a listing, {s} a held route", .{ fmt.unbd(fa, w.p_list, 0), fmt.unbd(fa, w.p_hold, 0) }));
+            const p = look.panel(c, "Entry bond", c.print("Join price now {s} UNB", .{fmt.unbd(fa, w.join_price, 0)}));
             defer p.end();
             look.panelBody(c);
             const b = look.pad(c);
             defer b.end();
-            const share: f32 = @floatCast(w.locked / @max(w.pledged, 1));
-            kit.progress(c, share, .{ .status = if (share >= 0.9) .warning else .neutral });
-            ui.text(c, c.print("{s} of {s} UNB in use. Room for {d} more listings or {d} held routes.", .{ fmt.unbd(fa, w.locked, 0), fmt.unbd(fa, w.pledged, 0), @floor(w.free / @max(w.p_list, 1)), @floor(w.free / @max(w.p_hold, 1)) }), .{ .size = 13.5, .wrap = true });
-            if (w.unpledging > 0) look.small(c, c.print("{s} UNB unpledging{s}", .{ fmt.unb(fa, w.unpledging), if (unpledge_ready) ", ready now." else c.print(", free from epoch {d}.", .{w.unpledge_epoch}) }));
-            look.small(c, "Pledges let your node list and hold. They never raise what it earns or where it ranks; calling routes needs none.");
+            const share: f32 = @floatCast(w.bond_filled / @max(w.bond_target, 1));
+            kit.progress(c, share, .{ .status = if (share >= 1.0) .neutral else .warning });
+            ui.text(c, c.print("{s} of {s} UNB bonded. Until the bond reaches its target, half of each claim is withheld into it.", .{ fmt.unbd(fa, w.bond_filled, 0), fmt.unbd(fa, w.bond_target, 0) }), .{ .size = 13.5, .wrap = true });
+            if (w.bond_unbonding > 0) look.small(c, c.print("{s} UNB unbonding{s}", .{ fmt.unb(fa, w.bond_unbonding), if (unbond_ready) ", ready now." else c.print(", free from epoch {d}.", .{w.bond_unbond_epoch}) }));
+            look.small(c, "One bond per wallet stands behind every entry you list and route you serve. It never raises what you earn or where you rank; calling routes needs none.");
             const r2 = ui.div(c).row().gap(8);
             defer r2.end();
-            if (look.secondary(c, "Pledge", .{})) openMove(a, .pledge, w);
-            if (look.secondary(c, "Unpledge", .{ .disabled = w.free <= 0 })) openMove(a, .unpledge, w);
-            if (unpledge_ready and look.primary(c, "Release unpledged UNB", .{ .loading = a.store.isBusy("unpledged") })) a.store.act(.generic, "unpledged", "unpledge", "{}");
+            if (look.secondary(c, "Post bond", .{})) openMove(a, .bond, w);
+            if (look.secondary(c, "Unbond", .{ .disabled = w.bond_filled <= w.bond_target })) openMove(a, .unbond, w);
+            if (unbond_ready and look.primary(c, "Withdraw unbonded UNB", .{ .loading = a.store.isBusy("unbonded") })) a.store.act(.generic, "unbonded", "unbond", "{}");
         }
     }
     price(a, c, w);
@@ -365,16 +365,17 @@ fn moveText(m: Move) MoveText {
         .faucet => .{ .title = "Get test UNB", .description = "The local chain's faucet mints test UNB into your wallet. On Arc, the node buys UNB through the pool from your dollar balance instead.", .cmd = "faucet", .button = "Mint test UNB" },
         .deposit => .{ .title = "Add to your agents' deposit", .description = "Moves UNB from your wallet into the Settlement contract, where your agents' payments are drawn.", .cmd = "deposit", .button = "Add to deposit" },
         .withdraw => .{ .title = "Ask to withdraw", .description = "The amount leaves the deposit two epochs from now. Until then it still backs what your agents signed.", .cmd = "request_withdraw", .button = "Ask to withdraw" },
-        .pledge => .{ .title = "Pledge UNB", .description = "Pledged UNB backs listings (1,000 each) and held routes (100 each). It is refundable and earns nothing by itself.", .cmd = "pledge", .button = "Pledge" },
-        .unpledge => .{ .title = "Unpledge UNB", .description = "Only free pledged UNB can leave; it comes back after the unbonding period.", .cmd = "request_unpledge", .button = "Unpledge" },
+        .bond => .{ .title = "Post UNB to the bond", .description = "One bond per wallet stands behind every entry you list and route you serve. It is refundable and earns nothing by itself; a full bond stops claims being withheld into it.", .cmd = "post_bond", .button = "Post bond" },
+        .unbond => .{ .title = "Unbond UNB", .description = "Only bond above the target can leave; it comes back after the unbonding period.", .cmd = "request_unbond", .button = "Unbond" },
     };
 }
 
 fn maxOf(m: Move, w: types.Wallet) ?f64 {
     return switch (m) {
-        .deposit, .pledge => w.held,
+        .deposit => w.held, // deposit is USDC
+        .bond => w.unb_held, // the bond is UNB
         .withdraw => w.deposit,
-        .unpledge => w.free,
+        .unbond => if (w.bond_filled > w.bond_target) w.bond_filled - w.bond_target else 0,
         .faucet => null,
     };
 }
@@ -383,7 +384,7 @@ fn openMove(a: *App, m: Move, w: types.Wallet) void {
     a.open(.move);
     a.move = m;
     var buf: [32]u8 = undefined;
-    const start: ?f64 = if (m == .faucet) 50000 else if (maxOf(m, w)) |mx| @floor(@min(mx, if (m == .pledge) 2000 else mx)) else null;
+    const start: ?f64 = if (m == .faucet) 300000 else if (maxOf(m, w)) |mx| @floor(mx) else null;
     if (start) |s| if (s > 0) a.fields[0].set(std.fmt.bufPrint(&buf, "{d}", .{s}) catch "");
 }
 
