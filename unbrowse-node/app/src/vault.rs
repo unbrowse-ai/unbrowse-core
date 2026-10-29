@@ -194,6 +194,12 @@ impl Ref {
         let site = unbrowse_learn::identity::site_of(&self.site);
         !site.is_empty() && unbrowse_learn::identity::site_of(host) == site
     }
+
+    /// Whether this login may be typed into the page at `page`: one on the login's own site that came over https.
+    /// A cleartext page of the right host is anyone's on the way to write, its form's target included.
+    pub fn fits_page(&self, page: &str) -> bool {
+        url::Url::parse(page).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| self.fits(h)))
+    }
 }
 
 /// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
@@ -494,5 +500,15 @@ mod tests {
         let r = Ref::parse("vault:github.com:me").unwrap();
         assert!(r.fits("github.com") && r.fits("api.github.com"));
         assert!(!r.fits("github.com.evil.example") && !r.fits("gitlab.com"));
+    }
+
+    /// A login is typed only into a page of its site that came over https: on a cleartext page anyone on the way
+    /// writes the form.
+    #[test]
+    fn a_vault_login_is_never_typed_into_a_cleartext_page() {
+        let r = Ref::parse("vault:shop.example:me").unwrap();
+        assert!(r.fits_page("https://shop.example/login") && r.fits_page("https://www.shop.example/login"));
+        assert!(!r.fits_page("http://shop.example/login"));
+        assert!(!r.fits_page("https://shop.example.evil.example/login") && !r.fits_page("about:blank") && !r.fits_page(""));
     }
 }
