@@ -647,6 +647,25 @@ pub async fn hold(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, o
     Ok(tx)
 }
 
+/// Whether `holder` is registered on-chain as a holder of the entry `entry_id_hex`.
+pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
+    LeanSettlement::new(d.settlement, &p).holding(holder, id).call().await.map_err(|e| e.to_string())
+}
+
+/// Holds or releases another contributor's entry by its id (the §6 serving role): registering as a holder of a route
+/// this node did not contribute, so a line it serves names it among the holders and it earns the serving share.
+pub async fn hold_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry_id_hex: &str, on: bool) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
+    let tx = if on { send!(s.holdRoute(id), "holding a route") } else { send!(s.releaseHold(id), "releasing a route") };
+    Ok(tx)
+}
+
 pub async fn holding(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<bool, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
