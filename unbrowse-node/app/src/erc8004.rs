@@ -27,6 +27,7 @@ sol! {
         function setAgentURI(uint256 agentId, string newURI) external;
         function setMetadata(uint256 agentId, string metadataKey, bytes metadataValue) external;
         function getMetadata(uint256 agentId, string metadataKey) external view returns (bytes);
+        function tokenURI(uint256 tokenId) external view returns (string);
         event Registered(uint256 indexed agentId, string agentURI, address indexed owner);
         event MetadataSet(uint256 indexed agentId, string indexed indexedMetadataKey, string metadataKey, bytes metadataValue);
     }
@@ -151,8 +152,11 @@ pub async fn publish(keys: &(dyn KeyStore + Sync), r: &Registration, name: &str,
         }
     }
     let endpoint = addrs.first().map(|a| format!("{a}/p2p/{peer}"));
-    let tx = reg.setAgentURI(id, registration_file(name, endpoint.as_deref()));
-    tx.send().await.map_err(|e| e.to_string())?.get_receipt().await.map_err(|e| e.to_string())?;
+    let uri = registration_file(name, endpoint.as_deref());
+    if reg.tokenURI(id).call().await.ok().as_deref() != Some(uri.as_str()) {
+        let tx = reg.setAgentURI(id, uri);
+        tx.send().await.map_err(|e| e.to_string())?.get_receipt().await.map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 

@@ -1,11 +1,13 @@
 //! Several nodes on one machine, over real TCP: registered nodes find a site's listings through the table; a node
 //! the registry doesn't list can talk but never enters a routing table, and the listings it offers never arrive.
+//! Nodes that listen on every interface, as nodes on different machines do, publish and dial only the addresses
+//! another machine could.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use unbrowse_net::{grind, Claim, Config, Identity, Listing, Listings, Multiaddr, Net, PeerId, Registry, Rules};
+use unbrowse_net::{dialable, grind, listen_all, Claim, Config, Identity, Listing, Listings, Multiaddr, Net, PeerId, Protocol, Registry, Rules};
 
 const RULES: Rules = Rules { position_bits: 8, nodes_per_identity: 4 };
 const SITE: &str = "example.com";
@@ -122,4 +124,58 @@ async fn registered_nodes_find_a_site_and_an_unlisted_node_never_counts() {
     let mut sources = found.sources.clone();
     sources.sort();
     assert_eq!(sources, ["0xa", "0xd"]);
+}
+
+/// Starts a node the way one on its own machine runs: on every interface, nothing taken as reachable until a peer has
+/// dialled it back. It registers what it publishes. None when this machine has no address but loopback.
+async fn reachable_node(reg: &Arc<Reg>, id: &str, own: Vec<Listing>) -> Option<(Net, Vec<Multiaddr>)> {
+    let key = grind(id, &anchor(id), 0, RULES.position_bits);
+    let mut cfg = Config::new(Claim { identity: id.into(), index: 0 });
+    cfg.listen = listen_all(0);
+    cfg.rules = RULES;
+    cfg.probe = Duration::from_secs(1);
+    let net = Net::start(key, cfg, reg.clone(), Arc::new(Own(own))).await.unwrap();
+    until(|| async { Some(net.listening().await).filter(|a| !a.is_empty()) }).await;
+    // Interfaces are reported one by one: what the node publishes is read once they stop coming.
+    let mut published = net.published().await;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = net.published().await;
+        if now == published {
+            break;
+        }
+        published = now;
+    }
+    if published.is_empty() {
+        return None;
+    }
+    let mut ids = reg.0.lock().unwrap();
+    ids.insert(id.into(), Identity { id: id.into(), anchor: anchor(id), nodes: vec![(net.peer_id(), published.clone())] });
+    Some((net, published))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_reach_each_other_at_the_addresses_they_publish() {
+    let reg = Arc::new(Reg::default());
+    let Some((a, a_addrs)) = reachable_node(&reg, "0xa", vec![listing(ENTRY_A, "0xa")]).await else {
+        // A machine whose only interface is loopback has nothing another machine could dial; the loopback test above
+        // covers the table there.
+        eprintln!("skipped: this machine has no interface address but loopback");
+        return;
+    };
+    let (b, b_addrs) = reachable_node(&reg, "0xb", vec![]).await.expect("a second node finds the same interfaces");
+    for addrs in [&a_addrs, &b_addrs] {
+        assert!(addrs.iter().all(dialable), "only addresses another machine could dial are published: {addrs:?}");
+    }
+
+    // Each reaches the other through the registry, gets dialled back, serves the table, and keeps the other there
+    // at addresses it published.
+    for (n, other, published) in [(&a, &b, &b_addrs), (&b, &a, &a_addrs)] {
+        let addrs = until(|| async { n.table().await.into_iter().find(|(p, _)| *p == other.peer_id()).map(|(_, a)| a) }).await;
+        let bare = |a: &Multiaddr| a.iter().filter(|p| !matches!(p, Protocol::P2p(_))).collect::<Multiaddr>();
+        assert!(!addrs.is_empty() && addrs.iter().all(|x| published.contains(&bare(x))), "{addrs:?} were published as {published:?}");
+    }
+    a.provide(SITE).await.unwrap();
+    let found = until(|| async { Some(b.find(SITE).await.ok()?).filter(|f| !f.listings.is_empty()) }).await;
+    assert_eq!(found.sources, ["0xa"]);
 }
