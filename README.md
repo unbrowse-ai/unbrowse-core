@@ -59,13 +59,26 @@ doesn't take within a few seconds is dropped, never retried. With the worker dow
 
 ## Quick start
 
-To use it: `npm install -g unbrowse` (or `pip install unbrowse`) on macOS, Linux or Windows, then `unbrowse app` to open
-the window (or `unbrowse start` for the node without it). That brings the app, the node, its browser, `unb`, the agent
-skill and the client. To build it:
+To use it, install the latest [release](https://github.com/unbrowse-ai/unbrowse-core/releases):
 
-The node runs on macOS (its keys live in the Keychain). You need Rust, [Foundry](https://getfoundry.sh) (the node
+- **Any machine with Node 20.3+:** `npm install -g unbrowse`, then `unbrowse app` opens the window (or `unbrowse start`
+  runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
+  Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, its browser, `unb`, the
+  agent skill and the client. `pip install` with the release's wheel for your machine does the same.
+- **macOS, without npm:** `Unbrowse-<version>-macos-<arch>.zip` is the app. It is signed ad hoc, not notarized: run
+  `xattr -dr com.apple.quarantine Unbrowse.app` once before the first launch.
+- **Linux or Windows, without npm:** `unbrowse-<version>-linux-<arch>.tar.gz` or `unbrowse-<version>-windows-x64.zip`
+  holds the node, `unb`, the browser and the window in one folder, with a README that says how to start them. Check
+  the download against the release's `SHA256SUMS`.
+
+Every install needs Foundry's Anvil (`foundryup`): the node runs a local chain for payments. A release build keeps
+itself up to date.
+
+To build it:
+
+The node runs on macOS, Linux and Windows (its root key lives in the system's keystore; [unbrowse-node](unbrowse-node#build-and-run) says where). You need Rust, [Foundry](https://getfoundry.sh) (the node
 runs a local Anvil chain for payments) and, for the window, Zig 0.17 and Bun. The node browses in Chrome or any other
-Chromium browser on the Mac, and downloads Chrome for Testing when there's none (Settings, Browser, picks one).
+Chromium browser on the machine, and downloads Chrome for Testing when there's none (Settings, Browser, picks one).
 
 ```bash
 # The browser's CLI, which the node runs for browsing by hand
