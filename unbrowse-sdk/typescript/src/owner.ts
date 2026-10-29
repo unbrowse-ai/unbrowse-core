@@ -12,6 +12,9 @@ import type {
   OwnerCallResult,
   OwnerEvents,
   Browsers,
+  Hands,
+  HandsInput,
+  HandsPage,
   Pending,
   Pricing,
   RouteChain,
@@ -417,5 +420,32 @@ export class UnbrowseOwner {
 
   board(): Promise<BoardRow[]> {
     return this.command("board");
+  }
+
+  // ---- the owner's hands on a site's browser ----
+
+  /** The sites' browsers the owner can take over, and the agents' asks waiting on them. */
+  hands(): Promise<Hands> {
+    return this.command("hands");
+  }
+
+  /** Show `site`'s page: its pictures come as `hands_frame` events, fetched with `frame(walk)`. */
+  handsWatch(site: string): Promise<HandsPage> {
+    return this.command("hands_watch", { site });
+  }
+
+  /** Stop the pictures. A page the owner has stays theirs. */
+  handsStop(): Promise<void> {
+    return this.command("hands_stop");
+  }
+
+  /** A click, scroll, text or key on the page. The first click or key takes the page from the agents until `handsGiveBack`. */
+  handsInput(site: string, input: HandsInput): Promise<HandsPage> {
+    return this.command("hands_input", { site, ...input });
+  }
+
+  /** Give the page back: `done` says the owner did what an agent asked, which hears it. */
+  handsGiveBack(site: string, done = true): Promise<{ site: string; answered: number }> {
+    return this.command("hands_give_back", { site, done });
   }
 }

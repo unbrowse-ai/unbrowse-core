@@ -114,6 +114,11 @@ pub async fn run_daemon(session: &str) {
     {
         Ok((stream_server, client_slot)) => {
             stream_client = Some(client_slot.clone());
+            // The secret goes down before the port, so whoever finds the port
+            // can find the secret (the owner alone can read it).
+            if let Err(e) = super::stream::write_stream_token_file(session) {
+                let _ = writeln!(std::io::stderr(), "Failed to write .stream-token file: {}", e);
+            }
             if let Err(e) = fs::write(&stream_path, stream_server.port().to_string()) {
                 let _ = writeln!(std::io::stderr(), "Failed to write .stream file: {}", e);
             }
@@ -154,6 +159,7 @@ pub async fn run_daemon(session: &str) {
     let _ = fs::remove_file(&pid_path);
     let _ = fs::remove_file(&version_path);
     let _ = fs::remove_file(&stream_path);
+    super::stream::remove_stream_token_file(session);
     let _ = fs::remove_file(socket_dir.join(format!("{}.engine", session)));
     let _ = fs::remove_file(socket_dir.join(format!("{}.provider", session)));
     let _ = fs::remove_file(socket_dir.join(format!("{}.extensions", session)));

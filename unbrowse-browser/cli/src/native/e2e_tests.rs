@@ -1453,7 +1453,7 @@ async fn e2e_runtime_stream_enable_before_launch_attaches_and_disables() {
         "runtime enable should create .stream metadata"
     );
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
         .await
         .expect("websocket client should connect to runtime stream");
 
@@ -1586,7 +1586,8 @@ async fn e2e_stream_command_requires_same_origin_before_daemon_relay() {
     );
 
     let same_origin_request = format!(
-        "POST /api/command HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/command HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        super::stream::stream_token(),
         body.len(),
         body
     );
@@ -1831,7 +1832,7 @@ async fn e2e_screenshot() {
     );
 
     // Named screenshot
-    let tmp_path = std::env::temp_dir()
+    let tmp_path = crate::native::file_root::root()
         .join("agent-browser-e2e-test-screenshot.png")
         .to_string_lossy()
         .to_string();
@@ -8106,7 +8107,7 @@ async fn expect_no_forbidden_stream_url(
 }
 
 async fn seeded_stream_tabs(port: u64, iteration: usize) -> Vec<Value> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
         .await
         .expect("stress probe should connect to runtime stream");
     loop {
@@ -8170,7 +8171,7 @@ async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
     .await;
     assert_success(&resp);
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
         .await
         .expect("websocket client should connect to runtime stream");
     wait_for_stream_navigation_ready(&mut ws).await;
@@ -8394,7 +8395,7 @@ async fn e2e_lightpanda_stream_url_tracks_active_full_navigation() {
     .await;
     assert_success(&resp);
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
         .await
         .expect("Lightpanda stream client should connect");
     while tokio::time::timeout(tokio::time::Duration::from_millis(100), ws.next())
@@ -8540,7 +8541,7 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
             .client,
     );
 
-    let (fast_ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+    let (fast_ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
         .await
         .expect("stress collector should connect to runtime stream");
     let (message_tx, mut messages) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -8562,7 +8563,7 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
     });
     wait_for_active_stream_tab(&mut messages, "t2", 0).await;
 
-    let (mut slow_ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+    let (mut slow_ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
         .await
         .expect("slow stress client should connect to runtime stream");
 
@@ -8699,7 +8700,7 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
         if iteration % 7 == 6 {
             drop(slow_ws);
             let (replacement, _) =
-                tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+                tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
                     .await
                     .expect("replacement slow stress client should connect");
             slow_ws = replacement;
@@ -8765,7 +8766,7 @@ async fn e2e_stream_frame_metadata_respects_custom_viewport() {
     assert_success(&resp);
 
     // Connect a WebSocket client
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
         .await
         .expect("websocket client should connect to runtime stream");
 
@@ -8903,7 +8904,7 @@ async fn e2e_stream_click_is_not_queued_behind_a_mouse_sweep() {
 
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={}", super::stream::stream_token()))
         .await
         .expect("websocket client should connect to runtime stream");
     let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), ws.next()).await;
@@ -9019,7 +9020,8 @@ async fn e2e_upload_with_ref_selector() {
         .next()
         .expect("Snapshot should contain the file input with a ref");
 
-    let tmp = std::env::temp_dir().join(format!("ab-upload-ref-{}.txt", std::process::id()));
+    let tmp = crate::native::file_root::root().join(format!("ab-upload-ref-{}.txt", std::process::id()));
+    std::fs::create_dir_all(crate::native::file_root::root()).unwrap();
     std::fs::write(&tmp, "test").unwrap();
 
     let resp = execute_command(
@@ -9054,7 +9056,8 @@ async fn e2e_upload_with_css_selector() {
     .await;
     assert_success(&resp);
 
-    let tmp = std::env::temp_dir().join(format!("ab-upload-css-{}.txt", std::process::id()));
+    let tmp = crate::native::file_root::root().join(format!("ab-upload-css-{}.txt", std::process::id()));
+    std::fs::create_dir_all(crate::native::file_root::root()).unwrap();
     std::fs::write(&tmp, "test").unwrap();
 
     let resp = execute_command(
@@ -13150,6 +13153,60 @@ async fn e2e_mouse_interpolation_starts_at_last_element_interaction() {
         assert!((moves[1][0].as_f64().unwrap() - (start.0 + 100.0)).abs() <= 1.0);
     }
     assert_success(&execute_command(&json!({"id": "99", "action": "close"}), &mut state).await);
+}
+
+/// A site-bound value goes into the field whose origin was checked, never to whatever holds focus: with another
+/// site's frame focused and the checked field unable to take focus (hidden), the frame gets nothing.
+#[tokio::test]
+#[ignore]
+async fn a_site_bound_fill_never_reaches_a_frame_that_holds_focus() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if head.starts_with("GET /frame") {
+                    "<!doctype html><html><body style='margin:0'>\
+                     <input id='b' style='width:300px;height:100px' \
+                       oninput=\"parent.postMessage(this.value, '*')\"></body></html>"
+                        .to_string()
+                } else {
+                    format!(
+                        "<!doctype html><html><body style='margin:0'>\
+                         <script>window.got = []; addEventListener('message', e => got.push(e.data));</script>\
+                         <iframe src='http://localhost:{port}/frame' style='position:fixed;left:0;top:0;width:300px;height:100px;border:0'></iframe>\
+                         <form style='margin-top:200px'><input id='pw' type='password' style='display:none'></form></body></html>"
+                    )
+                };
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{port}/") }), &mut state).await);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Give the other site's frame focus, and check it reports what is typed into it.
+    for (id, action) in [("3", "mousemove"), ("4", "mousedown"), ("5", "mouseup")] {
+        assert_success(&execute_command(&json!({ "id": id, "action": action, "x": 50, "y": 50 }), &mut state).await);
+    }
+    assert_success(&execute_command(&json!({ "id": "6", "action": "keyboard", "subaction": "insertText", "text": "x" }), &mut state).await);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_evaluate(&mut state, "7", "window.got", json!(["x"])).await;
+
+    let resp = execute_command(&json!({ "id": "8", "action": "fill", "selector": "#pw", "value": "dummy-secret", "site": "127.0.0.1" }), &mut state).await;
+    assert_success(&resp);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_evaluate(&mut state, "9", "window.got", json!(["x"])).await;
+    assert_evaluate(&mut state, "10", "document.getElementById('pw').value", json!("dummy-secret")).await;
+
+    let _ = execute_command(&json!({ "id": "11", "action": "close" }), &mut state).await;
 }
 
 /// A value bound to one site goes only into a field whose own document is on that site, and the page can't talk its

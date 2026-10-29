@@ -131,6 +131,36 @@ fn deployer() -> Result<PrivateKeySigner, String> {
     Ok(key)
 }
 
+/// The devnet's mark: an account only its own secret names, and the balance the node gives it on a chain it starts.
+/// The secret is made with the devnet and kept in it, readable by this user only, so a listener the node didn't start
+/// counts as this devnet only if it holds the mark: another process that took the port can't know where to look.
+fn devnet_mark() -> Result<(Address, U256), String> {
+    let path = dir().join("mark.key");
+    let saved = std::fs::read_to_string(&path).ok().and_then(|h| hex::decode(h.trim()).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok());
+    let secret = match saved {
+        Some(s) => s,
+        None => {
+            let mut s = [0u8; 32];
+            getrandom::fill(&mut s).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+            std::fs::write(&path, hex::encode(s)).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            s
+        }
+    };
+    Ok(mark_of(&secret))
+}
+
+fn mark_of(secret: &[u8; 32]) -> (Address, U256) {
+    let account = Address::from_slice(&keccak256([&secret[..], b"unbrowse/devnet-mark/account"].concat())[12..]);
+    let balance = U256::from_be_slice(&keccak256([&secret[..], b"unbrowse/devnet-mark/balance"].concat())[..8]) + U256::from(1u64);
+    (account, balance)
+}
+
 /// What a devnet forks, recorded when it is made.
 #[derive(Default, Serialize, Deserialize)]
 struct DevnetNetwork {
@@ -197,26 +227,28 @@ impl Chain {
     pub async fn start(&self) -> Result<Deployment, String> {
         std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
         let probe = ProviderBuilder::new().connect_http(url());
+        let mut started = false;
         if probe.get_chain_id().await.is_err() {
             let bin = anvil_bin();
             if !bin.exists() {
                 return Err("Anvil isn't installed (~/.foundry/bin/anvil); run foundryup".into());
             }
             let mut anvil = Command::new(bin);
-            anvil.args(["--port", &port().to_string(), "--silent", "--state-interval", "5"]);
+            // Loopback only, and no CORS: a web page in a browser on this machine can't drive the chain the node
+            // trusts for its agents' caps, its listings and its fees.
+            anvil.args(["--host", "127.0.0.1", "--port", &port().to_string(), "--no-cors", "--silent", "--state-interval", "5"]);
             match devnet_fork().await {
                 // The fork brings the network's chain ID, base fee and contracts.
                 Some(n) => anvil.args(["--fork-url", n.rpc]),
                 None => anvil.args(["--chain-id", &arc::LOCAL_CHAIN_ID.to_string(), "--base-fee", &arc::BASE_FEE_FLOOR.to_string()]),
             };
-            let child = anvil
+            let mut child = anvil
                 .arg("--state")
                 .arg(dir().join("state.json"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| format!("couldn't start Anvil: {e}"))?;
-            *self.anvil.lock().unwrap() = Some(child);
             // A fork reads its first state over the network.
             for _ in 0..300 {
                 if probe.get_chain_id().await.is_ok() {
@@ -224,6 +256,21 @@ impl Chain {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // An Anvil that couldn't take the port has stopped: what answers there is something else.
+            if !matches!(child.try_wait(), Ok(None)) {
+                return Err(format!("Anvil couldn't start on 127.0.0.1:{}: something else holds the port", port()));
+            }
+            *self.anvil.lock().unwrap() = Some(child);
+            started = true;
+        }
+        let (mark, balance) = devnet_mark()?;
+        if started {
+            let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (mark, balance)).await.map_err(|e| e.to_string())?;
+        } else if probe.get_balance(mark).await.ok() != Some(balance) {
+            return Err(format!(
+                "something on 127.0.0.1:{} answers as a chain but can't show it is this node's devnet; stop it, or set UNBROWSE_DEVNET_PORT",
+                port()
+            ));
         }
         let saved: Option<Deployment> = std::fs::read_to_string(dir().join("deployment.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
         if let Some(d) = saved {
@@ -754,16 +801,70 @@ pub fn receipts(agent: u32, epoch: u64) -> Vec<Receipt> {
     store::read_json(&receipts_path(agent, epoch))
 }
 
-/// Adds a receipt line for one paid detail fetch. The cap is enforced here, before anything is signed (FR-2).
-pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: bool, spent: f64, cap: f64) -> Result<Receipt, String> {
-    push_receipt(agent, epoch, route_id, None, None, amount, passed, spent, cap)
+/// One writer at a time for the receipt and owed files. A change reads the file, makes itself and writes it back
+/// while holding this, and is never held across a wait on the chain: a claim that waited on the chain merges what it
+/// learned into the file as it stands then, so a line written while it waited is never written over.
+static LEDGER: Mutex<()> = Mutex::new(());
+
+/// One claim pass at a time (the minute's loop, the owner's claim now), so two never submit the same lines.
+static CLAIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn ledger() -> std::sync::MutexGuard<'static, ()> {
+    LEDGER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Changes an agent's receipt lines for an epoch as the file holds them now, and writes them back.
+fn edit_receipts<T>(agent: u32, epoch: u64, change: impl FnOnce(&mut Vec<Receipt>) -> Result<T, String>) -> Result<T, String> {
+    let _one = ledger();
+    let mut all = receipts(agent, epoch);
+    let out = change(&mut all)?;
+    store::write_json(&receipts_path(agent, epoch), &all)?;
+    Ok(out)
+}
+
+/// Adds a receipt line for one paid detail fetch. The cap and the deposit are enforced here, before anything is signed
+/// (FR-2): `deposit` is what the payer can be drawn on for (`spendable`).
+#[allow(clippy::too_many_arguments)]
+pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
+    push_receipt(agent, epoch, route_id, None, None, amount, passed, spent, cap, deposit)
 }
 
 /// Adds a receipt line for a call another node served: it pays that node's `entry`, and names the node as the
 /// line's holder.
 #[allow(clippy::too_many_arguments)]
-pub fn add_remote_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Address, amount: f64, passed: bool, spent: f64, cap: f64) -> Result<Receipt, String> {
-    push_receipt(agent, epoch, &format!("remote:{entry:#x}"), Some(entry), Some(vec![server]), amount, passed, spent, cap)
+pub fn add_remote_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Address, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
+    push_receipt(agent, epoch, &format!("remote:{entry:#x}"), Some(entry), Some(vec![server]), amount, passed, spent, cap, deposit)
+}
+
+/// What this node's agents have signed for and not yet seen claimed, in every voucher epoch still claimable at
+/// `epoch`, from the receipts kept in `folder`: all of it can still be drawn from the payer's deposit.
+fn unclaimed(folder: &std::path::Path, epoch: u64) -> f64 {
+    let Ok(files) = std::fs::read_dir(folder) else { return 0.0 };
+    files
+        .flatten()
+        .filter(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let e = name.strip_suffix(".json").and_then(|n| n.rsplit_once('-')).and_then(|(_, e)| e.parse::<u64>().ok());
+            e.is_some_and(|e| e + 1 >= epoch)
+        })
+        .flat_map(|f| store::read_json::<Vec<Receipt>>(&f.path()))
+        .filter(|r| r.passed && !r.claimed)
+        .map(|r| r.amount)
+        .sum()
+}
+
+/// Whether the payer's deposit still covers one more passed line of `amount`, on top of every line its agents signed
+/// that can still be claimed. A line past the deposit would make the claim carrying it revert.
+pub fn covers(epoch: u64, amount: f64, deposit: f64) -> Result<(), String> {
+    covered_by(&dir().join("receipts"), epoch, amount, deposit)
+}
+
+fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64) -> Result<(), String> {
+    let owed = unclaimed(folder, epoch);
+    if owed + amount > deposit + 1e-9 {
+        return Err(format!("the deposit of {deposit} UNB doesn't cover this call on top of the {owed} UNB already signed for"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -777,25 +878,29 @@ fn push_receipt(
     passed: bool,
     spent: f64,
     cap: f64,
+    deposit: f64,
 ) -> Result<Receipt, String> {
-    let mut all = receipts(agent, epoch);
-    let pending: f64 = all.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum();
-    if passed && spent + pending + amount > cap + 1e-9 {
-        return Err(format!("this would pass the key's cap of {cap} UNB for today"));
-    }
-    let r = Receipt {
-        index: all.len() as u64,
-        route_id: route_id.to_string(),
-        amount: if passed { amount } else { 0.0 },
-        passed,
-        claimed: false,
-        at: store::now(),
-        entry,
-        holders,
-    };
-    all.push(r.clone());
-    store::write_json(&receipts_path(agent, epoch), &all)?;
-    Ok(r)
+    edit_receipts(agent, epoch, |all| {
+        let pending: f64 = all.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum();
+        if passed && spent + pending + amount > cap + 1e-9 {
+            return Err(format!("this would pass the key's cap of {cap} UNB for today"));
+        }
+        if passed {
+            covers(epoch, amount, deposit)?;
+        }
+        let r = Receipt {
+            index: all.len() as u64,
+            route_id: route_id.to_string(),
+            amount: if passed { amount } else { 0.0 },
+            passed,
+            claimed: false,
+            at: store::now(),
+            entry,
+            holders,
+        };
+        all.push(r.clone());
+        Ok(r)
+    })
 }
 
 fn line_of(r: &Receipt) -> LeanSettlement::Line {
@@ -887,23 +992,34 @@ pub struct Running {
 /// node, if it holds the route), and they are written back so they never change.
 pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<Running>, String> {
     let d = chain.deployed()?;
-    let mut receipts = receipts(agent, epoch);
-    if receipts.is_empty() {
+    let seen = receipts(agent, epoch);
+    if seen.is_empty() {
         return Ok(None);
     }
     let me = owner_signer(keys)?.address();
     let agent_key = agent_signer(keys, agent)?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    let mut fixed = false;
-    for r in receipts.iter_mut().filter(|r| r.holders.is_none()) {
+    let mut fixes = Vec::new();
+    for (i, r) in seen.iter().enumerate().filter(|(_, r)| r.holders.is_none()) {
         let holds = s.holding(me, entry_id(&r.route_id)).call().await.map_err(|e| e.to_string())?;
-        r.holders = Some(if holds { vec![me] } else { vec![] });
-        fixed = true;
+        fixes.push((i, if holds { vec![me] } else { vec![] }));
     }
-    if fixed {
-        store::write_json(&receipts_path(agent, epoch), &receipts)?;
-    }
+    // The voucher covers the lines read above. One written since waits for the next voucher; one another voucher
+    // fixed meanwhile keeps the holders it was fixed with.
+    let receipts = if fixes.is_empty() {
+        seen
+    } else {
+        let n = seen.len();
+        edit_receipts(agent, epoch, |all| {
+            for (i, holders) in fixes {
+                if let Some(r) = all.get_mut(i).filter(|r| r.holders.is_none()) {
+                    r.holders = Some(holders);
+                }
+            }
+            Ok(all.iter().take(n).cloned().collect::<Vec<_>>())
+        })?
+    };
     let lines: Vec<_> = receipts.iter().map(line_of).collect();
     let (root, proofs) = merkle(&lines.iter().map(line_leaf).collect::<Vec<_>>());
     let cumulative: f64 = receipts.iter().filter(|r| r.passed).map(|r| r.amount).sum();
@@ -914,27 +1030,44 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
 
 /// Signs this epoch's running voucher for an agent and claims every passed line not yet spent in one batch,
 /// including lines for calls other nodes served: anyone may submit a line, and it pays whom it names. A line its
-/// payee already claimed is marked claimed and skipped.
+/// payee already claimed is marked claimed and skipped; one the deposit no longer covers is left for a later try.
 pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<String>, String> {
+    let _claiming = CLAIMING.lock().await;
     let d = chain.deployed()?;
     if !receipts(agent, epoch).iter().any(|r| r.passed && !r.claimed) {
         return Ok(None);
     }
     let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
-    let mut lines = receipts(agent, epoch);
+    let lines: Vec<Receipt> = receipts(agent, epoch).into_iter().take(run.lines.len()).collect();
     let p = as_signer(owner_signer(keys)?).await?;
     let s = LeanSettlement::new(d.settlement, &p);
-    let mut todo = Vec::new();
+    let (mut todo, mut spent) = (Vec::new(), Vec::new());
     let open: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
+    // The batch is all or nothing, so it carries only lines the deposit covers, in order, and that each claim alone:
+    // one line the chain refuses would otherwise keep every other from being paid. The rest wait for the next try.
+    let mut room = s.account(run.voucher.payer).call().await.map_err(|e| e.to_string())?.balance;
     for i in open {
-        if s.spentLine(spent_key(&run.voucher, line_leaf(&run.lines[i]))).call().await.map_err(|e| e.to_string())? {
-            lines[i].claimed = true;
-        } else {
+        let l = &run.lines[i];
+        if s.spentLine(spent_key(&run.voucher, line_leaf(l))).call().await.map_err(|e| e.to_string())? {
+            spent.push(i);
+        } else if l.amount <= room && s.claim(run.voucher.clone(), run.sig.clone(), l.clone(), run.proofs[i].clone()).call().await.is_ok() {
+            room -= l.amount;
             todo.push(i);
         }
     }
+    // Only the lines this pass settled change, in the file as it stands now.
+    let mark = |settled: Vec<usize>| {
+        edit_receipts(agent, epoch, |all| {
+            for i in settled {
+                if let Some(r) = all.get_mut(i) {
+                    r.claimed = true;
+                }
+            }
+            Ok(())
+        })
+    };
     if todo.is_empty() {
-        store::write_json(&receipts_path(agent, epoch), &lines)?;
+        mark(spent)?;
         return Ok(None);
     }
     let tx = send!(
@@ -947,15 +1080,13 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         "claiming"
     );
     let total: f64 = todo.iter().map(|&i| lines[i].amount).sum();
-    for &i in &todo {
-        lines[i].claimed = true;
-    }
-    store::write_json(&receipts_path(agent, epoch), &lines)?;
+    let claimed = todo.len();
+    mark(spent.into_iter().chain(todo).collect())?;
     store::log_activity(&Activity {
         at: store::now(),
         who: "Node".into(),
         site: "Settlement".into(),
-        what: format!("Claimed {} receipt line{}", todo.len(), if todo.len() == 1 { "" } else { "s" }),
+        what: format!("Claimed {claimed} receipt line{}", if claimed == 1 { "" } else { "s" }),
         kind: "claim".into(),
         result: "done".into(),
         ms: None,
@@ -1019,21 +1150,40 @@ fn owed_path() -> PathBuf {
     dir().join("owed.json")
 }
 
-/// Keeps a line to claim, once.
-pub fn owe(line: PaidLine) -> Result<(), String> {
+/// The line a payer's agent signed, by what names it: one line of one running voucher.
+fn owed_key(o: &PaidLine) -> (Address, Address, u64, U256) {
+    (o.payer, o.agent, o.epoch, o.index)
+}
+
+/// Keeps a line to claim, once. A line not kept yet is kept only if `admit` says so.
+pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
+    let _one = ledger();
     let mut all: Vec<PaidLine> = store::read_json(&owed_path());
-    if all.iter().any(|o| o.payer == line.payer && o.agent == line.agent && o.epoch == line.epoch && o.index == line.index) {
+    if all.iter().any(|o| owed_key(o) == owed_key(&line)) {
         return Ok(());
+    }
+    if !admit() {
+        return Err("no call this node served is waiting for that line".into());
     }
     all.push(line);
     store::write_json(&owed_path(), &all)
 }
 
+/// Lets go of owed lines that were claimed or can't be any more, leaving every other line, kept since or not.
+fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
+    let _one = ledger();
+    let mut all: Vec<PaidLine> = store::read_json(&owed_path());
+    all.retain(|o| !gone.contains(&owed_key(o)));
+    store::write_json(&owed_path(), &all)
+}
+
 /// Claims the lines other nodes' agents signed for calls this node served, in one batch. Each is tried first: a
-/// line already spent (its payer claimed it) or past its claim window is dropped. One whose voucher is no longer
+/// line already spent (its payer claimed it) or outside its claim window is dropped. One whose voucher is no longer
 /// enough (later lines were claimed under a newer voucher) is kept until its window closes, since the payer's own
-/// claim with the newer voucher pays it.
+/// claim with the newer voucher pays it. Lines that pass alone but not together (between them they pass their
+/// voucher or the payer's deposit) are claimed one by one, so none holds up the others.
 pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+    let _claiming = CLAIMING.lock().await;
     let all: Vec<PaidLine> = store::read_json(&owed_path());
     if all.is_empty() {
         return Ok(None);
@@ -1042,32 +1192,48 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
     let p = as_signer(owner_signer(keys)?).await?;
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
-    let (mut todo, mut keep) = (Vec::new(), Vec::new());
+    let (mut todo, mut gone) = (Vec::new(), Vec::new());
     for o in all {
         let (v, l) = (o.voucher(), o.line());
-        if now > o.epoch + 1 || s.spentLine(spent_key(&v, line_leaf(&l))).call().await.map_err(|e| e.to_string())? {
+        if now > o.epoch.saturating_add(1) || o.epoch > now || s.spentLine(spent_key(&v, line_leaf(&l))).call().await.map_err(|e| e.to_string())? {
+            gone.push(owed_key(&o));
             continue;
         }
         if s.claim(v, o.signature.clone(), l, o.proof.clone()).call().await.is_ok() {
             todo.push(o);
-        } else {
-            keep.push(o);
         }
     }
-    let tx = if todo.is_empty() {
-        None
-    } else {
-        Some(send!(
-            s.claimBatch(
-                todo.iter().map(PaidLine::voucher).collect(),
-                todo.iter().map(|o| o.signature.clone()).collect(),
-                todo.iter().map(PaidLine::line).collect(),
-                todo.iter().map(|o| o.proof.clone()).collect()
-            ),
-            "claiming served calls"
-        ))
-    };
-    store::write_json(&owed_path(), &keep)?;
+    let (mut tx, mut claimed) = (None, Vec::new());
+    if !todo.is_empty() {
+        let batch = s.claimBatch(
+            todo.iter().map(PaidLine::voucher).collect(),
+            todo.iter().map(|o| o.signature.clone()).collect(),
+            todo.iter().map(PaidLine::line).collect(),
+            todo.iter().map(|o| o.proof.clone()).collect(),
+        );
+        if batch.call().await.is_ok() {
+            let sent: Result<String, String> = async { Ok(send!(batch, "claiming served calls")) }.await;
+            match sent {
+                Ok(t) => (tx, claimed) = (Some(t), todo),
+                Err(e) => {
+                    forget_owed(&gone)?;
+                    return Err(e);
+                }
+            }
+        } else {
+            for o in todo {
+                let one = s.claim(o.voucher(), o.signature.clone(), o.line(), o.proof.clone());
+                let sent: Result<String, String> = async { Ok(send!(one, "claiming a served call")) }.await;
+                if let Ok(t) = sent {
+                    tx = Some(t);
+                    claimed.push(o);
+                }
+            }
+        }
+    }
+    gone.extend(claimed.iter().map(owed_key));
+    forget_owed(&gone)?;
+    let todo = claimed;
     if let Some(tx) = &tx {
         let total: f64 = todo.iter().map(|o| to_f(o.amount)).sum();
         store::log_activity(&Activity {
@@ -1244,6 +1410,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_devnet_mark_is_named_by_its_secret_alone() {
+        let (a, x) = mark_of(&[1; 32]);
+        assert_eq!((a, x), mark_of(&[1; 32]));
+        let (b, y) = mark_of(&[2; 32]);
+        assert!(a != b && x != y);
+        assert!(x > U256::ZERO);
+    }
+
+    #[test]
     fn a_single_leaf_is_its_own_root() {
         let a = keccak256(b"a");
         let (root, proofs) = merkle(&[a]);
@@ -1274,6 +1449,31 @@ mod tests {
             assert!(b - a < LOG_WINDOW, "window {a}..={b} is wider than the RPC allows");
         }
         assert_eq!(log_windows(u64::MAX - 3, u64::MAX), vec![(u64::MAX - 3, u64::MAX)], "the last block ends the read");
+    }
+
+    /// Every agent's passed, unclaimed lines in epochs still claimable count against the deposit; failed, claimed
+    /// and lapsed lines don't.
+    #[test]
+    fn a_line_is_never_signed_past_the_payers_deposit() {
+        let folder = std::env::temp_dir().join(format!("unbrowse-covers-test-{}", std::process::id()));
+        let line = |amount: f64, passed: bool, claimed: bool| Receipt {
+            index: 0,
+            route_id: "r".into(),
+            amount,
+            passed,
+            claimed,
+            at: 0,
+            entry: None,
+            holders: None,
+        };
+        store::write_json(&folder.join("0-9.json"), &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
+        store::write_json(&folder.join("1-10.json"), &vec![line(3.0, true, false)]).unwrap();
+        store::write_json(&folder.join("1-8.json"), &vec![line(100.0, true, false)]).unwrap(); // its window has closed
+        assert_eq!(unclaimed(&folder, 10), 7.0);
+        assert!(covered_by(&folder, 10, 3.0, 10.0).is_ok());
+        assert!(covered_by(&folder, 10, 3.5, 10.0).is_err(), "7 already signed for, 3.5 more is past a deposit of 10");
+        assert!(covered_by(&folder.join("none"), 10, 3.5, 3.5).is_ok());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -1308,6 +1508,40 @@ mod tests {
     /// The whole money path on a real Anvil chain, in a scratch folder: faucet, deposit, pledge, list, authorise an
     /// agent, two paid fetches and a failed one, a claim that splits on chain, then a withdrawal across epochs.
     /// `cargo test -p unbrowse-node-app chain -- --ignored --nocapture`
+    /// A chain the node didn't start, already on the devnet's port, is never taken for its devnet; its own devnet,
+    /// left running, is. `UNBROWSE_DEVNET_FORK=none cargo test -p unbrowse-node-app devnet -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn a_chain_the_node_did_not_start_is_never_taken_for_its_devnet() {
+        let scratch = std::env::temp_dir().join(format!("unbrowse-devnet-mark-test-{}", std::process::id()));
+        std::env::set_var("UNBROWSE_HOME", &scratch);
+        std::env::set_var("UNBROWSE_DEVNET_PORT", "8597");
+        let mut other = Command::new(anvil_bin()).args(["--host", "127.0.0.1", "--port", "8597", "--silent"]).spawn().unwrap();
+        let probe = ProviderBuilder::new().connect_http(url());
+        for _ in 0..100 {
+            if probe.get_chain_id().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let refused = Chain::default().start().await;
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(refused.is_err(), "a listener without the devnet's mark");
+        for _ in 0..50 {
+            if probe.get_chain_id().await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let own = Chain::default();
+        own.start().await.expect("the node's own devnet");
+        // A second node on the same devnet finds it running and knows it by its mark.
+        Chain::default().start().await.expect("the devnet, found running");
+        drop(own);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn pays_and_claims_on_a_local_chain() {
@@ -1353,10 +1587,11 @@ mod tests {
                 assert_eq!(line_leaf(&l), s.lineLeaf(l.clone()).call().await.unwrap(), "line leaf with {} holder(s)", l.holders.len());
             }
         }
-        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0).unwrap();
-        add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0).unwrap();
-        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0).unwrap();
-        assert!(add_receipt(0, epoch, "route-a", 200.0, true, 0.0, 100.0).is_err(), "the cap is enforced before signing");
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
+        add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0, 20_000.0).unwrap();
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
+        assert!(add_receipt(0, epoch, "route-a", 200.0, true, 0.0, 100.0, 20_000.0).is_err(), "the cap is enforced before signing");
+        assert!(add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1.0).is_err(), "so is the deposit: 1 UNB is already signed for");
         let tx = claim(&chain, &keys, 0, epoch).await.unwrap().expect("something to claim");
         println!("claimed in {tx}");
         assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "nothing left to claim");
@@ -1387,7 +1622,7 @@ mod tests {
         let s_held = wallet(&chain, &server).await.unwrap().held;
         let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;
 
-        let line = add_remote_receipt(0, epoch, entry_id("route-r"), s_addr, 0.25, true, 0.0, 100.0).unwrap();
+        let line = add_remote_receipt(0, epoch, entry_id("route-r"), s_addr, 0.25, true, 0.0, 100.0, 20_000.0).unwrap();
         let run = running_voucher(&chain, &keys, 0, epoch).await.unwrap().unwrap();
         let paid = PaidLine::of(&run, line.index as usize).unwrap();
         let mut raised = paid.clone();
@@ -1395,6 +1630,9 @@ mod tests {
         assert!(crate::network::accept_receipt(&chain, &server, &raised).await.is_err(), "a line whose amount was changed");
         let others = PaidLine::of(&run, 0).unwrap();
         assert!(crate::network::accept_receipt(&chain, &server, &others).await.is_err(), "a line for another node's entry");
+        assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "a line for a call the node never served");
+        let call = crate::network::sign_voucher(&keys, 0, &domain(&d), owner_address(&keys).unwrap(), entry_id("route-r"), unb(0.25), epoch).unwrap();
+        crate::network::served(&call, epoch);
         crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
         crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
         claim_owed(&chain, &server).await.unwrap().expect("the served call is claimed");

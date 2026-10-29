@@ -73,7 +73,7 @@ export class UnbrowseNode {
   }
 
   /** @internal */
-  async request(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
+  async request(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<any> {
     if (!this.line.token) {
       throw new UnbrowseError(
         "no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
@@ -81,7 +81,7 @@ export class UnbrowseNode {
         "unauthorized",
       );
     }
-    return send(this.line, method, path, { body, signal });
+    return send(this.line, method, path, { body, signal, timeoutMs });
   }
 
   /** Which agent key this client holds, and the node it's live on. A cheap way to check the setup. */
@@ -142,14 +142,16 @@ export class UnbrowseNode {
   }
 
   /** @internal One raw browse command, as `POST /v1/browse` takes it. */
-  async browse(args: string[], opts: { site?: string; goal?: string; signal?: AbortSignal } = {}): Promise<BrowseReply> {
-    const r = await this.request("POST", "/v1/browse", { do: args, site: opts.site ?? "", goal: opts.goal ?? "" }, opts.signal);
+  async browse(args: string[], opts: { site?: string; goal?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<BrowseReply> {
+    const r = await this.request("POST", "/v1/browse", { do: args, site: opts.site ?? "", goal: opts.goal ?? "" }, opts.signal, opts.timeoutMs);
     return {
       site: r.site ?? "",
       output: r.output ?? "",
       learned: (r.learned ?? []).map(toLearned),
       routeForGoal: r.route_for_goal ? toLearned(r.route_for_goal) : null,
       note: str(r.note),
+      owner: r.owner === "done" || r.owner === "declined" || r.owner === "no_answer" ? r.owner : null,
+      url: str(r.url),
     };
   }
 

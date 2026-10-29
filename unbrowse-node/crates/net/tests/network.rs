@@ -9,6 +9,10 @@ use unbrowse_net::{grind, Claim, Config, Identity, Listing, Listings, Multiaddr,
 
 const RULES: Rules = Rules { position_bits: 8, nodes_per_identity: 4 };
 const SITE: &str = "example.com";
+/// Entry ids as the chain names them: 32 bytes, in hex.
+const ENTRY_A: &str = "0x0000000000000000000000000000000000000000000000000000000000000001";
+const ENTRY_D: &str = "0x0000000000000000000000000000000000000000000000000000000000000002";
+const ENTRY_M: &str = "0x0000000000000000000000000000000000000000000000000000000000000066";
 
 #[derive(Default)]
 struct Reg(Mutex<HashMap<String, Identity>>);
@@ -76,12 +80,12 @@ async fn in_table(net: &Net) -> Vec<PeerId> {
 async fn registered_nodes_find_a_site_and_an_unlisted_node_never_counts() {
     let reg = Arc::new(Reg::default());
     let seed = node(&reg, "0xb", 0, true, vec![]).await;
-    let a = node(&reg, "0xa", 0, true, vec![listing("0x01", "0xa")]).await;
+    let a = node(&reg, "0xa", 0, true, vec![listing(ENTRY_A, "0xa")]).await;
     // A second node of the same identity: it may serve the identity's listings, but it is not a second opinion.
-    let a2 = node(&reg, "0xa", 1, true, vec![listing("0x01", "0xa")]).await;
+    let a2 = node(&reg, "0xa", 1, true, vec![listing(ENTRY_A, "0xa")]).await;
     let seeker = node(&reg, "0xc", 0, true, vec![]).await;
     // Not in the registry: it runs the same code and offers a listing of its own for the site.
-    let mallory = node(&reg, "0xm", 0, false, vec![listing("0x66", "0xm")]).await;
+    let mallory = node(&reg, "0xm", 0, false, vec![listing(ENTRY_M, "0xm")]).await;
 
     for n in [&seed, &a, &a2, &seeker, &mallory] {
         until(|| async { if in_table(n).await.is_empty() { None } else { Some(()) } }).await;
@@ -95,7 +99,7 @@ async fn registered_nodes_find_a_site_and_an_unlisted_node_never_counts() {
         Some(f).filter(|f| !f.listings.is_empty())
     })
     .await;
-    assert_eq!(found.listings.iter().map(|l| l.entry_id.as_str()).collect::<Vec<_>>(), ["0x01"], "only the registered identity's listing arrives");
+    assert_eq!(found.listings.iter().map(|l| l.entry_id.as_str()).collect::<Vec<_>>(), [ENTRY_A], "only the registered identity's listing arrives");
     assert_eq!(found.sources, ["0xa"], "two nodes of one identity are one source");
     assert!(!found.checked, "one identity can't check itself");
 
@@ -104,7 +108,7 @@ async fn registered_nodes_find_a_site_and_an_unlisted_node_never_counts() {
     }
 
     // A second identity offering the site makes the lookup checked, and both listings arrive.
-    let d = node(&reg, "0xd", 0, true, vec![listing("0x02", "0xd")]).await;
+    let d = node(&reg, "0xd", 0, true, vec![listing(ENTRY_D, "0xd")]).await;
     until(|| async { if in_table(&d).await.is_empty() { None } else { Some(()) } }).await;
     d.provide(SITE).await.unwrap();
     let found = until(|| async {
@@ -114,7 +118,7 @@ async fn registered_nodes_find_a_site_and_an_unlisted_node_never_counts() {
     .await;
     let mut entries: Vec<_> = found.listings.iter().map(|l| l.entry_id.clone()).collect();
     entries.sort();
-    assert_eq!(entries, ["0x01", "0x02"]);
+    assert_eq!(entries, [ENTRY_A, ENTRY_D]);
     let mut sources = found.sources.clone();
     sources.sort();
     assert_eq!(sources, ["0xa", "0xd"]);
