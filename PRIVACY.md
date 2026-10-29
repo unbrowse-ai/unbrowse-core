@@ -8,14 +8,15 @@ node, its window, CLI and SDK (the "Software"). The unbrowse.ai website and host
 
 ## The short version
 
-The node runs on your machine. Unbrowse does not run a server the node reports to: this version of the Software sends
-no telemetry, analytics, or usage data to us. What leaves your machine goes to the sites you call, to other nodes you
-deal with, and to public blockchains, all because you or your agents asked.
+The node runs on your machine. The one thing it sends us is anonymous usage telemetry (which tools ran, whether they
+worked, how long they took), on by default in a release and off with one command; it never carries what you browse,
+call or keep. Everything else that leaves your machine goes to the sites you call, to other nodes you deal with, and
+to public blockchains, all because you or your agents asked.
 
 ## What stays on your machine
 
 - Your root key and wallet, in your system keychain.
-- Your vault: logins, passwords, and one-time-code keys.
+- Your vault: logins, passwords, one-time-code keys, and website passkeys.
 - Cookies, tokens, and browser profiles for the sites you visit.
 - The routes your node learns, its activity log, settings, and agents' keys.
 
@@ -30,6 +31,13 @@ We never receive any of these. You can delete them by deleting the node's data f
   and price are visible to other nodes. When another node calls your route, your node runs it and sends back the
   answer. When your node calls another node's route, that node sees the call and its inputs. Other nodes are run by
   independent people; we don't control what they keep.
+- **Unbrowse, as usage telemetry.** A release sends batches to `telemetry.unbrowse.ai` with only these fields: the
+  event (the node started, or an agent called a tool), the node's version and operating system, a random install id
+  tied to nothing else, which agent tool or API route ran (never which route or site), the outcome and a coarse error
+  class, and how long it took. It never sends URLs, sites or host names, page content, requests or answers, route ids,
+  goals or inputs, cookies, passwords, passkeys, vault entries, keys, wallet addresses, user or machine names, or your
+  IP address. We keep each event and the hour it arrived, and never read or keep your IP address. A build from source
+  sends nothing unless you turn it on.
 - **Public blockchains.** Registering your node, listing routes, and paying or being paid for calls are recorded on
   chain with your wallet address. Blockchain records are public and permanent; we can't change or delete them.
 
@@ -38,7 +46,9 @@ shared. Check what you list before you list it.
 
 ## Your choices
 
-You can run the node without joining the network, turn off learning, keep routes unlisted, delist a route, or stop
+You can turn usage telemetry off with `unbrowse-node telemetry off` or `UNBROWSE_TELEMETRY=0`, turn passkeys off
+with `unbrowse-node passkey off` (or never for one site with `passkey never <site>`), run the node without joining the
+network, turn off learning, keep routes unlisted, delist a route, or stop
 the node. Delisting removes a route from future searches but not from copies other nodes already hold or from the
 chain.
 

@@ -20,15 +20,32 @@ futures-util = { version = "0.3", default-features = false }
 unbrowse-core = { path = "../crates/core" }
 unbrowse-learn = { path = "../crates/learn" }
 unbrowse-net = { path = "../crates/net" }
+# The engine's DevTools client, for the vault's passkey authenticator (passkey.rs).
+agent-browser-core = { path = "../../unbrowse-browser/core" }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-keyring = { version = "3", features = ["apple-native"] }
 hex = "0.4"
+getrandom = "0.3"
 zeroize = "1"
 sha3 = "0.10"
 url = "2"
 percent-encoding = "2"
 alloy = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }
+# Updates: the release key's signature, the packages' sha512, and their tarballs.
+ed25519-dalek = "3"
+sha2 = "0.10"
+base64 = "0.22"
+semver = "1"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+
+# The OS's own store for keys: the Keychain, Windows' Credential Manager, the Secret Service on Linux.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
