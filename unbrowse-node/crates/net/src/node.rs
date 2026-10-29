@@ -1,8 +1,9 @@
 //! The running network: one libp2p swarm per node, and a handle the node talks to it through.
 //!
-//! The swarm speaks four protocols on every connection: Kademlia under Unbrowse's own name, so it never joins the
+//! The swarm speaks five protocols on every connection: Kademlia under Unbrowse's own name, so it never joins the
 //! public IPFS table; Identify, which swaps listen addresses and says whether a peer serves the table; `hello`, where
-//! each side names the identity it runs under; and `listings`, where a seeker asks a provider for a site's listings.
+//! each side names the identity it runs under; `listings`, where a seeker asks a provider for a site's listings; and
+//! `body`, where a caller asks a provider for a route's body by content id, paying for it (see `body`).
 //! The routing table takes peers only by hand (`BucketInserts::Manual`) and provider records only through the node
 //! (`StoreInserts::FilterBoth`), so both pass the admission check first.
 //!
@@ -32,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::admission::{self, Claim, Refusal, Registry, Rules};
+use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, PerPeer, BODY_PROTOCOL, BODY_RATE, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
 use crate::{reach, site};
 
 /// The table's protocol name. A private name keeps Unbrowse peers in their own table.
@@ -186,6 +188,7 @@ struct Behaviour {
     identify: identify::Behaviour,
     hello: request_response::json::Behaviour<Hello, Claim>,
     listings: request_response::json::Behaviour<ListingsAsk, ListingsAnswer>,
+    body: request_response::Behaviour<BodyCodec>,
     autonat: autonat::Behaviour,
     relay: relay::Behaviour,
     relay_client: relay::client::Behaviour,
@@ -233,10 +236,12 @@ enum Nat {
 
 enum Cmd {
     Provide(RecordKey, oneshot::Sender<Result<(), String>>),
+    StopProviding(RecordKey),
     Providers(RecordKey, oneshot::Sender<HashSet<PeerId>>),
     Locate(PeerId, oneshot::Sender<Vec<Multiaddr>>),
     Admit(PeerId, Vec<Multiaddr>, oneshot::Sender<Standing>),
     Fetch(PeerId, String, oneshot::Sender<Result<Vec<Listing>, String>>),
+    FetchBody(PeerId, Vec<Multiaddr>, BodyAsk, oneshot::Sender<Result<BodyAnswer, request_response::OutboundFailure>>),
     Dial(Option<PeerId>, Vec<Multiaddr>),
     Table(oneshot::Sender<Vec<(PeerId, Vec<Multiaddr>)>>),
     Listening(oneshot::Sender<Vec<Multiaddr>>),
@@ -248,6 +253,7 @@ enum Cmd {
 enum Inner {
     Judged(PeerId, Claim, Result<(), Refusal>),
     Answer(ResponseChannel<ListingsAnswer>, Vec<Listing>),
+    Body(ResponseChannel<BodyAnswer>, BodyAnswer),
 }
 
 /// The node's handle on its network.
@@ -259,8 +265,20 @@ pub struct Net {
 }
 
 impl Net {
-    /// Starts the network under `key`, which must sit where `cfg.claim` says (see `position::grind`).
+    /// Starts the network under `key`, which must sit where `cfg.claim` says (see `position::grind`). It serves no
+    /// bodies: every ask for one is refused.
     pub async fn start<R: Registry, L: Listings>(key: Keypair, cfg: Config, registry: Arc<R>, listings: Arc<L>) -> Result<Net, String> {
+        Net::start_with_bodies(key, cfg, registry, listings, Arc::new(NoBodies)).await
+    }
+
+    /// Starts the network as `start` does, answering asks for bodies from `bodies`.
+    pub async fn start_with_bodies<R: Registry, L: Listings, B: Bodies>(
+        key: Keypair,
+        cfg: Config,
+        registry: Arc<R>,
+        listings: Arc<L>,
+        bodies: Arc<B>,
+    ) -> Result<Net, String> {
         let peer_id = key.public().to_peer_id();
         let kad_proto = StreamProtocol::new(KAD_PROTOCOL);
         let mut kcfg = kad::Config::new(kad_proto.clone());
@@ -292,6 +310,11 @@ impl Net {
                     [(StreamProtocol::new(LISTINGS_PROTOCOL), ProtocolSupport::Full)],
                     request_response::Config::default().with_max_concurrent_streams(MAX_ANSWERING),
                 ),
+                body: request_response::Behaviour::with_codec(
+                    BodyCodec,
+                    [(StreamProtocol::new(BODY_PROTOCOL), ProtocolSupport::Full)],
+                    request_response::Config::default().with_request_timeout(BODY_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
+                ),
                 autonat: autonat::Behaviour::new(peer_id, autonat_config(cfg.probe)),
                 relay: relay::Behaviour::new(peer_id, relay_config()),
                 relay_client,
@@ -318,7 +341,7 @@ impl Net {
         let (itx, irx) = mpsc::unbounded_channel();
         let state = State::new(&cfg, kad_proto);
         serve_as(&mut swarm, &state);
-        tokio::spawn(run(swarm, state, registry.clone(), listings, rx, itx, irx));
+        tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, rx, itx, irx));
         let net = Net { tx, peer_id, sources: cfg.listing_sources };
         tokio::spawn(join(net.clone(), registry, cfg.saved.clone()));
         Ok(net)
@@ -343,22 +366,12 @@ impl Net {
     /// each asked for the site's listings.
     pub async fn find(&self, site: &str) -> Result<Found, String> {
         let providers = self.ask(|r| Cmd::Providers(site::site_key(site), r)).await?;
-        // A few met at a time, and no more once enough identities count.
-        let mut standings = futures::stream::iter(providers.into_iter().filter(|p| *p != self.peer_id).take(MAX_PROVIDERS))
-            .map(|p| async move { (p, self.admit(p).await) })
-            .buffer_unordered(ADMITTING);
         let mut by_identity: Vec<(String, PeerId)> = Vec::new();
-        while let Some((p, s)) = standings.next().await {
-            if let Standing::Counts(id) = s {
-                if !by_identity.iter().any(|(i, _)| *i == id) {
-                    by_identity.push((id, p));
-                }
-            }
-            if by_identity.len() >= MAX_SOURCES {
-                break;
+        for (id, p) in self.counted(providers, MAX_SOURCES).await {
+            if !by_identity.iter().any(|(i, _)| *i == id) {
+                by_identity.push((id, p));
             }
         }
-        drop(standings);
         let fetched = futures::future::join_all(by_identity.into_iter().take(MAX_SOURCES).map(|(id, p)| async move { (id, self.fetch(p, site).await) })).await;
         let mut found = Found::default();
         let mut seen = HashSet::new();
@@ -369,6 +382,91 @@ impl Net {
         }
         found.checked = found.sources.len() >= self.sources;
         Ok(found)
+    }
+
+    /// The providers from a lookup that count, with the identity each runs under, met a few at a time and no more once
+    /// `identities` distinct identities count. This node is never one of them.
+    async fn counted(&self, providers: HashSet<PeerId>, identities: usize) -> Vec<(String, PeerId)> {
+        let mut standings = futures::stream::iter(providers.into_iter().filter(|p| *p != self.peer_id).take(MAX_PROVIDERS))
+            .map(|p| async move { (p, self.admit(p).await) })
+            .buffer_unordered(ADMITTING);
+        let mut counted = Vec::new();
+        let mut distinct = HashSet::new();
+        while let Some((p, s)) = standings.next().await {
+            if let Standing::Counts(id) = s {
+                distinct.insert(id.clone());
+                counted.push((id, p));
+            }
+            if distinct.len() >= identities {
+                break;
+            }
+        }
+        counted
+    }
+
+    /// Announces this node as a provider of the body named `content_id` (R7.18). The record is refreshed every
+    /// `provider_refresh` and lasts `provider_ttl` (an epoch and two, by default) until `stop_providing_body`. Whether
+    /// the node may seed at all (it paid for the body, it isn't in light mode) is the node's to decide, not the table's.
+    pub async fn provide_body(&self, content_id: &str) -> Result<(), String> {
+        self.ask(|r| Cmd::Provide(body::body_key(content_id), r)).await?
+    }
+
+    /// Stops announcing this node as a provider of a body. Records already on other peers lapse at their expiry.
+    pub async fn stop_providing_body(&self, content_id: &str) -> Result<(), String> {
+        self.tx.send(Cmd::StopProviding(body::body_key(content_id))).await.map_err(|_| "the network has stopped".to_string())
+    }
+
+    /// Finds the providers of the body named `content_id`: those that count, at most `MAX_BODY_PROVIDERS`. Each
+    /// identity's first node comes before any identity's second, so one identity running many nodes can't fill the
+    /// list; its other nodes follow, as fallbacks for the same copy. This node is never in it.
+    pub async fn find_body_providers(&self, content_id: &str) -> Result<Vec<PeerId>, String> {
+        let providers = self.ask(|r| Cmd::Providers(body::body_key(content_id), r)).await?;
+        let mut seen = HashSet::new();
+        let (mut first, mut more) = (Vec::new(), Vec::new());
+        for (id, p) in self.counted(providers, MAX_BODY_PROVIDERS).await {
+            if seen.insert(id) {
+                first.push(p);
+            } else {
+                more.push(p);
+            }
+        }
+        first.extend(more);
+        first.truncate(MAX_BODY_PROVIDERS);
+        Ok(first)
+    }
+
+    /// Asks `peer` for the body named `content_id`, paying with `payment`, which the provider's node judges. The body
+    /// comes back unchecked: the caller checks it against the content id in the signed listing before using or paying
+    /// for it (R7.19).
+    pub async fn fetch_body(&self, peer: PeerId, content_id: &str, payment: &[u8]) -> Result<Vec<u8>, FetchError> {
+        let ask = BodyAsk { content_id: content_id.to_string(), payment: payment.to_vec() };
+        ask.check().map_err(FetchError::Invalid)?;
+        if peer == self.peer_id {
+            return Err(FetchError::Invalid("a node doesn't fetch from itself".into()));
+        }
+        let mut answer = self.ask_body(peer, vec![], ask.clone()).await;
+        // Not connected and no address for it: ask the table where it is, then try once more.
+        if matches!(answer, Err(request_response::OutboundFailure::DialFailure)) {
+            let addrs = self.ask(|r| Cmd::Locate(peer, r)).await.unwrap_or_default();
+            if !addrs.is_empty() {
+                answer = self.ask_body(peer, addrs, ask).await;
+            }
+        }
+        match answer {
+            Ok(BodyAnswer::Ok { body }) => Ok(body),
+            Ok(BodyAnswer::Refused { reason }) => Err(FetchError::Refused(reason)),
+            Err(request_response::OutboundFailure::Io(e)) if body::is_oversized(&e) => Err(FetchError::TooLarge),
+            Err(e) => Err(FetchError::Unanswered(e.to_string())),
+        }
+    }
+
+    async fn ask_body(&self, peer: PeerId, addrs: Vec<Multiaddr>, ask: BodyAsk) -> Result<BodyAnswer, request_response::OutboundFailure> {
+        // The protocol times the ask out itself; this only covers a network that has stopped answering its handle.
+        match tokio::time::timeout(BODY_TIMEOUT + Duration::from_secs(5), self.ask(|r| Cmd::FetchBody(peer, addrs, ask, r))).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(request_response::OutboundFailure::ConnectionClosed),
+            Err(_) => Err(request_response::OutboundFailure::Timeout),
+        }
     }
 
     /// Where a peer stands, meeting it first if need be.
@@ -534,8 +632,12 @@ struct State {
     finding: HashMap<QueryId, (HashSet<PeerId>, oneshot::Sender<HashSet<PeerId>>)>,
     locating: HashMap<QueryId, (PeerId, oneshot::Sender<Vec<Multiaddr>>)>,
     fetching: HashMap<OutboundRequestId, oneshot::Sender<Result<Vec<Listing>, String>>>,
+    fetching_bodies: HashMap<OutboundRequestId, oneshot::Sender<Result<BodyAnswer, request_response::OutboundFailure>>>,
     /// Listings requests being answered now.
     answering: usize,
+    /// Body asks being answered now, and how often each peer may ask.
+    answering_bodies: usize,
+    body_rate: PerPeer,
 }
 
 impl State {
@@ -564,7 +666,10 @@ impl State {
             finding: HashMap::new(),
             locating: HashMap::new(),
             fetching: HashMap::new(),
+            fetching_bodies: HashMap::new(),
             answering: 0,
+            answering_bodies: 0,
+            body_rate: PerPeer::new(BODY_RATE),
         }
     }
 
@@ -658,11 +763,13 @@ fn into_table(swarm: &mut Swarm<Behaviour>, st: &State, peer: &PeerId) {
     }
 }
 
-async fn run<R: Registry, L: Listings>(
+#[allow(clippy::too_many_arguments)]
+async fn run<R: Registry, L: Listings, B: Bodies>(
     mut swarm: Swarm<Behaviour>,
     mut st: State,
     registry: Arc<R>,
     listings: Arc<L>,
+    bodies: Arc<B>,
     mut rx: mpsc::Receiver<Cmd>,
     itx: mpsc::UnboundedSender<Inner>,
     mut irx: mpsc::UnboundedReceiver<Inner>,
@@ -679,8 +786,12 @@ async fn run<R: Registry, L: Listings>(
                     st.answering = st.answering.saturating_sub(1);
                     let _ = swarm.behaviour_mut().listings.send_response(channel, ListingsAnswer { listings: ls });
                 }
+                Inner::Body(channel, answer) => {
+                    st.answering_bodies = st.answering_bodies.saturating_sub(1);
+                    let _ = swarm.behaviour_mut().body.send_response(channel, answer);
+                }
             },
-            event = swarm.select_next_some() => event_of(&mut swarm, &mut st, &registry, &listings, &itx, event),
+            event = swarm.select_next_some() => event_of(&mut swarm, &mut st, &registry, &listings, &bodies, &itx, event),
         }
     }
 }
@@ -696,6 +807,7 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) {
                 let _ = reply.send(Err(e.to_string()));
             }
         },
+        Cmd::StopProviding(key) => kad.stop_providing(&key),
         Cmd::Providers(key, reply) => {
             let q = kad.get_providers(key);
             st.finding.insert(q, (HashSet::new(), reply));
@@ -719,6 +831,13 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) {
         Cmd::Fetch(peer, site, reply) => {
             let id = swarm.behaviour_mut().listings.send_request(&peer, ListingsAsk { site });
             st.fetching.insert(id, reply);
+        }
+        Cmd::FetchBody(peer, addrs, ask, reply) => {
+            for a in addrs {
+                swarm.add_peer_address(peer, a);
+            }
+            let id = swarm.behaviour_mut().body.send_request(&peer, ask);
+            st.fetching_bodies.insert(id, reply);
         }
         Cmd::Dial(peer, addrs) => {
             let _ = match peer {
@@ -794,11 +913,12 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, claim: Cla
     }
 }
 
-fn event_of<R: Registry, L: Listings>(
+fn event_of<R: Registry, L: Listings, B: Bodies>(
     swarm: &mut Swarm<Behaviour>,
     st: &mut State,
     registry: &Arc<R>,
     listings: &Arc<L>,
+    bodies: &Arc<B>,
     itx: &mpsc::UnboundedSender<Inner>,
     event: SwarmEvent<BehaviourEvent>,
 ) {
@@ -921,6 +1041,41 @@ fn event_of<R: Registry, L: Listings>(
         SwarmEvent::Behaviour(BehaviourEvent::Listings(request_response::Event::OutboundFailure { request_id, error, .. })) => {
             if let Some(reply) = st.fetching.remove(&request_id) {
                 let _ = reply.send(Err(error.to_string()));
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Body(request_response::Event::Message { peer, message, .. })) => match message {
+            request_response::Message::Request { request, channel, .. } => {
+                // A peer past its rate, or a node already answering as many as it will, hears so at once: a refusal
+                // costs a byte and tells the caller to try another provider.
+                let busy = if !st.body_rate.take(peer, Instant::now()) {
+                    Some("too many asks from this peer; ask again later")
+                } else if st.answering_bodies >= MAX_ANSWERING {
+                    Some("too many asks at once; ask again later")
+                } else {
+                    None
+                };
+                if let Some(reason) = busy {
+                    let _ = swarm.behaviour_mut().body.send_response(channel, BodyAnswer::refused(reason));
+                    return;
+                }
+                st.answering_bodies += 1;
+                let (bodies, itx) = (bodies.clone(), itx.clone());
+                tokio::spawn(async move {
+                    let served = tokio::time::timeout(SERVE_TIMEOUT, bodies.serve(peer, &request.content_id, &request.payment))
+                        .await
+                        .unwrap_or_else(|_| Err("the node didn't find the body in time".into()));
+                    let _ = itx.send(Inner::Body(channel, BodyAnswer::of(served)));
+                });
+            }
+            request_response::Message::Response { request_id, response } => {
+                if let Some(reply) = st.fetching_bodies.remove(&request_id) {
+                    let _ = reply.send(Ok(response));
+                }
+            }
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::Body(request_response::Event::OutboundFailure { request_id, error, .. })) => {
+            if let Some(reply) = st.fetching_bodies.remove(&request_id) {
+                let _ = reply.send(Err(error));
             }
         }
         SwarmEvent::Behaviour(BehaviourEvent::Kad(e)) => kad_event(swarm, st, e),

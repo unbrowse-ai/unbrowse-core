@@ -17,4 +17,7 @@ semver = "1"
 url = "2"
 
 [dev-dependencies]
+# A provider that ignores the bounds, built from the same libp2p, in the body tests.
+libp2p = { version = "0.57.1", features = ["tokio", "tcp", "noise", "yamux", "request-response", "macros", "ed25519"] }
+futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }
