@@ -10,6 +10,11 @@ on:
   pull_request_review:
     types: [submitted]
 
+# One run at a time for each issue or pull request: a second mention waits for the first to finish.
+concurrency:
+  group: claude-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   claude:
     if: |
