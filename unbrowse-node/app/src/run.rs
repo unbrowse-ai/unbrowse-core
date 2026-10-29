@@ -118,6 +118,11 @@ fn call_with(route: store::Route, filled: &crate::vault::Filled, who: &str, fram
 /// Calls the route; `served` names the session of a call served to another node, `None` the owner's own.
 fn run(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, served: Option<std::path::PathBuf>) -> Result<CallResult, String> {
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
+    // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
+    // walks it again, whoever calls and whenever the route was learned.
+    if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
+        return Err(format!("{host} is excluded in Settings: the node doesn't call it or walk it"));
+    }
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(filled.values.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(missing) = route.inputs.iter().find(|i| !values.contains_key(&i.name)) {
@@ -149,8 +154,10 @@ fn run(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames
     } else {
         let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
         let client = RouteClient::new(route.graph.clone()).with_chrome_transport();
+        // A heal walks the route's root, in the root's own browser.
+        let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let mut client = match &served {
-            None => client.with_session_store(store::home().join("jars")).with_browser("in-process").with_cdp(crate::browse::cdp_of(&route.site)),
+            None => client.with_session_store(store::home().join("jars")).with_browser("in-process").with_cdp(crate::browse::cdp_of(&root_host)),
             Some(dir) => client.with_session_store(dir.join("jars")).with_browser("in-process").with_profiles(dir.join("profiles")),
         }
         .with_root(&route.root, &target.0, &target.1);
@@ -235,6 +242,7 @@ fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
         E::MissingMinted(name) => format!("the node's session holds no `{name}`; the site's page must be walked again"),
         E::SourceMissing { step, .. } => format!("step {step} of {steps} takes a value from an earlier answer, and it wasn't there"),
         E::UnsupportedBody { step, .. } => format!("step {step} of {steps} has a body that can't be replayed yet"),
+        E::BreaksBody { step, part, .. } => format!("step {step} of {steps}: the value for `{part}` would break the request's body, so it wasn't sent"),
         E::ShapeMismatch { .. } => "the target answered, but not in the recorded shape".into(),
         E::Http(_) | E::Transport(_) => "a request did not complete".into(),
         E::BadUrl(_) => "a request of the route couldn't be made".into(),

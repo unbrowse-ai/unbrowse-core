@@ -8,7 +8,6 @@
 //! be a browser in script-visible ways. Where a wall needs script execution,
 //! the mint (a real browser) is the honest tool.
 
-use std::collections::HashMap;
 
 use wreq::IntoEmulation;
 
@@ -52,12 +51,12 @@ impl ChromeFetch {
         }
         let client = wreq::Client::builder()
             .emulation(emulation)
-            // A public name that resolves inside the owner's network is refused before anything is sent.
+            // A public name that resolves inside the owner's network is refused before anything is sent, and the
+            // client connects to what it resolved itself: no proxy from the environment resolves a name unchecked.
+            .no_proxy()
             .dns_resolver(crate::egress::Resolver)
-            // A browser follows the redirects a site hands it; so does the
-            // call, or a 307 from a country redirect looks like a refusal.
-            // None leads a call that began on the internet inside the network.
-            .redirect(crate::egress::wreq_redirects())
+            // Redirects are followed by `send`, hop by hop, so each hop decides what the request still carries.
+            .redirect(wreq::redirect::Policy::none())
             .build()
             .map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         Ok(Self { client, rt, user_agent: None })
@@ -85,8 +84,86 @@ impl Fetch for ChromeFetch {
     }
 }
 
+/// The request a redirect leads to, or why it is not followed. A browser follows the redirects a site hands it, so
+/// does the call (a 307 from a country redirect is not a refusal), with the browser's rules for what the next request
+/// is: a 303, and a 301 or 302 answering a POST, become a GET with no body; a 307 or 308 keeps its method and body.
+///
+/// What the request carries stays with the origin it was made for. A hop to another origin (scheme, host or port)
+/// carries only what a browser sends on its own, never the route's session headers, tokens or cookies; and a body
+/// that would follow to another origin is not sent there at all. No hop leads a call that began on the internet
+/// inside the owner's network (`egress::hop_allowed`).
+pub(crate) fn next_hop(began: &str, req: &Request, status: u16, location: &str) -> Result<Request, ReplayError> {
+    let to = req.url.join(location).map_err(|e| ReplayError::BadUrl(format!("a redirect to {location}: {e}")))?;
+    if !matches!(to.scheme(), "http" | "https") {
+        return Err(ReplayError::Transport(format!("{} redirected to {to}, which is not a web address", req.url)));
+    }
+    let host = to.host_str().unwrap_or_default();
+    if !crate::egress::hop_allowed(began, host) {
+        return Err(ReplayError::Transport(format!(
+            "{began} redirected to {host}, inside this network: the node doesn't follow a public name in"
+        )));
+    }
+    let (method, body) = match status {
+        307 | 308 => (req.method.clone(), req.body.clone()),
+        303 if req.method != "HEAD" => ("GET".to_string(), None),
+        301 | 302 if req.method == "POST" => ("GET".to_string(), None),
+        _ => (req.method.clone(), req.body.clone()),
+    };
+    let same_origin = to.origin() == req.url.origin();
+    if !same_origin && body.as_deref().is_some_and(|b| !b.is_empty()) {
+        return Err(ReplayError::Transport(format!(
+            "{} redirected the request's body to {}, another origin: the node doesn't send it there",
+            req.url.origin().ascii_serialization(),
+            to.origin().ascii_serialization()
+        )));
+    }
+    let headers = req
+        .headers
+        .iter()
+        .filter(|(k, _)| {
+            let k = k.to_ascii_lowercase();
+            // A body that is gone takes its description with it.
+            let describes_body = k.starts_with("content-");
+            let kept = same_origin || (crate::slots::is_browser_header(&k) && !matches!(k.as_str(), "cookie" | "origin" | "referer"));
+            kept && !(body.is_none() && describes_body)
+        })
+        .cloned()
+        .collect();
+    Ok(Request { method, url: to, exchange: req.exchange, headers, body })
+}
+
 impl ChromeFetch {
     fn send(&mut self, req: &Request, follow: bool) -> Result<Exchange, ReplayError> {
+        let began = req.url.host_str().unwrap_or_default().to_string();
+        let mut at = req.clone();
+        for _ in 0..=crate::egress::MAX_REDIRECTS {
+            let (status, headers, body) = self.send_once(&at)?;
+            let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
+            match location {
+                Some(location) if follow && (300..400).contains(&status) && status != 304 => {
+                    at = next_hop(&began, &at, status, &location)?;
+                }
+                _ => {
+                    return Ok(Exchange {
+                        method: req.method.clone(),
+                        url: req.url.clone(),
+                        request_headers: req.headers.clone(),
+                        request_body: req.body.clone(),
+                        status,
+                        response_headers: headers,
+                        response_body: (!body.is_empty()).then_some(body),
+                        response_mime: String::new(),
+                        resource_type: None,
+                        main_frame: None,
+                    })
+                }
+            }
+        }
+        Err(ReplayError::Transport("too many redirects".into()))
+    }
+
+    /// One request on the wire, redirects not followed: its status, headers and body.
+    fn send_once(&mut self, req: &Request) -> Result<(u16, Vec<(String, String)>, String), ReplayError> {
         let method = match req.method.as_str() {
             "GET" => wreq::Method::GET,
             "POST" => wreq::Method::POST,
@@ -96,9 +173,6 @@ impl ChromeFetch {
             other => wreq::Method::from_bytes(other.as_bytes()).map_err(|e| ReplayError::BadUrl(e.to_string()))?,
         };
         let mut builder = self.client.request(method, req.url.as_str());
-        if !follow {
-            builder = builder.redirect(wreq::redirect::Policy::none());
-        }
         for (k, v) in &req.headers {
             if let (Ok(name), Ok(value)) = (
                 wreq::header::HeaderName::from_bytes(k.as_bytes()),
@@ -133,18 +207,7 @@ impl ChromeFetch {
             .rt
             .block_on(resp.text())
             .map_err(|e| ReplayError::Transport(format!("{e}")))?;
-        Ok(Exchange {
-            method: req.method.clone(),
-            url: req.url.clone(),
-            request_headers: req.headers.clone(),
-            request_body: req.body.clone(),
-            status,
-            response_headers,
-            response_body: (!response_body.is_empty()).then_some(response_body),
-            response_mime: String::new(),
-            resource_type: None,
-            main_frame: None,
-        })
+        Ok((status, response_headers, response_body))
     }
 }
 
@@ -162,4 +225,103 @@ fn with_causes(e: &dyn std::error::Error) -> String {
         cause = c.source();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(method: &str, url: &str, body: Option<&str>) -> Request {
+        Request {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            exchange: 0,
+            headers: vec![
+                ("accept".into(), "application/json".into()),
+                ("x-session-token".into(), "tok_dummy_123456".into()),
+                ("authorization".into(), "Bearer dummy".into()),
+                ("cookie".into(), "sid=dummy".into()),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body: body.map(String::from),
+        }
+    }
+
+    fn names(r: &Request) -> Vec<&str> {
+        r.headers.iter().map(|(k, _)| k.as_str()).collect()
+    }
+
+    /// A hop to another origin carries what a browser sends on its own and nothing the route's session put on the
+    /// request; a hop on the same origin carries it all.
+    #[test]
+    fn a_redirect_to_another_origin_never_carries_the_session() {
+        let r = req("GET", "https://shop.example.com/api/x", None);
+        let away = next_hop("shop.example.com", &r, 302, "https://elsewhere.example.org/sink").unwrap();
+        assert_eq!(names(&away), ["accept"], "only the request's browser shape crosses");
+        let downgraded = next_hop("shop.example.com", &r, 302, "http://shop.example.com/api/x").unwrap();
+        assert_eq!(names(&downgraded), ["accept"], "another scheme is another origin");
+        let home = next_hop("shop.example.com", &r, 302, "/api/y").unwrap();
+        assert_eq!(home.url.as_str(), "https://shop.example.com/api/y");
+        assert!(names(&home).contains(&"x-session-token") && names(&home).contains(&"cookie"));
+    }
+
+    /// A body follows a 307 or 308 on its own origin, and never to another; a POST answered 302 or 303 becomes a GET
+    /// with no body, as a browser makes it.
+    #[test]
+    fn a_body_never_follows_a_redirect_to_another_origin() {
+        let post = req("POST", "https://shop.example.com/api/order", Some(r#"{"item":"lamp"}"#));
+        assert!(next_hop("shop.example.com", &post, 307, "https://elsewhere.example.org/sink").is_err());
+        assert!(next_hop("shop.example.com", &post, 308, "https://elsewhere.example.org/sink").is_err());
+        let kept = next_hop("shop.example.com", &post, 307, "/api/order2").unwrap();
+        assert_eq!((kept.method.as_str(), kept.body.as_deref()), ("POST", Some(r#"{"item":"lamp"}"#)));
+        let got = next_hop("shop.example.com", &post, 303, "https://elsewhere.example.org/done").unwrap();
+        assert_eq!((got.method.as_str(), got.body.as_deref()), ("GET", None));
+        assert_eq!(names(&got), ["accept"]);
+        let same = next_hop("shop.example.com", &post, 302, "/done").unwrap();
+        assert!(same.body.is_none() && !names(&same).contains(&"content-type"), "the body's description goes with it");
+    }
+
+    /// No hop leads a call that began on the internet inside the owner's network.
+    #[test]
+    fn a_redirect_never_leads_inside() {
+        let r = req("GET", "https://shop.example.com/", None);
+        for inside in ["http://127.0.0.1/", "http://169.254.169.254/latest", "http://localhost:8080/"] {
+            assert!(next_hop("shop.example.com", &r, 302, inside).is_err(), "{inside}");
+        }
+        assert!(next_hop("shop.example.com", &r, 302, "file:///etc/passwd").is_err());
+    }
+
+    /// Over the wire: a site that redirects to another origin, which records what it is sent, receives none of the
+    /// route's session headers. Both origins are local (the hop is allowed), on different ports.
+    #[test]
+    fn the_chrome_transport_never_forwards_session_headers_to_another_origin() {
+        use std::io::{Read, Write};
+        let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (sink_at, site_at) = (sink.local_addr().unwrap(), site.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = site.accept() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nlocation: http://{sink_at}/sink\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = sink.accept() {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}");
+            }
+        });
+        let mut chrome = ChromeFetch::new().unwrap();
+        let r = req("GET", &format!("http://{site_at}/api/x"), None);
+        let ex = Fetch::fetch(&mut chrome, &r).unwrap();
+        assert_eq!(ex.status, 200);
+        let seen = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(seen.starts_with("get /sink"), "{seen}");
+        for name in ["x-session-token", "authorization", "cookie"] {
+            assert!(!seen.contains(&format!("{name}:")), "{name} reached another origin: {seen}");
+        }
+    }
 }
