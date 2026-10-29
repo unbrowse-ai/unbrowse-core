@@ -267,6 +267,10 @@ pub struct Settings {
     /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
     #[serde(default)]
     pub private_network: bool,
+    /// The version of TERMS.md and PRIVACY.md the owner accepted (`crate::TERMS_VERSION`). Until it is the current
+    /// one, the node neither advertises itself nor joins the peer network.
+    #[serde(default)]
+    pub terms_accepted: Option<String>,
 }
 
 impl Default for Settings {
@@ -282,6 +286,7 @@ impl Default for Settings {
             auto_buy: true,
             auto_buy_level: 10_000.0,
             private_network: false,
+            terms_accepted: None,
         }
     }
 }

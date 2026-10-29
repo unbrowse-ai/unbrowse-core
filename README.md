@@ -63,6 +63,13 @@ and every commit on `main` that passes is released with a semantic version: the 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes,
 never in a public issue.
 
+## Terms and privacy
+
+Running a node is governed by the [Terms of Service](TERMS.md) and [Privacy Policy](PRIVACY.md). Like a BitTorrent
+client, the node is a tool you run: routes travel straight between nodes run by independent people, Unbrowse doesn't
+host or control them, and what your node shares, serves and calls is your responsibility. The node stays off the peer
+network until you accept the current terms, in the window's welcome screen or with `unbrowse-node terms accept`.
+
 ## Licence
 
 [Apache-2.0](LICENSE). Copies and forks keep the [NOTICE](NOTICE) file. The licence covers the code, not the name:
