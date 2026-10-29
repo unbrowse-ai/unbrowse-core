@@ -1,0 +1,782 @@
+//! The owner's hands on the node's browser. A site's browser runs with no window, so a page only a person can get
+//! past (a sign-in the vault has no login for, a two-step code, a check that wants a person) waits on the owner. The
+//! window shows that browser's page as a live picture, and the owner clicks and types on the picture: each click is
+//! the same point on the page, each key goes to the page. An agent can ask for this (`ask_owner`) and waits until the
+//! owner gives the page back; the owner can also take a page over whenever they like.
+//!
+//! Only the owner's window drives it: these are `/owner/*` commands, behind the owner's token. Nothing the owner types
+//! is told to an agent or kept as typed. What they type into a password or one-time-code field leaves the walk record
+//! (the browser names it, as it names a vault login) and is said as `[typed by the owner]` in anything the browser
+//! returns to an agent, and the page runs no agent script while it may still hold it. The learner's flow ends where
+//! the owner took the page and again where they gave it back, so a sign-in done by hand never becomes a route. The
+//! cookies it earned stay in the site's profile: the agent's next step is signed in.
+
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+use unbrowse_learn::cdp::client::CdpClient;
+use unbrowse_learn::screencast;
+
+use crate::api::Events;
+use crate::frames::Frames;
+use crate::store::{self, Activity};
+
+/// How long an agent's ask waits for the owner by default, and the bounds it may set with `--timeout`.
+pub const ASK_WAIT: u64 = 300;
+const ASK_LEAST: u64 = 10;
+const ASK_MOST: u64 = 1800;
+
+/// The fewest milliseconds between two pictures passed on: a few a second, enough to see what one is typing into.
+const EVERY_MS: u64 = 150;
+/// The widest picture, in pixels: big enough to read a sign-in form.
+const MAX_WIDTH: u32 = 1280;
+const QUALITY: u32 = 70;
+/// A picture nobody has touched or asked for in this long stops: a window closed without saying so.
+const IDLE: Duration = Duration::from_secs(300);
+/// The most text one keystroke event may carry (a paste).
+const TEXT_MOST: usize = 4096;
+
+/// What the owner's typing is said as, in anything the browser returns to an agent.
+pub const BY_OWNER: &str = "[typed by the owner]";
+
+// ---- an agent asks for the owner ----
+
+/// An agent's ask, as the window shows it.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Ask {
+    pub id: String,
+    pub site: String,
+    /// What the agent needs, in its words.
+    pub why: String,
+    pub agent: String,
+    pub asked_at: u64,
+    pub expires_at: u64,
+}
+
+/// How an ask ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    /// The owner did what was asked and gave the page back.
+    Done,
+    /// The owner gave the page back without doing it.
+    Declined,
+    /// Nobody answered in time.
+    NoAnswer,
+}
+
+static ASKS: Mutex<Vec<(Ask, oneshot::Sender<Answer>)>> = Mutex::new(Vec::new());
+static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The sites whose page the owner holds: they took it, and haven't given it back.
+static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The asks waiting on the owner, oldest first.
+pub fn asks() -> Vec<Ask> {
+    ASKS.lock().unwrap().iter().map(|(a, _)| a.clone()).collect()
+}
+
+/// `["ask_owner", what…, "--timeout", seconds]`: what the agent needs and how long it waits.
+pub fn parse_ask(args: &[String]) -> Result<(String, Duration), String> {
+    let mut words = Vec::new();
+    let mut wait = ASK_WAIT;
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--timeout" {
+            let s = it.next().ok_or("--timeout takes seconds, e.g. --timeout 600")?;
+            wait = s.parse::<f64>().ok().filter(|s| s.is_finite() && *s > 0.0).ok_or("--timeout takes seconds, e.g. --timeout 600")? as u64;
+        } else {
+            words.push(a.as_str());
+        }
+    }
+    let why = words.join(" ").trim().to_string();
+    if why.is_empty() {
+        return Err("say what you need from the owner: [\"ask_owner\", \"sign in to the site\"]".into());
+    }
+    Ok((why.chars().take(300).collect(), Duration::from_secs(wait.clamp(ASK_LEAST, ASK_MOST))))
+}
+
+/// Waits for the owner to give `site`'s page back, up to `wait`. `told` hears the ask once it is waiting.
+pub async fn ask(site: &str, why: &str, agent: &str, wait: Duration, told: impl FnOnce(&Ask)) -> Answer {
+    let (tx, rx) = oneshot::channel();
+    let now = store::now();
+    let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs() };
+    let id = a.id.clone();
+    ASKS.lock().unwrap().push((a.clone(), tx));
+    told(&a);
+    let answer = tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer);
+    ASKS.lock().unwrap().retain(|(a, _)| a.id != id);
+    answer
+}
+
+/// Answers every ask waiting on `site`; returns how many there were.
+pub fn answer(site: &str, how: Answer) -> usize {
+    let mut asks = ASKS.lock().unwrap();
+    let (on, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *asks).into_iter().partition(|(a, _)| a.site == site);
+    *asks = rest;
+    let n = on.len();
+    for (_, tx) in on {
+        let _ = tx.send(how);
+    }
+    n
+}
+
+/// Why an agent's command on `site` waits, if the page is the owner's now: they hold it, or an agent asked for them.
+pub fn busy(site: &str) -> Option<String> {
+    if HELD.lock().unwrap().iter().any(|s| s == site) {
+        return Some(format!("the owner has {site}'s page in the node's window: wait until they give it back (ask_owner answers when they do)"));
+    }
+    ASKS.lock()
+        .unwrap()
+        .iter()
+        .find(|(a, _)| a.site == site)
+        .map(|(a, _)| format!("{site}'s page is waiting on the owner ({}: \"{}\"): ask_owner answers when they give it back", a.agent, a.why))
+}
+
+/// Whether the owner holds `site`'s page.
+pub fn held(site: &str) -> bool {
+    HELD.lock().unwrap().iter().any(|s| s == site)
+}
+
+// ---- where a click lands, what a key is ----
+
+/// A point on the picture, as fractions of its width and height from its top left, as a point on the page in CSS
+/// pixels: the picture is the page's viewport, `vw` × `vh`, scaled.
+pub fn to_page(fx: f64, fy: f64, vw: f64, vh: f64) -> Result<(f64, f64), String> {
+    if !(fx.is_finite() && fy.is_finite()) || !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
+        return Err("a point on the picture is two fractions between 0 and 1".into());
+    }
+    if !(vw.is_finite() && vh.is_finite()) || vw <= 0.0 || vh <= 0.0 {
+        return Err("the page's size isn't known yet: wait for its first picture".into());
+    }
+    // The last pixel's far edge is no pixel: a click there is on the last one.
+    Ok(((fx * vw).min(vw - 1.0).max(0.0), (fy * vh).min(vh - 1.0).max(0.0)))
+}
+
+/// A key the window passes on, as DevTools takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub key: &'static str,
+    pub code: &'static str,
+    pub vk: u32,
+    /// What the key types, for the keys that type something.
+    pub text: Option<&'static str>,
+}
+
+/// The keys the window passes on by name: the ones that move about a form and send it. Letters and the rest go as
+/// text.
+pub fn key_of(name: &str) -> Option<Key> {
+    let k = |key, code, vk, text| Some(Key { key, code, vk, text });
+    match name {
+        "Enter" => k("Enter", "Enter", 13, Some("\r")),
+        "Tab" => k("Tab", "Tab", 9, None),
+        "Backspace" => k("Backspace", "Backspace", 8, None),
+        "Delete" => k("Delete", "Delete", 46, None),
+        "Escape" => k("Escape", "Escape", 27, None),
+        "ArrowLeft" => k("ArrowLeft", "ArrowLeft", 37, None),
+        "ArrowUp" => k("ArrowUp", "ArrowUp", 38, None),
+        "ArrowRight" => k("ArrowRight", "ArrowRight", 39, None),
+        "ArrowDown" => k("ArrowDown", "ArrowDown", 40, None),
+        "Home" => k("Home", "Home", 36, None),
+        "End" => k("End", "End", 35, None),
+        "PageUp" => k("PageUp", "PageUp", 33, None),
+        "PageDown" => k("PageDown", "PageDown", 34, None),
+        _ => None,
+    }
+}
+
+/// Whether a key ends what is being typed into a field: it sends the form or moves to another field.
+fn ends_typing(name: &str) -> bool {
+    matches!(name, "Enter" | "Tab" | "Escape")
+}
+
+// ---- what the owner is typing ----
+
+/// What the owner has typed into one field since they last clicked, sent or moved on: held in memory only, so that
+/// once it turns out to be a secret it can leave the walk record and every reply.
+#[derive(Default, Debug, PartialEq)]
+pub struct Run {
+    pub site: String,
+    pub page: String,
+    pub text: String,
+}
+
+impl Run {
+    pub fn push(&mut self, site: &str, page: &str, text: &str) {
+        if self.site != site {
+            *self = Run { site: site.to_string(), page: page.to_string(), text: String::new() };
+        }
+        self.text.push_str(text);
+    }
+
+    pub fn backspace(&mut self) {
+        self.text.pop();
+    }
+}
+
+static RUN: Mutex<Run> = Mutex::new(Run { site: String::new(), page: String::new(), text: String::new() });
+
+/// The field the page's focus is in, as the owner's own line to it reads it.
+#[derive(Debug, PartialEq)]
+pub enum Field {
+    /// A password or one-time-code field, with what it holds.
+    Secret(String),
+    /// A field that holds no secret: a search box, an email address.
+    Plain,
+    /// Nothing that takes text has the focus.
+    None,
+    /// A frame from another site has it, which the page can't see into: what was typed is taken as a secret.
+    Unknown,
+}
+
+/// Reads where the focus is: through open shadow roots and same-site frames to the field itself.
+const FOCUS_JS: &str = r#"(() => {
+  const deep = (d) => { let e = d.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return e; };
+  let e = deep(document);
+  try {
+    while (e && /^(IFRAME|FRAME)$/.test(e.tagName)) { const d = e.contentDocument; if (!d) return { kind: "unknown" }; e = deep(d); }
+  } catch (_) { return { kind: "unknown" }; }
+  if (!e || !("value" in e)) return { kind: "none" };
+  const type = String(e.type || "").toLowerCase();
+  const ac = String((e.getAttribute && e.getAttribute("autocomplete")) || "").toLowerCase();
+  const secret = type === "password" || /(current|new)-password|one-time-code/.test(ac);
+  return secret ? { kind: "secret", value: String(e.value) } : { kind: "plain" };
+})()"#;
+
+fn field_of(v: &Value) -> Field {
+    let r = v.pointer("/result/value").unwrap_or(&Value::Null);
+    match r.get("kind").and_then(|k| k.as_str()) {
+        Some("secret") => Field::Secret(r.get("value").and_then(|v| v.as_str()).unwrap_or_default().to_string()),
+        Some("plain") => Field::Plain,
+        Some("none") => Field::None,
+        _ => Field::Unknown,
+    }
+}
+
+/// What leaves the walk record when typing into `field` ends: a secret field's whole value (what the owner typed,
+/// pasted or picked from autofill), or what was typed into a field nobody can read.
+pub fn secrets_of(field: &Field, typed: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match field {
+        Field::Secret(v) => {
+            out.push(v.clone());
+            if !typed.is_empty() && !v.contains(typed) {
+                out.push(typed.to_string());
+            }
+        }
+        Field::Unknown => out.push(typed.to_string()),
+        Field::Plain | Field::None => {}
+    }
+    out.retain(|s| !s.trim().is_empty());
+    out.dedup();
+    out
+}
+
+// ---- the picture, and the line to the page ----
+
+/// The latest picture of each page the owner watches: `GET /owner/frame?walk=hands:<site>`.
+static FRAMES: LazyLock<Frames> = LazyLock::new(Frames::default);
+
+/// What the window fetches a site's picture as.
+pub fn walk_of(site: &str) -> String {
+    format!("hands:{site}")
+}
+
+/// The latest picture of `walk` (`hands:<site>`).
+pub fn frame(walk: &str) -> Option<Vec<u8>> {
+    walk.starts_with("hands:").then(|| FRAMES.get(walk)).flatten()
+}
+
+/// The line to the page of the site the owner is watching.
+#[derive(Clone)]
+struct Watch {
+    site: String,
+    client: Arc<CdpClient>,
+    session: String,
+    /// The page's viewport in CSS pixels, from its latest picture.
+    viewport: Arc<Mutex<(f64, f64)>>,
+    url: Arc<Mutex<String>>,
+    touched: Arc<Mutex<Instant>>,
+    stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+
+/// The page target to show: the one the node's browsing has attached to, else the first page.
+pub fn pick_page(targets: &Value) -> Option<String> {
+    let pages: Vec<&Value> = targets
+        .pointer("/targetInfos")
+        .and_then(|t| t.as_array())
+        .map(|t| t.iter().filter(|t| t["type"] == "page" && !t["url"].as_str().unwrap_or_default().starts_with("devtools://")).collect())
+        .unwrap_or_default();
+    pages.iter().find(|t| t["attached"] == true).or(pages.first()).and_then(|t| t["targetId"].as_str()).map(String::from)
+}
+
+fn current(site: &str) -> Option<Watch> {
+    WATCH.lock().unwrap().as_ref().filter(|w| w.site == site).cloned()
+}
+
+/// Shows `site`'s page to the owner: a live picture, a few a second, until `stop` or another site is watched.
+pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
+    if let Some(w) = current(site) {
+        *w.touched.lock().unwrap() = Instant::now();
+        return Ok(state(site, &w));
+    }
+    stop();
+    let s = site.to_string();
+    let ws = tokio::task::spawn_blocking(move || crate::browse::cdp_of(&s))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site (unbrowse_browse open <url>)"))?;
+    let client = Arc::new(CdpClient::connect(&ws).await?);
+    let targets = client.send_command("Target.getTargets", Some(json!({})), None).await?;
+    let target = pick_page(&targets).ok_or("no page is open in that browser")?;
+    let attached = client.send_command("Target.attachToTarget", Some(json!({ "targetId": target, "flatten": true })), None).await?;
+    let session = attached["sessionId"].as_str().ok_or("the browser didn't let the window attach")?.to_string();
+    let _ = client.send_command("Page.enable", None, Some(&session)).await;
+    let mut viewport = (0.0, 0.0);
+    if let Ok(m) = client.send_command("Page.getLayoutMetrics", None, Some(&session)).await {
+        let dim = |k: &str| m.pointer(&format!("/cssVisualViewport/{k}")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        viewport = (dim("clientWidth"), dim("clientHeight"));
+    }
+    let url = targets
+        .pointer("/targetInfos")
+        .and_then(|t| t.as_array())
+        .and_then(|t| t.iter().find(|t| t["targetId"] == target.as_str()))
+        .and_then(|t| t["url"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    client
+        .send_command(
+            "Page.startScreencast",
+            Some(json!({ "format": "jpeg", "quality": QUALITY, "maxWidth": MAX_WIDTH, "maxHeight": MAX_WIDTH, "everyNthFrame": 1 })),
+            Some(&session),
+        )
+        .await?;
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let w = Watch {
+        site: site.to_string(),
+        client,
+        session,
+        viewport: Arc::new(Mutex::new(viewport)),
+        url: Arc::new(Mutex::new(url)),
+        touched: Arc::new(Mutex::new(Instant::now())),
+        stop: Arc::new(Mutex::new(Some(stop_tx))),
+    };
+    *WATCH.lock().unwrap() = Some(w.clone());
+    tokio::spawn(pictures(w.clone(), stop_rx, events.clone()));
+    Ok(state(site, &w))
+}
+
+fn state(site: &str, w: &Watch) -> Value {
+    let (vw, vh) = *w.viewport.lock().unwrap();
+    json!({ "site": site, "url": *w.url.lock().unwrap(), "walk": walk_of(site), "width": vw, "height": vh, "held": held(site) })
+}
+
+/// Why the pictures of a page stopped, for the dev log.
+#[derive(Debug)]
+enum Stopped {
+    Asked,
+    Idle,
+    Detached,
+    Closed,
+}
+
+/// Takes the page's pictures and its moves to other addresses, and passes them on, until told to stop, the browser
+/// goes away, or nobody has looked for a while.
+async fn pictures(w: Watch, mut stop_rx: oneshot::Receiver<()>, events: Events) {
+    let mut rx = w.client.subscribe_raw();
+    let mut tick = tokio::time::interval(Duration::from_millis(EVERY_MS));
+    let mut held_frame: Option<screencast::Frame> = None;
+    let walk = walk_of(&w.site);
+    let why = loop {
+        tokio::select! {
+            _ = &mut stop_rx => break Stopped::Asked,
+            _ = tick.tick() => {
+                if let Some(f) = held_frame.take() {
+                    events.emit("hands_frame", FRAMES.put(&walk, f));
+                }
+                let idle = w.touched.lock().unwrap().elapsed() > IDLE;
+                if idle && !held(&w.site) && !asks().iter().any(|a| a.site == w.site) {
+                    break Stopped::Idle;
+                }
+            }
+            m = rx.recv() => match m {
+                Ok(m) if m.session_id.as_deref() == Some(w.session.as_str()) => {
+                    let Ok(v) = serde_json::from_str::<Value>(&m.text) else { continue };
+                    match v["method"].as_str() {
+                        Some("Page.screencastFrame") => {
+                            if let Some(ack) = v.pointer("/params/sessionId").and_then(|s| s.as_u64()) {
+                                let _ = w.client.send_command_no_wait("Page.screencastFrameAck", Some(json!({ "sessionId": ack })), Some(&w.session)).await;
+                            }
+                            let dim = |k: &str| v.pointer(&format!("/params/metadata/{k}")).and_then(|d| d.as_f64()).unwrap_or(0.0);
+                            if dim("deviceWidth") > 0.0 && dim("deviceHeight") > 0.0 {
+                                *w.viewport.lock().unwrap() = (dim("deviceWidth"), dim("deviceHeight"));
+                            }
+                            if let Some(f) = screencast::frame_of(&v) {
+                                held_frame = Some(f);
+                            }
+                        }
+                        Some("Page.frameNavigated") if v.pointer("/params/frame/parentId").is_none() => {
+                            let url = v.pointer("/params/frame/url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
+                            *w.url.lock().unwrap() = url.clone();
+                            events.emit("hands", json!({ "kind": "page", "site": w.site, "url": url }));
+                        }
+                        Some("Inspector.detached") => break Stopped::Detached,
+                        _ => {}
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break Stopped::Closed,
+            },
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), w.client.send_command("Page.stopScreencast", None, Some(&w.session))).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), w.client.send_command("Target.detachFromTarget", Some(json!({ "sessionId": w.session })), None)).await;
+    w.client.close().await;
+    let mut cur = WATCH.lock().unwrap();
+    if cur.as_ref().is_some_and(|c| Arc::ptr_eq(&c.client, &w.client)) {
+        *cur = None;
+    }
+    drop(cur);
+    events.tell("hands", &json!({ "kind": "stopped", "site": w.site, "why": format!("{why:?}") }));
+}
+
+/// Stops the picture. The page stays as it is, and the owner keeps it if they hold it.
+pub fn stop() {
+    if let Some(w) = WATCH.lock().unwrap().take() {
+        if let Some(tx) = w.stop.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// One thing the owner did on the picture: a click or a scroll at a point, text typed, or a key. The first one takes
+/// the page: the agents' commands on the site wait until the owner gives it back.
+pub async fn input(site: &str, ev: &Value, events: &Events) -> Result<Value, String> {
+    let w = match current(site) {
+        Some(w) => w,
+        None => {
+            watch(site, events).await?;
+            current(site).ok_or("the page went away")?
+        }
+    };
+    *w.touched.lock().unwrap() = Instant::now();
+    // Scrolling only looks; a click or a key takes the page.
+    if ev["kind"] != "scroll" {
+        take(site, events);
+    }
+    let at = |w: &Watch| -> Result<(f64, f64), String> {
+        let (vw, vh) = *w.viewport.lock().unwrap();
+        to_page(ev["x"].as_f64().unwrap_or(f64::NAN), ev["y"].as_f64().unwrap_or(f64::NAN), vw, vh)
+    };
+    let send = |method: &'static str, params: Value| {
+        let w = w.clone();
+        async move { w.client.send_command(method, Some(params), Some(&w.session)).await.map(|_| ()) }
+    };
+    match ev["kind"].as_str().unwrap_or_default() {
+        "click" => {
+            let (x, y) = at(&w)?;
+            end_typing(&w).await;
+            let clicks = ev["clicks"].as_u64().unwrap_or(1).clamp(1, 3);
+            send("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y })).await?;
+            for n in 1..=clicks {
+                send("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": n })).await?;
+                send("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": n })).await?;
+            }
+        }
+        "scroll" => {
+            let (x, y) = at(&w)?;
+            let dy = ev["dy"].as_f64().filter(|d| d.is_finite()).unwrap_or(0.0).clamp(-5000.0, 5000.0);
+            let dx = ev["dx"].as_f64().filter(|d| d.is_finite()).unwrap_or(0.0).clamp(-5000.0, 5000.0);
+            send("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy })).await?;
+        }
+        "text" => {
+            let text = ev["text"].as_str().unwrap_or_default();
+            if text.is_empty() || text.len() > TEXT_MOST || text.chars().any(|c| c.is_control()) {
+                return Err("text is up to 4096 printable characters; send keys such as Enter by name".into());
+            }
+            let page = w.url.lock().unwrap().clone();
+            RUN.lock().unwrap().push(site, &page, text);
+            send("Input.insertText", json!({ "text": text })).await?;
+        }
+        "key" => {
+            let name = ev["key"].as_str().unwrap_or_default();
+            let k = key_of(name).ok_or_else(|| format!("the window passes on Enter, Tab, Backspace, Delete, Escape, the arrows, Home, End, PageUp and PageDown, not {name:?}"))?;
+            if ends_typing(name) {
+                end_typing(&w).await;
+            } else if name == "Backspace" {
+                RUN.lock().unwrap().backspace();
+            }
+            let mut down = json!({ "type": if k.text.is_some() { "keyDown" } else { "rawKeyDown" }, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk, "nativeVirtualKeyCode": k.vk });
+            if let Some(t) = k.text {
+                down["text"] = json!(t);
+                down["unmodifiedText"] = json!(t);
+            }
+            send("Input.dispatchKeyEvent", down).await?;
+            send("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk, "nativeVirtualKeyCode": k.vk })).await?;
+        }
+        other => return Err(format!("the owner's hands click, scroll, type text or press a key, not {other:?}")),
+    }
+    Ok(state(site, &w))
+}
+
+/// The owner takes `site`'s page. The learner's flow ends here: nothing the agent did before is run together with
+/// what the owner does now.
+fn take(site: &str, events: &Events) {
+    let mut held = HELD.lock().unwrap();
+    if held.iter().any(|s| s == site) {
+        return;
+    }
+    held.push(site.to_string());
+    drop(held);
+    crate::learn::end_flow(site);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: site.to_string(),
+        what: "Took over the page in the node's browser".into(),
+        kind: "hands".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    events.emit("hands", json!({ "kind": "held", "site": site }));
+    events.emit("activity", ());
+}
+
+/// The owner's typing into a field ends (a click, a send, a move to another field, giving the page back): if the
+/// field holds a secret, it leaves the walk record before anything sends it, and every reply says it as
+/// `[typed by the owner]`.
+async fn end_typing(w: &Watch) {
+    let run = std::mem::take(&mut *RUN.lock().unwrap());
+    let field = match w.client.send_command("Runtime.evaluate", Some(json!({ "expression": FOCUS_JS, "returnByValue": true })), Some(&w.session)).await {
+        Ok(v) => field_of(&v),
+        Err(_) => Field::Unknown,
+    };
+    // A field that holds a secret the owner didn't type here (a password manager's fill, typing before the window
+    // looked) is a secret all the same.
+    let typed = if run.site == w.site { run.text } else { String::new() };
+    if typed.is_empty() && !matches!(field, Field::Secret(_)) {
+        return;
+    }
+    let page = w.url.lock().unwrap().clone();
+    for secret in secrets_of(&field, &typed) {
+        let (site, page) = (w.site.clone(), page.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::browse::forget(&site, &secret);
+            crate::browse::owner_typed(&site, &secret, &page);
+        })
+        .await;
+    }
+}
+
+/// The owner gives `site`'s page back: what they typed is put away, the learner's next flow starts from here, and an
+/// agent waiting on them hears how it went.
+pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value, String> {
+    if let Some(w) = current(site) {
+        end_typing(&w).await;
+    }
+    let was_held = {
+        let mut held = HELD.lock().unwrap();
+        let before = held.len();
+        held.retain(|s| s != site);
+        before != held.len()
+    };
+    crate::learn::end_flow(site);
+    let answered = answer(site, how);
+    if was_held || answered > 0 {
+        store::log_activity(&Activity {
+            at: store::now(),
+            who: "You".into(),
+            site: site.to_string(),
+            what: if how == Answer::Declined { "Gave the page back without doing it" } else { "Gave the page back" }.into(),
+            kind: "hands".into(),
+            result: if how == Answer::Declined { "declined" } else { "done" }.into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: None,
+        });
+    }
+    events.emit("hands", json!({ "kind": "given_back", "site": site, "answer": how }));
+    events.emit("activity", ());
+    Ok(json!({ "site": site, "answered": answered }))
+}
+
+/// The browsers the owner can take over (the sites agents have open), the asks waiting, and the site watched.
+pub async fn list() -> Value {
+    let watching = WATCH.lock().unwrap().as_ref().map(|w| (w.site.clone(), w.url.lock().unwrap().clone()));
+    let asks = asks();
+    let mut sites = crate::browse::open_sites();
+    for a in &asks {
+        if !sites.contains(&a.site) {
+            sites.push(a.site.clone());
+        }
+    }
+    let w2 = watching.clone();
+    let browsers = tokio::task::spawn_blocking(move || {
+        sites
+            .into_iter()
+            .map(|site| {
+                let url = match &w2 {
+                    Some((s, u)) if *s == site && !u.is_empty() => u.clone(),
+                    _ => crate::browse::page_url(&site).unwrap_or_default(),
+                };
+                json!({ "site": site, "url": url, "held": held(&site), "walk": walk_of(&site) })
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    json!({ "browsers": browsers, "asks": asks, "watching": watching.map(|(s, _)| s) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_point_on_the_picture_is_the_same_point_on_the_page() {
+        // A 1280 × 720 viewport shown at any size: the fractions say where.
+        assert_eq!(to_page(0.5, 0.5, 1280.0, 720.0).unwrap(), (640.0, 360.0));
+        assert_eq!(to_page(0.0, 0.0, 1280.0, 720.0).unwrap(), (0.0, 0.0));
+        assert_eq!(to_page(0.25, 0.75, 1280.0, 720.0).unwrap(), (320.0, 540.0));
+        // The far edge is the last pixel, never one past it.
+        assert_eq!(to_page(1.0, 1.0, 1280.0, 720.0).unwrap(), (1279.0, 719.0));
+        // Off the picture, or before the page's size is known, nothing is clicked.
+        assert!(to_page(1.01, 0.5, 1280.0, 720.0).is_err());
+        assert!(to_page(-0.1, 0.5, 1280.0, 720.0).is_err());
+        assert!(to_page(f64::NAN, 0.5, 1280.0, 720.0).is_err());
+        assert!(to_page(0.5, 0.5, 0.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn keys_that_move_about_a_form_go_by_name() {
+        let enter = key_of("Enter").unwrap();
+        assert_eq!((enter.vk, enter.text), (13, Some("\r")));
+        assert_eq!(key_of("Tab").unwrap().vk, 9);
+        assert_eq!(key_of("Backspace").unwrap().vk, 8);
+        assert!(key_of("a").is_none(), "letters go as text");
+        assert!(key_of("Meta").is_none());
+        assert!(ends_typing("Enter") && ends_typing("Tab") && !ends_typing("Backspace"));
+    }
+
+    #[test]
+    fn an_ask_says_what_it_needs_and_waits_within_bounds() {
+        let (why, wait) = parse_ask(&args(&["ask_owner", "sign", "in", "to", "the", "site"])).unwrap();
+        assert_eq!((why.as_str(), wait.as_secs()), ("sign in to the site", ASK_WAIT));
+        let (_, wait) = parse_ask(&args(&["ask_owner", "pass the check", "--timeout", "600"])).unwrap();
+        assert_eq!(wait.as_secs(), 600);
+        assert_eq!(parse_ask(&args(&["ask_owner", "x", "--timeout", "1"])).unwrap().1.as_secs(), ASK_LEAST);
+        assert_eq!(parse_ask(&args(&["ask_owner", "x", "--timeout", "99999"])).unwrap().1.as_secs(), ASK_MOST);
+        assert!(parse_ask(&args(&["ask_owner"])).is_err());
+        assert!(parse_ask(&args(&["ask_owner", "x", "--timeout"])).is_err());
+        assert!(parse_ask(&args(&["ask_owner", "x", "--timeout", "soon"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_ask_waits_for_the_owner_and_holds_the_page_meanwhile() {
+        let told = Arc::new(Mutex::new(None));
+        let t = told.clone();
+        let waiting = tokio::spawn(async move { ask("wait.example", "sign in", "agent", Duration::from_secs(30), move |a| *t.lock().unwrap() = Some(a.clone())).await });
+        while told.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let a = told.lock().unwrap().clone().unwrap();
+        assert_eq!((a.site.as_str(), a.why.as_str()), ("wait.example", "sign in"));
+        assert_eq!(a.expires_at - a.asked_at, 30);
+        assert!(asks().iter().any(|x| x.id == a.id), "the window lists it");
+        assert!(busy("wait.example").is_some(), "another agent's command waits");
+        assert!(busy("other.example").is_none());
+        assert_eq!(answer("wait.example", Answer::Done), 1);
+        assert_eq!(waiting.await.unwrap(), Answer::Done);
+        assert!(!asks().iter().any(|x| x.id == a.id), "answered, it's gone");
+        assert!(busy("wait.example").is_none());
+        assert_eq!(answer("wait.example", Answer::Done), 0, "nothing left to answer");
+    }
+
+    #[tokio::test]
+    async fn an_ask_nobody_answers_ends_with_no_answer() {
+        let started = Instant::now();
+        let answer = ask("late.example", "pass the check", "agent", Duration::from_millis(150), |_| {}).await;
+        assert_eq!(answer, Answer::NoAnswer);
+        assert!(started.elapsed() >= Duration::from_millis(150), "it waited the whole time");
+        assert!(!asks().iter().any(|a| a.site == "late.example"), "a lapsed ask leaves the list");
+        assert!(busy("late.example").is_none(), "and the page is the agents' again");
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_decline() {
+        let waiting = tokio::spawn(ask("no.example", "sign in", "agent", Duration::from_secs(30), |_| {}));
+        while !asks().iter().any(|a| a.site == "no.example") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        answer("no.example", Answer::Declined);
+        assert_eq!(waiting.await.unwrap(), Answer::Declined);
+    }
+
+    #[test]
+    fn the_owners_typing_is_kept_until_it_ends_and_backspace_takes_from_it() {
+        let mut r = Run::default();
+        r.push("a.example", "https://a.example/login", "hunter");
+        r.push("a.example", "https://a.example/login", "23");
+        r.backspace();
+        assert_eq!(r.text, "hunter2");
+        // Typing on another site starts afresh.
+        r.push("b.example", "https://b.example/", "x");
+        assert_eq!((r.site.as_str(), r.text.as_str()), ("b.example", "x"));
+    }
+
+    #[test]
+    fn only_a_secret_fields_value_leaves_the_record() {
+        // A password field: its whole value, however it got there.
+        assert_eq!(secrets_of(&Field::Secret("Zq9-long-pass".into()), "Zq9-long-pass"), vec!["Zq9-long-pass".to_string()]);
+        assert_eq!(secrets_of(&Field::Secret("filled-by-manager".into()), ""), vec!["filled-by-manager".to_string()]);
+        // A field nobody can read (another site's frame): what was typed is taken as the secret.
+        assert_eq!(secrets_of(&Field::Unknown, "pass1234"), vec!["pass1234".to_string()]);
+        // An email or a search box keeps what was typed: it is no secret.
+        assert!(secrets_of(&Field::Plain, "me@example.com").is_empty());
+        assert!(secrets_of(&Field::None, "stray").is_empty());
+        assert!(secrets_of(&Field::Secret(String::new()), "").is_empty());
+    }
+
+    #[test]
+    fn the_focus_is_read_as_the_field_it_is() {
+        let v = |r: Value| json!({ "result": { "type": "object", "value": r } });
+        assert_eq!(field_of(&v(json!({ "kind": "secret", "value": "pw" }))), Field::Secret("pw".into()));
+        assert_eq!(field_of(&v(json!({ "kind": "plain" }))), Field::Plain);
+        assert_eq!(field_of(&v(json!({ "kind": "none" }))), Field::None);
+        assert_eq!(field_of(&json!({ "exceptionDetails": {} })), Field::Unknown, "a page that won't say is taken as holding a secret");
+    }
+
+    #[test]
+    fn the_page_shown_is_the_one_being_browsed() {
+        let targets = json!({ "targetInfos": [
+            { "targetId": "sw", "type": "service_worker", "url": "https://a.example/sw.js", "attached": true },
+            { "targetId": "t1", "type": "page", "url": "https://a.example/other", "attached": false },
+            { "targetId": "t2", "type": "page", "url": "https://a.example/login", "attached": true },
+        ]});
+        assert_eq!(pick_page(&targets).as_deref(), Some("t2"));
+        let none_attached = json!({ "targetInfos": [{ "targetId": "t1", "type": "page", "url": "https://a.example/", "attached": false }] });
+        assert_eq!(pick_page(&none_attached).as_deref(), Some("t1"));
+        assert_eq!(pick_page(&json!({ "targetInfos": [] })), None);
+    }
+
+    #[test]
+    fn only_the_hands_pictures_are_served_as_hands() {
+        assert_eq!(walk_of("a.example"), "hands:a.example");
+        assert!(frame("w-123").is_none(), "a walk's id isn't one of these");
+    }
+}

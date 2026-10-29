@@ -479,6 +479,65 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
     }
 }
 
+/// Moves the header values seen once with no source out of the graph, for the session jar to keep. Such a value is
+/// one the page carried in from its own state (a bearer token, an API key it stored), the same kind of thing as a
+/// cookie: the jar is where the session lives, and the graph, which rides to disk and may be listed for others,
+/// names the header and holds no value of it. Replayed, it is sent as before, from the jar (`Class::Minted`). The
+/// graph stays provisional: what the value is, a second sighting still settles. A header name that carries two
+/// different such values in one graph keeps them where they are, since one jar entry can hold only one.
+pub fn session_headers(graph: &mut Graph) -> Vec<(String, String)> {
+    let mut seen: HashMap<String, Option<String>> = HashMap::new();
+    for f in graph.steps.iter().flat_map(|s| &s.fields) {
+        if let (Loc::Header(name), Class::Unconfirmed { value }) = (&f.loc, &f.class) {
+            let e = seen.entry(name.to_ascii_lowercase()).or_insert_with(|| Some(value.clone()));
+            if e.as_deref() != Some(value.as_str()) {
+                *e = None;
+            }
+        }
+    }
+    let moved: Vec<(String, String)> = seen.into_iter().filter_map(|(k, v)| Some((k, v?))).collect();
+    for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+        if let (Loc::Header(name), Class::Unconfirmed { .. }) = (&f.loc, &f.class) {
+            let name = name.to_ascii_lowercase();
+            if moved.iter().any(|(k, _)| *k == name) {
+                f.class = Class::Minted { name };
+            }
+        }
+    }
+    moved
+}
+
+#[cfg(test)]
+mod session_header_tests {
+    use super::*;
+
+    /// A credential header seen once with no source is the session's: after the graph gives it up for the jar, the
+    /// graph names the header and holds no value of it, and is still provisional.
+    #[test]
+    fn a_header_seen_once_is_never_kept_in_the_graph() {
+        let ex = Exchange {
+            method: "GET".into(),
+            url: "https://api.shop.example/v1/me".parse().unwrap(),
+            request_headers: vec![("authorization".into(), "Bearer tok_dummy_123456".into())],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"id":1,"name":"x"}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let mut g = build(&[Trace { exchanges: vec![ex], inputs: vec![] }], |_| true).unwrap();
+        assert!(g.provisional);
+        let moved = session_headers(&mut g);
+        assert_eq!(moved, vec![("authorization".to_string(), "Bearer tok_dummy_123456".to_string())]);
+        let text = serde_json::to_string(&g).unwrap();
+        assert!(!text.contains("tok_dummy_123456"), "{text}");
+        assert!(g.steps[0].fields.iter().any(|f| f.loc == Loc::Header("authorization".into()) && f.class == Class::Minted { name: "authorization".into() }));
+        assert!(g.provisional, "what the value is, a second sighting still settles");
+    }
+}
+
 /// Pairs each exchange in `a` with the same request in `b`: same method, host and
 /// number of path segments, most segments equal, at least one. Each `b` exchange
 /// pairs at most once, so requests that arrive in a different order still pair.

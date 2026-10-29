@@ -30,13 +30,11 @@ fn main() -> ExitCode {
         eprintln!("set UNBROWSE_AGENT_TOKEN: make an agent key in the Unbrowse app (Wallet, New agent key)");
         return ExitCode::from(2);
     };
-    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
-    let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(&token).send();
-    let post = |path: &str, body: Value| http.post(format!("{base}{path}")).bearer_auth(&token).json(&body).send();
-
-    let res = match args.first().map(String::as_str) {
-        Some("whoami") => get("/v1/whoami"),
-        Some("logins") => get("/v1/logins"),
+    // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
+    // reaches no one, so the token never leaves for it.
+    let req = match args.first().map(String::as_str) {
+        Some("whoami") => Req::Get("/v1/whoami".into(), None),
+        Some("logins") => Req::Get("/v1/logins".into(), None),
         Some("browse") if args.len() >= 2 => {
             let (mut steps, mut site, mut goal) = (Vec::new(), String::new(), String::new());
             let mut rest = args[1..].iter();
@@ -47,24 +45,31 @@ fn main() -> ExitCode {
                     _ => steps.push(a.clone()),
                 }
             }
-            post("/v1/browse", json!({ "do": steps, "site": site, "goal": goal }))
+            Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal }))
         }
-        Some("search") => {
-            let q = args[1..].join(" ");
-            http.get(format!("{base}/v1/routes")).query(&[("q", q)]).bearer_auth(&token).send()
-        }
+        Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
         Some("do") if args.len() >= 2 => {
             let (goal, url, inputs, pays_usd) = parts(&args[1..]);
-            post("/v1/do", json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "pays_usd": pays_usd }))
+            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "pays_usd": pays_usd }))
         }
         Some("call") if args.len() >= 2 => {
             let (_, _, inputs, pays_usd) = parts(&args[2..]);
-            post(&format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "pays_usd": pays_usd }))
+            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "pays_usd": pays_usd }))
         }
         _ => {
             eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--pays-usd N] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--pays-usd N] | unb logins | unb whoami");
             return ExitCode::from(2);
         }
+    };
+    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
+    if let Err(e) = proven(&http, &base, &token) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let res = match req {
+        Req::Get(path, None) => http.get(format!("{base}{path}")).bearer_auth(&token).send(),
+        Req::Get(path, Some(q)) => http.get(format!("{base}{path}")).query(&[("q", q)]).bearer_auth(&token).send(),
+        Req::Post(path, body) => http.post(format!("{base}{path}")).bearer_auth(&token).json(&body).send(),
     };
     match res.and_then(|r| r.json::<Value>()) {
         Ok(v) => {
@@ -75,6 +80,35 @@ fn main() -> ExitCode {
             eprintln!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// One request to the node: a GET (with a search query, for `search`) or a POST with its body.
+enum Req {
+    Get(String, Option<String>),
+    Post(String, Value),
+}
+
+/// Asks what listens at `base` to answer a fresh challenge with `token` (`unbrowse_core::node_proof`) before the token
+/// is sent there: only the node the token is for can, so a process that took the node's port while it was away never
+/// sees the token.
+fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(), String> {
+    let port = url::Url::parse(base).ok().and_then(|u| u.port_or_known_default()).ok_or_else(|| format!("UNBROWSE_NODE ({base}) isn't an address"))?;
+    let mut challenge = [0u8; 32];
+    getrandom::fill(&mut challenge).map_err(|e| e.to_string())?;
+    let answer: Value = http
+        .get(format!("{base}/v1/node/proof"))
+        .query(&[("challenge", hex::encode(challenge))])
+        .send()
+        .and_then(|r| r.json())
+        .map_err(|e| format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"))?;
+    if let Some(e) = answer.get("error").and_then(Value::as_str) {
+        return Err(format!("the node at {base} couldn't prove who it is: {e}"));
+    }
+    let want = hex::encode(unbrowse_core::node_proof(token, port, &challenge));
+    match answer.get("agents").and_then(Value::as_array) {
+        Some(proofs) if proofs.iter().any(|p| p.as_str() == Some(want.as_str())) => Ok(()),
+        _ => Err(format!("what answers at {base} isn't the node this agent's token is for (or the key is revoked); the token wasn't sent")),
     }
 }
 
@@ -115,8 +149,21 @@ fn connect(base: &str, index: u32) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let token = root.agent(index).api_token();
+    // A key's token takes the salt the node drew for it, kept beside the key in the node's agents.json: the live key
+    // under this index, if there is one.
+    let home = std::env::var_os("UNBROWSE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".unbrowse"));
+    let agents: Vec<Value> = std::fs::read_to_string(home.join("agents.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let salt = agents
+        .iter()
+        .rev()
+        .find(|a| a["index"].as_u64() == Some(index as u64) && a["revoked"] != true)
+        .and_then(|a| a["salt"].as_str().map(String::from));
+    let token = root.agent(index).api_token_with(salt.as_deref());
     let http = reqwest::blocking::Client::new();
+    if let Err(e) = proven(&http, base, &token) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
         Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("name").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
