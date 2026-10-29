@@ -284,9 +284,10 @@ jobs:
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION is on npm already"
             elif ! npm publish "$1" --access public; then
-              echo "::error::npm refused $name: on npmjs.com, give $name a trusted publisher (GitHub Actions, $GITHUB_REPOSITORY, workflow release.yml), then rerun this job"
+              echo "::error::npm refused $name (its error is above). If it says the package has no trusted publisher: on npmjs.com, give $name one (GitHub Actions, $GITHUB_REPOSITORY, workflow release.yml), then rerun this job"
               return 1
             fi
           }
-          for p in dist/unbrowse-*-"$VERSION".tgz; do publish "$p"; done
-          publish "dist/unbrowse-$VERSION.tgz"
+          # A path npm is given must start with ./: npm 11 reads `dist/x.tgz` as the GitHub repository `dist`.
+          for p in ./dist/unbrowse-*-"$VERSION".tgz; do publish "$p"; done
+          publish "./dist/unbrowse-$VERSION.tgz"
