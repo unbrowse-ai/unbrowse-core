@@ -177,6 +177,12 @@ contract LeanSettlementTest is Test {
         s.claim(x.v, x.sig, x.lines[i], Merkle.proof(x.leaves, i));
     }
 
+    /// @notice An earner's share vests (§33) before it can be withdrawn, so a claim lands in the vesting ledger, not
+    ///         the wallet. What a claim credits an earner is `vestingOf + vestedOf`, whether or not 14 epochs passed.
+    function earned(address a) internal view returns (uint256) {
+        return s.vestingOf(a) + s.vestedOf(a);
+    }
+
     function _expectClaimRevert(Signed memory x, uint256 i, bytes4 err) internal {
         bytes32[] memory proof = Merkle.proof(x.leaves, i);
         vm.expectRevert(err);
@@ -442,11 +448,11 @@ contract LeanSettlementTest is Test {
         emit LeanSettlement.Claimed(payer, agent, ENTRY_A, 10 ether, 0);
         _claim(x, 0);
 
-        assertEq(usdc.balanceOf(contributor), 5.5 ether); // 55%
+        assertEq(earned(contributor), 5.5 ether); // 55%
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), 3 ether); // 30%
         assertEq(usdc.balanceOf(platform), 0.5 ether); // 5%
-        assertEq(usdc.balanceOf(holder1), 0.25 ether); // 5% split between two holders
-        assertEq(usdc.balanceOf(holder2), 0.25 ether);
+        assertEq(earned(holder1), 0.25 ether); // 5% split between two holders
+        assertEq(earned(holder2), 0.25 ether);
         assertEq(usdc.balanceOf(BURN), 0.5 ether); // 5% burned
         assertEq(usdc.balanceOf(relayer), 0);
         (uint256 bal,,) = s.account(payer);
@@ -454,10 +460,45 @@ contract LeanSettlementTest is Test {
         assertEq(s.claimedOf(payer, agent, e0), 10 ether);
     }
 
+    function test_claim_earningsVestThenWithdraw() public {
+        Signed memory x = _signed();
+        _claim(x, 0);
+
+        // The contributor's and holders' shares are vesting, not yet in their wallets (§33).
+        assertEq(s.vestingOf(contributor), 5.5 ether);
+        assertEq(s.vestedOf(contributor), 0);
+        assertEq(usdc.balanceOf(contributor), 0);
+        // Nothing has matured, so a withdrawal reverts.
+        vm.prank(contributor);
+        vm.expectRevert(LeanSettlement.NothingVested.selector);
+        s.withdrawVested();
+
+        // One epoch short of VEST_EPOCHS: still nothing.
+        _warpEpochs(s.VEST_EPOCHS() - 1);
+        assertEq(s.vestedOf(contributor), 0);
+        assertEq(s.vestingOf(contributor), 5.5 ether);
+
+        // The epoch it vests on, it is withdrawable and leaves the ledger.
+        _warpEpochs(1);
+        assertEq(s.vestedOf(contributor), 5.5 ether);
+        assertEq(s.vestingOf(contributor), 0);
+        vm.prank(contributor);
+        uint256 paid = s.withdrawVested();
+        assertEq(paid, 5.5 ether);
+        assertEq(usdc.balanceOf(contributor), 5.5 ether);
+        assertEq(s.vestedOf(contributor), 0);
+        assertEq(earned(contributor), 0);
+
+        // A holder vests on the same schedule.
+        vm.prank(holder1);
+        assertEq(s.withdrawVested(), 0.25 ether);
+        assertEq(usdc.balanceOf(holder1), 0.25 ether);
+    }
+
     function test_claim_noHolders_theirShareBurns() public {
         Signed memory x = _signed();
         _claim(x, 2);
-        assertEq(usdc.balanceOf(contributor2), 7 ether * 55 / 100); // 55%, never the holders' share
+        assertEq(earned(contributor2), 7 ether * 55 / 100); // 55%, never the holders' share
         assertEq(s.escrow(keccak256(bytes(DOMAIN_B))), 7 ether * 30 / 100); // 30%
         assertEq(usdc.balanceOf(platform), 7 ether * 5 / 100); // 5%
         // No holder served, so the holders' 5% joins the 5% burn: 10% burned.
@@ -470,9 +511,9 @@ contract LeanSettlementTest is Test {
         s.releaseHold(ENTRY_A);
         Signed memory x = _signed();
         _claim(x, 0);
-        assertEq(usdc.balanceOf(holder1), 0.5 ether);
-        assertEq(usdc.balanceOf(holder2), 0);
-        assertEq(usdc.balanceOf(contributor), 5.5 ether);
+        assertEq(earned(holder1), 0.5 ether);
+        assertEq(earned(holder2), 0);
+        assertEq(earned(contributor), 5.5 ether);
     }
 
     function test_claim_listedNonHoldersAndDuplicatesIgnored() public {
@@ -486,9 +527,9 @@ contract LeanSettlementTest is Test {
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, 10 ether, Merkle.root(leaves));
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
-        assertEq(usdc.balanceOf(holder1), 0.25 ether);
-        assertEq(usdc.balanceOf(holder2), 0.25 ether);
-        assertEq(usdc.balanceOf(holder3), 0);
+        assertEq(earned(holder1), 0.25 ether);
+        assertEq(earned(holder2), 0.25 ether);
+        assertEq(earned(holder3), 0);
     }
 
     function test_claim_roundingDustToBurn() public {
@@ -505,10 +546,10 @@ contract LeanSettlementTest is Test {
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), 300);
         assertEq(usdc.balanceOf(platform), 50);
-        assertEq(usdc.balanceOf(holder1), 16);
-        assertEq(usdc.balanceOf(holder2), 16);
-        assertEq(usdc.balanceOf(holder3), 16);
-        assertEq(usdc.balanceOf(contributor), 550); // exactly 55%, never the dust
+        assertEq(earned(holder1), 16);
+        assertEq(earned(holder2), 16);
+        assertEq(earned(holder3), 16);
+        assertEq(earned(contributor), 550); // exactly 55%, never the dust
         assertEq(usdc.balanceOf(BURN), 53); // 5% plus the holders' and rounding remainder
         // Conservation: everything taken from the deposit is accounted for.
         (uint256 bal,,) = s.account(payer);
@@ -637,7 +678,7 @@ contract LeanSettlementTest is Test {
         vm.prank(contributor);
         s.delistEntry(ENTRY_A);
         _claim(x, 0);
-        assertEq(usdc.balanceOf(contributor), 5.5 ether);
+        assertEq(earned(contributor), 5.5 ether);
     }
 
     function test_claim_window() public {
@@ -674,9 +715,9 @@ contract LeanSettlementTest is Test {
         vm.prank(relayer);
         s.claimBatch(vs, sigs, ls, proofs);
 
-        assertEq(usdc.balanceOf(contributor), 5.5 ether);
-        assertEq(usdc.balanceOf(contributor2), 3.85 ether);
-        assertEq(usdc.balanceOf(holder1), 0.25 ether);
+        assertEq(earned(contributor), 5.5 ether);
+        assertEq(earned(contributor2), 3.85 ether);
+        assertEq(earned(holder1), 0.25 ether);
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), 3 ether);
         assertEq(s.escrow(keccak256(bytes(DOMAIN_B))), 2.1 ether);
         assertEq(s.claimedOf(payer, agent, e0), 17 ether);
@@ -698,7 +739,7 @@ contract LeanSettlementTest is Test {
         }
         vm.expectRevert(LeanSettlement.LineFailed.selector);
         s.claimBatch(vs, sigs, ls, proofs);
-        assertEq(usdc.balanceOf(contributor), 0);
+        assertEq(earned(contributor), 0);
     }
 
     function test_claimBatch_differentVouchersEachChecked() public {
@@ -965,7 +1006,7 @@ contract LeanSettlementTest is Test {
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), 10 ether, Merkle.root(leaves));
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
-        assertEq(usdc.balanceOf(contributor2), 5.5 ether);
+        assertEq(earned(contributor2), 5.5 ether);
     }
 
     function test_constructorViews() public view {

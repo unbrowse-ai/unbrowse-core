@@ -394,6 +394,9 @@ pub struct WalletView {
     pub p_list: f64,
     pub p_hold: f64,
     pub earned: Earned,
+    /// Earnings still vesting (locked until §33's vesting window passes) and those vested and withdrawable now, in USDC.
+    pub vesting: f64,
+    pub vested: f64,
     /// The node's detail fee, for every route it lists, and how it moves.
     pub fee: f64,
     pub pricing: store::Pricing,
@@ -421,6 +424,8 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let unp = s.unpledging(me).call().await.map_err(|e| e.to_string())?;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let vesting = s.vestingOf(me).call().await.map_err(|e| e.to_string())?;
+    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
     let block = p.get_block_number().await.map_err(|e| e.to_string())?;
     Ok(WalletView {
         address: format!("{me:#x}"),
@@ -444,6 +449,8 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         p_list: P_LIST as f64,
         p_hold: P_HOLD as f64,
         earned: earned(&p, &d, me).await.unwrap_or_default(),
+        vesting: to_f(vesting),
+        vested: to_f(vested),
         fee: to_f(s.feeOf(me).call().await.map_err(|e| e.to_string())?),
         pricing: store::load_pricing(),
     })
@@ -933,7 +940,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         ms: None,
         unb: Some(total),
         tx: Some(tx.clone()),
-        note: Some("Split on chain: 60% contributor, 30% the site's escrow, 10% holders".into()),
+        note: Some("Split on chain (USDC): 55% contributor, 30% the site escrow, 5% platform, 5% serving holders, 5% burned".into()),
     });
     Ok(Some(tx))
 }
@@ -1052,10 +1059,37 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
             ms: None,
             unb: Some(total),
             tx: Some(tx.clone()),
-            note: Some("Paid from the callers' deposits: 60% contributor, 30% the site's escrow, 10% holders".into()),
+            note: Some("Paid from the callers' deposits in USDC: 55% contributor, 30% the site escrow, 5% platform, 5% serving holders, 5% burned".into()),
         });
     }
     Ok(tx)
+}
+
+/// Withdraws every earning that has vested (§33: earnings vest before they can be drawn), paying it out in USDC.
+/// Earnings still vesting stay in the contract, where a fraud proof can still claw them back.
+pub async fn withdraw_vested(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
+    if vested.is_zero() {
+        return Ok(None);
+    }
+    let tx = send!(s.withdrawVested(), "withdrawing vested earnings");
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: "Settlement".into(),
+        what: "Withdrew vested earnings".into(),
+        kind: "claim".into(),
+        result: "done".into(),
+        ms: None,
+        unb: Some(to_f(vested)),
+        tx: Some(tx.clone()),
+        note: Some("Paid in USDC from earnings that cleared the §33 vesting window".into()),
+    });
+    Ok(Some(tx))
 }
 
 /// What a payer can still be drawn on for: its deposit less any withdrawal it has asked for.
@@ -1304,9 +1338,13 @@ mod tests {
 
         let w = wallet(&chain, &keys).await.unwrap();
         println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
-        // Two passed lines of 0.5: 1.0 left the deposit; 0.6 back as contributor, 0.1 as the holder, 0.3 in escrow.
+        // Two passed lines of 0.5: 1.0 left the deposit. The node is this route's contributor and holder, so it earns
+        // 0.55 + 0.05 = 0.6 USDC — but earnings vest (§33), so they sit in the contract, not the wallet. 0.3 went to the
+        // site escrow, 0.05 to the platform, 0.05 burned. The pledge is UNB, so the USDC balance is just faucet − deposit.
         assert!((w.deposit - 19_999.0).abs() < 1e-9);
-        assert!((w.held - (50_000.0 - 20_000.0 - 2_000.0 + 0.7)).abs() < 1e-9, "held {}", w.held);
+        assert!((w.held - (50_000.0 - 20_000.0)).abs() < 1e-9, "held {} (earnings vest; pledge is UNB)", w.held);
+        assert!((w.vesting - 0.6).abs() < 1e-9, "contributor + holder shares vesting: {}", w.vesting);
+        assert_eq!(w.vested, 0.0, "nothing vested yet");
         assert_eq!(w.earned.lines, 2);
         assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
 
@@ -1337,9 +1375,24 @@ mod tests {
         assert!(claim_owed(&chain, &server).await.unwrap().is_none(), "a line is kept once and claimed once");
 
         let s_after = wallet(&chain, &server).await.unwrap();
-        // 0.25 from the payer: 60% to the contributor and 10% to the holder, both the serving node; 30% to escrow.
-        assert!((s_after.held - (s_held + 0.175)).abs() < 1e-9, "server held {} then {}", s_held, s_after.held);
+        // 0.25 from the payer: 55% contributor + 5% holder = 0.15 USDC, both the serving node, vest (§33) rather than
+        // land in the wallet; 30% escrow, 5% platform, 5% burned.
+        assert!((s_after.held - s_held).abs() < 1e-9, "earnings vest, not in the wallet: {} then {}", s_held, s_after.held);
+        assert!((s_after.vesting - 0.15).abs() < 1e-9, "server's contributor + holder shares vesting: {}", s_after.vesting);
         assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
+
+        // Vesting (§33): nothing to draw yet; after the vesting window the serving node withdraws its earnings in USDC.
+        assert!(withdraw_vested(&chain, &server).await.unwrap().is_none(), "nothing vested yet");
+        for _ in 0..14 {
+            advance_day(&chain).await.unwrap();
+        }
+        let before = wallet(&chain, &server).await.unwrap();
+        assert!((before.vested - 0.15).abs() < 1e-9, "all vested after the window: {}", before.vested);
+        assert_eq!(before.vesting, 0.0, "none left vesting");
+        withdraw_vested(&chain, &server).await.unwrap().expect("vested earnings to withdraw");
+        let drawn = wallet(&chain, &server).await.unwrap();
+        assert!((drawn.held - (s_held + 0.15)).abs() < 1e-9, "vested earnings paid out: {} then {}", s_held, drawn.held);
+        assert_eq!(drawn.vested, 0.0, "nothing left to withdraw");
         assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
         assert!(receipts(0, epoch)[line.index as usize].claimed, "and marks it claimed");
 

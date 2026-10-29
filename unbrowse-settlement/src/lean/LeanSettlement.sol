@@ -60,6 +60,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 revokedAt;
     }
 
+    /// @notice An earner's claim, vesting `VEST_EPOCHS` after `epoch`.
+    struct Vest {
+        uint64 epoch;
+        uint256 amount;
+    }
+
     struct Pledge {
         uint256 free;
         uint256 locked; // live listings and holdings, plus their unbonding
@@ -94,6 +100,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     // The detail-fee split (spec §47.2, 27 Oct 2026): 55 contributor / 30 website escrow / 5 platform / 5 the
     // holders that served / 5 bought-and-burned (the remainder). Pre-§41 the fee is UNB, so the burn share is UNB
     // sent out of circulation; under §41 (USDC fees) it becomes buy-and-burn.
+    /// @notice A claim vests this many epochs after it is made (§33, proofs §4 `vested`); only then is it
+    ///         withdrawable, and until then a fraud proof can claw it back.
+    uint64 public constant VEST_EPOCHS = 14;
+
     uint256 private constant CONTRIB_PCT = 55;
     uint256 private constant SITE_PCT = 30;
     uint256 private constant PLATFORM_PCT = 5;
@@ -129,6 +139,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @dev identity => id (entry or route) => unbonding. A contributor that also holds its own
     ///      route unbonds both under one id; they merge and release together.
     mapping(address => mapping(bytes32 => Unbond)) private _unbonds;
+    /// @notice An earner's claims waiting to vest: each (epoch made, amount). Withdrawn with `withdrawVested`.
+    mapping(address => Vest[]) private _vesting;
 
     mapping(bytes32 => Entry) private _entries;
     /// @notice Each node's detail fee in UNB: one price for every entry it contributes.
@@ -161,12 +173,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     );
     event DomainBound(bytes32 indexed domainHash, string domain, address indexed owner);
     event EscrowClaimed(bytes32 indexed domainHash, address indexed owner, uint256 amount);
+    event Vesting(address indexed who, uint64 epoch, uint256 amount);
+    event VestedWithdrawn(address indexed who, uint256 amount);
 
     // ─────────────────────────────────────────────────────────────── errors
 
     error ZeroAmount();
     error InsufficientSpendable();
     error NothingPending();
+    error NothingVested();
     error TooEarly();
     error BadCap();
     error NotAuthorized();
@@ -571,7 +586,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
         uint256 paidHolders = _payHolders(line.entryId, line.holders, amount * HOLDERS_PCT / 100);
         uint256 toContributor = amount * CONTRIB_PCT / 100;
-        if (toContributor != 0) usdc.safeTransfer(contributor, toContributor);
+        if (toContributor != 0) _vest(contributor, toContributor);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves).
         uint256 burned = amount - site - platformCut - paidHolders - toContributor;
@@ -603,8 +618,53 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 each = pool / m;
         if (each == 0) return 0;
         for (uint256 j; j < m; ++j) {
-            usdc.safeTransfer(q[j], each);
+            _vest(q[j], each);
         }
         return each * m;
+    }
+
+    // ─────────────────────────────────────────────────────────────── vesting (§33)
+
+    function _vest(address who, uint256 amount) private {
+        _vesting[who].push(Vest(epoch(), amount));
+        emit Vesting(who, epoch(), amount);
+    }
+
+    /// @notice Withdraws every claim that has vested (`VEST_EPOCHS` epochs after it was made). Unvested claims stay,
+    ///         still clawable by a fraud proof.
+    function withdrawVested() external nonReentrant returns (uint256 paid) {
+        Vest[] storage vs = _vesting[msg.sender];
+        uint64 nowEpoch = epoch();
+        uint256 i;
+        while (i < vs.length) {
+            if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) {
+                paid += vs[i].amount;
+                vs[i] = vs[vs.length - 1];
+                vs.pop();
+            } else {
+                ++i;
+            }
+        }
+        if (paid == 0) revert NothingVested();
+        usdc.safeTransfer(msg.sender, paid);
+        emit VestedWithdrawn(msg.sender, paid);
+    }
+
+    /// @notice What `who` can withdraw now: claims that have vested.
+    function vestedOf(address who) external view returns (uint256 total) {
+        Vest[] storage vs = _vesting[who];
+        uint64 nowEpoch = epoch();
+        for (uint256 i; i < vs.length; ++i) {
+            if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) total += vs[i].amount;
+        }
+    }
+
+    /// @notice What `who` has still vesting: not yet withdrawable, and clawable by a fraud proof.
+    function vestingOf(address who) external view returns (uint256 total) {
+        Vest[] storage vs = _vesting[who];
+        uint64 nowEpoch = epoch();
+        for (uint256 i; i < vs.length; ++i) {
+            if (vs[i].epoch + VEST_EPOCHS > nowEpoch) total += vs[i].amount;
+        }
     }
 }
