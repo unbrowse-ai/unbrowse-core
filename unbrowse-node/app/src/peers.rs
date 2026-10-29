@@ -274,7 +274,6 @@ mod tests {
         let keys = a.keys.as_ref();
         chain::faucet(&a.chain, keys, 50_000.0).await.unwrap();
         chain::deposit(&a.chain, keys, 20_000.0).await.unwrap();
-        chain::pledge(&a.chain, keys, 2_000.0).await.unwrap();
         chain::set_fee(&a.chain, keys, 0.5, None).await.unwrap();
         chain::list_entry(&a.chain, keys, "route-flights", "www.example.com", "Search flights").await.unwrap();
 

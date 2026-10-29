@@ -225,7 +225,7 @@ pub struct Activity {
     pub who: String,
     pub site: String,
     pub what: String,
-    /// call, learn, list, deposit, withdraw, pledge, key, claim, approval, vault
+    /// call, learn, list, deposit, withdraw, bond, key, claim, approval, vault
     pub kind: String,
     /// passed, failed, waiting, declined, done
     pub result: String,
