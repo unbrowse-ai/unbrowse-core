@@ -21,12 +21,12 @@ from typing import List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
-NODE_COMMANDS = {"agent", "passkey", "vault", "wallet"}
+NODE_COMMANDS = {"agent", "passkey", "session", "terms", "vault", "wallet"}
 WINDOWS = sys.platform == "win32"
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
-       unbrowse agent new | unbrowse vault ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse skill [dir] | unbrowse where"""
+       unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse skill [dir] | unbrowse where"""
 
 
 def exe(program: str) -> str:

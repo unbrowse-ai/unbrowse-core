@@ -113,7 +113,7 @@ pub fn session(host: &str) -> Result<Kept, String> {
     let mine = for_host(&host, held?, store::now() as f64);
     if mine.is_empty() {
         return Err(format!(
-            "no cookies for {host} in {name}. Sign in to {host} there first; if you already are, {name} may lock its cookies to itself (app-bound encryption): export them to a file and import that (`unbrowse-node vault session {host} --from cookies.json`), or sign in through Unbrowse once instead"
+            "no cookies for {host} in {name}. Sign in to {host} there first; if you already are, {name} may lock its cookies to itself (app-bound encryption): export them to a file and import that (`unbrowse-node session import {host} --from cookies.json`), or sign in through Unbrowse once instead"
         ));
     }
     keep(&host, mine, &name)

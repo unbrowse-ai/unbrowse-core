@@ -76,10 +76,10 @@ unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step s
   never see what they hold:
   - passwords from a browser's or password manager's export: `unbrowse vault import export.csv` (a Bitwarden or
     CXF `.json` too);
-  - a site's signed-in session, one host at a time: `unbrowse vault session github.com` (from the owner's browser)
-    or `unbrowse vault session github.com --from cookies.txt` (from an exported cookie file). Calls and the node's
+  - a site's signed-in session, one host at a time: `unbrowse session import github.com` (from the owner's browser)
+    or `unbrowse session import github.com --from cookies.txt` (from an exported cookie file). Calls and the node's
     browser are then signed in to that host, with nothing for you to fill;
-  - passkeys a password manager exported (Bitwarden `.json`, CXF, KeePassXC `.passkey`), with passkeys turned on:
+  - passkeys a password manager exported (Bitwarden `.json`, CXF, KeePassXC `.passkey`):
     `unbrowse passkey import bitwarden.json`. iCloud Keychain, Google Password Manager, Windows Hello and security
     keys never let a passkey out; for those sites the owner enrols one for the node (`unbrowse passkey enrol <site>`).
 

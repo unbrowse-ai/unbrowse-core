@@ -38,17 +38,20 @@ cargo run --bin unbrowse-node
 The node listens on `127.0.0.1:7788` and keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves it). The first
 start creates the root key and asks the Keychain for access.
 
-From a shell, without the window:
+From a shell, without the window (the programs are `target/release/unbrowse-node` and `target/release/unb` after the
+build above; a release install has them on `PATH`):
 
 ```bash
-cargo run --bin unbrowse-node -- agent new my-agent      # an agent key; prints its setup once
-cargo run --bin unbrowse-node -- vault list              # logins, by reference
-cargo run --bin unbrowse-node -- vault import export.csv # a browser's or password manager's export
-cargo run --bin unbrowse-node -- passkey list            # website passkeys (off until `passkey on`)
-cargo run --bin unb -- connect                           # register agent 0 with Claude Code
+unbrowse-node agent new my-agent        # an agent key; prints its setup once
+unbrowse-node vault list                # logins, by reference
+unbrowse-node vault import export.csv   # a browser's or password manager's export
+unbrowse-node session import github.com # keep your browser's session for one site as the node's
+unbrowse-node passkey list              # website passkeys (on by default; `passkey off`)
+unb connect                             # register agent 0 with Claude Code
 ```
 
-Installed from npm or PyPI, the same commands are `unbrowse vault …`, `unbrowse passkey …` and `unbrowse agent …`.
+Installed from npm or PyPI, the same commands are `unbrowse vault …`, `unbrowse session …`, `unbrowse passkey …` and
+`unbrowse agent …`.
 
 ## Imports, from the window or a shell
 
@@ -60,11 +63,11 @@ name), never a password, a cookie value or a key. Delete the export once it's in
 unbrowse-node vault import export.csv                       # passwords: a browser's or password manager's CSV
 unbrowse-node vault import bitwarden.json                   # passwords and passkeys from a JSON export
 cat export.csv | unbrowse-node vault import -               # or from stdin
-unbrowse-node vault session github.com                      # cookies: your browser's session for one host
-unbrowse-node vault session github.com --from cookies.txt   # cookies: from a file you exported
-unbrowse-node vault sessions                                # the sessions the node holds, by host and cookie count
-unbrowse-node vault forget github.com                       # drop a host's session
-unbrowse-node passkey import bitwarden.json                 # passkeys alone (passkeys must be on)
+unbrowse-node session import github.com                     # cookies: your browser's session for one host
+unbrowse-node session import github.com --from cookies.txt  # cookies: from a file you exported
+unbrowse-node session list                                  # the sessions the node holds, by host and cookie count
+unbrowse-node session forget github.com                     # drop a host's session
+unbrowse-node passkey import bitwarden.json                 # passkeys alone (unless passkeys are off)
 ```
 
 - **Passwords.** A CSV from Chrome, Edge, Brave, Firefox, Safari, Apple Passwords, 1Password, Bitwarden, LastPass,
@@ -89,7 +92,8 @@ unbrowse-node passkey import bitwarden.json                 # passkeys alone (pa
   its cookies to a file and use `--from`.
 - **Passkeys.** Only where a passkey can leave its authenticator. Bitwarden's unencrypted JSON export, a FIDO
   Credential Exchange (CXF) file and KeePassXC's `.passkey` export carry the passkey's private key, and the node
-  imports those: sealed in the vault like an enrolled one, used the same way, its counter carried on. The browser's
+  imports those: sealed in the vault like one you enrolled (`manual` in `passkey list`), used the same way, its counter
+carried on. Not while passkeys are off, and never for a site you said `passkey never` to. The browser's
   authenticator signs with ECDSA P-256, which is what these managers make; a key on another curve is counted and left
   out. iCloud Keychain (Apple Passwords), Google Password Manager, Windows Hello and security keys never let a passkey
   out to a file: Apple and Google hand them only to another credential manager app on the same device (the Credential
@@ -124,25 +128,39 @@ MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the own
   system's keystore, or sealed in `vault.sealed.json` on a node whose root key is in a file. See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
-  `passkeys.json`; the list shows the site, the account and a short name only. It goes only to the browser's
+  `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's
   authenticator, never to an agent, a log, the network or a peer.
 - **Sessions.** The window and agents see how many cookies a site holds, never their values.
 - **Keys.** Everything that touches key material is in `crates/core`; the window gets public values only.
 
-## Website passkeys (off by default)
+## Website passkeys (on by default)
 
 A headless browser has no authenticator, so "verify it's you: use your passkey" stops an agent until a person acts.
-With passkeys on, the node keeps a site's passkey in its vault and answers that prompt itself (`app/src/passkey.rs`).
+The node keeps a site's passkey in its vault and answers that prompt itself (`app/src/passkey.rs`). This is on unless
+the owner turns it off, and the node says so the first time it starts.
 
-**The risk.** Whoever controls the node can sign in as the owner on every enrolled site: the owner, anyone with the
-machine, and every agent with a key, because agents drive the node's browser and the node answers the passkey prompt
-for them with no prompt to the owner. The passkey is the second factor, so it stands in for the password and the
-second step together. A Google (Gmail) account is the highest-value target: it resets most other accounts' passwords.
-Enrol only what an agent truly has to reach, on a machine only the owner controls.
+**The risk.** Any site the node signs in to may get a passkey registered on the owner's account, with no step from
+the owner. Whoever controls the node can then sign in as the owner there: the owner, anyone with the machine, and
+every agent with a key, because agents drive the node's browser and the node answers the passkey prompt for them
+with no prompt to the owner. The passkey is the second factor, so it stands in for the password and the second step
+together. A Google (Gmail) account is the highest-value target: it resets most other accounts' passwords. Run the
+node only on a machine the owner controls, and say `passkey never` to any site an agent shouldn't hold for good.
+
+**Opting out.** `unbrowse-node passkey off` (or `UNBROWSE_PASSKEYS=0`, which wins over the setting) stops all
+enrolment and sign-in; kept passkeys stay sealed until removed. `unbrowse-node passkey never <site>` does the same for
+one site and its subdomains (Settings `passkeys_never`), and takes the authenticator off its pages at once; `passkey
+allow <site>` undoes it. Neither deletes what a site already registered: see *Deleting one* below.
 
 **What it does.**
 
-- *Enrol (once per site, by the owner).* While the node's browser is signed in to the site, `passkey enrol <site>`
+- *Enrol after a sign-in (automatic).* When the node fills a vault login on a site (`fill <target>
+  vault:<site>:<account>`, or a one-time code), it attaches a virtual authenticator to the site's pages in its own
+  browser for ten minutes. A passkey the site offers to make in that time, from its "add a passkey?" prompt after
+  sign-in (an agent clicks it like any button) or made on its own, is made on that authenticator and kept, marked
+  `auto`, with one activity line ("Enrolled a passkey the site offered after signing in", the site and when). The node
+  never goes into a site's settings to make one; a site that doesn't offer one gets none. One sign-in keeps one
+  passkey.
+- *Enrol by hand (once per site, by the owner).* While the node's browser is signed in to the site, `passkey enrol <site>`
   attaches a virtual authenticator to the site's pages (Chrome's WebAuthn domain over DevTools: CTAP2, internal
   transport, resident keys, user verification) and waits. The site's own "add a passkey" flow, done by the owner or
   driven by an agent, makes the credential on it, and the node keeps it. A credential a site makes when no enrolment
@@ -163,9 +181,10 @@ Enrol only what an agent truly has to reach, on a machine only the owner control
 **Commands.** Enrolling and using need the node running; the rest (importing too) reads and writes the vault.
 
 ```bash
-unbrowse-node passkey on                                   # or UNBROWSE_PASSKEYS=1 (which also turns it off: =0)
+unbrowse-node passkey off                                  # or UNBROWSE_PASSKEYS=0; `passkey on` (=1) turns it back on
+unbrowse-node passkey never google.com                     # never on this site; `passkey allow google.com` undoes it
 unbrowse-node passkey enrol google.com [--wait 600]        # the node's browser for the site, signed in
-unbrowse-node passkey list                                 # id, site, account, last used: never the credential
+unbrowse-node passkey list                                 # id, site, account, auto|manual, last used: never the credential
 unbrowse-node passkey import bitwarden.json                # a password manager's export of passkeys
 unbrowse-node passkey remove <id>                          # then delete it on the site's account page too
 unbrowse-node passkey enrol google.com --cdp http://127.0.0.1:9333   # a browser the node doesn't run
@@ -173,11 +192,15 @@ unbrowse-node passkey use google.com --cdp http://127.0.0.1:9333     # load it t
 ```
 
 The window's commands are `POST /owner/passkeys`, `passkey_enrol` `{site, cdp?, minutes?}`, `passkey_use`
-`{site, cdp}` and `passkey_remove` `{id}`. Agents get no passkey command: they only browse, and the node signs in.
+`{site, cdp}`, `passkey_never` `{site, never?}` and `passkey_remove` `{id}`. Agents get no passkey command: they only browse, and the node signs in.
 
-**Enrolling Google, once, by hand.**
+**Deleting one.** `unbrowse-node passkey remove <id>` deletes it from the node. The site still lists it and accepts it
+from anyone holding a copy, so delete it on the site's account page too (security, passkeys; on Google,
+`https://myaccount.google.com/signinoptions/passkeys`). `passkey list` names the site and account of each.
 
-1. `unbrowse-node passkey on`.
+**Enrolling Google, once, by hand** (if Google didn't offer one after the node signed in).
+
+1. `unbrowse-node passkey on`, if it was turned off.
 2. Sign in to Google in the node's browser: have the agent open `https://myaccount.google.com` with
    `unbrowse_browse`, and finish any check in the node's window.
 3. `unbrowse-node passkey enrol google.com --wait 600`.
@@ -218,6 +241,15 @@ and its metadata names the node's peer ID and addresses; the block the identity 
 nodes sit. A new devnet forks Arc testnet, so it uses the real registry. A devnet that forks nothing
 (`UNBROWSE_DEVNET_FORK=none`, or offline) has no registry: there the identity is the wallet address and the folder of
 node ads in `~/.unbrowse-network` (`UNBROWSE_NETWORK_DIR` moves it) stands in. The design is spec §53 in the papers.
+
+## Usage telemetry
+
+On by default in a release build, off in a dev build (`UNBROWSE_TELEMETRY=1` turns it on there). At each start the
+node says on stderr whether it is on and how to turn it off. `unbrowse-node telemetry [on | off]` shows or sets the
+choice, kept in `~/.unbrowse/telemetry.json` with the random install id; `UNBROWSE_TELEMETRY=0` overrides the file;
+`UNBROWSE_TELEMETRY_URL` sends elsewhere. An event is which tool ran, how it ended, how long it took, the version, the
+OS and the install id: the full list, and what is never sent, is in the [README](../README.md#usage-telemetry). The
+code is `app/src/telemetry.rs`; the worker that takes the events is [`unbrowse-telemetry`](../unbrowse-telemetry).
 
 ## Tests
 

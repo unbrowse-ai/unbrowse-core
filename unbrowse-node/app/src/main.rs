@@ -15,6 +15,7 @@ mod rank;
 mod run;
 mod socket;
 mod store;
+mod telemetry;
 mod update;
 mod vault;
 
@@ -669,8 +670,44 @@ fn agent_new(args: &[String]) -> i32 {
     0
 }
 
-/// `unbrowse-node vault …`: the owner's logins and sessions from a shell, with no window: the same ones the window's
-/// Vault shows. Nothing here needs the node running. Revealing a password stays in the window: a shell's scrollback
+/// The version of the repository's TERMS.md and PRIVACY.md. Raising it asks every owner to accept again.
+pub const TERMS_VERSION: &str = "2026-10-29";
+
+/// Whether the owner accepted the current terms, the condition for joining the peer network.
+pub fn terms_accepted() -> bool {
+    store::load_settings().terms_accepted.as_deref() == Some(TERMS_VERSION)
+}
+
+/// `unbrowse-node terms [accept]`: where the terms are and whether they're accepted, or accepting them from a shell.
+fn terms_cli(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        None => {
+            println!("terms {TERMS_VERSION}: TERMS.md and PRIVACY.md in the repository");
+            println!("{}", if terms_accepted() { "accepted" } else { "not accepted: the node stays off the peer network until you run `unbrowse-node terms accept`" });
+            0
+        }
+        Some("accept") => {
+            let mut s = store::load_settings();
+            s.terms_accepted = Some(TERMS_VERSION.into());
+            match store::save_settings(&s) {
+                Ok(()) => {
+                    println!("accepted terms {TERMS_VERSION}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("saving the acceptance: {e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: unbrowse-node terms [accept]");
+            2
+        }
+    }
+}
+
+/// `unbrowse-node vault …`: the owner's logins from a shell, with no window: the same ones the window's Vault shows. Nothing here needs the node running. Revealing a password stays in the window: a shell's scrollback
 /// and history are no place for one. What a command prints is references and counts, never a secret.
 ///
 ///   unbrowse-node vault list
@@ -681,10 +718,8 @@ fn agent_new(args: &[String]) -> i32 {
 ///   unbrowse-node vault code <site> <account>           the one-time code key read from stdin (otpauth:// or secret)
 ///   unbrowse-node vault import <export | ->             a browser's or password manager's export: passwords from a
 ///                                                       CSV or JSON, and passkeys from a JSON that holds them
-///   unbrowse-node vault session <host>                  the host's cookies from your browser on this machine
-///   unbrowse-node vault session <host> --from <file|->  the host's cookies from a cookie file you exported
-///   unbrowse-node vault sessions                        the sessions the node holds, by host and cookie count
-///   unbrowse-node vault forget <host>                   drop a host's session
+///
+/// A site's cookies are `unbrowse-node session …`.
 fn vault_cli(args: &[String]) -> i32 {
     let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
     let done = match (a(0), args.len()) {
@@ -715,22 +750,8 @@ fn vault_cli(args: &[String]) -> i32 {
             }
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
-        ("session", 2) => import::session(a(1)).map(|k| say_session(&k)),
-        ("session", 4) if a(2) == "--from" => read_input(a(3)).and_then(|text| import::session_from(a(1), &text)).map(|k| {
-            say_session(&k);
-            if a(3) != "-" {
-                println!("the cookie file signs in as you: delete {} now", a(3));
-            }
-        }),
-        ("sessions", 1) => {
-            for s in sessions() {
-                println!("{}\t{} cookies", s.host, s.cookies);
-            }
-            Ok(())
-        }
-        ("forget", 2) => forget_session(a(1).to_string()).map(|_| println!("dropped the session for {}: the next call walks the site again", a(1))),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | session <host> [--from <cookie file | ->] | sessions | forget <host>");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -820,10 +841,53 @@ fn say_session(k: &import::Kept) {
     }
 }
 
-/// `unbrowse-node passkey …`: website passkeys in the vault (`passkey.rs`), off until the owner turns them on. Enrolling
-/// and using one need the running node, whose browser holds the authenticator; the rest reads the vault directly.
+/// The node's browser sessions from a shell: the same one-site import the window offers, for scripts and headless
+/// machines. Only the one host's cookies are kept, from the owner's browser (opened headless, so it decrypts them) or
+/// from a cookie file, as the session calls send and in the node's browser profile for the host (`import.rs`).
+///
+///   unbrowse-node session list                  the sites the node holds a session for, and how many cookies each
+///   unbrowse-node session import <host>         keep this browser's session for <host> as the node's
+///   unbrowse-node session import <host> --from <file | ->
+///                                               the same from a cookie file you exported (a cookie extension's JSON,
+///                                               cookies.txt, a Playwright storage state, a Cookie header)
+///   unbrowse-node session forget <host>         drop the node's session for <host>; the next call walks it again
+fn session_cli(args: &[String]) -> i32 {
+    let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
+    let done = match (a(0), args.len()) {
+        ("list", 1) => {
+            for s in sessions() {
+                println!("{}\t{} cookies", s.host, s.cookies);
+            }
+            Ok(())
+        }
+        ("import", 2) => import::session(a(1)).map(|k| say_session(&k)),
+        ("import", 4) if a(2) == "--from" => read_input(a(3)).and_then(|text| import::session_from(a(1), &text)).map(|k| {
+            say_session(&k);
+            if a(3) != "-" {
+                println!("the cookie file signs in as you: delete {} now", a(3));
+            }
+        }),
+        ("forget", 2) => forget_session(a(1).to_string()).map(|_| println!("dropped the node's session for {}", a(1))),
+        _ => {
+            eprintln!("usage: unbrowse-node session list | import <host> [--from <cookie file | ->] | forget <host>");
+            return 2;
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `unbrowse-node passkey …`: website passkeys in the vault (`passkey.rs`), on until the owner turns them off: a site
+/// the node signs in to may get one. Enrolling and using one need the running node, whose browser holds the
+/// authenticator; the rest reads the vault directly.
 ///
 ///   unbrowse-node passkey on | off
+///   unbrowse-node passkey never <site> | allow <site>                no passkey on that site, or again
 ///   unbrowse-node passkey list                                       no credential, key or counter is shown
 ///   unbrowse-node passkey import <export | ->                        passkeys a password manager exported
 ///   unbrowse-node passkey remove <id>
@@ -835,18 +899,29 @@ fn passkey_cli(args: &[String]) -> i32 {
     let done = match a(0) {
         "on" | "off" => passkey::set_enabled(a(0) == "on").map(|_| {
             if a(0) == "on" {
-                println!("passkeys are on: enrol one per site with `unbrowse-node passkey enrol <site>`. Whoever controls this node can sign in as you on every enrolled site");
+                println!("passkeys are on: a site this node signs in to with a vault login may get a passkey, which the node keeps and signs in with. Whoever controls this node can sign in as you on those sites. `passkey never <site>` keeps one site out");
             } else {
-                println!("passkeys are off: the node no longer enrols or signs in with them (kept ones stay sealed in the vault)");
+                println!("passkeys are off: the node no longer enrols or signs in with them (kept ones stay sealed in the vault; `passkey remove <id>` deletes one)");
+            }
+        }),
+        "never" | "allow" if args.len() == 2 => passkey::set_never(a(1), a(0) == "never").map(|site| {
+            if a(0) == "never" {
+                println!("{site}: the node never enrols a passkey there, nor signs in with one it holds (`passkey list` shows any to remove)");
+            } else {
+                println!("{site}: passkeys allowed again");
             }
         }),
         "list" if args.len() == 1 => {
             for p in passkey::list() {
                 let used = p.used.map(|u| format!("last used {u}")).unwrap_or_else(|| "never used".into());
-                println!("{}\t{}\t{}\t{used}", p.id, p.site, if p.account.is_empty() { "-" } else { &p.account });
+                println!("{}\t{}\t{}\t{}\t{used}", p.id, p.site, if p.account.is_empty() { "-" } else { &p.account }, p.how.name());
             }
             if !passkey::enabled() {
                 println!("({})", passkey::OFF);
+            }
+            let never = passkey::never();
+            if !never.is_empty() {
+                println!("(never on: {})", never.join(", "));
             }
             Ok(())
         }
@@ -887,7 +962,7 @@ fn passkey_cli(args: &[String]) -> i32 {
             None => Err("the node's own browser signs in by itself as it browses; `use` is for another browser: --cdp <address>".into()),
         },
         _ => {
-            eprintln!("usage: unbrowse-node passkey on | off | list | remove <id> | import <export | -> | enrol <site> [--cdp <address>] [--wait <seconds>] | use <site> --cdp <address>");
+            eprintln!("usage: unbrowse-node passkey on | off | never <site> | allow <site> | list | remove <id> | import <export | -> | enrol <site> [--cdp <address>] [--wait <seconds>] | use <site> --cdp <address>");
             return 2;
         }
     };
@@ -974,7 +1049,8 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "vault_rotate" => out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?),
         "vault_code" => out(vault::set_code(&node_vault(node)?, &arg::<String>(a, "site")?, &arg::<String>(a, "account")?, &arg::<String>(a, "key")?, "You")?),
         "vault_import" => out(vault::import(&node_vault(node)?, &arg::<String>(a, "csv")?, "You")?),
-        "passkeys" => out(serde_json::json!({ "on": passkey::enabled(), "passkeys": passkey::list() })),
+        "passkeys" => out(serde_json::json!({ "on": passkey::enabled(), "never": passkey::never(), "passkeys": passkey::list() })),
+        "passkey_never" => out(passkey::set_never(&arg::<String>(a, "site")?, arg::<Option<bool>>(a, "never")?.unwrap_or(true))?),
         "passkey_remove" => out(passkey::remove(&arg::<String>(a, "id")?, "You")?),
         "passkey_enrol" | "passkey_use" => {
             let (site, cdp, minutes) = (arg::<String>(a, "site")?, arg::<Option<String>>(a, "cdp")?, arg::<Option<u64>>(a, "minutes")?.unwrap_or(10));
@@ -1035,14 +1111,24 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("vault") {
         std::process::exit(vault_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("terms") {
+        std::process::exit(terms_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("passkey") {
         std::process::exit(passkey_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("session") {
+        std::process::exit(session_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("wallet") {
         std::process::exit(wallet_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("telemetry") {
+        std::process::exit(telemetry::cli(&args[2..]));
+    }
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
+    passkey::announce();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
@@ -1093,8 +1179,12 @@ fn main() {
             match n.chain.start().await {
                 Ok(_) => {
                     n.events.emit("chain", ());
-                    // Wait for identity, then advertise this node so others on the network can reach it.
-                    while !n.unlocked() {
+                    // Wait for identity and the owner's acceptance of the terms, then advertise this node so others
+                    // on the network can reach it.
+                    if !terms_accepted() {
+                        eprintln!("peers: waiting for the owner to accept the terms ({TERMS_VERSION}) before joining the network");
+                    }
+                    while !n.unlocked() || !terms_accepted() {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
                     if update::below_minimum() {
@@ -1132,6 +1222,7 @@ fn main() {
             }
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
+        telemetry::start(&node.info.version, DEV);
         if let Err(e) = api::serve(node, port, owner_token).await {
             eprintln!("agent API: {e}");
             std::process::exit(1);

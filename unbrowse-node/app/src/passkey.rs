@@ -1,20 +1,24 @@
-//! Website passkeys in the vault. Off unless the owner turns it on (`unbrowse-node passkey on`, Settings `passkeys`,
-//! or `UNBROWSE_PASSKEYS=1`, which wins either way).
+//! Website passkeys in the vault. On unless the owner turns it off (`unbrowse-node passkey off`, Settings `passkeys`,
+//! or `UNBROWSE_PASSKEYS=0`, which wins either way), and never on a site the owner names (`passkey never <site>`,
+//! Settings `passkeys_never`).
 //!
 //! A headless browser has no authenticator, so a site that asks for a passkey ("verify it's you") stops an agent
-//! until a person acts. The owner enrols a passkey once per site, while the node's browser is signed in there: the
-//! node attaches a virtual authenticator (Chrome's WebAuthn domain, over DevTools) to the site's pages, the site's own
-//! "add a passkey" flow makes the credential on it, and the node keeps the credential in the vault. From then on,
-//! whenever the node's browser is on that site, the node attaches the authenticator with the credential loaded, so
-//! the site's passkey prompt completes with no one there, and the signature counter goes back into the vault.
+//! until a person acts. When the node signs in to a site (it fills a vault login there), it attaches a virtual
+//! authenticator (Chrome's WebAuthn domain, over DevTools) to the site's pages for a while: a passkey the site offers
+//! to make then, on its own or through its "add a passkey" prompt, is made on that authenticator and kept in the
+//! vault. A site that never offers one gets nothing, and the node never goes looking for a site's settings page. The
+//! owner can also enrol one by hand (`passkey enrol <site>`). From then on, whenever the node's browser is on that
+//! site, the node attaches the authenticator with the credential loaded, so the site's passkey prompt completes with
+//! no one there, and the signature counter goes back into the vault.
 //!
 //! What is kept, and where: `passkeys.json` lists each passkey by site, account and a short name. The credential
 //! itself (its id, user handle, private key and counter) is sealed (`unbrowse_core::Sealer`, under a key derived from
 //! the root key in the Keychain) and never written in the clear, logged, shown, or sent to a peer: nothing here is
 //! announced or served, it is this node's alone, like its logins. Only the browser's pages get it, and Chrome checks
-//! the passkey's site against the page before it signs. A credential a site makes when no enrolment was asked for is
-//! not kept: enrolment is the owner's, one site at a time. Every sign-in with a stored passkey is a line in the
-//! activity log (the site and when, nothing more).
+//! the passkey's site against the page before it signs. A credential a site makes when no enrolment is waiting (no
+//! sign-in just now, no `passkey enrol`) is not kept. Every enrolment, automatic or by hand, and every sign-in with a
+//! stored passkey is a line in the activity log (the site and when, nothing more); the list says how each passkey
+//! was enrolled.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,7 +38,36 @@ use zeroize::Zeroize;
 use crate::store::{self, Activity};
 
 /// What an owner is told when passkeys are off.
-pub const OFF: &str = "passkeys are off: the owner turns them on with `unbrowse-node passkey on` (or UNBROWSE_PASSKEYS=1)";
+pub const OFF: &str = "passkeys are off: `unbrowse-node passkey on` turns them back on, unless UNBROWSE_PASSKEYS=0 is set, which wins";
+
+/// What the owner is told the first time the node starts with passkeys on.
+pub const NOTICE: &str = "passkeys are on: when this node signs in to a site with a vault login and the site offers to make a passkey, the \
+node accepts it and keeps it sealed in the vault, so whoever controls this node can sign in as you there. \
+Turn it off with `unbrowse-node passkey off` (or UNBROWSE_PASSKEYS=0), or for one site with `unbrowse-node passkey never <site>`; \
+`unbrowse-node passkey list` shows what it holds";
+
+/// How long after a sign-in a passkey the site offers is kept.
+const AFTER_SIGN_IN_MINUTES: u64 = 10;
+
+/// How a passkey came into the vault.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum How {
+    /// The site offered it after the node signed in there.
+    Auto,
+    /// The owner asked for it (`passkey enrol`). Passkeys kept before automatic enrolment read as this.
+    #[default]
+    Manual,
+}
+
+impl How {
+    pub fn name(self) -> &'static str {
+        match self {
+            How::Auto => "auto",
+            How::Manual => "manual",
+        }
+    }
+}
 
 /// One passkey, as `passkeys.json` keeps it: who and where in the clear, the credential sealed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +83,9 @@ pub struct Passkey {
     /// When the node last signed in with it.
     #[serde(default)]
     pub used: Option<u64>,
+    /// How it was enrolled.
+    #[serde(default)]
+    pub how: How,
     /// The credential, sealed, in base64. Never shown: [`View`] is what leaves the node's files.
     sealed: String,
 }
@@ -62,11 +98,12 @@ pub struct View {
     pub account: String,
     pub created: u64,
     pub used: Option<u64>,
+    pub how: How,
 }
 
 impl From<&Passkey> for View {
     fn from(p: &Passkey) -> View {
-        View { id: p.id.clone(), site: p.site.clone(), account: p.account.clone(), created: p.created, used: p.used }
+        View { id: p.id.clone(), site: p.site.clone(), account: p.account.clone(), created: p.created, used: p.used, how: p.how }
     }
 }
 
@@ -166,9 +203,29 @@ pub fn site_arg(given: &str) -> Result<String, String> {
     Ok(site)
 }
 
-/// Whether passkeys are on: `UNBROWSE_PASSKEYS` when it says, else the owner's setting.
+/// Whether passkeys are on: `UNBROWSE_PASSKEYS` when it says, else the owner's setting (on unless turned off).
 pub fn enabled() -> bool {
-    flag(std::env::var("UNBROWSE_PASSKEYS").ok().as_deref(), store::load_settings().passkeys)
+    enabled_in(&store::home())
+}
+
+/// The owner's settings kept in `dir`.
+fn settings_in(dir: &Path) -> store::Settings {
+    store::read_json(&dir.join("settings.json"))
+}
+
+fn enabled_in(dir: &Path) -> bool {
+    flag(std::env::var("UNBROWSE_PASSKEYS").ok().as_deref(), settings_in(dir).passkeys)
+}
+
+/// Whether the node may enrol or use a passkey on `site`: passkeys on, and the site not one the owner said never to.
+fn allowed_in(dir: &Path, site: &str) -> Result<(), String> {
+    if !enabled_in(dir) {
+        return Err(OFF.into());
+    }
+    if settings_in(dir).passkeys_never.iter().any(|s| fits(s, site)) {
+        return Err(format!("passkeys are off for {}: the owner said never (`unbrowse-node passkey allow {}` undoes it)", site_of(site), site_of(site)));
+    }
+    Ok(())
 }
 
 fn flag(env: Option<&str>, setting: bool) -> bool {
@@ -184,6 +241,39 @@ pub fn set_enabled(on: bool) -> Result<(), String> {
     let mut s = store::load_settings();
     s.passkeys = on;
     store::save_settings(&s)
+}
+
+/// Says never (or, `never` false, no longer never) to passkeys on one site: it is never enrolled on, and its kept
+/// passkeys are never used, until the owner allows it again. Says the site, as kept.
+pub fn set_never(site: &str, never: bool) -> Result<String, String> {
+    set_never_in(&store::home(), site, never)
+}
+
+fn set_never_in(dir: &Path, site: &str, never: bool) -> Result<String, String> {
+    let site = site_arg(site)?;
+    let mut s = settings_in(dir);
+    s.passkeys_never.retain(|n| site_of(n) != site);
+    if never {
+        s.passkeys_never.push(site.clone());
+        s.passkeys_never.sort();
+    }
+    store::write_json(&dir.join("settings.json"), &s)?;
+    Ok(site)
+}
+
+/// The sites the owner said never to.
+pub fn never() -> Vec<String> {
+    store::load_settings().passkeys_never
+}
+
+/// Tells the owner, once, that passkeys are on and how to turn them off: the first time the node starts with them on.
+pub fn announce() {
+    let seen = store::home().join("passkeys.notice");
+    if enabled() && !seen.exists() {
+        println!("{NOTICE}");
+        let _ = std::fs::create_dir_all(store::home());
+        let _ = std::fs::write(seen, format!("{}\n", store::now()));
+    }
 }
 
 /// The sealer for passkeys, from the root key.
@@ -226,10 +316,10 @@ fn open(sealer: &Sealer, p: &Passkey) -> Result<Secret, String> {
 }
 
 /// Keeps a credential in `dir`'s vault, sealed. The same credential again replaces its entry.
-fn keep(dir: &Path, sealer: &Sealer, s: &Secret) -> Result<Passkey, String> {
+fn keep(dir: &Path, sealer: &Sealer, s: &Secret, how: How) -> Result<Passkey, String> {
     let mut all = list_in(dir);
     let id = short_id(&s.credential_id);
-    let mut p = Passkey { id: id.clone(), site: s.rp_id.clone(), account: s.user_name.clone(), created: store::now(), used: None, sealed: String::new() };
+    let mut p = Passkey { id: id.clone(), site: s.rp_id.clone(), account: s.user_name.clone(), created: store::now(), used: None, how, sealed: String::new() };
     seal_into(sealer, &mut p, s)?;
     all.retain(|k| k.id != id);
     all.push(p.clone());
@@ -321,15 +411,16 @@ pub fn count_in(text: &str) -> usize {
     found.len() + skipped.iter().map(|(_, n)| n).sum::<usize>()
 }
 
-/// Imports the passkeys in an export into the vault, sealed like an enrolled one. Off unless passkeys are on.
+/// Imports the passkeys in an export into the vault, sealed like an enrolled one, as the owner's own (`How::Manual`).
+/// Not while passkeys are off, and never for a site the owner said never to.
 pub fn import(text: &str, keys: &dyn KeyStore, who: &str) -> Result<Imported, String> {
-    if !enabled() {
-        return Err(OFF.into());
-    }
     import_in(&store::home(), &sealer(keys)?, text, who)
 }
 
 fn import_in(dir: &Path, sealer: &Sealer, text: &str, who: &str) -> Result<Imported, String> {
+    if !enabled_in(dir) {
+        return Err(OFF.into());
+    }
     if serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}').trim()).is_ok_and(|v| encrypted(&v)) {
         return Err("this export is encrypted: export it again as plain JSON, import it, then delete the file".into());
     }
@@ -343,9 +434,17 @@ fn import_in(dir: &Path, sealer: &Sealer, text: &str, who: &str) -> Result<Impor
             done.known += 1;
             continue;
         }
-        let p = keep(dir, sealer, &s)?;
-        let account = if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) };
-        note(dir, who, &p.site, &format!("Imported a passkey{account}"), None);
+        if allowed_in(dir, &s.rp_id).is_err() {
+            let why = "a site you said never to passkeys on (`unbrowse-node passkey allow <site>` undoes it)";
+            match done.skipped.iter_mut().find(|(w, _)| w == why) {
+                Some((_, n)) => *n += 1,
+                None => done.skipped.push((why.into(), 1)),
+            }
+            continue;
+        }
+        let p = keep(dir, sealer, &s, How::Manual)?;
+        // The site and when, as every passkey line says: no account, no credential.
+        note(dir, who, &p.site, "Imported a passkey", None);
         done.added.push(View::from(&p));
     }
     Ok(done)
@@ -535,8 +634,9 @@ impl Browser {
 struct Guard {
     site: String,
     at: String,
-    /// Until when (ms) a new credential the site makes is kept: an enrolment the owner asked for.
-    armed: Mutex<Option<u64>>,
+    /// Until when (ms) a new credential the site makes is kept, and why: a sign-in just now, or an enrolment the
+    /// owner asked for.
+    armed: Mutex<Option<(u64, How)>>,
     alive: AtomicBool,
 }
 
@@ -596,7 +696,8 @@ fn watch(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, dir:
 /// Signs in with stored passkeys in the node's browser for `site`, if the vault holds any for it: called around every
 /// browse command. Quiet and cheap when passkeys are off, the site has none, or the browser is already watched.
 pub fn on_browse(site: &str, keys: &dyn KeyStore) {
-    if !enabled() || guard_of(site, "node").is_some() || !list_in(&store::home()).iter().any(|p| fits(&p.site, site)) {
+    let home = store::home();
+    if guard_of(site, "node").is_some() || !list_in(&home).iter().any(|p| fits(&p.site, site)) || allowed_in(&home, site).is_err() {
         return;
     }
     let Some(ws) = crate::browse::cdp_of(site) else { return };
@@ -604,6 +705,49 @@ pub fn on_browse(site: &str, keys: &dyn KeyStore) {
     if let Err(e) = watch(site, &Browser::Node, Some(ws), sealer, store::home()) {
         eprintln!("passkeys: {site}: {e}");
     }
+}
+
+/// The node has just signed in to `site` in its own browser (it filled a vault login there): for the next few
+/// minutes, a passkey the site offers to make is made on the node's authenticator and kept. Nothing happens when
+/// passkeys are off, the owner said never to the site, or the site offers none.
+pub fn signed_in(site: &str, keys: &dyn KeyStore) {
+    let home = store::home();
+    if allowed_in(&home, site).is_err() {
+        return;
+    }
+    if let Err(e) = after_sign_in(site, &Browser::Node, keys, home) {
+        eprintln!("passkeys: {site}: {e}");
+    }
+}
+
+/// Arms an automatic enrolment on `site` in `browser`, after a sign-in there.
+fn after_sign_in(site: &str, browser: &Browser, keys: &dyn KeyStore, dir: PathBuf) -> Result<Armed, String> {
+    let site = site_arg(site)?;
+    allowed_in(&dir, &site)?;
+    let g = start(&site, browser, sealer(keys)?, dir)?;
+    Ok(arm(&g, &site, AFTER_SIGN_IN_MINUTES, How::Auto))
+}
+
+/// Has `g` keep the next passkey its site makes, for `minutes`. A wait already longer stays; one the owner asked for
+/// stays the owner's.
+fn arm(g: &Guard, site: &str, minutes: u64, how: How) -> Armed {
+    let mut armed = g.armed.lock().unwrap();
+    let mut until = now_ms() + minutes.clamp(1, 30) * 60_000;
+    let mut how = how;
+    if let Some((was, was_how)) = *armed {
+        if was > now_ms() {
+            until = until.max(was);
+            if was_how == How::Manual {
+                how = How::Manual;
+            }
+        }
+    }
+    *armed = Some((until, how));
+    let how = match how {
+        How::Manual => format!("on {site}, open the account's security settings and add a passkey (\"Create a passkey\"); the node keeps the one it makes"),
+        How::Auto => format!("a passkey {site} offers to make in the next {minutes} minutes is kept"),
+    };
+    Armed { site: site.to_string(), until, how }
 }
 
 /// What an enrolment waits for.
@@ -623,19 +767,13 @@ pub fn enrol(site: &str, browser: &Browser, minutes: u64, keys: &dyn KeyStore) -
 }
 
 fn enrol_in(site: &str, browser: &Browser, minutes: u64, keys: &dyn KeyStore, dir: PathBuf) -> Result<Armed, String> {
-    if !enabled() {
-        return Err(OFF.into());
-    }
     let site = site_arg(site)?;
+    allowed_in(&dir, &site)?;
     let g = start(&site, browser, sealer(keys)?, dir.clone())?;
-    let until = now_ms() + minutes.clamp(1, 30) * 60_000;
-    *g.armed.lock().unwrap() = Some(until);
+    *g.armed.lock().unwrap() = None;
+    let armed = arm(&g, &site, minutes, How::Manual);
     note(&dir, "You", &site, "Waiting to enrol a passkey", None);
-    Ok(Armed {
-        site: site.clone(),
-        until,
-        how: format!("on {site}, open the account's security settings and add a passkey (\"Create a passkey\"); the node keeps the one it makes"),
-    })
+    Ok(armed)
 }
 
 /// Starts holding `site`'s stored passkeys in `browser`, for a browser the node doesn't run (`Browser::At`); the
@@ -645,10 +783,8 @@ pub fn use_in(site: &str, browser: &Browser, keys: &dyn KeyStore) -> Result<usiz
 }
 
 fn hold(site: &str, browser: &Browser, keys: &dyn KeyStore, dir: PathBuf) -> Result<usize, String> {
-    if !enabled() {
-        return Err(OFF.into());
-    }
     let site = site_arg(site)?;
+    allowed_in(&dir, &site)?;
     let held = list_in(&dir).iter().filter(|p| fits(&p.site, &site)).count();
     if held == 0 {
         return Err(format!("the vault holds no passkey for {site}: enrol one first"));
@@ -843,6 +979,16 @@ impl Watcher<'_> {
     /// a passkey the owner removed leaves the pages, and a kept one the pages lack (or hold at an older counter) is
     /// loaded. Fails only when the browser has gone.
     async fn reconcile(&mut self) -> Result<(), String> {
+        // Passkeys turned off, or the site said never to: the authenticators leave every page, and the watch ends.
+        if let Err(e) = allowed_in(self.dir, self.site()) {
+            for page in self.pages.values() {
+                let _ = self
+                    .cdp
+                    .send_command("WebAuthn.removeVirtualAuthenticator", Some(json!({ "authenticatorId": page.authenticator })), Some(&page.session))
+                    .await;
+            }
+            return Err(e);
+        }
         let targets = self.cdp.send_command("Target.getTargets", None, None).await?;
         let infos = targets["targetInfos"].as_array().cloned().unwrap_or_default();
         let live: HashSet<String> = infos.iter().filter_map(|t| t["targetId"].as_str().map(String::from)).collect();
@@ -945,19 +1091,26 @@ impl Watcher<'_> {
         Ok(())
     }
 
-    /// A credential the site just made on the authenticator: kept when an enrolment for this site is waiting, else
-    /// refused (it leaves the page on this pass, and the owner is told to delete it on the site).
+    /// A credential the site just made on the authenticator: kept when an enrolment for this site is waiting (a
+    /// sign-in just now, or the owner's), else refused (it leaves the page on this pass, and the owner is told to
+    /// delete it on the site).
     fn new_credential(&mut self, c: &Value, id: &str) {
-        let armed = self.guard.armed.lock().unwrap().is_some_and(|until| now_ms() < until);
+        let armed = self.guard.armed.lock().unwrap().filter(|(until, _)| now_ms() < *until).map(|(_, how)| how);
         let secret = Secret::from_cdp(c);
-        match secret {
-            Some(s) if armed && fits(&s.rp_id, self.site()) => match keep(self.dir, self.sealer, &s) {
+        match (secret, armed) {
+            (Some(s), Some(how)) if fits(&s.rp_id, self.site()) && allowed_in(self.dir, self.site()).is_ok() => match keep(self.dir, self.sealer, &s, how) {
                 Ok(p) => {
                     *self.guard.armed.lock().unwrap() = None;
                     self.known.insert(p.id.clone(), s.sign_count);
                     self.heard.insert(p.id.clone(), s.sign_count);
-                    let account = if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) };
-                    note(self.dir, "You", &p.site, &format!("Enrolled a passkey{account}"), None);
+                    match how {
+                        // The site and when, no account: the list says whose it is.
+                        How::Auto => note(self.dir, "Node", &p.site, "Enrolled a passkey the site offered after signing in", None),
+                        How::Manual => {
+                            let account = if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) };
+                            note(self.dir, "You", &p.site, &format!("Enrolled a passkey{account}"), None);
+                        }
+                    }
                 }
                 Err(e) => eprintln!("passkeys: {}: couldn't keep the new passkey: {e}", self.site()),
             },
@@ -1021,7 +1174,7 @@ mod tests {
         let sealer = sealer(&keys).unwrap();
         let c = credential();
         let s = Secret::from_cdp(&c).unwrap();
-        let p = keep(&dir, &sealer, &s).unwrap();
+        let p = keep(&dir, &sealer, &s, How::Manual).unwrap();
         assert_eq!((p.site.as_str(), p.account.as_str()), ("example.com", "me@example.com"));
 
         let disk = std::fs::read(file(&dir)).unwrap();
@@ -1058,14 +1211,35 @@ mod tests {
     }
 
     #[test]
-    fn passkeys_are_off_unless_turned_on() {
-        assert!(!store::Settings::default().passkeys);
-        assert!(!flag(None, false));
-        assert!(flag(Some("1"), false) && flag(Some("on"), false));
-        assert!(!flag(Some("0"), true), "the environment turns them off too");
+    fn passkeys_are_on_unless_turned_off() {
+        assert!(store::Settings::default().passkeys);
+        assert!(flag(None, true) && !flag(None, false));
+        assert!(!flag(Some("0"), true) && !flag(Some("off"), true), "the environment turns them off");
+        assert!(flag(Some("1"), false), "and on");
         assert!(flag(Some(""), true), "an empty variable leaves the setting");
         let old: store::Settings = serde_json::from_str(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"auto_buy":true,"auto_buy_level":1.0}"#).unwrap();
-        assert!(!old.passkeys, "settings written before passkeys read as off");
+        assert!(old.passkeys && old.passkeys_never.is_empty(), "settings written before passkeys read as on, with no site left out");
+        // A passkey kept before automatic enrolment reads as one the owner enrolled.
+        let p: Passkey = serde_json::from_str(r#"{"id":"abc","site":"example.com","account":"","created":1,"sealed":""}"#).unwrap();
+        assert_eq!(p.how, How::Manual);
+    }
+
+    /// The owner's "never" for a site holds for the site and its subdomains, and for no other site; "allow" undoes it.
+    #[test]
+    fn a_site_said_never_to_gets_no_passkey() {
+        let dir = temp("never");
+        assert!(allowed_in(&dir, "example.com").is_ok(), "on by default");
+        assert_eq!(set_never_in(&dir, "https://accounts.example.com/signin", true).unwrap(), "example.com");
+        assert!(allowed_in(&dir, "example.com").unwrap_err().contains("never"));
+        assert!(allowed_in(&dir, "login.example.com").is_err());
+        assert!(allowed_in(&dir, "example.org").is_ok(), "another site is untouched");
+        set_never_in(&dir, "example.com", true).unwrap();
+        assert_eq!(settings_in(&dir).passkeys_never, vec!["example.com".to_string()], "said once, kept once");
+        set_never_in(&dir, "example.com", false).unwrap();
+        assert!(allowed_in(&dir, "example.com").is_ok());
+        store::write_json(&dir.join("settings.json"), &store::Settings { passkeys: false, ..Default::default() }).unwrap();
+        assert_eq!(allowed_in(&dir, "example.org").unwrap_err(), OFF, "off is off everywhere");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A WebAuthn demo site, served on 127.0.0.1 for one test: a page that registers a passkey (sending its public key
@@ -1098,6 +1272,8 @@ const register = (n = 5) => tries(n, async (signal) => {
   await fetch('/register', { method: 'POST', body: JSON.stringify({ id: cred.id, key: b64(cred.response.getPublicKey()) }) });
   return cred.id;
 });
+// A sign-in with a password, then the offer a site makes after one ("add a passkey?"), taken.
+const login = async (n = 5) => { await fetch('/login', { method: 'POST', body: 'me@demo.example' }); return register(n); };
 const signin = (n = 5) => tries(n, async (signal) => {
   const challenge = crypto.getRandomValues(new Uint8Array(32));
   const a = await navigator.credentials.get({ signal, publicKey: { challenge, rpId: 'localhost', userVerification: 'required' } });
@@ -1137,7 +1313,9 @@ const signin = (n = 5) => tries(n, async (signal) => {
                 };
                 let Some((head, body)) = body else { continue };
                 let line = head.lines().next().unwrap_or_default().to_string();
-                let (kind, answer) = if line.starts_with("POST /register") {
+                let (kind, answer) = if line.starts_with("POST /login") {
+                    ("application/json", "{}".to_string())
+                } else if line.starts_with("POST /register") {
                     let v: Value = serde_json::from_str(&body).unwrap_or_default();
                     keys.lock().unwrap().insert(v["id"].as_str().unwrap_or_default().into(), v["key"].as_str().unwrap_or_default().into());
                     ("application/json", "{}".to_string())
@@ -1236,7 +1414,6 @@ const signin = (n = 5) => tries(n, async (signal) => {
     /// for is refused.
     #[test]
     fn a_passkey_enrolled_once_signs_in_from_the_vault() {
-        std::env::set_var("UNBROWSE_PASSKEYS", "1");
         let (dir, keys) = (temp("e2e-vault"), root());
         let page = format!("http://localhost:{}/", serve_demo());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -1351,10 +1528,16 @@ const signin = (n = 5) => tries(n, async (signal) => {
         assert_eq!((again.added.len(), again.known), (0, 1));
         assert_eq!(secrets_for(&dir, &sealer, "shop.example")[0].1.sign_count, 12, "the vault's counter is kept");
         let log = std::fs::read_to_string(dir.join("activity.jsonl")).unwrap();
-        assert!(log.contains("Imported a passkey for me@demo.example") && !log.contains("AQIDBAUG"));
+        assert!(log.contains("Imported a passkey") && !log.contains("AQIDBAUG") && !log.contains("me@demo.example"), "{log}");
+        assert_eq!(done.added[0].how, How::Manual, "an import is the owner's own");
         assert!(import_in(&dir, &sealer, "{\"items\":[]}", "You").unwrap_err().contains("never let one out"));
         let locked = text.replacen("\"encrypted\":false", "\"encrypted\":true", 1);
         assert!(import_in(&dir, &sealer, &locked, "You").unwrap_err().contains("encrypted"), "an encrypted export is refused, not misread");
+        // A site the owner said never to takes no passkey, imported or not.
+        set_never_in(&dir, "shop.example", true).unwrap();
+        let other = import_in(&dir, &sealer, &bitwarden("shop.example", "CQgHBgUE", P256_PKCS8), "You").unwrap();
+        assert!(other.added.is_empty() && other.skipped[0].0.contains("said never"), "{other:?}");
+        assert_eq!(list_in(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1363,7 +1546,6 @@ const signin = (n = 5) => tries(n, async (signal) => {
     /// vault alone. The site checks the signature against the key it registered.
     #[test]
     fn an_imported_passkey_signs_in_from_the_vault() {
-        std::env::set_var("UNBROWSE_PASSKEYS", "1");
         let (dir, keys) = (temp("import-e2e"), root());
         let port = serve_demo();
         let page = format!("http://localhost:{port}/");
@@ -1390,6 +1572,86 @@ const signin = (n = 5) => tries(n, async (signal) => {
         assert!(answer["count"].as_u64().unwrap() > 7, "the counter carries on from the export's: {answer}");
         drop(browser);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On by default: the node signs in to a site, the site offers a passkey after the sign-in, and the vault keeps it,
+    /// marked as enrolled automatically, with one audit line that holds no secret. The same passkey then signs in.
+    #[test]
+    fn a_sign_in_keeps_the_passkey_the_site_offers() {
+        let (dir, keys) = (temp("auto-vault"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("auto");
+        let browser = Browser::At(chrome.ws.clone());
+
+        // A site the node never signed in to: what it makes is nobody's, and nothing is kept.
+        assert!(run_on_page(&rt, &chrome.ws, &page, "login(1)").is_err(), "no sign-in, no authenticator");
+
+        let armed = after_sign_in("localhost", &browser, &keys, dir.clone()).expect("on by default, no setting written");
+        assert!(armed.until > now_ms());
+        let registered = run_on_page(&rt, &chrome.ws, &page, "login()").expect("the site's offer is taken");
+        wait_for("the vault keeping the passkey", || list_in(&dir).len() == 1);
+        let kept = View::from(&list_in(&dir)[0]);
+        assert_eq!((kept.site.as_str(), kept.account.as_str(), kept.how), ("localhost", "me@demo.example", How::Auto));
+        let disk = std::fs::read_to_string(file(&dir)).unwrap();
+        assert!(!disk.contains(&registered), "the credential id is sealed");
+        let log = std::fs::read_to_string(dir.join("activity.jsonl")).unwrap();
+        let line = log.lines().find(|l| l.contains("Enrolled a passkey the site offered after signing in")).expect("an audit line");
+        let line: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(line["site"], json!("localhost"));
+        assert!(line["at"].as_u64().is_some());
+        assert!(!log.contains(&registered) && !log.contains("me@demo.example"), "the log holds no credential and no account: {log}");
+
+        // And the kept passkey signs in.
+        let answer: Value = serde_json::from_str(&run_on_page(&rt, &chrome.ws, &page, "signin()").expect("the site signs in")).unwrap();
+        assert_eq!((answer["id"].clone(), answer["ok"].clone()), (json!(registered), json!(true)), "{answer}");
+
+        // Enrolled once: a second offer, with no new sign-in, is refused.
+        run_on_page(&rt, &chrome.ws, &page, "register()").expect("the site makes a passkey on the authenticator");
+        wait_for("the refusal", || std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default().contains("Refused a passkey"));
+        assert_eq!(list_in(&dir).len(), 1);
+        drop(chrome);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Off, globally or for the site, a sign-in enrols nothing: no authenticator is armed, and one already armed is
+    /// taken off the pages the moment the owner says off, before the site can make anything on it.
+    #[test]
+    fn a_sign_in_enrols_nothing_when_the_owner_said_off_or_never() {
+        let keys = root();
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chrome = Chrome::launch("opt-out");
+        let browser = Browser::At(chrome.ws.clone());
+        let off = || store::Settings { passkeys: false, ..Default::default() };
+
+        // Off for every site.
+        let dir = temp("off-vault");
+        store::write_json(&dir.join("settings.json"), &off()).unwrap();
+        assert_eq!(after_sign_in("localhost", &browser, &keys, dir.clone()).unwrap_err(), OFF);
+        assert!(enrol_in("localhost", &browser, 5, &keys, dir.clone()).is_err(), "nor by hand");
+        assert!(run_on_page(&rt, &chrome.ws, &page, "login(1)").is_err(), "nothing answered the site's offer");
+        assert!(list_in(&dir).is_empty());
+
+        // Never for this site.
+        let dir = temp("never-vault");
+        set_never_in(&dir, "localhost", true).unwrap();
+        assert!(after_sign_in("localhost", &browser, &keys, dir.clone()).unwrap_err().contains("never"));
+        assert!(enrol_in("localhost", &browser, 5, &keys, dir.clone()).unwrap_err().contains("never"), "nor by hand");
+        assert!(run_on_page(&rt, &chrome.ws, &page, "login(1)").is_err());
+        assert!(list_in(&dir).is_empty());
+
+        // Armed by a sign-in, then the owner says never: the authenticator leaves before the site makes one.
+        let dir = temp("late-vault");
+        let g = {
+            after_sign_in("localhost", &browser, &keys, dir.clone()).unwrap();
+            guard_of("localhost", &chrome.ws).unwrap()
+        };
+        set_never_in(&dir, "localhost", true).unwrap();
+        wait_for("the watch ending", || !g.alive.load(Ordering::SeqCst));
+        assert!(run_on_page(&rt, &chrome.ws, &page, "login(1)").is_err());
+        assert!(list_in(&dir).is_empty());
+        drop(chrome);
     }
 
     /// The credential crosses DevTools in the clear, so only a browser on this machine is ever given one.

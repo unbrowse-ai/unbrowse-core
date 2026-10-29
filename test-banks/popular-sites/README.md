@@ -1,0 +1,224 @@
+# Popular-site route and auth test bank
+
+This independent fixture bank contains **400 web-facing domains** selected from
+the [Tranco GQ3LK standard daily list](https://tranco-list.eu/list/GQ3LK/full)
+dated **2026-10-27**. Tranco combines several domain rankings over a rolling
+period; its [methodology](https://tranco-list.eu/methodology) explains the
+sources and limits. The full ranked CSV is available at the permanent
+[download URL](https://tranco-list.eu/download/GQ3LK/1000000). `sites.json`
+records its SHA-256 and the rank for each selected domain. Category and market
+labels are editorial sampling labels, not fields supplied by Tranco. A market
+label denotes a localized host or a service mainly aimed at that market; it
+does not infer the visitor's location or the site's legal domicile.
+
+## Files
+
+- `sites.json`: ranked inventory, HTTPS entrypoints, and scenario **candidates**.
+- `scenarios.json`: 16 reusable public, auth, and authorized-action scenarios,
+  including prerequisites, steps, and assertions.
+- `site-fixture.example.json`: shape of a per-site configuration to fill after
+  observing the site's actual routes. All account and action fields are null.
+- `public-read-results.json`: bounded, unauthenticated homepage checks for 16
+  sample sites using HTTP only; it is evidence of those responses only.
+- `probe_all_public.py`, `public-all-results.json`, `PUBLIC_PASS_REPORT.md`:
+  bounded HTTP-only homepage and observed-link checks for all 400 sites, with
+  per-site evidence and exact counts.
+- `local_chrome.py`: local Chrome DevTools Protocol runner for bounded public
+  routes and opt-in test-account login/logout. It uses a temporary browser
+  profile, not a VM. It has no action-scenario execution code.
+- `browser-fixtures/`: two public route fixtures and an illustrative auth
+  fixture with environment variable references rather than credentials.
+- `browser-smoke-*.json`: metadata-only results from 12 local Chrome public
+  checks across Wikipedia, GOV.UK, Booking.com, and NYTimes.com.
+- `mcp-smoke-results.json`: four public MCP calls on Wikipedia and GOV.UK;
+  the Wikipedia replay was a false semantic pass because its route had no input.
+- `MCP_TEST_PLAN.md`, `mcp-runs/`: a Claude Code prompt and result location for
+  separate fresh, replay, and site-specific authenticated route tests. The
+  [reviewed five-site public batch](mcp-runs/2026-10-28-public-batch-1.md) records
+  three goal-route passes (including one after retry), one blocked goal, and
+  one site without an observed first-party search. The
+  [Wikipedia retest](mcp-runs/2026-10-28-wikipedia-retest.md) confirms a fixed
+  route with a bound input and distinct answers.
+- `mcp-auth.example.json`: an MCP auth fixture outline using a Vault reference,
+  with no password or session material.
+- `mcp-runs/2026-10-28-newlife-wp-auth.md`: a separate, site-specific WordPress
+  auth check outside this 400-site inventory; login and protected browser reads
+  passed, while route learning found no valid read route.
+- `mcp-runs/2026-10-28-newlife-cpanel-auth.md`: a separate, site-specific cPanel
+  auth check on HTTPS port 2083; guest gating, Vault login, and protected
+  browser read passed. Learned route replay remains untested because page URLs
+  contain session identifiers.
+- `future-targets.json`: X, Instagram, LinkedIn, and Carousell reserved for
+  later site-specific testing.
+- `curation.py`, `build_inventory.py`: reproducible editorial selection and
+  rank join against the permanent Tranco CSV.
+- `validate.py`, `test_safety.py`: dependency-free structural, rank, fixture,
+  distribution, and opt-in safety checks.
+- `probe_public.py`: optional, bounded public homepage probe. It opens one
+  entrypoint per selected site, follows up to five redirects, limits response
+  bytes, and stores metadata
+  only. It never logs in or follows a challenge.
+
+## Coverage and interpretation
+
+The inventory spans **14 categories**, **20 market labels**, and **83 localized
+market hosts**. Selected Tranco ranks run from **1 to 7,304**. This is a
+diversity sample of recognizable web sites from a top-domain list, not the top
+400 positions of the list: rankings also contain CDNs, DNS infrastructure,
+telemetry hosts, and other non-browsable domains.
+
+| Scenario group | Candidate sites | Measured live coverage |
+| --- | ---: | ---: |
+| Homepage | 400 | 400 HTTP reads; 4 local Chrome checks |
+| Navigation | 400 | 218 observed-link HTTP GETs; 2 local Chrome checks |
+| Redirects, errors, challenge recognition | 400 each | 321 HTTP homepage redirects observed; 48 challenge/denial statuses; no dedicated error-route check |
+| Search | 352 | 4 local Chrome checks; 4 initial Unbrowse MCP calls on 2 sites, with one false semantic replay; 5-site MCP batch with 3 goal-route passes, 1 blocked goal, and 1 not tested |
+| Pagination | 241 | 1 local Chrome check |
+| Login, protected guest route, expiry, MFA, logout | 350 each | 0 live auth checks |
+| Opt-in form submit | 64 | 0 |
+| Opt-in message send | 28 | 0 |
+| Opt-in checkout | 69 | 0 |
+| Opt-in account change | 133 | 0 |
+
+**Candidate means a test worth trying after site-specific discovery.** It is
+not a claim that a route or capability exists. The inventory's `site_fixture`
+fields remain null; two separate public fixtures were added for the browser
+smoke check. Other search, pagination, navigation, and protected routes must
+be observed before execution. A challenge or login wall is a classified
+result, never a passing content route. The error scenario needs an explicitly
+permitted nonexistent path.
+
+On **2026-10-28**, the public read probe returned 14 HTTP 200 homepages, one
+HTTP 403 challenge or denial (nytimes.com), and one nonstandard HTTP 202
+response (booking.com); 11 of 16 visits redirected. These are response
+classifications from one vantage point and user agent, not route replay or
+full site passes. The 202 response is deliberately left unclassified as
+content. The probe did not test auth, search, pagination, or writes.
+
+The **local Chrome** smoke check on the same date completed 12 public checks:
+Wikipedia homepage, navigation, and two searches; GOV.UK homepage,
+navigation, two searches, listing, and pagination; plus Booking.com and
+NYTimes.com homepages. The 10 Wikipedia/GOV.UK checks returned HTTP 200
+and passed the configured route assertions. Booking.com returned 202 and
+NYTimes.com returned 403 in Chrome, matching the HTTP ambiguity/denial. The
+runner stores URL fingerprints
+to verify distinct search and pagination routes while omitting query strings
+from output. These four sites are the only ones visited in this task by local
+Chrome. No login or MFA was attempted. See the
+[full public pass report](PUBLIC_PASS_REPORT.md) for all 400 HTTP outcomes and
+their limits.
+
+The **Unbrowse MCP** smoke check then searched Wikipedia for `planet` and
+`moon`, and GOV.UK for `passport` and `driving licence`. Each site's first
+call learned a route and its second called the same route. All four returned
+`result.ok: true`, but the Wikipedia route was fixed to `/wiki/Planet` with no
+input, so `moon` was a false search pass. GOV.UK's route has a bound `keywords`
+input; the original metadata did not retain a content-level replay assertion.
+See the [corrected smoke report](mcp-runs/2026-10-28-public-smoke.md). A later
+[five-site MCP batch](mcp-runs/2026-10-28-public-batch-1.md) checked input
+changes in replay for arXiv, Hugging Face, and Merriam-Webster; those sessions
+were scouted first. Neither batch turns the 400-site public HTTP pass into an
+MCP pass.
+
+## Run offline checks
+
+From the `unbrowse-core` repository root:
+
+```sh
+python3 test-banks/popular-sites/validate.py
+python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'
+```
+
+To verify every rank and the full-list hash against the permanent source:
+
+```sh
+curl -L https://tranco-list.eu/download/GQ3LK/1000000 -o /tmp/tranco-GQ3LK.csv
+python3 test-banks/popular-sites/validate.py --tranco-csv /tmp/tranco-GQ3LK.csv
+```
+
+To regenerate the inventory from the same snapshot, run
+`python3 test-banks/popular-sites/build_inventory.py --tranco-csv /tmp/tranco-GQ3LK.csv`.
+The downloaded full list is intentionally not committed. To rerun only the
+16 public reads, use `python3 test-banks/popular-sites/probe_public.py`.
+
+## Run local Chrome checks
+
+The browser runner launches the **installed local Google Chrome** through
+DevTools Protocol, in headless mode by default. It creates a temporary user
+data directory and removes it when the run ends. No VM, remote browser, or
+shared personal Chrome profile is involved. It needs Python 3 and the
+`websocket-client` package:
+
+```sh
+python3 -m pip install -r test-banks/popular-sites/requirements-browser.txt
+python3 test-banks/popular-sites/local_chrome.py \
+  --fixture test-banks/popular-sites/browser-fixtures/wikipedia.json
+python3 test-banks/popular-sites/local_chrome.py \
+  --fixture test-banks/popular-sites/browser-fixtures/govuk.json
+```
+
+Use `--headed` to show the local Chrome window, `--chrome PATH` to choose a
+different local Chrome executable, and `--output PATH` to save metadata-only
+JSON. The runner accepts a single site-specific fixture, explicit HTTPS scope,
+and observed URLs/selectors. It blocks out-of-scope document navigation and
+blocks POST/PUT/PATCH/DELETE during public checks. During explicit `--auth`
+runs, those methods are allowed only within the fixture's observed
+`auth_write_scope` prefixes so login and logout can work. Off-scope frame
+documents and writes are blocked; public
+GET subresources may still load. Redirects outside scope fail closed.
+
+## Auth setup
+
+Copy `browser-fixtures/auth.example.json` to a private location and replace
+the illustrative domain, routes, selectors, and expectations with observations
+from one authorized site. Run `--validate-only` first. The fixture must name a
+**disposable test account** and define:
+
+- exact HTTPS `site_scope`, including any identity-provider origins used by
+  the login flow, plus `auth_write_scope` with the observed login/logout
+  request paths;
+- protected and login URLs, username/password/submit selectors, a guest
+  expectation, post-login marker, authenticated marker, and logout selector;
+- credential **references**, such as `{"provider":"env","name":"TEST_USER"}`
+  and `{"provider":"env","name":"TEST_PASSWORD"}`, or
+  `{"provider":"macos_keychain","service":"...","account":"..."}`;
+- if MFA is expected, an `mfa` block with a test-code reference and observed
+  code/submit selectors. The test factor must be supplied by the account owner.
+
+The credential values are read at runtime and never stored in the fixture or
+result JSON. A one-time MFA code is read when its prompt appears. Then run:
+
+```sh
+python3 test-banks/popular-sites/local_chrome.py --fixture /private/path/site.json --validate-only
+python3 test-banks/popular-sites/local_chrome.py --fixture /private/path/site.json --auth
+```
+
+`--auth` first checks the protected route as a guest, signs in with the supplied
+test account, confirms an authenticated marker on the protected route, logs
+out, and checks that guest behavior returns. MFA is exercised only when the
+fixture includes it. Session expiry remains a scenario template pending a
+site-specific expiry strategy. The auth flow has been tested with an offline
+mock browser, not a live account.
+
+X, Instagram, LinkedIn, and Carousell are reserved for a later site-specific
+route test and were **not** visited by the browser harness. X, Instagram, and
+LinkedIn are in the 400-site inventory; Carousell's Tranco rank is 14,537 in
+the same source list, outside the selected 400.
+
+## Requirements to execute deeper flows
+
+For each site, collect a scope of authorized origins and paths, an observed
+route fixture for search/listing/login/logout/protected pages, and expected
+route behavior. Auth tests need a **disposable test account** and a credential
+provider reference; MFA needs a dedicated test factor, and expiry needs an
+approved expiry or revocation strategy. The example fixture contains no
+credentials, tokens, or secrets.
+
+Authorized-action scenarios are **opt-in** and require an exact `site_scope`,
+`test_account`, and `approved_action` before a runner may execute them. Form
+submission needs a disposable target and expected write. Messaging needs a
+test recipient and exact text. Checkout needs a sandbox or no-charge test
+purchase, a spend limit, and expected order. Account changes need a disposable
+target, expected change, and restore plan. The validator rejects any
+side-effect scenario that loses its opt-in flag or approval prerequisites.
+No live write, message, purchase, or account change has been submitted.

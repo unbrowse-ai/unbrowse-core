@@ -130,7 +130,7 @@ fn cookies_import_from_the_cli() {
         ),
     )
     .unwrap();
-    let o = node(&home, &["vault", "session", "www.shop.example", "--from", file.to_str().unwrap()], None, false);
+    let o = node(&home, &["session", "import", "www.shop.example", "--from", file.to_str().unwrap()], None, false);
     let out = said(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("kept 2 cookies for www.shop.example: calls send them"), "{out}");
@@ -145,7 +145,7 @@ fn cookies_import_from_the_cli() {
     assert_eq!(jar.len(), 2, "another site's cookie and an expired one are left out: {jar:?}");
     assert!(!home.join("jars/tracker.example.json").exists());
 
-    let list = said(&node(&home, &["vault", "sessions"], None, false));
+    let list = said(&node(&home, &["session", "list"], None, false));
     assert!(list.contains("www.shop.example\t2 cookies") && !list.contains(SID), "{list}");
 
     match agent_browser_core::cdp::chrome::find_chrome() {
@@ -163,15 +163,15 @@ fn cookies_import_from_the_cli() {
     }
 
     // A Cookie header on stdin is the host's alone; a file with nothing for the host is refused and keeps nothing.
-    let o = node(&home, &["vault", "session", "https://app.other.example/inbox", "--from", "-"], Some("Cookie: a=1; b=2\n"), false);
+    let o = node(&home, &["session", "import", "https://app.other.example/inbox", "--from", "-"], Some("Cookie: a=1; b=2\n"), false);
     assert!(o.status.success() && said(&o).contains("kept 2 cookies for app.other.example"), "{}", said(&o));
-    let o = node(&home, &["vault", "session", "nothing.example", "--from", file.to_str().unwrap()], None, false);
+    let o = node(&home, &["session", "import", "nothing.example", "--from", file.to_str().unwrap()], None, false);
     assert!(!o.status.success() && said(&o).contains("no live cookie for nothing.example"), "{}", said(&o));
     assert!(!home.join("jars/nothing.example.json").exists());
-    let o = node(&home, &["vault", "session", "../jars", "--from", "-"], Some("a=1"), false);
+    let o = node(&home, &["session", "import", "../jars", "--from", "-"], Some("a=1"), false);
     assert!(!o.status.success() && said(&o).contains("not a host"), "{}", said(&o));
 
-    let o = node(&home, &["vault", "forget", "app.other.example"], None, false);
+    let o = node(&home, &["session", "forget", "app.other.example"], None, false);
     assert!(o.status.success() && !home.join("jars/app.other.example.json").exists(), "{}", said(&o));
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -232,7 +232,7 @@ fn passkeys_import_from_the_cli() {
     assert!(out.contains("on shop.example for me@x.example"), "{out}");
     assert!(out.contains("left out 1: not a P-256 key"), "{out}");
     let list = said(&node(&home, &["passkey", "list"], None, true));
-    assert!(list.contains("\tshop.example\tme@x.example\tnever used"), "{list}");
+    assert!(list.contains("\tshop.example\tme@x.example\tmanual\tnever used"), "an import is the owner's own: {list}");
 
     let std_key = base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(P256_PKCS8).unwrap());
     let disk = std::fs::read_to_string(home.join("passkeys.json")).unwrap();
