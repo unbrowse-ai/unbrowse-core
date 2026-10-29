@@ -22,6 +22,7 @@ Each part builds and tests on its own. CI runs the same commands ([.github/workf
 | TypeScript SDK | `cd unbrowse-sdk/typescript && npm ci && npm test` |
 | Python SDK | `cd unbrowse-sdk/python && python -m unittest discover -s tests` |
 | Settlement | `cd unbrowse-settlement && forge test` |
+| Telemetry worker | `cd unbrowse-telemetry && node --test test/*.test.mjs` |
 
 ## Pull requests
 
