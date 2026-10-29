@@ -264,6 +264,14 @@ nodes sit. A new devnet forks Arc testnet, so it uses the real registry. A devne
 (`UNBROWSE_DEVNET_FORK=none`, or offline) has no registry: there the identity is the wallet address and the folder of
 node ads in `~/.unbrowse-network` (`UNBROWSE_NETWORK_DIR` moves it) stands in. The design is spec §53 in the papers.
 
+A devnet lives on one machine, so its nodes listen on loopback. On a live chain a node listens on every interface,
+TCP and QUIC, on one port it picks once and keeps in `~/.unbrowse/peer-port.json` (`UNBROWSE_PEER_PORT` sets it), and
+publishes only addresses another machine could dial: its interface addresses (a LAN or tailnet address counts), those
+peers confirmed by dialling it back (AutoNAT), a relayed address when nobody can, and any the owner names in
+`UNBROWSE_ANNOUNCE` (comma-separated multiaddrs, such as a forwarded port). It writes them again only when they
+change. It serves the table while others reach it and only asks it while they don't; behind a router it is reached
+through a relay and hole punching.
+
 ## Usage telemetry
 
 On by default in a release build, off in a dev build (`UNBROWSE_TELEMETRY=1` turns it on there). At each start the
