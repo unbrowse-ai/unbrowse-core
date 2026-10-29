@@ -51,7 +51,7 @@ const BROWSER_HEADERS: &[&str] = &[
     "user-agent",
 ];
 
-fn is_browser_header(name: &str) -> bool {
+pub(crate) fn is_browser_header(name: &str) -> bool {
     BROWSER_HEADERS.contains(&name) || name.starts_with("sec-")
 }
 

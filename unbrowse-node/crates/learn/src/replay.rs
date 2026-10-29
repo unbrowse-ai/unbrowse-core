@@ -29,6 +29,8 @@ pub enum ReplayError {
     SourceMissing { step: usize, url: String, loc: Loc },
     #[error("step {step} ({url}) has a body that can't be replayed yet")]
     UnsupportedBody { step: usize, url: String },
+    #[error("step {step} ({url}): the value for part `{part}` holds the form's boundary, so it would end the part")]
+    BreaksBody { step: usize, url: String, part: String },
     #[error("step {step} ({url}) answered {status}: {body}")]
     Failed { step: usize, url: String, status: u16, body: String },
     #[error("the target answered, but not in the recorded shape")]
@@ -524,6 +526,11 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
                         .map(|(_, v)| v.clone())
                         .unwrap_or_default(),
                 };
+                // The boundary is the body's framing: a value that holds it would close its part and open others the
+                // route never had. A browser picks a boundary its parts don't hold; a value that does is refused.
+                if text.contains(&format!("--{boundary}")) {
+                    return Err(ReplayError::BreaksBody { step: n, url: step.url.clone(), part: part.name.clone() });
+                }
                 out.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"", part.name));
                 if let Some(f) = &part.filename {
                     out.push_str(&format!("; filename=\"{f}\""));
@@ -622,6 +629,16 @@ mod tests {
         assert!(sent.contains("name=\"title\"\r\n\r\nBlue chair\r\n"), "{sent}");
         assert!(sent.contains(r#"{"lang":"en","text":"Collect today"}"#) || sent.contains(r#"{"text":"Collect today","lang":"en"}"#), "{sent}");
         assert!(sent.contains("name=\"fixed\"\r\n\r\nfalse\r\n") && !sent.contains("Green lamp"));
+
+        // A value is a part's content, never its framing: one that holds the boundary would end the part and open
+        // others (a second `fixed`), and is refused. Line breaks of its own are content, kept as typed.
+        let forged = format!("x\r\n--{b}\r\nContent-Disposition: form-data; name=\"fixed\"\r\n\r\ntrue");
+        let values = vec![(Loc::Part("title".into(), String::new()), forged)];
+        assert!(matches!(request_body(0, step, &values), Err(ReplayError::BreaksBody { .. })));
+        let values = vec![(Loc::Part("title".into(), String::new()), "Blue chair\r\nsecond line".to_string())];
+        let sent = request_body(0, step, &values).unwrap().unwrap();
+        assert_eq!(sent.matches("name=\"fixed\"").count(), 1);
+        assert!(sent.contains("Blue chair\r\nsecond line\r\n"));
     }
 
     /// A search whose results come in another card shape is still the API's answer; a block page is not.

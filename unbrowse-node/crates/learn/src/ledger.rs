@@ -31,9 +31,41 @@ pub fn writes(step: &Step) -> bool {
     let path = step.url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
     let asks = matches!(last, "query" | "queries" | "search" | "_search" | "msearch" | "_msearch" | "autocomplete" | "suggest");
-    let graphql_query =
-        path.contains("graphql") && step.body.as_ref().and_then(|b| serde_json::to_string(b).ok()).is_some_and(|b| !b.contains("mutation"));
+    let graphql_query = path.contains("graphql") && proves_a_query(step);
     !(asks || graphql_query)
+}
+
+/// Whether the step's own recorded request proves it is a GraphQL query: the route keeps the operation's text (a
+/// constant the template holds, not a blanked slot), and it is a query document, with no mutation in anything the
+/// request carries. A template whose operation was blanked, or a persisted query that sends only a hash, proves
+/// nothing, and a call that may write is held to the write rules.
+fn proves_a_query(step: &Step) -> bool {
+    use crate::graph::Body;
+    let mut texts: Vec<String> = Vec::new();
+    let leaves = |v: &serde_json::Value| crate::slots::json_leaves(v).into_iter().map(|(_, leaf)| leaf);
+    match &step.body {
+        Some(Body::Json { template, .. }) => texts.extend(leaves(template)),
+        Some(Body::Multipart { parts, .. }) => {
+            for p in parts {
+                if let Some(j) = &p.json {
+                    texts.extend(leaves(j));
+                }
+                if let Some(t) = &p.text {
+                    texts.push(t.clone());
+                }
+            }
+        }
+        Some(Body::Form { fields }) => texts.extend(fields.iter().filter_map(|(_, v)| v.clone())),
+        Some(Body::Other) | None => {}
+    }
+    if let Some((_, query)) = step.url.split_once('?') {
+        texts.extend(url::form_urlencoded::parse(query.as_bytes()).map(|(_, v)| v.into_owned()).filter(|v| !v.starts_with('{') || !v.ends_with('}') || v.contains(' ')));
+    }
+    let is_query = |t: &str| {
+        let t = t.trim_start();
+        t.starts_with("query") || (t.starts_with('{') && serde_json::from_str::<serde_json::Value>(t).is_err())
+    };
+    texts.iter().any(|t| is_query(t)) && !texts.iter().any(|t| t.contains("mutation"))
 }
 
 /// How far one commit got.
@@ -353,14 +385,33 @@ mod tests {
     /// Asking is a read: a search POST and a GraphQL query are not commits, so their routes heal and retry.
     #[test]
     fn a_call_that_only_asks_is_a_read() {
-        for url in [
-            "https://shop.example/api/search",
-            "https://shop.example/1/indexes/products/query",
-            "https://shop.example/graphql",
-        ] {
+        for url in ["https://shop.example/api/search", "https://shop.example/1/indexes/products/query"] {
             let step = step(0, "POST", url, false);
             assert!(!writes(&step), "{url}");
         }
+        let mut gql = step(0, "POST", "https://shop.example/graphql", false);
+        gql.body = Some(crate::graph::Body::Json {
+            template: serde_json::json!({ "query": "query Items($q: String) { items(q: $q) { id } }", "variables": { "q": null } }),
+            types: Default::default(),
+        });
+        assert!(!writes(&gql), "a GraphQL query the route keeps the text of");
+    }
+
+    /// A GraphQL call is a read only when its own request proves it asks: an operation whose text the template
+    /// blanked, a persisted query that sends only a hash, or no body at all proves nothing, and is held to the write
+    /// rules, so a failed mutation is never sent again.
+    #[test]
+    fn a_graphql_call_is_a_read_only_when_its_request_proves_it() {
+        let with = |template: serde_json::Value| {
+            let mut s = step(0, "POST", "https://shop.example/graphql", false);
+            s.body = Some(crate::graph::Body::Json { template, types: Default::default() });
+            s
+        };
+        assert!(writes(&with(serde_json::json!({ "query": null, "variables": { "item": null } }))), "the operation was blanked");
+        assert!(writes(&with(serde_json::json!({ "operationName": "AddToCart", "extensions": { "persistedQuery": { "sha256Hash": "abc" } } }))));
+        assert!(writes(&with(serde_json::json!({ "query": "mutation Buy { buy { id } }" }))));
+        assert!(writes(&step(0, "POST", "https://shop.example/graphql", false)), "no body proves nothing");
+        assert!(!writes(&with(serde_json::json!({ "query": "{ items { id } }" }))), "the query shorthand");
         assert!(writes(&step(0, "POST", "https://shop.example/api/orders", false)));
         assert!(writes(&step(0, "DELETE", "https://shop.example/api/orders/1", false)));
         assert!(!writes(&step(0, "GET", "https://shop.example/api/orders/1", false)));

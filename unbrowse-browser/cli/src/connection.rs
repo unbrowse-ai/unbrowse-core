@@ -1,4 +1,4 @@
-use crate::validation::sanitize_session_component;
+use crate::validation::{is_valid_session_name, sanitize_session_component, session_name_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
@@ -158,7 +158,21 @@ fn get_config_path(session: &str) -> PathBuf {
 }
 
 /// Clean up stale socket and PID files for a session
+/// A session name becomes a file name in the socket dir (`<session>.sock`,
+/// `.pid`, `.config`, ...), so only a name that is one plain path component
+/// may reach those paths.
+pub fn check_session_name(session: &str) -> Result<(), String> {
+    if is_valid_session_name(session) {
+        Ok(())
+    } else {
+        Err(session_name_error(session))
+    }
+}
+
 pub fn cleanup_stale_files(session: &str) {
+    if check_session_name(session).is_err() {
+        return;
+    }
     let pid_path = get_pid_path(session);
     let _ = fs::remove_file(&pid_path);
     let version_path = get_version_path(session);
@@ -790,6 +804,7 @@ fn stop_existing_daemon_for_restart(session: &str) {
 }
 
 pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
+    check_session_name(session)?;
     let mut restarted = false;
 
     // Socket connectivity is the sole liveness check — no PID check — so
@@ -1051,6 +1066,7 @@ fn is_read_only(cmd: &Value) -> bool {
 }
 
 pub fn send_command(cmd: Value, session: &str) -> Result<Response, String> {
+    check_session_name(session)?;
     send_with_retry(is_read_only(&cmd), || send_command_once(&cmd, session))
 }
 
@@ -1405,6 +1421,36 @@ mod tests {
             read_timeout_for(&json!({"action":"mousemove", "duration": 35_000})),
             Duration::from_secs(45)
         );
+    }
+
+    #[test]
+    fn a_session_name_never_reaches_a_path_outside_the_socket_dir() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "AGENT_BROWSER_NAMESPACE"]);
+        let base = std::env::temp_dir().join(format!(
+            "ab-session-name-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let run = base.join("run");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(base.join("victim.pid"), "x").unwrap();
+        fs::write(base.join("victim.config"), "x").unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", run.to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        for name in ["../victim", "a/b", "", ".", "..", "x.y"] {
+            assert!(check_session_name(name).is_err(), "{name:?} must be refused");
+        }
+        assert!(check_session_name("browse_example_com").is_ok());
+        assert!(check_session_name("default").is_ok());
+
+        cleanup_stale_files("../victim");
+        assert!(send_command(json!({"action": "close"}), "../victim").is_err());
+        assert!(ensure_daemon("../victim", &test_daemon_options(None, false, None)).is_err());
+        assert_eq!(fs::read_to_string(base.join("victim.pid")).unwrap(), "x");
+        assert!(base.join("victim.config").exists());
+        assert!(!base.join("victim.sock").exists());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
