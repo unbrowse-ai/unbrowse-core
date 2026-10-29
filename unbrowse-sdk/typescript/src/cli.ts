@@ -6,7 +6,7 @@
 //
 //   unbrowse app                    open the window (it starts the node when none is running)
 //   unbrowse start                  run the node without the window
-//   unbrowse agent|vault|wallet …   the node's own commands
+//   unbrowse agent|vault|wallet|passkey|session|telemetry …   the node's own commands
 //   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
 //   unbrowse where                  where the programs are
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
-const NODE_COMMANDS = new Set(["agent", "vault", "wallet"]);
+const NODE_COMMANDS = new Set(["agent", "passkey", "session", "telemetry", "terms", "vault", "wallet"]);
 
 /** A program's file name here: Windows' end in .exe. */
 function exe(program: string, platform = process.platform): string {
@@ -152,7 +152,7 @@ function main(args: string[]): number {
       console.log(
         "usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +
           "       unbrowse call <id> [name=value …] | unbrowse logins | unbrowse whoami | unbrowse connect\n" +
-          "       unbrowse agent new | unbrowse vault … | unbrowse wallet … | unbrowse skill [dir] | unbrowse where",
+          "       unbrowse agent new | unbrowse vault … | unbrowse session … | unbrowse passkey … | unbrowse wallet … | unbrowse skill [dir] | unbrowse where",
       );
       return 0;
     case "where":

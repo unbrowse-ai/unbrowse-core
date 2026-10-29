@@ -5,7 +5,7 @@
 //! - `agents.json`, `vault.json`, `settings.json`: small indexes with no secret in them (keys are derived from the
 //!   root key, passwords live in the Keychain or are derived on demand).
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,10 +15,37 @@ use unbrowse_learn::{Class, Graph};
 
 /// `~/.unbrowse`, or `UNBROWSE_HOME` when set (tests use a scratch folder so they never touch the owner's data).
 pub fn home() -> PathBuf {
+    #[cfg(test)]
+    if let Some(h) = TEST_HOME.with(|h| h.borrow().clone()) {
+        return h;
+    }
     if let Some(h) = std::env::var_os("UNBROWSE_HOME") {
         return PathBuf::from(h);
     }
     user_home().join(".unbrowse")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A fresh scratch folder as this test thread's home: the owner's data and other tests' are never touched.
+#[cfg(test)]
+pub fn scratch_home(name: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("unbrowse-test-{name}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch home");
+    use_home(&dir);
+    dir
+}
+
+/// Makes `dir` this test thread's home (a thread a test starts takes the test's home this way).
+#[cfg(test)]
+pub fn use_home(dir: &Path) {
+    TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.to_path_buf()));
 }
 
 /// The user's home folder: `HOME`, else Windows' `USERPROFILE`.
@@ -34,13 +61,55 @@ pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
     fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+/// The same, for a file whose contents decide who may do what: a file that is missing is empty, but one that is
+/// there and doesn't read is an error, never read as empty.
+pub fn read_json_strict<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    match fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{} doesn't read ({e}); fix or restore it first", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(format!("{} doesn't read ({e})", path.display())),
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Writes `value` as JSON, readable by the owner alone: the node's files hold its sessions (jars), its routes and what
+/// it did, so each is 0600, and every folder of the node's own under its home is 0700, a folder kept from before
+/// included.
+pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    unbrowse_learn::client::write_private(path, &bytes).map_err(|e| e.to_string())?;
+    narrow_to(path);
+    Ok(())
+}
+
+/// Narrows every folder from the node's home down to `path`'s to the owner alone. A path outside the home is left as
+/// it is: those folders are not the node's.
+fn narrow_to(path: &Path) {
+    let home = home();
+    let Some(dir) = path.parent() else { return };
+    let Ok(rel) = dir.strip_prefix(&home) else { return };
+    let mut at = home.clone();
+    let _ = unbrowse_learn::client::narrow(&at);
+    for part in rel.components() {
+        at.push(part);
+        let _ = unbrowse_learn::client::narrow(&at);
+    }
+}
+
+/// The first host a route reaches that the owner excluded in Settings: its site, the page it starts from, any step's
+/// host and its socket's. A route never runs, heals or is kept on a host the node never learns from, whichever host
+/// the walk began on.
+pub fn excluded_host(route: &Route, excluded: &[String]) -> Option<String> {
+    let host_of = |url: &str| {
+        let mut parts = url.splitn(4, '/');
+        let (scheme, _, authority) = (parts.next().unwrap_or_default(), parts.next(), parts.next().unwrap_or_default());
+        url::Url::parse(&format!("{scheme}//{authority}/")).ok().and_then(|u| u.host_str().map(String::from))
+    };
+    std::iter::once(Some(route.site.clone()))
+        .chain(std::iter::once(host_of(&route.root)))
+        .chain(route.graph.steps.iter().map(|s| host_of(&s.url)))
+        .chain(route.socket.iter().map(|s| host_of(&s.url)))
+        .flatten()
+        .find(|h| excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(h, e)))
 }
 
 /// A value the caller supplies when the route runs.
@@ -206,11 +275,64 @@ fn relabel(mut r: Route) -> Route {
     r
 }
 
-pub fn save_route(route: &Route) -> Result<(), String> {
+/// Held while a route record is read and written back, so a change made from one record never undoes another made
+/// meanwhile (a call's stats against the owner's delete, list or delist, or a learn).
+static ROUTES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn routes_held() -> std::sync::MutexGuard<'static, ()> {
+    ROUTES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_route(route: &Route) -> Result<(), String> {
     write_json(&routes_dir().join(format!("{}.json", route.id)), route)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn save_route(route: &Route) -> Result<(), String> {
+    let _held = routes_held();
+    write_route(route)
+}
+
+/// Changes route `id` as it is on disk now, not as some earlier copy had it. A route deleted meanwhile stays
+/// deleted: `None`.
+pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<Route>, String> {
+    let _held = routes_held();
+    let Some(mut route) = load_route(id) else { return Ok(None) };
+    change(&mut route);
+    write_route(&route)?;
+    Ok(Some(route))
+}
+
+/// Keeps a route just learned, and returns the record that now stands under its id, and whether it is the one just
+/// learned. A route is named by its call, so learning the same call again can find a record already there. A
+/// record with a place on the chain, or the owner's own (learned from browsing in their profile) when this learn
+/// isn't, is never replaced by it: the old record stands. Anything else is learned afresh and keeps its history (its
+/// stats, and whose it is).
+pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
+    let _held = routes_held();
+    if let Some(old) = load_route(&route.id) {
+        if old.listing.is_some() || (old.yours && !route.yours) {
+            return Ok((old, false));
+        }
+        route.stats = old.stats;
+        route.yours |= old.yours;
+    }
+    write_route(&route)?;
+    Ok((route, true))
+}
+
+/// Deletes route `id` because a newer one does what it did, unless, as it is on disk now, it has a place on the
+/// chain or is the owner's own: a learn never removes those. Whether it was deleted.
+pub fn retire_route(id: &str) -> Result<bool, String> {
+    let _held = routes_held();
+    match load_route(id) {
+        Some(r) if r.listing.is_none() && !r.yours => fs::remove_file(routes_dir().join(format!("{id}.json"))).map(|_| true).map_err(|e| e.to_string()),
+        _ => Ok(false),
+    }
+}
+
 pub fn delete_route(id: &str) -> Result<(), String> {
+    let _held = routes_held();
     if load_route(id).is_none() {
         return Err(format!("no route {id}"));
     }
@@ -246,8 +368,10 @@ pub fn log_activity(a: &Activity) {
 /// The same, into the activity log kept in `dir`.
 pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
     let path = dir.join("activity.jsonl");
-    let _ = fs::create_dir_all(dir);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    let _ = unbrowse_learn::client::private_dir(dir);
+    let _ = unbrowse_learn::client::narrow(dir);
+    // Who called what on which site, for the owner alone.
+    if let Ok(mut f) = unbrowse_learn::client::private_file(&path, true) {
         if let Ok(line) = serde_json::to_string(a) {
             let _ = writeln!(f, "{line}");
         }
@@ -443,6 +567,59 @@ mod pricing_tests {
 }
 
 #[cfg(test)]
+mod private_tests {
+    use super::*;
+
+    fn route(site: &str, root: &str, steps: &[&str]) -> Route {
+        let steps: Vec<serde_json::Value> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, u)| serde_json::json!({ "exchange": i, "method": "GET", "status": 200, "url": u, "fields": [], "needs_browser": false }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": "r1", "site": site, "what": "x", "method": "GET", "path": "/", "root": root, "inputs": [], "steps": steps.len(),
+            "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "steps": steps, "provisional": false }
+        }))
+        .expect("a route")
+    }
+
+    /// A route that reaches a host the owner excluded is caught by that host, whichever host the walk began on:
+    /// its target, the page it starts from, or any step between.
+    #[test]
+    fn a_route_whose_target_is_excluded_is_refused_at_keep_and_call() {
+        let excluded = vec!["private.example".to_string()];
+        let cross = route("api.private.example", "https://public.example/", &["https://public.example/api/a", "https://api.private.example/v1/{path[1]}"]);
+        assert_eq!(excluded_host(&cross, &excluded).as_deref(), Some("api.private.example"));
+        let rooted = route("public.example", "https://www.private.example/", &["https://public.example/api/a"]);
+        assert_eq!(excluded_host(&rooted, &excluded).as_deref(), Some("www.private.example"));
+        let ported = route("public.example", "https://public.example/", &["https://private.example:8443/x", "https://public.example/api/a"]);
+        assert_eq!(excluded_host(&ported, &excluded).as_deref(), Some("private.example"));
+        let clean = route("public.example", "https://public.example/", &["https://public.example/api/a"]);
+        assert_eq!(excluded_host(&clean, &excluded), None);
+    }
+
+    /// What the node writes is readable by its owner alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_written_file_is_readable_by_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("unbrowse-store-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("jars").join("127.0.0.1.json");
+        write_json(&path, &serde_json::json!({ "sid": "dummy_cookie_123" })).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&dir.join("jars")), 0o700);
+        // Written again over a file kept before with a wider mode, it is narrowed.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_json(&path, &serde_json::json!({ "sid": "dummy_cookie_456" })).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod label_tests {
     use super::changes_state;
     use unbrowse_learn::Step;
@@ -504,5 +681,127 @@ mod settings_tests {
         assert!(s.paused && s.hold_routes && !s.map_while_browsing);
         assert_eq!(s.api_port, 7790);
         assert!(!s.private_network);
+    }
+}
+
+#[cfg(test)]
+mod route_record_tests {
+    use super::*;
+
+    fn route(id: &str) -> Route {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
+            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+        }))
+        .unwrap()
+    }
+
+    fn listed(mut r: Route) -> Route {
+        r.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
+        r
+    }
+
+    #[test]
+    fn a_route_learned_again_never_replaces_a_listed_or_the_owners_own_record() {
+        scratch_home("keep-learned");
+        let mut old = listed(route("a1"));
+        old.stats.calls = 9;
+        save_route(&old).unwrap();
+        let mut again = route("a1");
+        again.what = "something else".into();
+        let (stands, kept) = keep_learned(again).unwrap();
+        assert!(!kept);
+        assert_eq!(stands.what, "list items");
+        let on_disk = load_route("a1").unwrap();
+        assert!(on_disk.listing.is_some() && on_disk.stats.calls == 9);
+
+        let mut mine = route("b1");
+        mine.yours = true;
+        save_route(&mine).unwrap();
+        let (stands, kept) = keep_learned(route("b1")).unwrap();
+        assert!(!kept && stands.yours);
+        // The owner's own browsing learns it afresh, and it stays theirs.
+        let mut theirs = route("b1");
+        theirs.yours = true;
+        theirs.what = "list new items".into();
+        assert!(keep_learned(theirs).unwrap().1);
+        assert_eq!(load_route("b1").unwrap().what, "list new items");
+
+        // Anything else is learned afresh, keeping its stats.
+        let mut plain = route("c1");
+        plain.stats.calls = 4;
+        save_route(&plain).unwrap();
+        let mut fresh = route("c1");
+        fresh.what = "list all items".into();
+        let (now, kept) = keep_learned(fresh).unwrap();
+        assert!(kept && now.what == "list all items" && now.stats.calls == 4);
+    }
+
+    #[test]
+    fn a_route_retired_by_a_learn_is_never_listed_or_the_owners_own() {
+        scratch_home("retire");
+        save_route(&listed(route("l1"))).unwrap();
+        let mut mine = route("m1");
+        mine.yours = true;
+        save_route(&mine).unwrap();
+        save_route(&route("p1")).unwrap();
+        assert!(!retire_route("l1").unwrap() && load_route("l1").is_some());
+        assert!(!retire_route("m1").unwrap() && load_route("m1").is_some());
+        assert!(retire_route("p1").unwrap() && load_route("p1").is_none());
+    }
+
+    /// A change made from a copy read before is made on the record as it is now: a route deleted meanwhile stays
+    /// deleted, and a listing ended meanwhile stays ended.
+    #[test]
+    fn a_change_never_brings_back_what_the_owner_changed_meanwhile() {
+        scratch_home("update");
+        save_route(&listed(route("d1"))).unwrap();
+        let before = load_route("d1").unwrap();
+        delete_route("d1").unwrap();
+        assert!(update_route(&before.id, |r| r.stats.calls += 1).unwrap().is_none());
+        assert!(load_route("d1").is_none());
+
+        save_route(&listed(route("d2"))).unwrap();
+        update_route("d2", |r| r.listing.as_mut().unwrap().live = false).unwrap();
+        update_route("d2", |r| r.stats.calls += 1).unwrap();
+        let now = load_route("d2").unwrap();
+        assert!(!now.listing.unwrap().live);
+        assert_eq!(now.stats.calls, 1);
+    }
+
+    #[test]
+    fn two_writers_of_one_record_never_leave_it_torn() {
+        let home = scratch_home("torn");
+        save_route(&route("t1")).unwrap();
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    use_home(&home);
+                    for i in 0..200 {
+                        let mut r = route("t1");
+                        r.stats.last_error = Some("x".repeat(if w == 0 { 10 } else { 4000 } + i));
+                        write_json(&routes_dir().join("t1.json"), &r).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..200 {
+            assert!(fs::read_to_string(routes_dir().join("t1.json")).ok().and_then(|s| serde_json::from_str::<Route>(&s).ok()).is_some());
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert!(load_route("t1").is_some());
+    }
+
+    #[test]
+    fn a_file_that_doesnt_read_is_never_read_as_empty() {
+        let home = scratch_home("strict");
+        let path = home.join("agents.json");
+        assert_eq!(read_json_strict::<Vec<u32>>(&path).unwrap(), Vec::<u32>::new(), "missing is empty");
+        fs::write(&path, "{").unwrap();
+        assert!(read_json_strict::<Vec<u32>>(&path).is_err());
     }
 }

@@ -187,6 +187,13 @@ contract LeanSettlementTest is Test {
         out.sig = _sign(agentPk, out.v);
     }
 
+    /// The same voucher, for and signed by another key of the payer's.
+    function _signedBy(address a, uint256 pk) internal view returns (Signed memory out) {
+        out = _signed();
+        out.v.agent = a;
+        out.sig = _sign(pk, out.v);
+    }
+
     function _claim(Signed memory x, uint256 i) internal {
         vm.prank(relayer);
         s.claim(x.v, x.sig, x.lines[i], Merkle.proof(x.leaves, i));
@@ -338,8 +345,8 @@ contract LeanSettlementTest is Test {
     }
 
     function test_claim_overCap_rejected() public {
-        _authorize(payer, agent, 15 ether, 0);
-        Signed memory x = _signed();
+        _authorize(payer, other, 15 ether, 0);
+        Signed memory x = _signedBy(other, otherPk);
         _claim(x, 0); // 10
         _expectClaimRevert(x, 2, LeanSettlement.OverCap.selector); // 10 + 7 > 15
     }
@@ -361,14 +368,69 @@ contract LeanSettlementTest is Test {
 
     function test_claim_expiredAtVoucherEpoch_rejected() public {
         uint256 epochStart = uint256(e0) * EPOCH;
-        _authorize(payer, agent, 100 ether, uint64(epochStart)); // expired as e0 began
-        Signed memory x = _signed();
+        _authorize(payer, other, 100 ether, uint64(epochStart)); // expired as e0 began
+        Signed memory x = _signedBy(other, otherPk);
         _expectClaimRevert(x, 0, LeanSettlement.AgentExpired.selector);
 
         // Live during e0, expired by claim time: still claimable.
-        _authorize(payer, agent, 100 ether, uint64(epochStart + 1));
+        _authorize(payer, other, 100 ether, uint64(epochStart + 1));
         _warpEpochs(1);
         _claim(x, 0);
+    }
+
+    /// A payer that lowers its key's terms after the key signed cannot void what it signed, nor
+    /// withdraw the deposit that backs it.
+    function test_reauthorize_neverVoidsSignedVouchers() public {
+        Signed memory x = _signed(); // signed in e0 under a 100 cap and no expiry
+        vm.startPrank(payer);
+        s.requestWithdraw(1_000 ether);
+        s.authorizeAgent(agent, 100 ether, 1); // expired long ago
+        vm.stopPrank();
+        _claim(x, 0);
+        _authorize(payer, agent, 1, 0); // a cap of 1 wei
+        _warpEpochs(1);
+        _claim(x, 2);
+        assertEq(s.claimedOf(payer, agent, e0), 17 ether);
+        (uint256 cap, uint64 expiry) = s.termsFor(payer, agent, e0);
+        assertEq(cap, 100 ether);
+        assertEq(expiry, 0);
+        _warpEpochs(1);
+        vm.prank(payer);
+        s.withdraw();
+        assertEq(usdc.balanceOf(payer), 1_000 ether - 17 ether, "only what was not signed for leaves");
+    }
+
+    /// Terms raised and lowered again within an epoch: that epoch's vouchers keep the highest.
+    function test_reauthorize_keepsTheMostGenerousTermsOfTheEpoch() public {
+        _authorize(payer, agent, 30 ether, 0);
+        _authorize(payer, agent, 5 ether, uint64(block.timestamp + 10));
+        Signed memory x = _signed();
+        _claim(x, 0);
+        _claim(x, 2);
+        assertEq(s.claimedOf(payer, agent, e0), 17 ether);
+    }
+
+    /// Lower terms set in e0 judge the vouchers of e0 + 1 on.
+    function test_reauthorize_lowerTermsApplyFromTheNextEpoch() public {
+        _authorize(payer, agent, 5 ether, 0);
+        _warpEpochs(1);
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, 10 ether, true, _noHolders());
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = _voucher(e0 + 1, 10 ether, Merkle.root(leaves));
+        bytes memory sig = _sign(agentPk, v);
+        bytes32[] memory p0 = Merkle.proof(leaves, 0);
+        vm.expectRevert(LeanSettlement.OverCap.selector);
+        s.claim(v, sig, ls[0], p0);
+
+        // Raised at once; then an expiry set in e0 + 1 leaves e0 + 1's vouchers alone and judges e0 + 2's.
+        _authorize(payer, agent, 100 ether, 1);
+        s.claim(v, sig, ls[0], p0);
+        _warpEpochs(1);
+        v = _voucher(e0 + 2, 10 ether, Merkle.root(leaves));
+        sig = _sign(agentPk, v);
+        vm.expectRevert(LeanSettlement.AgentExpired.selector);
+        s.claim(v, sig, ls[0], p0);
     }
 
     /// PRD US-004: vouchers signed before revocation can still be claimed.
@@ -808,6 +870,61 @@ contract LeanSettlementTest is Test {
 
         vm.expectRevert(LeanSettlement.ZeroAmount.selector);
         s.claimEscrow(DOMAIN);
+    }
+
+    // ─────────────────────────────────────────── domains and escrow (canonical, nearest-owner; escrow pays USDC)
+
+    /// Lists `id` under `domain` and claims one passed 10-unit line on it: 3 accrue to its escrow.
+    function _accrueOn(bytes32 id, string memory domain) internal {
+        _list(contributor, id, domain, 1 ether);
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(0, id, 10 ether, true, _noHolders());
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = _voucher(e0 + 1, 10 ether, Merkle.root(leaves));
+        _warpEpochs(1);
+        s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
+    }
+
+    function test_escrow_everySpellingOfAHostKeysOneEscrow() public {
+        _accrueOn(keccak256("c"), "Shop.Example.");
+        bytes32 h = keccak256(bytes(DOMAIN));
+        (, bytes32 dh,,) = s.entry(keccak256("c"));
+        assertEq(dh, h);
+        assertEq(s.escrow(h), 3 ether);
+
+        s.bindDomain("SHOP.example", siteOwner);
+        assertEq(s.domainOwner(h), siteOwner);
+        s.claimEscrow("shop.EXAMPLE.");
+        assertEq(usdc.balanceOf(siteOwner), 3 ether);
+    }
+
+    function test_escrow_aHostsEscrowPaysItsDomainsOwner() public {
+        _accrueOn(keccak256("c"), "www.shop.example");
+        vm.expectRevert(LeanSettlement.DomainUnbound.selector);
+        s.claimEscrow("www.shop.example");
+
+        s.bindDomain(DOMAIN, siteOwner);
+        assertEq(s.escrowOwnerOf("www.shop.example"), siteOwner);
+        s.claimEscrow("www.shop.example");
+        assertEq(usdc.balanceOf(siteOwner), 3 ether);
+
+        // A host bound on its own is paid to its own owner.
+        address hostOwner = makeAddr("hostOwner");
+        s.bindDomain("api.shop.example", hostOwner);
+        assertEq(s.escrowOwnerOf("v2.api.shop.example"), hostOwner);
+        assertEq(s.escrowOwnerOf("shop.example"), siteOwner);
+        assertEq(s.escrowOwnerOf("other.example"), address(0));
+    }
+
+    function test_listEntry_refusesANameThatIsNotAHostname() public {
+        string[6] memory bad = ["", ".", "shop..example", ".shop.example", "shop example", unicode"shöp.example"];
+        for (uint256 i; i < bad.length; ++i) {
+            vm.prank(contributor);
+            vm.expectRevert(LeanSettlement.BadDomain.selector);
+            s.listEntry(keccak256("c"), bad[i], "a route");
+        }
+        vm.expectRevert(LeanSettlement.BadDomain.selector);
+        s.bindDomain("shop..example", siteOwner);
     }
 
     // ─────────────────────────────────────────── the entry bond, listing, holding

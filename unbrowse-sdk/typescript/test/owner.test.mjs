@@ -30,6 +30,11 @@ const COMMANDS = {
   choose_browser: (a) => ({ using: a.path, chosen: a.path, found: [], downloading: false, download_error: null }),
   download_browser: () => ({ using: null, chosen: null, found: [], downloading: true, download_error: null }),
   decide: () => null,
+  hands: () => ({ browsers: [{ site: "linkedin.com", url: "https://www.linkedin.com/login", held: false, walk: "hands:linkedin.com" }], asks: [{ id: "ask-1", site: "linkedin.com", why: "sign in", agent: "claude", asked_at: 1, expires_at: 301 }], watching: null }),
+  hands_watch: (a) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: false }),
+  hands_input: (a) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: true }),
+  hands_give_back: (a) => ({ site: a.site, answered: 1 }),
+  hands_stop: () => ({}),
   claim_now: () => 2,
   identity: () => {
     throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
@@ -132,6 +137,23 @@ test("named methods send the node's own argument names", async () => {
   assert.equal(a.what, "limit none");
   await o.activity(50);
   assert.deepEqual(last().body, { limit: 50 });
+});
+
+test("the owner takes over a site's page, drives it and gives it back", async () => {
+  const o = owner();
+  const h = await o.hands();
+  assert.equal(h.asks[0].why, "sign in");
+  const page = await o.handsWatch("linkedin.com");
+  assert.equal(page.walk, "hands:linkedin.com");
+  const held = await o.handsInput("linkedin.com", { kind: "click", x: 0.5, y: 0.4 });
+  assert.deepEqual(last().body, { site: "linkedin.com", kind: "click", x: 0.5, y: 0.4 });
+  assert.equal(held.held, true);
+  await o.handsInput("linkedin.com", { kind: "key", key: "Enter" });
+  assert.deepEqual(last().body, { site: "linkedin.com", kind: "key", key: "Enter" });
+  assert.deepEqual(await o.handsGiveBack("linkedin.com"), { site: "linkedin.com", answered: 1 });
+  assert.deepEqual(last().body, { site: "linkedin.com", done: true });
+  await o.handsStop();
+  assert.equal(last().url, "/owner/hands_stop");
 });
 
 test("settings go back as they came", async () => {

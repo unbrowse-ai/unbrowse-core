@@ -1854,7 +1854,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_DASHBOARD_START,
             "Dashboard start",
-            "Start dashboard server. Loopback access requires no token. When the dashboard is exposed through a reverse proxy, configure its exact browser origin with allowedOrigins and open the returned private URL. Stop a running dashboard before changing its port or allowed origins.",
+            "Start dashboard server and return private access URLs carrying a per-start token; open the loopback one locally. When the dashboard is exposed through a reverse proxy, configure its exact browser origin with allowedOrigins and open the matching private URL. Stop a running dashboard before changing its port or allowed origins.",
             json!({
                 "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
                 "allowedOrigins": {
@@ -2457,7 +2457,40 @@ fn cli_tool_args(
     append_common_global_args(&mut args, arguments, session)?;
     args.extend(command_args);
     args.extend(extra_args);
+    check_owner_safety_settings(&args)?;
     Ok(args)
+}
+
+/// The owner's safety settings (action policy, confirmation gate, file
+/// access, domain allowlist) come from the MCP server's own environment and
+/// config. A tool call's argv, wherever a flag appears in it, must parse to
+/// those same settings; it may only add a domain allowlist the owner left
+/// unset.
+fn check_owner_safety_settings(args: &[String]) -> Result<(), ProtocolError> {
+    // parse_flags exits on a config file it cannot load; refuse that here
+    // so a tool call never stops the server.
+    crate::flags::load_config(args).map_err(ProtocolError::invalid_params)?;
+    let owner = crate::flags::parse_flags(&[]);
+    let call = crate::flags::parse_flags(args);
+    let changed = if call.action_policy != owner.action_policy {
+        Some("--action-policy")
+    } else if call.confirm_actions != owner.confirm_actions {
+        Some("--confirm-actions")
+    } else if call.confirm_interactive != owner.confirm_interactive {
+        Some("--confirm-interactive")
+    } else if call.allow_file_access != owner.allow_file_access {
+        Some("--allow-file-access")
+    } else if owner.allowed_domains.is_some() && call.allowed_domains != owner.allowed_domains {
+        Some("--allowed-domains")
+    } else {
+        None
+    };
+    match changed {
+        Some(flag) => Err(ProtocolError::invalid_params(format!(
+            "{flag} is the owner's setting and cannot be changed by a tool call"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn command_parts(command: &str) -> Vec<String> {
@@ -4725,6 +4758,54 @@ mod tests {
         let payload: Value = serde_json::from_str(&args[5]).unwrap();
         assert_eq!(payload["siteKey"], "abc");
         assert_eq!(payload["url"], "https://example.com");
+    }
+
+    #[test]
+    fn a_tool_call_never_replaces_the_owners_action_policy() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_CONFIRM_ACTIONS",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+        ]);
+        guard.set("AGENT_BROWSER_ACTION_POLICY", "/owner/policy.json");
+        guard.set("AGENT_BROWSER_CONFIRM_ACTIONS", "eval");
+        guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
+        let script = vec!["eval".to_string(), "1+1".to_string()];
+
+        for extra in [
+            json!(["--action-policy", "/nonexistent"]),
+            json!(["--confirm-actions", ""]),
+            json!(["--confirm-actions", "click"]),
+            json!(["--allow-file-access"]),
+            json!(["--config", "/nonexistent/config.json"]),
+        ] {
+            let arguments = json!({ "extraArgs": extra });
+            assert!(
+                cli_tool_args(&arguments, script.clone(), None).is_err(),
+                "{extra} must be refused"
+            );
+        }
+        // A flag-shaped value inside the command itself is caught the same way.
+        let smuggled = vec![
+            "fill".to_string(),
+            "--action-policy".to_string(),
+            "/nonexistent".to_string(),
+        ];
+        assert!(cli_tool_args(&json!({}), smuggled, None).is_err());
+
+        // Ordinary calls, and flags that carry no safety setting, pass.
+        assert!(cli_tool_args(&json!({}), script.clone(), None).is_ok());
+        let arguments = json!({ "extraArgs": ["--executable-path", "/opt/chrome"] });
+        assert!(cli_tool_args(&arguments, script.clone(), None).is_ok());
+        // With no owner allowlist a call may narrow browsing to its own.
+        let arguments = json!({ "allowedDomains": ["example.com"] });
+        assert!(cli_tool_args(&arguments, script.clone(), None).is_ok());
+
+        // An owner allowlist is the owner's: a call cannot replace it.
+        guard.set("AGENT_BROWSER_ALLOWED_DOMAINS", "example.com");
+        let arguments = json!({ "allowedDomains": ["other.test"] });
+        assert!(cli_tool_args(&arguments, script.clone(), None).is_err());
+        assert!(cli_tool_args(&json!({}), script, None).is_ok());
     }
 
     #[test]
