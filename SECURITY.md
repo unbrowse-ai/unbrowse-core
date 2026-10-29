@@ -42,6 +42,18 @@ failing checksum changes nothing. The phrase is an owner command: no agent can a
 it (`unbrowse-node wallet restore` reads one from stdin). It is not a hardware wallet's phrase: another wallet that
 reads these words derives other addresses.
 
+### Website passkeys
+
+Off unless the owner turns them on (`unbrowse-node passkey on` or `UNBROWSE_PASSKEYS=1`), and enrolled by the owner
+one site at a time (`app/src/passkey.rs`). A credential is sealed in `passkeys.json` with XChaCha20-Poly1305 under a
+key derived from the root key and bound to its entry (`crates/core/src/sealed.rs`); it is never written in the
+clear, logged, shown to an agent or sent to a peer. It goes only to the virtual authenticator the node attaches to
+the browser's pages, and Chrome signs only for a page on the passkey's own site. A credential a site makes when no
+enrolment is waiting is refused. Every sign-in with one is an activity line. **Open:** any agent with a key can
+browse an enrolled site, and the node signs in for it with no prompt to the owner: an enrolled passkey is as strong
+as the node's weakest agent key. The credential is wiped from the node's own structures after use, but the DevTools
+messages that carry it to the browser are not.
+
 ### Certificates
 
 The node's HTTPS clients ask the operating system whether a server's certificate is good
