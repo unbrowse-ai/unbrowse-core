@@ -56,6 +56,28 @@ class Cli(unittest.TestCase):
             self.assertFalse((to / "references").exists())
             self.assertTrue((to / "SKILL.md").exists())
 
+    def test_the_programs_run_from_inside_the_app_the_package_brings(self):
+        with tempfile.TemporaryDirectory() as d:
+            app = Path(d) / "Unbrowse.app"
+            macos = app / "Contents" / "MacOS"
+            macos.mkdir(parents=True)
+            said = Path(d) / "said"
+            for p in ("unbrowse-window", "unbrowse-node", "unb"):
+                f = macos / p
+                f.write_text(f'#!/bin/sh\necho "{p} $*" > "{said}"\nexit 3\n')
+                f.chmod(0o644)
+            env = dict(os.environ, PYTHONPATH=str(SRC), UNBROWSE_APP=str(app))
+            env.pop("UNBROWSE_BIN", None)
+            r = subprocess.run([sys.executable, "-m", "unbrowse.cli", "whoami"], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertEqual(said.read_text().strip(), "unb whoami")
+
+    def test_unbrowse_app_says_plainly_when_theres_no_app_to_open(self):
+        env = dict(os.environ, PYTHONPATH=str(SRC), UNBROWSE_APP="/nonexistent/Unbrowse.app")
+        r = subprocess.run([sys.executable, "-m", "unbrowse.cli", "app"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no Unbrowse app here", r.stderr)
+
     def test_a_missing_program_is_said_plainly(self):
         r = unbrowse("whoami", bin_dir="/nonexistent/unbrowse-bin")
         self.assertEqual(r.returncode, 127)

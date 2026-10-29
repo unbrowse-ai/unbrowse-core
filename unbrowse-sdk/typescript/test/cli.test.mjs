@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { route, platformPackage } from "../dist/cli.js";
+import { route, platformPackage, appBundle, binDir } from "../dist/cli.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -55,4 +55,39 @@ test("a missing program is said plainly", () => {
   assert.equal(r.status, 127);
   assert.match(r.stderr.toString(), /can't run unb/);
   assert.ok(!existsSync(join(tmpdir(), "nowhere")));
+});
+
+/** A stand-in Unbrowse.app: the window and the programs in Contents/MacOS, each writing what it was run with. */
+function fakeApp() {
+  const app = join(mkdtempSync(join(tmpdir(), "unbrowse-app-")), "Unbrowse.app");
+  const bin = join(app, "Contents", "MacOS");
+  mkdirSync(bin, { recursive: true });
+  const said = join(app, "said");
+  for (const p of ["unbrowse-window", "unbrowse-node", "unb"]) {
+    writeFileSync(join(bin, p), `#!/bin/sh\necho "${p} $*" > "${said}"\nexit 3\n`, { mode: 0o644 });
+  }
+  return { app, bin, said };
+}
+
+test("the programs run from inside the app the package brings", () => {
+  const { app, bin, said } = fakeApp();
+  const env = { ...process.env, UNBROWSE_APP: app };
+  delete env.UNBROWSE_BIN;
+  process.env.UNBROWSE_APP = app;
+  try {
+    assert.equal(appBundle(), app);
+    assert.equal(binDir(), bin);
+  } finally {
+    delete process.env.UNBROWSE_APP;
+  }
+  const r = spawnSync(process.execPath, [cli, "whoami"], { env });
+  assert.equal(r.status, 3, r.stderr.toString());
+  assert.equal(readFileSync(said, "utf8").trim(), "unb whoami");
+});
+
+test("unbrowse app says plainly when there's no app to open", () => {
+  const env = { ...process.env, UNBROWSE_APP: join(tmpdir(), "no-such", "Unbrowse.app") };
+  const r = spawnSync(process.execPath, [cli, "app"], { env });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr.toString(), /no Unbrowse app here/);
 });
