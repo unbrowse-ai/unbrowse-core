@@ -6,7 +6,7 @@ import {UNB} from "../src/lean/UNB.sol";
 import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
 
 /// @notice Deploys the test UNB and the lean Settlement (spec §27) to a devnet, such as the
-///         node app's local Anvil. The deployer owns the faucet and is the domain admin.
+///         node app's local Anvil. The deployer owns the faucet, is the domain admin and the platform-share recipient.
 ///
 ///   forge script script/DeployLean.s.sol --rpc-url http://127.0.0.1:8545 --broadcast \
 ///     --private-key <anvil key>
@@ -19,7 +19,7 @@ contract DeployLean is Script {
     function run() external returns (UNB unb, LeanSettlement settlement) {
         vm.startBroadcast();
         unb = new UNB();
-        settlement = new LeanSettlement(unb, EPOCH_LENGTH, P_LIST, P_HOLD, UNBOND_EPOCHS);
+        settlement = new LeanSettlement(unb, EPOCH_LENGTH, P_LIST, P_HOLD, UNBOND_EPOCHS, msg.sender);
         vm.stopBroadcast();
         console.log("UNB:", address(unb));
         console.log("LeanSettlement:", address(settlement));

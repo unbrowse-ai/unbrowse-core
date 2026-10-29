@@ -279,9 +279,12 @@ impl Chain {
     }
 
     async fn deploy(&self) -> Result<Deployment, String> {
-        let p = as_signer(deployer()?).await?;
+        let signer = deployer()?;
+        let platform = signer.address();
+        let p = as_signer(signer).await?;
         let token = UNB::deploy(&p).await.map_err(|e| format!("deploy UNB: {e}"))?;
-        let settlement = LeanSettlement::deploy(&p, *token.address(), EPOCH, unb(P_LIST as f64), unb(P_HOLD as f64), UNBOND)
+        // On a devnet the deployer is the platform-share recipient; mainnet passes its own.
+        let settlement = LeanSettlement::deploy(&p, *token.address(), EPOCH, unb(P_LIST as f64), unb(P_HOLD as f64), UNBOND, platform)
             .await
             .map_err(|e| format!("deploy Settlement: {e}"))?;
         let block = p.get_block_number().await.map_err(|e| e.to_string())?;
