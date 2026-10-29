@@ -74,6 +74,28 @@ mod tests {
     }
 
     #[test]
+    fn a_header_token_is_harvested_only_from_calls_to_the_walked_host() {
+        let t = |n: &str, v: &str, h: &str| (n.to_string(), v.to_string(), h.to_string());
+        let tokens = vec![
+            t("x-csrf-token", "OURS", "www.a.test"),
+            t("x-xsrf-token", "API", "api.a.test"),
+            t("x-csrf-token-b", "OTHER", "b.test"),
+            t("x-csrf-token", "LATER_OTHER", "b.test"),
+        ];
+        // A domain cookie for the walked site lets its sibling hosts' tokens in.
+        let kept = tokens_for_host(&tokens, "www.a.test", &[".a.test".to_string()]);
+        assert_eq!(kept.get("x-csrf-token").map(String::as_str), Some("OURS"));
+        assert_eq!(kept.get("x-xsrf-token").map(String::as_str), Some("API"));
+        assert!(!kept.contains_key("x-csrf-token-b"), "another site's token stays out");
+        // With only host cookies, only calls to the walked host itself count.
+        let kept = tokens_for_host(&tokens, "www.a.test", &["www.a.test".to_string()]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept.get("x-csrf-token").map(String::as_str), Some("OURS"));
+        // No host recorded is no host's.
+        assert!(tokens_for_host(&[t("x-csrf-token", "X", "")], "www.a.test", &[]).is_empty());
+    }
+
+    #[test]
     fn sessions_absorb_over_their_own_values() {
         let mut base = MintedSession {
             cookies: HashMap::from([("a".into(), "1".into())]),
@@ -665,8 +687,9 @@ async fn walk_tab(
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
     // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
-    // its cookies, bound to them, and often handed to the page where no response shows them on their own.
-    let mut header_tokens: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // its cookies, bound to them, and often handed to the page where no response shows them on their own. Each is
+    // kept with the host its call went to, in the order sent, so only the walked host's are harvested.
+    let mut header_tokens: Vec<(String, String, String)> = Vec::new();
     let mut deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
     // Browsing: a nudge every 1.5 s, up to four, each giving the page time to answer before the walk ends.
@@ -738,11 +761,17 @@ async fn walk_tab(
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            let to_host = req
+                                .get("url")
+                                .and_then(|u| u.as_str())
+                                .and_then(|u| url::Url::parse(u).ok())
+                                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                                .unwrap_or_default();
                             for (k, v) in &headers {
                                 let name = k.to_ascii_lowercase();
                                 if name.contains("csrf") || name.contains("xsrf") {
                                     if let Some(v) = v.as_str() {
-                                        header_tokens.insert(name, v.to_string());
+                                        header_tokens.push((name, v.to_string(), to_host.clone()));
                                     }
                                 }
                             }
@@ -859,23 +888,26 @@ async fn walk_tab(
         .await
         .map_err(|e| format!("cookies: {e}"))?;
     let mut session = MintedSession::default();
-    session.tokens.extend(header_tokens);
     // Only the cookies the browser would send to the walked page: the browser also holds every frame's and every
     // other site's, and sent along they swell the request past what the site accepts.
     let host = url::Url::parse(&opts.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    let mut jar_domains: Vec<String> = Vec::new();
     if let Some(list) = cookies.pointer("/cookies").and_then(|v| v.as_array()) {
         for c in list {
             if let (Some(n), Some(v)) = (
                 c.get("name").and_then(|x| x.as_str()),
                 c.get("value").and_then(|x| x.as_str()),
             ) {
-                if !sent_to(c.get("domain").and_then(|x| x.as_str()).unwrap_or_default(), &host) {
+                let domain = c.get("domain").and_then(|x| x.as_str()).unwrap_or_default();
+                if !sent_to(domain, &host) {
                     continue;
                 }
+                jar_domains.push(domain.to_string());
                 session.cookies.insert(n.to_string(), v.to_string());
             }
         }
     }
+    session.tokens.extend(tokens_for_host(&header_tokens, &host, &jar_domains));
 
     // The walk's own log, if the caller wants it.
     if let Some(dir) = &opts.capture_dir {
@@ -927,6 +959,33 @@ async fn walk_tab(
         }
     }
     Ok(session)
+}
+
+/// The header tokens that are the walked host's: those its calls sent to the walked host itself, or to a host a
+/// domain cookie in the walked host's jar also goes to (`.example.com` reaches `api.example.com`). A browser never
+/// lets a domain cookie span two sites, so a token sent to another site, from a frame or a redirect, stays out of
+/// the walked host's session. A later token of one name replaces an earlier one, as the page sent them.
+pub fn tokens_for_host(
+    tokens: &[(String, String, String)],
+    walked: &str,
+    jar_domains: &[String],
+) -> std::collections::HashMap<String, String> {
+    let walked = walked.trim_end_matches('.').to_ascii_lowercase();
+    let ours = |to: &str| {
+        let to = to.trim_end_matches('.').to_ascii_lowercase();
+        !to.is_empty()
+            && (to == walked
+                || jar_domains
+                    .iter()
+                    .any(|d| d.starts_with('.') && sent_to(d, &to)))
+    };
+    let mut kept = std::collections::HashMap::new();
+    for (name, value, to) in tokens {
+        if ours(to) {
+            kept.insert(name.clone(), value.clone());
+        }
+    }
+    kept
 }
 
 /// Whether a cookie set for `domain` is sent to `host`: the host is the domain, or under it.
