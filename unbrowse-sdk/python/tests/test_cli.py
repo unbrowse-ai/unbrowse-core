@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -82,6 +83,22 @@ class Cli(unittest.TestCase):
         r = unbrowse("whoami", bin_dir="/nonexistent/unbrowse-bin")
         self.assertEqual(r.returncode, 127)
         self.assertIn("can't run unb", r.stderr)
+
+    def test_without_an_app_bundle_unbrowse_app_starts_the_window_beside_the_programs(self):
+        """As on Linux and Windows: the window in `bin` runs on its own after the command returns."""
+        with tempfile.TemporaryDirectory() as d:
+            said = Path(d) / "said"
+            window = Path(d) / "unbrowse-window"
+            window.write_text(f'#!/bin/sh\necho "unbrowse-window $*" > "{said}"\n')
+            window.chmod(0o644)
+            env = dict(os.environ, PYTHONPATH=str(SRC), UNBROWSE_APP="/nonexistent/Unbrowse.app", UNBROWSE_BIN=d)
+            r = subprocess.run([sys.executable, "-m", "unbrowse.cli", "app"], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for _ in range(50):
+                if said.exists():
+                    break
+                time.sleep(0.05)
+            self.assertEqual(said.read_text().strip(), "unbrowse-window")
 
 
 if __name__ == "__main__":

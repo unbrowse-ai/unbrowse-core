@@ -27,7 +27,7 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 
 ## Quick start
 
-To use it: `npm install -g unbrowse` (or `pip install unbrowse`) on an Apple silicon Mac, then `unbrowse app` to open
+To use it: `npm install -g unbrowse` (or `pip install unbrowse`) on macOS, Linux or Windows, then `unbrowse app` to open
 the window (or `unbrowse start` for the node without it). That brings the app, the node, its browser, `unb`, the agent
 skill and the client. To build it:
 

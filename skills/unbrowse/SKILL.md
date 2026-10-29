@@ -10,7 +10,7 @@ without a browser. You drive it; the owner only watches, approves big payments a
 
 ## Install (once)
 
-`npm install -g unbrowse` (or `pip install unbrowse`) brings everything on an Apple silicon Mac: the Unbrowse app (the
+`npm install -g unbrowse` (or `pip install unbrowse`) brings everything on macOS, Linux or Windows: the Unbrowse app (the
 window and the node), its browser, `unb`, the SDK and this skill. `unbrowse app` opens the window, which starts the
 node; `unbrowse start` runs the node without it. `unbrowse do …`, `unbrowse browse …` and the rest are `unb`'s
 commands. With the window open there's nothing to start.
