@@ -93,4 +93,93 @@ contract BondTest is Test {
         assertEq(Bond.forfeit(bond, unvested), uint256(bond) + unvested);
         assertGe(Bond.forfeit(bond, unvested), bond);
     }
+
+    // ── the close and join prices (UnbLaunch.closePrice, .joinPrice), against Lean's own #eval vectors ──
+    function test_price_vectors_from_lean() public pure {
+        // closePrice(floor, alpha, fallBps, B, n, f, jbar)
+        assertEq(Bond.closePrice(2000, 1250, 1250, 10000, 0, 0, 20), 8750, "quiet epoch falls one step");
+        assertEq(Bond.closePrice(2000, 1250, 1250, 10000, 20, 3, 20), 11875, "a wave with frauds rises");
+        assertEq(Bond.closePrice(2000, 1250, 1250, 2100, 0, 0, 20), 2000, "never below the floor");
+        assertEq(Bond.closePrice(2000, 2500, 1250, 10000, 0, 0, 20), 8750, "alpha past the fall clamp still clamps");
+        // joinPrice(floor, alpha, B, n, f, jbar)
+        assertEq(Bond.joinPrice(2000, 1250, 10000, 100, 0, 20), 15000, "a join in a busy epoch pays more");
+        assertEq(Bond.joinPrice(2000, 1250, 10000, 1000, 0, 20), 71250, "a bigger wave pays much more");
+        // bondNext alone (joinPressure folded in)
+        assertEq(Bond.next(2000, 1250, 10000, Bond.joinPressure(5, 0), 20), 9063, "a near-quiet epoch eases down");
+    }
+
+    function testFuzz_closePriceAtLeastFloor(uint96 floor_, uint16 a, uint16 fb, uint96 b, uint32 n, uint32 f, uint96 jbar) public pure {
+        assertGe(Bond.closePrice(floor_, a, fb, b, n, f, jbar), floor_);
+    }
+
+    function testFuzz_closePriceFallBounded(uint96 floor_, uint16 a, uint16 fb, uint96 b, uint32 n, uint32 f, uint96 jbar) public pure {
+        // The close never falls more than fallBps below the open (UnbLaunch.closePrice_fall_le).
+        vm.assume(fb <= 10_000);
+        uint256 fall = uint256(b) * fb / 10_000;
+        assertGe(Bond.closePrice(floor_, a, fb, b, n, f, jbar), b > fall ? b - fall : 0);
+    }
+
+    function testFuzz_closeEqualsNextWhenAlphaWithinFall(uint96 floor_, uint16 a, uint16 fb, uint96 b, uint32 n, uint32 f, uint96 jbar) public pure {
+        // With alpha no greater than the fall limit, the clamp never binds (UnbLaunch.closePrice_eq_formula).
+        vm.assume(a <= fb && fb <= 10_000);
+        assertEq(Bond.closePrice(floor_, a, fb, b, n, f, jbar), Bond.next(floor_, a, b, Bond.joinPressure(n, f), jbar));
+    }
+
+    function testFuzz_joinPriceAtLeastOpenAndFloor(uint96 floor_, uint16 a, uint96 b, uint32 n, uint32 f, uint96 jbar) public pure {
+        uint256 jp = Bond.joinPrice(floor_, a, b, n, f, jbar);
+        assertGe(jp, b); // never under the epoch's opening price (joinPrice_ge_open)
+        assertGe(jp, floor_); // never under the floor (joinPrice_ge_floor)
+    }
+
+    function testFuzz_joinPriceMonotone(uint96 floor_, uint16 a, uint96 b, uint32 n, uint32 n2, uint32 f, uint32 f2, uint96 jbar) public pure {
+        // More joins or more frauds in the epoch never lower what a join pays (joinPrice_mono_joins/frauds).
+        vm.assume(n <= n2 && f <= f2);
+        assertLe(Bond.joinPrice(floor_, a, b, n, f, jbar), Bond.joinPrice(floor_, a, b, n2, f2, jbar));
+    }
+
+    // ── the bond target (UnbShare.target and its theorems) ──
+    function testFuzz_targetAtLeastBond(uint96 b, uint16 m, uint96 fbar, uint96 fees) public pure {
+        assertGe(Bond.target(b, m, fbar, fees), b); // target_ge_bond
+    }
+
+    function test_targetOneBondWhenNothingFilled() public pure {
+        // No bond filled anywhere (φ̄ == 0) → every target is one bond (UnbShare.nothing_filled_one_bond).
+        assertEq(Bond.target(50_000, 10_000, 0, 123), 50_000);
+    }
+
+    function testFuzz_targetMonotoneInFees(uint96 b, uint16 m, uint96 fbar, uint96 fees, uint96 fees2) public pure {
+        vm.assume(fbar > 0 && fees <= fees2);
+        assertLe(Bond.target(b, m, fbar, fees), Bond.target(b, m, fbar, fees2)); // target_mono
+    }
+
+    function testFuzz_targetMonotoneInBond(uint96 b, uint96 b2, uint16 m, uint96 fbar, uint96 fees) public pure {
+        vm.assume(fbar > 0 && b <= b2);
+        assertLe(Bond.target(b, m, fbar, fees), Bond.target(b2, m, fbar, fees)); // target_mono_bond
+    }
+
+    function testFuzz_targetScaleFree(uint96 b, uint16 m, uint96 fbar, uint96 fees, uint8 k) public pure {
+        // Scaling every fee by one factor leaves the target unchanged (UnbShare.target_scale_free).
+        vm.assume(fbar > 0 && k > 0);
+        assertEq(Bond.target(b, m, fbar, fees), Bond.target(b, m, uint256(fbar) * k, uint256(fees) * k));
+    }
+
+    function testFuzz_waveNeverRaisesTarget(uint96 joined, uint96 close, uint16 m, uint96 fbar, uint96 fees) public pure {
+        // A join wave only lowers an existing wallet's base price, which never raises its target
+        // (UnbShare.wave_never_raises_target via basePrice + target_mono_bond).
+        vm.assume(fbar > 0);
+        assertLe(Bond.target(Bond.basePrice(joined, close), m, fbar, fees), Bond.target(joined, m, fbar, fees));
+    }
+
+    function testFuzz_fillWeightCappedAndExcessIgnored(uint96 stake, uint96 x, uint96 base) public pure {
+        assertLe(Bond.fillWeight(stake, base), 10_000); // capped at one bond
+        if (base > 0 && base <= stake) {
+            // Stake above a full bond never counts (UnbShare.excess_never_counts).
+            assertEq(Bond.fillWeight(uint256(stake) + x, base), Bond.fillWeight(stake, base));
+        }
+    }
+
+    function test_basePrice_takesTheLower() public pure {
+        assertEq(Bond.basePrice(10_000, 15_000), 10_000); // a rise leaves the base
+        assertEq(Bond.basePrice(10_000, 8_000), 8_000); // a fall lowers it
+    }
 }

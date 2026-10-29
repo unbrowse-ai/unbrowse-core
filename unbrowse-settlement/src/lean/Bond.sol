@@ -37,6 +37,71 @@ library Bond {
         return k0 + clean * gamma / BPS;
     }
 
+    /// @notice The trailing mean join rate the price reacts to, floored at `minJ` (§33.2, `UnbLaunch.jbarOf`).
+    function jbarOf(uint256 minJ, uint256 mean) internal pure returns (uint256) {
+        return minJ > mean ? minJ : mean;
+    }
+
+    /// @notice What a join pays inside an epoch: the reaction price, but never under the epoch's opening price `b`
+    ///         (R6.5, `UnbLaunch.joinPrice`). `n` joins and `f` frauds so far set the pressure.
+    function joinPrice(uint256 floor_, uint256 alpha, uint256 b, uint256 n, uint256 f, uint256 jbar)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 bn = next(floor_, alpha, b, joinPressure(n, f), jbar);
+        return bn > b ? bn : b;
+    }
+
+    /// @notice The price at an epoch's close: the reaction price, clamped so it never falls more than `fallBps` below
+    ///         the open `b` (R6.4, `UnbLaunch.closePrice`). With `alpha <= fallBps` the clamp never binds.
+    function closePrice(uint256 floor_, uint256 alpha, uint256 fallBps, uint256 b, uint256 n, uint256 f, uint256 jbar)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 bn = next(floor_, alpha, b, joinPressure(n, f), jbar);
+        uint256 fall = b * fallBps / BPS;
+        uint256 clamped = b > fall ? b - fall : 0;
+        return bn > clamped ? bn : clamped;
+    }
+
+    /// @notice A wallet's base price after an epoch close: the lower of what it was and the close (R6.10,
+    ///         `UnbShare.basePrice`). A rise never raises it; a fall lowers it, so a wave's price lands on the wave.
+    function basePrice(uint256 joined, uint256 current) internal pure returns (uint256) {
+        return joined < current ? joined : current;
+    }
+
+    /// @notice `ceil(a / d)`, and 0 when `d == 0` (`UnbShare.ceilDiv`, Nat division).
+    function ceilDiv(uint256 a, uint256 d) internal pure returns (uint256) {
+        if (d == 0) return 0;
+        return (a + d - 1) / d;
+    }
+
+    /// @notice How much of its base price a wallet has filled, in bps, capped at one bond; a wallet with no base counts
+    ///         as fully filled (`UnbShare.fillWeight`). Stake above a full bond never counts.
+    function fillWeight(uint256 stake, uint256 base) internal pure returns (uint256) {
+        if (base == 0) return BPS;
+        uint256 w = stake * BPS / base;
+        return w < BPS ? w : BPS;
+    }
+
+    /// @notice The clean fees per filled bond `φ̄` (bps-scaled): all earners' clean fees over the sum of their filled
+    ///         shares (`UnbShare.refFees`). Zero when no bond is filled.
+    function refFees(uint256 feesSum, uint256 weightSum) internal pure returns (uint256) {
+        if (weightSum == 0) return 0;
+        return feesSum * BPS / weightSum;
+    }
+
+    /// @notice A wallet's bond target: at least its base price `b`, more for a wallet whose clean fees `fees` are above
+    ///         the clean fees per filled bond `fbar` (R6.22, `UnbShare.target`). `m` (bps) is the share multiple; reads
+    ///         no price, so scaling every fee by one factor leaves it unchanged. `fbar == 0` (no bond filled) gives one
+    ///         bond, `b`.
+    function target(uint256 b, uint256 m, uint256 fbar, uint256 fees) internal pure returns (uint256) {
+        uint256 scaled = ceilDiv(b * m * fees, BPS * fbar);
+        return b > scaled ? b : scaled;
+    }
+
     /// @notice Whether a claim made at `claimEpoch` has vested by `nowEpoch`: `v` epochs have passed (proof `vested`).
     function isVested(uint256 claimEpoch, uint256 v, uint256 nowEpoch) internal pure returns (bool) {
         return claimEpoch + v <= nowEpoch;
