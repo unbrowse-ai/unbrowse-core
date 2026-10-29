@@ -112,8 +112,10 @@ pub fn view(a: *App, c: *ui.Context) void {
         }
     }
     const sessions = a.store.list(.sessions);
-    const t = look.tableHead(c, "Live sessions on this node", fmt.count(fa, @floatFromInt(sessions.len)), &session_cols);
+    var import_clicked = false;
+    const t = look.tableHeadAction(c, "Live sessions on this node", fmt.count(fa, @floatFromInt(sessions.len)), &session_cols, "Import a site's session", &import_clicked);
     defer t.end();
+    if (import_clicked) a.open(.import_session);
     if (sessions.len == 0) {
         look.rule(c);
         return look.empty(c, "No live sessions. The first call to a site walks it once and keeps the session here.");
@@ -152,6 +154,7 @@ pub fn dialogs(a: *App, c: *ui.Context) void {
         .code_key => codeKey(a, c),
         .forget_session => forget(a, c),
         .import_logins => importLogins(a, c),
+        .import_session => importSession(a, c),
         else => {},
     }
 }
@@ -309,6 +312,32 @@ fn importLogins(a: *App, c: *ui.Context) void {
             if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
             if (look.primary(c, "Choose export file", .{ .size = .md, .loading = a.store.isBusy("import") })) pickExport(a);
         }
+    }
+    _ = d.end();
+}
+
+/// Import the owner's browser session for one site: the node copies that browser's cookie store into a throwaway
+/// profile, opens it with no window, and keeps the cookies for this site alone as the node's session for it.
+fn importSession(a: *App, c: *ui.Context) void {
+    const d = kit.dialog(c, "importsession", &a.dialog_open, .{
+        .title = "Import a site's session",
+        .description = "Name a site you're signed in to in your browser. The node reads that browser's cookies for that one site and keeps them as its session, so its first call is already signed in. No window opens, and no other site's cookies are read.",
+        .ok = "",
+        .cancel = "",
+    }) orelse return;
+    {
+        const f = look.field(c, "Site", .{ .hint = "The browser the node uses (change it in Settings) is the one read." });
+        _ = ui.textField(c, &a.fields[0], .{ .width = .fill, .placeholder = "github.com" });
+        f.end();
+    }
+    if (a.err.len > 0) look.failText(c, a.err.get());
+    {
+        const f = footer(c);
+        defer f.end();
+        if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
+        const host = a.field(0);
+        if (look.primary(c, "Import session", .{ .size = .md, .disabled = host.len == 0, .loading = a.store.isBusy("importsession") }))
+            a.store.actWith(.close, "importsession", "import_session", .{ .host = host });
     }
     _ = d.end();
 }
