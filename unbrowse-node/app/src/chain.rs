@@ -295,6 +295,12 @@ impl Chain {
     pub fn deployed(&self) -> Result<Deployment, String> {
         self.deployment.lock().unwrap().clone().ok_or_else(|| "the local chain is still starting".into())
     }
+
+    /// Whether the chain the node reads runs on this machine, as the devnet's Anvil does: then only nodes on this
+    /// machine share its registry, and the peer network stays on loopback.
+    pub fn is_local(&self) -> bool {
+        url().host_str().is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+    }
 }
 
 /// A provider that signs as `signer`, paying its own gas (devnet: topped up from the deployer when it runs low).
