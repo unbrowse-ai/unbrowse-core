@@ -251,7 +251,7 @@ fn pricingDialog(a: *App, c: *ui.Context) void {
         look.label(c, "Adjust with demand");
         look.small(c, "Once an epoch: up a tenth when more paid fetches came than the epoch before, down a tenth when fewer or none, never past your bounds.");
         w.end();
-        _ = ui.toggle(c, "", &a.auto_fee);
+        _ = look.toggle(c, &a.auto_fee);
     }
     const bad_bounds = a.auto_fee and (floor <= 0 or ceiling < floor);
     if (a.auto_fee) {

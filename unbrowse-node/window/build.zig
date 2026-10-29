@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addOptions("build_options", options);
     // The U-magnet (app/icons, drawn by make.sh): the Dock's icon while the window runs.
     exe.root_module.addAnonymousImport("app_icon", .{ .root_source_file = b.path("../app/icons/icon.png") });
+    art(b, exe.root_module);
     b.installArtifact(exe);
 
     // `zig build app`: Unbrowse.app in zig-out, for the Dock and Finder: the window, its icon, and the web window's
@@ -61,5 +62,18 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "nanoui", .module = nanoui }},
     }) });
-    b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
+    art(b, tests.root_module);
+    const run_tests = b.addRunArtifact(tests);
+    // With UNB_SNAP_DIR the run writes each test's frame there: the point of it, so it always runs.
+    if (b.graph.environ_map.get("UNB_SNAP_DIR") != null) run_tests.has_side_effects = true;
+    b.step("test", "Run the tests").dependOn(&run_tests.step);
+}
+
+/// The web window's art (app/ui/src/art), the one copy both windows draw: the U mark and Uni in each of the film's
+/// moods, as `art_mark` and `uni_<mood>` (src/art.zig).
+fn art(b: *std.Build, m: *std.Build.Module) void {
+    m.addAnonymousImport("art_mark", .{ .root_source_file = b.path("../app/ui/src/art/mark.png") });
+    inline for (.{ "neutral", "happy", "sleepy", "nervous", "surprised", "idea", "thinking", "proud", "determined" }) |mood| {
+        m.addAnonymousImport("uni_" ++ mood, .{ .root_source_file = b.path("../app/ui/src/art/uni-" ++ mood ++ ".png") });
+    }
 }
