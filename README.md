@@ -14,6 +14,7 @@ values as inputs. An agent says what it wants; the node calls the route that doe
 | [`unbrowse-browser/`](unbrowse-browser) | The browser the node learns from: a fork of agent-browser that records every request and typed value | Rust |
 | [`unbrowse-sdk/`](unbrowse-sdk) | `unbrowse` for npm and PyPI: the node, its browser, the agent skill and the client in one package | TypeScript, Python |
 | [`unbrowse-settlement/`](unbrowse-settlement) | The settlement contracts that pay contributors, sites and the network for each call | Solidity |
+| [`unbrowse-telemetry/`](unbrowse-telemetry) | The worker that takes nodes' anonymous usage events ([what is sent](#usage-telemetry)) | JavaScript |
 | [`skills/`](skills) | Agent skills that teach an agent to use the node | Markdown |
 
 ```
@@ -24,6 +25,37 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 
 [AGENTS.md](AGENTS.md) explains the pipeline (mint, walk, trace, route, call) and the rules learned building it.
 [CLAUDE.md](CLAUDE.md) adds the one rule every change follows: fixes are general, never written for one site.
+
+## Usage telemetry
+
+The node tells Unbrowse how it is used, so we can show the network is used and fix what breaks. It is on by default
+in a release (a build from source sends nothing unless `UNBROWSE_TELEMETRY=1`), it says so when it starts, and one
+command turns it off:
+
+```bash
+unbrowse-node telemetry off      # kept in ~/.unbrowse/telemetry.json; `unbrowse-node telemetry` shows the state
+UNBROWSE_TELEMETRY=0             # in the environment: off, whatever the file says
+```
+
+**What is sent**, in batches to `telemetry.unbrowse.ai` ([`unbrowse-telemetry/`](unbrowse-telemetry)), and nothing else:
+
+| Field | What it is |
+|---|---|
+| `event` | `node_start` (the node started) or `tool_call` (an agent called a tool) |
+| `version`, `os` | the node's version, and `macos`, `linux` or `windows` |
+| `install_id` | a random id drawn once for this install, tied to nothing else: not your identity, wallet, machine or name |
+| `tool` | which agent tool or API route: `unbrowse_do`, `unbrowse_call`, `/v1/routes/{id}/call`, … (never which route) |
+| `outcome`, `error_class` | `ok`, `failed` (the site's call failed) or `error` (the node refused it), and a coarse class: `not_found`, `forbidden`, `site`, … |
+| `duration_ms` | how long the call took |
+
+**Never sent:** URLs, sites or host names, page content, requests or answers, route ids, goals or inputs, cookies,
+passwords, passkeys, vault entries, keys, wallet addresses, user or machine names, or your IP address. Every field and
+value is checked against a fixed list before it is queued, and again by the worker, which refuses a batch with any
+other field or anything that looks like an address. The worker keeps each event and the hour it arrived; it never
+reads or keeps the caller's IP address.
+
+Telemetry never slows the node: an event is queued without waiting, a full queue drops it, and a batch the worker
+doesn't take within a few seconds is dropped, never retried. With the worker down, everything works the same.
 
 ## Quick start
 
