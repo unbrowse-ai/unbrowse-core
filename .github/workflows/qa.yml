@@ -6,6 +6,11 @@
 # Needs a Claude credential as a repository secret: ANTHROPIC_API_KEY (an API key) or CLAUDE_CODE_OAUTH_TOKEN (a
 # subscription, from `claude setup-token`). `/install-github-app` in Claude Code adds either. Without one the job says
 # so and passes.
+#
+# The agent reads pages anyone can write, so its job holds nothing it could hand on: a read-only token, kept off the
+# disk, no OIDC, no cache another job reads, no shell or file reads outside the work tree, and a report scrubbed of
+# anything shaped like a key before it leaves. The comment goes on from a job of its own that runs nothing of the
+# pull request's and nothing the agent wrote, only posts its report.
 name: QA
 
 on:
@@ -17,10 +22,7 @@ concurrency:
   group: qa-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
-  pull-requests: write
-  id-token: write
+permissions: {}
 
 jobs:
   qa:
@@ -28,6 +30,10 @@ jobs:
     if: github.event.pull_request.draft != true
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      ran: ${{ steps.auth.outputs.ok }}
     steps:
       - id: auth
         env:
@@ -42,10 +48,13 @@ jobs:
 
       - if: steps.auth.outputs.ok == 'true'
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - if: steps.auth.outputs.ok == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # Restored, never saved: the tree this job ends with has been in reach of the agent's Write.
       - if: steps.auth.outputs.ok == 'true'
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         id: vendor
         with:
           path: unbrowse-node/vendor
@@ -53,8 +62,9 @@ jobs:
       - if: steps.auth.outputs.ok == 'true' && steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
+      # Under a key of QA's own: no other job, and no release, restores it.
       - if: steps.auth.outputs.ok == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: qa
           workspaces: |
@@ -116,24 +126,34 @@ jobs:
           github_token: ${{ github.token }}
           prompt: |
             Read .github/qa/checklist.md and do what it says. VAULT_READY: ${{ env.VAULT_READY }}.
+          # The node's tools, Read for the checklist and Write for the report. No shell, no web of its own, and nothing
+          # read from the runner's temp folder, where the node's keys and the MCP config are.
           claude_args: >-
             --mcp-config ${{ runner.temp }}/mcp.json
             --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,Read,Write"
+            --disallowedTools "Bash,WebFetch,WebSearch,Edit,NotebookEdit,Glob,Grep,Read(/${{ runner.temp }}/**)"
             --max-turns 80
 
-      - name: Report
+      # Nothing shaped like a key leaves in the report: the node's owner token by value, and agent keys, GitHub tokens
+      # and Anthropic keys by their shape.
+      - name: Scrub the report
         if: always() && steps.auth.outputs.ok == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
         run: |
           [ -f qa-report.md ] || echo "Claude QA wrote no report: see the QA step's log." > qa-report.md
-          { echo "## Claude QA"; echo; cat qa-report.md; } > "$RUNNER_TEMP/comment.md"
-          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "$PR" ]; then
-            gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md" --edit-last --create-if-none
-          fi
-          jq -e '.pass == true' qa-verdict.json > /dev/null || { echo "::error::Claude QA found a failing check"; exit 1; }
+          OWNER_TOKEN=$(cat "$UNBROWSE_HOME/owner.token" 2>/dev/null || true) perl -pi -e '
+            s/\Q$ENV{OWNER_TOKEN}\E/[redacted]/g if length $ENV{OWNER_TOKEN};
+            s/\bunb_[A-Za-z0-9_.-]+/[redacted]/g;
+            s/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/[redacted]/g;
+            s/\bsk-ant-[A-Za-z0-9_-]+/[redacted]/g;
+          ' qa-report.md
+      - if: always() && steps.auth.outputs.ok == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: qa-report
+          path: qa-report.md
+      - name: Verdict
+        if: always() && steps.auth.outputs.ok == 'true'
+        run: jq -e '.pass == true' qa-verdict.json > /dev/null || { echo "::error::Claude QA found a failing check"; exit 1; }
 
       - if: always() && steps.auth.outputs.ok == 'true'
         uses: actions/upload-artifact@v7
@@ -141,3 +161,32 @@ jobs:
           name: qa-node-log
           path: ${{ runner.temp }}/node.log
           if-no-files-found: ignore
+
+  # The comment, from a job that checks nothing out and runs nothing the agent wrote: it only posts the scrubbed report.
+  report:
+    name: QA report
+    needs: qa
+    if: always() && needs.qa.outputs.ran == 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: qa-report
+          path: ${{ runner.temp }}/qa
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          report="$RUNNER_TEMP/qa/qa-report.md"
+          mkdir -p "$RUNNER_TEMP/qa"
+          [ -f "$report" ] || echo "Claude QA wrote no report: see the QA job's log." > "$report"
+          { echo "## Claude QA"; echo; cat "$report"; } > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$PR" ]; then
+            gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md" --edit-last --create-if-none
+          fi
