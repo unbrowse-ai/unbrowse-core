@@ -5965,7 +5965,7 @@ async fn handle_inspect(state: &mut DaemonState) -> Result<Value, String> {
     let proxy_handle = mgr.client.inspect_handle();
 
     let server = InspectServer::start(proxy_handle, target_id, chrome_hp).await?;
-    let url = format!("http://127.0.0.1:{}", server.port());
+    let url = server.url();
     open_url_in_browser(&url);
 
     state.inspect_server = Some(server);
@@ -9539,6 +9539,9 @@ fn stream_file_path(session_id: &str) -> PathBuf {
 }
 
 fn write_stream_file(session_id: &str, port: u16) -> Result<(), String> {
+    super::stream::write_stream_token_file(session_id).map_err(|e| {
+        format!("Failed to write stream token for '{}': {}", session_id, e)
+    })?;
     let path = stream_file_path(session_id);
     fs::write(&path, port.to_string()).map_err(|e| {
         format!(
@@ -9550,6 +9553,7 @@ fn write_stream_file(session_id: &str, port: u16) -> Result<(), String> {
 }
 
 fn remove_stream_file(session_id: &str) -> Result<(), String> {
+    super::stream::remove_stream_token_file(session_id);
     let path = stream_file_path(session_id);
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),

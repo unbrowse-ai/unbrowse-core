@@ -317,7 +317,9 @@ fn extract_image_path(text: &str) -> Option<String> {
             return Some(trimmed.to_string());
         }
         for suffix in [".png", ".jpg", ".jpeg"] {
-            if let Some(pos) = trimmed.to_lowercase().rfind(suffix) {
+            // ASCII lowercasing keeps every byte offset, so `pos` indexes
+            // `trimmed` too; Unicode lowercasing can change the length.
+            if let Some(pos) = trimmed.to_ascii_lowercase().rfind(suffix) {
                 let end = pos + suffix.len();
                 let candidate = &trimmed[..end];
                 let start = candidate
@@ -403,11 +405,7 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "close",
     "quit",
     "exit",
-    "inspect",
     "auth",
-    "confirm",
-    "deny",
-    "connect",
     "cookies",
     "storage",
     "window",
@@ -463,10 +461,38 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "skills",
 ];
 
-const ALLOWED_GLOBAL_FLAGS: &[&str] = &["--session", "--engine"];
+/// Commands the chat never runs, because each widens what the model can reach
+/// or decides what only the owner may decide: `inspect` opens a raw DevTools
+/// endpoint that outlives the turn, `connect` points the session at another
+/// browser, and `confirm`/`deny` answer a confirmation the owner was asked for.
+const OWNER_ONLY_COMMANDS: &[&str] = &["inspect", "connect", "confirm", "deny"];
+
+/// Global flags the model may use. Every other CLI global flag (a profile, an
+/// executable, extensions, init scripts, a CDP endpoint, a policy ...) changes
+/// what the session's browser is or may do, and the CLI reads global flags at
+/// any position in argv, so the gate refuses them wherever they appear.
+const ALLOWED_GLOBAL_FLAGS: &[&str] = &[
+    "--session",
+    "--engine",
+    "--json",
+    "--headed",
+    "--annotate",
+    "--headers",
+    "--content-boundaries",
+    "--max-output",
+    "-q",
+    "--quiet",
+    "-v",
+    "--verbose",
+];
 
 fn is_allowed_chat_command(command: &str) -> bool {
-    ALLOWED_COMMANDS.contains(&command)
+    ALLOWED_COMMANDS.contains(&command) && !OWNER_ONLY_COMMANDS.contains(&command)
+}
+
+/// Whether the CLI reads `word` as one of its global flags, wherever it sits.
+fn is_cli_global_flag(word: &str) -> bool {
+    word.starts_with('-') && crate::flags::clean_args(&[word.to_string()]).is_empty()
 }
 
 /// Returns the text before the first unquoted `;` or `&&`, using the same
@@ -493,19 +519,45 @@ fn first_chat_command(command: &str) -> &str {
 }
 
 /// Builds CLI arguments for one chat tool call, blocking commands outside the
-/// chat allowlist.
+/// chat allowlist. The whole argv is checked, not just its first word, because
+/// the CLI reads global flags anywhere in it. A `--session` other than the
+/// chat's own is refused here; `execute_chat_tool` also lets the chat drive a
+/// session it started itself.
 fn chat_command_args(session: &str, command: &str) -> Result<Vec<String>, String> {
+    chat_command_args_with(session, command, &|_| false)
+}
+
+fn chat_command_args_with(
+    session: &str,
+    command: &str,
+    may_use_session: &dyn Fn(&str) -> bool,
+) -> Result<Vec<String>, String> {
     let single = first_chat_command(command);
     let stripped = single.strip_prefix("agent-browser ").unwrap_or(single);
     let words = crate::commands::shell_words_split(stripped);
+
+    if let Some(flag) = words
+        .iter()
+        .find(|word| is_cli_global_flag(word) && !ALLOWED_GLOBAL_FLAGS.contains(&word.as_str()))
+    {
+        return Err(format!(
+            "Blocked: the chat cannot set '{flag}'; it changes what the session's browser is."
+        ));
+    }
 
     let mut global_flags: Vec<String> = Vec::new();
     let mut cmd_words: Vec<String> = Vec::new();
     let mut has_session_flag = false;
     let mut i = 0;
     while i < words.len() {
-        if ALLOWED_GLOBAL_FLAGS.contains(&words[i].as_str()) {
+        if words[i] == "--session" || words[i] == "--engine" {
             if words[i] == "--session" {
+                let target = words.get(i + 1).map(String::as_str).unwrap_or("");
+                if target != session && !may_use_session(target) {
+                    return Err(format!(
+                        "Blocked: the chat drives its own session '{session}' or one it started, not '{target}'."
+                    ));
+                }
                 has_session_flag = true;
             }
             global_flags.push(words[i].clone());
@@ -529,6 +581,17 @@ fn chat_command_args(session: &str, command: &str) -> Result<Vec<String>, String
         ));
     }
 
+    // A batch runs each argument as a command of its own, in the outer
+    // session, so each one passes the same gate.
+    if first_cmd == "batch" {
+        for inner in cmd_words[1..].iter().filter(|word| *word != "--bail") {
+            let inner_args = chat_command_args(session, inner)?;
+            if inner_args.iter().any(|word| word == "batch") {
+                return Err("Blocked: a batch cannot hold another batch.".to_string());
+            }
+        }
+    }
+
     let mut args: Vec<String> = Vec::new();
     if !has_session_flag {
         args.push("--session".into());
@@ -539,8 +602,32 @@ fn chat_command_args(session: &str, command: &str) -> Result<Vec<String>, String
     Ok(args)
 }
 
+/// Sessions this chat process started, which it may keep driving.
+static CHAT_STARTED_SESSIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A session other than the chat's own is the chat's only when the chat
+/// started it: it is not running yet (this call starts it), or an earlier call
+/// from this process started it. A running session someone else started, such
+/// as another tool's logged-in browser, is out of reach.
+fn chat_may_use_session(target: &str) -> bool {
+    if target.is_empty() || target.starts_with('-') {
+        return false;
+    }
+    let mut started = CHAT_STARTED_SESSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if started.iter().any(|name| name == target) {
+        return true;
+    }
+    if crate::connection::daemon_ready(target) {
+        return false;
+    }
+    started.push(target.to_string());
+    true
+}
+
 pub(crate) async fn execute_chat_tool(session: &str, command: &str) -> String {
-    let args = match chat_command_args(session, command) {
+    let args = match chat_command_args_with(session, command, &chat_may_use_session) {
         Ok(args) => args,
         Err(e) => return e,
     };
@@ -550,10 +637,8 @@ pub(crate) async fn execute_chat_tool(session: &str, command: &str) -> String {
     };
 
     let mut cmd = tokio::process::Command::new(&exe);
-    cmd.args(&args)
-        .env_remove("AGENT_BROWSER_DASHBOARD")
-        .env_remove("AGENT_BROWSER_DASHBOARD_PORT")
-        .env_remove("AGENT_BROWSER_STREAM_PORT");
+    super::strip_server_env(&mut cmd);
+    cmd.args(&args);
 
     match cmd.output().await {
         Ok(output) => {
@@ -1049,12 +1134,98 @@ mod tests {
             .split('"')
             .skip(1)
             .step_by(2)
-            .filter(|c| !MANAGEMENT.contains(c) && !is_allowed_chat_command(c))
+            .filter(|c| {
+                !MANAGEMENT.contains(c)
+                    && !OWNER_ONLY_COMMANDS.contains(c)
+                    && !is_allowed_chat_command(c)
+            })
             .collect();
         assert!(
             missing.is_empty(),
             "chat blocks browser commands: {missing:?}"
         );
+    }
+
+    #[test]
+    fn the_chat_model_cannot_open_a_devtools_endpoint_or_answer_a_confirmation() {
+        for command in [
+            "inspect",
+            "agent-browser inspect",
+            "confirm c1",
+            "deny c1",
+            "connect 9222",
+            "batch \"confirm c1\"",
+            "batch 'snapshot' 'inspect'",
+            "batch \"batch 'confirm c1'\"",
+        ] {
+            assert!(
+                chat_command_args("s", command).is_err(),
+                "chat ran an owner-only command: {command}"
+            );
+        }
+        assert!(chat_command_args("s", "batch 'snapshot -i' 'get title'").is_ok());
+    }
+
+    #[test]
+    fn a_launch_flag_anywhere_in_the_argv_is_refused() {
+        for command in [
+            "--profile Default open about:blank",
+            "open about:blank --profile Default",
+            "open about:blank --executable-path /tmp/x",
+            "snapshot --extension /tmp/ext",
+            "get title --init-script /tmp/a.js",
+            "open file:///etc/hosts --allow-file-access",
+            "open about:blank --args --no-sandbox",
+            "open about:blank --auto-connect",
+            "open about:blank --cdp 9222",
+            "open about:blank --state /tmp/state.json",
+            "open about:blank --action-policy /tmp/p.json",
+            "batch 'open about:blank --profile Default'",
+        ] {
+            let refused = chat_command_args("s", command);
+            assert!(refused.is_err(), "launch flag passed the gate: {command}");
+        }
+        // Flags the model is taught, wherever they sit, still pass.
+        for command in [
+            "webmcp list search --frame f1 --json",
+            "open example.com --headed",
+            "screenshot --annotate",
+            "--engine lightpanda open example.com",
+        ] {
+            let args = chat_command_args("s", command).unwrap();
+            let flags = crate::flags::parse_flags(&args);
+            assert!(
+                flags.profile.is_none() && flags.executable_path.is_none(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_chat_cannot_reach_a_session_it_did_not_start() {
+        assert!(chat_command_args("s", "--session s get title").is_ok());
+        let reach = chat_command_args("s", "--session browse_other cookies");
+        assert!(reach.is_err(), "reached another session: {reach:?}");
+        let later = chat_command_args("s", "get title --session browse_other");
+        assert!(later.is_err(), "reached another session: {later:?}");
+
+        let started = |name: &str| name == "mine-new";
+        assert_eq!(
+            chat_command_args_with("s", "--session mine-new open example.com", &started).unwrap(),
+            ["--session", "mine-new", "open", "example.com"]
+        );
+    }
+
+    #[test]
+    fn page_text_with_case_changing_unicode_never_panics_the_image_lookup() {
+        for text in [
+            "\u{0130}.png",
+            "- StaticText \"\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}.png\"",
+            "\u{212A}\u{212A}x.png\u{00E9}",
+            "\u{0130}\u{0130} saved to ./nope.JPG",
+        ] {
+            assert_eq!(extract_image_path(text), None, "{text:?}");
+        }
     }
 
     fn parse_chat(command: &str) -> (crate::flags::Flags, Value) {
