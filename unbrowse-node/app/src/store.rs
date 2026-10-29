@@ -367,6 +367,34 @@ pub fn save_pricing(p: &Pricing) -> Result<(), String> {
     write_json(&home().join("pricing.json"), p)
 }
 
+/// A route this node holds for another contributor (§6 serving role, R4.3): the node stores its listing and serves
+/// it, so a seeker that routes through this node names it as the server and it earns the serving share. The listing
+/// is light metadata; the `storage_gb` setting bounds how many are kept.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct HeldRoute {
+    pub entry_id: String,
+    pub site: String,
+    pub contributor: String,
+    pub description: String,
+    pub fee: f64,
+    pub held_at: u64,
+}
+
+/// The hosts the node's browser has walked (one profile folder each). A holder serves routes for the sites it engages,
+/// and these are part of what it engages.
+pub fn walked_hosts() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(home().join("profiles")) else { return Vec::new() };
+    dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|h| h.contains('.')).collect()
+}
+
+pub fn load_held() -> Vec<HeldRoute> {
+    read_json(&home().join("held.json"))
+}
+
+pub fn save_held(held: &[HeldRoute]) -> Result<(), String> {
+    write_json(&home().join("held.json"), &held.to_vec())
+}
+
 pub fn load_settings() -> Settings {
     read_json(&home().join("settings.json"))
 }

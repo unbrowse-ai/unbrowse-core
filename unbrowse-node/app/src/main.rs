@@ -1107,6 +1107,7 @@ fn main() {
                 if let Err(e) = reprice(&n).await {
                     eprintln!("pricing: {e}");
                 }
+                peers::hold_tick(&n).await;
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
