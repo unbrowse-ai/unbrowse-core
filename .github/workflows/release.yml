@@ -148,7 +148,8 @@ jobs:
 
       - name: Check the programs run
         run: |
-          UNBROWSE_AGENT_TOKEN=check unbrowse-node/target/release/unb$EXE 2>&1 | grep -q '^usage: unb'
+          # unb says its usage and exits 2.
+          { UNBROWSE_AGENT_TOKEN=check unbrowse-node/target/release/unb$EXE 2>&1 || true; } | grep -q '^usage: unb'
           unbrowse-browser/cli/target/release/agent-browser$EXE --version
       - uses: actions/upload-artifact@v7
         with:
