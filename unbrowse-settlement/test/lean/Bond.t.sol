@@ -178,6 +178,13 @@ contract BondTest is Test {
         }
     }
 
+    function testFuzz_targetAtMultiple(uint96 b, uint96 fbar, uint16 k) public pure {
+        // A wallet with k× the clean fees per filled bond owes a target of at least k bonds (UnbShare.target_at_multiple):
+        // the required stake follows your share of the fees. Stake still buys no earnings and no capacity.
+        vm.assume(fbar > 0);
+        assertGe(Bond.target(b, 10_000, fbar, uint256(k) * fbar), uint256(k) * b);
+    }
+
     function test_basePrice_takesTheLower() public pure {
         assertEq(Bond.basePrice(10_000, 15_000), 10_000); // a rise leaves the base
         assertEq(Bond.basePrice(10_000, 8_000), 8_000); // a fall lowers it
