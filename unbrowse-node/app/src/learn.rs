@@ -742,6 +742,27 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     Ok((i, reasons))
 }
 
+/// The page's own document when it serves the answer in its content: the last main GET that returned substantial
+/// HTML — many links or a long body — the way a server-rendered page (a news front page, a listing, an article)
+/// does. A bare form or login page, with little content, is not kept: it needs interaction, which is browse, not a
+/// route. This is the fallback when no call on the page answers the goal, since the agent pointed at this page.
+fn document_answer(trace: &Trace) -> Option<usize> {
+    (0..trace.exchanges.len()).rev().find(|&i| {
+        let e = &trace.exchanges[i];
+        if !(e.is_main_document() && e.method.eq_ignore_ascii_case("GET") && e.status < 400) {
+            return false;
+        }
+        let Some(body) = e.response_body.as_deref() else { return false };
+        if !unbrowse_learn::page::is_html(body) {
+            return false;
+        }
+        let page = unbrowse_learn::page::read(body, &e.url);
+        let links = page["links"].as_array().map(|a| a.len()).unwrap_or(0);
+        let text = page["text"].as_str().map(str::len).unwrap_or(0);
+        links >= 5 || text >= 1000
+    })
+}
+
 /// The distinctive words of what the agent read: names, numbers, handles; not the goal's words, and not the short
 /// words any page has.
 fn read_words(read: &[String], goal: &[String]) -> Vec<String> {
@@ -824,10 +845,15 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     });
     let (index, by, reasons) = match model_pick(trace, &view, goal) {
         Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
-        None => {
-            let (i, reasons) = rule_pick(trace, &view, goal, &query_values, scores)?;
-            (i, "the rule", reasons)
-        }
+        None => match rule_pick(trace, &view, goal, &query_values, scores) {
+            Ok((i, reasons)) => (i, "the rule", reasons),
+            // No call answers, but a page the agent opened that serves the answer in its own content is the answer
+            // itself: for a server-rendered page the route is just the GET that returns the HTML.
+            Err(e) => match document_answer(trace) {
+                Some(i) => (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()]),
+                None => return Err(e),
+            },
+        },
     };
     drop(guard);
     if let Some(c) = at(index) {
@@ -1357,11 +1383,24 @@ fn learn_from_session(
         .chain(page_address(&page))
         .collect();
     let reports_a_page = |e: &Exchange| pages.iter().any(|p| reports_the_page(&e.url, e.request_body.as_deref(), p));
+    // A beacon that happens to carry what was typed is not the call that sent it: a named telemetry endpoint, or a
+    // third-party POST to a root path that answers with nothing (the typed word rode along in an opaque body) is
+    // reporting, not the page's data (#24). The automatic path filters these the way goal learning does.
+    let reporting = |e: &Exchange| {
+        let req: Option<serde_json::Value> = e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok());
+        if unbrowse_learn::verify::telemetry_endpoint(&e.url, req.as_ref(), None) {
+            return true;
+        }
+        let off_site = e.url.host_str().is_some_and(|h| !unbrowse_learn::identity::on_site(h, site));
+        let root = matches!(e.url.path(), "" | "/");
+        let no_answer = e.response_body.as_deref().map(|b| b.trim().is_empty()).unwrap_or(true);
+        e.method.eq_ignore_ascii_case("POST") && off_site && root && no_answer
+    };
     let send_of = |a: &unbrowse_learn::Action| -> Option<Sent> {
         let value = a.value.clone().unwrap_or_default();
         let call = (0..trace.exchanges.len()).find(|&i| {
             let (e, t) = (&trace.exchanges[i], session.time_of(i));
-            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site)
+            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site) && !reporting(e)
         });
         let frame = session.sockets.iter().position(|f| {
             f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
@@ -1609,6 +1648,37 @@ mod tests {
         rule_pick(&trace, &view, goal, &values, scores).map(|(i, _)| format!("{} {}", trace.exchanges[i].method, trace.exchanges[i].url.path()))
     }
 
+    /// Like `picked`, but with the document fallback `pick_and_keep` applies when no call answers.
+    fn picked_full(url: &str, goal: &str, exchanges: Vec<Exchange>) -> Result<String, String> {
+        let trace = Trace { exchanges, inputs: Vec::new() };
+        let site = site_of(url::Url::parse(url).unwrap().host_str().unwrap());
+        let view = view_of("t", url, &site, &trace, 0);
+        let (in_path, _) = path_inputs(url, goal, &trace);
+        let values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
+        let scores = rule_scores(&trace, &view, goal, &values, &[]);
+        let i = match rule_pick(&trace, &view, goal, &values, scores) {
+            Ok((i, _)) => i,
+            Err(e) => document_answer(&trace).ok_or(e)?,
+        };
+        Ok(format!("{} {}", trace.exchanges[i].method, trace.exchanges[i].url.path()))
+    }
+
+    /// A server-rendered page is its own answer: no call carries the goal words, but the page the agent opened
+    /// serves the content, so its GET is kept as the route. A bare login page, with little content, is not — it
+    /// needs interaction (the Hacker News front page vs a login form) (#1 of the QA report).
+    #[test]
+    fn a_server_rendered_page_is_its_own_route() {
+        // The HN front page: one GET, many story links, no API call. No word of "top stories" in it.
+        let stories: String = (0..30).map(|i| format!("<tr><td><a href='https://news.ycombinator.com/item?id={i}'>A deep dive into widget number {i}</a></td></tr>")).collect();
+        let hn = walked("GET", "https://news.ycombinator.com/", &format!("<html><body><table>{stories}</table></body></html>"), true);
+        assert_eq!(picked_full("https://news.ycombinator.com/", "top stories", vec![hn]).as_deref(), Ok("GET /"));
+
+        // A login form: a GET with a couple of links and a password field, little content. It needs typing, so it
+        // stays browse, not a route.
+        let login = walked("GET", "https://the-internet.herokuapp.com/login", r#"<html><body><h2>Login Page</h2><form><input type="text"/><input type="password"/><button>Login</button></form><a href="/">home</a></body></html>"#, true);
+        assert!(picked_full("https://the-internet.herokuapp.com/login", "sign in", vec![login]).is_err(), "a bare login form is not a document route");
+    }
+
     fn card(name: &str, price: &str) -> serde_json::Value {
         serde_json::json!({"productCard": {"infoFields": [{"text": name}, {"text": format!("From {price}")}]}})
     }
@@ -1828,6 +1898,36 @@ mod tests {
         let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
         assert_eq!(route.site, "www.shop.example", "the page sent the search, not the ad bid: {}", route.path);
+    }
+
+    /// The walk that exposed it: a dictionary search typed a word; a third-party beacon POST to a root path carried
+    /// the word in an opaque body and answered with nothing, before the site's own search call. Automatic learning
+    /// must keep the site's search, not the beacon (#24).
+    #[test]
+    fn automatic_learning_keeps_the_search_over_a_beacon() {
+        let xhr = |t: f64, method: &str, url: &str, rmime: &str, req_mime: &str, req: &str, body: &str| {
+            let post = if req.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"{req_mime}","text":{}}}"#, serde_json::to_string(req).unwrap()) };
+            format!(
+                r#"{{"type":"exchange","t":{t},"resourceType":"XHR","entry":{{"request":{{"method":"{method}","url":"{url}","headers":[]{post}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"{rmime}","text":{}}}}}}}}}"#,
+                serde_json::to_string(body).unwrap()
+            )
+        };
+        let data = format!(r#"{{"results":[{{"word":"ebullient","def":"{}"}}]}}"#, "cheerful and full of energy ".repeat(6));
+        let log = [
+            r#"{"type":"action","t":1.0,"action":"navigate","value":"https://www.merriam-webster.com/"}"#.to_string(),
+            r#"{"type":"action","t":2.0,"action":"fill","selector":"@e1","field":"Search","value":"ebullient","secret":false}"#.to_string(),
+            r#"{"type":"action","t":2.2,"action":"press","value":"Enter"}"#.to_string(),
+            // The beacon fires first: a third-party root POST, the word in an opaque text/plain body, no answer.
+            xhr(2.3, "POST", "https://event.ay.delivery/", "text/plain", "text/plain", "ebullient", ""),
+            // The site's own search answers with data.
+            xhr(2.6, "GET", "https://www.merriam-webster.com/lapi/v1/search?q=ebullient", "application/json", "", "", &data),
+        ]
+        .join("\n");
+        let session = browsed_session(&log).unwrap();
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "merriam-webster.com", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        assert_eq!(by, "what was typed");
+        assert_eq!(route.site, "www.merriam-webster.com", "the site's search, not the beacon event.ay.delivery: {}", route.path);
+        assert!(!route.write, "a search is a read");
     }
 
     /// A value the site checks is never said back; one it uses is. The field's label decides nothing.

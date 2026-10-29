@@ -368,6 +368,17 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
     slots(&a.exchanges[i])
         .into_iter()
         .map(|slot| {
+            // A caller's value sitting in a path segment is an input wherever it sits. In the path it is matched
+            // case-insensitively: a site may canonicalise the case on a redirect (?search=planet -> /wiki/Planet),
+            // and the value must still bind as the input, not freeze as the route's address (#23).
+            if matches!(slot.loc, Loc::Path(_)) {
+                if let Some(inp) = a.inputs.iter().find(|inp| inp.value.eq_ignore_ascii_case(&slot.value)) {
+                    return Field {
+                        class: Class::Input { name: inp.name.clone(), secret: inp.secret, default: Some(inp.value.clone()) },
+                        loc: slot.loc,
+                    };
+                }
+            }
             // With a second trace: the value there, or `Some(None)` if it's missing there.
             let other = b_slots.as_ref().map(|b| b.iter().find(|s| s.loc == slot.loc).map(|s| s.value.as_str()));
             // A path segment that doesn't change is part of the route's address, not a value; unless it is a value
@@ -930,6 +941,17 @@ mod page_read_tests {
             resource_type: Some(if mime.starts_with("text/html") { "Document" } else { "Fetch" }.into()),
             main_frame: None,
         }
+    }
+
+    /// A search value that survives a redirect into the final path, with its case canonicalised by the site
+    /// (?search=planet -> /wiki/Planet), still binds as the input, not the route's address (#23).
+    #[test]
+    fn a_redirect_canonicalised_path_value_binds_as_the_input() {
+        let get = ex("GET", "https://en.wikipedia.org/wiki/Planet", "text/html", "<html><body>planet, the astronomical body</body></html>", None);
+        let a = Trace { exchanges: vec![get], inputs: vec![crate::trace::Input::new("search", "planet")] };
+        let fields = classify(&a, None, 0, None, None);
+        let seg = fields.iter().find(|f| f.loc == Loc::Path(1)).expect("the /wiki/{x} segment");
+        assert!(matches!(&seg.class, Class::Input { name, .. } if name == "search"), "Planet binds to input search case-insensitively, got {:?}", seg.class);
     }
 
     /// An item's internal id that only its page carries is read from the page: the page becomes the route's first

@@ -25,6 +25,9 @@ __pycache__/
 *.pyc
 
 # the programs and the skill a release packs into the SDKs
+unbrowse-sdk/python/src/unbrowse/Unbrowse.app/
 unbrowse-sdk/python/src/unbrowse/bin/
 unbrowse-sdk/python/src/unbrowse/skill/
 unbrowse-sdk/typescript/skill/
+unbrowse-sdk/typescript/manifest.json
+unbrowse-sdk/typescript/manifest.sig

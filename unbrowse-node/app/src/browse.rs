@@ -209,13 +209,14 @@ pub fn session_of(site: &str) -> String {
 /// The browser engine's CLI: `UNBROWSE_BROWSER`, else `agent-browser` beside the node, else the CLI built beside
 /// the engine the node links. Never the PATH's: an `agent-browser` there may be a build without capture, and
 /// browsing through it would teach the node nothing.
-pub fn binary() -> Result<PathBuf, String> {
+pub(crate) fn binary() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("UNBROWSE_BROWSER") {
         return Ok(PathBuf::from(p));
     }
-    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("agent-browser")));
+    let name = format!("agent-browser{}", std::env::consts::EXE_SUFFIX);
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(&name)));
     let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../unbrowse-browser/cli/target");
-    [beside, Some(engine.join("release/agent-browser")), Some(engine.join("debug/agent-browser"))]
+    [beside, Some(engine.join("release").join(&name)), Some(engine.join("debug").join(&name))]
         .into_iter()
         .flatten()
         .find(|p| p.is_file())
@@ -342,9 +343,11 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     let target = &args[1];
     let page = cli(&site)?.args(["get", "url"]).output().map_err(|e| format!("the node's browser didn't answer: {e}"))?;
     let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
-    let host = url::Url::parse(&page).ok().and_then(|u| u.host_str().map(String::from)).ok_or("open the login page first")?;
-    if !r.fits(&page) {
-        return Err(format!("{} is the login for {}, and this page is on {host}: the node fills a login only into its own site", r.name(), r.site));
+    if url::Url::parse(&page).ok().and_then(|u| u.host_str().map(String::from)).is_none() {
+        return Err("open the login page first".into());
+    }
+    if !r.fits_page(&page) {
+        return Err(format!("{} is the login for {}, and this page is {page}: the node fills a login only into its own origin (site, scheme and port)", r.name(), r.site));
     }
     let password = crate::vault::secret_for(crate::DEV, keys, &r)?;
     // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
@@ -389,7 +392,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
 /// learner found the site only checks. A browser that isn't running has nothing open to rewrite; its record is
 /// read again only by the learner, which keeps no secret's value.
 pub fn forget(site: &str, value: &str) {
-    if sockets().join(format!("{}.sock", session_of(site))).exists() {
+    if door(site).exists() {
         let _ = send(site, serde_json::json!({ "id": format!("forget-{}", store::now()), "action": "capture_forget", "value": value }));
     }
 }
@@ -397,8 +400,14 @@ pub fn forget(site: &str, value: &str) {
 /// One request to a site's browser over its socket, as the CLI sends it: for what must never be on a command line.
 fn send(site: &str, cmd: serde_json::Value) -> Result<serde_json::Value, String> {
     use std::io::{BufRead, BufReader, Write};
-    let path = sockets().join(format!("{}.sock", session_of(site)));
-    let mut stream = std::os::unix::net::UnixStream::connect(&path).map_err(|_| "open the login page first: the site's browser isn't running".to_string())?;
+    let not_running = || "open the login page first: the site's browser isn't running".to_string();
+    #[cfg(unix)]
+    let mut stream = std::os::unix::net::UnixStream::connect(door(site)).map_err(|_| not_running())?;
+    #[cfg(windows)]
+    let mut stream = {
+        let port: u16 = std::fs::read_to_string(door(site)).ok().and_then(|p| p.trim().parse().ok()).ok_or_else(not_running)?;
+        std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|_| not_running())?
+    };
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
     stream.write_all(format!("{cmd}\n").as_bytes()).map_err(|e| format!("the node's browser didn't take it: {e}"))?;
     let mut line = String::new();
@@ -428,6 +437,11 @@ fn described(args: &[String]) -> String {
 /// Where the node's browsers listen: their own folder, apart from any other agent-browser on this machine.
 fn sockets() -> PathBuf {
     store::home().join("browser")
+}
+
+/// Where a site's running browser answers: its socket, or on Windows the file holding its port on 127.0.0.1.
+fn door(site: &str) -> PathBuf {
+    sockets().join(format!("{}.{}", session_of(site), if cfg!(windows) { "port" } else { "sock" }))
 }
 
 /// Where a site's session keeps the profile its browser runs in, beside its socket in `sockets`.

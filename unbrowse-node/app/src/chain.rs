@@ -163,7 +163,7 @@ async fn answers(n: &arc::Network) -> bool {
 }
 
 fn anvil_bin() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".foundry/bin/anvil")
+    crate::store::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX))
 }
 
 pub(crate) fn owner_signer(keys: &(dyn KeyStore + Sync)) -> Result<PrivateKeySigner, String> {
@@ -691,6 +691,14 @@ pub struct Receipt {
     pub passed: bool,
     pub claimed: bool,
     pub at: u64,
+    /// The entry the line pays when it isn't one of this node's own routes (a call served by another node): its
+    /// on-chain id.
+    #[serde(default)]
+    pub entry: Option<FixedBytes<32>>,
+    /// The holders the line names. Fixed the first time a voucher covers the line, so every later voucher hashes
+    /// it the same way and it can't be claimed once under each.
+    #[serde(default)]
+    pub holders: Option<Vec<Address>>,
 }
 
 fn receipts_path(agent: u32, epoch: u64) -> PathBuf {
@@ -703,19 +711,92 @@ pub fn receipts(agent: u32, epoch: u64) -> Vec<Receipt> {
 
 /// Adds a receipt line for one paid detail fetch. The cap is enforced here, before anything is signed (FR-2).
 pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: bool, spent: f64, cap: f64) -> Result<Receipt, String> {
+    push_receipt(agent, epoch, route_id, None, None, amount, passed, spent, cap)
+}
+
+/// Adds a receipt line for a call another node served: it pays that node's `entry`, and names the node as the
+/// line's holder.
+#[allow(clippy::too_many_arguments)]
+pub fn add_remote_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Address, amount: f64, passed: bool, spent: f64, cap: f64) -> Result<Receipt, String> {
+    push_receipt(agent, epoch, &format!("remote:{entry:#x}"), Some(entry), Some(vec![server]), amount, passed, spent, cap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_receipt(
+    agent: u32,
+    epoch: u64,
+    route_id: &str,
+    entry: Option<FixedBytes<32>>,
+    holders: Option<Vec<Address>>,
+    amount: f64,
+    passed: bool,
+    spent: f64,
+    cap: f64,
+) -> Result<Receipt, String> {
     let mut all = receipts(agent, epoch);
     let pending: f64 = all.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum();
     if passed && spent + pending + amount > cap + 1e-9 {
         return Err(format!("this would pass the key's cap of {cap} UNB for today"));
     }
-    let r = Receipt { index: all.len() as u64, route_id: route_id.to_string(), amount: if passed { amount } else { 0.0 }, passed, claimed: false, at: store::now() };
+    let r = Receipt {
+        index: all.len() as u64,
+        route_id: route_id.to_string(),
+        amount: if passed { amount } else { 0.0 },
+        passed,
+        claimed: false,
+        at: store::now(),
+        entry,
+        holders,
+    };
     all.push(r.clone());
     store::write_json(&receipts_path(agent, epoch), &all)?;
     Ok(r)
 }
 
-fn line_of(r: &Receipt, holders: Vec<Address>) -> LeanSettlement::Line {
-    LeanSettlement::Line { index: U256::from(r.index), entryId: entry_id(&r.route_id), amount: unb(r.amount), passed: r.passed, holders }
+fn line_of(r: &Receipt) -> LeanSettlement::Line {
+    LeanSettlement::Line {
+        index: U256::from(r.index),
+        entryId: r.entry.unwrap_or_else(|| entry_id(&r.route_id)),
+        amount: unb(r.amount),
+        passed: r.passed,
+        holders: r.holders.clone().unwrap_or_default(),
+    }
+}
+
+/// The Merkle leaf the contract computes for a line (`lineLeaf`): OpenZeppelin's double hash over the line, with
+/// the holders packed as 32-byte words.
+pub fn line_leaf(l: &LeanSettlement::Line) -> FixedBytes<32> {
+    use alloy::sol_types::SolValue;
+    let packed: Vec<u8> = l.holders.iter().flat_map(|h| h.into_word().0).collect();
+    keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed)).abi_encode_params()))
+}
+
+/// The key the contract marks a claimed line spent under (`spentLine`).
+pub fn spent_key(v: &LeanSettlement::Voucher, leaf: FixedBytes<32>) -> FixedBytes<32> {
+    use alloy::sol_types::SolValue;
+    keccak256((v.payer, v.agent, v.epoch, leaf).abi_encode_params())
+}
+
+/// Whether `proof` takes `leaf` to `root` in a sorted-pair tree, as OpenZeppelin's `MerkleProof` checks it.
+pub fn proves(root: FixedBytes<32>, leaf: FixedBytes<32>, proof: &[FixedBytes<32>]) -> bool {
+    let up = proof.iter().fold(leaf, |h, p| {
+        if h <= *p { keccak256([h.as_slice(), p.as_slice()].concat()) } else { keccak256([p.as_slice(), h.as_slice()].concat()) }
+    });
+    up == root
+}
+
+mod typed {
+    alloy::sol! {
+        /// The running voucher as EIP-712 types it; the same struct as the contract's `Voucher`.
+        struct Voucher { address payer; address agent; uint64 epoch; uint256 cumulative; bytes32 receiptsRoot; }
+    }
+}
+
+/// The EIP-712 digest the agent key signs for a running voucher: the contract's `voucherDigest`, computed here.
+pub fn voucher_digest(d: &Deployment, v: &LeanSettlement::Voucher) -> FixedBytes<32> {
+    use alloy::sol_types::SolStruct;
+    typed::Voucher { payer: v.payer, agent: v.agent, epoch: v.epoch, cumulative: v.cumulative, receiptsRoot: v.receiptsRoot }
+        .eip712_signing_hash(&domain(d))
 }
 
 /// Sorted-pair Merkle tree over already-hashed leaves (OpenZeppelin's MerkleProof convention). Returns the root
@@ -748,40 +829,75 @@ fn merkle(leaves: &[FixedBytes<32>]) -> (FixedBytes<32>, Vec<Vec<FixedBytes<32>>
     (level[0].0, proofs)
 }
 
-/// Signs this epoch's running voucher for an agent and claims every passed, unclaimed line in one batch.
-pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<String>, String> {
+/// An agent's running voucher for an epoch, over every receipt line so far, signed by the agent key; with each
+/// line and its proof.
+pub struct Running {
+    pub voucher: LeanSettlement::Voucher,
+    pub sig: Bytes,
+    pub lines: Vec<LeanSettlement::Line>,
+    pub proofs: Vec<Vec<FixedBytes<32>>>,
+}
+
+/// Signs the agent's running voucher for `epoch`. A line no voucher has covered yet gets its holders now (this
+/// node, if it holds the route), and they are written back so they never change.
+pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<Running>, String> {
     let d = chain.deployed()?;
-    let mut lines = receipts(agent, epoch);
-    if !lines.iter().any(|r| r.passed && !r.claimed) {
+    let mut receipts = receipts(agent, epoch);
+    if receipts.is_empty() {
         return Ok(None);
     }
-    let owner = owner_signer(keys)?;
-    let me = owner.address();
+    let me = owner_signer(keys)?.address();
     let agent_key = agent_signer(keys, agent)?;
-    let p = as_signer(owner).await?;
+    let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    // This node holds what it serves; it is the one holder named on its own lines.
-    let mut leaves = Vec::new();
-    let mut sol_lines = Vec::new();
-    for r in &lines {
-        let holds = s.holding(me, entry_id(&r.route_id)).call().await.unwrap_or(false);
-        let l = line_of(r, if holds { vec![me] } else { vec![] });
-        leaves.push(s.lineLeaf(l.clone()).call().await.map_err(|e| e.to_string())?);
-        sol_lines.push(l);
+    let mut fixed = false;
+    for r in receipts.iter_mut().filter(|r| r.holders.is_none()) {
+        let holds = s.holding(me, entry_id(&r.route_id)).call().await.map_err(|e| e.to_string())?;
+        r.holders = Some(if holds { vec![me] } else { vec![] });
+        fixed = true;
     }
-    let (root, proofs) = merkle(&leaves);
-    let cumulative: f64 = lines.iter().filter(|r| r.passed).map(|r| r.amount).sum();
-    let v = LeanSettlement::Voucher { payer: me, agent: agent_key.address(), epoch, cumulative: unb(cumulative), receiptsRoot: root };
-    let digest = s.voucherDigest(v.clone()).call().await.map_err(|e| e.to_string())?;
-    let sig = agent_key.sign_hash_sync(&digest).map_err(|e| e.to_string())?;
-    let sig = Bytes::from(sig.as_bytes().to_vec());
-    let todo: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
+    if fixed {
+        store::write_json(&receipts_path(agent, epoch), &receipts)?;
+    }
+    let lines: Vec<_> = receipts.iter().map(line_of).collect();
+    let (root, proofs) = merkle(&lines.iter().map(line_leaf).collect::<Vec<_>>());
+    let cumulative: f64 = receipts.iter().filter(|r| r.passed).map(|r| r.amount).sum();
+    let voucher = LeanSettlement::Voucher { payer: me, agent: agent_key.address(), epoch, cumulative: unb(cumulative), receiptsRoot: root };
+    let sig = agent_key.sign_hash_sync(&voucher_digest(&d, &voucher)).map_err(|e| e.to_string())?;
+    Ok(Some(Running { voucher, sig: Bytes::from(sig.as_bytes().to_vec()), lines, proofs }))
+}
+
+/// Signs this epoch's running voucher for an agent and claims every passed line not yet spent in one batch,
+/// including lines for calls other nodes served: anyone may submit a line, and it pays whom it names. A line its
+/// payee already claimed is marked claimed and skipped.
+pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    if !receipts(agent, epoch).iter().any(|r| r.passed && !r.claimed) {
+        return Ok(None);
+    }
+    let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
+    let mut lines = receipts(agent, epoch);
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let mut todo = Vec::new();
+    let open: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
+    for i in open {
+        if s.spentLine(spent_key(&run.voucher, line_leaf(&run.lines[i]))).call().await.map_err(|e| e.to_string())? {
+            lines[i].claimed = true;
+        } else {
+            todo.push(i);
+        }
+    }
+    if todo.is_empty() {
+        store::write_json(&receipts_path(agent, epoch), &lines)?;
+        return Ok(None);
+    }
     let tx = send!(
         s.claimBatch(
-            todo.iter().map(|_| v.clone()).collect(),
-            todo.iter().map(|_| sig.clone()).collect(),
-            todo.iter().map(|&i| sol_lines[i].clone()).collect(),
-            todo.iter().map(|&i| proofs[i].clone()).collect()
+            todo.iter().map(|_| run.voucher.clone()).collect(),
+            todo.iter().map(|_| run.sig.clone()).collect(),
+            todo.iter().map(|&i| run.lines[i].clone()).collect(),
+            todo.iter().map(|&i| run.proofs[i].clone()).collect()
         ),
         "claiming"
     );
@@ -803,6 +919,133 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         note: Some("Split on chain: 60% contributor, 30% the site's escrow, 10% holders".into()),
     });
     Ok(Some(tx))
+}
+
+// ---- lines other nodes' agents signed for calls this node served ----
+
+/// A receipt line a payer's agent signed for a call this node served, with the running voucher that covers it:
+/// everything a claim needs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaidLine {
+    pub payer: Address,
+    pub agent: Address,
+    pub epoch: u64,
+    pub cumulative: U256,
+    pub receipts_root: FixedBytes<32>,
+    pub signature: Bytes,
+    pub index: U256,
+    pub entry_id: FixedBytes<32>,
+    pub amount: U256,
+    pub passed: bool,
+    pub holders: Vec<Address>,
+    pub proof: Vec<FixedBytes<32>>,
+}
+
+impl PaidLine {
+    pub fn of(run: &Running, i: usize) -> Option<PaidLine> {
+        let (l, proof) = (run.lines.get(i)?, run.proofs.get(i)?);
+        let v = &run.voucher;
+        Some(PaidLine {
+            payer: v.payer,
+            agent: v.agent,
+            epoch: v.epoch,
+            cumulative: v.cumulative,
+            receipts_root: v.receiptsRoot,
+            signature: run.sig.clone(),
+            index: l.index,
+            entry_id: l.entryId,
+            amount: l.amount,
+            passed: l.passed,
+            holders: l.holders.clone(),
+            proof: proof.clone(),
+        })
+    }
+
+    pub fn voucher(&self) -> LeanSettlement::Voucher {
+        LeanSettlement::Voucher { payer: self.payer, agent: self.agent, epoch: self.epoch, cumulative: self.cumulative, receiptsRoot: self.receipts_root }
+    }
+
+    pub fn line(&self) -> LeanSettlement::Line {
+        LeanSettlement::Line { index: self.index, entryId: self.entry_id, amount: self.amount, passed: self.passed, holders: self.holders.clone() }
+    }
+}
+
+fn owed_path() -> PathBuf {
+    dir().join("owed.json")
+}
+
+/// Keeps a line to claim, once.
+pub fn owe(line: PaidLine) -> Result<(), String> {
+    let mut all: Vec<PaidLine> = store::read_json(&owed_path());
+    if all.iter().any(|o| o.payer == line.payer && o.agent == line.agent && o.epoch == line.epoch && o.index == line.index) {
+        return Ok(());
+    }
+    all.push(line);
+    store::write_json(&owed_path(), &all)
+}
+
+/// Claims the lines other nodes' agents signed for calls this node served, in one batch. Each is tried first: a
+/// line already spent (its payer claimed it) or past its claim window is dropped. One whose voucher is no longer
+/// enough (later lines were claimed under a newer voucher) is kept until its window closes, since the payer's own
+/// claim with the newer voucher pays it.
+pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+    let all: Vec<PaidLine> = store::read_json(&owed_path());
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
+    let (mut todo, mut keep) = (Vec::new(), Vec::new());
+    for o in all {
+        let (v, l) = (o.voucher(), o.line());
+        if now > o.epoch + 1 || s.spentLine(spent_key(&v, line_leaf(&l))).call().await.map_err(|e| e.to_string())? {
+            continue;
+        }
+        if s.claim(v, o.signature.clone(), l, o.proof.clone()).call().await.is_ok() {
+            todo.push(o);
+        } else {
+            keep.push(o);
+        }
+    }
+    let tx = if todo.is_empty() {
+        None
+    } else {
+        Some(send!(
+            s.claimBatch(
+                todo.iter().map(PaidLine::voucher).collect(),
+                todo.iter().map(|o| o.signature.clone()).collect(),
+                todo.iter().map(PaidLine::line).collect(),
+                todo.iter().map(|o| o.proof.clone()).collect()
+            ),
+            "claiming served calls"
+        ))
+    };
+    store::write_json(&owed_path(), &keep)?;
+    if let Some(tx) = &tx {
+        let total: f64 = todo.iter().map(|o| to_f(o.amount)).sum();
+        store::log_activity(&Activity {
+            at: store::now(),
+            who: "Node".into(),
+            site: "Settlement".into(),
+            what: format!("Claimed {} served call{}", todo.len(), if todo.len() == 1 { "" } else { "s" }),
+            kind: "claim".into(),
+            result: "done".into(),
+            ms: None,
+            unb: Some(total),
+            tx: Some(tx.clone()),
+            note: Some("Paid from the callers' deposits: 60% contributor, 30% the site's escrow, 10% holders".into()),
+        });
+    }
+    Ok(tx)
+}
+
+/// What a payer can still be drawn on for: its deposit less any withdrawal it has asked for.
+pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).spendable(payer).call().await.map_err(|e| e.to_string())
 }
 
 #[derive(Serialize)]
@@ -1020,21 +1263,19 @@ mod tests {
         authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
         let epoch = current_epoch(&chain).await.unwrap();
 
-        // The node's EIP-712 domain is the contract's: a voucher hashed here is the digest the contract checks.
+        // The node hashes vouchers, lines and spent keys exactly as the contract does, so it can sign, prove and check
+        // claims without asking the chain.
         {
-            use alloy::sol_types::SolStruct;
-            alloy::sol! { struct Voucher { address payer; address agent; uint64 epoch; uint256 cumulative; bytes32 receiptsRoot; } }
             let p = ProviderBuilder::new().connect_http(url());
+            let s = LeanSettlement::new(d.settlement, &p);
             let me = owner_address(&keys).unwrap();
             let agent = agent_signer(&keys, 0).unwrap().address();
-            let root = keccak256(b"receipts");
-            let ours = Voucher { payer: me, agent, epoch, cumulative: unb(1.5), receiptsRoot: root }.eip712_signing_hash(&domain(&d));
-            let theirs = LeanSettlement::new(d.settlement, &p)
-                .voucherDigest(LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: unb(1.5), receiptsRoot: root })
-                .call()
-                .await
-                .unwrap();
-            assert_eq!(ours, theirs, "the node and the contract agree on a voucher's digest");
+            let v = LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: unb(1.5), receiptsRoot: keccak256(b"receipts") };
+            assert_eq!(voucher_digest(&d, &v), s.voucherDigest(v.clone()).call().await.unwrap(), "voucher digest");
+            for holders in [vec![], vec![me], vec![me, agent]] {
+                let l = LeanSettlement::Line { index: U256::from(3), entryId: entry_id("route-a"), amount: unb(0.5), passed: true, holders };
+                assert_eq!(line_leaf(&l), s.lineLeaf(l.clone()).call().await.unwrap(), "line leaf with {} holder(s)", l.holders.len());
+            }
         }
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0).unwrap();
         add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0).unwrap();
@@ -1052,13 +1293,46 @@ mod tests {
         assert_eq!(w.earned.lines, 2);
         assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
 
+        // A call another node served is paid from this node's deposit, to that node, under this agent's running
+        // voucher: the serving node checks the line and claims it.
+        let server = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&server).unwrap();
+        let s_addr = owner_address(&server).unwrap();
+        faucet(&chain, &server, 5_000.0).await.unwrap();
+        pledge(&chain, &server, 2_000.0).await.unwrap();
+        set_fee(&chain, &server, 0.25, None).await.unwrap();
+        list_entry(&chain, &server, "route-r", "news.example", "Search news").await.unwrap();
+        hold(&chain, &server, "route-r", true).await.unwrap();
+        let s_held = wallet(&chain, &server).await.unwrap().held;
+        let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;
+
+        let line = add_remote_receipt(0, epoch, entry_id("route-r"), s_addr, 0.25, true, 0.0, 100.0).unwrap();
+        let run = running_voucher(&chain, &keys, 0, epoch).await.unwrap().unwrap();
+        let paid = PaidLine::of(&run, line.index as usize).unwrap();
+        let mut raised = paid.clone();
+        raised.amount = unb(2.5);
+        assert!(crate::network::accept_receipt(&chain, &server, &raised).await.is_err(), "a line whose amount was changed");
+        let others = PaidLine::of(&run, 0).unwrap();
+        assert!(crate::network::accept_receipt(&chain, &server, &others).await.is_err(), "a line for another node's entry");
+        crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
+        crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
+        claim_owed(&chain, &server).await.unwrap().expect("the served call is claimed");
+        assert!(claim_owed(&chain, &server).await.unwrap().is_none(), "a line is kept once and claimed once");
+
+        let s_after = wallet(&chain, &server).await.unwrap();
+        // 0.25 from the payer: 60% to the contributor and 10% to the holder, both the serving node; 30% to escrow.
+        assert!((s_after.held - (s_held + 0.175)).abs() < 1e-9, "server held {} then {}", s_held, s_after.held);
+        assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
+        assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
+        assert!(receipts(0, epoch)[line.index as usize].claimed, "and marks it claimed");
+
         request_withdraw(&chain, &keys, 999.0).await.unwrap();
         assert!(withdraw(&chain, &keys).await.is_err(), "not before two epochs");
         advance_day(&chain).await.unwrap();
         advance_day(&chain).await.unwrap();
         withdraw(&chain, &keys).await.unwrap();
         let w = wallet(&chain, &keys).await.unwrap();
-        assert!((w.deposit - 19_000.0).abs() < 1e-9);
+        assert!((w.deposit - (19_000.0 - 0.25)).abs() < 1e-9, "999 withdrawn after the served call's 0.25");
         let board = board(&chain).await.unwrap();
         println!("board: {} contributor(s), top {} lines {:.2} UNB", board.len(), board[0].lines, board[0].earned);
         drop(chain);
