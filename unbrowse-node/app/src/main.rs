@@ -569,24 +569,29 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 }
 
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
-/// nodes' agents sent for calls this node served.
+/// nodes' agents sent for calls this node served. One claim that fails doesn't hold up the others: each is tried, and
+/// the first failure is reported after.
 async fn claim_all(node: &Node) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     let mut n = 0;
+    let mut failed = None;
+    let mut count = |r: Result<Option<String>, String>| match r {
+        Ok(Some(_)) => n += 1,
+        Ok(None) => {}
+        Err(e) => {
+            failed.get_or_insert(e);
+        }
+    };
     for a in agents::list() {
         for e in [epoch.saturating_sub(1), epoch] {
-            if chain::claim(&node.chain, node.key()?, a.index, e).await?.is_some() {
-                n += 1;
-            }
+            count(chain::claim(&node.chain, node.key()?, a.index, e).await);
         }
     }
-    if chain::claim_owed(&node.chain, node.key()?).await?.is_some() {
-        n += 1;
-    }
+    count(chain::claim_owed(&node.chain, node.key()?).await);
     if n > 0 {
         let _ = node.events.emit("activity", ());
     }
-    Ok(n)
+    failed.map_or(Ok(n), Err)
 }
 
 async fn claim_now(node: St<'_>) -> Result<u32, String> {
