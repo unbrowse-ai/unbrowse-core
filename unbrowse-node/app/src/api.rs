@@ -400,7 +400,14 @@ fn inputs_for(route: &store::Route, url: &str, given: HashMap<String, String>) -
 fn fits(route: &store::Route, url: &str) -> bool {
     let (Ok(u), Ok(root)) = (url::Url::parse(url), url::Url::parse(&route.root)) else { return true };
     let same_path = |a: &url::Url, b: &url::Url| a.path().trim_end_matches('/') == b.path().trim_end_matches('/');
-    u.host_str() != root.host_str() || same_path(&u, &root) || !path_inputs(route, &u).is_empty()
+    // A route learned from a page with a query value (`?search=planet`) that it never bound as an input answers only
+    // that value; a goal url with a different value for that key is a new query the fixed route can't do (#23).
+    let fixed_to_other_query = u.query_pairs().any(|(k, v)| {
+        !v.is_empty()
+            && !route.inputs.iter().any(|i| i.name == k)
+            && root.query_pairs().any(|(rk, rv)| rk == k && rv != v)
+    });
+    !fixed_to_other_query && (u.host_str() != root.host_str() || same_path(&u, &root) || !path_inputs(route, &u).is_empty())
 }
 
 /// The inputs a route's step takes from its path, read from `url`'s path: a step on the url's host whose path has as
@@ -1046,6 +1053,19 @@ mod tests {
             "graph": { "steps": [], "provisional": false }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_fixed_route_is_not_reused_for_a_new_query_value() {
+        // A search route learned from ?search=planet with no input for it can only fetch planet; a new value relearns (#23).
+        let mut fixed = route("w", "en.wikipedia.org", "search wikipedia", &[]);
+        fixed.root = "https://en.wikipedia.org/w/index.php?search=planet".into();
+        assert!(fits(&fixed, "https://en.wikipedia.org/w/index.php?search=planet"), "its own query still fits");
+        assert!(!fits(&fixed, "https://en.wikipedia.org/w/index.php?search=moon"), "a new query the zero-input route can't do");
+        // A route that bound the query as an input fits any value.
+        let mut bound = route("b", "en.wikipedia.org", "search wikipedia", &["search"]);
+        bound.root = "https://en.wikipedia.org/w/index.php?search=planet".into();
+        assert!(fits(&bound, "https://en.wikipedia.org/w/index.php?search=moon"));
     }
 
     #[test]
