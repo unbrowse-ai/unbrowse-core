@@ -22,6 +22,11 @@ pub const Settings = struct {
     private_network: bool = false,
     /// The node fetches newer releases and restarts into them.
     auto_update: bool = true,
+    /// The vault keeps website passkeys and signs in with them: a site the node signs in to may get one (on unless
+    /// the owner turns it off).
+    passkeys: bool = true,
+    /// Sites the node never enrols a passkey on, nor signs in to with one. Kept so a save from the window keeps them.
+    passkeys_never: []const []const u8 = &.{},
 };
 
 /// Where the node's updates stand (update.rs).

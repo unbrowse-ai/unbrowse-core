@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agents::{self, Agent, Pending};
-use crate::{chain, learn, network, rank, run, store, update, vault, Node};
+use crate::{chain, learn, network, rank, run, store, telemetry, update, vault, Node};
 
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
@@ -200,10 +200,22 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
         if closes {
             crate::browse::set_goal(&on, "");
         }
+        // A site with a passkey in the vault gets the node's authenticator before the page can ask for it, and again
+        // once a command has started its browser.
+        if let Ok(keys) = n.key() {
+            crate::passkey::on_browse(&on, keys);
+        }
         let done = match crate::browse::vault_fill(&args) {
             Some(_) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, keys)),
             None => crate::browse::act(&args, named, &who2),
         };
+        if let (Ok(_), Ok(keys)) = (&done, n.key()) {
+            crate::passkey::on_browse(&on, keys);
+            // A vault login filled is the node signing in: a passkey the site offers to make next is kept.
+            if crate::browse::vault_fill(&args).is_some() {
+                crate::passkey::signed_in(&on, keys);
+            }
+        }
         if learning && acts && done.is_ok() {
             // The browser logs a finished request only once it has settled (most of a second, and the next event
             // after): a click that may send what was typed waits long enough to see it, a fill less.
@@ -256,7 +268,7 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
     let site = unbrowse_learn::identity::site_of(&on);
     let for_goal = Some(opened_for.as_str())
         .filter(|g| leaves && !g.is_empty())
-        .and_then(|g| routes.iter().find(|r| unbrowse_learn::identity::site_of(&r.site) == site && r.what.trim().eq_ignore_ascii_case(g)));
+        .and_then(|g| routes.iter().find(|r| route_matches_site(r, &site) && r.what.trim().eq_ignore_ascii_case(g)));
     if !learned.is_empty() {
         reply["learned"] = json!(learned);
     }
@@ -343,15 +355,19 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     let routes = store::load_routes();
     // A route learned on another page holds that page's item: it does this url only where the two differ in what the
     // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
-    let found: Vec<&store::Route> = routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect();
-    let sites: std::collections::BTreeSet<String> = found.iter().map(|r| unbrowse_learn::identity::site_of(&r.site)).collect();
+    let found: Vec<&store::Route> =
+        reads_only(routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect(), &goal);
+    let sites: std::collections::BTreeSet<String> = found.iter().map(|r| route_origin_site(r)).collect();
     if sites.len() > 1 {
         let sites: Vec<String> = sites.into_iter().collect();
         return Err((StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
     }
     // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
     let mut failed = None;
-    if let Some(route) = found.first().map(|r| (*r).clone()) {
+    // A stored route with no inputs cannot answer a different value in the
+    // requested page's query, even if its HTTP call returns 200. Older walks
+    // could save a redirect destination as a fixed path in this situation.
+    if let Some(route) = found.iter().find(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write)).map(|r| (*r).clone()) {
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         let r = do_call(node, a, route.id.clone(), inputs, body.pays_usd, body.pays).await?;
         if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() {
@@ -365,7 +381,17 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     if !store::load_settings().map_while_browsing {
         return Err((StatusCode::FORBIDDEN, "no route does that, and the owner has turned learning off".into()));
     }
-    let mut reply = match learn_page(node, &a.name, &url, &goal).await {
+    let learned = learn_page(node, &a.name, &url, &goal).await;
+    // A read-only goal that could only learn a write (e.g. a background admin POST) is not answered by it: the write
+    // is dropped and the page handed to the browser, not reported as a route (#25).
+    let learned = match learned {
+        Ok((route, _)) if route.write && read_only_goal(&goal) => {
+            let _ = store::delete_route(&route.id);
+            Err("the page's read goal only matched a write call, which a read is never answered by".to_string())
+        }
+        other => other,
+    };
+    let mut reply = match learned {
         Ok((route, by)) => {
             // A route that does the goal for the pages older ones were learned on too takes their place.
             for old in routes_for(&routes, &goal, &url).into_iter().filter(|r| r.id != route.id && fits(&route, &r.root)) {
@@ -391,24 +417,52 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     Ok(reply)
 }
 
-/// The routes that do `goal`: what each does says the same words, in any order and case, on the site of `url` when
-/// one is given. Never a guess: a route that only shares some words with the goal isn't called for it.
+/// The site whose page taught the route. Its API call may go to a different host (for example, an Algolia endpoint).
+fn route_origin_site(route: &store::Route) -> String {
+    url::Url::parse(&route.root)
+        .ok()
+        .and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of))
+        .unwrap_or_else(|| unbrowse_learn::identity::site_of(&route.site))
+}
+
+fn route_matches_site(route: &store::Route, site: &str) -> bool {
+    route_origin_site(route) == site || unbrowse_learn::identity::site_of(&route.site) == site
+}
+
+/// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or
+/// the call's site when `url` is given. Never a guess: sharing only some words is not enough.
 fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
     let said = goal_words(goal);
     let site_of_url = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of));
     let on = site_of_url(url);
-    // A route is on the site it calls and on the site of the page it was learned from: a page often answers from an
-    // API on another site, and that page must find the route again.
-    let is_on = |r: &store::Route, s: &String| &unbrowse_learn::identity::site_of(&r.site) == s || site_of_url(&r.root).as_ref() == Some(s);
     routes
         .iter()
         .filter(|r| !said.is_empty() && goal_words(&r.what) == said)
-        .filter(|r| on.as_ref().is_none_or(|s| is_on(r, s)))
+        .filter(|r| on.as_ref().is_none_or(|s| route_matches_site(r, s)))
         .collect()
 }
 
 pub(crate) fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// Whether `goal` only reads — it asks to see something, not to change it. A read goal must never auto-call or
+/// auto-learn a route that writes (#25): a background write call that merely sits on the page is not the answer to
+/// "list" or "show". The intent is read from the goal's own words, never from a host or a path.
+fn read_only_goal(goal: &str) -> bool {
+    const READS: &[&str] = &["list", "search", "read", "show", "get", "find", "view", "fetch", "see", "look", "check", "lookup", "query", "load", "open", "display"];
+    const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
+    let words = goal_words(goal);
+    let any = |set: &[&str]| set.iter().any(|w| words.contains(*w));
+    any(READS) && !any(WRITES)
+}
+
+/// The routes that may answer `goal`: all of them, unless `goal` only reads, in which case the writes are dropped (#25).
+fn reads_only<'a>(found: Vec<&'a store::Route>, goal: &str) -> Vec<&'a store::Route> {
+    if read_only_goal(goal) {
+        return found.into_iter().filter(|r| !r.write).collect();
+    }
+    found
 }
 
 /// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`), the url's path
@@ -428,7 +482,14 @@ fn inputs_for(route: &store::Route, url: &str, given: HashMap<String, String>) -
 fn fits(route: &store::Route, url: &str) -> bool {
     let (Ok(u), Ok(root)) = (url::Url::parse(url), url::Url::parse(&route.root)) else { return true };
     let same_path = |a: &url::Url, b: &url::Url| a.path().trim_end_matches('/') == b.path().trim_end_matches('/');
-    u.host_str() != root.host_str() || same_path(&u, &root) || !path_inputs(route, &u).is_empty()
+    // A route learned from a page with a query value (`?search=planet`) that it never bound as an input answers only
+    // that value; a goal url with a different value for that key is a new query the fixed route can't do (#23).
+    let fixed_to_other_query = u.query_pairs().any(|(k, v)| {
+        !v.is_empty()
+            && !route.inputs.iter().any(|i| i.name == k)
+            && root.query_pairs().any(|(rk, rv)| rk == k && rv != v)
+    });
+    !fixed_to_other_query && (u.host_str() != root.host_str() || same_path(&u, &root) || !path_inputs(route, &u).is_empty())
 }
 
 /// The inputs a route's step takes from its path, read from `url`'s path: a step on the url's host whose path has as
@@ -473,6 +534,11 @@ fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<String, String> 
         }
     }
     HashMap::new()
+}
+
+fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
+    let has_query_value = url::Url::parse(url).ok().is_some_and(|u| u.query_pairs().any(|(_, v)| !v.is_empty()));
+    !has_query_value || !route.inputs.is_empty()
 }
 
 /// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.
@@ -662,35 +728,35 @@ struct RemoteCallBody {
 }
 
 async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Path<String>, Json(body): Json<RemoteCallBody>) -> Reply {
+    reply(observed("/v1/remote/call/{id}", serve_remote(&node, entry_id_hex, body)).await)
+}
+
+async fn serve_remote(node: &Arc<Node>, entry_id_hex: String, body: RemoteCallBody) -> Result<Value, Fail> {
     let entry_id = if entry_id_hex.starts_with("0x") { entry_id_hex.clone() } else { format!("0x{entry_id_hex}") };
     // Find the local route whose listing matches this entry.
     let route = match store::load_routes().into_iter().find(|r| r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.to_lowercase() == entry_id.to_lowercase())) {
         Some(r) => r,
-        None => return refuse(StatusCode::NOT_FOUND, "this node doesn't serve that entry"),
+        None => return Err((StatusCode::NOT_FOUND, "this node doesn't serve that entry".into())),
     };
 
     // Verify the voucher and the caller's on-chain authorization.
     let entry = match chain::entry(&node.chain, &route.id).await {
         Ok(Some(e)) if e.live => e,
-        _ => return refuse(StatusCode::NOT_FOUND, "the entry is not live"),
+        _ => return Err((StatusCode::NOT_FOUND, "the entry is not live".into())),
     };
-    let Ok(paid_for) = entry_id.parse() else { return refuse(StatusCode::BAD_REQUEST, "bad entry id") };
+    let Ok(paid_for) = entry_id.parse() else { return Err((StatusCode::BAD_REQUEST, "bad entry id".into())) };
     if let Err(e) = network::verify_voucher_on_chain(&node.chain, &body.voucher, paid_for, entry.fee).await {
-        return refuse(StatusCode::PAYMENT_REQUIRED, &e);
+        return Err((StatusCode::PAYMENT_REQUIRED, e));
     }
 
     // Run the route.
     let id = route.id.clone();
     let inputs = body.inputs;
     let who = format!("remote:{:#x}", body.voucher.payer);
-    let r = match tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, &who, None))
+    let r = tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, &who, None))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)))
-    {
-        Ok(r) => r,
-        Err((s, m)) => return refuse(s, &m),
-    };
+        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)))?;
 
     // The caller pays: a passed call comes back as a line under its agent's running voucher (`serve_remote_receipt`).
     store::log_activity(&store::Activity {
@@ -707,7 +773,7 @@ async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Pa
     });
     let _ = node.events.emit("activity", ());
 
-    (StatusCode::OK, Json(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "possible_commit": r.possible_commit, "retry": r.retry })))
+    Ok(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "possible_commit": r.possible_commit, "retry": r.retry }))
 }
 
 /// A line a caller's agent signed for a call this node served: checked, then kept for the node's next claim.
@@ -716,6 +782,15 @@ async fn serve_remote_receipt(State(node): State<Arc<Node>>, Json(paid): Json<ch
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
     }
+}
+
+/// A tool call, recorded on the node's telemetry as it ends: which tool, how it ended and how long it took. Nothing it
+/// was given or answered is recorded.
+async fn observed(tool: &'static str, call: impl std::future::Future<Output = Result<Value, Fail>>) -> Result<Value, Fail> {
+    let started = std::time::Instant::now();
+    let r = call.await;
+    telemetry::tool_call(tool, started.elapsed(), &r);
+    r
 }
 
 // ---- HTTP ----
@@ -734,7 +809,7 @@ async fn routes(State(node): State<Arc<Node>>, headers: HeaderMap, Query(q): Que
     if let Err((s, m)) = agent(&node, &headers) {
         return refuse(s, &m);
     }
-    (StatusCode::OK, Json(do_search(&node, &q.q).await))
+    reply(observed("/v1/routes", async { Ok(do_search(&node, &q.q).await) }).await)
 }
 
 #[derive(Deserialize)]
@@ -767,7 +842,7 @@ async fn browse_page(State(node): State<Arc<Node>>, headers: HeaderMap, Json(bod
         Ok(a) => a,
         Err((s, m)) => return refuse(s, &m),
     };
-    reply(do_browse(&node, &a, body.args, body.site, body.goal).await)
+    reply(observed("/v1/browse", do_browse(&node, &a, body.args, body.site, body.goal)).await)
 }
 
 async fn do_it(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Json<DoBody>) -> Reply {
@@ -775,7 +850,7 @@ async fn do_it(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Js
         Ok(a) => a,
         Err((s, m)) => return refuse(s, &m),
     };
-    reply(do_goal(&node, &a, body).await)
+    reply(observed("/v1/do", do_goal(&node, &a, body)).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -795,7 +870,7 @@ async fn call(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: He
         Ok(a) => a,
         Err((s, m)) => return refuse(s, &m),
     };
-    reply(do_call(&node, &a, id, body.inputs, body.pays_usd, body.pays).await)
+    reply(observed("/v1/routes/{id}/call", do_call(&node, &a, id, body.inputs, body.pays_usd, body.pays)).await)
 }
 
 async fn logins(State(node): State<Arc<Node>>, headers: HeaderMap) -> Reply {
@@ -898,6 +973,7 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
             let name = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or_default();
             let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
             let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let started = std::time::Instant::now();
             let r = match name {
                 "unbrowse_search" => Ok(do_search(&node, &s("query")).await),
                 "unbrowse_do" => {
@@ -928,6 +1004,9 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
                 }
                 other => return err(-32602, format!("no tool {other}")),
             };
+            if let Some(tool) = telemetry::tool(name) {
+                telemetry::tool_call(tool, started.elapsed(), &r);
+            }
             match r {
                 Ok(v) => ok(text(v, false)),
                 Err((_, m)) => ok(text(json!({ "error": m }), true)),
@@ -1114,6 +1193,51 @@ mod tests {
     }
 
     #[test]
+    fn a_route_is_found_by_its_page_site_when_the_api_is_on_another(/* #21 */) {
+        // Learned on hn.algolia.com, but the call it kept targets algolia.net. Both the page and the API host find it.
+        let mut r = route("x", "uj5wyc0l7x-dsn.algolia.net", "search hacker news stories", &["q"]);
+        r.root = "https://hn.algolia.com/?q=rust".into();
+        let routes = vec![r];
+        let by_page = routes_for(&routes, "search hacker news stories", "https://hn.algolia.com/?q=tauri");
+        assert_eq!(by_page.len(), 1, "the page it was learned on finds it");
+        let by_api = routes_for(&routes, "search hacker news stories", "https://uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query");
+        assert_eq!(by_api.len(), 1, "a direct call on the API host finds it too");
+        let other = routes_for(&routes, "search hacker news stories", "https://example.com/");
+        assert!(other.is_empty(), "another site does not");
+    }
+
+    #[test]
+    fn a_fixed_route_is_not_reused_for_a_new_query_value() {
+        // A search route learned from ?search=planet with no input for it can only fetch planet; a new value relearns (#23).
+        let mut fixed = route("w", "en.wikipedia.org", "search wikipedia", &[]);
+        fixed.root = "https://en.wikipedia.org/w/index.php?search=planet".into();
+        assert!(fits(&fixed, "https://en.wikipedia.org/w/index.php?search=planet"), "its own query still fits");
+        assert!(!fits(&fixed, "https://en.wikipedia.org/w/index.php?search=moon"), "a new query the zero-input route can't do");
+        // A route that bound the query as an input fits any value.
+        let mut bound = route("b", "en.wikipedia.org", "search wikipedia", &["search"]);
+        bound.root = "https://en.wikipedia.org/w/index.php?search=planet".into();
+        assert!(fits(&bound, "https://en.wikipedia.org/w/index.php?search=moon"));
+    }
+
+    #[test]
+    fn a_read_goal_never_picks_a_write_route() {
+        // "list WordPress admin posts" is a read; a background admin POST labelled write must not answer it (#25).
+        assert!(read_only_goal("list WordPress admin posts"));
+        assert!(read_only_goal("search Hacker News stories"));
+        assert!(!read_only_goal("post a comment on the thread"));
+        assert!(!read_only_goal("buy the item"));
+        assert!(!read_only_goal("add it to the cart"));
+        let read = route("r", "shop.example", "list the posts", &[]);
+        let mut write = route("w", "shop.example", "list the posts", &[]);
+        write.write = true;
+        let found = vec![&read, &write];
+        let kept = reads_only(found, "list the posts");
+        assert_eq!(kept.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["r"], "the write route is dropped for a read goal");
+        // A write goal keeps both.
+        assert_eq!(reads_only(vec![&read, &write], "post the posts").len(), 2);
+    }
+
+    #[test]
     fn a_value_in_the_pages_path_is_the_input_its_route_reads_there() {
         let mut r = route("a", "shop.example", "list a category's newest items", &["c"]);
         r.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
@@ -1258,6 +1382,17 @@ mod tests {
     }
 
     #[test]
+    fn a_page_reuses_a_route_whose_api_is_on_another_site() {
+        let mut algolia = route("algolia", "uj5wyc0l7x-dsn.algolia.net", "search Hacker News stories", &["q"]);
+        algolia.root = "https://hn.algolia.com/?q=rust".into();
+        let routes = [algolia];
+        let ids = |url: &str| routes_for(&routes, "search Hacker News stories", url).iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids("https://hn.algolia.com/?q=tauri"), ["algolia"]);
+        assert_eq!(ids("https://uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query"), ["algolia"]);
+        assert!(ids("https://other.example/?q=tauri").is_empty());
+    }
+
+    #[test]
     fn the_urls_query_fills_the_inputs_it_names_and_the_agents_win() {
         let r = route("a", "hn.algolia.com", "search HN stories", &["q", "page"]);
         let got = inputs_for(&r, "https://hn.algolia.com/?q=rust&utm=x", HashMap::new());
@@ -1265,5 +1400,14 @@ mod tests {
         let got = inputs_for(&r, "https://hn.algolia.com/?q=rust", HashMap::from([("q".to_string(), "zig".to_string())]));
         assert_eq!(got["q"], "zig");
         assert!(inputs_for(&r, "", HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_fixed_redirect_route_cannot_replay_a_new_search_value() {
+        let fixed = route("old", "en.example", "search articles", &[]);
+        let bound = route("new", "en.example", "search articles", &["search"]);
+        let url = "https://en.example/w/index.php?search=moon";
+        assert!(!route_can_reuse_for_url(&fixed, url));
+        assert!(route_can_reuse_for_url(&bound, url));
     }
 }

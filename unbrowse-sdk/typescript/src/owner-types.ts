@@ -22,6 +22,8 @@ export type Settings = {
   auto_buy_level: number;
   /** Whether calls may follow a public name to an address inside this network (an intranet). Off by default. */
   private_network?: boolean;
+  /** The version of TERMS.md and PRIVACY.md the owner accepted; the node joins the peer network only on the current one. */
+  terms_accepted?: string | null;
 };
 
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
