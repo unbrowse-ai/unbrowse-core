@@ -20,6 +20,28 @@ pub const Settings = struct {
     auto_buy_level: f64 = 0,
     /// Calls may follow a public name to an address inside this network.
     private_network: bool = false,
+    /// The node fetches newer releases and restarts into them.
+    auto_update: bool = true,
+    /// The vault keeps website passkeys and signs in with them: a site the node signs in to may get one (on unless
+    /// the owner turns it off).
+    passkeys: bool = true,
+    /// Sites the node never enrols a passkey on, nor signs in to with one. Kept so a save from the window keeps them.
+    passkeys_never: []const []const u8 = &.{},
+};
+
+/// Where the node's updates stand (update.rs).
+pub const UpdateStatus = struct {
+    running: []const u8 = "",
+    /// This build updates itself, and the owner hasn't turned that off.
+    enabled: bool = false,
+    latest: ?[]const u8 = null,
+    min_version: ?[]const u8 = null,
+    /// Older than the network takes.
+    outdated: bool = false,
+    checking: bool = false,
+    /// A newer version unpacked, which the node restarts into once no call is running.
+    ready: ?[]const u8 = null,
+    @"error": ?[]const u8 = null,
 };
 
 pub const RouteInput = struct { name: []const u8 = "", secret: bool = false, default: ?[]const u8 = null };
@@ -174,6 +196,25 @@ pub const CallEvent = struct {
 /// A picture of a walk is ready to fetch (`GET /owner/frame?walk=`).
 pub const FrameNote = struct { walk: []const u8 = "", seq: f64 = 0, w: f64 = 0, h: f64 = 0, settled: bool = false };
 
+/// A browser the node can drive (browsers.rs): a Chromium app here, or Chrome for Testing it downloaded.
+pub const Browser = struct { name: []const u8 = "", path: []const u8 = "", downloaded: bool = false };
+/// The browser in use, the owner's choice, the ones to choose from, and the download.
+pub const Browsers = struct {
+    using: ?[]const u8 = null,
+    chosen: ?[]const u8 = null,
+    found: []const Browser = &.{},
+    downloading: bool = false,
+    download_error: ?[]const u8 = null,
+};
+
+/// What a password import did. Rows it left out are counted by why, never listed: a row is a password.
+pub const VaultImport = struct {
+    added: f64 = 0,
+    codes: f64 = 0,
+    known: f64 = 0,
+    skipped: []const struct { why: []const u8 = "", count: f64 = 0 } = &.{},
+};
+
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).
 pub const Res = enum {
@@ -192,6 +233,8 @@ pub const Res = enum {
     sessions,
     vault_list,
     board,
+    browsers,
+    update_status,
 
     pub fn Type(comptime r: Res) type {
         return switch (r) {
@@ -210,6 +253,8 @@ pub const Res = enum {
             .sessions => []const Session,
             .vault_list => []const Login,
             .board => []const BoardRow,
+            .browsers => Browsers,
+            .update_status => UpdateStatus,
         };
     }
 

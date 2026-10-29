@@ -22,6 +22,7 @@ Each part builds and tests on its own. CI runs the same commands ([.github/workf
 | TypeScript SDK | `cd unbrowse-sdk/typescript && npm ci && npm test` |
 | Python SDK | `cd unbrowse-sdk/python && python -m unittest discover -s tests` |
 | Settlement | `cd unbrowse-settlement && forge test` |
+| Telemetry worker | `cd unbrowse-telemetry && node --test test/*.test.mjs` |
 
 ## Pull requests
 
@@ -32,6 +33,22 @@ Each part builds and tests on its own. CI runs the same commands ([.github/workf
   [FORK.md](unbrowse-browser/FORK.md).
 - Never commit a capture, HAR, jar or `.env`: walks carry live cookies and tokens. `.gitignore` keeps them out; check
   fixtures by hand.
+
+## Review and QA by Claude
+
+Every pull request that isn't a draft gets two more checks, beside CI:
+
+- **Claude review** ([claude-review.yml](.github/workflows/claude-review.yml)) reads the change for bugs and comments
+  on the lines concerned. It reads code; it doesn't run it.
+- **Claude QA** ([qa.yml](.github/workflows/qa.yml)) runs it. A node built from the pull request starts on a Mac, and
+  Claude uses it as an agent would, through its MCP tools, working through
+  [.github/qa/checklist.md](.github/qa/checklist.md). It learns and calls a route, browses a page that needs hands,
+  signs in from the vault without seeing the password, and tries what the node must refuse. The report goes on the
+  pull request, and a failing check fails the job. When a change adds something an agent can do, add a check for it.
+
+Both need a Claude credential as a repository secret (`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`) and the Claude
+GitHub App; `/install-github-app` in Claude Code sets up both. For a deeper review before a big merge, run
+`/code-review ultra <PR#>` from Claude Code.
 
 ## Releases
 
