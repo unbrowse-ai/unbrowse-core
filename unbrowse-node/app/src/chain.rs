@@ -2080,9 +2080,10 @@ mod tests {
 
         let w = wallet(&chain, &keys).await.unwrap();
         println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
-        // Two passed lines of 0.5: 1.0 left the deposit; 0.6 back as contributor, 0.1 as the holder, 0.3 in escrow.
+        // Two passed lines of 0.5: 1.0 left the deposit; 0.55 back as contributor, 0.05 as the holder, 0.3 in escrow,
+        // 0.05 to the platform and 0.05 burned (§47.2).
         assert!((w.deposit - 19_999.0).abs() < 1e-9);
-        assert!((w.held - (50_000.0 - 20_000.0 - 2_000.0 + 0.7)).abs() < 1e-9, "held {}", w.held);
+        assert!((w.held - (50_000.0 - 20_000.0 - 2_000.0 + 0.6)).abs() < 1e-9, "held {}", w.held);
         assert_eq!(w.earned.lines, 2);
         assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
 
@@ -2119,8 +2120,8 @@ mod tests {
         assert!(claim_owed(&chain, &server).await.unwrap().is_none(), "a line is kept once and claimed once");
 
         let s_after = wallet(&chain, &server).await.unwrap();
-        // 0.25 from the payer: 60% to the contributor and 10% to the holder, both the serving node; 30% to escrow.
-        assert!((s_after.held - (s_held + 0.175)).abs() < 1e-9, "server held {} then {}", s_held, s_after.held);
+        // 0.25 from the payer: 55% to the contributor and 5% to the holder, both the serving node; 30% to escrow.
+        assert!((s_after.held - (s_held + 0.15)).abs() < 1e-9, "server held {} then {}", s_held, s_after.held);
         assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
         assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
         assert!(receipts(0, epoch)[line.index as usize].claimed, "and marks it claimed");
