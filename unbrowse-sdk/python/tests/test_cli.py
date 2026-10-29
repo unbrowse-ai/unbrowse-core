@@ -26,6 +26,11 @@ class Cli(unittest.TestCase):
     def test_start_and_the_nodes_commands_go_to_the_node_the_rest_to_unb(self):
         self.assertEqual(route(["start"]), ("unbrowse-node", []))
         self.assertEqual(route(["vault", "list"]), ("unbrowse-node", ["vault", "list"]))
+        # Imports run on the node from a shell, with no window: passwords under vault, cookies under session, passkeys under passkey.
+        self.assertEqual(route(["vault", "import", "export.csv"]), ("unbrowse-node", ["vault", "import", "export.csv"]))
+        self.assertEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), ("unbrowse-node", ["session", "import", "github.com", "--from", "cookies.txt"]))
+        self.assertEqual(route(["terms", "accept"]), ("unbrowse-node", ["terms", "accept"]))
+        self.assertEqual(route(["passkey", "import", "bitwarden.json"]), ("unbrowse-node", ["passkey", "import", "bitwarden.json"]))
         self.assertEqual(route(["do", "search", "--url", "https://x.test"]), ("unb", ["do", "search", "--url", "https://x.test"]))
 
     def test_runs_the_program_it_finds_with_the_callers_arguments_and_exit_code(self):

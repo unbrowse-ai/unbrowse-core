@@ -80,14 +80,40 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
 /// once that file exists it is the key, so the identity never moves between the two.
 fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
-    if DEV {
-        return Ok(Box::new(FileStore::new(store::home().join("devnet").join("root.key"), Some(keychain))));
-    }
-    let file = store::home().join("root.key");
-    if cfg!(target_os = "linux") && (file.exists() || keychain.get().is_err()) {
+    if root_in_file(&keychain) {
+        let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
         return Ok(Box::new(FileStore::new(file, Some(keychain))));
     }
     Ok(Box::new(keychain))
+}
+
+/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, or a Linux machine
+/// with no Secret Service to keep it (and, once that file exists, always there).
+fn root_in_file(keychain: &KeychainStore) -> bool {
+    // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in.
+    static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IN_FILE.get_or_init(|| DEV || (cfg!(target_os = "linux") && (store::home().join("root.key").exists() || keychain.get().is_err())))
+}
+
+/// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
+/// system's keystore doesn't, so a node still waiting on the Keychain can keep a login there.
+pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, String> {
+    let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
+    if root_in_file(&keychain) {
+        return vault::Keep::sealed(DEV, keys?, &store::home());
+    }
+    Ok(vault::Keep::keychain(DEV))
+}
+
+/// The vault's store for a command run from a shell: the root key read as the node reads it, made if this is the
+/// node's first run, so a headless machine can import before the node has ever started.
+fn cli_vault_keep() -> Result<vault::Keep, String> {
+    let keys = root_store()?;
+    let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
+    if root_in_file(&keychain) {
+        open_identity(keys.as_ref())?;
+    }
+    vault_keep(Ok(keys.as_ref()))
 }
 
 /// The machine's name: the Mac's local host name, else what the system calls it.
@@ -214,7 +240,7 @@ fn delete_route(id: String) -> Result<(), String> {
 
 async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
-    let inputs = vault::fill_inputs(DEV, node.key()?, &route, &inputs)?;
+    let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
@@ -305,16 +331,21 @@ fn vault_list() -> Vec<vault::Login> {
     vault::list()
 }
 
-fn vault_add(site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
-    vault::add(DEV, &site, &account, &kind, password.as_deref(), "You")
+/// The vault's store for the window's commands, with the node's key once the Keychain has handed it over.
+fn node_vault(node: St) -> Result<vault::Keep, String> {
+    vault_keep(node.key().map(|k| k as &dyn KeyStore))
 }
 
-fn vault_remove(site: String, account: String) -> Result<(), String> {
-    vault::remove(DEV, &site, &account)
+fn vault_add(node: St, site: String, account: String, kind: String, password: Option<String>) -> Result<vault::Login, String> {
+    vault::add(&node_vault(node)?, &site, &account, &kind, password.as_deref(), "You")
+}
+
+fn vault_remove(node: St, site: String, account: String) -> Result<(), String> {
+    vault::remove(&node_vault(node)?, &site, &account)
 }
 
 fn vault_reveal(node: St, site: String, account: String) -> Result<String, String> {
-    vault::reveal(DEV, node.key()?, &site, &account)
+    vault::reveal(&node_vault(node)?, node.key()?, &site, &account)
 }
 
 fn vault_rotate(site: String, account: String) -> Result<vault::Login, String> {
@@ -708,62 +739,51 @@ fn terms_cli(args: &[String]) -> i32 {
     }
 }
 
-/// `unbrowse-node vault …`: the owner's logins from a shell, the same ones the window's Vault shows. Revealing a
-/// password stays in the window: a shell's scrollback and history are no place for one.
+/// `unbrowse-node vault …`: the owner's logins from a shell, with no window: the same ones the window's Vault shows. Nothing here needs the node running. Revealing a password stays in the window: a shell's scrollback
+/// and history are no place for one. What a command prints is references and counts, never a secret.
 ///
 ///   unbrowse-node vault list
 ///   unbrowse-node vault add <site> <account>            a derived password, made from the root key, never stored
-///   unbrowse-node vault add <site> <account> --stored   the password read from stdin, kept in the Keychain
+///   unbrowse-node vault add <site> <account> --stored   the password read from stdin
 ///   unbrowse-node vault remove <site> <account>
 ///   unbrowse-node vault rotate <site> <account>         a new derived password; the old one is gone
 ///   unbrowse-node vault code <site> <account>           the one-time code key read from stdin (otpauth:// or secret)
-///   unbrowse-node vault import <export.csv | ->         the logins a browser or a password manager exported
+///   unbrowse-node vault import <export | ->             a browser's or password manager's export: passwords from a
+///                                                       CSV or JSON, and passkeys from a JSON that holds them
+///
+/// A site's cookies are `unbrowse-node session …`.
 fn vault_cli(args: &[String]) -> i32 {
     let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
     let done = match (a(0), args.len()) {
         ("list", 1) => {
             for l in vault::list() {
-                println!("vault:{}:{}\t{}", l.site, l.account, l.kind);
+                let code = if l.code { format!("\tvault:code:{}:{}", l.site, l.account) } else { String::new() };
+                println!("vault:{}:{}\t{}{code}", l.site, l.account, l.kind);
             }
             Ok(())
         }
-        ("add", 3) => vault::add(DEV, a(1), a(2), "derived", None, "You").map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
+        ("add", 3) => cli_vault_keep().and_then(|k| vault::add(&k, a(1), a(2), "derived", None, "You")).map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
         ("add", 4) if a(3) == "--stored" => {
-            let mut password = String::new();
+            let mut password = zeroize::Zeroizing::new(String::new());
             match std::io::stdin().read_line(&mut password) {
-                Ok(_) => vault::add(DEV, a(1), a(2), "stored", Some(password.trim_end_matches(['\n', '\r'])), "You")
-                    .map(|l| println!("added vault:{}:{} (stored in the Keychain)", l.site, l.account)),
+                Ok(_) => cli_vault_keep()
+                    .and_then(|k| vault::add(&k, a(1), a(2), "stored", Some(password.trim_end_matches(['\n', '\r'])), "You").map(|l| (l, k.is_sealed())))
+                    .map(|(l, sealed)| println!("added vault:{}:{} ({})", l.site, l.account, kept_where(sealed))),
                 Err(e) => Err(format!("couldn't read the password from stdin: {e}")),
             }
         }
-        ("remove", 3) => vault::remove(DEV, a(1), a(2)).map(|_| println!("removed {} on {}", a(2), a(1))),
+        ("remove", 3) => cli_vault_keep().and_then(|k| vault::remove(&k, a(1), a(2))).map(|_| println!("removed {} on {}", a(2), a(1))),
         ("rotate", 3) => vault::rotate(a(1), a(2)).map(|l| println!("rotated vault:{}:{}: the next password is new", l.site, l.account)),
         ("code", 3) => {
-            let mut key = String::new();
+            let mut key = zeroize::Zeroizing::new(String::new());
             match std::io::stdin().read_line(&mut key) {
-                Ok(_) => vault::set_code(DEV, a(1), a(2), &key, "You").map(|l| println!("kept the code key: agents fill vault:code:{}:{}", l.site, l.account)),
+                Ok(_) => cli_vault_keep().and_then(|k| vault::set_code(&k, a(1), a(2), &key, "You")).map(|l| println!("kept the code key: agents fill vault:code:{}:{}", l.site, l.account)),
                 Err(e) => Err(format!("couldn't read the key from stdin: {e}")),
             }
         }
-        ("import", 2) => {
-            let text = if a(1) == "-" {
-                let mut t = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut t).map(|_| t).map_err(|e| format!("couldn't read stdin: {e}"))
-            } else {
-                std::fs::read_to_string(a(1)).map_err(|e| format!("couldn't read {}: {e}", a(1)))
-            };
-            text.and_then(|t| vault::import(DEV, &t, "You")).map(|done| {
-                println!("imported {} logins into the Keychain ({} with a one-time code key); {} already in the vault", done.added, done.codes, done.known);
-                for s in &done.skipped {
-                    println!("left out {}: {}", s.count, s.why);
-                }
-                if a(1) != "-" {
-                    println!("the export holds every password in plain text: delete {} now", a(1));
-                }
-            })
-        }
+        ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | import <export.csv | ->");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -776,11 +796,92 @@ fn vault_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Where a stored password went, as the owner is told.
+fn kept_where(sealed: bool) -> &'static str {
+    if sealed { "sealed in the vault under this node's key" } else { "stored in the system's keystore" }
+}
+
+/// A file's text, or stdin's for `-`. Held in memory that is wiped when it is dropped: an export is every password.
+fn read_input(path: &str) -> Result<zeroize::Zeroizing<String>, String> {
+    let mut t = zeroize::Zeroizing::new(String::new());
+    if path == "-" {
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut t).map_err(|e| format!("couldn't read stdin: {e}"))?;
+    } else {
+        let mut f = std::fs::File::open(path).map_err(|e| format!("couldn't read {path}: {e}"))?;
+        std::io::Read::read_to_string(&mut f, &mut t).map_err(|e| format!("couldn't read {path}: {e}"))?;
+    }
+    Ok(t)
+}
+
+/// `vault import`: the logins in an export, and the passkeys a JSON export holds beside them. Says what it kept as
+/// counts and references, and what it left out by why.
+fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
+    let json = vault::is_json(text);
+    let passkeys = if json { passkey::count_in(text) } else { 0 };
+    let keep = cli_vault_keep()?;
+    let logins = match vault::import(&keep, text, "You") {
+        Ok(done) => done,
+        // A file of passkeys alone: the passkeys below are all it holds.
+        Err(_) if passkeys > 0 => vault::Imported::default(),
+        Err(e) => return Err(e),
+    };
+    let no_logins = logins.added + logins.known == 0 && logins.skipped.is_empty();
+    if json && no_logins && passkeys == 0 {
+        return Err(format!("nothing to import: no logins in this file, and {}", passkey::NONE_IN_FILE));
+    }
+    if !(json && no_logins) {
+        println!(
+            "imported {} logins ({}; {} with a one-time code key); {} already in the vault",
+            logins.added,
+            kept_where(keep.is_sealed()),
+            logins.codes,
+            logins.known
+        );
+        for s in &logins.skipped {
+            println!("left out {}: {}", s.count, s.why);
+        }
+    }
+    if passkeys > 0 {
+        if passkey::enabled() {
+            let keys = root_store()?;
+            say_passkeys(&passkey::import(text, keys.as_ref(), "You")?);
+        } else {
+            println!("left out {passkeys} passkeys: {}", passkey::OFF);
+        }
+    }
+    if path != "-" {
+        println!("the export holds every secret in it in plain text: delete {path} now");
+    }
+    Ok(())
+}
+
+fn say_passkeys(done: &passkey::Imported) {
+    println!("imported {} passkeys, sealed in the vault; {} already in the vault", done.added.len(), done.known);
+    for p in &done.added {
+        println!("  passkey {} on {}{}", p.id, p.site, if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) });
+    }
+    for (why, n) in &done.skipped {
+        println!("left out {n}: {why}");
+    }
+}
+
+fn say_session(k: &import::Kept) {
+    let host = &k.host;
+    match &k.profile_error {
+        None => println!("kept {} cookies for {host}: calls send them, and the node's browser opens the site signed in ({} profile{})", k.cookies, k.profiles, if k.profiles == 1 { "" } else { "s" }),
+        Some(e) => println!("kept {} cookies for {host}: calls send them. The node's browser didn't take them ({e}); it signs in from the session the first time a call needs it", k.cookies),
+    }
+}
+
 /// The node's browser sessions from a shell: the same one-site import the window offers, for scripts and headless
-/// machines. Importing opens the owner's browser headless and keeps only the one host's cookies (`import::session`).
+/// machines. Only the one host's cookies are kept, from the owner's browser (opened headless, so it decrypts them) or
+/// from a cookie file, as the session calls send and in the node's browser profile for the host (`import.rs`).
 ///
 ///   unbrowse-node session list                  the sites the node holds a session for, and how many cookies each
 ///   unbrowse-node session import <host>         keep this browser's session for <host> as the node's
+///   unbrowse-node session import <host> --from <file | ->
+///                                               the same from a cookie file you exported (a cookie extension's JSON,
+///                                               cookies.txt, a Playwright storage state, a Cookie header)
 ///   unbrowse-node session forget <host>         drop the node's session for <host>; the next call walks it again
 fn session_cli(args: &[String]) -> i32 {
     let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
@@ -791,12 +892,16 @@ fn session_cli(args: &[String]) -> i32 {
             }
             Ok(())
         }
-        ("import", 2) => import::session(a(1)).map(|n| {
-            println!("kept {n} cookies for {}: the node's next call to it is already signed in", a(1));
+        ("import", 2) => import::session(a(1)).map(|k| say_session(&k)),
+        ("import", 4) if a(2) == "--from" => read_input(a(3)).and_then(|text| import::session_from(a(1), &text)).map(|k| {
+            say_session(&k);
+            if a(3) != "-" {
+                println!("the cookie file signs in as you: delete {} now", a(3));
+            }
         }),
         ("forget", 2) => forget_session(a(1).to_string()).map(|_| println!("dropped the node's session for {}", a(1))),
         _ => {
-            eprintln!("usage: unbrowse-node session list | import <host> | forget <host>");
+            eprintln!("usage: unbrowse-node session list | import <host> [--from <cookie file | ->] | forget <host>");
             return 2;
         }
     };
@@ -816,6 +921,7 @@ fn session_cli(args: &[String]) -> i32 {
 ///   unbrowse-node passkey on | off
 ///   unbrowse-node passkey never <site> | allow <site>                no passkey on that site, or again
 ///   unbrowse-node passkey list                                       no credential, key or counter is shown
+///   unbrowse-node passkey import <export | ->                        passkeys a password manager exported
 ///   unbrowse-node passkey remove <id>
 ///   unbrowse-node passkey enrol <site> [--cdp <address>] [--wait <seconds>]
 ///   unbrowse-node passkey use <site> --cdp <address>                 a browser the node doesn't run
@@ -852,6 +958,18 @@ fn passkey_cli(args: &[String]) -> i32 {
             Ok(())
         }
         "remove" if args.len() == 2 => passkey::remove(a(1), "You").map(|m| println!("{m}")),
+        "import" if args.len() == 2 => read_input(a(1)).and_then(|text| {
+            if !passkey::enabled() {
+                return Err(passkey::OFF.into());
+            }
+            let keys = root_store()?;
+            open_identity(keys.as_ref())?;
+            say_passkeys(&passkey::import(&text, keys.as_ref(), "You")?);
+            if a(1) != "-" {
+                println!("the export holds each passkey's private key in plain text: delete {} now", a(1));
+            }
+            Ok(())
+        }),
         "enrol" | "enroll" if args.len() >= 2 => {
             let wait: u64 = opt("--wait").and_then(|w| w.parse().ok()).unwrap_or(600);
             let before: Vec<String> = passkey::list().into_iter().map(|p| p.id).collect();
@@ -876,7 +994,7 @@ fn passkey_cli(args: &[String]) -> i32 {
             None => Err("the node's own browser signs in by itself as it browses; `use` is for another browser: --cdp <address>".into()),
         },
         _ => {
-            eprintln!("usage: unbrowse-node passkey on | off | never <site> | allow <site> | list | remove <id> | enrol <site> [--cdp <address>] [--wait <seconds>] | use <site> --cdp <address>");
+            eprintln!("usage: unbrowse-node passkey on | off | never <site> | allow <site> | list | remove <id> | import <export | -> | enrol <site> [--cdp <address>] [--wait <seconds>] | use <site> --cdp <address>");
             return 2;
         }
     };
@@ -957,12 +1075,12 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "approvals" => out(approvals(node)),
         "decide" => out(decide(node, arg(a, "id")?, arg(a, "approve")?)?),
         "vault_list" => out(vault_list()),
-        "vault_add" => out(vault_add(arg(a, "site")?, arg(a, "account")?, arg(a, "kind")?, arg(a, "password")?)?),
-        "vault_remove" => out(vault_remove(arg(a, "site")?, arg(a, "account")?)?),
+        "vault_add" => out(vault_add(node, arg(a, "site")?, arg(a, "account")?, arg(a, "kind")?, arg(a, "password")?)?),
+        "vault_remove" => out(vault_remove(node, arg(a, "site")?, arg(a, "account")?)?),
         "vault_reveal" => out(vault_reveal(node, arg(a, "site")?, arg(a, "account")?)?),
         "vault_rotate" => out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?),
-        "vault_code" => out(vault::set_code(DEV, &arg::<String>(a, "site")?, &arg::<String>(a, "account")?, &arg::<String>(a, "key")?, "You")?),
-        "vault_import" => out(vault::import(DEV, &arg::<String>(a, "csv")?, "You")?),
+        "vault_code" => out(vault::set_code(&node_vault(node)?, &arg::<String>(a, "site")?, &arg::<String>(a, "account")?, &arg::<String>(a, "key")?, "You")?),
+        "vault_import" => out(vault::import(&node_vault(node)?, &arg::<String>(a, "csv")?, "You")?),
         "passkeys" => out(serde_json::json!({ "on": passkey::enabled(), "never": passkey::never(), "passkeys": passkey::list() })),
         "passkey_never" => out(passkey::set_never(&arg::<String>(a, "site")?, arg::<Option<bool>>(a, "never")?.unwrap_or(true))?),
         "passkey_remove" => out(passkey::remove(&arg::<String>(a, "id")?, "You")?),
@@ -1016,7 +1134,7 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
             out(hands::give_back(&arg::<String>(a, "site")?, how, &node.events).await?)
         }
         "browsers" => out(browsers::view()),
-        "import_session" => out(serde_json::json!({ "cookies": import::session(&arg::<String>(a, "host")?)? })),
+        "import_session" => out(serde_json::json!({ "cookies": import::session(&arg::<String>(a, "host")?)?.cookies })),
         "update_status" => out(update::status()),
         "choose_browser" => out(browsers::choose(arg(a, "path")?)?),
         "download_browser" => {
