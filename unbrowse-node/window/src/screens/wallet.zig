@@ -42,7 +42,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         look.stat(c, "Deposit for your agents", fmt.unb(fa, w.deposit), "USDC", if (w.pending_withdrawal > 0) c.print("{s} leaving{s}", .{ fmt.unb(fa, w.pending_withdrawal), if (withdraw_ready) ", ready now" else c.print(" from epoch {d}", .{w.withdraw_epoch}) }) else "Agents pay detail fees from here", true);
         c.end();
         card(c);
-        look.stat(c, "In your wallet", fmt.unb(fa, w.held), "USDC", c.print("Earnings land here; {s} UNB held for the bond", .{fmt.unbd(fa, w.unb_held, 2)}), false);
+        look.stat(c, "In your wallet", fmt.unb(fa, w.held), "USDC", c.print("Vested earnings withdraw to here; {s} UNB held for the bond", .{fmt.unbd(fa, w.unb_held, 2)}), false);
         look.stat(c, "Earned, all time", fmt.unb(fa, w.earned.entries + w.earned.holding), "USDC", c.print("{s} paid fetches claimed", .{fmt.count(fa, w.earned.lines)}), false);
         look.stat(c, "Epoch", c.print("{d}", .{w.epoch}), "", c.print("Ends in {s}", .{fmt.duration(fa, w.epoch_ends_in)}), false);
         c.end();
@@ -71,10 +71,14 @@ pub fn view(a: *App, c: *ui.Context) void {
             } else look.body(c, "Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you 55% of its fee.");
             kvRow(c, "As contributor (55% of each fee)", fmt.unbd(fa, w.earned.entries, 3));
             kvRow(c, "As holder (your share of 5%)", fmt.unbd(fa, w.earned.holding, 3));
+            kvRow(c, "Vesting (locked)", c.print("{s} USDC", .{fmt.unbd(fa, w.vesting, 3)}));
+            kvRow(c, "Vested (ready to withdraw)", c.print("{s} USDC", .{fmt.unbd(fa, w.vested, 3)}));
+            look.small(c, "Earnings vest before they can leave the contract, so a fraud proof can still claw back a recent payout.");
             const r2 = ui.div(c).row().wFull().gap(12).itemsCenter();
             defer r2.end();
             look.small(c, "The node claims passed receipts every minute.");
             if (look.secondary(c, "Claim now", .{ .loading = a.store.isBusy("claim") })) a.store.act(.generic, "claim", "claim_now", "{}");
+            if (look.primary(c, "Withdraw vested", .{ .disabled = w.vested <= 0, .loading = a.store.isBusy("vested") })) a.store.act(.generic, "vested", "withdraw_vested", "{}");
         }
         {
             const col = ui.div(c).column().grow().minW(0);

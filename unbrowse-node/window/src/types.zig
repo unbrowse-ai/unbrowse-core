@@ -141,6 +141,9 @@ pub const Wallet = struct {
     p_list: f64 = 1000,
     p_hold: f64 = 100,
     earned: Earned = .{},
+    /// Earnings still vesting (locked) and those vested and withdrawable now, in USDC.
+    vesting: f64 = 0,
+    vested: f64 = 0,
     /// The node's detail fee, for every route it lists.
     fee: f64 = 0,
     pricing: Pricing = .{},

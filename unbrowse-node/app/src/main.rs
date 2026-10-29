@@ -423,6 +423,12 @@ async fn withdraw(node: St<'_>) -> Result<String, String> {
     done(&node, chain::withdraw(&node.chain, node.key()?).await).await
 }
 
+async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
+    let tx = chain::withdraw_vested(&node.chain, node.key()?).await?;
+    let _ = node.events.emit("activity", ());
+    Ok(tx.unwrap_or_default())
+}
+
 async fn pledge(node: St<'_>, amount: f64) -> Result<String, String> {
     done(&node, chain::pledge(&node.chain, node.key()?, amount).await).await
 }
@@ -959,6 +965,7 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "deposit" => out(deposit(node, arg(a, "amount")?).await?),
         "request_withdraw" => out(request_withdraw(node, arg(a, "amount")?).await?),
         "withdraw" => out(withdraw(node).await?),
+        "withdraw_vested" => out(withdraw_vested(node).await?),
         "pledge" => out(pledge(node, arg(a, "amount")?).await?),
         "request_unpledge" => out(request_unpledge(node, arg(a, "amount")?).await?),
         "unpledge" => out(unpledge(node).await?),
