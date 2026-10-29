@@ -129,6 +129,7 @@ pub const Wallet = struct {
     unb: []const u8 = "",
     settlement: []const u8 = "",
     held: f64 = 0,
+    unb_held: f64 = 0,
     deposit: f64 = 0,
     pending_withdrawal: f64 = 0,
     withdraw_epoch: f64 = 0,
