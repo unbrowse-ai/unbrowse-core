@@ -482,14 +482,22 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
         }
     }
     // A listed entry is a paid detail fetch (FR-6): its fee goes on the agent's running voucher, within the key's
-    // cap, and only if the call passes. An unlisted route is the owner's own and costs nothing.
-    let entry = chain::entry(&node.chain, &id).await.ok().flatten().filter(|e| e.live);
-    let (mut spent, mut cap) = (0.0, 0.0);
-    if entry.is_some() {
+    // cap, and only if the call passes. An unlisted route is the owner's own and costs nothing. Route ids are content
+    // addressed, so anyone can list one: the entry bills only when the owner listed it.
+    let me = chain::owner_address(node.keys.as_ref()).ok();
+    let entry = chain::entry_by_hash(&node.chain, chain::entry_id(&id))
+        .await
+        .ok()
+        .flatten()
+        .filter(|(contributor, e)| e.live && Some(*contributor) == me)
+        .map(|(_, e)| e);
+    let (mut spent, mut cap, mut deposit) = (0.0, 0.0, 0.0);
+    if let (Some(_), Some(me)) = (&entry, me) {
         match chain::agent_spend(&node.chain, node.keys.as_ref(), a.index).await {
             Ok((s, c)) if c > 0.0 => (spent, cap) = (s, c),
             _ => return Err((StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into())),
         }
+        deposit = chain::spendable(&node.chain, me).await.map(chain::to_f).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     }
     let inputs = vault::fill_inputs(crate::DEV, node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?, &route, &inputs)
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
@@ -512,7 +520,7 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
     let mut paid = None;
     if let Some(e) = &entry {
         let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
-        let line = chain::add_receipt(a.index, epoch, &route_id, e.fee, r.ok, spent, cap).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+        let line = chain::add_receipt(a.index, epoch, &route_id, e.fee, r.ok, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
         paid = Some(line.amount);
     }
     node.events.tell("call", &started.end(&r, paid));
@@ -525,6 +533,14 @@ pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast:
     let events = node.events.clone();
     let walk = format!("heal-{}-{}", route.chars().take(8).collect::<String>(), store::now());
     node.walks.1.follow(&walk, move |note| events.emit("frame", note))
+}
+
+/// Whether a remote call passed, judged from what the caller itself received: the serving node is the one paid, so
+/// its `ok` alone is not enough. The reply must carry data and no error.
+fn remote_passed(reply: &Value) -> bool {
+    reply.get("ok").and_then(Value::as_bool) == Some(true)
+        && reply.get("error").is_none_or(Value::is_null)
+        && reply.get("data").is_some_and(|d| !d.is_null())
 }
 
 /// Calls a route on a remote node when no local route matches the entry id.
@@ -549,17 +565,20 @@ async fn do_remote_call(node: &Arc<Node>, a: &Agent, entry_id: &str, inputs: Has
     if spent + ev.fee > cap + 1e-9 {
         return Err((StatusCode::PAYMENT_REQUIRED, format!("this would pass the key's cap of {cap} UNB for today")));
     }
+    let me = chain::owner_address(node.keys.as_ref()).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let deposit = chain::spendable(&node.chain, me).await.map(chain::to_f).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
+    chain::covers(epoch, ev.fee, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
 
     let result = network::call_remote(&node.chain, node.keys.as_ref(), a.index, entry_id, &contributor_hex, inputs)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
 
-    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ok = remote_passed(&result);
 
     // The line paying for the call names the serving node's entry and the node as its holder. A passed line goes to
     // that node under the agent's running voucher, so it can claim it; the agent's own claims also carry it.
-    let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
-    let line = chain::add_remote_receipt(a.index, epoch, id, contributor, ev.fee, ok, spent, cap).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    let line = chain::add_remote_receipt(a.index, epoch, id, contributor, ev.fee, ok, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
     let mut note = None;
     if ok {
         if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, epoch, line.index, &contributor_hex).await {
@@ -1007,6 +1026,17 @@ async fn counted(req: axum::extract::Request, next: axum::middleware::Next) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_line_passes_only_on_data_the_caller_received() {
+        assert!(remote_passed(&json!({ "ok": true, "data": { "items": [] }, "error": null })));
+        assert!(remote_passed(&json!({ "ok": true, "data": [1] })));
+        assert!(!remote_passed(&json!({ "ok": true, "data": null, "error": "not run" })), "the payee's word with no data");
+        assert!(!remote_passed(&json!({ "ok": true, "data": { "x": 1 }, "error": "partial" })), "an error alongside data");
+        assert!(!remote_passed(&json!({ "ok": true })), "no data at all");
+        assert!(!remote_passed(&json!({ "ok": "true", "data": 1 })), "ok must be the boolean true");
+        assert!(!remote_passed(&json!({ "ok": false, "data": 1 })));
+    }
 
     fn route(id: &str, site: &str, what: &str, inputs: &[&str]) -> store::Route {
         serde_json::from_value(json!({
