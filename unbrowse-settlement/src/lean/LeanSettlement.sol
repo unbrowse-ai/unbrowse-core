@@ -164,6 +164,21 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256[JOIN_WINDOW] private _jWindow;
     uint256 private _jWindowSum;
     uint64 private _jWindowCount;
+
+    // The φ̄ fee-share target (R6.22). A wallet's target rises above its base when its clean fees φ_a are above the
+    // clean fees per filled bond φ̄. φ_a is the wallet's claims over the last VEST_EPOCHS, in a per-wallet ring.
+    // φ̄ = Σφ_b / Σ fillWeight(S_b,B_b) over the wallets with any φ (the "earners"), kept as running aggregates and
+    // snapshotted at each epoch close (R6.22: the target reads φ̄ of the last close). The aggregates fold a dormant
+    // wallet's decay in only when it is next touched, so φ̄ can run slightly high — conservative (never withholds less).
+    /// @notice The clean fees per filled bond at the last epoch close, bps-scaled (`UnbShare.refFees`).
+    uint256 public phiBar;
+    uint256 private _totalClean; // Σ φ_b over earners
+    uint256 private _totalWeight; // Σ fillWeight(S_b, B_b) over earners
+    mapping(address => uint256) private _phi; // a wallet's windowed clean fees
+    mapping(address => uint64) private _phiEpoch; // the epoch its φ ring was last advanced to
+    mapping(address => uint256[VEST_EPOCHS]) private _phiRing; // its clean fees by epoch, over the window
+    mapping(address => bool) private _inSet; // whether it is currently counted in the aggregates
+    mapping(address => uint256) private _countedWeight; // the fillWeight currently added for it
     /// @notice An earner's claims waiting to vest: each (epoch made, amount). Withdrawn with `withdrawVested`.
     mapping(address => Vest[]) private _vesting;
 
@@ -377,6 +392,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             _joinsThisEpoch = 0;
             _fraudsThisEpoch = 0;
             _pricedEpoch = e;
+            phiBar = Bond.refFees(_totalClean, _totalWeight);
             emit BondPriceClosed(e - 1, bondFloor);
             return;
         }
@@ -391,6 +407,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             _joinsThisEpoch = 0;
             _fraudsThisEpoch = 0;
         }
+        // φ̄ of the last close drives the next epoch's targets (R6.22), read from the running aggregates.
+        phiBar = Bond.refFees(_totalClean, _totalWeight);
     }
 
     /// @dev The trailing mean join rate J̄, floored at MIN_MEAN_JOINS (§33.2).
@@ -413,7 +431,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         wallet's alone. Listing needs none up front — the bond also fills from withheld claims (R6.9).
     function postBond(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
+        _accrue();
+        _syncPhi(msg.sender);
         _bond[msg.sender].filled += amount;
+        _syncWeight(msg.sender);
         unb.safeTransferFrom(msg.sender, address(this), amount);
         emit BondFilled(msg.sender, amount, _bond[msg.sender].filled);
     }
@@ -422,11 +443,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         target may leave — a wallet short of its target keeps every pick, but cannot withdraw the bond.
     function requestUnbond(uint256 amount) external {
         _accrue();
+        _syncPhi(msg.sender);
         BondState storage b = _bond[msg.sender];
         uint256 t = _targetOf(msg.sender);
         uint256 excess = b.filled > t ? b.filled - t : 0;
         if (amount == 0 || amount > excess) revert AboveFilled();
         b.filled -= amount;
+        _syncWeight(msg.sender);
         b.unbonding += amount;
         b.unbondAt = epoch() + unbondEpochs;
         emit UnbondRequested(msg.sender, amount, b.unbondAt);
@@ -487,10 +510,67 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         jbar = Bond.jbarOf(MIN_MEAN_JOINS, nn == 0 ? 0 : sum / nn);
     }
 
-    /// @dev A wallet's bond target (R6.22). Until the φ̄ fee-share term is wired, the target is one bond: its base
-    ///      price. That is the R6.22 floor (max with the φ̄ term), so withholding here is never short of the full rule.
-    function _targetOf(address identity) private view returns (uint256) {
-        return _bond[identity].base;
+    /// @dev A wallet's bond target (R6.22): at least its base price, more when its clean fees φ_a are above the clean
+    ///      fees per filled bond φ̄ of the last close. φ_a is read with the current claim already counted.
+    function _targetOf(address a) private view returns (uint256) {
+        return Bond.target(_bond[a].base, SHARE_MULTIPLE_BPS, phiBar, _phiNow(a));
+    }
+
+    /// @dev A wallet's windowed clean fees as of now, expiring buckets older than VEST_EPOCHS, read-only.
+    function _phiNow(address a) private view returns (uint256) {
+        uint64 e = epoch();
+        uint64 last = _phiEpoch[a];
+        if (last == e) return _phi[a];
+        if (e - last >= VEST_EPOCHS) return 0;
+        uint256 phi = _phi[a];
+        for (uint64 ep = last + 1; ep <= e; ++ep) {
+            phi -= _phiRing[a][ep % VEST_EPOCHS];
+        }
+        return phi;
+    }
+
+    /// @dev Advances a wallet's φ window to the current epoch, expiring old buckets and keeping `_phi` and the global
+    ///      aggregates in step. A wallet whose φ falls to zero leaves the earner set.
+    function _syncPhi(address a) private {
+        uint64 e = epoch();
+        uint64 last = _phiEpoch[a];
+        if (last == e) return;
+        if (e - last >= VEST_EPOCHS) {
+            if (_inSet[a]) {
+                _totalClean -= _phi[a];
+                _totalWeight -= _countedWeight[a];
+                _inSet[a] = false;
+                _countedWeight[a] = 0;
+            }
+            _phi[a] = 0;
+            for (uint64 i; i < VEST_EPOCHS; ++i) {
+                _phiRing[a][i] = 0;
+            }
+        } else {
+            for (uint64 ep = last + 1; ep <= e; ++ep) {
+                uint256 idx = ep % VEST_EPOCHS;
+                uint256 old = _phiRing[a][idx];
+                if (old != 0) {
+                    _phi[a] -= old;
+                    if (_inSet[a]) _totalClean -= old;
+                    _phiRing[a][idx] = 0;
+                }
+            }
+            if (_inSet[a] && _phi[a] == 0) {
+                _totalWeight -= _countedWeight[a];
+                _inSet[a] = false;
+                _countedWeight[a] = 0;
+            }
+        }
+        _phiEpoch[a] = e;
+    }
+
+    /// @dev Keeps a wallet's fillWeight current in the aggregate after its filled bond changed.
+    function _syncWeight(address a) private {
+        if (!_inSet[a]) return;
+        uint256 w = Bond.fillWeight(_bond[a].filled, _bond[a].base);
+        _totalWeight = _totalWeight - _countedWeight[a] + w;
+        _countedWeight[a] = w;
     }
 
     /// @dev Records a wallet's join the first time it lists (R6.10): its base price is the join price of this epoch,
@@ -511,10 +591,25 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///      vests (§33); the withheld part fills the bond. On devnet the withheld USDC fills the bond at par — mainnet
     ///      swaps it for UNB through the pool (R6.8), the same step as the burn's buy-and-burn, above this contract.
     function _earn(address who, uint256 amount) private {
+        // Count the claim in φ before withholding (R6.22), joining the earner set on a wallet's first clean fee.
+        _syncPhi(who);
+        _phiRing[who][epoch() % VEST_EPOCHS] += amount;
+        _phi[who] += amount;
+        if (!_inSet[who]) {
+            _inSet[who] = true;
+            _totalClean += _phi[who];
+            uint256 w0 = Bond.fillWeight(_bond[who].filled, _bond[who].base);
+            _countedWeight[who] = w0;
+            _totalWeight += w0;
+        } else {
+            _totalClean += amount;
+        }
+        // Withhold half into the bond while short of the target (R6.9); the rest vests. The whole share is who's.
         uint256 w = Bond.withheld(amount, _bond[who].filled, _targetOf(who));
         if (w != 0) {
             _bond[who].filled += w;
             emit BondWithheld(who, w, _bond[who].filled);
+            _syncWeight(who);
         }
         uint256 pay = amount - w;
         if (pay != 0) _vest(who, pay);

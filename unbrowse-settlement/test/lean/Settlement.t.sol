@@ -121,6 +121,10 @@ contract LeanSettlementTest is Test {
         h = new address[](0);
     }
 
+    function _filled(address a) internal view returns (uint256 f) {
+        (f,,,,,) = s.bondOf(a);
+    }
+
     /// Claims one passed line of `amount` on `entryId` under a voucher of `cumulative`, from the test payer/agent.
     function _claimOneLine(bytes32 entryId, uint256 index, uint256 amount, uint256 cumulative) internal {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
@@ -993,6 +997,30 @@ contract LeanSettlementTest is Test {
         _claimOneLine(fe, 0, 10 ether, 10 ether);
         (uint256 filled,,,,,) = s.bondOf(freshc);
         assertEq(filled + earned(freshc), 5.5 ether);
+    }
+
+    function test_phiBar_raisesTheHighEarnersTarget() public {
+        // Both contributors joined at BOND_OPEN and setUp filled their bonds. In this epoch the first earns twice the
+        // second; both bonds are full, so nothing is withheld yet and the whole share is counted in φ.
+        _claimOneLine(ENTRY_A, 10, 20 ether, 20 ether); // contributor: φ = 11
+        _claimOneLine(ENTRY_B, 11, 10 ether, 30 ether); // contributor2: φ = 5.5
+        assertEq(earned(contributor), 11 ether);
+        assertEq(earned(contributor2), 5.5 ether);
+
+        // Close the epoch and snapshot φ̄: (11 + 5.5) clean fees over 2 filled bonds = 8.25 per filled bond.
+        _warpEpochs(1);
+        _postBond(makeAddr("poker"), 1); // any write advances the epoch and snapshots φ̄
+        assertEq(s.phiBar(), 8.25 ether);
+
+        // The high earner's target rises above one bond; the low earner stays at one bond (R6.22, UnbShare.target).
+        (,, uint256 tC,,,) = s.bondOf(contributor);
+        (,, uint256 tC2,,,) = s.bondOf(contributor2);
+        assertEq(tC, 13333333333333333334); // ceil(10·11/8.25) UNB
+        assertEq(tC2, BOND_OPEN); // ceil(10·5.5/8.25) = 6.67 < base, so the base wins
+
+        // So the high earner now sits below its target (its next claim would be withheld); the low earner is at target.
+        assertGt(tC, _filled(contributor));
+        assertEq(tC2, _filled(contributor2));
     }
 
     function test_constructorViews() public view {
