@@ -402,6 +402,16 @@ pub fn vault_fill(args: &[String]) -> Option<crate::vault::Ref> {
     (args.len() == 3 && args[0] == "fill").then(|| crate::vault::Ref::parse(&args[2])).flatten()
 }
 
+/// What the browser's own frame check holds the field to: the login's site, and for a port-scoped login its whole
+/// origin (https, that port), so a frame of the right site on another port or scheme gets nothing either.
+fn frame_site(r: &crate::vault::Ref) -> String {
+    let site = unbrowse_learn::identity::site_of(&r.site);
+    match r.port() {
+        Some(port) => format!("https://{site}:{port}"),
+        None => site,
+    }
+}
+
 /// Fills a login from the vault into `target`, for `who`. The node types the password itself, and only into a field
 /// whose page and own frame are on the login's site: a page elsewhere (a lookalike, a redirect) or another site's
 /// frame inside the right page gets nothing. The password goes to
@@ -428,7 +438,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     let password = crate::vault::secret_for(crate::DEV, keys, &r)?;
     // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
     // another site inside a page of the right one gets nothing.
-    let on = unbrowse_learn::identity::site_of(&r.site);
+    let on = frame_site(&r);
     let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on }));
     store::log_activity(&Activity {
         at: store::now(),
@@ -836,5 +846,13 @@ mod tests {
         assert_eq!(described(&args(&["fill", "@e4", "hunter2"])), "Typed into @e4");
         assert_eq!(described(&args(&["eval", "document.cookie"])), "Ran a script on the page");
         assert_eq!(described(&args(&["open", "https://a.example/s?q=secret"])), "Opened https://a.example/s");
+    }
+
+    #[test]
+    fn a_port_scoped_login_holds_the_field_to_its_whole_origin() {
+        let p = crate::vault::Ref::parse("vault:example.org:2083:admin").unwrap();
+        assert_eq!(frame_site(&p), "https://example.org:2083");
+        let g = crate::vault::Ref::parse("vault:github.com:me").unwrap();
+        assert_eq!(frame_site(&g), "github.com");
     }
 }
