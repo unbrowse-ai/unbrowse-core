@@ -706,10 +706,12 @@ fn vault_cli(args: &[String]) -> i32 {
     }
 }
 
-/// `unbrowse-node passkey …`: website passkeys in the vault (`passkey.rs`), off until the owner turns them on. Enrolling
-/// and using one need the running node, whose browser holds the authenticator; the rest reads the vault directly.
+/// `unbrowse-node passkey …`: website passkeys in the vault (`passkey.rs`), on until the owner turns them off: a site
+/// the node signs in to may get one. Enrolling and using one need the running node, whose browser holds the
+/// authenticator; the rest reads the vault directly.
 ///
 ///   unbrowse-node passkey on | off
+///   unbrowse-node passkey never <site> | allow <site>                no passkey on that site, or again
 ///   unbrowse-node passkey list                                       no credential, key or counter is shown
 ///   unbrowse-node passkey remove <id>
 ///   unbrowse-node passkey enrol <site> [--cdp <address>] [--wait <seconds>]
@@ -720,18 +722,29 @@ fn passkey_cli(args: &[String]) -> i32 {
     let done = match a(0) {
         "on" | "off" => passkey::set_enabled(a(0) == "on").map(|_| {
             if a(0) == "on" {
-                println!("passkeys are on: enrol one per site with `unbrowse-node passkey enrol <site>`. Whoever controls this node can sign in as you on every enrolled site");
+                println!("passkeys are on: a site this node signs in to with a vault login may get a passkey, which the node keeps and signs in with. Whoever controls this node can sign in as you on those sites. `passkey never <site>` keeps one site out");
             } else {
-                println!("passkeys are off: the node no longer enrols or signs in with them (kept ones stay sealed in the vault)");
+                println!("passkeys are off: the node no longer enrols or signs in with them (kept ones stay sealed in the vault; `passkey remove <id>` deletes one)");
+            }
+        }),
+        "never" | "allow" if args.len() == 2 => passkey::set_never(a(1), a(0) == "never").map(|site| {
+            if a(0) == "never" {
+                println!("{site}: the node never enrols a passkey there, nor signs in with one it holds (`passkey list` shows any to remove)");
+            } else {
+                println!("{site}: passkeys allowed again");
             }
         }),
         "list" if args.len() == 1 => {
             for p in passkey::list() {
                 let used = p.used.map(|u| format!("last used {u}")).unwrap_or_else(|| "never used".into());
-                println!("{}\t{}\t{}\t{used}", p.id, p.site, if p.account.is_empty() { "-" } else { &p.account });
+                println!("{}\t{}\t{}\t{}\t{used}", p.id, p.site, if p.account.is_empty() { "-" } else { &p.account }, p.how.name());
             }
             if !passkey::enabled() {
                 println!("({})", passkey::OFF);
+            }
+            let never = passkey::never();
+            if !never.is_empty() {
+                println!("(never on: {})", never.join(", "));
             }
             Ok(())
         }
@@ -760,7 +773,7 @@ fn passkey_cli(args: &[String]) -> i32 {
             None => Err("the node's own browser signs in by itself as it browses; `use` is for another browser: --cdp <address>".into()),
         },
         _ => {
-            eprintln!("usage: unbrowse-node passkey on | off | list | remove <id> | enrol <site> [--cdp <address>] [--wait <seconds>] | use <site> --cdp <address>");
+            eprintln!("usage: unbrowse-node passkey on | off | never <site> | allow <site> | list | remove <id> | enrol <site> [--cdp <address>] [--wait <seconds>] | use <site> --cdp <address>");
             return 2;
         }
     };
@@ -847,7 +860,8 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "vault_rotate" => out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?),
         "vault_code" => out(vault::set_code(DEV, &arg::<String>(a, "site")?, &arg::<String>(a, "account")?, &arg::<String>(a, "key")?, "You")?),
         "vault_import" => out(vault::import(DEV, &arg::<String>(a, "csv")?, "You")?),
-        "passkeys" => out(serde_json::json!({ "on": passkey::enabled(), "passkeys": passkey::list() })),
+        "passkeys" => out(serde_json::json!({ "on": passkey::enabled(), "never": passkey::never(), "passkeys": passkey::list() })),
+        "passkey_never" => out(passkey::set_never(&arg::<String>(a, "site")?, arg::<Option<bool>>(a, "never")?.unwrap_or(true))?),
         "passkey_remove" => out(passkey::remove(&arg::<String>(a, "id")?, "You")?),
         "passkey_enrol" | "passkey_use" => {
             let (site, cdp, minutes) = (arg::<String>(a, "site")?, arg::<Option<String>>(a, "cdp")?, arg::<Option<u64>>(a, "minutes")?.unwrap_or(10));
@@ -916,6 +930,7 @@ fn main() {
     }
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
+    passkey::announce();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
