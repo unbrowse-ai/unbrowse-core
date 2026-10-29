@@ -351,7 +351,7 @@ pub fn missing() -> String {
 
 #[cfg(test)]
 mod tests {
-
+    use super::*;
 
     fn app(dir: &Path, name: &str, schemes: &[&str], helper: Option<&str>) -> PathBuf {
         let bundle = dir.join(format!("{name}.app"));
