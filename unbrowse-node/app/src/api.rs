@@ -358,7 +358,7 @@ async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str) -> 
 /// for it, learned from one walk of the page and called; else the page itself, open in the node's browser for the
 /// agent to drive (`unbrowse_browse`), which learns from every step. A write that fails is answered as it failed and
 /// never tried again another way: it may have landed.
-async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fail> {
+pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
@@ -379,10 +379,13 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     }
     // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
     let mut failed = None;
+    // The entry whose cached body was just tried, if one was: the network isn't asked for it again.
+    let mut tried = Vec::new();
     // A stored route with no inputs cannot answer a different value in the
     // requested page's query, even if its HTTP call returns 200. Older walks
     // could save a redirect destination as a fixed path in this situation.
     if let Some(route) = found.iter().find(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write)).map(|r| (*r).clone()) {
+        tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         let r = do_call(node, a, route.id.clone(), inputs, body.pays_usd, body.pays).await?;
         if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() {
@@ -396,7 +399,6 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     // Other contributors' routes for the page's site come before the browser (R3.1), when the agent said the call
     // may pay their fee.
     if body.pays || body.pays_usd.is_some() {
-        let tried: Vec<String> = found.iter().filter_map(|r| r.fetched.as_ref().map(|f| f.entry_id.clone())).collect();
         let (answered, failures) = network_goal(node, a, &goal, &url, &body, &tried).await?;
         if let Some(mut answered) = answered {
             if let Some(f) = failed {
@@ -453,10 +455,19 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
 /// no other is tried, since it may have landed. An entry already tried from its cached body (`tried`) or off the
 /// ranking is skipped. The failures come back so the agent hears what was tried before the browser.
 async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: &DoBody, tried: &[String]) -> Result<(Option<Value>, Vec<Value>), Fail> {
-    let found = match tokio::time::timeout(NETWORK_WAIT_ALONE, crate::peers::find_signed(node, url)).await {
+    let mut found = match tokio::time::timeout(NETWORK_WAIT_ALONE, crate::peers::find_signed(node, url)).await {
         Ok(Some((found, _))) => found,
-        _ => return Ok((None, vec![])),
+        _ => vec![],
     };
+    // The site's listings this node read before still count while they check against the chain: a contributor's node
+    // may be away while others seed its bodies.
+    for p in node.share.known_on(url) {
+        if !found.iter().any(|v| v.proven.listing.route_id == p.listing.route_id) {
+            if let Ok(v) = crate::listing::verify(&node.chain, &p).await {
+                found.push(v);
+            }
+        }
+    }
     let said = goal_words(goal);
     let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
     let mut candidates: Vec<_> = found
@@ -962,7 +973,7 @@ async fn routes(State(node): State<Arc<Node>>, headers: HeaderMap, Query(q): Que
 }
 
 #[derive(Deserialize)]
-struct DoBody {
+pub(crate) struct DoBody {
     goal: String,
     /// A page that does it, learned from when no route does yet.
     #[serde(default)]

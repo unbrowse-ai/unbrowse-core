@@ -43,6 +43,13 @@ impl Share {
         }
     }
 
+    /// The listings this node checked for the site `page` is on.
+    pub fn known_on(&self, page: &str) -> Vec<listing::Proven> {
+        let Some(site) = unbrowse_net::site_of(page) else { return vec![] };
+        let all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        all.values().filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str())).cloned().collect()
+    }
+
     fn known(&self, entry: FixedBytes<32>) -> Option<listing::Proven> {
         self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).cloned()
     }
