@@ -48,6 +48,9 @@ function answer(req, body) {
         reply.learned = [{ route_id: "send-message", what: "send a message", inputs: ["text"], write: true }];
         reply.note = "A route does this now";
       }
+      if (verb === "ask_owner") {
+        Object.assign(reply, { output: "The owner did it on the page and gave it back.", owner: "done", url: "https://chat.example.com/inbox", waited_s: 300, note: "The page is yours again" });
+      }
       if (verb === "open" && body.goal === "send a message") {
         reply.route_for_goal = { route_id: "send-message", what: "send a message", inputs: ["text"], write: true };
       }
@@ -187,6 +190,17 @@ test("a node too slow to answer times out", async () => {
 
 test("logins are references only", async () => {
   assert.deepEqual(await node().logins(), [{ ref: "vault:example.com:me", site: "example.com" }]);
+});
+
+test("a browser asks the owner for what only they can do, and hears how it went", async () => {
+  const b = node().browser({ site: "chat.example.com" });
+  const r = await b.askOwner("sign in to the chat", { timeoutS: 600 });
+  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "" });
+  assert.equal(r.owner, "done");
+  assert.equal(r.url, "https://chat.example.com/inbox");
+  await b.askOwner("pass the check");
+  assert.deepEqual(last().body.do, ["ask_owner", "pass the check"]);
+  assert.equal((await b.snapshot()).owner, null, "only an ask says how the owner answered");
 });
 
 test("a browser keeps to its site and goal, and gathers what it learned", async () => {

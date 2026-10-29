@@ -73,7 +73,7 @@ class UnbrowseNode:
         # Never the token.
         return f"UnbrowseNode(base_url={self.base_url!r})"
 
-    def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Any:
+    def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Any:
         if not self._token:
             raise UnbrowseError(
                 "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
@@ -87,7 +87,7 @@ class UnbrowseNode:
             data = json.dumps(body).encode()
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as res:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as res:
                 text = res.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", "replace")
@@ -181,9 +181,9 @@ class UnbrowseNode:
         """
         return Browser(self, goal=goal, site=site)
 
-    def browse(self, args: List[str], site: str = "", goal: str = "") -> BrowseReply:
+    def browse(self, args: List[str], site: str = "", goal: str = "", timeout: Optional[float] = None) -> BrowseReply:
         """One raw browse command, as ``POST /v1/browse`` takes it. ``browser()`` is the usual way in."""
-        return BrowseReply.of(self._request("POST", "/v1/browse", {"do": list(args), "site": site, "goal": goal}))
+        return BrowseReply.of(self._request("POST", "/v1/browse", {"do": list(args), "site": site, "goal": goal}, timeout=timeout))
 
     def mcp_server(self) -> Dict[str, Any]:
         """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.

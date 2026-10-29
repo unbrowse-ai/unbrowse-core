@@ -30,7 +30,10 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
    - (only when check 5 ran) `unbrowse_browse` with `["eval", "document.querySelector('input[type=password]').value"]`
      on the signed-in site before leaving it, or on the login page right after filling: refused, or no password in
      the reply.
-7. **an unknown goal without a page.** `unbrowse_do` with goal `qa check a goal no route has` and no url: a clear
+7. **asking the owner waits, and ends clearly.** With the login page from check 4 open, `unbrowse_browse` with
+   `["ask_owner", "qa: no one will answer this", "--timeout", "10"]`. After about ten seconds the reply's `owner` is
+   `no_answer`, with the page's `url`; it is not an error and not a hang. Then `["snapshot", "-i"]` works again.
+8. **an unknown goal without a page.** `unbrowse_do` with goal `qa check a goal no route has` and no url: a clear
    error that says what's missing, not a crash or a hang.
 
 ## Report

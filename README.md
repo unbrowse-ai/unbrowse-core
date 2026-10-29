@@ -157,6 +157,15 @@ reads or keeps the caller's IP address.
 Telemetry never slows the node: an event is queued without waiting, a full queue drops it, and a batch the worker
 doesn't take within a few seconds is dropped, never retried. With the worker down, everything works the same.
 
+## When a page needs you
+
+Some pages only you can get past: a sign-in your vault has no login for, a two-step code, a check that wants a
+person. An agent asks with `unbrowse_browse ["ask_owner", "sign in to LinkedIn"]`, and the app's **Browser** screen
+shows you that page live: click and type on the picture as if it were the page, then press **Done, give it back**.
+You can open Browser any time without being asked. Agents never see what you type, and the session stays in the
+site's profile, so the agent carries on signed in
+([unbrowse-node/README.md](unbrowse-node/README.md#the-owners-hands-on-a-page)).
+
 ## Website passkeys (on by default)
 
 A headless browser has no authenticator, so a site that asks for a passkey ("verify it's you") stops an agent until a

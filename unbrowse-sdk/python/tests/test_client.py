@@ -64,6 +64,8 @@ def answer(method, path, query, headers, body):
         if verb == "click":
             reply["learned"] = [SEND]
             reply["note"] = "A route does this now"
+        if verb == "ask_owner":
+            reply.update({"output": "The owner did it on the page and gave it back.", "owner": "done", "url": "https://chat.example.com/inbox", "waited_s": 300, "note": "The page is yours again"})
         if verb == "open" and body["goal"] == "send a message":
             reply["route_for_goal"] = SEND
         return 200, reply
@@ -270,6 +272,15 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(last()["body"]["do"], ["scroll", "down", "400"])
         b.attr("@e2", "href")
         self.assertEqual(last()["body"]["do"], ["get", "attr", "@e2", "href"])
+
+    def test_a_browser_asks_the_owner_for_what_only_they_can_do_and_hears_how_it_went(self):
+        b = self.node().browser(site="chat.example.com")
+        r = b.ask_owner("sign in to the chat", timeout_s=600)
+        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": ""})
+        self.assertEqual((r.owner, r.url), ("done", "https://chat.example.com/inbox"))
+        b.ask_owner("pass the check")
+        self.assertEqual(last()["body"]["do"], ["ask_owner", "pass the check"])
+        self.assertIsNone(b.snapshot().owner, "only an ask says how the owner answered")
 
     def test_a_browser_used_as_a_context_closes_itself(self):
         with self.node().browser() as b:
