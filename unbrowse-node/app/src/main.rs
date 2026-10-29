@@ -707,6 +707,39 @@ fn vault_cli(args: &[String]) -> i32 {
     }
 }
 
+/// The node's browser sessions from a shell: the same one-site import the window offers, for scripts and headless
+/// machines. Importing opens the owner's browser headless and keeps only the one host's cookies (`import::session`).
+///
+///   unbrowse-node session list                  the sites the node holds a session for, and how many cookies each
+///   unbrowse-node session import <host>         keep this browser's session for <host> as the node's
+///   unbrowse-node session forget <host>         drop the node's session for <host>; the next call walks it again
+fn session_cli(args: &[String]) -> i32 {
+    let a = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
+    let done = match (a(0), args.len()) {
+        ("list", 1) => {
+            for s in sessions() {
+                println!("{}\t{} cookies", s.host, s.cookies);
+            }
+            Ok(())
+        }
+        ("import", 2) => import::session(a(1)).map(|n| {
+            println!("kept {n} cookies for {}: the node's next call to it is already signed in", a(1));
+        }),
+        ("forget", 2) => forget_session(a(1).to_string()).map(|_| println!("dropped the node's session for {}", a(1))),
+        _ => {
+            eprintln!("usage: unbrowse-node session list | import <host> | forget <host>");
+            return 2;
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 /// `unbrowse-node passkey …`: website passkeys in the vault (`passkey.rs`), on until the owner turns them off: a site
 /// the node signs in to may get one. Enrolling and using one need the running node, whose browser holds the
 /// authenticator; the rest reads the vault directly.
@@ -925,6 +958,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("passkey") {
         std::process::exit(passkey_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("session") {
+        std::process::exit(session_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("wallet") {
         std::process::exit(wallet_cli(&args[2..]));
