@@ -420,7 +420,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     let at = url::Url::parse(&page).ok().and_then(|u| Some(format!("{}://{}", u.scheme(), u.host_str()?))).ok_or("open the login page first")?;
     if !r.fits_page(&page) {
         return Err(format!(
-            "{} is the login for {}, and this page is on {at}: the node fills a login only into its own site, over https",
+            "{} is the login for {}, and this page is on {at}: the node fills a login only into its own site, over https (and its own port, for a port-scoped login)",
             r.name(),
             r.site
         ));
