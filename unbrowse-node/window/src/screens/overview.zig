@@ -192,8 +192,6 @@ fn does(a: *App, c: *ui.Context) void {
         it.right();
         ui.text(c, if (a.chainUp()) "On" else "Waiting", .{ .size = 12.5, .color = look.x(c).text2 });
     }
-    look.rule(c);
-    toggleRow(c, "Relay for others", "Comes with the peer network; this node serves only agents on this machine", false, false, a, "", false);
 }
 
 /// An item with a switch; `inverted` saves the opposite (Serve agents is "not paused").
