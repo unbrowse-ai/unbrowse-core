@@ -44,7 +44,7 @@ From a shell, without the window:
 cargo run --bin unbrowse-node -- agent new my-agent      # an agent key; prints its setup once
 cargo run --bin unbrowse-node -- vault list              # logins, by reference
 cargo run --bin unbrowse-node -- vault import export.csv # a browser's or password manager's export
-cargo run --bin unbrowse-node -- passkey list            # website passkeys (off until `passkey on`)
+cargo run --bin unbrowse-node -- passkey list            # website passkeys (on by default; `passkey off`)
 cargo run --bin unb -- connect                           # register agent 0 with Claude Code
 ```
 
@@ -71,25 +71,39 @@ MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the own
   and frame are on that login's site. Walk records and routes keep the reference. See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
-  `passkeys.json`; the list shows the site, the account and a short name only. It goes only to the browser's
+  `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's
   authenticator, never to an agent, a log, the network or a peer.
 - **Sessions.** The window and agents see how many cookies a site holds, never their values.
 - **Keys.** Everything that touches key material is in `crates/core`; the window gets public values only.
 
-## Website passkeys (off by default)
+## Website passkeys (on by default)
 
 A headless browser has no authenticator, so "verify it's you: use your passkey" stops an agent until a person acts.
-With passkeys on, the node keeps a site's passkey in its vault and answers that prompt itself (`app/src/passkey.rs`).
+The node keeps a site's passkey in its vault and answers that prompt itself (`app/src/passkey.rs`). This is on unless
+the owner turns it off, and the node says so the first time it starts.
 
-**The risk.** Whoever controls the node can sign in as the owner on every enrolled site: the owner, anyone with the
-machine, and every agent with a key, because agents drive the node's browser and the node answers the passkey prompt
-for them with no prompt to the owner. The passkey is the second factor, so it stands in for the password and the
-second step together. A Google (Gmail) account is the highest-value target: it resets most other accounts' passwords.
-Enrol only what an agent truly has to reach, on a machine only the owner controls.
+**The risk.** Any site the node signs in to may get a passkey registered on the owner's account, with no step from
+the owner. Whoever controls the node can then sign in as the owner there: the owner, anyone with the machine, and
+every agent with a key, because agents drive the node's browser and the node answers the passkey prompt for them
+with no prompt to the owner. The passkey is the second factor, so it stands in for the password and the second step
+together. A Google (Gmail) account is the highest-value target: it resets most other accounts' passwords. Run the
+node only on a machine the owner controls, and say `passkey never` to any site an agent shouldn't hold for good.
+
+**Opting out.** `unbrowse-node passkey off` (or `UNBROWSE_PASSKEYS=0`, which wins over the setting) stops all
+enrolment and sign-in; kept passkeys stay sealed until removed. `unbrowse-node passkey never <site>` does the same for
+one site and its subdomains (Settings `passkeys_never`), and takes the authenticator off its pages at once; `passkey
+allow <site>` undoes it. Neither deletes what a site already registered: see *Deleting one* below.
 
 **What it does.**
 
-- *Enrol (once per site, by the owner).* While the node's browser is signed in to the site, `passkey enrol <site>`
+- *Enrol after a sign-in (automatic).* When the node fills a vault login on a site (`fill <target>
+  vault:<site>:<account>`, or a one-time code), it attaches a virtual authenticator to the site's pages in its own
+  browser for ten minutes. A passkey the site offers to make in that time, from its "add a passkey?" prompt after
+  sign-in (an agent clicks it like any button) or made on its own, is made on that authenticator and kept, marked
+  `auto`, with one activity line ("Enrolled a passkey the site offered after signing in", the site and when). The node
+  never goes into a site's settings to make one; a site that doesn't offer one gets none. One sign-in keeps one
+  passkey.
+- *Enrol by hand (once per site, by the owner).* While the node's browser is signed in to the site, `passkey enrol <site>`
   attaches a virtual authenticator to the site's pages (Chrome's WebAuthn domain over DevTools: CTAP2, internal
   transport, resident keys, user verification) and waits. The site's own "add a passkey" flow, done by the owner or
   driven by an agent, makes the credential on it, and the node keeps it. A credential a site makes when no enrolment
@@ -106,20 +120,25 @@ Enrol only what an agent truly has to reach, on a machine only the owner control
 **Commands.** Enrolling and using need the node running; the rest reads the vault.
 
 ```bash
-unbrowse-node passkey on                                   # or UNBROWSE_PASSKEYS=1 (which also turns it off: =0)
+unbrowse-node passkey off                                  # or UNBROWSE_PASSKEYS=0; `passkey on` (=1) turns it back on
+unbrowse-node passkey never google.com                     # never on this site; `passkey allow google.com` undoes it
 unbrowse-node passkey enrol google.com [--wait 600]        # the node's browser for the site, signed in
-unbrowse-node passkey list                                 # id, site, account, last used: never the credential
+unbrowse-node passkey list                                 # id, site, account, auto|manual, last used: never the credential
 unbrowse-node passkey remove <id>                          # then delete it on the site's account page too
 unbrowse-node passkey enrol google.com --cdp http://127.0.0.1:9333   # a browser the node doesn't run
 unbrowse-node passkey use google.com --cdp http://127.0.0.1:9333     # load it there, while that browser runs
 ```
 
 The window's commands are `POST /owner/passkeys`, `passkey_enrol` `{site, cdp?, minutes?}`, `passkey_use`
-`{site, cdp}` and `passkey_remove` `{id}`. Agents get no passkey command: they only browse, and the node signs in.
+`{site, cdp}`, `passkey_never` `{site, never?}` and `passkey_remove` `{id}`. Agents get no passkey command: they only browse, and the node signs in.
 
-**Enrolling Google, once, by hand.**
+**Deleting one.** `unbrowse-node passkey remove <id>` deletes it from the node. The site still lists it and accepts it
+from anyone holding a copy, so delete it on the site's account page too (security, passkeys; on Google,
+`https://myaccount.google.com/signinoptions/passkeys`). `passkey list` names the site and account of each.
 
-1. `unbrowse-node passkey on`.
+**Enrolling Google, once, by hand** (if Google didn't offer one after the node signed in).
+
+1. `unbrowse-node passkey on`, if it was turned off.
 2. Sign in to Google in the node's browser: have the agent open `https://myaccount.google.com` with
    `unbrowse_browse`, and finish any check in the node's window.
 3. `unbrowse-node passkey enrol google.com --wait 600`.

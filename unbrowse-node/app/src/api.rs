@@ -208,6 +208,10 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
         };
         if let (Ok(_), Ok(keys)) = (&done, n.key()) {
             crate::passkey::on_browse(&on, keys);
+            // A vault login filled is the node signing in: a passkey the site offers to make next is kept.
+            if crate::browse::vault_fill(&args).is_some() {
+                crate::passkey::signed_in(&on, keys);
+            }
         }
         if learning && acts && done.is_ok() {
             // The browser logs a finished request only once it has settled (most of a second, and the next event
