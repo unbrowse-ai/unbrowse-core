@@ -96,7 +96,24 @@ pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<Cal
     call_with(id, inputs, who, None)
 }
 
+/// A listed route, called for another node's agent (`who`). It runs in a session of its own (`served_session`), never
+/// the owner's: not their jar for the site, the profile they browse it in or their open browser.
+pub fn call_served(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<CallResult, String> {
+    run(id, inputs, who, None, Some(served_session()))
+}
+
+/// Where calls served to other nodes keep their session: jars and browser profiles apart from the owner's, so what
+/// the owner signed into, browsed or imported never goes with a call someone else pays for.
+pub fn served_session() -> std::path::PathBuf {
+    store::home().join("served")
+}
+
 fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Option<FrameSink>) -> Result<CallResult, String> {
+    run(id, inputs, who, frames, None)
+}
+
+/// Calls the route; `served` names the session of a call served to another node, `None` the owner's own.
+fn run(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Option<FrameSink>, served: Option<std::path::PathBuf>) -> Result<CallResult, String> {
     let mut route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(inputs.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -127,12 +144,12 @@ fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Opti
         }
     } else {
         let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
-        let mut client = RouteClient::new(route.graph.clone())
-            .with_chrome_transport()
-            .with_session_store(store::home().join("jars"))
-            .with_browser("in-process")
-            .with_cdp(crate::browse::cdp_of(&route.site))
-            .with_root(&route.root, &target.0, &target.1);
+        let client = RouteClient::new(route.graph.clone()).with_chrome_transport();
+        let mut client = match &served {
+            None => client.with_session_store(store::home().join("jars")).with_browser("in-process").with_cdp(crate::browse::cdp_of(&route.site)),
+            Some(dir) => client.with_session_store(dir.join("jars")).with_browser("in-process").with_profiles(dir.join("profiles")),
+        }
+        .with_root(&route.root, &target.0, &target.1);
         if let Some(sink) = frames {
             client = client.with_frames(sink);
         }
@@ -207,6 +224,15 @@ mod tests {
     }
 
     /// Calls running at once each carry their own id, the same on `start` and `end`: a window pairs them by it.
+    #[test]
+    fn a_call_served_to_another_node_never_runs_in_the_owners_session() {
+        let (served, home) = (served_session(), store::home());
+        assert!(served.starts_with(&home));
+        for owners in ["jars", "profiles"] {
+            assert!(!served.join(owners).starts_with(home.join(owners)), "{owners}");
+        }
+    }
+
     #[test]
     fn a_call_ends_under_the_id_it_started_with() {
         let r = route();
