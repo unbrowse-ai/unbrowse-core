@@ -227,6 +227,10 @@ impl TypesafeJudge {
         let a = res.answers.get("goal")?;
         let picked = a.choice.as_ref()?;
         let picked_idx = picked.parse::<usize>().ok()?;
+        // Only an exchange on the shortlist is an answer.
+        if !shortlist.iter().any(|c| c.index == picked_idx) {
+            return None;
+        }
         // Duplicate sightings of the same route split the Choice's probability
         // mass (the same endpoint walked three times scores 0.34+0.29+0.16).
         // What "trusted" means is the mass on the picked route: sum every
@@ -271,6 +275,9 @@ impl TypesafeJudge {
     /// site's fixed route: one noul fan-out, a probability per piece. A string the caller would change to get a
     /// different answer for `goal` becomes an input; the rest stays constant.
     pub fn ask_inputs(&self, goal: &str, url: &str, pieces: &[String]) -> Option<Vec<f64>> {
+        // The pieces are the path's, and they are what is asked about; the query's values are not, and stay here.
+        let url = names_only(url);
+        let url = url.as_str();
         let mut qmap = serde_json::Map::new();
         for (i, p) in pieces.iter().enumerate() {
             qmap.insert(
@@ -295,8 +302,39 @@ impl TypesafeJudge {
     }
 }
 
+/// A path or URL as the model may see it: its query's names, never their values. The values a page's calls send are
+/// the session's (ids, signatures, tokens the site issued); the names say what the call carries, which is all a
+/// judgment needs.
+pub fn names_only(path: &str) -> String {
+    let Some((head, query)) = path.split_once('?') else { return path.to_string() };
+    let (query, _) = query.split_once('#').unwrap_or((query, ""));
+    let names: Vec<String> = url::form_urlencoded::parse(query.as_bytes()).map(|(k, _)| k.into_owned()).collect();
+    if names.is_empty() {
+        return head.to_string();
+    }
+    format!("{head}?{}", names.join("&"))
+}
+
+/// The rows as the model sees them: each path with its query's names only.
+fn without_values(rows: &[ExchangeRow]) -> Vec<ExchangeRow> {
+    rows.iter().map(|r| ExchangeRow { path: names_only(&r.path), ..r.clone() }).collect()
+}
+
 impl Judge for TypesafeJudge {
     fn ask(&self, judgment: Judgment<'_>) -> Option<Answer> {
+        // Nothing the walk's calls sent goes to the model but the names of what they carry.
+        let clean: Vec<ExchangeRow>;
+        let judgment = match judgment {
+            Judgment::GoalRequest { goal, candidates } => {
+                clean = without_values(candidates);
+                Judgment::GoalRequest { goal, candidates: &clean }
+            }
+            Judgment::Relevant { rows } => {
+                clean = without_values(rows);
+                Judgment::Relevant { rows: &clean }
+            }
+            other => other,
+        };
         // The Codegraff System One dialect: questions are a map keyed by id,
         // each {type, instructions, criteria}; the answer's `choice` names the
         // criteria key and `probabilities` carries one per option.
@@ -358,6 +396,11 @@ impl Judge for TypesafeJudge {
                 }))],
             ),
         };
+        let offered: Vec<String> = questions
+            .iter()
+            .filter_map(|(_, q)| q.get("criteria").and_then(|c| c.as_object()))
+            .flat_map(|c| c.keys().cloned())
+            .collect();
         let mut qmap = serde_json::Map::new();
         for (id, q) in questions {
             qmap.insert(id, q);
@@ -381,6 +424,10 @@ impl Judge for TypesafeJudge {
         };
         if kind == "choice" {
             let picked = a.choice.as_ref()?;
+            // The answer names one of the options offered, or it is no answer: a choice outside them picks nothing.
+            if !offered.contains(picked) {
+                return None;
+            }
             let probability = a
                 .probabilities
                 .as_ref()
@@ -448,6 +495,52 @@ mod tests {
         let j = FixedJudge(Some(Answer { picked: Some(0), yes: None, probability: 0.6, confidence: 0.4 }));
         let a = j.ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).unwrap();
         assert!(!a.trusted(0.7, 0.5), "below the bars the deterministic rule decides");
+    }
+
+    /// The model sees what a call carries by name, never the values the page sent.
+    #[test]
+    fn a_query_reaches_the_model_by_its_names_only() {
+        assert_eq!(names_only("/api/items?q=dummy&sig=DUMMYSIG123"), "/api/items?q&sig");
+        assert_eq!(names_only("https://shop.example/search?q=lamp#top"), "https://shop.example/search?q");
+        assert_eq!(names_only("/api/items"), "/api/items");
+        let rows = without_values(&[ExchangeRow { path: "/api/p/list?token=SECRET123".into(), ..rows()[1].clone() }]);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET123"));
+    }
+
+    /// A model answer naming an option it was not offered is no answer. A loopback stands in for the gateway.
+    #[test]
+    fn a_choice_outside_the_offered_options_picks_nothing() {
+        use std::io::{Read, Write};
+        let serve = |body: &'static str| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut buf = vec![0u8; 65536];
+                    let _ = s.read(&mut buf);
+                    let _ = write!(s, "HTTP/1.1 200 OK
+content-type: application/json
+content-length: {}
+connection: close
+
+{body}", body.len());
+                }
+            });
+            at
+        };
+        let judge = |at: std::net::SocketAddr| TypesafeJudge {
+            api_base: format!("http://{at}"),
+            model: "test".into(),
+            api_key: None,
+            client: crate::tls::blocking().build().unwrap(),
+            probability_bar: 0.7,
+            confidence_bar: 0.5,
+        };
+        let outside = serve(r#"{"answers":{"goal":{"type":"choice","choice":"9999","probabilities":{"9999":0.99},"confidence":0.99}}}"#);
+        assert!(judge(outside).ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).is_none());
+        let offered = serve(r#"{"answers":{"goal":{"type":"choice","choice":"1","probabilities":{"1":0.9},"confidence":0.8}}}"#);
+        let a = judge(offered).ask(Judgment::GoalRequest { goal: "list products", candidates: &rows() }).unwrap();
+        assert_eq!(a.picked, Some(1));
     }
 
     #[test]

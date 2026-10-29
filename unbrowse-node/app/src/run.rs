@@ -98,6 +98,11 @@ pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<Cal
 
 fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Option<FrameSink>) -> Result<CallResult, String> {
     let mut route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
+    // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
+    // walks it again, whoever calls and whenever the route was learned.
+    if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
+        return Err(format!("{host} is excluded in Settings: the node doesn't call it or walk it"));
+    }
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(inputs.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(missing) = route.inputs.iter().find(|i| !values.contains_key(&i.name)) {
@@ -131,7 +136,8 @@ fn call_with(id: &str, inputs: &HashMap<String, String>, who: &str, frames: Opti
             .with_chrome_transport()
             .with_session_store(store::home().join("jars"))
             .with_browser("in-process")
-            .with_cdp(crate::browse::cdp_of(&route.site))
+            // A heal walks the route's root, in the root's own browser.
+            .with_cdp(crate::browse::cdp_of(&url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone())))
             .with_root(&route.root, &target.0, &target.1);
         if let Some(sink) = frames {
             client = client.with_frames(sink);
