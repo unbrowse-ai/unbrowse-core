@@ -197,10 +197,22 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
         if closes {
             crate::browse::set_goal(&on, "");
         }
+        // A site with a passkey in the vault gets the node's authenticator before the page can ask for it, and again
+        // once a command has started its browser.
+        if let Ok(keys) = n.key() {
+            crate::passkey::on_browse(&on, keys);
+        }
         let done = match crate::browse::vault_fill(&args) {
             Some(_) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, keys)),
             None => crate::browse::act(&args, named, &who2),
         };
+        if let (Ok(_), Ok(keys)) = (&done, n.key()) {
+            crate::passkey::on_browse(&on, keys);
+            // A vault login filled is the node signing in: a passkey the site offers to make next is kept.
+            if crate::browse::vault_fill(&args).is_some() {
+                crate::passkey::signed_in(&on, keys);
+            }
+        }
         if learning && acts && done.is_ok() {
             // The browser logs a finished request only once it has settled (most of a second, and the next event
             // after): a click that may send what was typed waits long enough to see it, a fill less.
