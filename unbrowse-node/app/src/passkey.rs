@@ -1336,10 +1336,16 @@ const signin = (n = 5) => tries(n, async (signal) => {
         child: std::process::Child,
         profile: PathBuf,
         ws: String,
+        /// One test's Chrome at a time: several at once load the machine enough to fail other tests' timing.
+        _turn: std::sync::MutexGuard<'static, ()>,
     }
 
+    static CHROME_TURN: Mutex<()> = Mutex::new(());
+
     impl Chrome {
+        /// A test holds one at a time: drop the last before launching the next.
         fn launch(name: &str) -> Chrome {
+            let turn = CHROME_TURN.lock().unwrap_or_else(|e| e.into_inner());
             let path = agent_browser_core::cdp::chrome::find_chrome().expect("the passkey test drives Chrome: install it, or Chrome for Testing with `agent-browser install`");
             let profile = temp(name);
             let child = std::process::Command::new(path)
@@ -1352,7 +1358,7 @@ const signin = (n = 5) => tries(n, async (signal) => {
                 .unwrap();
             for _ in 0..150 {
                 if let Some((port, path)) = agent_browser_core::cdp::chrome::read_devtools_active_port(&profile) {
-                    return Chrome { child, profile, ws: format!("ws://127.0.0.1:{port}{path}") };
+                    return Chrome { child, profile, ws: format!("ws://127.0.0.1:{port}{path}"), _turn: turn };
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
