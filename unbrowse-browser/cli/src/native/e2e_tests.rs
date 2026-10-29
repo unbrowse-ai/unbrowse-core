@@ -1831,7 +1831,7 @@ async fn e2e_screenshot() {
     );
 
     // Named screenshot
-    let tmp_path = std::env::temp_dir()
+    let tmp_path = crate::native::file_root::root()
         .join("agent-browser-e2e-test-screenshot.png")
         .to_string_lossy()
         .to_string();
@@ -9019,7 +9019,8 @@ async fn e2e_upload_with_ref_selector() {
         .next()
         .expect("Snapshot should contain the file input with a ref");
 
-    let tmp = std::env::temp_dir().join(format!("ab-upload-ref-{}.txt", std::process::id()));
+    let tmp = crate::native::file_root::root().join(format!("ab-upload-ref-{}.txt", std::process::id()));
+    std::fs::create_dir_all(crate::native::file_root::root()).unwrap();
     std::fs::write(&tmp, "test").unwrap();
 
     let resp = execute_command(
@@ -9054,7 +9055,8 @@ async fn e2e_upload_with_css_selector() {
     .await;
     assert_success(&resp);
 
-    let tmp = std::env::temp_dir().join(format!("ab-upload-css-{}.txt", std::process::id()));
+    let tmp = crate::native::file_root::root().join(format!("ab-upload-css-{}.txt", std::process::id()));
+    std::fs::create_dir_all(crate::native::file_root::root()).unwrap();
     std::fs::write(&tmp, "test").unwrap();
 
     let resp = execute_command(

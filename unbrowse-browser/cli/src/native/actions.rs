@@ -6409,7 +6409,7 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .unwrap_or("png")
         .to_string();
 
-    let mut options = ScreenshotOptions {
+    let options = ScreenshotOptions {
         selector: cmd
             .get("selector")
             .and_then(|v| v.as_str())
@@ -6442,15 +6442,6 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
                     .to_string(),
             );
         }
-        options.path.get_or_insert_with(|| {
-            format!(
-                "/tmp/screenshot-{}.png",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            )
-        });
         (
             "webdriver-active".to_string(),
             screenshot::ScreenshotResult {
@@ -8504,8 +8495,11 @@ async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
         .ok_or("No PDF data returned")?;
 
     let path = cmd.get("path").and_then(|v| v.as_str());
+    let explicit = path.is_some();
     let save_path = match path {
-        Some(p) => p.to_string(),
+        Some(p) => super::file_root::output_path(p)?
+            .to_string_lossy()
+            .to_string(),
         None => {
             let dir = dirs::home_dir()
                 .unwrap_or_else(std::env::temp_dir)
@@ -8525,7 +8519,13 @@ async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
         .map_err(|e| format!("Failed to decode PDF: {}", e))?;
-    std::fs::write(&save_path, &bytes).map_err(|e| format!("Failed to save PDF: {}", e))?;
+    let save_path_ref = std::path::Path::new(&save_path);
+    if explicit {
+        super::file_root::write_file(save_path_ref, &bytes)
+    } else {
+        super::file_root::write_new_file(save_path_ref, &bytes)
+    }
+    .map_err(|e| format!("Failed to save PDF: {}", e))?;
 
     Ok(json!({ "path": save_path }))
 }
@@ -8955,6 +8955,11 @@ async fn handle_upload(cmd: &Value, state: &DaemonState) -> Result<Value, String
                 .map(|s| vec![s.to_string()])
         })
         .unwrap_or_default();
+    // Only files inside the declared file root, by their real path.
+    let files = files
+        .iter()
+        .map(|f| super::file_root::input_path(f).map(|p| p.to_string_lossy().to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
 
     mgr.upload_files(selector, &files, &state.ref_map, &state.iframe_sessions)
         .await?;
@@ -11555,14 +11560,18 @@ async fn handle_diff_screenshot(cmd: &Value, state: &DaemonState) -> Result<Valu
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &result.base64)
             .map_err(|e| format!("Failed to decode screenshot: {}", e))?;
 
-    let baseline_bytes =
-        std::fs::read(baseline_path).map_err(|e| format!("Failed to read baseline: {}", e))?;
+    let baseline_bytes = std::fs::read(super::file_root::input_path(baseline_path)?)
+        .map_err(|e| format!("Failed to read baseline: {}", e))?;
 
     let result = diff::diff_screenshot(&baseline_bytes, &current_bytes, threshold)?;
 
-    let output_path = cmd.get("output").and_then(|v| v.as_str());
-    if let (Some(out_path), Some(ref diff_data)) = (output_path, &result.diff_image) {
-        std::fs::write(out_path, diff_data)
+    let output_path = cmd
+        .get("output")
+        .and_then(|v| v.as_str())
+        .map(|p| super::file_root::output_path(p).map(|p| p.to_string_lossy().to_string()))
+        .transpose()?;
+    if let (Some(out_path), Some(ref diff_data)) = (&output_path, &result.diff_image) {
+        super::file_root::write_file(std::path::Path::new(out_path), diff_data)
             .map_err(|e| format!("Failed to write diff image: {}", e))?;
     }
 
@@ -11675,7 +11684,8 @@ async fn handle_har_start(cmd: &Value, state: &mut DaemonState) -> Result<Value,
 
 /// Stop HAR recording and write the captured requests to disk.
 async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let path = har_output_path(cmd.get("path").and_then(|v| v.as_str()));
+    let explicit_path = cmd.get("path").and_then(|v| v.as_str());
+    let path = har_output_path(explicit_path)?;
 
     super::capture::flush(state, true);
     state.har_recording = state.capture.is_some();
@@ -11701,7 +11711,13 @@ async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 
     let har_str = serde_json::to_string_pretty(&har)
         .map_err(|e| format!("Failed to serialize HAR: {}", e))?;
-    std::fs::write(&path, har_str).map_err(|e| format!("Failed to write HAR: {}", e))?;
+    let path_ref = std::path::Path::new(&path);
+    if explicit_path.is_some() {
+        super::file_root::write_file(path_ref, har_str.as_bytes())
+    } else {
+        super::file_root::write_new_file(path_ref, har_str.as_bytes())
+    }
+    .map_err(|e| format!("Failed to write HAR: {}", e))?;
 
     Ok(json!({ "path": path, "requestCount": request_count }))
 }
@@ -12025,9 +12041,11 @@ fn har_wall_time_to_rfc3339(wall_time: f64) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-fn har_output_path(explicit_path: Option<&str>) -> String {
-    match explicit_path {
-        Some(path) => path.to_string(),
+fn har_output_path(explicit_path: Option<&str>) -> Result<String, String> {
+    Ok(match explicit_path {
+        Some(path) => super::file_root::output_path(path)?
+            .to_string_lossy()
+            .to_string(),
         None => {
             let dir = get_har_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -12035,7 +12053,7 @@ fn har_output_path(explicit_path: Option<&str>) -> String {
                 .to_string_lossy()
                 .to_string()
         }
-    }
+    })
 }
 
 fn get_har_dir() -> PathBuf {
@@ -14250,7 +14268,9 @@ mod tests {
 
     #[test]
     fn screenshot_alternating_scopes_keep_independent_baselines() {
-        let dir = tempfile::tempdir().unwrap();
+        let root = super::super::file_root::root();
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
         let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -18162,7 +18182,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn test_execute_har_stop_skips_browser_auto_launch() {
-        let path = std::env::temp_dir().join(format!(
+        let path = super::super::file_root::root().join(format!(
             "agent-browser-har-stop-{}.har",
             unix_timestamp_millis()
         ));
