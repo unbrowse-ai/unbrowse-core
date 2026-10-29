@@ -242,16 +242,20 @@ jobs:
             --generate-notes \
             --latest
 
-  # npm: each machine's programs first, then `unbrowse`, which names them. A version npm already has is left as it is,
-  # so a rerun finishes what an earlier run started.
+  # npm: each machine's programs first, then `unbrowse`, which names them. Published by trusted publishing: npm takes
+  # this workflow's GitHub identity (OIDC) for each package, set on npmjs.com, so no npm token is kept anywhere. That
+  # works from GitHub's own runners only. A version npm already has is left as it is, so a rerun finishes what an
+  # earlier run started.
   npm:
     name: Publish to npm
     needs: [version, sdks, release]
     if: github.event_name != 'pull_request'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -259,20 +263,19 @@ jobs:
           path: dist
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@latest
       - name: Publish
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::NPM_TOKEN isn't set: add an npm automation token that can publish unbrowse and @unbrowse/* to the repository's secrets, then rerun this job"
-            exit 1
-          fi
           publish() {
             name=$(tar -xzOf "$1" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).name')
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION is on npm already"
-            else
-              npm publish "$1" --access public
+            elif ! npm publish "$1" --access public; then
+              echo "::error::npm refused $name: on npmjs.com, give $name a trusted publisher (GitHub Actions, $GITHUB_REPOSITORY, workflow release.yml), then rerun this job"
+              return 1
             fi
           }
           for p in dist/unbrowse-*-"$VERSION".tgz; do publish "$p"; done
