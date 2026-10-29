@@ -507,6 +507,8 @@ mod tests {
         assert!(code.code && !code.new);
         assert_eq!(code.name(), "vault:code:github.com:me");
         assert_eq!(Ref::parse("vault:new:shop.example:me").map(|r| (r.new, r.name())), Some((true, "vault:shop.example:me".into())));
+        assert_eq!(Ref::parse("vault:github.com:team:admin").map(|r| r.account), Some("team:admin".into()));
+        assert_eq!(Ref::parse("vault:example.org:2083:admin").map(|r| (r.site, r.account)), Some(("example.org:2083".into(), "admin".into())));
         assert_eq!(Ref::parse("vault:github.com:"), None);
         assert_eq!(Ref::parse("vault:localhost:me"), None, "a site has a dot");
         assert_eq!(Ref::parse("hunter22"), None);
@@ -534,5 +536,15 @@ mod tests {
         // A plain login fills any page on its site, any port.
         let g = Ref::parse("vault:github.com:me").unwrap();
         assert!(g.fits_page("https://github.com/") && g.fits_page("https://api.github.com:8443/"));
+    }
+
+    #[test]
+    fn a_port_scoped_login_fills_only_that_https_origin() {
+        let r = Ref::parse("vault:example.org:2083:admin").unwrap();
+        assert!(r.fits_page("https://example.org:2083/"));
+        assert!(!r.fits_page("https://example.org/"));
+        assert!(!r.fits_page("https://example.org:2082/"));
+        assert!(!r.fits_page("https://example.net:2083/"));
+        assert!(!r.fits_page("http://example.org:2083/"));
     }
 }
