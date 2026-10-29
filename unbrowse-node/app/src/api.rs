@@ -1056,6 +1056,20 @@ mod tests {
     }
 
     #[test]
+    fn a_route_is_found_by_its_page_site_when_the_api_is_on_another(/* #21 */) {
+        // Learned on hn.algolia.com, but the call it kept targets algolia.net. Both the page and the API host find it.
+        let mut r = route("x", "uj5wyc0l7x-dsn.algolia.net", "search hacker news stories", &["q"]);
+        r.root = "https://hn.algolia.com/?q=rust".into();
+        let routes = vec![r];
+        let by_page = routes_for(&routes, "search hacker news stories", "https://hn.algolia.com/?q=tauri");
+        assert_eq!(by_page.len(), 1, "the page it was learned on finds it");
+        let by_api = routes_for(&routes, "search hacker news stories", "https://uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query");
+        assert_eq!(by_api.len(), 1, "a direct call on the API host finds it too");
+        let other = routes_for(&routes, "search hacker news stories", "https://example.com/");
+        assert!(other.is_empty(), "another site does not");
+    }
+
+    #[test]
     fn a_fixed_route_is_not_reused_for_a_new_query_value() {
         // A search route learned from ?search=planet with no input for it can only fetch planet; a new value relearns (#23).
         let mut fixed = route("w", "en.wikipedia.org", "search wikipedia", &[]);
