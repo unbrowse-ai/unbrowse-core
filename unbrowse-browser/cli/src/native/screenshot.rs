@@ -546,10 +546,12 @@ pub fn save_screenshot(base64_data: &str, options: &ScreenshotOptions) -> Result
     let explicit_path = options.path.as_deref();
     let output_dir = options.output_dir.as_deref();
     let save_path = match explicit_path {
-        Some(path) => path.to_string(),
+        Some(path) => super::file_root::output_path(path)?
+            .to_string_lossy()
+            .to_string(),
         None => {
             let dir = match output_dir {
-                Some(d) => PathBuf::from(d),
+                Some(d) => super::file_root::output_dir(d)?,
                 None => get_screenshot_dir(),
             };
             let _ = std::fs::create_dir_all(&dir);
@@ -565,8 +567,15 @@ pub fn save_screenshot(base64_data: &str, options: &ScreenshotOptions) -> Result
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, base64_data)
         .map_err(|e| format!("Failed to decode screenshot: {}", e))?;
 
-    std::fs::write(&save_path, &bytes)
-        .map_err(|e| format!("Failed to save screenshot to {}: {}", save_path, e))?;
+    // A caller-named file is replaced in place; a made-up name must be new.
+    // Neither is ever written through a symlink.
+    let target = std::path::Path::new(&save_path);
+    if explicit_path.is_some() {
+        super::file_root::write_file(target, &bytes)
+    } else {
+        super::file_root::write_new_file(target, &bytes)
+    }
+    .map_err(|e| format!("Failed to save screenshot to {}: {}", save_path, e))?;
 
     Ok(save_path)
 }
@@ -588,6 +597,25 @@ fn get_screenshot_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_screenshot_path_outside_the_file_root_is_refused() {
+        if std::env::var(super::super::file_root::FILE_ROOT_ENV).is_ok() {
+            return;
+        }
+        let outside = std::env::temp_dir().join(format!(
+            "ab-screenshot-outside-{}.json",
+            std::process::id()
+        ));
+        let options = ScreenshotOptions {
+            path: Some(outside.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let png = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"png");
+        let err = save_screenshot(&png, &options).unwrap_err();
+        assert!(err.contains("outside the file root"), "{err}");
+        assert!(!outside.exists());
+    }
 
     #[test]
     fn filters_annotations_to_target_overlap() {

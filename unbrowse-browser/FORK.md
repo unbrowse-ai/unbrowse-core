@@ -37,6 +37,10 @@ headless browser clears.
 
 Each request is stamped with the daemon's own clock when first seen (`HarEntry::seen_at`), the same clock actions use, because engines differ in timestamp precision (Lightpanda reports whole seconds). A finished request is written about 0.75 s after it finishes, because Chrome can report the cookies a request sent after its response has finished. Everything left is written when the session closes.
 
+## A command's files stay inside one root (`cli/src/native/file_root.rs`)
+
+A daemon command may come from an agent, so the files it names are confined to one declared root: `AGENT_BROWSER_FILE_ROOT`, or `~/.agent-browser/files` when unset. That covers the paths `screenshot` (and `--screenshot-dir`), `pdf`, `network har stop` and `diff screenshot --output` write, and the files `upload` and `diff screenshot --baseline` read. A relative path is taken from the working directory when that is inside the root, else from the root. Anything that resolves outside it, through `..` or a symlink, is refused. Writes never follow a symlink at the file itself, and a timestamped default name is created exclusively. `AGENT_BROWSER_FILE_ROOT=/` is the owner's opt-in to upstream's any-path behaviour.
+
 ## Fixed runtime dir and daemon-crash reattach
 
 A no-profile Chrome launch uses a fixed runtime dir, `~/.agent-browser/chrome-runtime-{headless,headed}`, instead of a random temp dir (`AGENT_BROWSER_RUNTIME_DIR` overrides). When a daemon dies without cleanup — a crash, exactly what orphaned the SISTIC purchase sessions to a manufactured `about:blank` — the Chrome it launched survives with its pages, cookies and capture, and the next daemon reattaches through the `DevToolsActivePort` file that lives in the runtime dir, instead of launching a fresh Chrome and manufacturing a blank page. A deliberate `close --all` still shuts the browser down.
