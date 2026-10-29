@@ -115,7 +115,16 @@ fn connect(base: &str, index: u32) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let token = root.agent(index).api_token();
+    // A key's token takes the salt the node drew for it, kept beside the key in the node's agents.json: the live key
+    // under this index, if there is one.
+    let home = std::env::var_os("UNBROWSE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".unbrowse"));
+    let agents: Vec<Value> = std::fs::read_to_string(home.join("agents.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let salt = agents
+        .iter()
+        .rev()
+        .find(|a| a["index"].as_u64() == Some(index as u64) && a["revoked"] != true)
+        .and_then(|a| a["salt"].as_str().map(String::from));
+    let token = root.agent(index).api_token_with(salt.as_deref());
     let http = reqwest::blocking::Client::new();
     match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
         Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("name").and_then(Value::as_str).unwrap_or("unnamed")),
