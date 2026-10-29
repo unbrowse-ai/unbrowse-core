@@ -285,7 +285,8 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     let routes = store::load_routes();
     // A route learned on another page holds that page's item: it does this url only where the two differ in what the
     // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
-    let found: Vec<&store::Route> = routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect();
+    let found: Vec<&store::Route> =
+        reads_only(routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect(), &goal);
     let sites: std::collections::BTreeSet<String> = found.iter().map(|r| unbrowse_learn::identity::site_of(&r.site)).collect();
     if sites.len() > 1 {
         let sites: Vec<String> = sites.into_iter().collect();
@@ -307,7 +308,17 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     if !store::load_settings().map_while_browsing {
         return Err((StatusCode::FORBIDDEN, "no route does that, and the owner has turned learning off".into()));
     }
-    let mut reply = match learn_page(node, &a.name, &url, &goal).await {
+    let learned = learn_page(node, &a.name, &url, &goal).await;
+    // A read-only goal that could only learn a write (e.g. a background admin POST) is not answered by it: the write
+    // is dropped and the page handed to the browser, not reported as a route (#25).
+    let learned = match learned {
+        Ok((route, _)) if route.write && read_only_goal(&goal) => {
+            let _ = store::delete_route(&route.id);
+            Err("the page's read goal only matched a write call, which a read is never answered by".to_string())
+        }
+        other => other,
+    };
+    let mut reply = match learned {
         Ok((route, by)) => {
             // A route that does the goal for the pages older ones were learned on too takes their place.
             for old in routes_for(&routes, &goal, &url).into_iter().filter(|r| r.id != route.id && fits(&route, &r.root)) {
@@ -351,6 +362,25 @@ fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a 
 
 pub(crate) fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// Whether `goal` only reads — it asks to see something, not to change it. A read goal must never auto-call or
+/// auto-learn a route that writes (#25): a background write call that merely sits on the page is not the answer to
+/// "list" or "show". The intent is read from the goal's own words, never from a host or a path.
+fn read_only_goal(goal: &str) -> bool {
+    const READS: &[&str] = &["list", "search", "read", "show", "get", "find", "view", "fetch", "see", "look", "check", "lookup", "query", "load", "open", "display"];
+    const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
+    let words = goal_words(goal);
+    let any = |set: &[&str]| set.iter().any(|w| words.contains(*w));
+    any(READS) && !any(WRITES)
+}
+
+/// The routes that may answer `goal`: all of them, unless `goal` only reads, in which case the writes are dropped (#25).
+fn reads_only<'a>(found: Vec<&'a store::Route>, goal: &str) -> Vec<&'a store::Route> {
+    if read_only_goal(goal) {
+        return found.into_iter().filter(|r| !r.write).collect();
+    }
+    found
 }
 
 /// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`), the url's path
@@ -1016,6 +1046,24 @@ mod tests {
             "graph": { "steps": [], "provisional": false }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_read_goal_never_picks_a_write_route() {
+        // "list WordPress admin posts" is a read; a background admin POST labelled write must not answer it (#25).
+        assert!(read_only_goal("list WordPress admin posts"));
+        assert!(read_only_goal("search Hacker News stories"));
+        assert!(!read_only_goal("post a comment on the thread"));
+        assert!(!read_only_goal("buy the item"));
+        assert!(!read_only_goal("add it to the cart"));
+        let read = route("r", "shop.example", "list the posts", &[]);
+        let mut write = route("w", "shop.example", "list the posts", &[]);
+        write.write = true;
+        let found = vec![&read, &write];
+        let kept = reads_only(found, "list the posts");
+        assert_eq!(kept.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["r"], "the write route is dropped for a read goal");
+        // A write goal keeps both.
+        assert_eq!(reads_only(vec![&read, &write], "post the posts").len(), 2);
     }
 
     #[test]
