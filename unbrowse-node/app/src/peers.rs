@@ -69,21 +69,44 @@ impl Registry for Registries {
 /// What this node answers when a seeker asks for a site's listings: its own live entries for that site.
 struct OwnListings(Arc<Node>);
 
+/// How long this node's own listings, as read from the chain, answer seekers before the chain is read again.
+const OWN_LISTINGS_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// This node's own live listings, every site's, as last read from the chain. Any connected peer may ask, admitted
+/// or not, so asking reads this: the chain is read at most once a while, however many ask, one reading at a time.
+static OWN: tokio::sync::Mutex<Option<(std::time::Instant, Vec<Listing>)>> = tokio::sync::Mutex::const_new(None);
+
+impl OwnListings {
+    async fn read(&self) -> Option<Vec<Listing>> {
+        let me = chain::owner_address(self.0.keys.as_ref()).ok()?;
+        let entries = chain::listed_entries(&self.0.chain).await.ok()?;
+        Some(
+            entries
+                .into_iter()
+                .filter(|e| e.live && e.contributor == me)
+                .filter_map(|e| {
+                    Some(Listing {
+                        entry_id: format!("{:#x}", e.entry_id),
+                        site: unbrowse_net::site_of(&e.domain)?,
+                        description: e.description,
+                        contributor: format!("{:#x}", e.contributor),
+                        fee: e.fee,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
 impl Listings for OwnListings {
     async fn site(&self, site: &str) -> Vec<Listing> {
-        let Ok(me) = chain::owner_address(self.0.keys.as_ref()) else { return vec![] };
-        let entries = chain::listed_entries(&self.0.chain).await.unwrap_or_default();
-        entries
-            .into_iter()
-            .filter(|e| e.live && e.contributor == me && unbrowse_net::site_of(&e.domain).as_deref() == Some(site))
-            .map(|e| Listing {
-                entry_id: format!("{:#x}", e.entry_id),
-                site: site.to_string(),
-                description: e.description,
-                contributor: format!("{:#x}", e.contributor),
-                fee: e.fee,
-            })
-            .collect()
+        let mut own = OWN.lock().await;
+        if own.as_ref().is_none_or(|(at, _)| at.elapsed() >= OWN_LISTINGS_FOR) {
+            if let Some(read) = self.read().await {
+                *own = Some((std::time::Instant::now(), read));
+            }
+        }
+        own.as_ref().map(|(_, ls)| ls.iter().filter(|l| l.site == site).cloned().collect()).unwrap_or_default()
     }
 }
 
@@ -175,8 +198,14 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     Ok(net)
 }
 
+/// The node listed or delisted an entry: the next seeker is answered from the chain as it is now.
+pub async fn listings_changed() {
+    *OWN.lock().await = None;
+}
+
 /// Announces a site the node has just listed a route for.
 pub async fn provide(node: &Node, domain: &str) {
+    listings_changed().await;
     let (Some(net), Some(site)) = (node.net.get(), unbrowse_net::site_of(domain)) else { return };
     if let Err(e) = net.provide(&site).await {
         eprintln!("peers: couldn't announce {site}: {e}");
@@ -193,7 +222,9 @@ pub async fn market_fee(node: &Node) -> Option<f64> {
         .collect();
     let mut fees = Vec::new();
     for site in sites {
-        if let Some((routes, _)) = find(node, &site).await {
+        // Repricing waits on the network no longer than an agent's search does, so a slow answer never holds up the
+        // claims that run after it.
+        if let Ok(Some((routes, _))) = tokio::time::timeout(std::time::Duration::from_secs(15), find(node, &site)).await {
             fees.extend(routes.iter().map(|r| r.fee).filter(|f| *f > 0.0));
         }
     }

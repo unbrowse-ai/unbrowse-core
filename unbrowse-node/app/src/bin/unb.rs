@@ -31,6 +31,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
+    if let Err(e) = proven(&http, &base, &token) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(&token).send();
     let post = |path: &str, body: Value| http.post(format!("{base}{path}")).bearer_auth(&token).json(&body).send();
 
@@ -75,6 +79,29 @@ fn main() -> ExitCode {
             eprintln!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Asks what listens at `base` to answer a fresh challenge with `token` (`unbrowse_core::node_proof`) before the token
+/// is sent there: only the node the token is for can, so a process that took the node's port while it was away never
+/// sees the token.
+fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(), String> {
+    let port = url::Url::parse(base).ok().and_then(|u| u.port_or_known_default()).ok_or_else(|| format!("UNBROWSE_NODE ({base}) isn't an address"))?;
+    let mut challenge = [0u8; 32];
+    getrandom::fill(&mut challenge).map_err(|e| e.to_string())?;
+    let answer: Value = http
+        .get(format!("{base}/v1/node/proof"))
+        .query(&[("challenge", hex::encode(challenge))])
+        .send()
+        .and_then(|r| r.json())
+        .map_err(|e| format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"))?;
+    if let Some(e) = answer.get("error").and_then(Value::as_str) {
+        return Err(format!("the node at {base} couldn't prove who it is: {e}"));
+    }
+    let want = hex::encode(unbrowse_core::node_proof(token, port, &challenge));
+    match answer.get("agents").and_then(Value::as_array) {
+        Some(proofs) if proofs.iter().any(|p| p.as_str() == Some(want.as_str())) => Ok(()),
+        _ => Err(format!("what answers at {base} isn't the node this agent's token is for (or the key is revoked); the token wasn't sent")),
     }
 }
 
@@ -126,6 +153,10 @@ fn connect(base: &str, index: u32) -> ExitCode {
         .and_then(|a| a["salt"].as_str().map(String::from));
     let token = root.agent(index).api_token_with(salt.as_deref());
     let http = reqwest::blocking::Client::new();
+    if let Err(e) = proven(&http, base, &token) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
         Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("name").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
