@@ -48,7 +48,8 @@ A no-profile Chrome launch uses a fixed runtime dir, `~/.agent-browser/chrome-ru
 Consequences worth knowing:
 - the runtime Chrome outlives any one daemon; `agent-browser close --all` is the explicit cleanup;
 - launch flags apply when the runtime Chrome first starts — a later daemon reusing it inherits those flags (isolate with `AGENT_BROWSER_RUNTIME_DIR`);
-- profile launches (`--profile`) are unchanged: copied to a temp dir as before.
+- profile launches (`--profile`) are unchanged: copied to a temp dir as before;
+- the launch records the runtime Chrome's process id in the runtime dir (`agent-browser-chrome.pid`, owner-only). A later daemon reattaches only while that process is alive and the endpoint names it as its browser (`SystemInfo.getProcessInfo`), so a stale `DevToolsActivePort` never hands the session to another process that took the port. A runtime Chrome started before this record existed is not reattached; `close --all` once clears it.
 
 ## Upstream tests that fail by design
 
