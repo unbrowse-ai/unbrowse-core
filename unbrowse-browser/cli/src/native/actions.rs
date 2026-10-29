@@ -6409,7 +6409,7 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .unwrap_or("png")
         .to_string();
 
-    let mut options = ScreenshotOptions {
+    let options = ScreenshotOptions {
         selector: cmd
             .get("selector")
             .and_then(|v| v.as_str())
@@ -6442,15 +6442,6 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
                     .to_string(),
             );
         }
-        options.path.get_or_insert_with(|| {
-            format!(
-                "/tmp/screenshot-{}.png",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            )
-        });
         (
             "webdriver-active".to_string(),
             screenshot::ScreenshotResult {
@@ -8504,8 +8495,11 @@ async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
         .ok_or("No PDF data returned")?;
 
     let path = cmd.get("path").and_then(|v| v.as_str());
+    let explicit = path.is_some();
     let save_path = match path {
-        Some(p) => p.to_string(),
+        Some(p) => super::file_root::output_path(p)?
+            .to_string_lossy()
+            .to_string(),
         None => {
             let dir = dirs::home_dir()
                 .unwrap_or_else(std::env::temp_dir)
@@ -8525,7 +8519,13 @@ async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
         .map_err(|e| format!("Failed to decode PDF: {}", e))?;
-    std::fs::write(&save_path, &bytes).map_err(|e| format!("Failed to save PDF: {}", e))?;
+    let save_path_ref = std::path::Path::new(&save_path);
+    if explicit {
+        super::file_root::write_file(save_path_ref, &bytes)
+    } else {
+        super::file_root::write_new_file(save_path_ref, &bytes)
+    }
+    .map_err(|e| format!("Failed to save PDF: {}", e))?;
 
     Ok(json!({ "path": save_path }))
 }
@@ -8955,6 +8955,11 @@ async fn handle_upload(cmd: &Value, state: &DaemonState) -> Result<Value, String
                 .map(|s| vec![s.to_string()])
         })
         .unwrap_or_default();
+    // Only files inside the declared file root, by their real path.
+    let files = files
+        .iter()
+        .map(|f| super::file_root::input_path(f).map(|p| p.to_string_lossy().to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
 
     mgr.upload_files(selector, &files, &state.ref_map, &state.iframe_sessions)
         .await?;
@@ -11559,14 +11564,18 @@ async fn handle_diff_screenshot(cmd: &Value, state: &DaemonState) -> Result<Valu
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &result.base64)
             .map_err(|e| format!("Failed to decode screenshot: {}", e))?;
 
-    let baseline_bytes =
-        std::fs::read(baseline_path).map_err(|e| format!("Failed to read baseline: {}", e))?;
+    let baseline_bytes = std::fs::read(super::file_root::input_path(baseline_path)?)
+        .map_err(|e| format!("Failed to read baseline: {}", e))?;
 
     let result = diff::diff_screenshot(&baseline_bytes, &current_bytes, threshold)?;
 
-    let output_path = cmd.get("output").and_then(|v| v.as_str());
-    if let (Some(out_path), Some(ref diff_data)) = (output_path, &result.diff_image) {
-        std::fs::write(out_path, diff_data)
+    let output_path = cmd
+        .get("output")
+        .and_then(|v| v.as_str())
+        .map(|p| super::file_root::output_path(p).map(|p| p.to_string_lossy().to_string()))
+        .transpose()?;
+    if let (Some(out_path), Some(ref diff_data)) = (&output_path, &result.diff_image) {
+        super::file_root::write_file(std::path::Path::new(out_path), diff_data)
             .map_err(|e| format!("Failed to write diff image: {}", e))?;
     }
 
@@ -11679,7 +11688,8 @@ async fn handle_har_start(cmd: &Value, state: &mut DaemonState) -> Result<Value,
 
 /// Stop HAR recording and write the captured requests to disk.
 async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let path = har_output_path(cmd.get("path").and_then(|v| v.as_str()));
+    let explicit_path = cmd.get("path").and_then(|v| v.as_str());
+    let path = har_output_path(explicit_path)?;
 
     super::capture::flush(state, true);
     state.har_recording = state.capture.is_some();
@@ -11705,7 +11715,13 @@ async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 
     let har_str = serde_json::to_string_pretty(&har)
         .map_err(|e| format!("Failed to serialize HAR: {}", e))?;
-    std::fs::write(&path, har_str).map_err(|e| format!("Failed to write HAR: {}", e))?;
+    let path_ref = std::path::Path::new(&path);
+    if explicit_path.is_some() {
+        super::file_root::write_file(path_ref, har_str.as_bytes())
+    } else {
+        super::file_root::write_new_file(path_ref, har_str.as_bytes())
+    }
+    .map_err(|e| format!("Failed to write HAR: {}", e))?;
 
     Ok(json!({ "path": path, "requestCount": request_count }))
 }
@@ -12029,9 +12045,11 @@ fn har_wall_time_to_rfc3339(wall_time: f64) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-fn har_output_path(explicit_path: Option<&str>) -> String {
-    match explicit_path {
-        Some(path) => path.to_string(),
+fn har_output_path(explicit_path: Option<&str>) -> Result<String, String> {
+    Ok(match explicit_path {
+        Some(path) => super::file_root::output_path(path)?
+            .to_string_lossy()
+            .to_string(),
         None => {
             let dir = get_har_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -12039,7 +12057,7 @@ fn har_output_path(explicit_path: Option<&str>) -> String {
                 .to_string_lossy()
                 .to_string()
         }
-    }
+    })
 }
 
 fn get_har_dir() -> PathBuf {
@@ -13004,6 +13022,31 @@ fn ensure_auth_login_origin_matches(
     ))
 }
 
+/// The URL a login navigates to or checks the page against. A credential is
+/// bound to the origin it was stored (or resolved) for: a caller's `url` may
+/// pick another page on that origin, never another origin or scheme. With no
+/// stored origin (a provider that returned none) the caller's URL is the one
+/// the provider resolved the credential for, so it stands.
+fn bind_auth_login_url(stored: Option<&str>, requested: Option<&str>) -> Result<String, String> {
+    let stored = stored.filter(|url| !url.is_empty());
+    match (stored, requested) {
+        (Some(stored), Some(requested)) => {
+            let stored_origin = auth_login_origin(stored, "credential")?;
+            let requested_origin = auth_login_origin(requested, "login")?;
+            if stored_origin != requested_origin {
+                return Err(format!(
+                    "Login URL origin {} does not match credential origin {}",
+                    requested_origin.0, stored_origin.0
+                ));
+            }
+            Ok(requested.to_string())
+        }
+        (Some(stored), None) => Ok(stored.to_string()),
+        (None, Some(requested)) => Ok(requested.to_string()),
+        (None, None) => Ok(String::new()),
+    }
+}
+
 async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let name = cmd
         .get("name")
@@ -13013,7 +13056,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .get("noNavigate")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let bound_page = if no_navigate {
+    let mut bound_page = if no_navigate {
         Some(bind_auth_login_active_page(state).await?)
     } else {
         None
@@ -13055,10 +13098,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .await?;
         auth::AuthProfile {
             name: name.to_string(),
-            url: url_override
-                .map(String::from)
-                .or(resolved.url)
-                .unwrap_or_default(),
+            url: bind_auth_login_url(resolved.url.as_deref(), url_override)?,
             username: resolved.username,
             password: resolved.password,
             username_selector: resolved.username_selector,
@@ -13069,9 +13109,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         }
     } else {
         let mut profile = auth::credentials_get_full(name)?;
-        if let Some(url) = url_override {
-            profile.url = url.to_string();
-        }
+        profile.url = bind_auth_login_url(Some(&profile.url), url_override)?;
         profile
     };
     if cred.url.is_empty() {
@@ -13106,7 +13144,22 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         Some(origin)
     } else {
         mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL).await?;
-        None
+        if url_override.is_some() {
+            // A caller-chosen page on the credential's origin may redirect
+            // elsewhere; the secret is typed only where it was stored for.
+            // A stored URL is the owner's own choice and keeps upstream's
+            // redirect-following behaviour.
+            let origin = auth_login_origin(&url, "credential")?;
+            let page = AuthLoginBoundPage {
+                target_id: mgr.active_target_id()?.to_string(),
+                session_id: mgr.active_session_id()?.to_string(),
+            };
+            validate_auth_login_active_page(mgr, &page, &origin).await?;
+            bound_page = Some(page);
+            Some(origin)
+        } else {
+            None
+        }
     };
 
     let session_id = mgr.active_session_id()?.to_string();
@@ -14219,7 +14272,9 @@ mod tests {
 
     #[test]
     fn screenshot_alternating_scopes_keep_independent_baselines() {
-        let dir = tempfile::tempdir().unwrap();
+        let root = super::super::file_root::root();
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
         let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -18131,7 +18186,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn test_execute_har_stop_skips_browser_auto_launch() {
-        let path = std::env::temp_dir().join(format!(
+        let path = super::super::file_root::root().join(format!(
             "agent-browser-har-stop-{}.har",
             unix_timestamp_millis()
         ));
@@ -18581,6 +18636,43 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             assert!(error.contains("absolute HTTP(S) URL with a host"));
             assert!(!error.contains(value));
         }
+    }
+
+    #[test]
+    fn a_login_url_never_moves_a_credential_off_its_stored_origin() {
+        // Another page on the stored origin is fine.
+        assert_eq!(
+            bind_auth_login_url(
+                Some("https://example.com/login"),
+                Some("https://example.com/account/signin?next=/")
+            )
+            .unwrap(),
+            "https://example.com/account/signin?next=/"
+        );
+        // Another host, scheme or port is refused.
+        for requested in [
+            "https://other.test/login",
+            "http://example.com/login",
+            "https://example.com:8443/login",
+            "https://login.example.com/",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                bind_auth_login_url(Some("https://example.com/login"), Some(requested)).is_err(),
+                "{requested} must not take the credential"
+            );
+        }
+        // No override keeps the stored URL; a provider with no URL of its own
+        // keeps the one it resolved the credential for.
+        assert_eq!(
+            bind_auth_login_url(Some("https://example.com/login"), None).unwrap(),
+            "https://example.com/login"
+        );
+        assert_eq!(
+            bind_auth_login_url(None, Some("https://example.com/login")).unwrap(),
+            "https://example.com/login"
+        );
+        assert_eq!(bind_auth_login_url(None, None).unwrap(), "");
     }
 
     #[test]
