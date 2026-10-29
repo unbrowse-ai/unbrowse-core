@@ -709,16 +709,49 @@ pub fn receipts(agent: u32, epoch: u64) -> Vec<Receipt> {
     store::read_json(&receipts_path(agent, epoch))
 }
 
-/// Adds a receipt line for one paid detail fetch. The cap is enforced here, before anything is signed (FR-2).
-pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: bool, spent: f64, cap: f64) -> Result<Receipt, String> {
-    push_receipt(agent, epoch, route_id, None, None, amount, passed, spent, cap)
+/// Adds a receipt line for one paid detail fetch. The cap and the deposit are enforced here, before anything is signed
+/// (FR-2): `deposit` is what the payer can be drawn on for (`spendable`).
+#[allow(clippy::too_many_arguments)]
+pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
+    push_receipt(agent, epoch, route_id, None, None, amount, passed, spent, cap, deposit)
 }
 
 /// Adds a receipt line for a call another node served: it pays that node's `entry`, and names the node as the
 /// line's holder.
 #[allow(clippy::too_many_arguments)]
-pub fn add_remote_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Address, amount: f64, passed: bool, spent: f64, cap: f64) -> Result<Receipt, String> {
-    push_receipt(agent, epoch, &format!("remote:{entry:#x}"), Some(entry), Some(vec![server]), amount, passed, spent, cap)
+pub fn add_remote_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Address, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
+    push_receipt(agent, epoch, &format!("remote:{entry:#x}"), Some(entry), Some(vec![server]), amount, passed, spent, cap, deposit)
+}
+
+/// What this node's agents have signed for and not yet seen claimed, in every voucher epoch still claimable at
+/// `epoch`, from the receipts kept in `folder`: all of it can still be drawn from the payer's deposit.
+fn unclaimed(folder: &std::path::Path, epoch: u64) -> f64 {
+    let Ok(files) = std::fs::read_dir(folder) else { return 0.0 };
+    files
+        .flatten()
+        .filter(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let e = name.strip_suffix(".json").and_then(|n| n.rsplit_once('-')).and_then(|(_, e)| e.parse::<u64>().ok());
+            e.is_some_and(|e| e + 1 >= epoch)
+        })
+        .flat_map(|f| store::read_json::<Vec<Receipt>>(&f.path()))
+        .filter(|r| r.passed && !r.claimed)
+        .map(|r| r.amount)
+        .sum()
+}
+
+/// Whether the payer's deposit still covers one more passed line of `amount`, on top of every line its agents signed
+/// that can still be claimed. A line past the deposit would make the claim carrying it revert.
+pub fn covers(epoch: u64, amount: f64, deposit: f64) -> Result<(), String> {
+    covered_by(&dir().join("receipts"), epoch, amount, deposit)
+}
+
+fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64) -> Result<(), String> {
+    let owed = unclaimed(folder, epoch);
+    if owed + amount > deposit + 1e-9 {
+        return Err(format!("the deposit of {deposit} UNB doesn't cover this call on top of the {owed} UNB already signed for"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -732,11 +765,15 @@ fn push_receipt(
     passed: bool,
     spent: f64,
     cap: f64,
+    deposit: f64,
 ) -> Result<Receipt, String> {
     let mut all = receipts(agent, epoch);
     let pending: f64 = all.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum();
     if passed && spent + pending + amount > cap + 1e-9 {
         return Err(format!("this would pass the key's cap of {cap} UNB for today"));
+    }
+    if passed {
+        covers(epoch, amount, deposit)?;
     }
     let r = Receipt {
         index: all.len() as u64,
@@ -869,7 +906,7 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
 
 /// Signs this epoch's running voucher for an agent and claims every passed line not yet spent in one batch,
 /// including lines for calls other nodes served: anyone may submit a line, and it pays whom it names. A line its
-/// payee already claimed is marked claimed and skipped.
+/// payee already claimed is marked claimed and skipped; one the deposit no longer covers is left for a later try.
 pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     if !receipts(agent, epoch).iter().any(|r| r.passed && !r.claimed) {
@@ -881,10 +918,15 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let s = LeanSettlement::new(d.settlement, &p);
     let mut todo = Vec::new();
     let open: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
+    // The batch is all or nothing, so it carries only lines the deposit covers, in order, and that each claim alone:
+    // one line the chain refuses would otherwise keep every other from being paid. The rest wait for the next try.
+    let mut room = s.account(run.voucher.payer).call().await.map_err(|e| e.to_string())?.balance;
     for i in open {
-        if s.spentLine(spent_key(&run.voucher, line_leaf(&run.lines[i]))).call().await.map_err(|e| e.to_string())? {
+        let l = &run.lines[i];
+        if s.spentLine(spent_key(&run.voucher, line_leaf(l))).call().await.map_err(|e| e.to_string())? {
             lines[i].claimed = true;
-        } else {
+        } else if l.amount <= room && s.claim(run.voucher.clone(), run.sig.clone(), l.clone(), run.proofs[i].clone()).call().await.is_ok() {
+            room -= l.amount;
             todo.push(i);
         }
     }
@@ -1204,6 +1246,31 @@ mod tests {
         assert_eq!(log_windows(u64::MAX - 3, u64::MAX), vec![(u64::MAX - 3, u64::MAX)], "the last block ends the read");
     }
 
+    /// Every agent's passed, unclaimed lines in epochs still claimable count against the deposit; failed, claimed
+    /// and lapsed lines don't.
+    #[test]
+    fn a_line_is_never_signed_past_the_payers_deposit() {
+        let folder = std::env::temp_dir().join(format!("unbrowse-covers-test-{}", std::process::id()));
+        let line = |amount: f64, passed: bool, claimed: bool| Receipt {
+            index: 0,
+            route_id: "r".into(),
+            amount,
+            passed,
+            claimed,
+            at: 0,
+            entry: None,
+            holders: None,
+        };
+        store::write_json(&folder.join("0-9.json"), &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
+        store::write_json(&folder.join("1-10.json"), &vec![line(3.0, true, false)]).unwrap();
+        store::write_json(&folder.join("1-8.json"), &vec![line(100.0, true, false)]).unwrap(); // its window has closed
+        assert_eq!(unclaimed(&folder, 10), 7.0);
+        assert!(covered_by(&folder, 10, 3.0, 10.0).is_ok());
+        assert!(covered_by(&folder, 10, 3.5, 10.0).is_err(), "7 already signed for, 3.5 more is past a deposit of 10");
+        assert!(covered_by(&folder.join("none"), 10, 3.5, 3.5).is_ok());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn amounts_round_trip() {
         assert_eq!(to_f(unb(1234.567891)), 1234.567891);
@@ -1277,10 +1344,11 @@ mod tests {
                 assert_eq!(line_leaf(&l), s.lineLeaf(l.clone()).call().await.unwrap(), "line leaf with {} holder(s)", l.holders.len());
             }
         }
-        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0).unwrap();
-        add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0).unwrap();
-        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0).unwrap();
-        assert!(add_receipt(0, epoch, "route-a", 200.0, true, 0.0, 100.0).is_err(), "the cap is enforced before signing");
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
+        add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0, 20_000.0).unwrap();
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
+        assert!(add_receipt(0, epoch, "route-a", 200.0, true, 0.0, 100.0, 20_000.0).is_err(), "the cap is enforced before signing");
+        assert!(add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1.0).is_err(), "so is the deposit: 1 UNB is already signed for");
         let tx = claim(&chain, &keys, 0, epoch).await.unwrap().expect("something to claim");
         println!("claimed in {tx}");
         assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "nothing left to claim");
@@ -1306,7 +1374,7 @@ mod tests {
         let s_held = wallet(&chain, &server).await.unwrap().held;
         let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;
 
-        let line = add_remote_receipt(0, epoch, entry_id("route-r"), s_addr, 0.25, true, 0.0, 100.0).unwrap();
+        let line = add_remote_receipt(0, epoch, entry_id("route-r"), s_addr, 0.25, true, 0.0, 100.0, 20_000.0).unwrap();
         let run = running_voucher(&chain, &keys, 0, epoch).await.unwrap().unwrap();
         let paid = PaidLine::of(&run, line.index as usize).unwrap();
         let mut raised = paid.clone();
