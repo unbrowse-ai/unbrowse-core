@@ -739,21 +739,98 @@ pub fn runtime_dir_for_mode(headless: bool) -> PathBuf {
         })
 }
 
+/// The runtime dir's record of the Chrome launched into it: its process id,
+/// written at launch, readable only by its owner.
+const RUNTIME_PID_FILE: &str = "agent-browser-chrome.pid";
+
+fn write_runtime_pid(dir: &Path, pid: u32) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(dir.join(RUNTIME_PID_FILE)) {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{pid}");
+    }
+}
+
+/// Whether the process is alive and ours to signal. Elsewhere the endpoint's
+/// own report of its browser process is the whole check.
+fn runtime_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        i32::try_from(pid).is_ok_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Reattaches to a surviving runtime Chrome, if one is alive: reads the
-/// `DevToolsActivePort` file the fixed runtime dir holds and verifies the
-/// WebSocket endpoint answers. Ok(None): no live Chrome (stale or absent
-/// file), so the caller launches fresh.
+/// `DevToolsActivePort` file the fixed runtime dir holds and checks that
+/// what answers there is the Chrome this runtime dir launched. A port any
+/// local process could bind once that Chrome exited proves nothing by
+/// answering: the recorded Chrome must still be running, and the endpoint
+/// must name that same process as its browser. Ok(None): no live Chrome of
+/// ours, so the caller launches fresh.
 pub async fn reattach_runtime_chrome(headless: bool) -> Option<String> {
-    let file = runtime_dir_for_mode(headless).join("DevToolsActivePort");
-    let content = std::fs::read_to_string(&file).ok()?;
+    reattach_runtime_dir(&runtime_dir_for_mode(headless), Duration::from_secs(2)).await
+}
+
+async fn reattach_runtime_dir(dir: &Path, timeout: Duration) -> Option<String> {
+    let content = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
     let mut lines = content.lines();
     let port: u16 = lines.next()?.trim().parse().ok()?;
     let ws_path = lines.next().unwrap_or("").trim();
-    let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
-    match verify_ws_endpoint(&ws_url, Duration::from_secs(2)).await {
-        WsVerify::Live => Some(ws_url),
-        _ => None,
+    let pid: u32 = std::fs::read_to_string(dir.join(RUNTIME_PID_FILE))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if !runtime_pid_alive(pid) {
+        return None;
     }
+    let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
+    (ws_browser_pid(&ws_url, timeout).await? == pid).then_some(ws_url)
+}
+
+/// The process id the endpoint reports for its browser process
+/// (`SystemInfo.getProcessInfo`), if it answers as a browser.
+async fn ws_browser_pid(ws_url: &str, timeout: Duration) -> Option<u32> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    tokio::time::timeout(timeout, async {
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url).await.ok()?;
+        let cmd = r#"{"id":1,"method":"SystemInfo.getProcessInfo"}"#;
+        ws.send(Message::Text(cmd.into())).await.ok()?;
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                if v.get("id").and_then(|id| id.as_u64()) != Some(1) {
+                    continue;
+                }
+                let _ = ws.close(None).await;
+                return v
+                    .pointer("/result/processInfo")?
+                    .as_array()?
+                    .iter()
+                    .find(|p| p.get("type").and_then(|t| t.as_str()) == Some("browser"))?
+                    .get("id")?
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok());
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
@@ -932,6 +1009,13 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
             return Err(e);
         }
     };
+
+    // A runtime-dir Chrome may be reattached by a later daemon; record which
+    // process it is so that daemon can tell it from whatever else answers on
+    // its port.
+    if options.profile.is_none() {
+        write_runtime_pid(&user_data_dir, child.id());
+    }
 
     #[cfg(unix)]
     let pgid = {
@@ -1881,6 +1965,81 @@ fn expand_tilde(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+#[cfg(test)]
+mod reattach_tests {
+    use super::*;
+
+    /// A loopback WebSocket server that answers every command with `reply(id)`.
+    async fn fake_endpoint(reply: fn(u64) -> serde_json::Value) -> u16 {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else { return };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let id = serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|v| v.get("id").and_then(|i| i.as_u64()))
+                            .unwrap_or(0);
+                        let _ = ws.send(Message::Text(reply(id).to_string().into())).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn runtime_dir(port: u16, pid: Option<u32>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/x\n"),
+        )
+        .unwrap();
+        if let Some(pid) = pid {
+            write_runtime_pid(dir.path(), pid);
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_stale_devtools_port_is_never_reattached_to_whatever_answers() {
+        // Answers every command, as any CDP-shaped server can.
+        let port = fake_endpoint(|id| serde_json::json!({ "id": id, "result": {} })).await;
+        let ours = std::process::id();
+        let timeout = Duration::from_secs(2);
+        assert_eq!(reattach_runtime_dir(runtime_dir(port, Some(ours)).path(), timeout).await, None);
+        // No record of the Chrome launched here: nothing to reattach to.
+        assert_eq!(reattach_runtime_dir(runtime_dir(port, None).path(), timeout).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reattach_needs_the_recorded_chrome_alive_and_answering_as_itself() {
+        let timeout = Duration::from_secs(2);
+        let port = fake_endpoint(|id| {
+            serde_json::json!({ "id": id, "result": { "processInfo": [
+                { "type": "browser", "id": std::process::id() }
+            ] } })
+        })
+        .await;
+        let ours = std::process::id();
+        let dir = runtime_dir(port, Some(ours));
+        assert_eq!(
+            reattach_runtime_dir(dir.path(), timeout).await,
+            Some(format!("ws://127.0.0.1:{port}/devtools/browser/x"))
+        );
+        // A recorded process that is gone is never reattached, whoever answers.
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let gone_pid = gone.id();
+        gone.wait().unwrap();
+        assert_eq!(reattach_runtime_dir(runtime_dir(port, Some(gone_pid)).path(), timeout).await, None);
+    }
 }
 
 #[cfg(test)]
