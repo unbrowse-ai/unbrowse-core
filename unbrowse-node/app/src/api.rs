@@ -265,7 +265,7 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
     let site = unbrowse_learn::identity::site_of(&on);
     let for_goal = Some(opened_for.as_str())
         .filter(|g| leaves && !g.is_empty())
-        .and_then(|g| routes.iter().find(|r| unbrowse_learn::identity::site_of(&r.site) == site && r.what.trim().eq_ignore_ascii_case(g)));
+        .and_then(|g| routes.iter().find(|r| route_matches_site(r, &site) && r.what.trim().eq_ignore_ascii_case(g)));
     if !learned.is_empty() {
         reply["learned"] = json!(learned);
     }
@@ -299,14 +299,17 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
     let found: Vec<&store::Route> =
         reads_only(routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect(), &goal);
-    let sites: std::collections::BTreeSet<String> = found.iter().map(|r| unbrowse_learn::identity::site_of(&r.site)).collect();
+    let sites: std::collections::BTreeSet<String> = found.iter().map(|r| route_origin_site(r)).collect();
     if sites.len() > 1 {
         let sites: Vec<String> = sites.into_iter().collect();
         return Err((StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
     }
     // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
     let mut failed = None;
-    if let Some(route) = found.first().map(|r| (*r).clone()) {
+    // A stored route with no inputs cannot answer a different value in the
+    // requested page's query, even if its HTTP call returns 200. Older walks
+    // could save a redirect destination as a fixed path in this situation.
+    if let Some(route) = found.iter().find(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write)).map(|r| (*r).clone()) {
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         let r = do_call(node, a, route.id.clone(), inputs, body.pays_usd, body.pays).await?;
         if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() {
@@ -356,19 +359,28 @@ async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fai
     Ok(reply)
 }
 
-/// The routes that do `goal`: what each does says the same words, in any order and case, on the site of `url` when
-/// one is given. Never a guess: a route that only shares some words with the goal isn't called for it.
+/// The site whose page taught the route. Its API call may go to a different host (for example, an Algolia endpoint).
+fn route_origin_site(route: &store::Route) -> String {
+    url::Url::parse(&route.root)
+        .ok()
+        .and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of))
+        .unwrap_or_else(|| unbrowse_learn::identity::site_of(&route.site))
+}
+
+fn route_matches_site(route: &store::Route, site: &str) -> bool {
+    route_origin_site(route) == site || unbrowse_learn::identity::site_of(&route.site) == site
+}
+
+/// The routes that do `goal`: what each does says the same words, in any order and case, on the page's site or
+/// the call's site when `url` is given. Never a guess: sharing only some words is not enough.
 fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
     let said = goal_words(goal);
     let site_of_url = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of));
     let on = site_of_url(url);
-    // A route is on the site it calls and on the site of the page it was learned from: a page often answers from an
-    // API on another site, and that page must find the route again.
-    let is_on = |r: &store::Route, s: &String| &unbrowse_learn::identity::site_of(&r.site) == s || site_of_url(&r.root).as_ref() == Some(s);
     routes
         .iter()
         .filter(|r| !said.is_empty() && goal_words(&r.what) == said)
-        .filter(|r| on.as_ref().is_none_or(|s| is_on(r, s)))
+        .filter(|r| on.as_ref().is_none_or(|s| route_matches_site(r, s)))
         .collect()
 }
 
@@ -464,6 +476,11 @@ fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<String, String> 
         }
     }
     HashMap::new()
+}
+
+fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
+    let has_query_value = url::Url::parse(url).ok().is_some_and(|u| u.query_pairs().any(|(_, v)| !v.is_empty()));
+    !has_query_value || !route.inputs.is_empty()
 }
 
 /// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.
@@ -1270,6 +1287,17 @@ mod tests {
     }
 
     #[test]
+    fn a_page_reuses_a_route_whose_api_is_on_another_site() {
+        let mut algolia = route("algolia", "uj5wyc0l7x-dsn.algolia.net", "search Hacker News stories", &["q"]);
+        algolia.root = "https://hn.algolia.com/?q=rust".into();
+        let routes = [algolia];
+        let ids = |url: &str| routes_for(&routes, "search Hacker News stories", url).iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids("https://hn.algolia.com/?q=tauri"), ["algolia"]);
+        assert_eq!(ids("https://uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query"), ["algolia"]);
+        assert!(ids("https://other.example/?q=tauri").is_empty());
+    }
+
+    #[test]
     fn the_urls_query_fills_the_inputs_it_names_and_the_agents_win() {
         let r = route("a", "hn.algolia.com", "search HN stories", &["q", "page"]);
         let got = inputs_for(&r, "https://hn.algolia.com/?q=rust&utm=x", HashMap::new());
@@ -1277,5 +1305,14 @@ mod tests {
         let got = inputs_for(&r, "https://hn.algolia.com/?q=rust", HashMap::from([("q".to_string(), "zig".to_string())]));
         assert_eq!(got["q"], "zig");
         assert!(inputs_for(&r, "", HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_fixed_redirect_route_cannot_replay_a_new_search_value() {
+        let fixed = route("old", "en.example", "search articles", &[]);
+        let bound = route("new", "en.example", "search articles", &["search"]);
+        let url = "https://en.example/w/index.php?search=moon";
+        assert!(!route_can_reuse_for_url(&fixed, url));
+        assert!(route_can_reuse_for_url(&bound, url));
     }
 }

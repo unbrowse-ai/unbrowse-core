@@ -195,8 +195,12 @@ fn build_with(
     let host = a.exchanges[target].url.host_str();
     let pairs = b.map(|b| align(a, b)).unwrap_or_default();
 
-    let mut needed = BTreeSet::from([target]);
-    let mut queue = vec![target];
+    let mut needed: BTreeSet<usize> = if full {
+        (0..a.exchanges.len()).collect()
+    } else {
+        BTreeSet::from([target])
+    };
+    let mut queue: Vec<usize> = needed.iter().copied().collect();
     let mut fields_by_step = HashMap::new();
     while let Some(i) = queue.pop() {
         let mut fields = classify(a, b, i, pairs.get(&i).copied(), host);
@@ -291,8 +295,9 @@ fn build_with(
             }
         }
     }
-    let reordered: Vec<Step> = order.iter().map(|&p| steps[p].clone()).collect();
-    steps = reordered;
+    if !full {
+        steps = order.iter().map(|&p| steps[p].clone()).collect();
+    }
 
     let provisional = steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
     Ok(Graph { steps, provisional })
@@ -378,11 +383,16 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
             let other = b_slots.as_ref().map(|b| b.iter().find(|s| s.loc == slot.loc).map(|s| s.value.as_str()));
             // A path segment that doesn't change is part of the route's address, not a value; unless it is a value
             // the caller asked for (`/search/iphone%2015/`), which is an input wherever it sits.
-            let asked = a.inputs.iter().any(|inp| inp.value == slot.value);
+            let path_input = matches!(slot.loc, Loc::Path(_))
+                .then(|| a.inputs.iter().find(|inp| inp.value.eq_ignore_ascii_case(&slot.value)))
+                .flatten();
+            let asked = path_input.is_some() || a.inputs.iter().any(|inp| inp.value == slot.value);
             let address = !asked
                 && matches!(slot.loc, Loc::Path(_))
                 && (other == Some(Some(slot.value.as_str())) || (other.is_none() && find_origin_on(a, i, &slot.value, host).is_none()));
-            let class = if address {
+            let class = if let Some(input) = path_input {
+                Class::Input { name: input.name.clone(), secret: input.secret, default: Some(input.value.clone()) }
+            } else if address {
                 Class::Constant { value: slot.value.clone(), origin: None }
             } else {
                 classify_value(a, i, &slot.value, other, host)
@@ -728,6 +738,56 @@ mod tests {
             resource_type: Some("Fetch".into()),
             main_frame: Some(true),
         }
+    }
+
+    #[test]
+    fn redirected_search_path_keeps_query_as_input_when_case_changes() {
+        let target = call("GET", "https://en.example/wiki/Planet", None, None, None);
+        let trace = Trace { exchanges: vec![target], inputs: vec![crate::trace::Input::new("search", "planet")] };
+        let graph = build(&[trace], |e| e.url.path() == "/wiki/Planet").unwrap();
+        let field = graph.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Path(1)).unwrap();
+        assert!(matches!(&field.class, Class::Input { name, .. } if name == "search"));
+    }
+
+    #[test]
+    fn full_route_keeps_guest_probe_login_and_protected_call_in_walk_order() {
+        use crate::replay::{replay, Fetch, ReplayError, Request};
+
+        let mut guest = call("GET", "https://shop.example/api/account", None, None, None);
+        guest.status = 401;
+        guest.response_body = Some(r#"{"error":"sign in"}"#.into());
+        let login = call("POST", "https://shop.example/login", None, None, Some("sid=fresh"));
+        let protected = call("GET", "https://shop.example/api/account", None, None, None);
+        let trace = Trace { exchanges: vec![guest, login, protected], inputs: vec![] };
+        let target = |e: &Exchange| e.url.path() == "/api/account" && e.status == 200;
+        let graph = build_full(&[trace.clone(), trace], target).unwrap();
+        assert_eq!(graph.steps.iter().map(|s| s.exchange).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(graph.steps.iter().map(|s| s.status).collect::<Vec<_>>(), vec![401, 200, 200]);
+
+        struct Site { signed_in: bool, seen: Vec<String> }
+        impl Fetch for Site {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let path = req.url.path();
+                let status = match (req.method.as_str(), path) {
+                    ("POST", "/login") => { self.signed_in = true; 200 }
+                    (_, "/api/account") if self.signed_in => 200,
+                    (_, "/api/account") => 401,
+                    _ => 404,
+                };
+                self.seen.push(format!("{} {} {status}", req.method, path));
+                Ok(Exchange {
+                    method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(),
+                    request_body: req.body.clone(), status, response_headers: vec![],
+                    response_body: Some(if status == 401 { r#"{"error":"sign in"}"# } else { r#"{"items":[{"id":1}]}"# }.into()),
+                    response_mime: "application/json".into(), resource_type: Some("Fetch".into()), main_frame: Some(true),
+                })
+            }
+        }
+        let mut site = Site { signed_in: false, seen: vec![] };
+        let run = replay(&graph, &HashMap::new(), &mut site).unwrap();
+        assert_eq!(site.seen.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["GET /api/account 401", "POST /login 200", "GET /api/account 200"]);
+        assert_eq!(run.target.status, 200);
     }
 
     /// A step that sends what only the page's code can make (here a body plain HTTP cannot read) and issues the
