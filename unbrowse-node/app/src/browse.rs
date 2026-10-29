@@ -209,7 +209,7 @@ pub fn session_of(site: &str) -> String {
 /// The browser engine's CLI: `UNBROWSE_BROWSER`, else `agent-browser` beside the node, else the CLI built beside
 /// the engine the node links. Never the PATH's: an `agent-browser` there may be a build without capture, and
 /// browsing through it would teach the node nothing.
-pub fn binary() -> Result<PathBuf, String> {
+pub(crate) fn binary() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("UNBROWSE_BROWSER") {
         return Ok(PathBuf::from(p));
     }

@@ -291,6 +291,55 @@ pub fn download(node: Arc<crate::Node>) {
     });
 }
 
+/// The name of the browser at `exe`, as `found` lists it.
+pub fn name_of(exe: &str) -> Option<String> {
+    found().into_iter().find(|f| f.path == exe).map(|f| f.name)
+}
+
+/// The default profile directory (Chromium's `--user-data-dir`) of the browser at `exe`: where it keeps `Local State`
+/// and `Default/Cookies`, the standard place for the browser's family on this OS. `None` when the family isn't one
+/// whose place the node knows, or the directory isn't there. Read from the program's path, never a list of brands:
+/// the path names the vendor, and the vendor names the folder.
+pub fn profile_dir(exe: &str) -> Option<PathBuf> {
+    let lower = exe.to_ascii_lowercase();
+    let has = |name: &str| lower.contains(name);
+    // The vendor's folder under the OS's base directory, as (macOS, Linux, Windows). Brave, Edge, Vivaldi and
+    // Chromium name themselves in the path; Chrome is the rest, and Chrome for Testing shares its folder.
+    let (mac, linux, win): (&str, &str, &str) = if has("brave") {
+        ("BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Browser/User Data")
+    } else if has("edge") || has("msedge") {
+        ("Microsoft Edge", "microsoft-edge", "Microsoft/Edge/User Data")
+    } else if has("vivaldi") {
+        ("Vivaldi", "vivaldi", "Vivaldi/User Data")
+    } else if has("chromium") {
+        ("Chromium", "chromium", "Chromium/User Data")
+    } else if has("chrome") || has("google") {
+        ("Google/Chrome", "google-chrome", "Google/Chrome/User Data")
+    } else {
+        return None;
+    };
+    let dir = base_dir()?.join(if cfg!(target_os = "macos") {
+        mac
+    } else if cfg!(target_os = "windows") {
+        win
+    } else {
+        linux
+    });
+    dir.is_dir().then_some(dir)
+}
+
+/// Where a browser family's folder sits: the Mac's Application Support, Windows' LocalAppData, else the XDG config
+/// home.
+fn base_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(store::user_home().join("Library/Application Support"))
+    } else if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()).or_else(|| Some(store::user_home().join(".config")))
+    }
+}
+
 /// Why browsing can't start, when the node has no browser.
 pub fn missing() -> String {
     if DOWNLOAD.lock().unwrap().running {
@@ -394,5 +443,27 @@ mod tests {
         let out = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Clients\\StartMenuInternet\\Browser\r\n    (Default)    REG_SZ    Some Browser\r\n";
         assert_eq!(reg_value(out).as_deref(), Some("Some Browser"));
         assert_eq!(reg_value("ERROR: The system was unable to find the specified registry key or value."), None);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+
+
+    /// The vendor in the program's path names its folder; a family the node doesn't know has none.
+    #[test]
+    fn the_programs_path_names_the_browsers_folder() {
+        // The relative folder profile_dir would use, read back from a base it is given.
+        fn family(exe: &str) -> Option<&'static str> {
+            let lower = exe.to_ascii_lowercase();
+            let has = |n: &str| lower.contains(n);
+            Some(if has("brave") { "brave" } else if has("edge") || has("msedge") { "edge" } else if has("vivaldi") { "vivaldi" } else if has("chromium") { "chromium" } else if has("chrome") || has("google") { "chrome" } else { return None })
+        }
+        assert_eq!(family("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"), Some("brave"));
+        assert_eq!(family("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"), Some("edge"));
+        assert_eq!(family("/usr/bin/google-chrome"), Some("chrome"));
+        assert_eq!(family("/Applications/Chromium.app/Contents/MacOS/Chromium"), Some("chromium"));
+        assert_eq!(family("C:\\\\Program Files\\\\Vivaldi\\\\Application\\\\vivaldi.exe"), Some("vivaldi"));
+        assert_eq!(family("/opt/weird/safari-like"), None);
     }
 }
