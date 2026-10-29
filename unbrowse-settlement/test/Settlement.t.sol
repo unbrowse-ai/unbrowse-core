@@ -134,21 +134,42 @@ contract SettlementTest is Base {
         _authorize(payer1, agent1, 1 ether);
         vm.prank(payer2);
         vm.expectRevert(Settlement.AgentBoundToOtherWallet.selector);
-        s.authorizeAgent(agent1, 1 ether, type(uint64).max);
+        s.authorizeAgent(agent1, 1 ether, type(uint64).max, "");
+    }
+
+    /// A key binds to a wallet only with the key's own signature naming that wallet.
+    function test_agent_bindsOnlyWithItsOwnConsent() public {
+        bytes memory forPayer1 = _consent(agent1Pk, payer1);
+        bytes memory otherKey = _consent(agent2Pk, payer2);
+        vm.startPrank(payer2);
+        vm.expectRevert(Settlement.BadSignature.selector);
+        s.authorizeAgent(agent1, 0, 0, "");
+        vm.expectRevert(Settlement.BadSignature.selector);
+        s.authorizeAgent(agent1, 0, 0, forPayer1); // consent given to another wallet
+        vm.expectRevert(Settlement.BadSignature.selector);
+        s.authorizeAgent(agent1, 0, 0, otherKey); // another key's consent
+        vm.stopPrank();
+        (address wallet,,,,) = s.agents(agent1);
+        assertEq(wallet, address(0));
+
+        vm.prank(payer1);
+        s.authorizeAgent(agent1, 100 ether, type(uint64).max, forPayer1);
+        (wallet,,,,) = s.agents(agent1);
+        assertEq(wallet, payer1);
     }
 
     function test_agent_capOnlyIncreasesWhileActive() public {
         _authorize(payer1, agent1, 5 ether);
         vm.prank(payer1);
         vm.expectRevert(Settlement.CapCanOnlyIncrease.selector);
-        s.authorizeAgent(agent1, 1 ether, type(uint64).max);
+        s.authorizeAgent(agent1, 1 ether, type(uint64).max, "");
     }
 
     function test_agent_cannotCutCurrentEpoch() public {
         _authorize(payer1, agent1, 5 ether);
         vm.prank(payer1);
         vm.expectRevert(Settlement.CannotShortenCurrentEpoch.selector);
-        s.authorizeAgent(agent1, 5 ether, uint64(block.timestamp + 1));
+        s.authorizeAgent(agent1, 5 ether, uint64(block.timestamp + 1), "");
     }
 
     function test_agent_revokeHonoursCurrentEpochOnly() public {
@@ -175,10 +196,10 @@ contract SettlementTest is Base {
         _warpToEpoch(1); // epoch 0's vouchers redeem now
         vm.prank(payer1);
         vm.expectRevert(Settlement.AgentStillSettling.selector);
-        s.authorizeAgent(agent1, 100 ether, type(uint64).max);
+        s.authorizeAgent(agent1, 100 ether, type(uint64).max, "");
         _warpToEpoch(2);
         vm.prank(payer1);
-        s.authorizeAgent(agent1, 100 ether, type(uint64).max);
+        s.authorizeAgent(agent1, 100 ether, type(uint64).max, "");
         // vouchers for epoch 1, when it was revoked, do not redeem
         Settlement.Voucher memory v = _voucher(agent1, payer1, 1, 1 ether);
         (Settlement.Voucher[] memory vs, bytes[] memory sigs) = _one(v, _sign(agent1Pk, v));
@@ -402,6 +423,46 @@ contract SettlementTest is Base {
         s.claimEscrow(1, domain, siteOwner, 9 ether, _empty());
     }
 
+    /// A later epoch's cumulative leaf can't pay out an earlier epoch's accrual before that epoch
+    /// opens, so voiding it still means something, and its corrected leaf still pays.
+    function test_escrow_neverPaysAnUnopenedEpochsAccrual() public {
+        _authorize(payer1, agent1, 1_000 ether);
+        _warpToEpoch(1);
+        _postOne(0, 10 ether);
+        _postRoots0(10 ether, address(0)); // 3 to the domain, not approved
+        _warpToEpoch(2);
+        Settlement.Voucher memory v = _voucher(agent1, payer1, 1, 20 ether);
+        (Settlement.Voucher[] memory vs, bytes[] memory sigs) = _one(v, _sign(agent1Pk, v));
+        Settlement.Roots memory r1 = _simpleRoots(20 ether, contributor, domain, siteOwner, operator);
+        r1.domainRoot = s.domainLeaf(domain, siteOwner, 9 ether); // folds in epoch 0's 3
+        vm.prank(poster);
+        s.postEpoch(1, vs, sigs, r1);
+        _openClaims(1);
+
+        vm.expectRevert(Settlement.EarlierEpochUnsettled.selector);
+        s.claimEscrow(1, domain, siteOwner, 9 ether, _empty());
+
+        vm.prank(council);
+        s.voidEpoch(0);
+        bytes32 domain2 = keccak256("news.example");
+        address owner2 = makeAddr("owner2");
+        Settlement.Roots memory fixed_ = _simpleRoots(10 ether, contributor, domain2, owner2, operator);
+        vm.prank(poster);
+        s.repostRoots(0, fixed_);
+        _openClaims(0);
+
+        s.claimEscrow(0, domain2, owner2, 3 ether, _empty());
+        assertEq(unb.balanceOf(owner2), 3 ether);
+        assertEq(s.escrowSettledBefore(), 1);
+        // Epoch 1's leaf still says 9, but only 6 settled accrual is left to back it.
+        vm.expectRevert(Settlement.ExceedsEpochTotal.selector);
+        s.claimEscrow(1, domain, siteOwner, 9 ether, _empty());
+        assertEq(s.escrowSettledBefore(), 1, "a reverted claim moves nothing");
+        vm.prank(council);
+        vm.expectRevert(Settlement.ClaimsAlreadyOpen.selector);
+        s.voidEpoch(0);
+    }
+
     // ─────────────────────────────────────────── clawbacks and disputes
 
     function _clawbackEpoch1(Settlement.ClawbackLeaf memory leaf) internal {
@@ -538,10 +599,74 @@ contract SettlementTest is Base {
         vm.prank(challenger);
         s.challengeSkill("buy-shoes", 1 ether);
         vm.prank(arbiter);
-        s.resolveSkillChallenge("buy-shoes", true);
+        s.resolveSkillChallenge("buy-shoes", challenger, true);
         assertEq(unb.balanceOf(challenger), 6 ether);
         (,,,,, bool delisted) = s.skills("buy-shoes");
         assertTrue(delisted);
+    }
+
+    /// An author's own wallet challenging first neither shuts out other challengers nor decides
+    /// who takes the forfeited bond: the arbiter upholds the challenge it rules on.
+    function test_skill_aChallengeNeverHoldsTheOnlySlot() public {
+        _setSkillBond(5 ether);
+        vm.prank(poster);
+        s.setStateChanging(_routes(writeRoute), true);
+        _fund(payer1, 5 ether);
+        vm.prank(payer1);
+        s.publishSkill("buy-shoes", _routes(writeRoute), keccak256("desc"), 5 ether);
+
+        address sock = makeAddr("sock");
+        _fund(sock, 1);
+        vm.prank(sock);
+        s.challengeSkill("buy-shoes", 1);
+        vm.prank(sock);
+        vm.expectRevert(Settlement.ChallengeOpen.selector);
+        s.challengeSkill("buy-shoes", 1);
+
+        address challenger = makeAddr("challenger");
+        _fund(challenger, 1 ether);
+        vm.prank(challenger);
+        s.challengeSkill("buy-shoes", 1 ether);
+        assertEq(s.openSkillChallenges("buy-shoes"), 2);
+
+        vm.startPrank(arbiter);
+        s.resolveSkillChallenge("buy-shoes", challenger, true);
+        assertEq(unb.balanceOf(challenger), 6 ether, "the upheld challenger takes the forfeit");
+        s.resolveSkillChallenge("buy-shoes", sock, true);
+        vm.stopPrank();
+        assertEq(unb.balanceOf(sock), 1, "a later ruling finds nothing left to forfeit");
+        assertEq(s.openSkillChallenges("buy-shoes"), 0);
+    }
+
+    /// The bond stays locked while any challenge is open, however many there are.
+    function test_skill_bondLockedWhileAnyChallengeOpen() public {
+        _setSkillBond(5 ether);
+        vm.prank(poster);
+        s.setStateChanging(_routes(writeRoute), true);
+        _fund(payer1, 5 ether);
+        vm.startPrank(payer1);
+        s.publishSkill("buy-shoes", _routes(writeRoute), keccak256("desc"), 5 ether);
+        s.retireSkill("buy-shoes");
+        vm.stopPrank();
+        address a = makeAddr("a");
+        address b = makeAddr("b");
+        _fund(a, 1);
+        _fund(b, 1);
+        vm.prank(a);
+        s.challengeSkill("buy-shoes", 1);
+        vm.prank(b);
+        s.challengeSkill("buy-shoes", 1);
+        vm.warp(block.timestamp + WINDOW);
+        vm.prank(arbiter);
+        s.resolveSkillChallenge("buy-shoes", a, false);
+        vm.prank(payer1);
+        vm.expectRevert(Settlement.ChallengeOpen.selector);
+        s.withdrawSkillBond("buy-shoes");
+        vm.prank(arbiter);
+        s.resolveSkillChallenge("buy-shoes", b, false);
+        vm.prank(payer1);
+        s.withdrawSkillBond("buy-shoes");
+        assertEq(unb.balanceOf(payer1), 5 ether + 2);
     }
 
     function test_skill_challengeFails_bondToAuthor() public {
@@ -552,7 +677,7 @@ contract SettlementTest is Base {
         vm.prank(challenger);
         s.challengeSkill("search-shoes", 1 ether);
         vm.prank(arbiter);
-        s.resolveSkillChallenge("search-shoes", false);
+        s.resolveSkillChallenge("search-shoes", challenger, false);
         assertEq(unb.balanceOf(payer1), 1 ether);
     }
 
