@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {UNB} from "../../src/lean/UNB.sol";
+import {USDC} from "../../src/lean/USDC.sol";
 import {Merkle} from "../utils/Merkle.sol";
 
 contract LeanSettlementTest is Test {
@@ -13,6 +14,7 @@ contract LeanSettlementTest is Test {
     uint64 constant UNBOND = 2;
 
     UNB unb;
+    USDC usdc;
     LeanSettlement s;
 
     address payer = makeAddr("payer");
@@ -41,7 +43,8 @@ contract LeanSettlementTest is Test {
     function setUp() public {
         vm.warp(1_790_000_000);
         unb = new UNB();
-        s = new LeanSettlement(unb, EPOCH, P_LIST, P_HOLD, UNBOND, platform);
+        usdc = new USDC();
+        s = new LeanSettlement(usdc, unb, EPOCH, P_LIST, P_HOLD, UNBOND, platform);
         agent = vm.addr(agentPk);
         other = vm.addr(otherPk);
         e0 = s.epoch();
@@ -67,8 +70,14 @@ contract LeanSettlementTest is Test {
         unb.approve(address(s), type(uint256).max);
     }
 
+    function _fundUsdc(address who, uint256 amount) internal {
+        usdc.faucet(who, amount);
+        vm.prank(who);
+        usdc.approve(address(s), type(uint256).max);
+    }
+
     function _deposit(address who, uint256 amount) internal {
-        _fund(who, amount);
+        _fundUsdc(who, amount);
         vm.prank(who);
         s.deposit(amount);
     }
@@ -208,7 +217,7 @@ contract LeanSettlementTest is Test {
         _warpEpochs(1);
         vm.prank(payer);
         s.withdraw();
-        assertEq(unb.balanceOf(payer), 400 ether);
+        assertEq(usdc.balanceOf(payer), 400 ether);
         (bal, pending, at) = s.account(payer);
         assertEq(bal, 600 ether);
         assertEq(pending, 0);
@@ -254,7 +263,7 @@ contract LeanSettlementTest is Test {
         _warpEpochs(2);
         vm.prank(payer);
         s.withdraw();
-        assertEq(unb.balanceOf(payer), 990 ether);
+        assertEq(usdc.balanceOf(payer), 990 ether);
     }
 
     // ─────────────────────────────────────────── agents
@@ -433,13 +442,13 @@ contract LeanSettlementTest is Test {
         emit LeanSettlement.Claimed(payer, agent, ENTRY_A, 10 ether, 0);
         _claim(x, 0);
 
-        assertEq(unb.balanceOf(contributor), 5.5 ether); // 55%
+        assertEq(usdc.balanceOf(contributor), 5.5 ether); // 55%
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), 3 ether); // 30%
-        assertEq(unb.balanceOf(platform), 0.5 ether); // 5%
-        assertEq(unb.balanceOf(holder1), 0.25 ether); // 5% split between two holders
-        assertEq(unb.balanceOf(holder2), 0.25 ether);
-        assertEq(unb.balanceOf(BURN), 0.5 ether); // 5% burned
-        assertEq(unb.balanceOf(relayer), 0);
+        assertEq(usdc.balanceOf(platform), 0.5 ether); // 5%
+        assertEq(usdc.balanceOf(holder1), 0.25 ether); // 5% split between two holders
+        assertEq(usdc.balanceOf(holder2), 0.25 ether);
+        assertEq(usdc.balanceOf(BURN), 0.5 ether); // 5% burned
+        assertEq(usdc.balanceOf(relayer), 0);
         (uint256 bal,,) = s.account(payer);
         assertEq(bal, 990 ether);
         assertEq(s.claimedOf(payer, agent, e0), 10 ether);
@@ -448,11 +457,11 @@ contract LeanSettlementTest is Test {
     function test_claim_noHolders_theirShareBurns() public {
         Signed memory x = _signed();
         _claim(x, 2);
-        assertEq(unb.balanceOf(contributor2), 7 ether * 55 / 100); // 55%, never the holders' share
+        assertEq(usdc.balanceOf(contributor2), 7 ether * 55 / 100); // 55%, never the holders' share
         assertEq(s.escrow(keccak256(bytes(DOMAIN_B))), 7 ether * 30 / 100); // 30%
-        assertEq(unb.balanceOf(platform), 7 ether * 5 / 100); // 5%
+        assertEq(usdc.balanceOf(platform), 7 ether * 5 / 100); // 5%
         // No holder served, so the holders' 5% joins the 5% burn: 10% burned.
-        assertEq(unb.balanceOf(BURN), 7 ether * 10 / 100);
+        assertEq(usdc.balanceOf(BURN), 7 ether * 10 / 100);
     }
 
     function test_claim_onlyPledgedHoldersShare() public {
@@ -461,9 +470,9 @@ contract LeanSettlementTest is Test {
         s.releaseHold(ENTRY_A);
         Signed memory x = _signed();
         _claim(x, 0);
-        assertEq(unb.balanceOf(holder1), 0.5 ether);
-        assertEq(unb.balanceOf(holder2), 0);
-        assertEq(unb.balanceOf(contributor), 5.5 ether);
+        assertEq(usdc.balanceOf(holder1), 0.5 ether);
+        assertEq(usdc.balanceOf(holder2), 0);
+        assertEq(usdc.balanceOf(contributor), 5.5 ether);
     }
 
     function test_claim_listedNonHoldersAndDuplicatesIgnored() public {
@@ -477,9 +486,9 @@ contract LeanSettlementTest is Test {
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(e0, 10 ether, Merkle.root(leaves));
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
-        assertEq(unb.balanceOf(holder1), 0.25 ether);
-        assertEq(unb.balanceOf(holder2), 0.25 ether);
-        assertEq(unb.balanceOf(holder3), 0);
+        assertEq(usdc.balanceOf(holder1), 0.25 ether);
+        assertEq(usdc.balanceOf(holder2), 0.25 ether);
+        assertEq(usdc.balanceOf(holder3), 0);
     }
 
     function test_claim_roundingDustToBurn() public {
@@ -495,12 +504,12 @@ contract LeanSettlementTest is Test {
         LeanSettlement.Voucher memory v = _voucher(e0, amount, Merkle.root(leaves));
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), 300);
-        assertEq(unb.balanceOf(platform), 50);
-        assertEq(unb.balanceOf(holder1), 16);
-        assertEq(unb.balanceOf(holder2), 16);
-        assertEq(unb.balanceOf(holder3), 16);
-        assertEq(unb.balanceOf(contributor), 550); // exactly 55%, never the dust
-        assertEq(unb.balanceOf(BURN), 53); // 5% plus the holders' and rounding remainder
+        assertEq(usdc.balanceOf(platform), 50);
+        assertEq(usdc.balanceOf(holder1), 16);
+        assertEq(usdc.balanceOf(holder2), 16);
+        assertEq(usdc.balanceOf(holder3), 16);
+        assertEq(usdc.balanceOf(contributor), 550); // exactly 55%, never the dust
+        assertEq(usdc.balanceOf(BURN), 53); // 5% plus the holders' and rounding remainder
         // Conservation: everything taken from the deposit is accounted for.
         (uint256 bal,,) = s.account(payer);
         assertEq(1_000 ether - bal, amount);
@@ -599,7 +608,7 @@ contract LeanSettlementTest is Test {
         _expectClaimRevert(x, 2, LeanSettlement.OutsideClaimWindow.selector);
         vm.prank(payer);
         s.withdraw();
-        assertEq(unb.balanceOf(payer), 990 ether);
+        assertEq(usdc.balanceOf(payer), 990 ether);
     }
 
     /// The same holds at the last second of the request epoch.
@@ -628,7 +637,7 @@ contract LeanSettlementTest is Test {
         vm.prank(contributor);
         s.delistEntry(ENTRY_A);
         _claim(x, 0);
-        assertEq(unb.balanceOf(contributor), 5.5 ether);
+        assertEq(usdc.balanceOf(contributor), 5.5 ether);
     }
 
     function test_claim_window() public {
@@ -665,9 +674,9 @@ contract LeanSettlementTest is Test {
         vm.prank(relayer);
         s.claimBatch(vs, sigs, ls, proofs);
 
-        assertEq(unb.balanceOf(contributor), 5.5 ether);
-        assertEq(unb.balanceOf(contributor2), 3.85 ether);
-        assertEq(unb.balanceOf(holder1), 0.25 ether);
+        assertEq(usdc.balanceOf(contributor), 5.5 ether);
+        assertEq(usdc.balanceOf(contributor2), 3.85 ether);
+        assertEq(usdc.balanceOf(holder1), 0.25 ether);
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), 3 ether);
         assertEq(s.escrow(keccak256(bytes(DOMAIN_B))), 2.1 ether);
         assertEq(s.claimedOf(payer, agent, e0), 17 ether);
@@ -689,7 +698,7 @@ contract LeanSettlementTest is Test {
         }
         vm.expectRevert(LeanSettlement.LineFailed.selector);
         s.claimBatch(vs, sigs, ls, proofs);
-        assertEq(unb.balanceOf(contributor), 0);
+        assertEq(usdc.balanceOf(contributor), 0);
     }
 
     function test_claimBatch_differentVouchersEachChecked() public {
@@ -738,7 +747,7 @@ contract LeanSettlementTest is Test {
 
         vm.prank(relayer);
         s.claimEscrow(DOMAIN);
-        assertEq(unb.balanceOf(siteOwner), 3 ether);
+        assertEq(usdc.balanceOf(siteOwner), 3 ether);
         assertEq(s.escrow(h), 0);
 
         vm.expectRevert(LeanSettlement.ZeroAmount.selector);
@@ -956,7 +965,7 @@ contract LeanSettlementTest is Test {
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = _voucher(s.epoch(), 10 ether, Merkle.root(leaves));
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
-        assertEq(unb.balanceOf(contributor2), 5.5 ether);
+        assertEq(usdc.balanceOf(contributor2), 5.5 ether);
     }
 
     function test_constructorViews() public view {

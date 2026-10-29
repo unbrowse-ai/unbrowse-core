@@ -103,6 +103,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── state
 
+    /// @notice The fee currency: USDC (spec §41). Deposits, claims and the split settle in it.
+    IERC20 public immutable usdc;
+    /// @notice The bond currency: UNB (spec §41). A wallet locks UNB to list or hold routes.
     IERC20 public immutable unb;
     uint64 public immutable epochLength;
     uint256 public immutable pList;
@@ -189,11 +192,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error InsufficientDeposit();
     error LengthMismatch();
 
-    constructor(IERC20 unb_, uint64 epochLength_, uint256 pList_, uint256 pHold_, uint64 unbondEpochs_, address platform_)
+    constructor(IERC20 usdc_, IERC20 unb_, uint64 epochLength_, uint256 pList_, uint256 pHold_, uint64 unbondEpochs_, address platform_)
         EIP712("Unbrowse Settlement", "1")
     {
-        if (address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
+        if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
+        usdc = usdc_;
         unb = unb_;
         epochLength = epochLength_;
         pList = pList_;
@@ -213,7 +217,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     function deposit(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
         _accounts[msg.sender].balance += amount;
-        unb.safeTransferFrom(msg.sender, address(this), amount);
+        usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit Deposited(msg.sender, amount);
     }
 
@@ -239,7 +243,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         a.balance -= amount;
         a.pending = 0;
         a.availableAt = 0;
-        unb.safeTransfer(msg.sender, amount);
+        usdc.safeTransfer(msg.sender, amount);
         emit Withdrawn(msg.sender, amount);
     }
 
@@ -463,7 +467,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 amount = escrow[h];
         if (amount == 0) revert ZeroAmount();
         escrow[h] = 0;
-        unb.safeTransfer(owner, amount);
+        usdc.safeTransfer(owner, amount);
         emit EscrowClaimed(h, owner, amount);
     }
 
@@ -564,14 +568,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 site = amount * SITE_PCT / 100;
         escrow[e.domainHash] += site;
         uint256 platformCut = amount * PLATFORM_PCT / 100;
-        if (platformCut != 0) unb.safeTransfer(platform, platformCut);
+        if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
         uint256 paidHolders = _payHolders(line.entryId, line.holders, amount * HOLDERS_PCT / 100);
         uint256 toContributor = amount * CONTRIB_PCT / 100;
-        if (toContributor != 0) unb.safeTransfer(contributor, toContributor);
+        if (toContributor != 0) usdc.safeTransfer(contributor, toContributor);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves).
         uint256 burned = amount - site - platformCut - paidHolders - toContributor;
-        if (burned != 0) unb.safeTransfer(BURN, burned);
+        if (burned != 0) usdc.safeTransfer(BURN, burned);
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
     }
@@ -599,7 +603,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 each = pool / m;
         if (each == 0) return 0;
         for (uint256 j; j < m; ++j) {
-            unb.safeTransfer(q[j], each);
+            usdc.safeTransfer(q[j], each);
         }
         return each * m;
     }

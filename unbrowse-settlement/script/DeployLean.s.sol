@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script, console} from "forge-std/Script.sol";
 import {UNB} from "../src/lean/UNB.sol";
+import {USDC} from "../src/lean/USDC.sol";
 import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
 
 /// @notice Deploys the test UNB and the lean Settlement (spec §27) to a devnet, such as the
@@ -16,11 +17,13 @@ contract DeployLean is Script {
     uint256 constant P_HOLD = 100e18;
     uint64 constant UNBOND_EPOCHS = 2;
 
-    function run() external returns (UNB unb, LeanSettlement settlement) {
+    function run() external returns (USDC usdc, UNB unb, LeanSettlement settlement) {
         vm.startBroadcast();
+        usdc = new USDC();
         unb = new UNB();
-        settlement = new LeanSettlement(unb, EPOCH_LENGTH, P_LIST, P_HOLD, UNBOND_EPOCHS, msg.sender);
+        settlement = new LeanSettlement(usdc, unb, EPOCH_LENGTH, P_LIST, P_HOLD, UNBOND_EPOCHS, msg.sender);
         vm.stopBroadcast();
+        console.log("USDC:", address(usdc));
         console.log("UNB:", address(unb));
         console.log("LeanSettlement:", address(settlement));
     }
