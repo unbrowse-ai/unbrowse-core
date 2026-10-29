@@ -50,6 +50,60 @@ unbrowse-node passkey list              # website passkeys (on by default; `pass
 unb connect                             # register agent 0 with Claude Code
 ```
 
+Installed from npm or PyPI, the same commands are `unbrowse vault …`, `unbrowse session …`, `unbrowse passkey …` and
+`unbrowse agent …`.
+
+## Imports, from the window or a shell
+
+Everything the window's Vault imports, a shell imports too, with no window open and no node running: on a server,
+over SSH, or from a script. Each import prints counts and references (`vault:<site>:<account>`, a passkey's short
+name), never a password, a cookie value or a key. Delete the export once it's in: it holds every secret in plain text.
+
+```bash
+unbrowse-node vault import export.csv                       # passwords: a browser's or password manager's CSV
+unbrowse-node vault import bitwarden.json                   # passwords and passkeys from a JSON export
+cat export.csv | unbrowse-node vault import -               # or from stdin
+unbrowse-node session import github.com                     # cookies: your browser's session for one host
+unbrowse-node session import github.com --from cookies.txt  # cookies: from a file you exported
+unbrowse-node session list                                  # the sessions the node holds, by host and cookie count
+unbrowse-node session forget github.com                     # drop a host's session
+unbrowse-node passkey import bitwarden.json                 # passkeys alone (unless passkeys are off)
+```
+
+- **Passwords.** A CSV from Chrome, Edge, Brave, Firefox, Safari, Apple Passwords, 1Password, Bitwarden, LastPass,
+  Dashlane, Proton Pass, KeePassXC and the like: the columns are found by what their names say, and a TOTP column
+  comes along as the login's one-time code key. A JSON export from Bitwarden (unencrypted) or in the FIDO Credential
+  Exchange Format reads too. A login the vault already has keeps the vault's password. Where a password goes: the
+  system's keystore when the root key is there (the Keychain, Credential Manager, the Secret Service); on a node that
+  keeps its root key in a file (a Linux machine with no desktop session, or a dev build) it is sealed under that key in
+  `~/.unbrowse/vault.sealed.json` (XChaCha20-Poly1305, bound to its login), so a headless node imports and signs in
+  too. On a Mac over SSH the login Keychain is locked: `security unlock-keychain` first.
+- **Cookies.** One host at a time, on your word. Without `--from`, the node reads the browser chosen in Settings: it
+  copies that browser's cookie store into a throwaway profile, opens it headless and asks it for its cookies, so the
+  browser decrypts them and the node never reads the store itself. With `--from`, it reads a file: a cookie
+  extension's JSON export, a Netscape `cookies.txt`, a Playwright or Puppeteer storage state, or a bare `Cookie:`
+  header. Either way only the cookies a browser would send to that host are kept (its own and its parent domain's);
+  another site's in the same store or file are dropped before anything is written. They become the host's session for
+  calls (`~/.unbrowse/jars/<host>.json`) and go into the node's browser profile for the host
+  (`~/.unbrowse/profiles/<host>`, and any profile it keeps for another host on the same site), so the first call and
+  the first browsed page are both signed in. A session cookie is kept in the profile for 30 days, since the node's
+  browser closes between uses. Name the host the site's pages are on (`www.` included, if the site uses it). A
+  browser that locks its cookies to itself (Chrome's app-bound encryption on Windows) can't be read in place: export
+  its cookies to a file and use `--from`.
+- **Passkeys.** Only where a passkey can leave its authenticator. Bitwarden's unencrypted JSON export, a FIDO
+  Credential Exchange (CXF) file and KeePassXC's `.passkey` export carry the passkey's private key, and the node
+  imports those: sealed in the vault like one you enrolled (`manual` in `passkey list`), used the same way, its counter
+carried on. Not while passkeys are off, and never for a site you said `passkey never` to. The browser's
+  authenticator signs with ECDSA P-256, which is what these managers make; a key on another curve is counted and left
+  out. iCloud Keychain (Apple Passwords), Google Password Manager, Windows Hello and security keys never let a passkey
+  out to a file: Apple and Google hand them only to another credential manager app on the same device (the Credential
+  Exchange Protocol), which the node isn't. For those sites, enrol a new passkey for the node (`passkey enrol`, below).
+  A passkey imported from a manager still works in that manager: the site sees one credential used from two places.
+
+Nothing is imported from another node or a cloud vault: logins, sessions and passkeys are this node's alone and never
+cross the peer network. The recovery phrase brings derived passwords back on a new machine (they are made from the
+root key); stored passwords, sessions and passkeys move as exports, by the owner.
+
 ## The agent API
 
 On 127.0.0.1 only. Every request carries the agent's token from its setup.
@@ -92,7 +146,8 @@ The reply says `owner: done | declined | no_answer`, and the page's address.
 
 - **Passwords and one-time codes.** Agents name a login as `vault:<site>:<account>` and its two-step code as
   `vault:code:<site>:<account>`; the node types the password or makes the code itself, only into a field whose page
-  and frame are on that login's site. Walk records and routes keep the reference. See
+  and frame are on that login's site. Walk records and routes keep the reference. A stored password is in the
+  system's keystore, or sealed in `vault.sealed.json` on a node whose root key is in a file. See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
   `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's
@@ -136,18 +191,23 @@ allow <site>` undoes it. Neither deletes what a site already registered: see *De
   passkey loaded, so `navigator.credentials.get` completes with no one there. Chrome checks the passkey's site
   against the page before it signs. The new signature counter goes back into the vault, and every sign-in is a line in
   the activity log ("Signed in with a stored passkey", the site and when, nothing more).
+- *Import.* A passkey a password manager exported (Bitwarden JSON, CXF, KeePassXC `.passkey`) goes in with
+  `passkey import <file>` or `vault import <file>`, and is used the same way as an enrolled one. Platform passkeys
+  (iCloud Keychain, Google Password Manager, Windows Hello, security keys) can't be exported: enrol one instead. See
+  [Imports](#imports-from-the-window-or-a-shell).
 - *Storage.* `~/.unbrowse/passkeys.json` lists each passkey by site, account and a short name (from its credential
   id's hash). The credential is sealed with XChaCha20-Poly1305 under a key derived from the root key in the Keychain
   (`crates/core/src/sealed.rs`), bound to its entry. Nothing in it is announced, served or synced: it is this node's
   alone, like its logins.
 
-**Commands.** Enrolling and using need the node running; the rest reads the vault.
+**Commands.** Enrolling and using need the node running; the rest (importing too) reads and writes the vault.
 
 ```bash
 unbrowse-node passkey off                                  # or UNBROWSE_PASSKEYS=0; `passkey on` (=1) turns it back on
 unbrowse-node passkey never google.com                     # never on this site; `passkey allow google.com` undoes it
 unbrowse-node passkey enrol google.com [--wait 600]        # the node's browser for the site, signed in
 unbrowse-node passkey list                                 # id, site, account, auto|manual, last used: never the credential
+unbrowse-node passkey import bitwarden.json                # a password manager's export of passkeys
 unbrowse-node passkey remove <id>                          # then delete it on the site's account page too
 unbrowse-node passkey enrol google.com --cdp http://127.0.0.1:9333   # a browser the node doesn't run
 unbrowse-node passkey use google.com --cdp http://127.0.0.1:9333     # load it there, while that browser runs

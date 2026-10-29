@@ -82,6 +82,8 @@ agent's `do`/`browse`/`search`/`connect` to `unb`.
 ```bash
 unbrowse agent new my-agent        # an agent key; prints its setup once
 unbrowse vault import export.csv   # a browser's or password manager's login export
+unbrowse session import github.com # a site's signed-in session (add --from cookies.txt for an exported file)
+unbrowse passkey import keys.json  # passkeys a password manager exported
 ```
 
 From this source build there is no `unbrowse` wrapper (it ships in the `unbrowse` npm package): run the binaries the build
@@ -175,7 +177,9 @@ prompt after sign-in, or one it makes on its own), the node accepts it and keeps
 that never offers one gets none: the node doesn't go into a site's settings to make one. The passkey is sealed in the
 vault under a key derived from the root key, and it never goes to the network, a peer or a log. The node says so the
 first time it starts, and `unbrowse-node passkey list` shows every passkey it holds and whether it was enrolled
-automatically (`auto`) or by you (`manual`).
+automatically (`auto`) or by you (`manual`). A passkey a password manager exported (Bitwarden, CXF, KeePassXC) can
+be imported too (`unbrowse passkey import <file>`); iCloud Keychain, Google Password Manager, Windows Hello and security
+keys don't let one out.
 
 **The risk, plainly: any site the node signs in to may get a passkey registered on your account, and whoever
 controls your node can then sign in as you there.** That includes any agent holding one of its keys, since agents
