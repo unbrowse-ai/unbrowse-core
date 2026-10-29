@@ -13000,6 +13000,31 @@ fn ensure_auth_login_origin_matches(
     ))
 }
 
+/// The URL a login navigates to or checks the page against. A credential is
+/// bound to the origin it was stored (or resolved) for: a caller's `url` may
+/// pick another page on that origin, never another origin or scheme. With no
+/// stored origin (a provider that returned none) the caller's URL is the one
+/// the provider resolved the credential for, so it stands.
+fn bind_auth_login_url(stored: Option<&str>, requested: Option<&str>) -> Result<String, String> {
+    let stored = stored.filter(|url| !url.is_empty());
+    match (stored, requested) {
+        (Some(stored), Some(requested)) => {
+            let stored_origin = auth_login_origin(stored, "credential")?;
+            let requested_origin = auth_login_origin(requested, "login")?;
+            if stored_origin != requested_origin {
+                return Err(format!(
+                    "Login URL origin {} does not match credential origin {}",
+                    requested_origin.0, stored_origin.0
+                ));
+            }
+            Ok(requested.to_string())
+        }
+        (Some(stored), None) => Ok(stored.to_string()),
+        (None, Some(requested)) => Ok(requested.to_string()),
+        (None, None) => Ok(String::new()),
+    }
+}
+
 async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let name = cmd
         .get("name")
@@ -13009,7 +13034,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .get("noNavigate")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let bound_page = if no_navigate {
+    let mut bound_page = if no_navigate {
         Some(bind_auth_login_active_page(state).await?)
     } else {
         None
@@ -13051,10 +13076,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .await?;
         auth::AuthProfile {
             name: name.to_string(),
-            url: url_override
-                .map(String::from)
-                .or(resolved.url)
-                .unwrap_or_default(),
+            url: bind_auth_login_url(resolved.url.as_deref(), url_override)?,
             username: resolved.username,
             password: resolved.password,
             username_selector: resolved.username_selector,
@@ -13065,9 +13087,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         }
     } else {
         let mut profile = auth::credentials_get_full(name)?;
-        if let Some(url) = url_override {
-            profile.url = url.to_string();
-        }
+        profile.url = bind_auth_login_url(Some(&profile.url), url_override)?;
         profile
     };
     if cred.url.is_empty() {
@@ -13102,7 +13122,22 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         Some(origin)
     } else {
         mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL).await?;
-        None
+        if url_override.is_some() {
+            // A caller-chosen page on the credential's origin may redirect
+            // elsewhere; the secret is typed only where it was stored for.
+            // A stored URL is the owner's own choice and keeps upstream's
+            // redirect-following behaviour.
+            let origin = auth_login_origin(&url, "credential")?;
+            let page = AuthLoginBoundPage {
+                target_id: mgr.active_target_id()?.to_string(),
+                session_id: mgr.active_session_id()?.to_string(),
+            };
+            validate_auth_login_active_page(mgr, &page, &origin).await?;
+            bound_page = Some(page);
+            Some(origin)
+        } else {
+            None
+        }
     };
 
     let session_id = mgr.active_session_id()?.to_string();
@@ -18577,6 +18612,43 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             assert!(error.contains("absolute HTTP(S) URL with a host"));
             assert!(!error.contains(value));
         }
+    }
+
+    #[test]
+    fn a_login_url_never_moves_a_credential_off_its_stored_origin() {
+        // Another page on the stored origin is fine.
+        assert_eq!(
+            bind_auth_login_url(
+                Some("https://example.com/login"),
+                Some("https://example.com/account/signin?next=/")
+            )
+            .unwrap(),
+            "https://example.com/account/signin?next=/"
+        );
+        // Another host, scheme or port is refused.
+        for requested in [
+            "https://other.test/login",
+            "http://example.com/login",
+            "https://example.com:8443/login",
+            "https://login.example.com/",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                bind_auth_login_url(Some("https://example.com/login"), Some(requested)).is_err(),
+                "{requested} must not take the credential"
+            );
+        }
+        // No override keeps the stored URL; a provider with no URL of its own
+        // keeps the one it resolved the credential for.
+        assert_eq!(
+            bind_auth_login_url(Some("https://example.com/login"), None).unwrap(),
+            "https://example.com/login"
+        );
+        assert_eq!(
+            bind_auth_login_url(None, Some("https://example.com/login")).unwrap(),
+            "https://example.com/login"
+        );
+        assert_eq!(bind_auth_login_url(None, None).unwrap(), "");
     }
 
     #[test]
