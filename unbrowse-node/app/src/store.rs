@@ -419,10 +419,18 @@ pub struct Settings {
     /// Sites the node never enrols a passkey on, nor signs in to with one (`passkey never <site>`).
     #[serde(default)]
     pub passkeys_never: Vec<String>,
+    /// The chain the node runs on: `devnet`, its own Anvil, or a live Arc network by name (`chain::names`). Read when
+    /// the node starts; `UNBROWSE_CHAIN` overrides it (`unbrowse-node chain`).
+    #[serde(default = "devnet")]
+    pub chain: String,
 }
 
 fn on() -> bool {
     true
+}
+
+fn devnet() -> String {
+    crate::chain::DEVNET.into()
 }
 
 impl Default for Settings {
@@ -443,6 +451,7 @@ impl Default for Settings {
             auto_update: true,
             passkeys: true,
             passkeys_never: Vec::new(),
+            chain: devnet(),
         }
     }
 }
@@ -658,6 +667,7 @@ mod settings_tests {
         assert!(s.paused && s.hold_routes && !s.map_while_browsing);
         assert_eq!(s.api_port, 7790);
         assert!(!s.private_network);
+        assert_eq!(s.chain, "devnet", "a node from before the setting stays on its devnet");
     }
 
     /// Joining the peer network is opt-out: a node is on it unless its owner turned it off, an older settings file

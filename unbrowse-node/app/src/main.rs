@@ -444,12 +444,23 @@ struct ChainStatus {
     up: bool,
     error: Option<String>,
     rpc: String,
+    /// `devnet`, or the live network the node runs on.
+    network: String,
     deployment: Option<chain::Deployment>,
 }
 
 fn chain_status(node: St) -> ChainStatus {
     let d = node.chain.deployment.lock().unwrap().clone();
-    ChainStatus { up: d.is_some(), error: node.chain_error.lock().unwrap().clone(), rpc: "Local devnet (Anvil)".into(), deployment: d }
+    let mut error = node.chain_error.lock().unwrap().clone();
+    let (network, rpc) = match node.chain.network() {
+        Some(net) => {
+            // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
+            error = error.or_else(|| node.chain.deployed().err());
+            (net.name.to_string(), chain::url().to_string())
+        }
+        None => (chain::DEVNET.to_string(), "Local devnet (Anvil)".into()),
+    };
+    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d }
 }
 
 async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
@@ -774,6 +785,80 @@ fn network_cli(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `unbrowse-node chain …`: which chain the node runs on, from a shell.
+///
+///   unbrowse-node chain                 the chain, its RPC, and whether its Settlement is deployed
+///   unbrowse-node chain <name>          devnet (the node's own Anvil), arc-testnet or arc-mainnet, from the next start
+///   unbrowse-node chain deploy          deploys UNB and Settlement to the live chain, signed by the owner's key, and
+///                                       writes ~/.unbrowse/networks/<name>.json
+fn chain_cli(args: &[String]) -> i32 {
+    let done = match args.first().map(String::as_str) {
+        None => chain_show(),
+        Some("deploy") if args.len() == 1 => chain_deploy(),
+        Some(name) if args.len() == 1 && chain::names().contains(&name) => {
+            let mut s = store::load_settings();
+            s.chain = name.into();
+            store::save_settings(&s).map(|_| {
+                println!("{name}: the node runs on it from its next start (`unbrowse restart` now)");
+                if let Some(env) = std::env::var("UNBROWSE_CHAIN").ok().filter(|e| !e.trim().is_empty() && e != name) {
+                    println!("UNBROWSE_CHAIN={env} is set in this shell, and a node started from it runs on {env} instead");
+                }
+            })
+        }
+        _ => {
+            eprintln!("usage: unbrowse-node chain [{} | deploy]", chain::names().join(" | "));
+            return 2;
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// What `chain` says with no argument. It reads the setting and the network's file, never the chain.
+fn chain_show() -> Result<(), String> {
+    let why = match std::env::var("UNBROWSE_CHAIN").ok().filter(|e| !e.trim().is_empty()) {
+        Some(_) => "UNBROWSE_CHAIN",
+        None => "the setting",
+    };
+    match chain::chosen()? {
+        chain::Mode::Devnet => println!("devnet ({why}): the node's own Anvil on 127.0.0.1, with test UNB from its faucet"),
+        chain::Mode::Live(l) => {
+            println!("{} ({why}), chain {}, RPC {}", l.net.name, l.net.chain_id, l.rpc);
+            let home = chain::home_network_file(l.net);
+            let from = if home.exists() { home.display().to_string() } else { format!("the built-in networks/{}.json", l.net.name) };
+            match chain::network_file(l.net)?.deployment {
+                Some(d) => println!("Settlement {:#x}, UNB {:#x}, from block {} ({from})", d.settlement, d.unb, d.block),
+                None => println!("Settlement isn't deployed on {} yet ({from}); the owner deploys it with `unbrowse-node chain deploy`", l.net.name),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `chain deploy`: the shared contracts on the live chain, signed by the owner's key, then what to copy into the
+/// repository so every node on the network uses them.
+fn chain_deploy() -> Result<(), String> {
+    let chain::Mode::Live(l) = chain::chosen()? else {
+        return Err("`chain deploy` is for a live chain (`unbrowse-node chain arc-testnet` first); the devnet deploys its own contracts when it starts".into());
+    };
+    let keys = root_store()?;
+    let owner = open_identity(keys.as_ref())?.address;
+    println!("deploying UNB and Settlement on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref()))?;
+    let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
+    println!("deployed on {}: Settlement {:#x}, UNB {:#x}, in block {}", l.net.name, d.settlement, d.unb, d.block);
+    println!("wrote {}: this node uses it from its next start", path.display());
+    println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
+    println!("{}", serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?);
+    Ok(())
 }
 
 /// `unbrowse-node vault …`: the owner's logins from a shell, with no window: the same ones the window's Vault shows. Nothing here needs the node running. Revealing a password stays in the window: a shell's scrollback
@@ -1198,6 +1283,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("chain") {
+        std::process::exit(chain_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("passkey") {
         std::process::exit(passkey_cli(&args[2..]));
     }
@@ -1261,7 +1349,11 @@ fn main() {
         let n = node.clone();
         tokio::spawn(async move {
             match n.chain.start().await {
-                Ok(_) => {
+                Ok(d) => {
+                    if let Some(net) = n.chain.network() {
+                        let settlement = d.map(|d| format!("Settlement {:#x}", d.settlement)).or_else(|| n.chain.deployed().err()).unwrap_or_default();
+                        eprintln!("chain: {} at {}; {settlement}", net.name, chain::url());
+                    }
                     n.events.emit("chain", ());
                     // Wait for identity, then advertise this node so others on the network can reach it: on unless
                     // the owner opted out, and joined as soon as they turn it back on.
@@ -1292,7 +1384,8 @@ fn main() {
                 }
             }
             loop {
-                if !n.unlocked() {
+                // On a live network with no Settlement deployed there is nothing to claim or price.
+                if !n.unlocked() || n.chain.deployed().is_err() {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     continue;
                 }
