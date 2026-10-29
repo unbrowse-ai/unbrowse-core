@@ -1,6 +1,7 @@
 """`unbrowse`: the one command the package installs. It opens the window and runs the node and its programs, which a
-release wheel carries as `unbrowse/Unbrowse.app`: the window, with the node, `unb` and the browser beside it in
-Contents/MacOS, kept together because each looks for the next beside itself.
+release wheel carries: on a Mac as `unbrowse/Unbrowse.app`, the window with the node, `unb` and the browser beside it
+in Contents/MacOS; elsewhere the same four programs in `unbrowse/bin`. They are kept together because each looks for
+the next beside itself.
 
   unbrowse app                    open the window (it starts the node when none is running)
   unbrowse start                  run the node without the window
@@ -21,29 +22,45 @@ from typing import List, Optional, Tuple
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {"agent", "vault", "wallet"}
+WINDOWS = sys.platform == "win32"
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
        unbrowse agent new | unbrowse vault ... | unbrowse wallet ... | unbrowse skill [dir] | unbrowse where"""
 
 
+def exe(program: str) -> str:
+    """A program's file name here: Windows' end in .exe."""
+    return program + ".exe" if WINDOWS else program
+
+
 def app_bundle() -> Optional[Path]:
-    """The Unbrowse app: `UNBROWSE_APP`, else the one this package carries, else one installed in Applications. `None`
-    when there is none."""
+    """The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one this package carries, else one installed in
+    Applications. `None` when there is none."""
     env = os.environ.get("UNBROWSE_APP")
+    if not env and sys.platform != "darwin":
+        return None
     places = [Path(env)] if env else [HERE / "Unbrowse.app", Path("/Applications/Unbrowse.app"), Path.home() / "Applications" / "Unbrowse.app"]
     return next((a for a in places if (a / "Contents" / "MacOS" / "unbrowse-window").exists()), None)
 
 
 def bin_dir() -> Optional[Path]:
-    """Where the programs are: `UNBROWSE_BIN`, else inside the Unbrowse app (this package's, else an installed one).
-    `None` when none has them, and the programs are then looked up on PATH."""
+    """Where the programs are: `UNBROWSE_BIN`, else inside the Unbrowse app (this package's, else an installed one),
+    else this package's `bin`. `None` when none has them, and the programs are then looked up on PATH."""
     env = os.environ.get("UNBROWSE_BIN")
     if env:
         return Path(env)
     app = app_bundle()
-    d = app / "Contents" / "MacOS" if app else None
-    return d if d and (d / "unbrowse-node").exists() else None
+    dirs = [app / "Contents" / "MacOS"] if app else []
+    return next((d for d in [*dirs, HERE / "bin"] if (d / exe("unbrowse-node")).exists()), None)
+
+
+def missing(what: str) -> str:
+    """What to say when the programs aren't here."""
+    return (
+        f"{what} comes in the wheel for this machine, and this one is the client alone. Install unbrowse on a "
+        "supported machine (macOS, Linux or Windows as released), or set UNBROWSE_BIN."
+    )
 
 
 def skill_dir() -> Optional[Path]:
@@ -78,7 +95,7 @@ def install_skill(to: Optional[str] = None) -> Path:
 def make_runnable(d: Path, programs) -> None:
     """A wheel may be unpacked without the programs' mode."""
     for p in programs:
-        f = d / p
+        f = d / exe(p)
         try:
             if f.exists() and not os.access(f, os.X_OK):
                 f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -89,34 +106,41 @@ def make_runnable(d: Path, programs) -> None:
 def open_app() -> int:
     """Opens the window, which starts the node itself when none is running."""
     app = app_bundle()
-    if app is None:
-        print(
-            "unbrowse: there's no Unbrowse app here. This package brings it on Apple silicon Macs; elsewhere, install it "
-            "from the release or set UNBROWSE_APP.",
-            file=sys.stderr,
-        )
+    if app is not None:
+        make_runnable(app / "Contents" / "MacOS", (*PROGRAMS, "unbrowse-window"))
+        try:
+            return subprocess.call(["open", str(app)])
+        except OSError as e:
+            print(f"unbrowse: can't open {app} ({e.strerror})", file=sys.stderr)
+            return 1
+    d = bin_dir()
+    window = d / exe("unbrowse-window") if d else None
+    if window is None or not window.exists():
+        print(f"unbrowse: there's no Unbrowse app here. {missing('The window')}", file=sys.stderr)
         return 1
-    make_runnable(app / "Contents" / "MacOS", (*PROGRAMS, "unbrowse-window"))
+    make_runnable(d, (*PROGRAMS, "unbrowse-window"))
+    # On its own: the window outlives this command, as an app opened from a launcher would.
+    flags = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
     try:
-        return subprocess.call(["open", str(app)])
+        subprocess.Popen([str(window)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
     except OSError as e:
-        print(f"unbrowse: can't open {app} ({e.strerror})", file=sys.stderr)
+        print(f"unbrowse: can't open {window} ({e.strerror})", file=sys.stderr)
         return 1
+    return 0
 
 
 def run(program: str, args: List[str]) -> int:
     d = bin_dir()
-    path = str(d / program) if d else (shutil.which(program) or program)
+    path = str(d / exe(program)) if d else (shutil.which(program) or program)
     if d:
         make_runnable(d, PROGRAMS)
     try:
+        # Windows has no exec: the program runs as a child, and its exit code is this one's.
+        if WINDOWS:
+            return subprocess.call([path, *args])
         os.execv(path, [path, *args])
     except OSError as e:
-        print(
-            f"unbrowse: can't run {program} ({e.strerror}). This package brings it on Apple silicon Macs; elsewhere, "
-            "install the Unbrowse app or set UNBROWSE_BIN.",
-            file=sys.stderr,
-        )
+        print(f"unbrowse: can't run {program} ({e.strerror}). {missing(program)}", file=sys.stderr)
         return 127
     return 0  # not reached: execv replaced this process
 
