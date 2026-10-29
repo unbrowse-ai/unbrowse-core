@@ -605,11 +605,32 @@ mod tests {
             response.starts_with("HTTP/1.1 403 Forbidden"),
             "unexpected response: {response}"
         );
+
+        // A forged same-origin request: Host and Origin agree and are
+        // loopback, exactly what a raw local client can write for itself.
+        // Only the stream token is missing or wrong, and that alone refuses it.
+        let body = r#"{"action":"cookies_get"}"#;
+        for authorization in [
+            String::new(),
+            format!("Authorization: Bearer {}\r\n", "0".repeat(64)),
+        ] {
+            let request = format!(
+                "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: http://127.0.0.1:7777\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let response = send_request_to_handler(&request, session_name).await;
+            assert!(
+                response.starts_with("HTTP/1.1 403 Forbidden"),
+                "a forged same-origin request without the token was answered: {response}"
+            );
+        }
+
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), daemon_command)
                 .await
                 .is_err(),
-            "cross-origin request reached daemon command relay"
+            "a request without the stream token or from another origin reached the daemon relay"
         );
     }
 
@@ -747,49 +768,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(relayed.contains(r#""action":"tabs""#), "{relayed}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_forged_same_origin_command_without_the_stream_token_never_reaches_the_daemon() {
-        let temp_parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("t");
-        std::fs::create_dir_all(&temp_parent).unwrap();
-        let socket_dir = tempfile::Builder::new()
-            .prefix("ab-")
-            .tempdir_in(temp_parent)
-            .unwrap();
-        let guard = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR", "XDG_RUNTIME_DIR"]);
-        guard.set(
-            "AGENT_BROWSER_SOCKET_DIR",
-            socket_dir.path().to_str().unwrap(),
-        );
-        guard.remove("XDG_RUNTIME_DIR");
-
-        let session_name = "x";
-        let daemon_command = spawn_fake_daemon(socket_dir.path(), session_name).await;
-        let body = r#"{"action":"cookies_get"}"#;
-        // Host and Origin agree and are loopback: exactly what a raw local
-        // client can write for itself. Only the token is missing or wrong.
-        for authorization in [String::new(), format!("Authorization: Bearer {}\r\n", "0".repeat(64))] {
-            let request = format!(
-                "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: http://127.0.0.1:7777\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let response = send_request_to_handler(&request, session_name).await;
-            assert!(
-                response.starts_with("HTTP/1.1 403 Forbidden"),
-                "unexpected response: {response}"
-            );
-        }
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), daemon_command)
-                .await
-                .is_err(),
-            "a request without the stream token reached the daemon relay"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]

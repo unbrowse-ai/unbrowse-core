@@ -731,14 +731,14 @@ pub(super) fn presents_token(
 /// Clear the environment that makes a process a server rather than a CLI.
 ///
 /// The dashboard and stream servers start `agent-browser` children to run a
-/// command. A child that inherits `AGENT_BROWSER_DAEMON`/`AGENT_BROWSER_SESSION`
-/// from a daemon ignores its argv and becomes a second daemon for the serving
-/// session, taking over its socket; one that inherits the dashboard variables
-/// becomes a dashboard. Every child runs the command it was given instead.
+/// command. A child that inherits `AGENT_BROWSER_DAEMON` from a daemon ignores
+/// its argv and becomes a second daemon for the serving session
+/// (`AGENT_BROWSER_SESSION`), taking over its socket; one that inherits the
+/// dashboard variables becomes a dashboard or holds its token. Every child runs
+/// the command it was given instead.
 pub(crate) fn strip_server_env(cmd: &mut tokio::process::Command) {
     for name in [
         "AGENT_BROWSER_DAEMON",
-        "AGENT_BROWSER_SESSION",
         "AGENT_BROWSER_DASHBOARD",
         "AGENT_BROWSER_DASHBOARD_PORT",
         "AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN",
@@ -884,7 +884,11 @@ mod tests {
             .env("AGENT_BROWSER_SESSION", "serving");
         strip_server_env(&mut cmd);
         let envs: Vec<_> = cmd.as_std().get_envs().collect();
-        for name in ["AGENT_BROWSER_DAEMON", "AGENT_BROWSER_SESSION", "AGENT_BROWSER_DASHBOARD"] {
+        for name in [
+            "AGENT_BROWSER_DAEMON",
+            "AGENT_BROWSER_DASHBOARD",
+            "AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN",
+        ] {
             assert!(
                 envs.iter().any(|(key, value)| *key == name && value.is_none()),
                 "{name} reaches the child"
