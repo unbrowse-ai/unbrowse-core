@@ -845,16 +845,13 @@ struct DashboardConfig {
 }
 
 impl DashboardConfig {
+    /// Every start mints an access token, loopback included: request headers
+    /// cannot tell the owner's browser from another local client.
     fn new(port: u16, allowed_origins: Vec<String>) -> Result<Self, String> {
-        let access_token = if allowed_origins.is_empty() {
-            None
-        } else {
-            Some(generate_dashboard_access_token()?)
-        };
         Ok(Self {
             port,
             allowed_origins,
-            access_token,
+            access_token: Some(generate_dashboard_access_token()?),
         })
     }
 
@@ -867,11 +864,9 @@ impl DashboardConfig {
     }
 
     fn has_valid_access_token(&self) -> bool {
-        self.allowed_origins.is_empty()
-            || self
-                .access_token
-                .as_deref()
-                .is_some_and(native::stream::is_valid_dashboard_access_token)
+        self.access_token
+            .as_deref()
+            .is_some_and(native::stream::is_valid_dashboard_access_token)
     }
 
     fn has_same_settings_as(&self, requested: &Self) -> bool {
@@ -882,10 +877,18 @@ impl DashboardConfig {
         let Some(token) = self.access_token.as_deref() else {
             return Vec::new();
         };
-        self.allowed_origins
-            .iter()
-            .map(|origin| format!("{origin}/#dashboard-access-token={token}"))
-            .collect()
+        // The loopback URL hands the token to the server, which trades it for
+        // an HttpOnly session cookie; external URLs keep it in the fragment.
+        std::iter::once(format!(
+            "http://localhost:{}/?dashboard-access-token={token}",
+            self.port
+        ))
+        .chain(
+            self.allowed_origins
+                .iter()
+                .map(|origin| format!("{origin}/#dashboard-access-token={token}")),
+        )
+        .collect()
     }
 }
 
@@ -1153,20 +1156,19 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
         "AGENT_BROWSER_DASHBOARD_PORT",
         requested_config.port.to_string(),
     );
+    cmd.env(
+        "AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN",
+        requested_config
+            .access_token
+            .as_deref()
+            .expect("generated above"),
+    );
     if requested_config.allowed_origins.is_empty() {
         cmd.env_remove("AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS");
-        cmd.env_remove("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN");
     } else {
         cmd.env(
             "AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS",
             requested_config.allowed_origins.join(","),
-        )
-        .env(
-            "AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN",
-            requested_config
-                .access_token
-                .as_deref()
-                .expect("generated above"),
         );
     }
 
@@ -1223,14 +1225,7 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
                     "data": { "port": requested_config.port, "pid": pid, "access_urls": requested_config.access_urls() },
                 }));
             } else {
-                println!(
-                    "Dashboard started{}",
-                    if requested_config.access_urls().is_empty() {
-                        format!(" at http://localhost:{}", requested_config.port)
-                    } else {
-                        "; open one of the private access URLs below".to_string()
-                    }
-                );
+                println!("Dashboard started; open one of the private access URLs below");
                 print_dashboard_access_urls(&requested_config);
             }
         }
@@ -1257,7 +1252,7 @@ fn print_dashboard_access_urls(config: &DashboardConfig) {
     }
 
     eprintln!(
-        "{} Keep these reverse-proxy dashboard URLs private: they contain access tokens.",
+        "{} Keep these dashboard URLs private: they contain access tokens.",
         color::warning_indicator()
     );
     for url in access_urls {
@@ -2471,6 +2466,24 @@ mod tests {
         assert_eq!(dashboard_config_issue(Some(&equivalent), &requested), None);
         assert!(dashboard_config_issue(Some(&changed), &requested).is_some());
         assert!(dashboard_config_issue(None, &requested).is_some());
+    }
+
+    #[test]
+    fn a_loopback_only_dashboard_still_gets_an_access_token() {
+        let config = DashboardConfig::new(4848, Vec::new()).unwrap();
+        let token = config.access_token.clone().expect("loopback start mints a token");
+        assert!(config.has_valid_access_token());
+        assert_eq!(
+            config.access_urls(),
+            [format!("http://localhost:4848/?dashboard-access-token={token}")]
+        );
+
+        let tokenless = DashboardConfig {
+            port: 4848,
+            allowed_origins: Vec::new(),
+            access_token: None,
+        };
+        assert!(dashboard_config_issue(Some(&tokenless), &config).is_some());
     }
 
     #[test]
