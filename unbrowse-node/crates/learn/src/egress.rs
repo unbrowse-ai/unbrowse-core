@@ -50,40 +50,32 @@ pub fn check(host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
     }
 }
 
-/// Whether a redirect may take a call from `from` to `to`. A call that began at a public name is a call to the
-/// internet, and a site's redirect can't turn it into one inside the owner's network: a hop to an address that isn't
-/// public, or to a name no public suffix lists (`localhost`, `printer.lan`), is refused. A hop to a public name is
-/// let through and checked again when that name resolves. A call addressed plainly to a private place may redirect
-/// anywhere, and so may every call when the owner has turned on Reach private networks.
+/// Whether `host` is a place on the internet: a public name, or an IP literal whose address is public.
+pub fn on_the_internet(host: &str) -> bool {
+    match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        Ok(ip) => is_public_ip(ip),
+        Err(_) => public_name(host),
+    }
+}
+
+/// Whether a redirect may take a call from `from` to `to`. A call that began on the internet (at a public name, or
+/// at a public address) is a call to the internet, and a site's redirect can't turn it into one inside the owner's
+/// network: a hop to an address that isn't public, or to a name no public suffix lists (`localhost`, `printer.lan`),
+/// is refused. A hop to a public name is let through and checked again when that name resolves. A call addressed
+/// plainly to a private place may redirect anywhere, and so may every call when the owner has turned on Reach
+/// private networks.
 pub fn hop_allowed(from: &str, to: &str) -> bool {
-    if ALLOW_PRIVATE.load(Ordering::Relaxed) || !public_name(from) {
+    if ALLOW_PRIVATE.load(Ordering::Relaxed) || !on_the_internet(from) {
         return true;
     }
-    match to.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-        Ok(ip) => is_public_ip(ip),
-        Err(_) => public_name(to),
-    }
+    on_the_internet(to)
 }
 
 /// Redirects a call follows: a browser's limit, and none that leads a call that began on the internet inside.
-const MAX_REDIRECTS: usize = 10;
+pub(crate) const MAX_REDIRECTS: usize = 10;
 
-/// The redirect rule for the Chrome-shaped client.
-pub fn wreq_redirects() -> wreq::redirect::Policy {
-    wreq::redirect::Policy::custom(|a| {
-        let from = a.previous.first().and_then(|u| u.host()).unwrap_or_default().to_string();
-        let to = a.uri.host().unwrap_or_default().to_string();
-        if a.previous.len() >= MAX_REDIRECTS {
-            a.error("too many redirects")
-        } else if !hop_allowed(&from, &to) {
-            a.error(format!("{from} redirected to {to}, inside this network: the node doesn't follow a public name in"))
-        } else {
-            a.follow()
-        }
-    })
-}
-
-/// The redirect rule for the node's other clients.
+/// The redirect rule for the node's other clients. (The Chrome-shaped client follows its redirects hop by hop,
+/// `http::next_hop`, under the same rule.)
 pub fn reqwest_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|a| {
         let from = a.previous().first().and_then(|u| u.host_str()).unwrap_or_default().to_string();
@@ -101,6 +93,15 @@ pub fn reqwest_redirects() -> reqwest::redirect::Policy {
 async fn resolve(host: String) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
     check(&host, &addrs)?;
+    Ok(addrs)
+}
+
+/// The addresses `host` resolves to for a connection to `port`, with [`check`] on the answer: for a transport that
+/// connects by itself (a socket) rather than through one of the guarded clients.
+pub async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port)).await.map_err(|e| format!("{host}: {e}"))?.collect();
+    check(host, &addrs)?;
     Ok(addrs)
 }
 
@@ -174,6 +175,27 @@ mod tests {
         let allowed = hop_allowed("intranet.example.com", "10.0.0.5");
         allow_private(false);
         assert!(allowed);
+    }
+
+    /// A call addressed to a public address is a call to the internet as much as one to a public name: a redirect
+    /// can't take it inside either.
+    #[test]
+    fn a_redirect_never_leads_a_call_to_a_public_address_inside() {
+        for inside in ["127.0.0.1", "169.254.169.254", "10.0.0.5", "[::1]", "localhost"] {
+            assert!(!hop_allowed("93.184.215.14", inside), "{inside}");
+            assert!(!hop_allowed("[2606:2800:220:1:248:1893:25c8:1946]", inside), "{inside}");
+        }
+        assert!(hop_allowed("93.184.215.14", "shop.example.com"));
+        assert!(hop_allowed("93.184.215.14", "93.184.215.15"));
+        assert!(hop_allowed("192.168.1.1", "127.0.0.1"), "a call that began inside goes where it is sent");
+    }
+
+    /// A transport that connects by itself looks its host up through the same check.
+    #[test]
+    fn a_lookup_lets_a_plainly_addressed_place_through() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(rt.block_on(lookup("127.0.0.1", 9)).is_ok(), "an address asked for plainly");
+        assert!(rt.block_on(lookup("localhost", 9)).is_ok(), "a local name");
     }
 
     /// The node's client, sent to a public name that answers with a redirect to the owner's loopback, refuses the

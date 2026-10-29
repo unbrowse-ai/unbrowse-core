@@ -31,6 +31,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
+    if let Err(e) = proven(&http, &base, &token) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(&token).send();
     let post = |path: &str, body: Value| http.post(format!("{base}{path}")).bearer_auth(&token).json(&body).send();
 
@@ -78,6 +82,29 @@ fn main() -> ExitCode {
     }
 }
 
+/// Asks what listens at `base` to answer a fresh challenge with `token` (`unbrowse_core::node_proof`) before the token
+/// is sent there: only the node the token is for can, so a process that took the node's port while it was away never
+/// sees the token.
+fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(), String> {
+    let port = url::Url::parse(base).ok().and_then(|u| u.port_or_known_default()).ok_or_else(|| format!("UNBROWSE_NODE ({base}) isn't an address"))?;
+    let mut challenge = [0u8; 32];
+    getrandom::fill(&mut challenge).map_err(|e| e.to_string())?;
+    let answer: Value = http
+        .get(format!("{base}/v1/node/proof"))
+        .query(&[("challenge", hex::encode(challenge))])
+        .send()
+        .and_then(|r| r.json())
+        .map_err(|e| format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"))?;
+    if let Some(e) = answer.get("error").and_then(Value::as_str) {
+        return Err(format!("the node at {base} couldn't prove who it is: {e}"));
+    }
+    let want = hex::encode(unbrowse_core::node_proof(token, port, &challenge));
+    match answer.get("agents").and_then(Value::as_array) {
+        Some(proofs) if proofs.iter().any(|p| p.as_str() == Some(want.as_str())) => Ok(()),
+        _ => Err(format!("what answers at {base} isn't the node this agent's token is for (or the key is revoked); the token wasn't sent")),
+    }
+}
+
 /// A command's words: the plain ones (a goal), `--url <page>`, `name=value` inputs and `--pays-usd <dollars>`.
 fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>, Option<f64>) {
     let (mut words, mut url, mut inputs, mut pays_usd) = (Vec::new(), None, serde_json::Map::new(), None);
@@ -115,8 +142,21 @@ fn connect(base: &str, index: u32) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let token = root.agent(index).api_token();
+    // A key's token takes the salt the node drew for it, kept beside the key in the node's agents.json: the live key
+    // under this index, if there is one.
+    let home = std::env::var_os("UNBROWSE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".unbrowse"));
+    let agents: Vec<Value> = std::fs::read_to_string(home.join("agents.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let salt = agents
+        .iter()
+        .rev()
+        .find(|a| a["index"].as_u64() == Some(index as u64) && a["revoked"] != true)
+        .and_then(|a| a["salt"].as_str().map(String::from));
+    let token = root.agent(index).api_token_with(salt.as_deref());
     let http = reqwest::blocking::Client::new();
+    if let Err(e) = proven(&http, base, &token) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
         Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("name").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {

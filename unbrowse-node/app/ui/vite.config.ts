@@ -41,10 +41,16 @@ export function fromThisWindow(req: IncomingMessage): boolean {
   return true;
 }
 
+/**
+ * What the proxy below sends on, signed: Vite's proxy takes every URL that starts with its key. The guard checks the
+ * same prefix, so nothing the proxy signs (`/owner?…`, `/ownerx`) passes unchecked.
+ */
+const OWNER = "/owner";
+
 /** Refuses /owner requests that aren't this window's, before the proxy can sign them. */
 function ownerDoor(): Plugin {
   const guard = (req: IncomingMessage, res: ServerResponse, next: () => void) => {
-    if (!req.url?.startsWith("/owner/") || fromThisWindow(req)) return next();
+    if (!req.url?.startsWith(OWNER) || fromThisWindow(req)) return next();
     res.statusCode = 403;
     res.setHeader("content-type", "application/json");
     const why = hasKey(req) ? "the owner's door answers this window only" : "open this window from the link its server printed: it carries the window's key";
@@ -78,7 +84,7 @@ function ownerDoor(): Plugin {
  * The page never holds it.
  */
 const owner = {
-  "/owner": {
+  [OWNER]: {
     target: nodeAddress(),
     changeOrigin: true,
     configure: (proxy: {

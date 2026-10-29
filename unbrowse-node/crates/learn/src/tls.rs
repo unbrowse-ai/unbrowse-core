@@ -25,10 +25,12 @@ pub fn os_verified() -> rustls::ClientConfig {
 }
 
 /// A blocking client builder whose TLS is checked by the operating system, and whose public names never lead inside
-/// the owner's network (`egress`).
+/// the owner's network (`egress`). The client connects to the addresses its own resolver checked, so it never hands a
+/// name to a proxy from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) to resolve where no check runs.
 pub fn blocking() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .use_preconfigured_tls(os_verified())
+        .no_proxy()
         .dns_resolver(Arc::new(crate::egress::Resolver))
         .redirect(crate::egress::reqwest_redirects())
 }
@@ -37,6 +39,7 @@ pub fn blocking() -> reqwest::blocking::ClientBuilder {
 pub fn client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .use_preconfigured_tls(os_verified())
+        .no_proxy()
         .dns_resolver(Arc::new(crate::egress::Resolver))
         .redirect(crate::egress::reqwest_redirects())
 }
@@ -74,6 +77,36 @@ mod tests {
         let cert = include_bytes!("../tests/fixtures/emsign-ecc-root-ca-g3.der");
         assert!(cert.windows(DISTRUSTED_KEY.len()).any(|w| w == DISTRUSTED_KEY));
         assert!(DISTRUSTED_KEY.ends_with(contents(DISTRUSTED_KEY)) && contents(DISTRUSTED_KEY).len() + 2 == DISTRUSTED_KEY.len());
+    }
+
+    /// With a proxy named in the environment, the node's clients still connect where their own resolver checked: the
+    /// request reaches the site, and the proxy, which would have resolved the name unchecked, is never asked.
+    #[test]
+    fn a_proxy_in_the_environment_is_never_used() {
+        use std::io::{Read, Write};
+        let answer = |l: std::net::TcpListener, tx: std::sync::mpsc::Sender<&'static str>, who: &'static str| {
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let _ = s.read(&mut [0u8; 1024]);
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+                    let _ = tx.send(who);
+                }
+            });
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (proxy_at, site_at) = (proxy.local_addr().unwrap(), site.local_addr().unwrap());
+        answer(proxy, tx.clone(), "proxy");
+        answer(site, tx, "site");
+        std::env::set_var("HTTP_PROXY", format!("http://{proxy_at}"));
+        std::env::set_var("ALL_PROXY", format!("http://{proxy_at}"));
+        let client = super::blocking().resolve("shop.example.com", site_at).build();
+        std::env::remove_var("HTTP_PROXY");
+        std::env::remove_var("ALL_PROXY");
+        let sent = client.unwrap().get(format!("http://shop.example.com:{}/", site_at.port())).send();
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok("site"));
     }
 
     #[test]
