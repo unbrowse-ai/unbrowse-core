@@ -627,6 +627,43 @@ fn agent_new(args: &[String]) -> i32 {
     0
 }
 
+/// The version of the repository's TERMS.md and PRIVACY.md. Raising it asks every owner to accept again.
+pub const TERMS_VERSION: &str = "2026-10-29";
+
+/// Whether the owner accepted the current terms, the condition for joining the peer network.
+pub fn terms_accepted() -> bool {
+    store::load_settings().terms_accepted.as_deref() == Some(TERMS_VERSION)
+}
+
+/// `unbrowse-node terms [accept]`: where the terms are and whether they're accepted, or accepting them from a shell.
+fn terms_cli(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        None => {
+            println!("terms {TERMS_VERSION}: TERMS.md and PRIVACY.md in the repository");
+            println!("{}", if terms_accepted() { "accepted" } else { "not accepted: the node stays off the peer network until you run `unbrowse-node terms accept`" });
+            0
+        }
+        Some("accept") => {
+            let mut s = store::load_settings();
+            s.terms_accepted = Some(TERMS_VERSION.into());
+            match store::save_settings(&s) {
+                Ok(()) => {
+                    println!("accepted terms {TERMS_VERSION}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("saving the acceptance: {e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: unbrowse-node terms [accept]");
+            2
+        }
+    }
+}
+
 /// `unbrowse-node vault …`: the owner's logins from a shell, the same ones the window's Vault shows. Revealing a
 /// password stays in the window: a shell's scrollback and history are no place for one.
 ///
@@ -781,6 +818,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("vault") {
         std::process::exit(vault_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("terms") {
+        std::process::exit(terms_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("wallet") {
         std::process::exit(wallet_cli(&args[2..]));
     }
@@ -833,8 +873,12 @@ fn main() {
             match n.chain.start().await {
                 Ok(_) => {
                     n.events.emit("chain", ());
-                    // Wait for identity, then advertise this node so others on the network can reach it.
-                    while !n.unlocked() {
+                    // Wait for identity and the owner's acceptance of the terms, then advertise this node so others
+                    // on the network can reach it.
+                    if !terms_accepted() {
+                        eprintln!("peers: waiting for the owner to accept the terms ({TERMS_VERSION}) before joining the network");
+                    }
+                    while !n.unlocked() || !terms_accepted() {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
                     if let Ok(addr) = chain::owner_address(n.keys.as_ref()) {
