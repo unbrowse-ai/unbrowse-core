@@ -81,6 +81,10 @@ pub struct Config {
     pub refusal_ttl: Duration,
     /// Where the routing table is saved, so a restart starts from it.
     pub saved: Option<PathBuf>,
+    /// This node's release, which Identify tells peers (`unbrowse/<version>`).
+    pub version: String,
+    /// The oldest release the network takes: an older peer, or one that doesn't say, is refused.
+    pub min_peer_version: Option<String>,
 }
 
 impl Config {
@@ -101,6 +105,8 @@ impl Config {
             admission_ttl: day,
             refusal_ttl: Duration::from_secs(600),
             saved: None,
+            version: env!("CARGO_PKG_VERSION").into(),
+            min_peer_version: None,
         }
     }
 }
@@ -184,6 +190,7 @@ impl Net {
             .set_record_filtering(StoreInserts::FilterBoth)
             .set_provider_record_ttl(Some(cfg.provider_ttl))
             .set_provider_publication_interval(Some(cfg.provider_refresh));
+        let agent = format!("unbrowse/{}", cfg.version);
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(key)
             .with_tokio()
             .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
@@ -191,7 +198,7 @@ impl Net {
             .with_quic()
             .with_behaviour(|k| Behaviour {
                 kad: kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg),
-                identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public())),
+                identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public()).with_agent_version(agent.clone())),
                 hello: request_response::json::Behaviour::new([(StreamProtocol::new(HELLO_PROTOCOL), ProtocolSupport::Full)], request_response::Config::default()),
                 listings: request_response::json::Behaviour::new([(StreamProtocol::new(LISTINGS_PROTOCOL), ProtocolSupport::Full)], request_response::Config::default()),
             })
@@ -364,6 +371,7 @@ struct State {
     announce_listen: bool,
     kad_proto: StreamProtocol,
     saved: Option<PathBuf>,
+    min_peer: Option<semver::Version>,
     admitted: HashMap<PeerId, (String, Instant)>,
     refused: HashMap<PeerId, Instant>,
     /// Peers asked who they are and not yet judged.
@@ -389,6 +397,7 @@ impl State {
             announce_listen: cfg.announce_listen,
             kad_proto,
             saved: cfg.saved.clone(),
+            min_peer: cfg.min_peer_version.as_deref().and_then(|v| semver::Version::parse(v).ok()),
             admitted: HashMap::new(),
             refused: HashMap::new(),
             asking: HashSet::new(),
@@ -425,6 +434,12 @@ fn ask_who(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
     if st.asking.insert(peer) {
         swarm.behaviour_mut().hello.send_request(&peer, Hello {});
     }
+}
+
+/// A peer's release, as Identify told it (`unbrowse/<version>`), is older than `min`, or it didn't say.
+fn too_old(agent: &str, min: Option<&semver::Version>) -> bool {
+    let Some(min) = min else { return false };
+    agent.strip_prefix("unbrowse/").and_then(|v| semver::Version::parse(v).ok()).is_none_or(|v| &v < min)
 }
 
 fn into_table(swarm: &mut Swarm<Behaviour>, st: &State, peer: &PeerId) {
@@ -571,8 +586,16 @@ fn event_of<R: Registry, L: Listings>(
             }
         }
         SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
-            // Only a peer that serves the table belongs in a routing table; Identify says whether it does.
-            if info.protocols.contains(&st.kad_proto) {
+            // A peer older than the network takes is refused: a change older nodes can't mix with reaches the
+            // network as they update, and none stays behind on it.
+            if too_old(&info.agent_version, st.min_peer.as_ref()) {
+                st.refused.insert(peer_id, Instant::now());
+                st.routable.remove(&peer_id);
+                swarm.behaviour_mut().kad.remove_peer(&peer_id);
+                st.tell(&peer_id, Standing::Refused);
+                let _ = swarm.disconnect_peer_id(peer_id);
+            } else if info.protocols.contains(&st.kad_proto) {
+                // Only a peer that serves the table belongs in a routing table; Identify says whether it does.
                 st.routable.insert(peer_id, info.listen_addrs);
                 if matches!(st.standing(&peer_id), Some(Standing::Counts(_))) {
                     into_table(swarm, st, &peer_id);
@@ -671,5 +694,22 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, e: kad::Event) {
             _ => {}
         },
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer is refused when it is older than the network takes, or doesn't say which release it is; with no
+    /// minimum, every release is taken.
+    #[test]
+    fn a_peer_older_than_the_network_takes_is_refused() {
+        let min = semver::Version::parse("13.2.0").unwrap();
+        assert!(!too_old("unbrowse/13.2.0", Some(&min)));
+        assert!(!too_old("unbrowse/14.0.0", Some(&min)));
+        assert!(too_old("unbrowse/13.1.9", Some(&min)));
+        assert!(too_old("rust-libp2p/0.47.0", Some(&min)));
+        assert!(!too_old("rust-libp2p/0.47.0", None));
     }
 }
