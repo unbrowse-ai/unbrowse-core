@@ -11,12 +11,17 @@
 //! claims the passed lines from the contract, which splits each one 60% contributor, 30% the site's escrow, 10%
 //! holders. Arc testnet is the same contracts at another RPC URL.
 //!
-//! Devnet only: the faucet mints test UNB, and "advance a day" moves the chain's clock so withdrawals and
-//! unbonding can be seen without waiting.
+//! A node can instead run on a live Arc network (`chain` in Settings, or `UNBROWSE_CHAIN`): then no Anvil is started,
+//! every call goes to the network's RPC, and the contracts are the ones every node on that network shares, read from
+//! the network's file (`NetworkFile`). Gas is real there: each signer pays its own from the USDC it holds, and the
+//! node never makes any.
+//!
+//! Devnet only: the faucet mints test UNB (on a live network only UNB's owner can), and "advance a day" moves the
+//! chain's clock so withdrawals and unbonding can be seen without waiting.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use alloy::network::EthereumWallet;
@@ -54,8 +59,139 @@ pub const P_LIST: u64 = 1_000;
 pub const P_HOLD: u64 = 100;
 const UNBOND: u64 = 2;
 
+/// Where the node keeps what it signed and is owed on the chain it runs on: the devnet's folder, or one for each live
+/// network, so a receipt made on one chain is never claimed on another.
 fn dir() -> PathBuf {
-    store::home().join("devnet")
+    match live() {
+        Some(l) => store::home().join(l.net.name),
+        None => store::home().join("devnet"),
+    }
+}
+
+// ---- which chain ----
+
+/// A live network the node runs on, and the RPC it reaches it at.
+#[derive(Clone, Debug)]
+pub struct Live {
+    pub net: &'static arc::Network,
+    pub rpc: reqwest_url::Url,
+}
+
+/// The chain the node runs on: its own devnet, or a live Arc network.
+#[derive(Clone, Debug)]
+pub enum Mode {
+    Devnet,
+    Live(Live),
+}
+
+/// The chain's name as the setting writes it.
+pub const DEVNET: &str = "devnet";
+
+/// The names the setting takes: the devnet's, and each Arc network's.
+pub fn names() -> Vec<&'static str> {
+    std::iter::once(DEVNET).chain(arc::NETWORKS.iter().map(|n| n.name)).collect()
+}
+
+/// The chain this node runs on: `UNBROWSE_CHAIN` when set, else the `chain` setting; on a live network, its RPC from
+/// the table unless `UNBROWSE_RPC` names another. Read once, when the chain starts.
+pub fn chosen() -> Result<Mode, String> {
+    let env = |k: &str| std::env::var(k).ok();
+    choose(env("UNBROWSE_CHAIN").as_deref(), &store::load_settings().chain, env("UNBROWSE_RPC").as_deref())
+}
+
+fn choose(env: Option<&str>, setting: &str, rpc: Option<&str>) -> Result<Mode, String> {
+    fn given(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let name = given(env).or(given(Some(setting))).unwrap_or(DEVNET);
+    if name == DEVNET {
+        return Ok(Mode::Devnet);
+    }
+    let net = arc::by_name(name).ok_or_else(|| format!("there's no chain named {name}: it is one of {}", names().join(", ")))?;
+    let rpc = given(rpc).unwrap_or(net.rpc);
+    let rpc = rpc.parse().map_err(|e| format!("the RPC {rpc} isn't a URL: {e}"))?;
+    Ok(Mode::Live(Live { net, rpc }))
+}
+
+/// The live network this process's chain started on, if it started on one. Every provider reads its RPC from here.
+static LIVE: RwLock<Option<Live>> = RwLock::new(None);
+
+pub fn live() -> Option<Live> {
+    LIVE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_live(l: Option<Live>) {
+    *LIVE.write().unwrap_or_else(|e| e.into_inner()) = l;
+}
+
+/// Whether a live network's RPC answers as the chain it is named for. Nothing goes on before it does: a node that
+/// signed on the wrong chain would pay there.
+async fn check_rpc(l: &Live) -> Result<(), String> {
+    let p = ProviderBuilder::new().connect_http(l.rpc.clone());
+    match tokio::time::timeout(Duration::from_secs(10), p.get_chain_id()).await {
+        Ok(Ok(id)) if id == l.net.chain_id => Ok(()),
+        Ok(Ok(id)) => Err(format!("the RPC at {} is chain {id}, not {} ({})", l.rpc, l.net.name, l.net.chain_id)),
+        Ok(Err(e)) => Err(format!("{} doesn't answer at {}: {e}", l.net.name, l.rpc)),
+        Err(_) => Err(format!("{} didn't answer at {} within 10 seconds", l.net.name, l.rpc)),
+    }
+}
+
+// ---- a live network's shared contracts ----
+
+/// What a live network's file records: the contracts every node on the network shares, and the block its
+/// registrations start at. The build ships one for each network (`app/networks/<name>.json`, `arc::Network::file`);
+/// `~/.unbrowse/networks/<name>.json`, when there is one, is read instead (`chain deploy` writes it).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NetworkFile {
+    /// What the file is, for whoever opens it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub about: String,
+    pub network: String,
+    pub chain_id: u64,
+    /// The block nodes read ERC-8004 registrations from: no Unbrowse identity was registered before it.
+    #[serde(default)]
+    pub registry_from: Option<u64>,
+    /// UNB and Settlement, once someone deployed them; `null` until then.
+    #[serde(default)]
+    pub deployment: Option<Deployment>,
+}
+
+/// The owner's own copy of a network's file, read over the one the build ships.
+pub fn home_network_file(net: &arc::Network) -> PathBuf {
+    store::home().join("networks").join(format!("{}.json", net.name))
+}
+
+/// The network's file: the owner's copy when there is one, else the build's. One that doesn't read, or names
+/// another chain, is an error, never read as empty: it says which contracts hold the money.
+pub fn network_file(net: &arc::Network) -> Result<NetworkFile, String> {
+    read_network_file(net, &home_network_file(net), net.file)
+}
+
+fn read_network_file(net: &arc::Network, home: &Path, shipped: &str) -> Result<NetworkFile, String> {
+    let (text, from) = match std::fs::read_to_string(home) {
+        Ok(t) => (t, home.display().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (shipped.to_string(), format!("the built-in networks/{}.json", net.name)),
+        Err(e) => return Err(format!("{} doesn't read ({e})", home.display())),
+    };
+    let f: NetworkFile = serde_json::from_str(&text).map_err(|e| format!("{from} doesn't read ({e}); fix or remove it"))?;
+    let chain_ids = std::iter::once(f.chain_id).chain(f.deployment.as_ref().map(|d| d.chain_id));
+    if let Some(other) = chain_ids.into_iter().find(|id| *id != net.chain_id) {
+        return Err(format!("{from} is for chain {other}, not {} ({})", net.name, net.chain_id));
+    }
+    Ok(f)
+}
+
+/// Whether a recorded deployment can be used: on the chain, made from this node's contracts.
+async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result<Deployment, String> {
+    let code = p.get_code_at(d.settlement).await.map_err(|e| format!("reading Settlement on {}: {e}", net.name))?;
+    if code.is_empty() {
+        return Err(format!("the {} network file names Settlement at {:#x}, but there's no contract there", net.name, d.settlement));
+    }
+    // A deployment that records no code was written by hand; one that records other code talks another ABI.
+    if !d.code.is_empty() && d.code != code_hash() {
+        return Err(format!("Settlement on {} was deployed from other contracts than this node's; update the node", net.name));
+    }
+    Ok(d.clone())
 }
 
 pub fn unb(x: f64) -> U256 {
@@ -88,11 +224,23 @@ fn code_hash() -> String {
 pub struct Chain {
     anvil: Mutex<Option<Child>>,
     pub deployment: Mutex<Option<Deployment>>,
+    /// The live network the chain started on; `None` on the devnet.
+    live: Mutex<Option<Live>>,
+    /// Where the network's registrations start, from its file (live only).
+    registry_from: Mutex<Option<u64>>,
+    /// Why Settlement can't be used on the live network, while it can't.
+    unavailable: Mutex<Option<String>>,
 }
 
 impl Default for Chain {
     fn default() -> Self {
-        Self { anvil: Mutex::new(None), deployment: Mutex::new(None) }
+        Self {
+            anvil: Mutex::new(None),
+            deployment: Mutex::new(None),
+            live: Mutex::new(None),
+            registry_from: Mutex::new(None),
+            unavailable: Mutex::new(None),
+        }
     }
 }
 
@@ -206,8 +354,12 @@ pub(crate) fn agent_signer(keys: &(dyn KeyStore + Sync), index: u32) -> Result<P
     PrivateKeySigner::from_slice(&*root.agent(index).secret()).map_err(|e| e.to_string())
 }
 
+/// The RPC every provider uses: the live network's, or the devnet's on loopback.
 pub(crate) fn url() -> reqwest_url::Url {
-    format!("http://127.0.0.1:{}", port()).parse().expect("static url")
+    match live() {
+        Some(l) => l.rpc,
+        None => format!("http://127.0.0.1:{}", port()).parse().expect("static url"),
+    }
 }
 
 mod reqwest_url {
@@ -215,8 +367,45 @@ mod reqwest_url {
 }
 
 impl Chain {
+    /// Starts the chain the node runs on (`chosen`). The devnet always has its contracts; a live network may have none
+    /// recorded yet, and the node runs without them.
+    pub async fn start(&self) -> Result<Option<Deployment>, String> {
+        match chosen()? {
+            Mode::Devnet => self.start_devnet().await.map(Some),
+            Mode::Live(l) => self.start_live(l).await,
+        }
+    }
+
+    /// Joins a live network: its RPC must answer as the chain it is named for, and its contracts are the ones its file
+    /// records. Nothing is started and no cheat is used. With none recorded the node still runs (its identity, the
+    /// peer network), and only what needs Settlement says why it can't.
+    async fn start_live(&self, l: Live) -> Result<Option<Deployment>, String> {
+        check_rpc(&l).await?;
+        let file = network_file(l.net)?;
+        set_live(Some(l.clone()));
+        *self.live.lock().unwrap() = Some(l.clone());
+        *self.registry_from.lock().unwrap() = file.registry_from;
+        let p = ProviderBuilder::new().connect_http(l.rpc.clone());
+        let found = match &file.deployment {
+            Some(d) => usable(&p, l.net, d).await,
+            None => Err(format!("Settlement isn't deployed on {} yet", l.net.name)),
+        };
+        match found {
+            Ok(d) => {
+                *self.unavailable.lock().unwrap() = None;
+                *self.deployment.lock().unwrap() = Some(d.clone());
+                Ok(Some(d))
+            }
+            Err(why) => {
+                *self.unavailable.lock().unwrap() = Some(why);
+                Ok(None)
+            }
+        }
+    }
+
     /// Starts Anvil (or finds it running) and deploys the contracts if this chain has never seen them.
-    pub async fn start(&self) -> Result<Deployment, String> {
+    async fn start_devnet(&self) -> Result<Deployment, String> {
+        set_live(None);
         std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
         let probe = ProviderBuilder::new().connect_http(url());
         let mut started = false;
@@ -272,44 +461,135 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let d = self.deploy().await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS).await?;
         store::write_json(&dir().join("deployment.json"), &d)?;
         *self.deployment.lock().unwrap() = Some(d.clone());
         Ok(d)
     }
 
-    async fn deploy(&self) -> Result<Deployment, String> {
-        let signer = deployer()?;
-        let platform = signer.address();
-        let p = as_signer(signer).await?;
-        let token = UNB::deploy(&p).await.map_err(|e| format!("deploy UNB: {e}"))?;
-        // On a devnet the deployer is the platform-share recipient; mainnet passes its own.
-        let settlement = LeanSettlement::deploy(&p, *token.address(), EPOCH, unb(P_LIST as f64), unb(P_HOLD as f64), UNBOND, platform)
-            .await
-            .map_err(|e| format!("deploy Settlement: {e}"))?;
-        let block = p.get_block_number().await.map_err(|e| e.to_string())?;
-        let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
-        Ok(Deployment { unb: *token.address(), settlement: *settlement.address(), chain_id, block, code: code_hash() })
+    pub fn deployed(&self) -> Result<Deployment, String> {
+        if let Some(d) = self.deployment.lock().unwrap().clone() {
+            return Ok(d);
+        }
+        Err(self.unavailable.lock().unwrap().clone().unwrap_or_else(|| "the local chain is still starting".into()))
     }
 
-    pub fn deployed(&self) -> Result<Deployment, String> {
-        self.deployment.lock().unwrap().clone().ok_or_else(|| "the local chain is still starting".into())
+    /// The live network the chain started on; `None` on the devnet.
+    pub fn network(&self) -> Option<&'static arc::Network> {
+        self.live.lock().unwrap().as_ref().map(|l| l.net)
+    }
+
+    /// The ID of the chain the node runs on, once it has started: a live network's, or the devnet's.
+    pub fn chain_id(&self) -> Result<u64, String> {
+        match self.network() {
+            Some(net) => Ok(net.chain_id),
+            None => self.deployed().map(|d| d.chain_id),
+        }
+    }
+
+    /// The block to read ERC-8004 registrations from: on a live network the one its file names (else its
+    /// deployment's), on the devnet its first.
+    pub fn registry_from(&self) -> Result<u64, String> {
+        match self.network() {
+            Some(_) => Ok(self.registry_from.lock().unwrap().or_else(|| self.deployed().ok().map(|d| d.block)).unwrap_or(0)),
+            None => self.deployed().map(|d| d.block),
+        }
     }
 }
 
-/// A provider that signs as `signer`, paying its own gas (devnet: topped up from the deployer when it runs low).
+/// Deploys UNB and LeanSettlement signed by `signer`, with the spec's constructor values: the signer owns UNB's faucet
+/// and is Settlement's admin and platform-share recipient.
+async fn deploy_as(signer: PrivateKeySigner, gas: u64) -> Result<Deployment, String> {
+    let platform = signer.address();
+    let p = paying(signer, gas).await?;
+    let made = |what: &str, r: &alloy::rpc::types::TransactionReceipt| -> Result<Address, String> {
+        if !r.status() {
+            return Err(format!("deploying {what} was reverted"));
+        }
+        r.contract_address.ok_or_else(|| format!("deploying {what}: no contract address"))
+    };
+    let pending = UNB::deploy_builder(&p).send().await.map_err(|e| format!("deploy UNB: {e}"))?;
+    let token = made("UNB", &pending.get_receipt().await.map_err(|e| format!("deploy UNB: {e}"))?)?;
+    let pending = LeanSettlement::deploy_builder(&p, token, EPOCH, unb(P_LIST as f64), unb(P_HOLD as f64), UNBOND, platform)
+        .send()
+        .await
+        .map_err(|e| format!("deploy Settlement: {e}"))?;
+    let receipt = pending.get_receipt().await.map_err(|e| format!("deploy Settlement: {e}"))?;
+    let settlement = made("Settlement", &receipt)?;
+    // Settlement's logs start in the block that made it.
+    let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
+    let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
+    Ok(Deployment { unb: token, settlement, chain_id, block, code: code_hash() })
+}
+
+/// Deploys the contracts every node on a live network shares, signed by the owner's key: UNB, whose faucet the owner
+/// then holds, and Settlement, with the owner as its admin and platform-share recipient. Only the owner runs this, by
+/// hand (`unbrowse-node chain deploy`); never when the network's file already names a Settlement on chain, since a
+/// second one would split the network. Writes the owner's copy of the network's file, and returns where.
+pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync)) -> Result<(PathBuf, NetworkFile), String> {
+    check_rpc(l).await?;
+    let mut file = network_file(l.net)?;
+    set_live(Some(l.clone()));
+    if let Some(d) = &file.deployment {
+        let p = ProviderBuilder::new().connect_http(l.rpc.clone());
+        if !p.get_code_at(d.settlement).await.map_err(|e| e.to_string())?.is_empty() {
+            return Err(format!("Settlement is already deployed on {} at {:#x}; a second deployment would split the network", l.net.name, d.settlement));
+        }
+    }
+    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS).await?;
+    file.network = l.net.name.into();
+    file.chain_id = l.net.chain_id;
+    file.deployment = Some(d);
+    let path = home_network_file(l.net);
+    store::write_json(&path, &file)?;
+    Ok((path, file))
+}
+
+/// The gas the dearest of the node's ordinary writes takes, at most (a batch of claims): what a signer must be able to
+/// pay before the node sends one on a live network.
+const WRITE_GAS: u64 = 1_000_000;
+/// The gas deploying UNB and Settlement takes together, with room.
+const DEPLOY_GAS: u64 = 8_000_000;
+
+/// A provider that signs as `signer`, paying its own gas.
 pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + Clone, String> {
+    paying(signer, WRITE_GAS).await
+}
+
+/// The same, once the signer can pay for `gas`. On the devnet Anvil's own cheat tops it up when it runs low; on a live
+/// network the gas is real and the signer's own, so one that can't pay is told where to get it, and nothing is sent.
+async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + Clone, String> {
     let me = signer.address();
     let p = ProviderBuilder::new().wallet(EthereumWallet::from(signer)).connect_http(url());
     let bal = p.get_balance(me).await.map_err(|e| e.to_string())?;
-    if bal < U256::from(10u64).pow(U256::from(17u64)) {
-        // Gas on devnet: Anvil's own cheat sets the balance. On Arc this is the relayer's job (spec §24).
-        let _: serde_json::Value = p
-            .raw_request("anvil_setBalance".into(), (me, U256::from(10u64).pow(U256::from(19u64))))
-            .await
-            .map_err(|e| e.to_string())?;
+    match live() {
+        Some(l) => {
+            // The node's fee estimates go up to twice the gas price, so the balance must cover that.
+            let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+            let need = U256::from(price) * U256::from(gas) * U256::from(2u64);
+            if bal < need {
+                return Err(needs_gas(l.net, me, bal, need));
+            }
+        }
+        None if bal < U256::from(10u64).pow(U256::from(17u64)) => {
+            let _: serde_json::Value = p
+                .raw_request("anvil_setBalance".into(), (me, U256::from(10u64).pow(U256::from(19u64))))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        None => {}
     }
     Ok(p)
+}
+
+/// What an address that can't pay a write's gas on a live network is told: how much it has, about how much the write
+/// needs, and where it gets more. Arc's gas is USDC, 18 decimals at the native level.
+fn needs_gas(net: &arc::Network, who: Address, have: U256, need: U256) -> String {
+    let get = match net.faucet {
+        Some(f) => format!("get {} USDC (its gas) for {who:#x} from {f}", net.name),
+        None => format!("send USDC (its gas) to {who:#x} on {}", net.name),
+    };
+    format!("{who:#x} has {} USDC for gas on {} and a write needs about {}: {get}", to_f(have), net.name, to_f(need).max(0.000001))
 }
 
 fn tx_hash<T: std::fmt::Debug>(r: &alloy::rpc::types::TransactionReceipt<T>) -> String {
@@ -513,13 +793,26 @@ async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned
     Ok(out)
 }
 
+/// Mints test UNB to the owner. On the devnet its own deployer mints; on a live network only UNB's owner can, so the
+/// node's owner mints there only if they deployed it.
 pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
-    let p = as_signer(deployer()?).await?;
+    let (minter, what, note) = match chain.network() {
+        None => (deployer()?, "Test UNB from the devnet faucet".to_string(), "Devnet only: on Arc the node buys UNB through the pool".to_string()),
+        Some(net) => {
+            let read = ProviderBuilder::new().connect_http(url());
+            let owner = UNB::new(d.unb, &read).owner().call().await.map_err(|e| e.to_string())?;
+            if owner != me {
+                return Err(format!("test UNB on {} is minted only by whoever deployed it there ({owner:#x}); this node's owner didn't", net.name));
+            }
+            (owner_signer(keys)?, format!("Test UNB from the {} faucet", net.name), "Minted by UNB's owner, who deployed it".to_string())
+        }
+    };
+    let p = as_signer(minter).await?;
     let t = UNB::new(d.unb, &p);
     let tx = send!(t.faucet(me, unb(amount)), "the faucet");
-    log("Test UNB from the devnet faucet", "deposit", Some(amount), &tx, Some("Devnet only: on Arc the node buys UNB through the pool".into()));
+    log(&what, "deposit", Some(amount), &tx, Some(note));
     Ok(tx)
 }
 
@@ -718,6 +1011,9 @@ pub async fn agent_spend(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32
 }
 
 pub async fn advance_day(chain: &Chain) -> Result<(), String> {
+    if let Some(net) = chain.network() {
+        return Err(format!("advancing a day moves a devnet's clock; {} keeps real time", net.name));
+    }
     chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH,)).await.map_err(|e| e.to_string())?;
@@ -1341,6 +1637,223 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_node_runs_on_its_devnet_unless_told_otherwise() {
+        assert!(matches!(choose(None, "devnet", None), Ok(Mode::Devnet)));
+        assert!(matches!(choose(None, "", None), Ok(Mode::Devnet)), "an empty setting is the default");
+        assert_eq!(store::Settings::default().chain, DEVNET);
+    }
+
+    #[test]
+    fn the_setting_names_a_live_network_and_the_environment_overrides_it() {
+        let Ok(Mode::Live(l)) = choose(None, "arc-testnet", None) else { panic!("the setting names arc-testnet") };
+        assert_eq!((l.net.chain_id, l.rpc.as_str()), (arc::ARC_TESTNET.chain_id, "https://rpc.testnet.arc.io/"), "its RPC from the table");
+        assert!(matches!(choose(Some("devnet"), "arc-testnet", None), Ok(Mode::Devnet)), "UNBROWSE_CHAIN over the setting");
+        let Ok(Mode::Live(l)) = choose(Some("arc-mainnet"), "devnet", None) else { panic!("UNBROWSE_CHAIN names arc-mainnet") };
+        assert_eq!(l.net.chain_id, arc::ARC_MAINNET.chain_id);
+        assert!(matches!(choose(Some(" "), "devnet", None), Ok(Mode::Devnet)), "an empty variable chooses nothing");
+        let Ok(Mode::Live(l)) = choose(None, "arc-testnet", Some("http://127.0.0.1:9999")) else { panic!("arc-testnet") };
+        assert_eq!(l.rpc.as_str(), "http://127.0.0.1:9999/", "UNBROWSE_RPC moves the RPC");
+        assert!(matches!(choose(None, "devnet", Some("http://127.0.0.1:9999")), Ok(Mode::Devnet)), "and only a live network's");
+        let e = choose(Some("another-chain"), "devnet", None).unwrap_err();
+        assert!(e.contains("devnet, arc-mainnet, arc-testnet"), "{e}");
+        assert!(choose(None, "arc-testnet", Some("not a url")).is_err());
+    }
+
+    #[test]
+    fn every_network_ships_a_file_for_its_own_chain() {
+        for net in arc::NETWORKS {
+            let f = read_network_file(net, Path::new("/nonexistent/unbrowse/network.json"), net.file).unwrap();
+            assert_eq!((f.network.as_str(), f.chain_id), (net.name, net.chain_id));
+            assert!(f.registry_from.is_some(), "{} names where its registrations start", net.name);
+        }
+    }
+
+    /// The owner's copy of a network's file is read over the build's; with neither naming a deployment the node runs
+    /// without Settlement; a file that doesn't read or names another chain is refused, never read as empty.
+    #[test]
+    fn the_owners_network_file_is_read_over_the_built_in_one() {
+        let scratch = store::scratch_home("network-file");
+        let net = &arc::ARC_TESTNET;
+        let home = home_network_file(net);
+        let shipped = r#"{"about":"…","network":"arc-testnet","chain_id":5042002,"registry_from":7,"deployment":null}"#;
+        let f = read_network_file(net, &home, shipped).unwrap();
+        assert!(f.deployment.is_none(), "absent: no deployment recorded");
+        assert_eq!(f.registry_from, Some(7));
+
+        let d = Deployment { unb: Address::repeat_byte(1), settlement: Address::repeat_byte(2), chain_id: net.chain_id, block: 9, code: code_hash() };
+        let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
+        store::write_json(&home, &mine).unwrap();
+        let f = read_network_file(net, &home, shipped).unwrap();
+        assert_eq!(f.deployment.map(|d| (d.settlement, d.block)), Some((d.settlement, 9)), "the owner's copy wins");
+
+        std::fs::write(&home, r#"{"network":"arc-mainnet","chain_id":5042,"deployment":null}"#).unwrap();
+        assert!(read_network_file(net, &home, shipped).unwrap_err().contains("not arc-testnet"));
+        let elsewhere = NetworkFile { deployment: Some(Deployment { chain_id: 1, ..d }), ..mine };
+        store::write_json(&home, &elsewhere).unwrap();
+        assert!(read_network_file(net, &home, shipped).unwrap_err().contains("chain 1"), "a deployment made on another chain");
+        std::fs::write(&home, "{").unwrap();
+        assert!(read_network_file(net, &home, shipped).unwrap_err().contains("doesn't read"));
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    /// On a live network the registry is found by the chain's own ID, whether or not Settlement is there, and the
+    /// devnet's clock is never moved.
+    #[tokio::test]
+    async fn a_live_chain_refuses_what_only_a_devnet_does() {
+        let chain = Chain::default();
+        *chain.live.lock().unwrap() = Some(Live { net: &arc::ARC_TESTNET, rpc: "http://127.0.0.1:9".parse().unwrap() });
+        *chain.unavailable.lock().unwrap() = Some("Settlement isn't deployed on arc-testnet yet".into());
+        assert_eq!(chain.chain_id().unwrap(), arc::ARC_TESTNET.chain_id);
+        assert_eq!(crate::erc8004::registry_of(&chain).map(|n| n.name), Some("arc-testnet"), "no Settlement, still the registry");
+        assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
+        assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
+        *chain.deployment.lock().unwrap() = Some(Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
+        assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"), "with Settlement too");
+    }
+
+    #[test]
+    fn a_signer_without_gas_is_told_where_to_get_it() {
+        let who = Address::repeat_byte(0xab);
+        let m = needs_gas(&arc::ARC_TESTNET, who, U256::ZERO, unb(0.05));
+        assert!(m.contains(&format!("{who:#x}")) && m.contains("arc-testnet USDC") && m.contains("https://faucet.circle.com"), "{m}");
+        assert!(m.contains("about 0.05"), "{m}");
+        let m = needs_gas(&arc::ARC_MAINNET, who, U256::ZERO, unb(0.05));
+        assert!(m.contains(&format!("send USDC (its gas) to {who:#x} on arc-mainnet")) && !m.contains("faucet"), "{m}");
+    }
+
+    async fn answering(p: &impl Provider) {
+        for _ in 0..100 {
+            if p.get_chain_id().await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("Anvil didn't start");
+    }
+
+    /// The live path end to end, with a local Anvil standing in for Arc testnet (its chain ID, nothing forked, no
+    /// network): a node starts with no Settlement recorded and runs without it; an owner with no gas is told where to
+    /// get it and nothing is sent; the owner deploys, which writes the owner's network file; a restarted node reads
+    /// it and pays its own gas; and an RPC that is another chain is refused.
+    /// `cargo test -p unbrowse-node-app a_live_network -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_live_network_runs_on_the_contracts_its_file_records() {
+        let scratch = std::env::temp_dir().join(format!("unbrowse-live-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::env::set_var("UNBROWSE_HOME", &scratch);
+        let (port, other_port) = ("8594", "8595");
+        let net = &arc::ARC_TESTNET;
+        let mut stand_in = Command::new(anvil_bin())
+            .args(["--host", "127.0.0.1", "--port", port, "--silent", "--chain-id", &net.chain_id.to_string(), "--base-fee", &arc::BASE_FEE_FLOOR.to_string()])
+            .spawn()
+            .unwrap();
+        let mut other_chain = Command::new(anvil_bin()).args(["--host", "127.0.0.1", "--port", other_port, "--silent"]).spawn().unwrap();
+        let rpc = format!("http://127.0.0.1:{port}");
+        let probe = ProviderBuilder::new().connect_http(rpc.parse().unwrap());
+        answering(&probe).await;
+        answering(&ProviderBuilder::new().connect_http(format!("http://127.0.0.1:{other_port}").parse().unwrap())).await;
+        std::env::set_var("UNBROWSE_CHAIN", net.name);
+        std::env::set_var("UNBROWSE_RPC", &rpc);
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let owner = owner_address(&keys).unwrap();
+
+        // No deployment recorded: the node starts, has no Anvil of its own, and says why Settlement can't be used.
+        let chain = Chain::default();
+        assert!(chain.start().await.expect("the node starts on arc-testnet").is_none());
+        assert!(chain.anvil.lock().unwrap().is_none(), "no Anvil started");
+        assert_eq!(url().as_str(), format!("{rpc}/"), "every provider uses the network's RPC");
+        assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
+        assert_eq!(deposit(&chain, &keys, 1.0).await.unwrap_err(), "Settlement isn't deployed on arc-testnet yet");
+        assert_eq!(crate::erc8004::registry_of(&chain).map(|n| n.name), Some(net.name));
+        assert_eq!(chain.registry_from().unwrap(), network_file(net).unwrap().registry_from.unwrap());
+        // A chain that only says it is Arc testnet has no registry there: nothing is registered or sent.
+        let e = crate::erc8004::ensure(&chain, &keys, "a node").await.unwrap_err();
+        assert!(e.contains("no ERC-8004 registry"), "{e}");
+
+        // Gas is the owner's own: with none, the deployment is refused before anything is sent, and no cheat pays it.
+        let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+        let e = deploy_shared(&l, &keys).await.unwrap_err();
+        assert!(e.contains(&format!("{owner:#x}")) && e.contains("faucet"), "{e}");
+        assert_eq!(probe.get_balance(owner).await.unwrap(), U256::ZERO);
+        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), 0);
+
+        // The test is the faucet. The owner deploys, and the owner's network file records it.
+        let funded = unb(10.0);
+        let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, funded)).await.unwrap();
+        let (path, file) = deploy_shared(&l, &keys).await.expect("the owner deploys");
+        assert_eq!(path, scratch.join("networks").join("arc-testnet.json"));
+        let d = file.deployment.clone().unwrap();
+        assert_eq!((d.chain_id, file.chain_id, file.registry_from), (net.chain_id, net.chain_id, network_file(net).unwrap().registry_from));
+        println!("deployed UNB {:#x} Settlement {:#x} in block {} for {} USDC of gas", d.unb, d.settlement, d.block, to_f(funded - probe.get_balance(owner).await.unwrap()));
+        assert_eq!(network_file(net).unwrap().deployment.map(|f| f.settlement), Some(d.settlement), "the owner's file is read over the built-in one");
+        assert!(deploy_shared(&l, &keys).await.unwrap_err().contains("already deployed"), "never a second Settlement");
+        assert!(chain.deployed().is_err(), "a running node takes the deployment at its next start");
+
+        // Restarted, the node reads it. Writes pay their own gas; the owner deployed UNB, so its faucet is theirs.
+        drop(chain);
+        let chain = Chain::default();
+        assert_eq!(chain.start().await.unwrap().map(|d| d.settlement), Some(d.settlement));
+        faucet(&chain, &keys, 5_000.0).await.unwrap();
+        deposit(&chain, &keys, 1_000.0).await.unwrap();
+        pledge(&chain, &keys, 2_000.0).await.unwrap();
+        set_fee(&chain, &keys, 0.5, None).await.unwrap();
+        list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
+        let w = wallet(&chain, &keys).await.unwrap();
+        assert_eq!((w.chain_id, w.deposit, w.locked), (net.chain_id, 1_000.0, P_LIST as f64));
+        assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
+
+        // Another owner: UNB's faucet isn't theirs, and with no gas a write is refused and nothing pays it.
+        let other = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&other).unwrap();
+        let them = owner_address(&other).unwrap();
+        assert!(faucet(&chain, &other, 1.0).await.unwrap_err().contains("minted only by"));
+        let e = deposit(&chain, &other, 1.0).await.unwrap_err();
+        assert!(e.contains(&format!("{them:#x}")) && e.contains("arc-testnet USDC"), "{e}");
+        assert_eq!(probe.get_balance(them).await.unwrap(), U256::ZERO, "no cheat paid its gas");
+
+        // An RPC that answers as another chain is never taken for the network.
+        std::env::set_var("UNBROWSE_RPC", format!("http://127.0.0.1:{other_port}"));
+        let e = Chain::default().start().await.unwrap_err();
+        assert!(e.contains("is chain 31337, not arc-testnet"), "{e}");
+
+        for c in [&mut stand_in, &mut other_chain] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        std::env::remove_var("UNBROWSE_CHAIN");
+        std::env::remove_var("UNBROWSE_RPC");
+        set_live(None);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A node on Arc testnet itself, read only: the RPC answers as Arc testnet, the registry is there, and the node
+    /// starts whether or not the built-in file records Settlement yet. Nothing is signed or sent. Needs the network:
+    /// `cargo test -p unbrowse-node-app a_node_starts_on_arc_testnet -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the network"]
+    async fn a_node_starts_on_arc_testnet() {
+        let scratch = std::env::temp_dir().join(format!("unbrowse-arc-testnet-test-{}", std::process::id()));
+        std::env::set_var("UNBROWSE_HOME", &scratch);
+        std::env::set_var("UNBROWSE_CHAIN", "arc-testnet");
+        std::env::remove_var("UNBROWSE_RPC");
+        let chain = Chain::default();
+        let d = chain.start().await.expect("Arc testnet answers as itself");
+        match network_file(&arc::ARC_TESTNET).unwrap().deployment {
+            Some(f) => assert_eq!(d.map(|d| d.settlement), Some(f.settlement)),
+            None => assert_eq!(chain.deployed().unwrap_err(), "Settlement isn't deployed on arc-testnet yet"),
+        }
+        let net = crate::erc8004::registry_of(&chain).expect("the registry, by chain ID");
+        let p = ProviderBuilder::new().connect_http(url());
+        assert!(!p.get_code_at(net.identity).await.unwrap().is_empty(), "the real IdentityRegistry");
+        assert!(chain.registry_from().unwrap() <= p.get_block_number().await.unwrap());
+        std::env::remove_var("UNBROWSE_CHAIN");
+        set_live(None);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
     fn a_devnet_mark_is_named_by_its_secret_alone() {
         let (a, x) = mark_of(&[1; 32]);
         assert_eq!((a, x), mark_of(&[1; 32]));
@@ -1424,7 +1937,7 @@ mod tests {
         std::env::set_var("UNBROWSE_HOME", &scratch);
         std::env::set_var("UNBROWSE_DEVNET_PORT", "8597");
         let chain = Chain::default();
-        let d = chain.start().await.expect("chain");
+        let d = chain.start().await.expect("chain").expect("the devnet's contracts");
         let p = ProviderBuilder::new().connect_http(url());
         assert_eq!(d.chain_id, arc::ARC_TESTNET.chain_id);
         assert!(!p.get_code_at(arc::ARC_TESTNET.identity).await.unwrap().is_empty(), "the real IdentityRegistry");
@@ -1482,7 +1995,7 @@ mod tests {
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
         let chain = Chain::default();
-        let d = chain.start().await.expect("chain");
+        let d = chain.start().await.expect("chain").expect("the devnet's contracts");
         println!("deployed UNB {:#x} Settlement {:#x}", d.unb, d.settlement);
 
         faucet(&chain, &keys, 50_000.0).await.unwrap();
