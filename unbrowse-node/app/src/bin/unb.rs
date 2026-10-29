@@ -30,17 +30,11 @@ fn main() -> ExitCode {
         eprintln!("set UNBROWSE_AGENT_TOKEN: make an agent key in the Unbrowse app (Wallet, New agent key)");
         return ExitCode::from(2);
     };
-    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
-    if let Err(e) = proven(&http, &base, &token) {
-        eprintln!("{e}");
-        return ExitCode::FAILURE;
-    }
-    let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(&token).send();
-    let post = |path: &str, body: Value| http.post(format!("{base}{path}")).bearer_auth(&token).json(&body).send();
-
-    let res = match args.first().map(String::as_str) {
-        Some("whoami") => get("/v1/whoami"),
-        Some("logins") => get("/v1/logins"),
+    // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
+    // reaches no one, so the token never leaves for it.
+    let req = match args.first().map(String::as_str) {
+        Some("whoami") => Req::Get("/v1/whoami".into(), None),
+        Some("logins") => Req::Get("/v1/logins".into(), None),
         Some("browse") if args.len() >= 2 => {
             let (mut steps, mut site, mut goal) = (Vec::new(), String::new(), String::new());
             let mut rest = args[1..].iter();
@@ -51,24 +45,31 @@ fn main() -> ExitCode {
                     _ => steps.push(a.clone()),
                 }
             }
-            post("/v1/browse", json!({ "do": steps, "site": site, "goal": goal }))
+            Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal }))
         }
-        Some("search") => {
-            let q = args[1..].join(" ");
-            http.get(format!("{base}/v1/routes")).query(&[("q", q)]).bearer_auth(&token).send()
-        }
+        Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
         Some("do") if args.len() >= 2 => {
             let (goal, url, inputs, pays_usd) = parts(&args[1..]);
-            post("/v1/do", json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "pays_usd": pays_usd }))
+            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "pays_usd": pays_usd }))
         }
         Some("call") if args.len() >= 2 => {
             let (_, _, inputs, pays_usd) = parts(&args[2..]);
-            post(&format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "pays_usd": pays_usd }))
+            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "pays_usd": pays_usd }))
         }
         _ => {
             eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--pays-usd N] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--pays-usd N] | unb logins | unb whoami");
             return ExitCode::from(2);
         }
+    };
+    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
+    if let Err(e) = proven(&http, &base, &token) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let res = match req {
+        Req::Get(path, None) => http.get(format!("{base}{path}")).bearer_auth(&token).send(),
+        Req::Get(path, Some(q)) => http.get(format!("{base}{path}")).query(&[("q", q)]).bearer_auth(&token).send(),
+        Req::Post(path, body) => http.post(format!("{base}{path}")).bearer_auth(&token).json(&body).send(),
     };
     match res.and_then(|r| r.json::<Value>()) {
         Ok(v) => {
@@ -80,6 +81,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// One request to the node: a GET (with a search query, for `search`) or a POST with its body.
+enum Req {
+    Get(String, Option<String>),
+    Post(String, Value),
 }
 
 /// Asks what listens at `base` to answer a fresh challenge with `token` (`unbrowse_core::node_proof`) before the token
