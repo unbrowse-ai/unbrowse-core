@@ -1,0 +1,1082 @@
+//! Website passkeys in the vault. Off unless the owner turns it on (`unbrowse-node passkey on`, Settings `passkeys`,
+//! or `UNBROWSE_PASSKEYS=1`, which wins either way).
+//!
+//! A headless browser has no authenticator, so a site that asks for a passkey ("verify it's you") stops an agent
+//! until a person acts. The owner enrols a passkey once per site, while the node's browser is signed in there: the
+//! node attaches a virtual authenticator (Chrome's WebAuthn domain, over DevTools) to the site's pages, the site's own
+//! "add a passkey" flow makes the credential on it, and the node keeps the credential in the vault. From then on,
+//! whenever the node's browser is on that site, the node attaches the authenticator with the credential loaded, so
+//! the site's passkey prompt completes with no one there, and the signature counter goes back into the vault.
+//!
+//! What is kept, and where: `passkeys.json` lists each passkey by site, account and a short name. The credential
+//! itself (its id, user handle, private key and counter) is sealed (`unbrowse_core::Sealer`, under a key derived from
+//! the root key in the Keychain) and never written in the clear, logged, shown, or sent to a peer: nothing here is
+//! announced or served, it is this node's alone, like its logins. Only the browser's pages get it, and Chrome checks
+//! the passkey's site against the page before it signs. A credential a site makes when no enrolment was asked for is
+//! not kept: enrolment is the owner's, one site at a time. Every sign-in with a stored passkey is a line in the
+//! activity log (the site and when, nothing more).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_browser_core::cdp::client::CdpClient;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use unbrowse_core::{KeyStore, RootKey, Sealer};
+use unbrowse_learn::identity::site_of;
+use zeroize::Zeroize;
+
+use crate::store::{self, Activity};
+
+/// What an owner is told when passkeys are off.
+pub const OFF: &str = "passkeys are off: the owner turns them on with `unbrowse-node passkey on` (or UNBROWSE_PASSKEYS=1)";
+
+/// One passkey, as `passkeys.json` keeps it: who and where in the clear, the credential sealed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Passkey {
+    /// A short name for it, from its credential id; never the id itself.
+    pub id: String,
+    /// The site it signs in to: the credential's relying party, as the site named it (`google.com`).
+    pub site: String,
+    /// The account the site made it for, as the site named it, if it did.
+    #[serde(default)]
+    pub account: String,
+    pub created: u64,
+    /// When the node last signed in with it.
+    #[serde(default)]
+    pub used: Option<u64>,
+    /// The credential, sealed, in base64. Never shown: [`View`] is what leaves the node's files.
+    sealed: String,
+}
+
+/// A passkey as the owner sees it: no credential, no key, no counter.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct View {
+    pub id: String,
+    pub site: String,
+    pub account: String,
+    pub created: u64,
+    pub used: Option<u64>,
+}
+
+impl From<&Passkey> for View {
+    fn from(p: &Passkey) -> View {
+        View { id: p.id.clone(), site: p.site.clone(), account: p.account.clone(), created: p.created, used: p.used }
+    }
+}
+
+/// The credential, as the browser's virtual authenticator holds it. Lives only in memory and sealed on disk; the
+/// strings are wiped when it is dropped.
+#[derive(Serialize, Deserialize)]
+struct Secret {
+    credential_id: String,
+    rp_id: String,
+    #[serde(default)]
+    user_handle: String,
+    private_key: String,
+    sign_count: u64,
+    #[serde(default)]
+    resident: bool,
+    #[serde(default)]
+    user_name: String,
+    #[serde(default)]
+    backup_eligibility: Option<bool>,
+    #[serde(default)]
+    backup_state: Option<bool>,
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.credential_id.zeroize();
+        self.user_handle.zeroize();
+        self.private_key.zeroize();
+    }
+}
+
+impl Secret {
+    /// A credential as DevTools gives it (`WebAuthn.Credential`).
+    fn from_cdp(c: &Value) -> Option<Secret> {
+        let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let secret = Secret {
+            credential_id: s("credentialId"),
+            rp_id: s("rpId"),
+            user_handle: s("userHandle"),
+            private_key: s("privateKey"),
+            sign_count: c.get("signCount").and_then(Value::as_u64).unwrap_or(0),
+            resident: c.get("isResidentCredential").and_then(Value::as_bool).unwrap_or(false),
+            user_name: s("userName"),
+            backup_eligibility: c.get("backupEligibility").and_then(Value::as_bool),
+            backup_state: c.get("backupState").and_then(Value::as_bool),
+        };
+        (!secret.credential_id.is_empty() && !secret.rp_id.is_empty() && !secret.private_key.is_empty()).then_some(secret)
+    }
+
+    /// The credential as `WebAuthn.addCredential` takes it.
+    fn to_cdp(&self) -> Value {
+        let mut c = json!({
+            "credentialId": self.credential_id,
+            "isResidentCredential": self.resident,
+            "rpId": self.rp_id,
+            "privateKey": self.private_key,
+            "signCount": self.sign_count,
+        });
+        if !self.user_handle.is_empty() {
+            c["userHandle"] = json!(self.user_handle);
+        }
+        if !self.user_name.is_empty() {
+            c["userName"] = json!(self.user_name);
+        }
+        if let Some(b) = self.backup_eligibility {
+            c["backupEligibility"] = json!(b);
+        }
+        if let Some(b) = self.backup_state {
+            c["backupState"] = json!(b);
+        }
+        c
+    }
+}
+
+/// The short name a credential goes by: the start of its id's hash, so the list names it without holding it.
+fn short_id(credential_id: &str) -> String {
+    hex::encode(&Sha256::digest(credential_id.as_bytes())[..6])
+}
+
+/// Whether a passkey for relying party `rp_id` belongs on `site`: the same registrable site, never a lookalike.
+fn fits(rp_id: &str, site: &str) -> bool {
+    let s = site_of(rp_id);
+    !s.is_empty() && s == site_of(site)
+}
+
+/// The site an owner named, as an origin (`https://accounts.google.com`) or a host: its registrable site.
+pub fn site_arg(given: &str) -> Result<String, String> {
+    let given = given.trim();
+    let host = match url::Url::parse(given) {
+        Ok(u) if u.host_str().is_some() => u.host_str().unwrap_or_default().to_string(),
+        _ => given.trim_start_matches("https://").trim_start_matches("http://").split(['/', ':']).next().unwrap_or_default().to_string(),
+    };
+    let site = site_of(&host);
+    if site.is_empty() || !(site.contains('.') || site == "localhost") {
+        return Err("name the site, like google.com or https://accounts.google.com".into());
+    }
+    Ok(site)
+}
+
+/// Whether passkeys are on: `UNBROWSE_PASSKEYS` when it says, else the owner's setting.
+pub fn enabled() -> bool {
+    flag(std::env::var("UNBROWSE_PASSKEYS").ok().as_deref(), store::load_settings().passkeys)
+}
+
+fn flag(env: Option<&str>, setting: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => setting,
+    }
+}
+
+/// Turns passkeys on or off in the owner's settings.
+pub fn set_enabled(on: bool) -> Result<(), String> {
+    let mut s = store::load_settings();
+    s.passkeys = on;
+    store::save_settings(&s)
+}
+
+/// The sealer for passkeys, from the root key.
+pub fn sealer(keys: &dyn KeyStore) -> Result<Sealer, String> {
+    Ok(Sealer::from_root(&RootKey::load(keys).map_err(|e| e.to_string())?, "passkey"))
+}
+
+// ---- the vault's list ----
+
+fn file(dir: &Path) -> PathBuf {
+    dir.join("passkeys.json")
+}
+
+/// Every passkey kept in `dir`.
+pub fn list_in(dir: &Path) -> Vec<Passkey> {
+    store::read_json(&file(dir))
+}
+
+/// The passkeys this node keeps, as the owner sees them.
+pub fn list() -> Vec<View> {
+    list_in(&store::home()).iter().map(View::from).collect()
+}
+
+/// What a sealed credential is bound to: its entry's site and name.
+fn about(p: &Passkey) -> Vec<u8> {
+    format!("unbrowse/passkey/v1|{}|{}", p.site, p.id).into_bytes()
+}
+
+fn seal_into(sealer: &Sealer, p: &mut Passkey, s: &Secret) -> Result<(), String> {
+    let plain = zeroize::Zeroizing::new(serde_json::to_vec(s).map_err(|e| e.to_string())?);
+    let sealed = sealer.seal(&about(p), &plain).map_err(|e| e.to_string())?;
+    p.sealed = base64::engine::general_purpose::STANDARD.encode(sealed);
+    Ok(())
+}
+
+fn open(sealer: &Sealer, p: &Passkey) -> Result<Secret, String> {
+    let sealed = base64::engine::general_purpose::STANDARD.decode(&p.sealed).map_err(|_| format!("passkey {} is damaged", p.id))?;
+    let plain = sealer.open(&about(p), &sealed).map_err(|e| format!("passkey {}: {e}", p.id))?;
+    serde_json::from_slice(&plain).map_err(|_| format!("passkey {} is damaged", p.id))
+}
+
+/// Keeps a credential in `dir`'s vault, sealed. The same credential again replaces its entry.
+fn keep(dir: &Path, sealer: &Sealer, s: &Secret) -> Result<Passkey, String> {
+    let mut all = list_in(dir);
+    let id = short_id(&s.credential_id);
+    let mut p = Passkey { id: id.clone(), site: s.rp_id.clone(), account: s.user_name.clone(), created: store::now(), used: None, sealed: String::new() };
+    seal_into(sealer, &mut p, s)?;
+    all.retain(|k| k.id != id);
+    all.push(p.clone());
+    store::write_json(&file(dir), &all)?;
+    Ok(p)
+}
+
+/// The credentials kept in `dir` for `site`, opened.
+fn secrets_for(dir: &Path, sealer: &Sealer, site: &str) -> Vec<(Passkey, Secret)> {
+    list_in(dir).into_iter().filter(|p| fits(&p.site, site)).filter_map(|p| open(sealer, &p).ok().map(|s| (p, s))).collect()
+}
+
+/// Writes a passkey's new signature counter back, sealed, and when it was used.
+fn set_count(dir: &Path, sealer: &Sealer, id: &str, count: u64, used: Option<u64>) -> Result<(), String> {
+    let mut all = list_in(dir);
+    let p = all.iter_mut().find(|p| p.id == id).ok_or("no such passkey")?;
+    let mut s = open(sealer, p)?;
+    if count > s.sign_count {
+        s.sign_count = count;
+        seal_into(sealer, p, &s)?;
+    }
+    if used.is_some() {
+        p.used = used;
+    }
+    store::write_json(&file(dir), &all)
+}
+
+/// Removes a passkey from `dir`'s vault.
+pub fn remove_in(dir: &Path, id: &str) -> Result<View, String> {
+    let mut all = list_in(dir);
+    let i = all.iter().position(|p| p.id == id.trim()).ok_or("no such passkey: `unbrowse-node passkey list` names them")?;
+    let gone = all.remove(i);
+    store::write_json(&file(dir), &all)?;
+    Ok(View::from(&gone))
+}
+
+/// Removes a passkey from the vault, and says what is left to do: the site still lists it.
+pub fn remove(id: &str, who: &str) -> Result<String, String> {
+    let gone = remove_in(&store::home(), id)?;
+    note(&store::home(), who, &gone.site, "Removed a stored passkey", None);
+    let account = if gone.account.is_empty() { String::new() } else { format!(" for {}", gone.account) };
+    Ok(format!(
+        "removed passkey {}{account} on {}. The site still lists it: delete it on {}'s account page (security, passkeys) too, or anyone holding a copy could still sign in with it",
+        gone.id, gone.site, gone.site
+    ))
+}
+
+fn note(dir: &Path, who: &str, site: &str, what: &str, note: Option<String>) {
+    store::log_activity_in(dir, &Activity {
+        at: store::now(),
+        who: who.into(),
+        site: site.into(),
+        what: what.into(),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note,
+    });
+}
+
+// ---- the browser's authenticator ----
+
+/// Where a browser's DevTools answer: the node's own browser for a site, or an address the owner gave.
+#[derive(Clone, Debug)]
+pub enum Browser {
+    /// The node's browser for the site (`browse::cdp_of`): all its pages are the site's.
+    Node,
+    /// A DevTools address the owner named: `ws://…`, `http://host:port` or a port on 127.0.0.1. Only its pages on the
+    /// site get the authenticator.
+    At(String),
+}
+
+impl Browser {
+    fn name(&self) -> String {
+        match self {
+            Browser::Node => "node".into(),
+            Browser::At(a) => a.clone(),
+        }
+    }
+}
+
+/// A browser being watched for one site: its authenticator holds the site's passkeys while the browser runs.
+struct Guard {
+    site: String,
+    at: String,
+    /// Until when (ms) a new credential the site makes is kept: an enrolment the owner asked for.
+    armed: Mutex<Option<u64>>,
+    alive: AtomicBool,
+}
+
+static GUARDS: Mutex<Vec<Arc<Guard>>> = Mutex::new(Vec::new());
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn guard_of(site: &str, at: &str) -> Option<Arc<Guard>> {
+    let mut all = GUARDS.lock().unwrap();
+    all.retain(|g| g.alive.load(Ordering::SeqCst));
+    all.iter().find(|g| g.site == site && g.at == at).cloned()
+}
+
+/// Has a guard hold `site`'s passkeys in `browser`, once it is up: the one already watching, or a new one on its own
+/// thread for as long as the browser answers.
+fn watch(site: &str, browser: &Browser, ws: Option<String>, sealer: Sealer, dir: PathBuf) -> Result<Arc<Guard>, String> {
+    let g = {
+        // Registered before it is up, so two browse commands at once start one guard, not two authenticators.
+        let mut all = GUARDS.lock().unwrap();
+        all.retain(|g| g.alive.load(Ordering::SeqCst));
+        if let Some(g) = all.iter().find(|g| g.site == site && g.at == browser.name()) {
+            return Ok(g.clone());
+        }
+        let g = Arc::new(Guard { site: site.to_string(), at: browser.name(), armed: Mutex::new(None), alive: AtomicBool::new(true) });
+        all.push(g.clone());
+        g
+    };
+    let (ready, up) = std::sync::mpsc::channel();
+    let (g2, browser) = (g.clone(), browser.clone());
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                g2.alive.store(false, Ordering::SeqCst);
+                let _ = ready.send(Err(e.to_string()));
+                return;
+            }
+        };
+        let done = rt.block_on(run(&g2, &browser, ws, &sealer, &dir, &ready));
+        g2.alive.store(false, Ordering::SeqCst);
+        if let Err(e) = done {
+            let _ = ready.send(Err(e.clone()));
+            eprintln!("passkeys: {}: {e}", g2.site);
+        }
+    });
+    let up = match up.recv_timeout(Duration::from_secs(20)) {
+        Ok(Ok(())) => return Ok(g),
+        Ok(Err(e)) => e,
+        Err(_) => "the browser's DevTools didn't answer".into(),
+    };
+    g.alive.store(false, Ordering::SeqCst);
+    Err(up)
+}
+
+/// Signs in with stored passkeys in the node's browser for `site`, if the vault holds any for it: called around every
+/// browse command. Quiet and cheap when passkeys are off, the site has none, or the browser is already watched.
+pub fn on_browse(site: &str, keys: &dyn KeyStore) {
+    if !enabled() || guard_of(site, "node").is_some() || !list_in(&store::home()).iter().any(|p| fits(&p.site, site)) {
+        return;
+    }
+    let Some(ws) = crate::browse::cdp_of(site) else { return };
+    let Ok(sealer) = sealer(keys) else { return };
+    if let Err(e) = watch(site, &Browser::Node, Some(ws), sealer, store::home()) {
+        eprintln!("passkeys: {site}: {e}");
+    }
+}
+
+/// What an enrolment waits for.
+#[derive(Debug, Serialize)]
+pub struct Armed {
+    pub site: String,
+    /// Until when (ms since the epoch) a passkey the site makes is kept.
+    pub until: u64,
+    pub how: String,
+}
+
+/// Arms an enrolment for `site` in `browser` for `minutes`: the next passkey the site makes there is kept. The
+/// browser must already be open on the site, signed in; the site's own "add a passkey" flow, driven by the owner or
+/// an agent, then makes the credential on the node's authenticator.
+pub fn enrol(site: &str, browser: &Browser, minutes: u64, keys: &dyn KeyStore) -> Result<Armed, String> {
+    enrol_in(site, browser, minutes, keys, store::home())
+}
+
+fn enrol_in(site: &str, browser: &Browser, minutes: u64, keys: &dyn KeyStore, dir: PathBuf) -> Result<Armed, String> {
+    if !enabled() {
+        return Err(OFF.into());
+    }
+    let site = site_arg(site)?;
+    let g = start(&site, browser, sealer(keys)?, dir.clone())?;
+    let until = now_ms() + minutes.clamp(1, 30) * 60_000;
+    *g.armed.lock().unwrap() = Some(until);
+    note(&dir, "You", &site, "Waiting to enrol a passkey", None);
+    Ok(Armed {
+        site: site.clone(),
+        until,
+        how: format!("on {site}, open the account's security settings and add a passkey (\"Create a passkey\"); the node keeps the one it makes"),
+    })
+}
+
+/// Starts holding `site`'s stored passkeys in `browser`, for a browser the node doesn't run (`Browser::At`); the
+/// node's own browser is watched by itself as it browses. Says how many passkeys it holds.
+pub fn use_in(site: &str, browser: &Browser, keys: &dyn KeyStore) -> Result<usize, String> {
+    hold(site, browser, keys, store::home())
+}
+
+fn hold(site: &str, browser: &Browser, keys: &dyn KeyStore, dir: PathBuf) -> Result<usize, String> {
+    if !enabled() {
+        return Err(OFF.into());
+    }
+    let site = site_arg(site)?;
+    let held = list_in(&dir).iter().filter(|p| fits(&p.site, &site)).count();
+    if held == 0 {
+        return Err(format!("the vault holds no passkey for {site}: enrol one first"));
+    }
+    start(&site, browser, sealer(keys)?, dir)?;
+    Ok(held)
+}
+
+fn start(site: &str, browser: &Browser, sealer: Sealer, dir: PathBuf) -> Result<Arc<Guard>, String> {
+    let ws = match browser {
+        Browser::Node => Some(crate::browse::cdp_of(site).ok_or(format!("open {site} in the node's browser and sign in first: its browser isn't running"))?),
+        Browser::At(_) => None,
+    };
+    watch(site, browser, ws, sealer, dir)
+}
+
+/// The DevTools WebSocket for an address the owner gave: on this machine only, since the credential crosses it.
+async fn devtools(at: &str) -> Result<String, String> {
+    let at = at.trim();
+    let bad = || format!("{at} isn't a DevTools address on this machine: give ws://127.0.0.1:…, http://127.0.0.1:port or a port");
+    let with_scheme = if at.contains("://") { at.to_string() } else if at.bytes().all(|b| b.is_ascii_digit()) { format!("http://127.0.0.1:{at}") } else { format!("http://{at}") };
+    let u = url::Url::parse(&with_scheme).map_err(|_| bad())?;
+    if !local(u.host_str().unwrap_or_default()) {
+        return Err(format!("{at} is another machine: a passkey goes over DevTools in the clear, so only a browser on this machine gets one"));
+    }
+    match u.scheme() {
+        "ws" => Ok(with_scheme),
+        "http" => agent_browser_core::cdp::discovery::discover_cdp_url(u.host_str().unwrap_or_default(), u.port().ok_or_else(bad)?, None).await,
+        _ => Err(bad()),
+    }
+}
+
+/// Whether a DevTools host is this machine.
+fn local(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// One page's authenticator.
+struct Page {
+    session: String,
+    authenticator: String,
+}
+
+struct Watcher<'a> {
+    cdp: CdpClient,
+    guard: &'a Guard,
+    browser: &'a Browser,
+    sealer: &'a Sealer,
+    dir: &'a Path,
+    pages: HashMap<String, Page>,
+    /// Each passkey the authenticators hold, by short name: the highest counter seen.
+    known: HashMap<String, u64>,
+    /// The counter each passkey's last sign-in was logged at.
+    heard: HashMap<String, u64>,
+    /// Credentials the site made with no enrolment asked for, already refused.
+    refused: HashSet<String>,
+}
+
+const EVENTS: &[&str] = &["WebAuthn.credentialAdded", "WebAuthn.credentialAsserted", "Target.targetCreated", "Target.targetInfoChanged"];
+
+async fn run(g: &Guard, browser: &Browser, ws: Option<String>, sealer: &Sealer, dir: &Path, ready: &std::sync::mpsc::Sender<Result<(), String>>) -> Result<(), String> {
+    let ws = match (ws, browser) {
+        (Some(ws), _) => ws,
+        (None, Browser::At(at)) => devtools(at).await?,
+        (None, Browser::Node) => return Err("the node's browser isn't running".into()),
+    };
+    let cdp = CdpClient::connect(&ws).await.map_err(|e| format!("couldn't reach the browser's DevTools: {e}"))?;
+    let mut events = cdp.subscribe_methods(EVENTS);
+    cdp.send_command("Target.setDiscoverTargets", Some(json!({ "discover": true })), None).await?;
+    let mut w = Watcher { cdp, guard: g, browser, sealer, dir, pages: HashMap::new(), known: HashMap::new(), heard: HashMap::new(), refused: HashSet::new() };
+    w.reconcile().await?;
+    let _ = ready.send(Ok(()));
+    let mut tick = tokio::time::interval(Duration::from_millis(750));
+    loop {
+        tokio::select! {
+            e = events.recv() => {
+                let Some(e) = e else { break };
+                match e.method.as_str() {
+                    "WebAuthn.credentialAsserted" => w.asserted(&e.params),
+                    // The event carries the credential whole: kept or refused now, before anything can turn the page's
+                    // authenticator off and take the credential with it.
+                    "WebAuthn.credentialAdded" => w.added(&e.params["credential"]),
+                    "Target.targetCreated" | "Target.targetInfoChanged" => w.consider(&e.params["targetInfo"]).await,
+                    _ => {}
+                }
+                if e.method.starts_with("WebAuthn.") && w.reconcile().await.is_err() {
+                    break;
+                }
+            }
+            _ = tick.tick() => {
+                if w.reconcile().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = w.cdp.close().await;
+    Ok(())
+}
+
+impl Watcher<'_> {
+    fn site(&self) -> &str {
+        &self.guard.site
+    }
+
+    /// Attaches the authenticator to a page that should have it: every page of the node's browser for the site (it
+    /// is the site's own, so the authenticator is there before the page asks), or a page on the site in another.
+    async fn consider(&mut self, t: &Value) {
+        let (id, kind, url) = (t["targetId"].as_str().unwrap_or_default(), t["type"].as_str().unwrap_or_default(), t["url"].as_str().unwrap_or_default());
+        if kind != "page" || id.is_empty() || self.pages.contains_key(id) {
+            return;
+        }
+        let on_site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| fits(h, self.site()))).unwrap_or(false);
+        if matches!(self.browser, Browser::At(_)) && !on_site {
+            return;
+        }
+        if let Ok(page) = self.attach(id).await {
+            self.pages.insert(id.to_string(), page);
+        }
+    }
+
+    async fn attach(&self, target: &str) -> Result<Page, String> {
+        let s = self.cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": target, "flatten": true })), None).await?;
+        let session = s["sessionId"].as_str().ok_or("no session")?.to_string();
+        let authenticator = self.arm(&session).await?;
+        Ok(Page { session, authenticator })
+    }
+
+    /// Turns on a page's virtual authenticator over `session`, and says its id. Chrome turns a page's authenticators
+    /// off whenever any DevTools session on it detaches (another client's included), so this runs again then.
+    async fn arm(&self, session: &str) -> Result<String, String> {
+        let session = session.to_string();
+        self.cdp.send_command("WebAuthn.enable", Some(json!({ "enableUI": false })), Some(&session)).await?;
+        let options = json!({
+            "protocol": "ctap2",
+            "ctap2Version": "ctap2_1",
+            "transport": "internal",
+            "hasResidentKey": true,
+            "hasUserVerification": true,
+            "isUserVerified": true,
+            "automaticPresenceSimulation": true,
+        });
+        let a = self.cdp.send_command("WebAuthn.addVirtualAuthenticator", Some(json!({ "options": options })), Some(&session)).await?;
+        Ok(a["authenticatorId"].as_str().ok_or("no authenticator")?.to_string())
+    }
+
+    /// A sign-in with a stored passkey, as the browser reports it: one line in the activity log.
+    fn asserted(&mut self, p: &Value) {
+        let c = &p["credential"];
+        let id = short_id(c["credentialId"].as_str().unwrap_or_default());
+        if !self.known.contains_key(&id) {
+            return;
+        }
+        let count = c["signCount"].as_u64().unwrap_or(0);
+        if count > 0 && self.heard.get(&id).is_some_and(|h| count <= *h) {
+            return;
+        }
+        self.used(&id, count);
+    }
+
+    fn added(&mut self, c: &Value) {
+        let id = short_id(c["credentialId"].as_str().unwrap_or_default());
+        let kept = list_in(self.dir).iter().any(|p| p.id == id);
+        if !kept && !self.known.contains_key(&id) && !self.refused.contains(&id) {
+            self.new_credential(c, &id);
+        }
+    }
+
+    fn used(&mut self, id: &str, count: u64) {
+        self.heard.insert(id.to_string(), count);
+        let now = store::now();
+        let _ = set_count(self.dir, self.sealer, id, count, Some(now));
+        let site = list_in(self.dir).into_iter().find(|p| p.id == id).map(|p| p.site).unwrap_or_else(|| self.site().to_string());
+        note(self.dir, "Node", &site, "Signed in with a stored passkey", None);
+    }
+
+    async fn credentials(&self, page: &Page) -> Result<Vec<Value>, String> {
+        let r = self.cdp.send_command("WebAuthn.getCredentials", Some(json!({ "authenticatorId": page.authenticator })), Some(&page.session)).await?;
+        Ok(r["credentials"].as_array().cloned().unwrap_or_default())
+    }
+
+    async fn drop_credential(&self, page: &Page, credential_id: &str) {
+        let _ = self
+            .cdp
+            .send_command("WebAuthn.removeCredential", Some(json!({ "authenticatorId": page.authenticator, "credentialId": credential_id })), Some(&page.session))
+            .await;
+    }
+
+    /// Brings every page's authenticator in line with the vault, and the vault with what the pages did: a credential
+    /// an enrolment was waiting for is kept, one nobody asked for is refused, a sign-in's counter is written back,
+    /// a passkey the owner removed leaves the pages, and a kept one the pages lack (or hold at an older counter) is
+    /// loaded. Fails only when the browser has gone.
+    async fn reconcile(&mut self) -> Result<(), String> {
+        let targets = self.cdp.send_command("Target.getTargets", None, None).await?;
+        let infos = targets["targetInfos"].as_array().cloned().unwrap_or_default();
+        let live: HashSet<String> = infos.iter().filter_map(|t| t["targetId"].as_str().map(String::from)).collect();
+        self.pages.retain(|id, _| live.contains(id));
+        for t in &infos {
+            self.consider(t).await;
+        }
+        let kept: HashSet<String> = list_in(self.dir).into_iter().filter(|p| fits(&p.site, self.site())).map(|p| p.id).collect();
+
+        // What each page's authenticator holds now: short name -> (credential id, counter).
+        let mut fetched = Vec::new();
+        for (target, page) in &self.pages {
+            fetched.push((target.clone(), self.credentials(page).await));
+        }
+        let mut held: HashMap<String, HashMap<String, (String, u64)>> = HashMap::new();
+        for (target, creds) in fetched {
+            // A page whose authenticator Chrome turned off (another DevTools session left it) is armed again on the
+            // same session, empty, and gets its passkeys below. Never a second session: an authenticator left on one
+            // the node no longer reads could take a credential unseen. A page that can't be armed is left until its
+            // target goes.
+            let creds = match creds {
+                Ok(c) => c,
+                Err(_) => {
+                    let session = self.pages[&target].session.clone();
+                    let Ok(authenticator) = self.arm(&session).await else { continue };
+                    if let Some(p) = self.pages.get_mut(&target) {
+                        p.authenticator = authenticator;
+                    }
+                    Vec::new()
+                }
+            };
+            let mut on = HashMap::new();
+            for c in &creds {
+                let cid = c["credentialId"].as_str().unwrap_or_default().to_string();
+                let count = c["signCount"].as_u64().unwrap_or(0);
+                let id = short_id(&cid);
+                if !kept.contains(&id) && !self.known.contains_key(&id) && !self.refused.contains(&id) {
+                    self.new_credential(c, &id);
+                }
+                on.insert(id, (cid, count));
+            }
+            held.insert(target, on);
+        }
+        let kept: HashSet<String> = list_in(self.dir).into_iter().filter(|p| fits(&p.site, self.site())).map(|p| p.id).collect();
+
+        // Refused, or removed from the vault: off every page.
+        for (target, on) in &held {
+            let page = &self.pages[target];
+            for (id, (cid, _)) in on {
+                if !kept.contains(id) {
+                    self.drop_credential(page, cid).await;
+                }
+            }
+        }
+        self.known.retain(|id, _| kept.contains(id));
+
+        // Counters: the highest any page reached is the passkey's, and the vault's.
+        for on in held.values() {
+            for (id, (_, count)) in on {
+                if !kept.contains(id) {
+                    continue;
+                }
+                let before = self.known.get(id).copied();
+                if before.is_some_and(|b| *count > b) {
+                    self.known.insert(id.clone(), *count);
+                    if self.heard.get(id).is_none_or(|h| count > h) {
+                        self.used(id, *count);
+                    } else {
+                        let _ = set_count(self.dir, self.sealer, id, *count, None);
+                    }
+                }
+            }
+        }
+
+        // Loading: every kept passkey on every page, at its latest counter.
+        let missing = held.values().any(|on| kept.iter().any(|id| on.get(id).is_none_or(|(_, c)| self.known.get(id).is_some_and(|k| c < k))));
+        if missing {
+            for (p, mut s) in secrets_for(self.dir, self.sealer, self.site()) {
+                let count = s.sign_count.max(self.known.get(&p.id).copied().unwrap_or(0));
+                s.sign_count = count;
+                for (target, page) in &self.pages {
+                    let Some(on) = held.get(target) else { continue };
+                    let has = on.get(&p.id);
+                    if has.is_some_and(|(_, c)| *c >= count) {
+                        continue;
+                    }
+                    if let Some((cid, _)) = has {
+                        self.drop_credential(page, cid).await;
+                    }
+                    let _ = self
+                        .cdp
+                        .send_command("WebAuthn.addCredential", Some(json!({ "authenticatorId": page.authenticator, "credential": s.to_cdp() })), Some(&page.session))
+                        .await
+                        .map_err(|_| "the browser refused the passkey".to_string());
+                }
+                self.known.insert(p.id.clone(), count);
+                self.heard.entry(p.id.clone()).or_insert(count);
+            }
+        }
+        Ok(())
+    }
+
+    /// A credential the site just made on the authenticator: kept when an enrolment for this site is waiting, else
+    /// refused (it leaves the page on this pass, and the owner is told to delete it on the site).
+    fn new_credential(&mut self, c: &Value, id: &str) {
+        let armed = self.guard.armed.lock().unwrap().is_some_and(|until| now_ms() < until);
+        let secret = Secret::from_cdp(c);
+        match secret {
+            Some(s) if armed && fits(&s.rp_id, self.site()) => match keep(self.dir, self.sealer, &s) {
+                Ok(p) => {
+                    *self.guard.armed.lock().unwrap() = None;
+                    self.known.insert(p.id.clone(), s.sign_count);
+                    self.heard.insert(p.id.clone(), s.sign_count);
+                    let account = if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) };
+                    note(self.dir, "You", &p.site, &format!("Enrolled a passkey{account}"), None);
+                }
+                Err(e) => eprintln!("passkeys: {}: couldn't keep the new passkey: {e}", self.site()),
+            },
+            _ => {
+                self.refused.insert(id.to_string());
+                note(
+                    self.dir,
+                    "Node",
+                    self.site(),
+                    "Refused a passkey the site made: no enrolment was asked for",
+                    Some("the site may list it: delete it on the site's account page".into()),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("unbrowse-passkey-{name}-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn root() -> unbrowse_core::MemoryStore {
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        keys
+    }
+
+    /// Every way the credential's secrets could be written out: as given, decoded, or re-encoded.
+    fn spellings(b64: &str) -> Vec<Vec<u8>> {
+        let raw = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        vec![
+            b64.as_bytes().to_vec(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw).into_bytes(),
+            hex::encode(&raw).into_bytes(),
+            raw,
+        ]
+    }
+
+    fn credential() -> Value {
+        json!({
+            "credentialId": base64::engine::general_purpose::STANDARD.encode(b"credential-id-0123456789abcdef"),
+            "isResidentCredential": true,
+            "rpId": "example.com",
+            "privateKey": base64::engine::general_purpose::STANDARD.encode(b"-----not-a-real-pkcs8-private-key-but-long-enough-----"),
+            "userHandle": base64::engine::general_purpose::STANDARD.encode(b"user-handle-42"),
+            "signCount": 3,
+            "userName": "me@example.com"
+        })
+    }
+
+    #[test]
+    fn a_passkey_round_trips_sealed_and_nothing_secret_is_on_disk() {
+        let (dir, keys) = (temp("vault"), root());
+        let sealer = sealer(&keys).unwrap();
+        let c = credential();
+        let s = Secret::from_cdp(&c).unwrap();
+        let p = keep(&dir, &sealer, &s).unwrap();
+        assert_eq!((p.site.as_str(), p.account.as_str()), ("example.com", "me@example.com"));
+
+        let disk = std::fs::read(file(&dir)).unwrap();
+        for field in ["credentialId", "privateKey", "userHandle"] {
+            for spelled in spellings(c[field].as_str().unwrap()) {
+                assert!(!disk.windows(spelled.len()).any(|w| w == spelled.as_slice()), "{field} is on disk");
+            }
+        }
+        assert!(!String::from_utf8_lossy(&disk).contains("sign_count"), "the counter is sealed too");
+
+        let (back, opened) = secrets_for(&dir, &sealer, "www.example.com").pop().unwrap();
+        assert_eq!(back.id, p.id);
+        assert_eq!(opened.to_cdp(), c, "what goes back to the browser is what it gave");
+        assert!(secrets_for(&dir, &sealer, "example.org").is_empty(), "another site gets nothing");
+        assert!(secrets_for(&dir, &super::sealer(&root()).unwrap(), "example.com").is_empty(), "another node's key opens nothing");
+
+        // A sign-in's counter is written back, sealed, with when.
+        set_count(&dir, &sealer, &p.id, 9, Some(1234)).unwrap();
+        let (back, opened) = secrets_for(&dir, &sealer, "example.com").pop().unwrap();
+        assert_eq!((opened.sign_count, back.used), (9, Some(1234)));
+
+        // The list shows no secret.
+        let shown = serde_json::to_string(&list_in(&dir).iter().map(View::from).collect::<Vec<_>>()).unwrap();
+        assert!(!shown.contains(&back.sealed) && !shown.contains("sealed"));
+
+        // A sealed credential moved onto another entry doesn't open.
+        let mut all = list_in(&dir);
+        all[0].id = "000000000000".into();
+        store::write_json(&file(&dir), &all).unwrap();
+        assert!(secrets_for(&dir, &sealer, "example.com").is_empty());
+
+        assert!(remove_in(&dir, "000000000000").is_ok() && list_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passkeys_are_off_unless_turned_on() {
+        assert!(!store::Settings::default().passkeys);
+        assert!(!flag(None, false));
+        assert!(flag(Some("1"), false) && flag(Some("on"), false));
+        assert!(!flag(Some("0"), true), "the environment turns them off too");
+        assert!(flag(Some(""), true), "an empty variable leaves the setting");
+        let old: store::Settings = serde_json::from_str(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"auto_buy":true,"auto_buy_level":1.0}"#).unwrap();
+        assert!(!old.passkeys, "settings written before passkeys read as off");
+    }
+
+    /// A WebAuthn demo site, served on 127.0.0.1 for one test: a page that registers a passkey (sending its public key
+    /// to the server) and signs in with one (checking the signature against that key, the challenge and the counter).
+    const DEMO: &str = r#"<!doctype html><title>Passkey demo</title><script>
+const b64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const b64url = (b) => b64(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+// An ECDSA signature arrives DER-encoded; WebCrypto verifies the raw r || s.
+function raw(der) {
+  let i = 3;
+  const part = () => { const n = der[i]; let v = der.slice(i + 1, i + 1 + n); i += n + 2; while (v.length > 32) v = v.slice(1); const out = new Uint8Array(32); out.set(v, 32 - v.length); return out; };
+  const r = part(); const s = part(); const out = new Uint8Array(64); out.set(r); out.set(s, 32); return out;
+}
+// The node's authenticator attaches to a new tab within a moment; until then a request has nothing to answer it, so
+// each try gives up after a few seconds and the next one finds it.
+async function tries(n, f) {
+  for (let i = 1; ; i++) {
+    try { return await f(AbortSignal.timeout(3000)); } catch (e) { if (i >= n) throw e; }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+const register = (n = 5) => tries(n, async (signal) => {
+  const cred = await navigator.credentials.create({ signal, publicKey: {
+    challenge: crypto.getRandomValues(new Uint8Array(32)),
+    rp: { id: 'localhost', name: 'Demo' },
+    user: { id: new TextEncoder().encode('user-1'), name: 'me@demo.example', displayName: 'Me' },
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+    authenticatorSelection: { residentKey: 'required', userVerification: 'required' } } });
+  await fetch('/register', { method: 'POST', body: JSON.stringify({ id: cred.id, key: b64(cred.response.getPublicKey()) }) });
+  return cred.id;
+});
+const signin = (n = 5) => tries(n, async (signal) => {
+  const challenge = crypto.getRandomValues(new Uint8Array(32));
+  const a = await navigator.credentials.get({ signal, publicKey: { challenge, rpId: 'localhost', userVerification: 'required' } });
+  const { key } = await (await fetch('/key?id=' + a.id)).json();
+  const pub = await crypto.subtle.importKey('spki', unb64(key), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const authData = new Uint8Array(a.response.authenticatorData);
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', a.response.clientDataJSON));
+  const signed = new Uint8Array(authData.length + hash.length); signed.set(authData); signed.set(hash, authData.length);
+  const verified = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, raw(new Uint8Array(a.response.signature)), signed);
+  const client = JSON.parse(new TextDecoder().decode(a.response.clientDataJSON));
+  const count = new DataView(a.response.authenticatorData).getUint32(33);
+  return JSON.stringify({ id: a.id, ok: verified && client.type === 'webauthn.get' && client.challenge === b64url(challenge), count });
+});
+</script>"#;
+
+    fn serve_demo() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let keys: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let Ok(n) = conn.read(&mut chunk) else { break None };
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(end) = text.find("\r\n\r\n") else { continue };
+                    let len = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    if buf.len() >= end + 4 + len {
+                        break Some((text[..end].to_string(), String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).to_string()));
+                    }
+                };
+                let Some((head, body)) = body else { continue };
+                let line = head.lines().next().unwrap_or_default().to_string();
+                let (kind, answer) = if line.starts_with("POST /register") {
+                    let v: Value = serde_json::from_str(&body).unwrap_or_default();
+                    keys.lock().unwrap().insert(v["id"].as_str().unwrap_or_default().into(), v["key"].as_str().unwrap_or_default().into());
+                    ("application/json", "{}".to_string())
+                } else if let Some(q) = line.strip_prefix("GET /key?id=") {
+                    let id = q.split(' ').next().unwrap_or_default();
+                    ("application/json", json!({ "key": keys.lock().unwrap().get(id) }).to_string())
+                } else {
+                    ("text/html", DEMO.to_string())
+                };
+                let _ = write!(conn, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+            }
+        });
+        port
+    }
+
+    /// Headless Chrome in a profile of its own, and its DevTools address.
+    struct Chrome {
+        child: std::process::Child,
+        profile: PathBuf,
+        ws: String,
+    }
+
+    impl Chrome {
+        fn launch(name: &str) -> Chrome {
+            let path = agent_browser_core::cdp::chrome::find_chrome().expect("the passkey test drives Chrome: install it, or Chrome for Testing with `agent-browser install`");
+            let profile = temp(name);
+            let child = std::process::Command::new(path)
+                .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-gpu"])
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .arg("about:blank")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            for _ in 0..150 {
+                if let Some((port, path)) = agent_browser_core::cdp::chrome::read_devtools_active_port(&profile) {
+                    return Chrome { child, profile, ws: format!("ws://127.0.0.1:{port}{path}") };
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("Chrome didn't open its DevTools");
+        }
+    }
+
+    impl Drop for Chrome {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.profile);
+        }
+    }
+
+    /// Opens `url` in a new tab of the browser at `ws` and runs `expression` there, as the page's own script.
+    fn run_on_page(rt: &tokio::runtime::Runtime, ws: &str, url: &str, expression: &str) -> Result<String, String> {
+        rt.block_on(async {
+            let cdp = CdpClient::connect(ws).await?;
+            let t = cdp.send_command("Target.createTarget", Some(json!({ "url": url })), None).await?;
+            let s = cdp.send_command("Target.attachToTarget", Some(json!({ "targetId": t["targetId"], "flatten": true })), None).await?;
+            let session = s["sessionId"].as_str().unwrap_or_default().to_string();
+            // WebAuthn answers only a focused page, and a headless tab opened behind another may not be.
+            cdp.send_command("Page.bringToFront", None, Some(&session)).await?;
+            cdp.send_command("Emulation.setFocusEmulationEnabled", Some(json!({ "enabled": true })), Some(&session)).await?;
+            let ready = json!({ "expression": "document.readyState === 'complete' && typeof signin === 'function'", "returnByValue": true });
+            for _ in 0..100 {
+                let r = cdp.send_command("Runtime.evaluate", Some(ready.clone()), Some(&session)).await?;
+                if r["result"]["value"] == json!(true) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let r = cdp
+                .send_command("Runtime.evaluate", Some(json!({ "expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true })), Some(&session))
+                .await?;
+            cdp.close().await;
+            match r.get("exceptionDetails") {
+                Some(e) => Err(e["exception"]["description"].as_str().unwrap_or("the page's script failed").to_string()),
+                None => Ok(r["result"]["value"].as_str().unwrap_or_default().to_string()),
+            }
+        })
+    }
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..300 {
+            if ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("{what} didn't happen");
+    }
+
+    /// End to end in headless Chrome: a site's page registers a passkey on the node's authenticator while an
+    /// enrolment waits, and the vault keeps it sealed. A second browser, with an empty profile, then signs in with it
+    /// from the vault alone: the site checks the signature against the key it registered. The counter goes back into
+    /// the vault, the sign-in is one line in the activity log, and a passkey the site makes with no enrolment asked
+    /// for is refused.
+    #[test]
+    fn a_passkey_enrolled_once_signs_in_from_the_vault() {
+        std::env::set_var("UNBROWSE_PASSKEYS", "1");
+        let (dir, keys) = (temp("e2e-vault"), root());
+        let page = format!("http://localhost:{}/", serve_demo());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let first = Chrome::launch("e2e-first");
+        let armed = enrol_in("localhost", &Browser::At(first.ws.clone()), 5, &keys, dir.clone()).unwrap();
+        assert_eq!(armed.site, "localhost");
+        let registered = run_on_page(&rt, &first.ws, &page, "register()").expect("the site registers a passkey");
+        wait_for("the vault keeping the passkey", || list_in(&dir).len() == 1);
+        let kept = list_in(&dir).remove(0);
+        assert_eq!((kept.site.as_str(), kept.account.as_str()), ("localhost", "me@demo.example"));
+        let disk = std::fs::read_to_string(file(&dir)).unwrap();
+        assert!(!disk.contains(&registered), "the credential id is sealed");
+        drop(first);
+
+        // A browser that has never seen the passkey: before the node holds it, the site's sign-in fails.
+        let second = Chrome::launch("e2e-second");
+        assert!(run_on_page(&rt, &second.ws, &page, "signin(1)").is_err(), "no authenticator, no sign-in");
+        assert_eq!(hold("localhost", &Browser::At(second.ws.clone()), &keys, dir.clone()).unwrap(), 1);
+        let answer: Value = serde_json::from_str(&run_on_page(&rt, &second.ws, &page, "signin()").expect("the site signs in")).unwrap();
+        assert_eq!(answer["id"], json!(registered), "the passkey enrolled in the first browser");
+        assert_eq!(answer["ok"], json!(true), "the site verified the signature: {answer}");
+        let count = answer["count"].as_u64().unwrap();
+        assert!(count >= 1, "{answer}");
+        let sealer = sealer(&keys).unwrap();
+        wait_for("the counter going back into the vault", || secrets_for(&dir, &sealer, "localhost").first().is_some_and(|(p, s)| s.sign_count >= count && p.used.is_some()));
+        let log = std::fs::read_to_string(dir.join("activity.jsonl")).unwrap();
+        assert!(log.contains("Signed in with a stored passkey") && log.contains("\"site\":\"localhost\""), "{log}");
+        assert!(!log.contains(&registered), "the log holds no credential");
+
+        // No enrolment asked for: a passkey the site makes now is refused, and the vault keeps only the first.
+        run_on_page(&rt, &second.ws, &page, "register()").expect("the site makes a passkey on the authenticator");
+        wait_for("the refusal", || std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default().contains("Refused a passkey"));
+        assert_eq!(list_in(&dir).len(), 1);
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The credential crosses DevTools in the clear, so only a browser on this machine is ever given one.
+    #[test]
+    fn a_passkey_goes_only_to_a_browser_on_this_machine() {
+        assert!(local("127.0.0.1") && local("localhost") && local("[::1]") && local("127.0.0.9"));
+        assert!(!local("10.0.0.5") && !local("browser.example") && !local(""));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for far in ["ws://10.0.0.5:9222/devtools/browser/x", "http://browser.example:9222", "192.168.1.2:9333"] {
+            assert!(rt.block_on(devtools(far)).unwrap_err().contains("another machine"), "{far}");
+        }
+        assert_eq!(rt.block_on(devtools("ws://127.0.0.1:9333/devtools/browser/x")).unwrap(), "ws://127.0.0.1:9333/devtools/browser/x");
+    }
+
+    /// A passkey goes to its own site and its subdomains, never a lookalike.
+    #[test]
+    fn a_passkey_fits_only_its_own_site() {
+        assert!(fits("google.com", "accounts.google.com") && fits("accounts.google.com", "google.com"));
+        assert!(!fits("google.com", "google.com.evil.example") && !fits("example.com", "example.org"));
+        assert_eq!(site_arg("https://accounts.google.com/signin").unwrap(), "google.com");
+        assert_eq!(site_arg("www.github.com").unwrap(), "github.com");
+        assert_eq!(site_arg("localhost:8080").unwrap(), "localhost");
+        assert!(site_arg("intranet").is_err());
+    }
+}
