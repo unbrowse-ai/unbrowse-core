@@ -38,14 +38,16 @@ cargo run --bin unbrowse-node
 The node listens on `127.0.0.1:7788` and keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves it). The first
 start creates the root key and asks the Keychain for access.
 
-From a shell, without the window:
+From a shell, without the window (the programs are `target/release/unbrowse-node` and `target/release/unb` after the
+build above; a release install has them on `PATH`):
 
 ```bash
-cargo run --bin unbrowse-node -- agent new my-agent      # an agent key; prints its setup once
-cargo run --bin unbrowse-node -- vault list              # logins, by reference
-cargo run --bin unbrowse-node -- vault import export.csv # a browser's or password manager's export
-cargo run --bin unbrowse-node -- passkey list            # website passkeys (on by default; `passkey off`)
-cargo run --bin unb -- connect                           # register agent 0 with Claude Code
+unbrowse-node agent new my-agent        # an agent key; prints its setup once
+unbrowse-node vault list                # logins, by reference
+unbrowse-node vault import export.csv   # a browser's or password manager's export
+unbrowse-node session import github.com # keep your browser's session for one site as the node's
+unbrowse-node passkey list              # website passkeys (on by default; `passkey off`)
+unb connect                             # register agent 0 with Claude Code
 ```
 
 ## The agent API
