@@ -38,13 +38,16 @@ cargo run --bin unbrowse-node
 The node listens on `127.0.0.1:7788` and keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves it). The first
 start creates the root key and asks the Keychain for access.
 
-From a shell, without the window:
+From a shell, without the window (the programs are `target/release/unbrowse-node` and `target/release/unb` after the
+build above; a release install has them on `PATH`):
 
 ```bash
-cargo run --bin unbrowse-node -- agent new my-agent      # an agent key; prints its setup once
-cargo run --bin unbrowse-node -- vault list              # logins, by reference
-cargo run --bin unbrowse-node -- vault import export.csv # a browser's or password manager's export
-cargo run --bin unb -- connect                           # register agent 0 with Claude Code
+unbrowse-node agent new my-agent        # an agent key; prints its setup once
+unbrowse-node vault list                # logins, by reference
+unbrowse-node vault import export.csv   # a browser's or password manager's export
+unbrowse-node session import github.com # keep your browser's session for one site as the node's
+unbrowse-node passkey list              # website passkeys (on by default; `passkey off`)
+unb connect                             # register agent 0 with Claude Code
 ```
 
 ## The agent API
@@ -69,8 +72,90 @@ MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the own
   `vault:code:<site>:<account>`; the node types the password or makes the code itself, only into a field whose page
   and frame are on that login's site. Walk records and routes keep the reference. See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
+- **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
+  `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's
+  authenticator, never to an agent, a log, the network or a peer.
 - **Sessions.** The window and agents see how many cookies a site holds, never their values.
 - **Keys.** Everything that touches key material is in `crates/core`; the window gets public values only.
+
+## Website passkeys (on by default)
+
+A headless browser has no authenticator, so "verify it's you: use your passkey" stops an agent until a person acts.
+The node keeps a site's passkey in its vault and answers that prompt itself (`app/src/passkey.rs`). This is on unless
+the owner turns it off, and the node says so the first time it starts.
+
+**The risk.** Any site the node signs in to may get a passkey registered on the owner's account, with no step from
+the owner. Whoever controls the node can then sign in as the owner there: the owner, anyone with the machine, and
+every agent with a key, because agents drive the node's browser and the node answers the passkey prompt for them
+with no prompt to the owner. The passkey is the second factor, so it stands in for the password and the second step
+together. A Google (Gmail) account is the highest-value target: it resets most other accounts' passwords. Run the
+node only on a machine the owner controls, and say `passkey never` to any site an agent shouldn't hold for good.
+
+**Opting out.** `unbrowse-node passkey off` (or `UNBROWSE_PASSKEYS=0`, which wins over the setting) stops all
+enrolment and sign-in; kept passkeys stay sealed until removed. `unbrowse-node passkey never <site>` does the same for
+one site and its subdomains (Settings `passkeys_never`), and takes the authenticator off its pages at once; `passkey
+allow <site>` undoes it. Neither deletes what a site already registered: see *Deleting one* below.
+
+**What it does.**
+
+- *Enrol after a sign-in (automatic).* When the node fills a vault login on a site (`fill <target>
+  vault:<site>:<account>`, or a one-time code), it attaches a virtual authenticator to the site's pages in its own
+  browser for ten minutes. A passkey the site offers to make in that time, from its "add a passkey?" prompt after
+  sign-in (an agent clicks it like any button) or made on its own, is made on that authenticator and kept, marked
+  `auto`, with one activity line ("Enrolled a passkey the site offered after signing in", the site and when). The node
+  never goes into a site's settings to make one; a site that doesn't offer one gets none. One sign-in keeps one
+  passkey.
+- *Enrol by hand (once per site, by the owner).* While the node's browser is signed in to the site, `passkey enrol <site>`
+  attaches a virtual authenticator to the site's pages (Chrome's WebAuthn domain over DevTools: CTAP2, internal
+  transport, resident keys, user verification) and waits. The site's own "add a passkey" flow, done by the owner or
+  driven by an agent, makes the credential on it, and the node keeps it. A credential a site makes when no enrolment
+  is waiting is refused, removed from the page and logged: the site may list it, so delete it there.
+- *Use.* Whenever an agent browses a site the vault holds a passkey for, the node attaches the authenticator with the
+  passkey loaded, so `navigator.credentials.get` completes with no one there. Chrome checks the passkey's site
+  against the page before it signs. The new signature counter goes back into the vault, and every sign-in is a line in
+  the activity log ("Signed in with a stored passkey", the site and when, nothing more).
+- *Storage.* `~/.unbrowse/passkeys.json` lists each passkey by site, account and a short name (from its credential
+  id's hash). The credential is sealed with XChaCha20-Poly1305 under a key derived from the root key in the Keychain
+  (`crates/core/src/sealed.rs`), bound to its entry. Nothing in it is announced, served or synced: it is this node's
+  alone, like its logins.
+
+**Commands.** Enrolling and using need the node running; the rest reads the vault.
+
+```bash
+unbrowse-node passkey off                                  # or UNBROWSE_PASSKEYS=0; `passkey on` (=1) turns it back on
+unbrowse-node passkey never google.com                     # never on this site; `passkey allow google.com` undoes it
+unbrowse-node passkey enrol google.com [--wait 600]        # the node's browser for the site, signed in
+unbrowse-node passkey list                                 # id, site, account, auto|manual, last used: never the credential
+unbrowse-node passkey remove <id>                          # then delete it on the site's account page too
+unbrowse-node passkey enrol google.com --cdp http://127.0.0.1:9333   # a browser the node doesn't run
+unbrowse-node passkey use google.com --cdp http://127.0.0.1:9333     # load it there, while that browser runs
+```
+
+The window's commands are `POST /owner/passkeys`, `passkey_enrol` `{site, cdp?, minutes?}`, `passkey_use`
+`{site, cdp}`, `passkey_never` `{site, never?}` and `passkey_remove` `{id}`. Agents get no passkey command: they only browse, and the node signs in.
+
+**Deleting one.** `unbrowse-node passkey remove <id>` deletes it from the node. The site still lists it and accepts it
+from anyone holding a copy, so delete it on the site's account page too (security, passkeys; on Google,
+`https://myaccount.google.com/signinoptions/passkeys`). `passkey list` names the site and account of each.
+
+**Enrolling Google, once, by hand** (if Google didn't offer one after the node signed in).
+
+1. `unbrowse-node passkey on`, if it was turned off.
+2. Sign in to Google in the node's browser: have the agent open `https://myaccount.google.com` with
+   `unbrowse_browse`, and finish any check in the node's window.
+3. `unbrowse-node passkey enrol google.com --wait 600`.
+4. In that browser open `https://myaccount.google.com/signinoptions/passkeys`, choose **Create a passkey**, then
+   **Continue** (Google may ask for the password first). The command prints `enrolled passkey <id> on google.com for
+   <you>@gmail.com`.
+5. On the same Google page, rename the new passkey "Unbrowse node", so you can find it to delete it later.
+
+From then on, when Google asks the node's browser to verify it's you, the node answers. To undo it:
+`unbrowse-node passkey remove <id>`, and delete "Unbrowse node" on Google's passkeys page.
+
+**Limits.** The node attaches the authenticator around each browse command, so a page that asks for the passkey on
+the very first load of a browser that just started may need its "Try again". The learner's own walks don't get
+passkeys; browsing does. `--cdp` takes a browser on this machine only (the credential crosses DevTools in the clear), and
+anything else driving that browser over DevTools can sign in with the loaded passkey too: treat it as holding it.
 
 ## Payments
 
@@ -97,6 +182,15 @@ nodes sit. A new devnet forks Arc testnet, so it uses the real registry. A devne
 (`UNBROWSE_DEVNET_FORK=none`, or offline) has no registry: there the identity is the wallet address and the folder of
 node ads in `~/.unbrowse-network` (`UNBROWSE_NETWORK_DIR` moves it) stands in. The design is spec §53 in the papers.
 
+## Usage telemetry
+
+On by default in a release build, off in a dev build (`UNBROWSE_TELEMETRY=1` turns it on there). At each start the
+node says on stderr whether it is on and how to turn it off. `unbrowse-node telemetry [on | off]` shows or sets the
+choice, kept in `~/.unbrowse/telemetry.json` with the random install id; `UNBROWSE_TELEMETRY=0` overrides the file;
+`UNBROWSE_TELEMETRY_URL` sends elsewhere. An event is which tool ran, how it ended, how long it took, the version, the
+OS and the install id: the full list, and what is never sent, is in the [README](../README.md#usage-telemetry). The
+code is `app/src/telemetry.rs`; the worker that takes the events is [`unbrowse-telemetry`](../unbrowse-telemetry).
+
 ## Tests
 
 ```bash
@@ -105,7 +199,8 @@ cargo test -p unbrowse-node-app peers -- --ignored   # two nodes on a local chai
 ```
 
 Tests run their own chain (`UNBROWSE_DEVNET_PORT`) and their own home (`UNBROWSE_HOME`), so they never touch the
-owner's data. Tests that need a live browser or network are `#[ignore]`d.
+owner's data. Tests that need the network are `#[ignore]`d. The passkey test drives a local headless Chrome (Chrome
+for Testing from `agent-browser install` will do) against a WebAuthn page it serves itself.
 
 ## Licence
 

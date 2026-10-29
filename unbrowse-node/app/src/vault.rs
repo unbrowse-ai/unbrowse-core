@@ -175,8 +175,14 @@ impl Ref {
             (_, Some(r)) => (false, true, r),
             _ => (false, false, rest),
         };
-        let (site, account) = rest.split_once(':')?;
-        let site = clean_site(site).ok()?;
+        let (host, after) = rest.split_once(':')?;
+        // A numeric segment right after the host is the site's port, not the account
+        // (vault:example.org:2083:admin names the login on example.org:2083).
+        let (site, account) = match after.split_once(':') {
+            Some((port, acct)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => (format!("{host}:{port}"), acct),
+            _ => (host.to_string(), after),
+        };
+        let site = clean_site(&site).ok()?;
         let account = account.trim();
         (!account.is_empty()).then(|| Ref { site, account: account.to_string(), new, code })
     }
@@ -189,16 +195,26 @@ impl Ref {
         format!("vault:{}:{}", self.site, self.account)
     }
 
-    /// Whether this login may go to `host`: a page or a call on the login's own site.
+    /// Whether this login may go to `host`: a page or a call on the login's own site. Port-blind; use
+    /// [`fits_page`](Ref::fits_page) at fill time, where the page's full origin is known.
     pub fn fits(&self, host: &str) -> bool {
         let site = unbrowse_learn::identity::site_of(&self.site);
         !site.is_empty() && unbrowse_learn::identity::site_of(host) == site
     }
 
-    /// Whether this login may be typed into the page at `page`: one on the login's own site that came over https.
-    /// A cleartext page of the right host is anyone's on the way to write, its form's target included.
-    pub fn fits_page(&self, page: &str) -> bool {
-        url::Url::parse(page).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| self.fits(h)))
+    /// The port a port-scoped reference names (`example.org:2083` -> 2083), if any.
+    pub fn port(&self) -> Option<u16> {
+        self.site.rsplit_once(':').and_then(|(_, p)| p.parse().ok())
+    }
+
+    /// Whether this login may be typed into the page at `page_url`: a page on the login's own site that came over
+    /// https, since a cleartext page is anyone's on the way to write, its form's target included. A port-scoped login
+    /// (`example.org:2083`) fills only that port as well. This is the fill-time check; the page's full address is
+    /// known here, so the port and scheme are not dropped.
+    pub fn fits_page(&self, page_url: &str) -> bool {
+        let Ok(u) = url::Url::parse(page_url) else { return false };
+        let Some(host) = u.host_str() else { return false };
+        u.scheme() == "https" && self.fits(host) && self.port().is_none_or(|port| u.port() == Some(port))
     }
 }
 
@@ -489,9 +505,16 @@ mod tests {
         assert!(code.code && !code.new);
         assert_eq!(code.name(), "vault:code:github.com:me");
         assert_eq!(Ref::parse("vault:new:shop.example:me").map(|r| (r.new, r.name())), Some((true, "vault:shop.example:me".into())));
+        assert_eq!(Ref::parse("vault:github.com:team:admin").map(|r| r.account), Some("team:admin".into()));
+        assert_eq!(Ref::parse("vault:example.org:2083:admin").map(|r| (r.site, r.account)), Some(("example.org:2083".into(), "admin".into())));
         assert_eq!(Ref::parse("vault:github.com:"), None);
         assert_eq!(Ref::parse("vault:localhost:me"), None, "a site has a dot");
         assert_eq!(Ref::parse("hunter22"), None);
+        // A service on a non-default port: the port belongs to the site, not the account (#26).
+        let p = Ref::parse("vault:example.org:2083:admin").unwrap();
+        assert_eq!((p.site.as_str(), p.account.as_str(), p.port()), ("example.org:2083", "admin", Some(2083)));
+        assert_eq!(p.name(), "vault:example.org:2083:admin");
+        assert_eq!(Ref::parse("vault:github.com:me").unwrap().port(), None);
     }
 
     /// A login goes to its own site and its subdomains, never a lookalike.
@@ -500,6 +523,27 @@ mod tests {
         let r = Ref::parse("vault:github.com:me").unwrap();
         assert!(r.fits("github.com") && r.fits("api.github.com"));
         assert!(!r.fits("github.com.evil.example") && !r.fits("gitlab.com"));
+        // A port-scoped login fills only its exact origin: that port, https, that site (#26).
+        let p = Ref::parse("vault:example.org:2083:admin").unwrap();
+        assert!(p.fits_page("https://example.org:2083/"), "its own origin");
+        assert!(p.fits_page("https://www.example.org:2083/login"), "same site, same port");
+        assert!(!p.fits_page("https://example.org/"), "default port is a different origin");
+        assert!(!p.fits_page("https://example.org:2096/"), "another port");
+        assert!(!p.fits_page("http://example.org:2083/"), "another scheme");
+        assert!(!p.fits_page("https://evil.example:2083/"), "another site");
+        // A plain login fills any page on its site, any port.
+        let g = Ref::parse("vault:github.com:me").unwrap();
+        assert!(g.fits_page("https://github.com/") && g.fits_page("https://api.github.com:8443/"));
+    }
+
+    #[test]
+    fn a_port_scoped_login_fills_only_that_https_origin() {
+        let r = Ref::parse("vault:example.org:2083:admin").unwrap();
+        assert!(r.fits_page("https://example.org:2083/"));
+        assert!(!r.fits_page("https://example.org/"));
+        assert!(!r.fits_page("https://example.org:2082/"));
+        assert!(!r.fits_page("https://example.net:2083/"));
+        assert!(!r.fits_page("http://example.org:2083/"));
     }
 
     /// A login is typed only into a page of its site that came over https: on a cleartext page anyone on the way

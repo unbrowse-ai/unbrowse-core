@@ -42,6 +42,28 @@ failing checksum changes nothing. The phrase is an owner command: no agent can a
 it (`unbrowse-node wallet restore` reads one from stdin). It is not a hardware wallet's phrase: another wallet that
 reads these words derives other addresses.
 
+### Website passkeys
+
+**On by default**, off when the owner says (`unbrowse-node passkey off` or `UNBROWSE_PASSKEYS=0`), and never on a
+site the owner names (`passkey never <site>`). When the node fills a vault login on a site, it attaches a virtual
+authenticator to that site's pages for ten minutes, and a passkey the site offers to make then is kept
+(`app/src/passkey.rs`). The node never navigates to a site's settings to make one. So **any site the node signs in to
+may get a passkey registered on the owner's account**, and from then on whoever controls the node can sign in as the
+owner there without the password or a second factor. A Google (Gmail) account is the highest-value one: it resets
+most others. Every enrolment is an activity line (the site and when, no secret), and `passkey list` says whether each
+passkey was enrolled `auto` or `manual`. To undo one, `passkey remove <id>` on the node and delete it on the site's
+own passkeys page; the site accepts it until then. A credential is sealed in `passkeys.json` with XChaCha20-Poly1305 under a
+key derived from the root key and bound to its entry (`crates/core/src/sealed.rs`); it is never written in the
+clear, logged, shown to an agent or sent to a peer. It goes only to the virtual authenticator the node attaches to
+the browser's pages, and Chrome signs only for a page on the passkey's own site. A credential a site makes when no
+enrolment is waiting (no sign-in in the last ten minutes, no `passkey enrol`) is refused. Every sign-in with one is an
+activity line. Turning passkeys off, or saying never to a site, takes the authenticator off that site's pages at once.
+Automatic enrolment arms only the node's own browser; a browser it doesn't run (`--cdp`) gets passkeys only by the
+owner's command. **Open:** any agent with a key can sign the node in to a site with a vault login and so have it
+enrolled, then browse it, and the node signs in for it with no prompt to the owner: a passkey is as strong as the
+node's weakest agent key. The credential is wiped from the node's own structures after use, but the DevTools
+messages that carry it to the browser are not.
+
 ### Certificates
 
 The node's HTTPS clients ask the operating system whether a server's certificate is good
