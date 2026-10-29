@@ -12,7 +12,7 @@ const app_mod = @import("../app.zig");
 const App = app_mod.App;
 const Move = app_mod.Move;
 
-const description = "Your agents pay detail fees from the deposit; what your routes earn is claimed into your wallet. All in test UNB on the local chain.";
+const description = "Your agents pay detail fees from the deposit; what your routes earn is claimed into your wallet. Fees are in USDC; the bond is in UNB. Test tokens on the local chain.";
 
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
@@ -28,7 +28,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     {
         const h = look.header(c, "Wallet", description);
         defer h.end();
-        if (look.secondary(c, "Get test UNB", .{ .size = .md })) openMove(a, .faucet, w);
+        if (look.secondary(c, "Get test USDC + UNB", .{ .size = .md })) openMove(a, .faucet, w);
         if (look.primary(c, "Add to deposit", .{ .size = .md })) openMove(a, .deposit, w);
     }
     if (a.store.err(.wallet)) |e| if (!a.store.keychain) look.failText(c, e);
@@ -39,11 +39,11 @@ pub fn view(a: *App, c: *ui.Context) void {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
         defer r.end();
         card(c);
-        look.stat(c, "Deposit for your agents", fmt.unb(fa, w.deposit), "UNB", if (w.pending_withdrawal > 0) c.print("{s} leaving{s}", .{ fmt.unb(fa, w.pending_withdrawal), if (withdraw_ready) ", ready now" else c.print(" from epoch {d}", .{w.withdraw_epoch}) }) else "Agents pay detail fees from here", true);
+        look.stat(c, "Deposit for your agents", fmt.unb(fa, w.deposit), "USDC", if (w.pending_withdrawal > 0) c.print("{s} leaving{s}", .{ fmt.unb(fa, w.pending_withdrawal), if (withdraw_ready) ", ready now" else c.print(" from epoch {d}", .{w.withdraw_epoch}) }) else "Agents pay detail fees from here", true);
         c.end();
         card(c);
-        look.stat(c, "In your wallet", fmt.unb(fa, w.held), "UNB", "Earnings land here when claimed", false);
-        look.stat(c, "Earned, all time", fmt.unb(fa, w.earned.entries + w.earned.holding), "UNB", c.print("{s} paid fetches claimed", .{fmt.count(fa, w.earned.lines)}), false);
+        look.stat(c, "In your wallet", fmt.unb(fa, w.held), "USDC", c.print("Earnings land here; {s} UNB held for the bond", .{fmt.unbd(fa, w.unb_held, 2)}), false);
+        look.stat(c, "Earned, all time", fmt.unb(fa, w.earned.entries + w.earned.holding), "USDC", c.print("{s} paid fetches claimed", .{fmt.count(fa, w.earned.lines)}), false);
         look.stat(c, "Epoch", c.print("{d}", .{w.epoch}), "", c.print("Ends in {s}", .{fmt.duration(fa, w.epoch_ends_in)}), false);
         c.end();
     }
@@ -68,9 +68,9 @@ pub fn view(a: *App, c: *ui.Context) void {
                     labels[i] = fmt.day(fa, d[0] * 86400);
                 }
                 look.bars(c, vals, labels, 110);
-            } else look.body(c, "Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you 60% of its fee.");
-            kvRow(c, "As contributor (60% of each fee)", fmt.unbd(fa, w.earned.entries, 3));
-            kvRow(c, "As holder (your share of 10%)", fmt.unbd(fa, w.earned.holding, 3));
+            } else look.body(c, "Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you 55% of its fee.");
+            kvRow(c, "As contributor (55% of each fee)", fmt.unbd(fa, w.earned.entries, 3));
+            kvRow(c, "As holder (your share of 5%)", fmt.unbd(fa, w.earned.holding, 3));
             const r2 = ui.div(c).row().wFull().gap(12).itemsCenter();
             defer r2.end();
             look.small(c, "The node claims passed receipts every minute.");
