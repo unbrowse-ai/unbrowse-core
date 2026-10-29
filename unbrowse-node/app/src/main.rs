@@ -215,7 +215,7 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
-    let r = tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, "You", Some(frames))).await.map_err(|e| e.to_string());
+    let r = tokio::task::spawn_blocking(move || run::call_watched(route, &inputs, "You", Some(frames))).await.map_err(|e| e.to_string());
     let r = r.and_then(|r| r);
     node.events.emit("call", match &r {
         Ok(res) => started.end(res, None),
@@ -256,14 +256,36 @@ async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64, appro
     Ok(NewAgent { agent, setup })
 }
 
-/// Revokes on the chain first: vouchers signed before still pay, nothing signed after does (US-004).
+/// Revokes here first, whatever the chain does: from this moment the key's token opens nothing on this node, its
+/// waiting calls are declined, and the node signs nothing more for it. Then on the chain (vouchers signed before
+/// still pay, nothing signed after does, US-004); a chain that is down or no longer knows the key is said in the
+/// log, and never leaves the key live here.
 async fn agent_revoke(node: St<'_>, index: u32) -> Result<agents::Agent, String> {
-    if agents::list().iter().any(|a| a.index == index && a.tx.is_some()) {
-        chain::revoke(&node.chain, node.key()?, index).await?;
+    let a = agents::revoke(index)?;
+    node.approvals.decline_for(index);
+    if a.tx.is_some() {
+        let on_chain = match node.key() {
+            Ok(keys) => chain::revoke(&node.chain, keys, index).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = on_chain {
+            eprintln!("revoking {} on the chain: {e}", a.name);
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "You".into(),
+                site: "This node".into(),
+                what: format!("Revoked {}'s key here; the chain didn't take the revoke", a.name),
+                kind: "key".into(),
+                result: "failed".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some(e),
+            });
+        }
     }
-    let a = agents::revoke(index);
     let _ = node.events.emit("activity", ());
-    a
+    Ok(a)
 }
 
 fn approvals(node: St) -> Vec<agents::Pending> {
@@ -443,7 +465,7 @@ const STARTING_FEE: f64 = 0.01;
 
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
-    let mut route = store::load_route(&id).ok_or("no such route")?;
+    let route = store::load_route(&id).ok_or("no such route")?;
     if route.yours {
         return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
     }
@@ -452,8 +474,9 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
         chain::set_fee(&node.chain, node.key()?, STARTING_FEE, Some(why)).await?;
     }
     let tx = chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?;
-    route.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true });
-    store::save_route(&route)?;
+    // Set on the record as it is now: a call that ran meanwhile keeps its stats.
+    let listing = store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true };
+    let route = store::update_route(&id, |r| r.listing = Some(listing))?.ok_or("the route was deleted while it was listed; delist the entry")?;
     peers::provide(node, &route.site).await;
     let _ = node.events.emit("activity", ());
     Ok(route)
@@ -514,13 +537,15 @@ async fn reprice(node: &Node) -> Result<(), String> {
 }
 
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
-    let mut route = store::load_route(&id).ok_or("no such route")?;
+    let route = store::load_route(&id).ok_or("no such route")?;
     let tx = chain::delist_entry(&node.chain, node.key()?, &id, &route.what).await?;
-    if let Some(l) = route.listing.as_mut() {
-        l.live = false;
-        l.tx = tx;
-    }
-    store::save_route(&route)?;
+    let route = store::update_route(&id, |r| {
+        if let Some(l) = r.listing.as_mut() {
+            l.live = false;
+            l.tx = tx;
+        }
+    })?
+    .ok_or("the entry is delisted; the route was deleted meanwhile")?;
     let _ = node.events.emit("activity", ());
     Ok(route)
 }
