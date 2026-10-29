@@ -145,7 +145,7 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     let (identity, anchor, registry, registration) = match erc8004::registry_of(&node.chain) {
         Some(net) => {
             let r = erc8004::ensure(&node.chain, node.keys.as_ref(), &node.info.name).await?;
-            let from_block = node.chain.deployed()?.block;
+            let from_block = node.chain.registry_from()?;
             (r.agent_id.clone(), r.anchor.0, Registries::Erc8004(Erc8004Registry { registry: net.identity, from_block }), Some(r))
         }
         None => (me.clone(), anchor(&me), Registries::Devnet(DevnetRegistry), None),
