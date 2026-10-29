@@ -92,7 +92,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: actions/cache@v6
         id: vendor
         with:
@@ -101,13 +101,13 @@ jobs:
       - if: steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.platform }}
           workspaces: |
             unbrowse-node -> target
             unbrowse-browser/cli -> target
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
 
@@ -117,13 +117,14 @@ jobs:
         run: |
           sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml && rm Cargo.toml.bak
           grep -qx "version = \"$VERSION\"" Cargo.toml
-          cargo build --release --bin unbrowse-node --bin unb
+          # A build the release makes keeps itself up to date (app/src/update.rs); one built from source doesn't.
+          UNBROWSE_RELEASE=1 cargo build --release --bin unbrowse-node --bin unb
       - name: Build the browser
         working-directory: unbrowse-browser/cli
         run: cargo build --release --locked
 
       - if: startsWith(matrix.platform, 'darwin')
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.3
       - if: startsWith(matrix.platform, 'darwin')
@@ -182,11 +183,20 @@ jobs:
           pattern: programs-*
           path: programs
           merge-multiple: true
-      - name: Pack unbrowse
+      # Each machine's package and the manifest of their hashes, before anything from a package registry runs here.
+      - name: Pack each machine's programs
         run: |
-          sh .github/scripts/pack-sdks.sh "$VERSION" programs dist
+          sh .github/scripts/pack-platforms.sh "$VERSION" programs dist
           # Every machine made it into the packages.
           for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do test -f "dist/unbrowse-$p-$VERSION.tgz"; done
+      # The release key is in this step alone, and only for a release of main: a pull request's run never sees it.
+      - name: Sign the manifest
+        if: github.event_name != 'pull_request'
+        env:
+          UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
+        run: node .github/scripts/sign-manifest.mjs dist/manifest.json unbrowse-node/app/src/update.rs
+      - name: Pack unbrowse
+        run: sh .github/scripts/pack-sdks.sh "$VERSION" dist
       - uses: actions/upload-artifact@v7
         with:
           name: sdks

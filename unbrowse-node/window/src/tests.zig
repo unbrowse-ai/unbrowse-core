@@ -455,8 +455,10 @@ test "settings choose the browser; an import says what it kept and what to delet
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1100 });
     defer t.deinit();
+    a.store.put(.update_status, "{\"running\":\"13.1.0\",\"enabled\":true,\"latest\":\"13.2.0\",\"min_version\":\"13.0.0\",\"outdated\":false,\"checking\":false,\"ready\":\"13.2.0\",\"error\":null}");
     a.go(.settings);
     t.settle(1);
+    try std.testing.expect(t.containsText("Version 13.2.0 is ready: the node restarts into it once no call is running."));
     try std.testing.expect(t.hasText("In use"));
     try std.testing.expect(t.hasText("Download Chrome for Testing"));
     try std.testing.expect(!t.hasText("Let the node pick"));
