@@ -16,7 +16,7 @@ class Browser:
     call it instead (``node.call(route.route_id, inputs)``).
 
     Pages are the site's own, in the site's own profile on the node, so logins hold between steps and between runs.
-    A check only a person can pass appears in the Unbrowse app's window for the owner.
+    A check only a person can pass goes to the owner with ``ask_owner``.
     """
 
     def __init__(self, node: "UnbrowseNode", goal: str = "", site: str = ""):
@@ -40,7 +40,10 @@ class Browser:
 
     def run(self, *args: str) -> BrowseReply:
         """Any command the node's browser takes, word by word: ``run("get", "attr", "@e2", "href")``."""
-        reply = self._node.browse(list(args), site=self.site, goal=self.goal)
+        return self._run(list(args))
+
+    def _run(self, args: List[str], timeout: Optional[float] = None) -> BrowseReply:
+        reply = self._node.browse(args, site=self.site, goal=self.goal, timeout=timeout)
         if reply.site:
             self.site = reply.site
         for r in reply.learned:
@@ -219,6 +222,21 @@ class Browser:
         if annotate:
             args.append("--annotate")
         return self.run(*args)
+
+    def ask_owner(self, why: str, timeout_s: Optional[int] = None) -> BrowseReply:
+        """Ask the owner to do something on this page only a person can: sign in when the vault has no login, enter
+        a code, pass a check.
+
+        The page shows in the Unbrowse app, where the owner clicks and types on it; this waits until they give it
+        back (5 minutes, or ``timeout_s`` up to 1800) and the reply's ``owner`` says how it went: ``done``,
+        ``declined`` or ``no_answer``. What they type never reaches you; the session they earn stays in the site's
+        profile, so your next step is signed in.
+        """
+        args = ["ask_owner", why]
+        if timeout_s is not None:
+            args += ["--timeout", str(timeout_s)]
+        # The node answers once the owner does: the request waits a little longer than the ask.
+        return self._run(args, timeout=min(timeout_s or 300, 1800) + 30)
 
     def close(self) -> BrowseReply:
         """Close the site's browser. The node learns the flow first, while the browser still holds its session."""

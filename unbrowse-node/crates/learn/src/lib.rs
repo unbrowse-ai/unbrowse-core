@@ -19,6 +19,8 @@ pub mod robots;
 pub mod schema;
 /// Pictures of a walk, from the engine: what the browser shows while it walks.
 pub use agent_browser_core::screencast;
+/// The engine's DevTools line: the owner's hands on a browsing page go over it (the node's `hands`).
+pub use agent_browser_core::cdp;
 pub mod session;
 pub mod site;
 pub mod snapshot;

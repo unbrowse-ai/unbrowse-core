@@ -11,10 +11,11 @@ const store_mod = @import("store.zig");
 const live = @import("live.zig");
 const burst_mod = @import("burst.zig");
 const picture_mod = @import("picture.zig");
+const hands_mod = @import("hands.zig");
 const Res = types.Res;
 
-pub const Screen = enum { node, live, routes, wallet, vault, access, activity, board, settings };
-pub const screen_labels = [_][]const u8{ "Node", "Live", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
+pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
+pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw, pledge, unpledge };
@@ -43,6 +44,12 @@ pub const App = struct {
     picture: picture_mod.Picture,
     /// Something started while the Live screen was closed: its sidebar item says so.
     live_news: bool = false,
+    /// The site whose browser the Browser screen shows, its latest picture, and what the owner does on it.
+    hands_site: Text = .{},
+    hands_pic: picture_mod.Picture,
+    hands: hands_mod.Sender,
+    /// The owner gave a page back that they signed in on: the screen offers to keep the login in the vault.
+    hands_offer: Text = .{},
     toaster: kit.Toaster,
 
     approval_open: bool = false,
@@ -83,8 +90,11 @@ pub const App = struct {
             .store = .{ .gpa = gpa, .net = net },
             .eye = .{ .gpa = gpa },
             .picture = .{ .gpa = gpa },
+            .hands_pic = .{ .gpa = gpa },
+            .hands = undefined,
             .toaster = .{ .gpa = gpa },
         };
+        a.hands = .{ .gpa = gpa, .store = &a.store, .redraw = .{ .ctx = a, .f = redraw } };
         a.store.hooks = .{ .ctx = a, .redraw = redraw, .event = onEvent, .done = onDone, .opened = onOpened };
     }
 
@@ -94,6 +104,8 @@ pub const App = struct {
         a.wipe(&a.imported);
         a.eye.deinit();
         a.picture.deinit();
+        a.hands_pic.deinit();
+        a.hands.deinit();
         a.toaster.deinit();
         a.store.deinit();
         for (&a.fields) |*f| std.crypto.secureZero(u8, &f.buf);
@@ -107,6 +119,7 @@ pub const App = struct {
         return switch (s) {
             .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list },
             .live => &.{.routes},
+            .hands => &.{.hands},
             .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet },
             .activity => &.{.activity},
             .access => &.{.agents_list},
@@ -126,6 +139,8 @@ pub const App = struct {
     pub fn go(a: *App, s: Screen) void {
         if (a.screen == s) return;
         a.hidePhrase();
+        // Leaving the Browser screen stops its picture; a page the owner holds stays theirs.
+        if (a.screen == .hands) a.hands.send("hands_stop", struct {}{});
         a.screen = s;
         a.err.len = 0;
         for (wants(s)) |r| a.store.fetch(r);
@@ -133,6 +148,67 @@ pub const App = struct {
             a.live_news = false;
             a.fetchPicture();
         }
+        if (s == .hands and a.hands_site.len > 0) a.watch(a.hands_site.get());
+    }
+
+    // ---- the owner's hands on a site's browser ----
+
+    /// Shows `site`'s page on the Browser screen.
+    pub fn watch(a: *App, site: []const u8) void {
+        a.choose(site);
+        a.hands.send("hands_watch", .{ .site = a.hands_site.get() });
+    }
+
+    /// The Browser screen opened on `site`'s page, from anywhere.
+    pub fn show(a: *App, site: []const u8) void {
+        if (a.screen == .hands) return a.watch(site);
+        a.choose(site);
+        a.go(.hands);
+    }
+
+    /// `site` is the one the Browser screen shows; another site's picture goes.
+    fn choose(a: *App, site: []const u8) void {
+        if (std.mem.eql(u8, a.hands_site.get(), site)) return;
+        a.hands_pic.deinit();
+        a.hands_pic.walk.len = 0;
+        a.hands_pic.want.len = 0;
+        a.hands_site.set(site);
+    }
+
+    /// The asks waiting on the owner.
+    pub fn asks(a: *App) []const types.HandsAsk {
+        return if (a.store.get(.hands)) |h| h.asks else &.{};
+    }
+
+    /// The site of the page the owner holds, if they hold one.
+    pub fn holding(a: *App) ?[]const u8 {
+        const h = a.store.get(.hands) orelse return null;
+        for (h.browsers) |b| if (b.held) return b.site;
+        return null;
+    }
+
+    /// Gives `site`'s page back: `done` says the owner did what was asked.
+    pub fn giveBack(a: *App, site: []const u8, done_it: bool) void {
+        const held = if (a.store.get(.hands)) |h| for (h.browsers) |b| {
+            if (std.mem.eql(u8, b.site, site)) break b.held;
+        } else false else false;
+        a.hands.send("hands_give_back", .{ .site = site, .done = done_it });
+        // A page the owner worked on and finished: keeping its login in the vault lets agents sign in themselves.
+        if (done_it and held) a.hands_offer.set(site) else a.hands_offer.len = 0;
+    }
+
+    /// The Browser screen's newest picture, fetched while it is open.
+    pub fn fetchHandsPicture(a: *App) void {
+        if (a.screen != .hands) return;
+        a.hands_pic.fetch(a.store.net, .{ .ctx = a, .f = redraw });
+    }
+
+    /// Keeps the login of a page the owner signed in on: the vault's own dialog, with the site filled in.
+    pub fn offerLogin(a: *App, site: []const u8) void {
+        a.open(.add_login);
+        a.login_kind = 1;
+        a.fields[0].set(site);
+        a.hands_offer.len = 0;
     }
 
     /// The browser's newest picture, fetched while the Live screen is open.
@@ -201,6 +277,11 @@ pub const App = struct {
     /// the keys from what the owner is typing in).
     pub fn ask(a: *App) void {
         a.approval_open = true;
+        a.forward();
+    }
+
+    /// The window brought forward, and the Dock asks for the owner's attention.
+    fn forward(a: *App) void {
         const w = a.window orelse return;
         if (w.app.flags.hidden) return;
         if (!w.isVisible()) w.show();
@@ -219,6 +300,8 @@ pub const App = struct {
     fn onOpened(ctx: *anyopaque) void {
         const a: *App = @ptrCast(@alignCast(ctx));
         a.refresh();
+        // Asks made while the window was away.
+        a.store.fetch(.hands);
     }
 
     fn onEvent(ctx: *anyopaque, name: []const u8, data: []const u8, scratch: std.mem.Allocator) void {
@@ -251,6 +334,19 @@ pub const App = struct {
         } else if (is(name, "frame")) {
             a.picture.note(scratch, data);
             a.fetchPicture();
+        } else if (is(name, "hands_frame")) {
+            a.hands_pic.note(scratch, data);
+            a.fetchHandsPicture();
+        } else if (is(name, "hands")) {
+            a.store.fetch(.hands);
+            const ev = std.json.parseFromSliceLeaky(types.HandsEvent, scratch, data, types.parse_options) catch return;
+            if (is(ev.kind, "ask")) {
+                const why = if (ev.ask) |k| k.why else "";
+                const who = if (ev.ask) |k| k.agent else "An agent";
+                a.toaster.push(.{ .status = .info, .title = std.fmt.allocPrint(scratch, "{s} needs you on {s}", .{ who, ev.site }) catch "An agent needs you", .message = why, .duration = 10 });
+                if (a.screen == .hands) a.watch(ev.site) else a.choose(ev.site);
+                a.forward();
+            }
         } else if (is(name, "browser")) {
             a.store.fetch(.browsers);
         } else if (is(name, "update")) {

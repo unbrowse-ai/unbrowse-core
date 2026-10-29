@@ -6,6 +6,7 @@ mod browsers;
 mod chain;
 mod erc8004;
 mod frames;
+mod hands;
 mod import;
 mod learn;
 mod network;
@@ -1002,6 +1003,18 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "agents_spend" => out(agents_spend(node).await?),
         "claim_now" => out(claim_now(node).await?),
         "board" => out(board(node).await?),
+        // The owner's hands on a site's browser: its live picture, clicks and keys passed on, and giving it back.
+        "hands" => out(hands::list().await),
+        "hands_watch" => out(hands::watch(&arg::<String>(a, "site")?, &node.events).await?),
+        "hands_stop" => {
+            hands::stop();
+            out(serde_json::json!({}))
+        }
+        "hands_input" => out(hands::input(&arg::<String>(a, "site")?, a, &node.events).await?),
+        "hands_give_back" => {
+            let how = if arg::<Option<bool>>(a, "done")?.unwrap_or(true) { hands::Answer::Done } else { hands::Answer::Declined };
+            out(hands::give_back(&arg::<String>(a, "site")?, how, &node.events).await?)
+        }
         "browsers" => out(browsers::view()),
         "import_session" => out(serde_json::json!({ "cookies": import::session(&arg::<String>(a, "host")?)? })),
         "update_status" => out(update::status()),
