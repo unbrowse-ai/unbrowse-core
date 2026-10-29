@@ -5,7 +5,7 @@
 //! - `agents.json`, `vault.json`, `settings.json`: small indexes with no secret in them (keys are derived from the
 //!   root key, passwords live in the Keychain or are derived on demand).
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -71,17 +71,45 @@ pub fn read_json_strict<T: DeserializeOwned + Default>(path: &Path) -> Result<T,
     }
 }
 
+/// Writes `value` as JSON, readable by the owner alone: the node's files hold its sessions (jars), its routes and what
+/// it did, so each is 0600, and every folder of the node's own under its home is 0700, a folder kept from before
+/// included.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    unbrowse_learn::client::write_private(path, &bytes).map_err(|e| e.to_string())?;
+    narrow_to(path);
+    Ok(())
+}
+
+/// Narrows every folder from the node's home down to `path`'s to the owner alone. A path outside the home is left as
+/// it is: those folders are not the node's.
+fn narrow_to(path: &Path) {
+    let home = home();
+    let Some(dir) = path.parent() else { return };
+    let Ok(rel) = dir.strip_prefix(&home) else { return };
+    let mut at = home.clone();
+    let _ = unbrowse_learn::client::narrow(&at);
+    for part in rel.components() {
+        at.push(part);
+        let _ = unbrowse_learn::client::narrow(&at);
     }
-    // Each write has its own temporary file: two writers of one record never write into the same one, so whichever
-    // renames last leaves a whole record, never a torn one.
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// The first host a route reaches that the owner excluded in Settings: its site, the page it starts from, any step's
+/// host and its socket's. A route never runs, heals or is kept on a host the node never learns from, whichever host
+/// the walk began on.
+pub fn excluded_host(route: &Route, excluded: &[String]) -> Option<String> {
+    let host_of = |url: &str| {
+        let mut parts = url.splitn(4, '/');
+        let (scheme, _, authority) = (parts.next().unwrap_or_default(), parts.next(), parts.next().unwrap_or_default());
+        url::Url::parse(&format!("{scheme}//{authority}/")).ok().and_then(|u| u.host_str().map(String::from))
+    };
+    std::iter::once(Some(route.site.clone()))
+        .chain(std::iter::once(host_of(&route.root)))
+        .chain(route.graph.steps.iter().map(|s| host_of(&s.url)))
+        .chain(route.socket.iter().map(|s| host_of(&s.url)))
+        .flatten()
+        .find(|h| excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(h, e)))
 }
 
 /// A value the caller supplies when the route runs.
@@ -340,8 +368,10 @@ pub fn log_activity(a: &Activity) {
 /// The same, into the activity log kept in `dir`.
 pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
     let path = dir.join("activity.jsonl");
-    let _ = fs::create_dir_all(dir);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    let _ = unbrowse_learn::client::private_dir(dir);
+    let _ = unbrowse_learn::client::narrow(dir);
+    // Who called what on which site, for the owner alone.
+    if let Ok(mut f) = unbrowse_learn::client::private_file(&path, true) {
         if let Ok(line) = serde_json::to_string(a) {
             let _ = writeln!(f, "{line}");
         }
@@ -505,6 +535,59 @@ mod pricing_tests {
         assert!(p.floor < 0.01, "the floor leaves room below the suggested starting price");
         let old: Pricing = serde_json::from_str(r#"{"auto":false,"floor":0.05,"ceiling":0.2}"#).unwrap();
         assert!(!old.auto, "an owner who turned it off keeps it off");
+    }
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::*;
+
+    fn route(site: &str, root: &str, steps: &[&str]) -> Route {
+        let steps: Vec<serde_json::Value> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, u)| serde_json::json!({ "exchange": i, "method": "GET", "status": 200, "url": u, "fields": [], "needs_browser": false }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": "r1", "site": site, "what": "x", "method": "GET", "path": "/", "root": root, "inputs": [], "steps": steps.len(),
+            "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "steps": steps, "provisional": false }
+        }))
+        .expect("a route")
+    }
+
+    /// A route that reaches a host the owner excluded is caught by that host, whichever host the walk began on:
+    /// its target, the page it starts from, or any step between.
+    #[test]
+    fn a_route_whose_target_is_excluded_is_refused_at_keep_and_call() {
+        let excluded = vec!["private.example".to_string()];
+        let cross = route("api.private.example", "https://public.example/", &["https://public.example/api/a", "https://api.private.example/v1/{path[1]}"]);
+        assert_eq!(excluded_host(&cross, &excluded).as_deref(), Some("api.private.example"));
+        let rooted = route("public.example", "https://www.private.example/", &["https://public.example/api/a"]);
+        assert_eq!(excluded_host(&rooted, &excluded).as_deref(), Some("www.private.example"));
+        let ported = route("public.example", "https://public.example/", &["https://private.example:8443/x", "https://public.example/api/a"]);
+        assert_eq!(excluded_host(&ported, &excluded).as_deref(), Some("private.example"));
+        let clean = route("public.example", "https://public.example/", &["https://public.example/api/a"]);
+        assert_eq!(excluded_host(&clean, &excluded), None);
+    }
+
+    /// What the node writes is readable by its owner alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_written_file_is_readable_by_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("unbrowse-store-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("jars").join("127.0.0.1.json");
+        write_json(&path, &serde_json::json!({ "sid": "dummy_cookie_123" })).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&dir.join("jars")), 0o700);
+        // Written again over a file kept before with a wider mode, it is narrowed.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_json(&path, &serde_json::json!({ "sid": "dummy_cookie_456" })).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

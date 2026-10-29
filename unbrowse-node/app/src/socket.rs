@@ -82,16 +82,23 @@ async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_js
         }
     }
     let jar: std::collections::BTreeMap<String, String> = store::read_json(&store::home().join("jars").join(format!("{host}.json")));
-    if !jar.is_empty() {
-        let cookie = jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+    if let Some(cookie) = jar_cookie(&s.url, &jar) {
         if let Ok(v) = HeaderValue::from_str(&cookie) {
             req.headers_mut().insert("cookie", v);
         }
     }
-    let (mut ws, _) = tokio::time::timeout(WAIT, tokio_tungstenite::connect_async(req))
+    // The socket is opened to an address the egress check passed, as every other call of the node's is: a public
+    // name pointed inside the owner's network is refused before anything is sent.
+    let port = req.uri().port_u16().unwrap_or(if req.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+    let addrs = unbrowse_learn::egress::lookup(&host, port).await.map_err(Unspoken::unsent)?;
+    let opened = async {
+        let tcp = tokio::net::TcpStream::connect(&addrs[..]).await.map_err(|e| format!("the socket refused: {e}"))?;
+        tokio_tungstenite::client_async_tls(req, tcp).await.map_err(|e| format!("the socket refused: {e}"))
+    };
+    let (mut ws, _) = tokio::time::timeout(WAIT, opened)
         .await
         .map_err(|_| Unspoken::unsent("the socket didn't open in time"))?
-        .map_err(|e| Unspoken::unsent(format!("the socket refused: {e}")))?;
+        .map_err(Unspoken::unsent)?;
     let text_of = |m: Message| match m {
         Message::Text(t) => Some(t.to_string()),
         _ => None,
@@ -134,9 +141,21 @@ async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_js
     }
 }
 
-/// The socket the node's browser opened most recently on the same host as the route's: its address and the headers
-/// the page chose, from the browsing log's tail.
-fn freshest(site: &str, host: &str) -> Option<(String, Vec<(String, String)>)> {
+/// The jar's cookies as a socket's Cookie header, when the socket goes where a browser would send all of them. The jar
+/// keeps names and values only, so which were Secure it no longer knows: it goes over TLS (`wss:`) or to this machine
+/// itself, never in the clear, the way HTTP replay sends it (`unbrowse_learn::client::secure_context`).
+fn jar_cookie(url: &str, jar: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    if jar.is_empty() || !unbrowse_learn::client::secure_context(&url) {
+        return None;
+    }
+    Some(jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "))
+}
+
+/// The socket the node's browser opened most recently on the route socket's own origin (scheme, host and port): its
+/// address and the headers the page chose, from the browsing log's tail. A heal never moves the route to another
+/// origin, nor from `wss:` to the clear.
+fn freshest(site: &str, origin: &url::Origin) -> Option<(String, Vec<(String, String)>)> {
     use std::io::{Read, Seek, SeekFrom};
     let path = crate::browse::capture_dir().join(format!("{}.jsonl", crate::browse::session_of(site)));
     let mut f = std::fs::File::open(path).ok()?;
@@ -146,7 +165,7 @@ fn freshest(site: &str, host: &str) -> Option<(String, Vec<(String, String)>)> {
     f.read_to_end(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<serde_json::Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).filter(|v: &serde_json::Value| v["type"] == "socket").collect();
-    let open = lines.iter().rev().find(|v| v["event"] == "open" && v["url"].as_str().and_then(|u| url::Url::parse(u).ok()).is_some_and(|u| u.host_str() == Some(host)))?;
+    let open = lines.iter().rev().find(|v| v["event"] == "open" && v["url"].as_str().and_then(|u| url::Url::parse(u).ok()).is_some_and(|u| u.origin() == *origin))?;
     let id = open["id"].as_str()?;
     let headers = lines
         .iter()
@@ -201,12 +220,14 @@ pub fn call(route: &mut Route, values: &HashMap<String, String>, who: &str) -> S
                 // the site may already hold the first.
                 return SocketCall { answer: Err(first.why), possible_commit };
             }
-            let host = url::Url::parse(&s.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+            let Some(origin) = url::Url::parse(&s.url).ok().map(|u| u.origin()) else {
+                return SocketCall { answer: Err(first.why), possible_commit };
+            };
             let site = unbrowse_learn::identity::site_of(&route.site);
             let healed = crate::browse::act(&["open".to_string(), route.root.clone()], Some(&site), who)
                 .and_then(|_| {
                     std::thread::sleep(Duration::from_secs(6));
-                    freshest(&site, &host).ok_or_else(|| format!("the page opened no socket to {host}"))
+                    freshest(&site, &origin).ok_or_else(|| format!("the page opened no socket to {}", origin.ascii_serialization()))
                 });
             let (url, headers) = match healed {
                 Ok(socket) => socket,
@@ -230,6 +251,42 @@ pub fn call(route: &mut Route, values: &HashMap<String, String>, who: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The jar rides a socket's handshake only where a browser would send every cookie in it: over TLS, or to this
+    /// machine. A cleartext socket to a host on the network gets none.
+    #[test]
+    fn a_jar_never_rides_a_cleartext_socket() {
+        let jar = std::collections::BTreeMap::from([("sid".to_string(), "dummy-secure-value".to_string())]);
+        assert_eq!(jar_cookie("wss://chat.example/socket", &jar).as_deref(), Some("sid=dummy-secure-value"));
+        assert_eq!(jar_cookie("ws://chat.example/socket", &jar), None);
+        assert_eq!(jar_cookie("ws://127.0.0.1:9000/", &jar).as_deref(), Some("sid=dummy-secure-value"));
+        assert_eq!(jar_cookie("wss://chat.example/socket", &Default::default()), None);
+    }
+
+    /// A socket addressed plainly to this machine is dialled: the egress check stops only a public name pointed in.
+    #[test]
+    fn a_socket_addressed_plainly_is_dialled() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let route = |url: String| SocketRoute { url, headers: vec![], opening: vec![], frame: vec![], server_first: false };
+        // Plainly local: dialled (and refused, nothing listens), not stopped by the check.
+        let err = rt.block_on(speak(&route(format!("ws://127.0.0.1:{port}/")), "x", &[])).err().unwrap();
+        assert!(!err.why.contains("inside this network"), "{}", err.why);
+        assert!(!err.sent);
+    }
+
+    /// A socket route whose public name resolves inside the owner's network is refused before the handshake. Needs
+    /// DNS (a public name that answers 127.0.0.1), so it runs on request.
+    #[test]
+    #[ignore = "needs DNS"]
+    fn a_socket_never_follows_a_public_name_inside() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let route = SocketRoute { url: "ws://localtest.me:9/".into(), headers: vec![], opening: vec![], frame: vec![], server_first: false };
+        let err = rt.block_on(speak(&route, "x", &[])).err().unwrap();
+        assert!(err.why.contains("inside this network"), "{}", err.why);
+    }
 
     /// A frame the socket never took may be sent again; a frame it took may have been acted on, and is not.
     #[test]
