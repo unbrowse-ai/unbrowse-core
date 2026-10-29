@@ -521,6 +521,7 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
         l.tx = tx;
     }
     store::save_route(&route)?;
+    peers::listings_changed().await;
     let _ = node.events.emit("activity", ());
     Ok(route)
 }
