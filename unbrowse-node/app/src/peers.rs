@@ -94,9 +94,10 @@ struct OwnListings(Arc<Node>);
 /// How long this node's own listings, as read from the chain, answer seekers before the chain is read again.
 const OWN_LISTINGS_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// This node's own live listings, every site's, as last read from the chain. Any connected peer may ask, admitted
-/// or not, so asking reads this: the chain is read at most once a while, however many ask, one reading at a time.
-static OWN: tokio::sync::Mutex<Option<(std::time::Instant, Vec<Listing>)>> = tokio::sync::Mutex::const_new(None);
+/// Each node's own live listings, every site's, as last read from the chain, by its owner's wallet. Any connected peer
+/// may ask, admitted or not, so asking reads this: the chain is read at most once a while, however many ask, one
+/// reading at a time. (One process runs one node; a test runs several, and each answers with its own.)
+static OWN: tokio::sync::Mutex<Option<std::collections::HashMap<Address, (std::time::Instant, Vec<Listing>)>>> = tokio::sync::Mutex::const_new(None);
 
 /// The most bytes one signed listing may take in an answer: a provider's answer carries many, within the network's
 /// bound on an answer.
@@ -137,13 +138,15 @@ impl OwnListings {
 
 impl Listings for OwnListings {
     async fn site(&self, site: &str) -> Vec<Listing> {
-        let mut own = OWN.lock().await;
-        if own.as_ref().is_none_or(|(at, _)| at.elapsed() >= OWN_LISTINGS_FOR) {
+        let Ok(me) = chain::owner_address(self.0.keys.as_ref()) else { return vec![] };
+        let mut all = OWN.lock().await;
+        let own = all.get_or_insert_with(Default::default);
+        if own.get(&me).is_none_or(|(at, _)| at.elapsed() >= OWN_LISTINGS_FOR) {
             if let Some(read) = self.read().await {
-                *own = Some((std::time::Instant::now(), read));
+                own.insert(me, (std::time::Instant::now(), read));
             }
         }
-        own.as_ref().map(|(_, ls)| ls.iter().filter(|l| l.site == site).cloned().collect()).unwrap_or_default()
+        own.get(&me).map(|(_, ls)| ls.iter().filter(|l| l.site == site).cloned().collect()).unwrap_or_default()
     }
 }
 
@@ -285,8 +288,14 @@ async fn settled_addresses(net: &Net) -> Vec<String> {
     addrs.iter().map(|a| a.to_string()).collect()
 }
 
-/// Joins the peer network as the owner's identity and announces every site the node has listed routes for.
+/// Joins the peer network as the owner's identity, serving the bodies it holds (`share::Served`), and announces every
+/// site the node has listed routes for and every body it serves.
 pub async fn start(node: Arc<Node>) -> Result<Net, String> {
+    start_serving(node.clone(), Arc::new(crate::share::Served(node))).await
+}
+
+/// The same, answering asks for bodies from `bodies`.
+pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc<B>) -> Result<Net, String> {
     let me = format!("{:#x}", chain::owner_address(node.keys.as_ref())?);
     let (identity, anchor, registration) = match erc8004::registry_of(&node.chain) {
         Some(_) => {
@@ -318,7 +327,7 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     cfg.min_peer_version = crate::update::network_minimum();
     let bits = cfg.rules.position_bits;
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
-    let net = Net::start_with_bodies(key, cfg, Arc::new(registry), Arc::new(OwnListings(node.clone())), Arc::new(crate::share::Served(node.clone()))).await?;
+    let net = Net::start_with_bodies(key, cfg, Arc::new(registry), Arc::new(OwnListings(node.clone())), bodies).await?;
 
     // What was published last stands until the node has seen its addresses again; a devnet's are all known at once.
     let saved: Published = store::read_json(&store::home().join("peer-published.json"));
