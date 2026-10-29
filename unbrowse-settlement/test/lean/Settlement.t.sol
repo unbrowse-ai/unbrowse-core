@@ -1023,6 +1023,27 @@ contract LeanSettlementTest is Test {
         assertEq(tC2, _filled(contributor2));
     }
 
+    function test_basePrice_foldsDownAsPriceFalls() public {
+        // A wallet joins at the opening price, then the price falls over quiet epochs. Its base folds to the lowest
+        // close since it joined (R6.10), so a later fall lowers its target and a wave never leaves it overcharged.
+        address w = makeAddr("waver");
+        _list(w, keccak256("wave"), DOMAIN, 1 ether); // joins at the opening price
+        (, uint256 base0,,,,) = s.bondOf(w);
+        assertEq(base0, BOND_OPEN);
+
+        _warpEpochs(3); // quiet epochs: each close falls ~12.5%
+        _postBond(w, 1); // any write folds the base to the lowest close
+        (, uint256 base1,,,,) = s.bondOf(w);
+        assertLt(base1, BOND_OPEN);
+        assertGe(base1, BOND_FLOOR);
+
+        // The fold is idempotent, and with no fees the target follows the lower base; it never climbs back.
+        _postBond(w, 1);
+        (, uint256 base2, uint256 target,,,) = s.bondOf(w);
+        assertEq(base2, base1);
+        assertEq(target, base1);
+    }
+
     function test_constructorViews() public view {
         assertEq(address(s.unb()), address(unb));
         assertEq(address(s.usdc()), address(usdc));

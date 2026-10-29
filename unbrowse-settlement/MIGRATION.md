@@ -23,14 +23,25 @@ The split stays 55/30/5/5/5; only the **currency** of the fee side moves to USDC
 
 **Tests:** `forge test` two-token; node builds; the devnet redeploys (code-hash changes).
 
-## Increment 2 — the per-wallet entry bond (§33.2, proofs §4)
+## Increment 2 — the per-wallet entry bond (§6, §33.2, proofs §4, UnbLaunch, UnbShare) ← done
 
-Replace the per-route `pledge`/`listEntry`/`holdRoute` pledges with **one bond per wallet**:
-- `bondNext(floor, α, B, J, m)` network pricing; `joinPressure = joins + 10·frauds`; floor $2, start $10, α as §33.2.
-- `capacity(k0, γ, clean)` — `$2/day + 0.2·clean`, stake-independent (`capacity_ignores_stake`).
-- Vesting 14 epochs (`vested`/`unvested`), unbonding 30, `forfeit = bond + unvested` burned (`forfeit_spares_vested`).
-- Zero-stake start: `withheld`/`paidNow` (`withhold_conserves`, pays ≥ half).
-- Node + UI follow (bond, capacity, vesting shown).
+Replaced the per-route `pledge`/`listEntry`/`holdRoute` pledges with **one bond per wallet**, built in slices:
+- **Bond math library** — `bondNext`, `closePrice`/`joinPrice` (fall clamp), `basePrice`, `target`/`refFees`/`fillWeight`,
+  `capacity`, `withheld`, `forfeit`; forge-fuzzed against the UnbLaunch/UnbShare theorems and Lean's `#eval` vectors.
+- **B1** — one bond gating all listings; network price advanced lazily at each epoch close with the 30-epoch J̄ window;
+  join-on-first-list fixing the base price; zero-stake start (half of each claim withheld into the bond to target =
+  one bond); 30-epoch unbonding; node + UI (`postBond`/`requestUnbond`/`unbond`, the wallet's "Entry bond" panel).
+- **B2** — the φ̄ fee-share target (R6.22): per-wallet windowed φ_a, O(1) running Σφ/Σ fillWeight aggregates,
+  snapshotted at each epoch close. Trustless stand-in for the global recompute (an unbounded loop or keeper otherwise).
+- **B3** — base-price min-since-join (R6.10): a stored close-price series and a lazy per-wallet fold, so a wave's price
+  lands on the wave and a later fall lowers an existing wallet's target.
+
+**Pending infrastructure, documented in the contract (not oversight):**
+- **Moved identity (R6.21)** — needs the ERC-8004 identity registry's `ownerOf`; until it exists there is no owner to
+  check. Lands with that registry.
+- **Fraud forfeit (R6.15–16)** — the arithmetic is in `Bond.forfeit` and proved, but *what counts as provable fraud*
+  is OPEN (owner) in the spec and no on-chain oracle decides it. Forcing it would require a privileged seize, which the
+  immutable contract forbids by design. Lands with the fraud-proof mechanism, never as an admin power.
 
 ## Increment 3 — the holder-serving role (§27.8, §47.2 holder share)
 

@@ -10,17 +10,23 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Bond} from "./Bond.sol";
 
 /// @title Unbrowse Settlement, the lean design (spec §27)
-/// @notice Deposits, agent keys, pledges, listings, holdings and direct claims. There are no
+/// @notice Deposits, agent keys, one entry bond per wallet, listings, holdings and direct claims. There are no
 ///         epochs to post: each payee claims a passed receipt line with its Merkle proof and
 ///         the agent's voucher signature, and is paid from the payer's deposit at once.
-/// @dev Stake gates capacity, never earnings (§24.1): pledges limit how many entries an
-///      identity lists and how many routes it holds, and play no part in what a claim pays.
-///      The epoch is only a clock, for withdrawal delays, unbonding and claim windows.
+/// @dev Stake gates capacity, never earnings (§24.1, §6): the bond is an anti-sybil entry fee, network-priced by the
+///      join rate (§6.2), that earns nothing and buys no capacity. It fills from zero via withholding (§6.3), its
+///      target follows a wallet's fee share φ̄ (R6.22), and it unbonds over a delay. The epoch is only a clock.
 ///
 ///      Next, not built here: relayed writes paid in UNB (§24.3), the starter pledge and
 ///      trial credits (§25.1, §26.2), the ERC-8004 identity and Reputation registries
-///      (§25.4), forfeiture for provable fraud, and DNSSEC domain proofs (the admin binds
-///      domains by hand on devnet).
+///      (§25.4), and DNSSEC domain proofs (the admin binds domains by hand on devnet).
+///      Two §6 pieces wait on that infrastructure, by design, not oversight:
+///        - Moved identity (R6.21): leaving a wallet when its ERC-8004 ownerOf changes. Needs the identity registry
+///          above; until it exists there is no owner to check.
+///        - Fraud forfeit (R6.15–16): the forfeit arithmetic is in Bond.forfeit and proved, but the trigger — what
+///          counts as provable fraud — is itself OPEN (owner) in the spec, and no on-chain oracle decides it. The
+///          only way to force it now would be a privileged seize, which this contract forbids on purpose (no owner
+///          can touch a balance). It lands with the fraud-proof mechanism, never as an admin power.
 contract LeanSettlement is EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -73,6 +79,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 filled;
         uint256 base;
         uint64 joinedEpoch;
+        uint64 baseEpoch; // the first epoch whose close is not yet folded into `base` (R6.10)
         bool joined;
         uint256 unbonding;
         uint64 unbondAt;
@@ -164,6 +171,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256[JOIN_WINDOW] private _jWindow;
     uint256 private _jWindowSum;
     uint64 private _jWindowCount;
+    /// @dev Each closed epoch's close price, so a wallet can fold the min of the closes since it joined (R6.10).
+    mapping(uint64 => uint256) private _closeAt;
 
     // The φ̄ fee-share target (R6.22). A wallet's target rises above its base when its clean fees φ_a are above the
     // clean fees per filled bond φ̄. φ_a is the wallet's claims over the last VEST_EPOCHS, in a per-wallet ring.
@@ -402,6 +411,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
                 Bond.closePrice(bondFloor, ALPHA_BPS, FALL_BPS, bondPrice, _joinsThisEpoch, _fraudsThisEpoch, jbar);
             _pushWindow(Bond.joinPressure(_joinsThisEpoch, _fraudsThisEpoch));
             bondPrice = close;
+            _closeAt[_pricedEpoch] = close;
             emit BondPriceClosed(_pricedEpoch, close);
             _pricedEpoch += 1;
             _joinsThisEpoch = 0;
@@ -432,6 +442,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     function postBond(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
         _accrue();
+        _foldBase(msg.sender);
         _syncPhi(msg.sender);
         _bond[msg.sender].filled += amount;
         _syncWeight(msg.sender);
@@ -443,6 +454,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         target may leave — a wallet short of its target keeps every pick, but cannot withdraw the bond.
     function requestUnbond(uint256 amount) external {
         _accrue();
+        _foldBase(msg.sender);
         _syncPhi(msg.sender);
         BondState storage b = _bond[msg.sender];
         uint256 t = _targetOf(msg.sender);
@@ -511,9 +523,30 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @dev A wallet's bond target (R6.22): at least its base price, more when its clean fees φ_a are above the clean
-    ///      fees per filled bond φ̄ of the last close. φ_a is read with the current claim already counted.
+    ///      fees per filled bond φ̄ of the last close. φ_a is read with the current claim already counted. The base is
+    ///      whatever `_foldBase` last persisted; write paths fold it current before reading the target.
     function _targetOf(address a) private view returns (uint256) {
         return Bond.target(_bond[a].base, SHARE_MULTIPLE_BPS, phiBar, _phiNow(a));
+    }
+
+    /// @dev Folds a joined wallet's base price down to the lowest close since it joined (R6.10): a price rise leaves it,
+    ///      a fall lowers it, so a wave's price lands on the wave and never raises an existing wallet's target. Run
+    ///      after `_accrue`, so the closes are stored and `_pricedEpoch` is current.
+    function _foldBase(address a) private {
+        BondState storage b = _bond[a];
+        if (!b.joined || b.baseEpoch >= _pricedEpoch) return;
+        if (_pricedEpoch - b.baseEpoch > MAX_CATCHUP) {
+            b.base = bondFloor; // a long span of closes has reached the floor
+        } else {
+            uint256 base = b.base;
+            for (uint64 ep = b.baseEpoch; ep < _pricedEpoch; ++ep) {
+                uint256 c = _closeAt[ep];
+                if (c != 0 && c < base) base = c;
+            }
+            b.base = base;
+        }
+        b.baseEpoch = _pricedEpoch;
+        _syncWeight(a); // a lower base raises fillWeight
     }
 
     /// @dev A wallet's windowed clean fees as of now, expiring buckets older than VEST_EPOCHS, read-only.
@@ -584,6 +617,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         b.base = jp;
         b.joined = true;
         b.joinedEpoch = epoch();
+        b.baseEpoch = epoch(); // fold from this epoch's close onward (R6.10)
         emit Joined(who, b.joinedEpoch, jp);
     }
 
@@ -591,6 +625,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///      vests (§33); the withheld part fills the bond. On devnet the withheld USDC fills the bond at par — mainnet
     ///      swaps it for UNB through the pool (R6.8), the same step as the burn's buy-and-burn, above this contract.
     function _earn(address who, uint256 amount) private {
+        // Fold the base to the lowest close since joining (R6.10) before it is read for the target or fillWeight.
+        _foldBase(who);
         // Count the claim in φ before withholding (R6.22), joining the earner set on a wallet's first clean fee.
         _syncPhi(who);
         _phiRing[who][epoch() % VEST_EPOCHS] += amount;
