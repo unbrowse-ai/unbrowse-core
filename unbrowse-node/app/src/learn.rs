@@ -504,7 +504,23 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str) -> Result<Route
 }
 
 fn save_learned(route: Route, who: &str) -> Result<Route, String> {
-    store::save_route(&route)?;
+    let (route, kept) = store::keep_learned(route)?;
+    // The same call already held as a listed route or the owner's own stands as it is: say so, not that it was learned.
+    if !kept {
+        store::log_activity(&Activity {
+            at: store::now(),
+            who: who.to_string(),
+            site: route.site.clone(),
+            what: format!("Already knows {}", route.what),
+            kind: "learn".into(),
+            result: "skipped".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(if route.listing.is_some() { "it is listed, so it stays as listed" } else { "it is the owner's own, so it stays theirs" }.into()),
+        });
+        return Ok(route);
+    }
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
