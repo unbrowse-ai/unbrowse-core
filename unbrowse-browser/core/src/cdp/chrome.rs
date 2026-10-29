@@ -1751,21 +1751,21 @@ fn find_puppeteer_chrome() -> Option<PathBuf> {
             continue;
         }
         if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut matches: Vec<PathBuf> = entries
+            let mut matches: Vec<(String, PathBuf)> = entries
                 .filter_map(|e| e.ok())
                 .filter(|e| e.path().is_dir())
                 .filter_map(|e| {
                     let candidate = build_puppeteer_binary_path(&e.path());
                     if candidate.exists() {
-                        Some(candidate)
+                        Some((e.file_name().to_string_lossy().to_string(), candidate))
                     } else {
                         None
                     }
                 })
                 .collect();
-            matches.sort();
-            matches.reverse();
-            if let Some(p) = matches.into_iter().next() {
+            // Newest version first, by number, not by the name's text.
+            matches.sort_by(|a, b| crate::paths::version_order(&b.0, &a.0));
+            if let Some((_, p)) = matches.into_iter().next() {
                 return Some(p);
             }
         }
