@@ -410,10 +410,22 @@ pub fn cookies_of(answer: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// Whether the browser sends a cookie it holds under `domain` (as DevTools reports it) to `host`. A cookie set with a
+/// Domain attribute is reported with a leading dot and goes to that domain and every name under it; one set without
+/// (host-only) is reported bare and goes to exactly the host that set it, never to a name under it.
+pub fn sent_to(domain: &str, host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let lower = domain.to_ascii_lowercase();
+    match lower.strip_prefix('.') {
+        Some(d) => !d.is_empty() && (host == d || host.ends_with(&format!(".{d}"))),
+        None => !lower.is_empty() && host == lower,
+    }
+}
+
 /// The cookies in the browser's `--json cookies get` answer that it would send to `host`. The browser holds every
 /// frame's and every other site's cookies too; sent along, they swell a request past what the site accepts.
 pub fn cookies_sent_to(answer: &str, host: &str) -> Vec<(String, String)> {
-    cookies_of(answer).into_iter().filter(|(_, _, d)| agent_browser_core::session::sent_to(d, host)).map(|(k, v, _)| (k, v)).collect()
+    cookies_of(answer).into_iter().filter(|(_, _, d)| sent_to(d, host)).map(|(k, v, _)| (k, v)).collect()
 }
 
 /// A host's jar with the browser's cookies in it. The browser is the truth for cookies: those it would send to the
@@ -429,7 +441,7 @@ pub fn jar_with(
     if held.is_empty() {
         return jar;
     }
-    let sent = |d: &str| agent_browser_core::session::sent_to(d, host);
+    let sent = |d: &str| sent_to(d, host);
     let mut out: std::collections::BTreeMap<String, String> = jar.into_iter().filter(|(k, _)| tokens.contains(k)).collect();
     out.extend(held.iter().filter(|(_, _, d)| sent(d)).map(|(k, v, _)| (k.clone(), v.clone())));
     out
@@ -727,6 +739,20 @@ mod tests {
         assert_eq!(jar.keys().collect::<Vec<_>>(), ["csrf-token", "pref", "session"]);
         assert_eq!(jar["session"], "s2");
         assert_eq!(jar_with(old.clone(), &[], "www.shop.example", &tokens), old);
+    }
+
+    /// A cookie a parent host set for itself alone is never a subdomain's: only a cookie set for the domain (a
+    /// leading dot) goes to the names under it.
+    #[test]
+    fn a_host_only_cookie_goes_to_its_own_host_alone() {
+        assert!(sent_to("shop.test", "shop.test"));
+        assert!(!sent_to("shop.test", "help.shop.test"), "host-only: the parent's alone");
+        assert!(sent_to(".shop.test", "help.shop.test"));
+        assert!(sent_to(".shop.test", "shop.test"));
+        assert!(!sent_to(".shop.test", "othershop.test"));
+        assert!(!sent_to("", "shop.test") && !sent_to(".", "shop.test"));
+        let answer = r#"{"cookies":[{"name":"sid","value":"dummy","domain":"shop.test"},{"name":"pref","value":"p","domain":".shop.test"}]}"#;
+        assert_eq!(cookies_sent_to(answer, "help.shop.test"), vec![("pref".to_string(), "p".to_string())]);
     }
 
     #[test]
