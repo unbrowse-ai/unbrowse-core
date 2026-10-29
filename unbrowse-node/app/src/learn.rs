@@ -713,6 +713,27 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     Ok((i, reasons))
 }
 
+/// The page's own document when it serves the answer in its content: the last main GET that returned substantial
+/// HTML — many links or a long body — the way a server-rendered page (a news front page, a listing, an article)
+/// does. A bare form or login page, with little content, is not kept: it needs interaction, which is browse, not a
+/// route. This is the fallback when no call on the page answers the goal, since the agent pointed at this page.
+fn document_answer(trace: &Trace) -> Option<usize> {
+    (0..trace.exchanges.len()).rev().find(|&i| {
+        let e = &trace.exchanges[i];
+        if !(e.is_main_document() && e.method.eq_ignore_ascii_case("GET") && e.status < 400) {
+            return false;
+        }
+        let Some(body) = e.response_body.as_deref() else { return false };
+        if !unbrowse_learn::page::is_html(body) {
+            return false;
+        }
+        let page = unbrowse_learn::page::read(body, &e.url);
+        let links = page["links"].as_array().map(|a| a.len()).unwrap_or(0);
+        let text = page["text"].as_str().map(str::len).unwrap_or(0);
+        links >= 5 || text >= 1000
+    })
+}
+
 /// The distinctive words of what the agent read: names, numbers, handles; not the goal's words, and not the short
 /// words any page has.
 fn read_words(read: &[String], goal: &[String]) -> Vec<String> {
@@ -795,10 +816,15 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     });
     let (index, by, reasons) = match model_pick(trace, &view, goal) {
         Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
-        None => {
-            let (i, reasons) = rule_pick(trace, &view, goal, &query_values, scores)?;
-            (i, "the rule", reasons)
-        }
+        None => match rule_pick(trace, &view, goal, &query_values, scores) {
+            Ok((i, reasons)) => (i, "the rule", reasons),
+            // No call answers, but a page the agent opened that serves the answer in its own content is the answer
+            // itself: for a server-rendered page the route is just the GET that returns the HTML.
+            Err(e) => match document_answer(trace) {
+                Some(i) => (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()]),
+                None => return Err(e),
+            },
+        },
     };
     drop(guard);
     if let Some(c) = at(index) {
@@ -1585,6 +1611,37 @@ mod tests {
         let values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
         let scores = rule_scores(&trace, &view, goal, &values, &[]);
         rule_pick(&trace, &view, goal, &values, scores).map(|(i, _)| format!("{} {}", trace.exchanges[i].method, trace.exchanges[i].url.path()))
+    }
+
+    /// Like `picked`, but with the document fallback `pick_and_keep` applies when no call answers.
+    fn picked_full(url: &str, goal: &str, exchanges: Vec<Exchange>) -> Result<String, String> {
+        let trace = Trace { exchanges, inputs: Vec::new() };
+        let site = site_of(url::Url::parse(url).unwrap().host_str().unwrap());
+        let view = view_of("t", url, &site, &trace, 0);
+        let (in_path, _) = path_inputs(url, goal, &trace);
+        let values: Vec<String> = walk_inputs(url, &in_path).into_iter().map(|i| i.value).collect();
+        let scores = rule_scores(&trace, &view, goal, &values, &[]);
+        let i = match rule_pick(&trace, &view, goal, &values, scores) {
+            Ok((i, _)) => i,
+            Err(e) => document_answer(&trace).ok_or(e)?,
+        };
+        Ok(format!("{} {}", trace.exchanges[i].method, trace.exchanges[i].url.path()))
+    }
+
+    /// A server-rendered page is its own answer: no call carries the goal words, but the page the agent opened
+    /// serves the content, so its GET is kept as the route. A bare login page, with little content, is not — it
+    /// needs interaction (the Hacker News front page vs a login form) (#1 of the QA report).
+    #[test]
+    fn a_server_rendered_page_is_its_own_route() {
+        // The HN front page: one GET, many story links, no API call. No word of "top stories" in it.
+        let stories: String = (0..30).map(|i| format!("<tr><td><a href='https://news.ycombinator.com/item?id={i}'>A deep dive into widget number {i}</a></td></tr>")).collect();
+        let hn = walked("GET", "https://news.ycombinator.com/", &format!("<html><body><table>{stories}</table></body></html>"), true);
+        assert_eq!(picked_full("https://news.ycombinator.com/", "top stories", vec![hn]).as_deref(), Ok("GET /"));
+
+        // A login form: a GET with a couple of links and a password field, little content. It needs typing, so it
+        // stays browse, not a route.
+        let login = walked("GET", "https://the-internet.herokuapp.com/login", r#"<html><body><h2>Login Page</h2><form><input type="text"/><input type="password"/><button>Login</button></form><a href="/">home</a></body></html>"#, true);
+        assert!(picked_full("https://the-internet.herokuapp.com/login", "sign in", vec![login]).is_err(), "a bare login form is not a document route");
     }
 
     fn card(name: &str, price: &str) -> serde_json::Value {
