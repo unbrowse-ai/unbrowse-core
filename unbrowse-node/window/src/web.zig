@@ -7,6 +7,7 @@
 const std = @import("std");
 const nanoui = @import("nanoui");
 const api = @import("api.zig");
+const door = @import("door.zig");
 
 /// A request's answer, under the id the page gave it. A picture comes back in
 /// base64; status 0 means the node couldn't be reached.
@@ -20,6 +21,9 @@ pub const NodeEvent = nanoui.Event("owner_event", struct { name: []const u8, dat
 pub const Owner = struct {
     net: *api.Net,
     gpa: std.mem.Allocator,
+    /// The origin of the page the app loaded (`nanoui://localhost`, or the
+    /// `--web=<url>`'s): a document from anywhere else gets nothing here.
+    origin: []const u8,
     window: ?*nanoui.Window = null,
     up: std.atomic.Value(bool) = .init(false),
 
@@ -32,11 +36,20 @@ pub const Owner = struct {
     /// One request to the node's owner door, answered later with
     /// `owner_reply` under `id`: a command can take minutes (a call that heals
     /// by walking the site again), and the main thread must not wait on it.
-    /// Only /owner/* is sent; the page can't reach anything else through here.
+    /// Only the page the app loaded is answered, and only with the commands
+    /// it sends and its walks' pictures (door.zig); a command that hands it a
+    /// secret waits on the owner's yes in a native dialog the page can't press.
     pub fn request(self: *Owner, call: *nanoui.Call, id: u32, method: []const u8, path: []const u8, body: []const u8) !void {
-        if (!std.mem.startsWith(u8, path, "/owner/")) return error.NotTheOwnerDoor;
+        if (!door.isOurs(self.origin, pageUrl(call.window))) return error.NotTheOwnerDoor;
+        switch (door.judge(method, path)) {
+            .refuse => return error.NotTheOwnerDoor,
+            .send => {},
+            .ask => |question| {
+                const answer = nanoui.dialog.message(.{ .title = question, .kind = .warning, .buttons = &.{ "Cancel", "Allow" } });
+                if (answer.button != 1) return error.RefusedByOwner;
+            },
+        }
         const post = std.mem.eql(u8, method, "POST");
-        if (!post and !std.mem.eql(u8, method, "GET")) return error.UnsupportedMethod;
         const job = try self.gpa.create(Job);
         errdefer self.gpa.destroy(job);
         job.* = .{ .owner = self, .window = call.window, .id = id, .post = post, .arena = .init(self.gpa) };
@@ -50,6 +63,15 @@ pub const Owner = struct {
         t.detach();
     }
 };
+
+/// The address of the document the window shows now ("" when none). Read on
+/// the main thread, where a page's call arrives.
+fn pageUrl(window: *nanoui.Window) []const u8 {
+    const objc = nanoui.objc;
+    const page = window.page orelse return "";
+    const url = objc.msg(?objc.Object, page.webview, "URL", .{}) orelse return "";
+    return objc.fromNSString(objc.msg(?objc.Object, url, "absoluteString", .{}));
+}
 
 const Job = struct {
     owner: *Owner,
