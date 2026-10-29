@@ -133,6 +133,8 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().map_err(|e| format!("{e}"))?];
     cfg.announce_listen = true;
     cfg.saved = Some(store::home().join("peer-table.json"));
+    cfg.version = crate::update::RUNNING.into();
+    cfg.min_peer_version = crate::update::network_minimum();
     let bits = cfg.rules.position_bits;
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
     let net = Net::start(key, cfg, Arc::new(registry), Arc::new(OwnListings(node.clone()))).await?;
