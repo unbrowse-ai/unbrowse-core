@@ -21,7 +21,7 @@ from typing import List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
-NODE_COMMANDS = {"agent", "passkey", "session", "terms", "vault", "wallet"}
+NODE_COMMANDS = {"agent", "network", "passkey", "session", "terms", "vault", "wallet"}
 WINDOWS = sys.platform == "win32"
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]

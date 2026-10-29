@@ -24,6 +24,7 @@ export type Settings = {
   private_network?: boolean;
   /** The version of TERMS.md and PRIVACY.md the owner accepted; the node joins the peer network only on the current one. */
   terms_accepted?: string | null;
+  peer_network?: boolean;
 };
 
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };

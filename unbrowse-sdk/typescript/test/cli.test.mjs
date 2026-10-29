@@ -21,6 +21,7 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
     args: ["session", "import", "github.com", "--from", "cookies.txt"],
   });
   assert.deepEqual(route(["terms", "accept"]), { program: "unbrowse-node", args: ["terms", "accept"] });
+  assert.deepEqual(route(["network", "off"]), { program: "unbrowse-node", args: ["network", "off"] });
   assert.deepEqual(route(["passkey", "import", "bitwarden.json"]), { program: "unbrowse-node", args: ["passkey", "import", "bitwarden.json"] });
   assert.deepEqual(route(["passkey", "list"]), { program: "unbrowse-node", args: ["passkey", "list"] });
   assert.deepEqual(route(["session", "import", "github.com"]), { program: "unbrowse-node", args: ["session", "import", "github.com"] });
