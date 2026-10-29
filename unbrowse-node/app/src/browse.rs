@@ -28,6 +28,10 @@ const FLAGS: &[&str] = &[
 /// The site the agent last browsed, for a command that names none.
 static LAST: Mutex<Option<String>> = Mutex::new(None);
 
+/// The sites whose browser agents have opened since the node started, oldest first: the ones the owner can take
+/// over from the window.
+static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// What the agent said it is doing on each site: what the node names the routes it learns there.
 static GOALS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
@@ -64,7 +68,7 @@ fn no_script_near_a_login(site: &str, args: &[String]) -> Result<(), String> {
     let ask = |what: &[&str]| cli(site).ok()?.args(what).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     let now = ask(&["get", "url"]).unwrap_or_default();
     if holds_a_secret(site, &now, || ask(&["get", "count", "input[type=password]"])) {
-        return Err("the node filled a vault login into this page, so it runs no script here while it may still hold it: a script could read it. Submit the form or open another page first".into());
+        return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script here while it may still hold it: a script could read it. Submit the form or open another page first".into());
     }
     Ok(())
 }
@@ -79,9 +83,29 @@ fn holds_a_secret(site: &str, now: &str, password_fields: impl FnOnce() -> Optio
     if here.is_empty() {
         return false;
     }
-    let code = here.iter().any(|name| name.starts_with("vault:code:"));
+    // A code, and anything the owner typed by hand, may sit in a field no count can tell from any other.
+    let code = here.iter().any(|name| name.starts_with("vault:code:") || name.as_str() == crate::hands::BY_OWNER);
     drop(filled);
     now.is_empty() || code || password_fields().as_deref() != Some("0")
+}
+
+/// Something the owner typed by hand into a secret field of `site`'s page (`hands`): said as `[typed by the owner]`
+/// in everything the browser returns to an agent, and no agent script runs on that page while it may hold it.
+pub fn owner_typed(site: &str, secret: &str, page: &str) {
+    if secret.is_empty() {
+        return;
+    }
+    let mut filled = FILLED.lock().unwrap();
+    // A password the node filled from the vault keeps its login's name.
+    if filled.iter().any(|(s, p, name, _)| s == site && p == secret && name.starts_with("vault:")) {
+        return;
+    }
+    filled.retain(|(s, p, ..)| !(s == site && p == secret));
+    filled.push((site.to_string(), secret.to_string(), crate::hands::BY_OWNER.to_string(), page.to_string()));
+    let n = filled.len();
+    if n > FILLED_KEPT {
+        filled.drain(..n - FILLED_KEPT);
+    }
 }
 
 /// What the agent read on `site`, with when.
@@ -267,11 +291,15 @@ pub fn site(args: &[String], site: Option<&str>) -> Result<String, String> {
 /// a confirmation). The first page of a site opens headless in the site's profile: no window appears unless
 /// the door needs a person.
 pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, String> {
+    let (site, opened) = site_for(args, site)?;
+    // The owner has the page: it is theirs until they give it back.
+    if let Some(why) = crate::hands::busy(&site) {
+        return Err(why);
+    }
     let settings = store::load_settings();
     if settings.paused {
         return Err("the node is paused by its owner".into());
     }
-    let (site, opened) = site_for(args, site)?;
     if settings.excluded.iter().any(|e| at_or_under(&site, e)) {
         return Err(format!("{site} is excluded from mapping in Settings"));
     }
@@ -282,6 +310,12 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
     let out = cli(&site)?.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))?;
     if args.first().is_some_and(|v| v == "close") {
         closed(&sockets(), &site);
+        OPENED.lock().unwrap().retain(|s| s != &site);
+    } else if out.status.success() {
+        let mut opened = OPENED.lock().unwrap();
+        if !opened.contains(&site) {
+            opened.push(site.clone());
+        }
     }
     *LAST.lock().unwrap() = Some(site.clone());
     let text = unsaid(&site, String::from_utf8_lossy(&out.stdout).trim_end().to_string());
@@ -340,6 +374,9 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     }
     let r = vault_fill(args).ok_or("fill <target> vault:<site>:<account>")?;
     let (site, _) = site_for(args, site)?;
+    if let Some(why) = crate::hands::busy(&site) {
+        return Err(why);
+    }
     let target = &args[1];
     let page = cli(&site)?.args(["get", "url"]).output().map_err(|e| format!("the node's browser didn't answer: {e}"))?;
     let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
@@ -510,6 +547,21 @@ pub fn cdp_of(site: &str) -> Option<String> {
     (out.status.success() && url.starts_with("ws")).then_some(url)
 }
 
+/// The sites with a browser open that agents opened, oldest first.
+pub fn open_sites() -> Vec<String> {
+    OPENED.lock().unwrap().iter().filter(|s| door(s).exists()).cloned().collect()
+}
+
+/// The address of the page open in `site`'s browser. Asking never starts a browser that isn't running.
+pub fn page_url(site: &str) -> Option<String> {
+    if !door(site).exists() {
+        return None;
+    }
+    let out = cli(site).ok()?.args(["get", "url"]).output().ok()?;
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && url.starts_with("http")).then_some(url)
+}
+
 /// The last site browsed, if any.
 pub fn last_site() -> Option<String> {
     LAST.lock().unwrap().clone()
@@ -579,6 +631,37 @@ mod tests {
         FILLED.lock().unwrap().push(("e.example".into(), "Zq9-pass".into(), "vault:e.example:me".into(), "https://e.example/login".into()));
         assert!(holds_a_secret("e.example", "https://e.example/login", || Some("1".into())));
         assert!(!holds_a_secret("e.example", "https://e.example/login", || Some("0".into())));
+    }
+
+    /// What the owner typed by hand into a secret field (`hands`) never comes back to an agent, and no agent script
+    /// runs on that page while the agent is on it: like a code, it may sit in a field no count can tell apart.
+    #[test]
+    fn what_the_owner_typed_by_hand_never_comes_back() {
+        let page = "https://h.example/login";
+        owner_typed("h.example", "Owner-Pass-77", page);
+        assert_eq!(unsaid("h.example", "value: Owner-Pass-77".into()), format!("value: {}", crate::hands::BY_OWNER));
+        assert!(holds_a_secret("h.example", page, || Some("0".into())), "on its page, even once the field has gone");
+        assert!(!holds_a_secret("h.example", "https://h.example/feed", || Some("0".into())), "signed in and moved on: scripts run again");
+        // A password the node filled from the vault, still in its field when the owner clicks on, keeps its name.
+        FILLED.lock().unwrap().push(("h.example".into(), "Vault-Pass-12".into(), "vault:h.example:me".into(), page.into()));
+        owner_typed("h.example", "Vault-Pass-12", page);
+        assert_eq!(unsaid("h.example", "Vault-Pass-12".into()), "vault:h.example:me");
+        owner_typed("h.example", "", page);
+        assert_eq!(FILLED.lock().unwrap().iter().filter(|(s, ..)| s == "h.example").count(), 2, "nothing typed, nothing kept");
+    }
+
+    /// While the owner holds a site's page, or an agent's ask waits on them, agents' commands on that site wait.
+    #[test]
+    fn an_agent_waits_while_the_owner_has_the_page() {
+        let held = tokio::runtime::Runtime::new().unwrap();
+        let waiting = held.spawn(crate::hands::ask("busy.example", "sign in", "agent", std::time::Duration::from_secs(30), |_| {}));
+        while !crate::hands::asks().iter().any(|a| a.site == "busy.example") {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let refused = act(&args(&["snapshot", "-i"]), Some("busy.example"), "agent").unwrap_err();
+        assert!(refused.contains("waiting on the owner"), "{refused}");
+        crate::hands::answer("busy.example", crate::hands::Answer::Done);
+        assert_eq!(held.block_on(waiting).unwrap(), crate::hands::Answer::Done);
     }
 
     #[test]

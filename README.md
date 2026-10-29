@@ -58,6 +58,15 @@ Each directory's README covers its own build and tests. CI runs all of them ([.g
 and every commit on `main` that passes is released with a semantic version: the app and the SDK packages are on the
 [releases page](https://github.com/unbrowse-ai/unbrowse-core/releases) ([CONTRIBUTING.md](CONTRIBUTING.md#releases)).
 
+## When a page needs you
+
+Some pages only you can get past: a sign-in your vault has no login for, a two-step code, a check that wants a
+person. An agent asks with `unbrowse_browse ["ask_owner", "sign in to LinkedIn"]`, and the app's **Browser** screen
+shows you that page live: click and type on the picture as if it were the page, then press **Done, give it back**.
+You can open Browser any time without being asked. Agents never see what you type, and the session stays in the
+site's profile, so the agent carries on signed in
+([unbrowse-node/README.md](unbrowse-node/README.md#the-owners-hands-on-a-page)).
+
 ## Contributing and security
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes,

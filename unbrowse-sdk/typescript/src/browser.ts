@@ -35,7 +35,7 @@ export type GetWhat = "text" | "html" | "value" | "title" | "url" | "count" | "b
  * route does what you're clicking through, call it instead (`node.call(route.routeId, inputs)`).
  *
  * Pages are the site's own, in the site's own profile on the node, so logins hold between steps and between runs. A
- * check only a person can pass appears in the Unbrowse app's window for the owner.
+ * check only a person can pass goes to the owner with `askOwner`.
  */
 export class Browser {
   /** The site this browser is on, once a page is open. */
@@ -56,7 +56,11 @@ export class Browser {
 
   /** Any command the node's browser takes, word by word: `run("get", "attr", "@e2", "href")`. */
   async run(...args: string[]): Promise<BrowseReply> {
-    const reply = await this.node.browse(args, { site: this.site, goal: this.goal });
+    return this.runWaiting(args);
+  }
+
+  private async runWaiting(args: string[], timeoutMs?: number): Promise<BrowseReply> {
+    const reply = await this.node.browse(args, { site: this.site, goal: this.goal, timeoutMs });
     if (reply.site) this.site = reply.site;
     for (const r of reply.learned) {
       if (!this.learned.some((l) => l.routeId === r.routeId)) this.learned.push(r);
@@ -212,6 +216,19 @@ export class Browser {
     if (opts.full) args.push("--full");
     if (opts.annotate) args.push("--annotate");
     return this.run(...args);
+  }
+
+  /**
+   * Ask the owner to do something on this page only a person can: sign in when the vault has no login, enter a code,
+   * pass a check. The page shows in the Unbrowse app, where the owner clicks and types on it; this waits until they
+   * give it back (5 minutes, or `timeoutS` up to 1800) and the reply's `owner` says how it went. What they type never
+   * reaches you; the session they earn stays in the site's profile, so your next step is signed in.
+   */
+  askOwner(why: string, opts: { timeoutS?: number } = {}): Promise<BrowseReply> {
+    const args = ["ask_owner", why];
+    if (opts.timeoutS !== undefined) args.push("--timeout", String(opts.timeoutS));
+    // The node answers once the owner does: the request waits a little longer than the ask.
+    return this.runWaiting(args, (Math.min(opts.timeoutS ?? 300, 1800) + 30) * 1000);
   }
 
   /** Close the site's browser. The node learns the flow first, while the browser still holds its session. */

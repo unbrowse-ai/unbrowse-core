@@ -140,6 +140,20 @@ export type CallEvent = {
   at: number;
 };
 
+/** A site's browser the owner can take over: the page it shows, and whether the owner has it now. */
+export type HandsBrowser = { site: string; url: string; held: boolean; walk: string };
+/** An agent asking for the owner on a site's page (`ask_owner`), until `expires_at`. */
+export type HandsAsk = { id: string; site: string; why: string; agent: string; asked_at: number; expires_at: number };
+export type Hands = { browsers: HandsBrowser[]; asks: HandsAsk[]; watching: string | null };
+/** The page being watched: its address, its picture's walk (`frame(walk)`), its viewport in CSS pixels. */
+export type HandsPage = { site: string; url: string; walk: string; width: number; height: number; held: boolean };
+/** What the owner does on the picture. `x` and `y` are fractions of the picture from its top left. */
+export type HandsInput =
+  | { kind: "click"; x: number; y: number; clicks?: number }
+  | { kind: "scroll"; x: number; y: number; dy: number; dx?: number }
+  | { kind: "text"; text: string }
+  | { kind: "key"; key: "Enter" | "Tab" | "Backspace" | "Delete" | "Escape" | "ArrowLeft" | "ArrowUp" | "ArrowRight" | "ArrowDown" | "Home" | "End" | "PageUp" | "PageDown" };
+
 /** The node's live events, by name, with what each carries. `open` is the stream's own: it (re)connected. */
 export type OwnerEvents = {
   /** Something changed: a learn, a call, a setting. Refetch what you show. */
@@ -155,5 +169,9 @@ export type OwnerEvents = {
   frame: FrameNote;
   /** A browser download started or ended: refetch `browsers`. */
   browser: null;
+  /** A site's page changed hands: an agent asked for the owner, the owner took it or gave it back, it moved on. Refetch `hands`. */
+  hands: { kind: "ask" | "held" | "given_back" | "lapsed" | "page" | "stopped"; site: string; url?: string; ask?: HandsAsk };
+  /** A new picture of the watched page: fetch it with `frame(walk)`. */
+  hands_frame: FrameNote;
   open: null;
 };

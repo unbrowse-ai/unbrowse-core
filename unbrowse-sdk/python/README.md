@@ -134,11 +134,13 @@ headless; a window appears in the Unbrowse app only when a check needs a person.
 | `wait(target=None, text=, url=, load=, fn=, timeout_ms=)` | `wait`: a selector, a time in ms, or one condition |
 | `back()`, `forward()`, `reload()`, `eval(js)` | same names |
 | `screenshot(path=None, full=False, annotate=False)` | saved on the node's machine; `output` says where |
+| `ask_owner(why, timeout_s=None)` | `ask_owner`: the owner does it on the page in the Unbrowse app (sign in, a code, a check); waits until they give it back and `owner` says `done`, `declined` or `no_answer` |
 | `run(*args)` | any command the node's browser takes, word by word |
 | `close()` | close the site's browser |
 
 `t` is a ref from `snapshot()` (`@e3`) or a CSS selector. Every method returns a `BrowseReply`
-(`site`, `output`, `learned`, `route_for_goal`, `note`). The `Browser` also keeps `site`, `goal`, every route it
+(`site`, `output`, `learned`, `route_for_goal`, `note`, and from `ask_owner`, `owner` and `url`). What the owner
+types never comes back. The `Browser` also keeps `site`, `goal`, every route it
 has `learned`, and the latest `route_for_goal`.
 
 The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.

@@ -161,6 +161,9 @@ fn is_network_entry(id: &str) -> bool {
 /// and a page that was only read when the agent leaves it. Closing the browser ends the flow first, while the
 /// browser still holds the session the route will run with.
 async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String) -> Result<Value, Fail> {
+    if args.first().map(String::as_str) == Some("ask_owner") {
+        return ask_owner(node, a, &args, &site).await;
+    }
     let who = a.name.clone();
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let verb = args.first().cloned().unwrap_or_default();
@@ -267,6 +270,61 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
         crate::browse::forget_learned(&on);
     }
     Ok(reply)
+}
+
+/// `["ask_owner", what the agent needs]`: the page needs the owner (a sign-in the vault has no login for, a check only a
+/// person can pass). The window shows them the site's page live, and they click and type on it themselves; the
+/// agent's call waits until they give it back, or until its time is up. The agent hears how it went and where the
+/// page is now, never what was typed. The session the owner earned stays in the site's profile.
+async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str) -> Result<Value, Fail> {
+    if store::load_settings().paused {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+    }
+    let (why, wait) = crate::hands::parse_ask(args).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let named = site.trim().to_string();
+    let on = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()))?;
+        crate::browse::cdp_of(&on).ok_or_else(|| format!("{on}'s browser isn't open: open the page that needs the owner first ([\"open\", \"https://…\"]), then ask_owner"))?;
+        Ok(on)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    if crate::hands::asks().iter().any(|x| x.site == on) {
+        return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
+    }
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: on.clone(),
+        what: format!("Asked you to take over the page: {why}"),
+        kind: "hands".into(),
+        result: "waiting".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    let events = node.events.clone();
+    let answer = crate::hands::ask(&on, &why, &a.name, wait, |ask| {
+        events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
+        events.emit("activity", ());
+    })
+    .await;
+    let s2 = on.clone();
+    let url = tokio::task::spawn_blocking(move || crate::browse::page_url(&s2)).await.ok().flatten().unwrap_or_default();
+    let (output, note) = match answer {
+        crate::hands::Answer::Done => (
+            "The owner did it on the page and gave it back.",
+            "The page is yours again, in the same profile, signed in if the owner signed in. Take a snapshot (snapshot -i) and carry on. Nothing the owner typed is shown to you. If a login should be kept for next time, the owner can save it to the vault; then you sign in with its vault: reference.",
+        ),
+        crate::hands::Answer::Declined => ("The owner gave the page back without doing it.", "Don't ask again for the same thing straight away: tell the user what you needed."),
+        crate::hands::Answer::NoAnswer => {
+            node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
+            ("The owner didn't answer in time.", "The page is as it was. Ask again later, or tell the user what you need them to do.")
+        }
+    };
+    Ok(json!({ "site": on, "output": output, "owner": answer, "url": url, "waited_s": wait.as_secs(), "note": note }))
 }
 
 /// What an agent wants, done the fastest way there is: the route that does it, called; else the call the page makes
@@ -779,7 +837,7 @@ fn tools() -> Value {
         },
         {
             "name": "unbrowse_browse",
-            "description": "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. It runs in the site's own profile, so logins hold; a check only a person can pass shows in the node's window for the owner. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js>, screenshot, close.",
+            "description": "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js>, screenshot, ask_owner <what you need>, close.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -937,7 +995,8 @@ async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Query(q): Que
     if !is_owner(&door, &headers) {
         return refuse(StatusCode::UNAUTHORIZED, "the owner's token only").into_response();
     }
-    match door.node.walks.1.get(&q.walk) {
+    // The pictures of a page the owner is watching to take over (`hands:<site>`), else a walk's.
+    match crate::hands::frame(&q.walk).or_else(|| door.node.walks.1.get(&q.walk)) {
         Some(jpeg) => ([(axum::http::header::CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "no-store")], jpeg).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no picture of that walk").into_response(),
     }
@@ -1007,6 +1066,42 @@ async fn counted(req: axum::extract::Request, next: axum::middleware::Next) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the owner's window drives a site's browser by hand: an agent's token, or none, gets nothing from the
+    /// hands commands or the page's pictures, and no agent tool reaches them.
+    #[tokio::test]
+    async fn only_the_owners_token_takes_over_a_page() {
+        let keys = unbrowse_core::MemoryStore::default();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(None),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            approvals: crate::agents::Approvals::default(),
+            walks: crate::learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+        });
+        let door = Door { node, owner: Arc::new("the-owners-token".into()) };
+        let as_agent = || {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", "Bearer an-agents-token".parse().unwrap());
+            h
+        };
+        for cmd in ["hands", "hands_watch", "hands_input", "hands_give_back", "hands_stop"] {
+            let body = json!({ "site": "a.example", "kind": "text", "text": "x" });
+            let (status, _) = owner_command(State(door.clone()), Path(cmd.into()), as_agent(), Some(Json(body.clone()))).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{cmd} with an agent's token");
+            let (status, _) = owner_command(State(door.clone()), Path(cmd.into()), HeaderMap::new(), Some(Json(body))).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{cmd} with no token");
+        }
+        let picture = owner_frame(State(door.clone()), as_agent(), Query(FrameQuery { walk: "hands:a.example".into() })).await;
+        assert_eq!(picture.status(), StatusCode::UNAUTHORIZED);
+        let tools = tools().to_string();
+        assert!(!tools.contains("hands_"), "no agent tool drives the owner's screen");
+        assert!(tools.contains("ask_owner"), "an agent can only ask");
+    }
 
     fn route(id: &str, site: &str, what: &str, inputs: &[&str]) -> store::Route {
         serde_json::from_value(json!({

@@ -177,6 +177,10 @@ class BrowseReply:
     route_for_goal: Optional[LearnedRoute] = None
     """On ``open`` with a goal: a route that already does it."""
     note: Optional[str] = None
+    owner: Optional[str] = None
+    """On ``ask_owner``: ``done`` (the owner did it and gave the page back), ``declined`` or ``no_answer``."""
+    url: Optional[str] = None
+    """On ``ask_owner``: the page's address once the owner gave it back."""
 
     @classmethod
     def of(cls, d: Dict[str, Any]) -> "BrowseReply":
@@ -187,6 +191,8 @@ class BrowseReply:
             learned=[LearnedRoute.of(r) for r in d.get("learned") or []],
             route_for_goal=LearnedRoute.of(rfg) if rfg else None,
             note=d.get("note") if isinstance(d.get("note"), str) else None,
+            owner=d.get("owner") if d.get("owner") in ("done", "declined", "no_answer") else None,
+            url=d.get("url") if isinstance(d.get("url"), str) else None,
         )
 
 

@@ -210,6 +210,14 @@ pub const VaultImport = struct {
     skipped: []const struct { why: []const u8 = "", count: f64 = 0 } = &.{},
 };
 
+/// A site's browser the owner can take over (hands.rs): the page it shows, and whether the owner has it.
+pub const HandsBrowser = struct { site: []const u8 = "", url: []const u8 = "", held: bool = false, walk: []const u8 = "" };
+/// An agent asking for the owner on a site's page (`ask_owner`): what it needs, and until when it waits.
+pub const HandsAsk = struct { id: []const u8 = "", site: []const u8 = "", why: []const u8 = "", agent: []const u8 = "", asked_at: f64 = 0, expires_at: f64 = 0 };
+pub const Hands = struct { browsers: []const HandsBrowser = &.{}, asks: []const HandsAsk = &.{}, watching: ?[]const u8 = null };
+/// What the node says happened on a site's page: an ask, the owner taking it or giving it back, the page moving on.
+pub const HandsEvent = struct { kind: []const u8 = "", site: []const u8 = "", url: []const u8 = "", ask: ?HandsAsk = null };
+
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).
 pub const Res = enum {
@@ -230,6 +238,7 @@ pub const Res = enum {
     board,
     browsers,
     update_status,
+    hands,
 
     pub fn Type(comptime r: Res) type {
         return switch (r) {
@@ -250,6 +259,7 @@ pub const Res = enum {
             .board => []const BoardRow,
             .browsers => Browsers,
             .update_status => UpdateStatus,
+            .hands => Hands,
         };
     }
 

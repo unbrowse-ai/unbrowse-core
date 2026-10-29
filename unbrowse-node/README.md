@@ -3,8 +3,8 @@
 The node on your machine. An agent says what it wants from a website; the node calls the route that does it, or
 learns one from the page and calls that. Routes, logins, sessions and keys stay on this machine.
 
-It runs headless. The window (native, or the web window inside it) only watches, approves payments and handles the
-money; closing it leaves the node working for agents.
+It runs headless. The window (native, or the web window inside it) watches, approves payments, handles the money and
+lets the owner use a page the node's browser has open (below); closing it leaves the node working for agents.
 
 ## What's here
 
@@ -54,7 +54,7 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 | HTTP | MCP tool | What it does |
 |---|---|---|
 | `POST /v1/do` `{"goal", "url"}` | `unbrowse_do` | Calls the route for the goal, or learns one from `url` and calls it, or opens the page for the agent to drive |
-| `POST /v1/browse` `{"do": ["click", "@e3"]}` | `unbrowse_browse` | Drives the node's browser by hand; the node learns a route from the steps |
+| `POST /v1/browse` `{"do": ["click", "@e3"]}` | `unbrowse_browse` | Drives the node's browser by hand; the node learns a route from the steps. `["ask_owner", "sign in"]` hands the page to the owner and waits until they give it back |
 | `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows and other nodes' routes for the query, ranked together (BM25 over what each does, its site, path and answer's fields) |
 | `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs |
 | `GET /v1/logins`, `GET /v1/whoami` | | Vault logins by reference, the agent's identity |
@@ -62,6 +62,28 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the owner's token from
 `~/.unbrowse/owner.token`. Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions:
 [`skills/unbrowse`](../skills/unbrowse/SKILL.md).
+
+## The owner's hands on a page
+
+A site's browser runs with no window. When a page needs the owner (a sign-in the vault has no login for, a two-step
+code, a check that wants a person), the window's **Browser** screen shows it as a live picture (Chrome's screencast,
+a few frames a second, `app/src/hands.rs`). A click on the picture is a click at the same point on the page, and keys
+go to the page: text, Enter, Tab, Backspace, the arrows, and Command-V to paste. The owner can open it whenever they
+like; an agent can ask for it with `unbrowse_browse ["ask_owner", "<what it needs>"]`, which brings the window
+forward and waits (5 minutes, `--timeout` up to 30) until the owner presses **Done, give it back** or **Can't do it**.
+The reply says `owner: done | declined | no_answer`, and the page's address.
+
+- Only the owner's window drives the page: the commands are `/owner/hands*`, behind the owner's token. An agent can
+  only ask.
+- The owner's first click or key takes the page: agents' commands on that site wait until it's given back.
+- What the owner types into a password or one-time-code field (or a frame from another site that the page can't
+  see into) leaves the walk record before the form can send it, and anything the browser returns to an agent says
+  `[typed by the owner]` instead. No agent script runs on that page while it may hold it. Nothing typed is logged.
+- The learner's flow ends where the owner took the page and again where they gave it back, so a sign-in done by hand
+  never becomes a route. After **Done**, the window offers to keep the login in the vault (the Vault's own form), so
+  later sign-ins use its `vault:` reference.
+- The cookies the sign-in earned stay in the site's profile: the agent's next step, and its next `unbrowse_do`, are
+  signed in.
 
 ## What never leaves the node
 
