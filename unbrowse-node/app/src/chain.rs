@@ -495,6 +495,12 @@ impl Chain {
             None => self.deployed().map(|d| d.block),
         }
     }
+
+    /// Whether the chain the node reads runs on this machine, as the devnet's Anvil does: then only nodes on this
+    /// machine share its registry, and the peer network stays on loopback.
+    pub fn is_local(&self) -> bool {
+        url().host_str().is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+    }
 }
 
 /// Deploys UNB and LeanSettlement signed by `signer`, with the spec's constructor values: the signer owns UNB's faucet

@@ -5,6 +5,11 @@
 //! each side names the identity it runs under; and `listings`, where a seeker asks a provider for a site's listings.
 //! The routing table takes peers only by hand (`BucketInserts::Manual`) and provider records only through the node
 //! (`StoreInserts::FilterBoth`), so both pass the admission check first.
+//!
+//! Three more find out whether others can reach the node and get it reached when they can't (R7.23): AutoNAT asks
+//! connected peers to dial it back, circuit relay v2 lets a node behind a router be reached through a reachable peer,
+//! and DCUtR turns a relayed connection into a direct one by punching through both routers at once. A node others
+//! reach serves the table and relays for others; one they can't only asks, and holds a reservation on a relay.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -16,16 +21,18 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use libp2p::identity::Keypair;
 use libp2p::kad::store::RecordStore as _;
+use libp2p::core::transport::ListenerId;
 use libp2p::kad::{self, store::MemoryStore, BucketInserts, GetProvidersOk, Mode, ProviderRecord, QueryId, QueryResult, RecordKey, StoreInserts};
+use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
-use libp2p::swarm::dial_opts::DialOpts;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{identify, noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
+use libp2p::{autonat, dcutr, identify, noise, relay, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::admission::{self, Claim, Refusal, Registry, Rules};
-use crate::site;
+use crate::{reach, site};
 
 /// The table's protocol name. A private name keeps Unbrowse peers in their own table.
 pub const KAD_PROTOCOL: &str = "/unbrowse/kad/1.0.0";
@@ -51,6 +58,8 @@ const MAX_ANSWERING: usize = 16;
 /// the peer announces again once it counts.
 const MAX_HELD_PER_PEER: usize = 64;
 const MAX_HELD_PEERS: usize = 256;
+/// Relays a node others can't reach holds reservations on at once.
+const MAX_RELAYS: usize = 2;
 
 /// One route as the network carries it between nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,13 +82,22 @@ pub trait Listings: Send + Sync + 'static {
 pub enum Serve {
     Server,
     Client,
+    /// Serves while others can reach it, asks only while they can't: reachable once AutoNAT has a peer dial it back,
+    /// or when its addresses are taken as reachable (`announce_listen`, `announce`).
+    Auto,
 }
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: Vec<Multiaddr>,
-    /// Treat every address the node listens on as reachable (a devnet or a test on one machine).
+    /// Treat every address the node listens on as reachable (a devnet or a test on one machine). Such a node also
+    /// takes a peer's loopback addresses, since its peers share its machine.
     pub announce_listen: bool,
+    /// Addresses the owner says the node is reached at (a forwarded port, a public address the node can't see from
+    /// inside). They are taken as reachable and published first.
+    pub announce: Vec<Multiaddr>,
+    /// How soon after starting, and how often until a peer has answered, the node asks a peer to dial it back.
+    pub probe: Duration,
     pub claim: Claim,
     pub serve: Serve,
     pub rules: Rules,
@@ -111,8 +129,10 @@ impl Config {
         Config {
             listen: vec!["/ip4/0.0.0.0/udp/0/quic-v1".parse().expect("static"), "/ip4/0.0.0.0/tcp/0".parse().expect("static")],
             announce_listen: false,
+            announce: vec![],
+            probe: Duration::from_secs(15),
             claim,
-            serve: Serve::Server,
+            serve: Serve::Auto,
             rules: Rules { position_bits: 16, nodes_per_identity: 16 },
             k: 20,
             alpha: 3,
@@ -166,6 +186,49 @@ struct Behaviour {
     identify: identify::Behaviour,
     hello: request_response::json::Behaviour<Hello, Claim>,
     listings: request_response::json::Behaviour<ListingsAsk, ListingsAnswer>,
+    autonat: autonat::Behaviour,
+    relay: relay::Behaviour,
+    relay_client: relay::client::Behaviour,
+    dcutr: dcutr::Behaviour,
+}
+
+/// AutoNAT as the network runs it. A peer may confirm a private address: on a LAN or a tailnet the nodes that dial
+/// this one are on that network too. Dial-backs it does for others are few, each to the address the asker is seen at.
+fn autonat_config(probe: Duration) -> autonat::Config {
+    autonat::Config {
+        boot_delay: probe,
+        retry_interval: probe,
+        // A peer asked once isn't asked again for six probes' time, so a node with few peers waits that long after a
+        // dial-back that failed by chance.
+        throttle_server_period: 6 * probe,
+        only_global_ips: false,
+        throttle_clients_global_max: 30,
+        throttle_clients_peer_max: 3,
+        throttle_clients_period: Duration::from_secs(60),
+        ..Default::default()
+    }
+}
+
+/// The relay a reachable node runs for others: a few reservations and short, small circuits, enough to set up a hole
+/// punch or carry one listings answer, not to carry traffic.
+fn relay_config() -> relay::Config {
+    relay::Config {
+        max_reservations: 32,
+        max_reservations_per_peer: 2,
+        max_circuits: 16,
+        max_circuits_per_peer: 2,
+        max_circuit_duration: Duration::from_secs(120),
+        max_circuit_bytes: 2 * MAX_ANSWER_BYTES,
+        ..Default::default()
+    }
+}
+
+/// What AutoNAT last said about whether others reach the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nat {
+    Unknown,
+    Public,
+    Private,
 }
 
 enum Cmd {
@@ -174,9 +237,10 @@ enum Cmd {
     Locate(PeerId, oneshot::Sender<Vec<Multiaddr>>),
     Admit(PeerId, Vec<Multiaddr>, oneshot::Sender<Standing>),
     Fetch(PeerId, String, oneshot::Sender<Result<Vec<Listing>, String>>),
-    Dial(Multiaddr),
+    Dial(Option<PeerId>, Vec<Multiaddr>),
     Table(oneshot::Sender<Vec<(PeerId, Vec<Multiaddr>)>>),
     Listening(oneshot::Sender<Vec<Multiaddr>>),
+    Published(oneshot::Sender<Vec<Multiaddr>>),
     Bootstrap,
     Save,
 }
@@ -213,7 +277,9 @@ impl Net {
             .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
             .map_err(|e| e.to_string())?
             .with_quic()
-            .with_behaviour(|k| Behaviour {
+            .with_relay_client(noise::Config::new, yamux::Config::default)
+            .map_err(|e| e.to_string())?
+            .with_behaviour(|k, relay_client| Behaviour {
                 kad: kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg),
                 identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public()).with_agent_version(agent.clone())),
                 hello: request_response::json::Behaviour::with_codec(
@@ -226,21 +292,32 @@ impl Net {
                     [(StreamProtocol::new(LISTINGS_PROTOCOL), ProtocolSupport::Full)],
                     request_response::Config::default().with_max_concurrent_streams(MAX_ANSWERING),
                 ),
+                autonat: autonat::Behaviour::new(peer_id, autonat_config(cfg.probe)),
+                relay: relay::Behaviour::new(peer_id, relay_config()),
+                relay_client,
+                dcutr: dcutr::Behaviour::new(peer_id),
             })
             .map_err(|e| e.to_string())?
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
             .build();
-        swarm.behaviour_mut().kad.set_mode(Some(match cfg.serve {
-            Serve::Server => Mode::Server,
-            Serve::Client => Mode::Client,
-        }));
+        // A machine without IPv6, say, can't listen on every address asked for; the node needs one.
+        let mut failed = Vec::new();
         for a in &cfg.listen {
-            swarm.listen_on(a.clone()).map_err(|e| e.to_string())?;
+            if let Err(e) = swarm.listen_on(a.clone()) {
+                failed.push(format!("{a}: {e}"));
+            }
+        }
+        if !cfg.listen.is_empty() && failed.len() == cfg.listen.len() {
+            return Err(format!("the node can't listen on any address: {}", failed.join("; ")));
+        }
+        for a in &cfg.announce {
+            swarm.add_external_address(a.clone());
         }
 
         let (tx, rx) = mpsc::channel(256);
         let (itx, irx) = mpsc::unbounded_channel();
         let state = State::new(&cfg, kad_proto);
+        serve_as(&mut swarm, &state);
         tokio::spawn(run(swarm, state, registry.clone(), listings, rx, itx, irx));
         let net = Net { tx, peer_id, sources: cfg.listing_sources };
         tokio::spawn(join(net.clone(), registry, cfg.saved.clone()));
@@ -322,7 +399,12 @@ impl Net {
     }
 
     pub async fn dial(&self, addr: Multiaddr) -> Result<(), String> {
-        self.tx.send(Cmd::Dial(addr)).await.map_err(|_| "the network has stopped".to_string())
+        self.tx.send(Cmd::Dial(None, vec![addr])).await.map_err(|_| "the network has stopped".to_string())
+    }
+
+    /// Dials a known peer at any of its addresses, one attempt for all of them.
+    async fn dial_peer(&self, peer: PeerId, addrs: Vec<Multiaddr>) {
+        let _ = self.tx.send(Cmd::Dial(Some(peer), addrs)).await;
     }
 
     /// The peers in the routing table, with their addresses.
@@ -332,6 +414,12 @@ impl Net {
 
     pub async fn listening(&self) -> Vec<Multiaddr> {
         self.ask(Cmd::Listening).await.unwrap_or_default()
+    }
+
+    /// The addresses the node should publish for others to dial: with `announce_listen`, every address it listens on;
+    /// otherwise those `reach::published` keeps from what the owner named, what peers confirmed and its interfaces.
+    pub async fn published(&self) -> Vec<Multiaddr> {
+        self.ask(Cmd::Published).await.unwrap_or_default()
     }
 
     pub async fn save(&self) {
@@ -366,17 +454,19 @@ fn hold(held: &mut HashMap<PeerId, Vec<ProviderRecord>>, peer: PeerId, rec: Prov
 /// First contact: the saved routing table first, the registry's seeds only if none of those peers counts any more,
 /// then a lookup of the node's own ID, which fills its buckets. Repeated, with a save, every ten minutes.
 async fn join<R: Registry>(net: Net, registry: Arc<R>, saved: Option<PathBuf>) {
-    for (_, addrs) in saved.as_deref().map(load_table).unwrap_or_default() {
-        for a in addrs {
-            let _ = net.dial(a).await;
-        }
+    for (peer, addrs) in saved.as_deref().map(load_table).unwrap_or_default() {
+        net.dial_peer(peer, addrs).await;
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     if net.table().await.is_empty() {
+        let mut seeds: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
         for (peer, addr) in registry.seeds().await {
             if peer != net.peer_id {
-                let _ = net.dial(addr).await;
+                seeds.entry(peer).or_default().push(addr);
             }
+        }
+        for (peer, addrs) in seeds {
+            net.dial_peer(peer, addrs).await;
         }
     }
     loop {
@@ -421,6 +511,13 @@ struct State {
     admission_ttl: Duration,
     refusal_ttl: Duration,
     announce_listen: bool,
+    announce: Vec<Multiaddr>,
+    serve: Serve,
+    nat: Nat,
+    /// Peers that offer to relay for others, from Identify.
+    hop: HashSet<PeerId>,
+    /// Relays this node holds a reservation on, by the listener that holds it.
+    relays: HashMap<PeerId, ListenerId>,
     kad_proto: StreamProtocol,
     saved: Option<PathBuf>,
     min_peer: Option<semver::Version>,
@@ -449,6 +546,11 @@ impl State {
             admission_ttl: cfg.admission_ttl,
             refusal_ttl: cfg.refusal_ttl,
             announce_listen: cfg.announce_listen,
+            announce: cfg.announce.clone(),
+            serve: cfg.serve,
+            nat: Nat::Unknown,
+            hop: HashSet::new(),
+            relays: HashMap::new(),
             kad_proto,
             saved: cfg.saved.clone(),
             min_peer: cfg.min_peer_version.as_deref().and_then(|v| semver::Version::parse(v).ok()),
@@ -481,6 +583,59 @@ impl State {
     fn tell(&mut self, peer: &PeerId, s: Standing) {
         for w in self.waiting.remove(peer).unwrap_or_default() {
             let _ = w.send(s.clone());
+        }
+    }
+
+    /// Whether others can reach the node directly: AutoNAT found so, or its addresses are taken as reachable.
+    fn reachable(&self) -> bool {
+        self.announce_listen || !self.announce.is_empty() || self.nat == Nat::Public
+    }
+}
+
+/// Sets what the node does for others from whether they reach it: it serves the table (unless told which to do) and
+/// relays only while reachable, and holds relay reservations only while AutoNAT finds it can't be reached.
+fn serve_as(swarm: &mut Swarm<Behaviour>, st: &State) {
+    let serves = match st.serve {
+        Serve::Server => true,
+        Serve::Client => false,
+        Serve::Auto => st.reachable(),
+    };
+    let b = swarm.behaviour_mut();
+    b.kad.set_mode(Some(if serves { Mode::Server } else { Mode::Client }));
+    // A node in light mode relays for nobody, and one found unreachable from outside can't.
+    let relays = st.nat == Nat::Public && st.serve != Serve::Client;
+    b.relay.set_status(Some(if relays { relay::Status::Enable } else { relay::Status::Disable }));
+}
+
+/// Whether the node should hold relay reservations: AutoNAT tried and nobody could dial it, and no address it has is
+/// otherwise taken as reachable.
+fn needs_relay(st: &State) -> bool {
+    st.nat == Nat::Private && !st.reachable()
+}
+
+/// Takes reservations on admitted peers that relay, up to `MAX_RELAYS`, while the node needs them; drops them once it
+/// doesn't. A relay is reached at an address another machine could dial, so the relayed address it gives is too.
+fn relay_through(swarm: &mut Swarm<Behaviour>, st: &mut State) {
+    if !needs_relay(st) {
+        for (_, l) in st.relays.drain() {
+            swarm.remove_listener(l);
+        }
+        return;
+    }
+    let candidates: Vec<PeerId> = st
+        .hop
+        .iter()
+        .filter(|p| !st.relays.contains_key(p) && swarm.is_connected(p) && matches!(st.standing(p), Some(Standing::Counts(_))))
+        .copied()
+        .collect();
+    for peer in candidates {
+        if st.relays.len() >= MAX_RELAYS {
+            break;
+        }
+        let direct = |a: &&Multiaddr| reach::dialable(a) && !a.iter().any(|p| p == Protocol::P2pCircuit);
+        let Some(addr) = st.routable.get(&peer).and_then(|addrs| addrs.iter().find(direct)).cloned() else { continue };
+        if let Ok(l) = swarm.listen_on(addr.with(Protocol::P2p(peer)).with(Protocol::P2pCircuit)) {
+            st.relays.insert(peer, l);
         }
     }
 }
@@ -565,14 +720,35 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) {
             let id = swarm.behaviour_mut().listings.send_request(&peer, ListingsAsk { site });
             st.fetching.insert(id, reply);
         }
-        Cmd::Dial(addr) => {
-            let _ = swarm.dial(addr);
+        Cmd::Dial(peer, addrs) => {
+            let _ = match peer {
+                // A connected peer isn't dialled again: AutoNAT takes any failed dial to a peer it is dialling back,
+                // a refused one included, as the dial-back failing.
+                Some(p) if swarm.is_connected(&p) => Ok(()),
+                Some(p) => swarm.dial(DialOpts::peer_id(p).condition(PeerCondition::Disconnected).addresses(addrs).build()),
+                None => addrs.into_iter().try_for_each(|a| swarm.dial(a)),
+            };
         }
         Cmd::Table(reply) => {
             let _ = reply.send(table_of(swarm));
         }
         Cmd::Listening(reply) => {
             let _ = reply.send(swarm.listeners().cloned().collect());
+        }
+        Cmd::Published(reply) => {
+            let listening: Vec<Multiaddr> = swarm.listeners().cloned().collect();
+            let addrs = if st.announce_listen {
+                st.announce.iter().chain(&listening).cloned().fold(Vec::new(), |mut out, a| {
+                    if !out.contains(&a) {
+                        out.push(a);
+                    }
+                    out
+                })
+            } else {
+                let confirmed: Vec<Multiaddr> = swarm.external_addresses().cloned().collect();
+                reach::published(&st.announce, &confirmed, &listening)
+            };
+            let _ = reply.send(addrs);
         }
         Cmd::Bootstrap => {
             let _ = swarm.behaviour_mut().kad.bootstrap();
@@ -606,6 +782,7 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, claim: Cla
                 let _ = swarm.behaviour_mut().kad.store_mut().add_provider(rec);
             }
             st.tell(&peer, Standing::Counts(claim.identity));
+            relay_through(swarm, st);
         }
         Err(_) => {
             st.refused.insert(peer, Instant::now());
@@ -636,8 +813,9 @@ fn event_of<R: Registry, L: Listings>(
                 ask_who(swarm, st, peer_id);
             }
         }
-        // A peer gone before it was judged takes the records held for it.
+        // A peer gone before it was judged takes the records held for it. A relay is one only while connected.
         SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+            st.hop.remove(&peer_id);
             if st.standing(&peer_id).is_none() {
                 st.held.remove(&peer_id);
             }
@@ -656,13 +834,51 @@ fn event_of<R: Registry, L: Listings>(
                 swarm.behaviour_mut().kad.remove_peer(&peer_id);
                 st.tell(&peer_id, Standing::Refused);
                 let _ = swarm.disconnect_peer_id(peer_id);
-            } else if info.protocols.contains(&st.kad_proto) {
-                // Only a peer that serves the table belongs in a routing table; Identify says whether it does.
-                st.routable.insert(peer_id, info.listen_addrs);
-                if matches!(st.standing(&peer_id), Some(Standing::Counts(_))) {
-                    into_table(swarm, st, &peer_id);
+            } else {
+                // A peer's loopback address is this machine, not the peer, unless the network shares one machine.
+                let addrs: Vec<Multiaddr> =
+                    info.listen_addrs.into_iter().filter(|a| st.announce_listen || reach::dialable(a)).collect();
+                if info.protocols.contains(&relay::HOP_PROTOCOL_NAME) {
+                    st.hop.insert(peer_id);
+                } else {
+                    st.hop.remove(&peer_id);
+                }
+                // Only a peer that serves the table belongs in a routing table; Identify says whether it does. It
+                // says again when the peer starts or stops serving.
+                if info.protocols.contains(&st.kad_proto) && !addrs.is_empty() {
+                    st.routable.insert(peer_id, addrs);
+                    if matches!(st.standing(&peer_id), Some(Standing::Counts(_))) {
+                        into_table(swarm, st, &peer_id);
+                    }
+                } else if st.routable.remove(&peer_id).is_some() {
+                    swarm.behaviour_mut().kad.remove_peer(&peer_id);
+                }
+                relay_through(swarm, st);
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Autonat(autonat::Event::StatusChanged { new, .. })) => {
+            st.nat = match new {
+                autonat::NatStatus::Public(_) => Nat::Public,
+                autonat::NatStatus::Private => Nat::Private,
+                autonat::NatStatus::Unknown => Nat::Unknown,
+            };
+            // An address a peer once dialed back that nobody reaches now is no longer published. A relayed address
+            // goes with its reservation, and one the owner named stays.
+            if st.nat != Nat::Public && !st.announce_listen {
+                let stale: Vec<Multiaddr> = swarm
+                    .external_addresses()
+                    .filter(|a| !st.announce.contains(a) && !a.iter().any(|p| p == Protocol::P2pCircuit))
+                    .cloned()
+                    .collect();
+                for a in stale {
+                    swarm.remove_external_address(&a);
                 }
             }
+            serve_as(swarm, st);
+            relay_through(swarm, st);
+        }
+        SwarmEvent::ListenerClosed { listener_id, .. } => {
+            st.relays.retain(|_, l| *l != listener_id);
         }
         SwarmEvent::Behaviour(BehaviourEvent::Hello(request_response::Event::Message { peer, message, .. })) => match message {
             request_response::Message::Request { channel, .. } => {
