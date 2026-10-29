@@ -387,8 +387,6 @@ pub fn content_id(bytes: &[u8]) -> String {
 /// The recipe a served body holds, once it is shown to be the body `content_id` names: its bytes hash to that
 /// identifier, they are the recipe's canonical form exactly, and the recipe passes `check`. Anything else is refused,
 /// so a caller only ever runs a body whose bytes it checked.
-// Fetching and running another node's body calls these (phase 2); this node's own listing doesn't.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn verify_body(bytes: &[u8], content_id_wanted: &str) -> Result<Recipe, String> {
     if content_id(bytes) != content_id_wanted {
         return Err("the body served isn't the one its listing names".into());
@@ -405,8 +403,6 @@ pub fn verify_body(bytes: &[u8], content_id_wanted: &str) -> Result<Recipe, Stri
 /// (the caller's own session for the site fills every session value at call time, R2.13), and a record of the entry,
 /// the contributor and the body it came from. What it does is said from its own call; the contributor's description
 /// stays with the listing, as their words (R2.25).
-// Fetching and running another node's body calls these (phase 2); this node's own listing doesn't.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Result<store::Route, String> {
     check(&recipe)?;
     let bodies: Vec<Option<Body>> = recipe.steps.iter().map(|s| s.body.as_deref().and_then(|b| serde_json::from_str(b).ok())).collect();
@@ -484,8 +480,6 @@ pub fn save_body(bytes: &[u8]) -> Result<String, String> {
 }
 
 /// A kept body's bytes, if this node has them.
-// Fetching and running another node's body calls these (phase 2); this node's own listing doesn't.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn load_body(content_id: &str) -> Option<Vec<u8>> {
     let bytes = std::fs::read(body_path(content_id)?).ok()?;
     (self::content_id(&bytes) == content_id).then_some(bytes)

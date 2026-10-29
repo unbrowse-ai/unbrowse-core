@@ -239,11 +239,11 @@ impl Pending {
         Pending { site: r.site.clone(), what: r.what.clone(), call, write: r.write, ..Self::shown(a, &r.id, inputs, secret, amount_usd) }
     }
 
-    /// A call of a route another node serves, by its entry: what its lister wrote about it isn't the node's word,
-    /// so the owner is shown the entry.
+    /// A call of another contributor's route, by its entry: its body is fetched and paid for, then run on this node.
+    /// What its lister wrote about it isn't the node's word, so the owner is shown the entry.
     pub fn of_entry(a: &Agent, entry: &str, inputs: &HashMap<String, String>, amount_usd: Option<f64>) -> Self {
-        let what = format!("a route another node serves (entry {})", entry.chars().take(12).collect::<String>());
-        Pending { site: "another node".into(), what, call: format!("remote call of entry {entry}"), write: true, ..Self::shown(a, entry, inputs, |_| true, amount_usd) }
+        let what = format!("another contributor's route (entry {})", entry.chars().take(12).collect::<String>());
+        Pending { site: "another contributor".into(), what, call: format!("fetch entry {entry}'s route, pay its fee and run it here"), write: true, ..Self::shown(a, entry, inputs, |_| true, amount_usd) }
     }
 }
 

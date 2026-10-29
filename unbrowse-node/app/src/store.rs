@@ -428,6 +428,11 @@ pub struct Settings {
     /// or `unbrowse-node network off`); a settings file from before this setting reads as on.
     #[serde(default = "on")]
     pub peer_network: bool,
+    /// Light mode (R7.18, R7.23): on the peer network the node only asks. It answers no lookups, and it seeds no body
+    /// it fetched; the bodies of the routes it lists itself it still serves, as their contributor. Off unless the
+    /// owner turns it on (`unbrowse-node network light`).
+    #[serde(default)]
+    pub light: bool,
     /// Whether the node fetches newer releases and restarts into them (`update.rs`).
     #[serde(default = "on")]
     pub auto_update: bool,
@@ -467,6 +472,7 @@ impl Default for Settings {
             private_network: false,
             terms_accepted: None,
             peer_network: true,
+            light: false,
             auto_update: true,
             passkeys: true,
             passkeys_never: Vec::new(),

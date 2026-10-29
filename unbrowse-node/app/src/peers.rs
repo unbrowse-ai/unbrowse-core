@@ -147,6 +147,15 @@ impl Listings for OwnListings {
     }
 }
 
+/// The registry this node reads identities from: ERC-8004 where the chain has it, the folder of node ads where it
+/// doesn't.
+pub fn registry(node: &Node) -> Result<Registries, String> {
+    Ok(match erc8004::registry_of(&node.chain) {
+        Some(net) => Registries::Erc8004(Erc8004Registry { registry: net.identity, from_block: node.chain.registry_from()? }),
+        None => Registries::Devnet(DevnetRegistry),
+    })
+}
+
 /// The node's key in the peer network, kept with the identity and slot it was placed for.
 #[derive(Default, Serialize, Deserialize)]
 struct PeerKey {
@@ -279,15 +288,19 @@ async fn settled_addresses(net: &Net) -> Vec<String> {
 /// Joins the peer network as the owner's identity and announces every site the node has listed routes for.
 pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     let me = format!("{:#x}", chain::owner_address(node.keys.as_ref())?);
-    let (identity, anchor, registry, registration) = match erc8004::registry_of(&node.chain) {
-        Some(net) => {
+    let (identity, anchor, registration) = match erc8004::registry_of(&node.chain) {
+        Some(_) => {
             let r = erc8004::ensure(&node.chain, node.keys.as_ref(), &node.info.name).await?;
-            let from_block = node.chain.registry_from()?;
-            (r.agent_id.clone(), r.anchor.0, Registries::Erc8004(Erc8004Registry { registry: net.identity, from_block }), Some(r))
+            (r.agent_id.clone(), r.anchor.0, Some(r))
         }
-        None => (me.clone(), anchor(&me), Registries::Devnet(DevnetRegistry), None),
+        None => (me.clone(), anchor(&me), None),
     };
+    let registry = registry(&node)?;
     let mut cfg = Config::new(Claim { identity: identity.clone(), index: INDEX });
+    // A node in light mode only asks the table (R7.23); it seeds nothing it fetched either (`share::provide`).
+    if store::load_settings().light {
+        cfg.serve = unbrowse_net::Serve::Client;
+    }
     let live = live(&node);
     if live {
         // On a live chain a node listens on every interface, and serves the table once a peer has dialled it back;
@@ -305,7 +318,7 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     cfg.min_peer_version = crate::update::network_minimum();
     let bits = cfg.rules.position_bits;
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
-    let net = Net::start(key, cfg, Arc::new(registry), Arc::new(OwnListings(node.clone()))).await?;
+    let net = Net::start_with_bodies(key, cfg, Arc::new(registry), Arc::new(OwnListings(node.clone())), Arc::new(crate::share::Served(node.clone()))).await?;
 
     // What was published last stands until the node has seen its addresses again; a devnet's are all known at once.
     let saved: Published = store::read_json(&store::home().join("peer-published.json"));
@@ -339,6 +352,7 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     }
 
     let n = net.clone();
+    let seeder = node.clone();
     let owner: Address = me.parse().map_err(|e| format!("{e}"))?;
     let entries = chain::listed_entries(&node.chain).await.unwrap_or_default();
     let sites: std::collections::BTreeSet<String> =
@@ -356,6 +370,14 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
                 eprintln!("peers: couldn't announce {site}: {e}");
             }
         }
+        // The bodies it serves, once the handle is the node's: its own routes' and those it fetched (R7.18).
+        for _ in 0..50 {
+            if seeder.net.get().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        crate::share::provide_all(&seeder).await;
     });
     Ok(net)
 }
@@ -421,6 +443,7 @@ pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verif
         }
         let Ok(v) = listing::verify(&node.chain, &p).await else { continue };
         if Some(v.contributor) != me {
+            node.share.saw(&v.proven);
             out.push(v);
         }
     }
@@ -509,6 +532,7 @@ mod tests {
             chain_error: std::sync::Mutex::new(None),
             events: crate::api::Events::default(),
             net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
         })
     }
 
