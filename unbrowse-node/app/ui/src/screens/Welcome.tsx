@@ -15,16 +15,17 @@ export function Welcome({ onDone }: { onDone: () => void }) {
   const node = useNode();
   const id = node.identity;
   const settings = node.settings.data;
-  const accepted = settings?.terms_accepted === TERMS_VERSION;
-  const [agree, setAgree] = useState(accepted);
+  const acknowledged = settings?.terms_accepted === TERMS_VERSION;
+  const [stayOff, setStayOff] = useState(settings?.peer_network === false);
   const [saving, setSaving] = useState<string | null>(null);
 
-  // The node joins the peer network only once the owner accepts the terms; the tick records which version.
+  // The node joins the peer network unless the owner keeps it off here (or later in Settings); opening the node records
+  // which version of the terms it was shown, so a new version is shown once.
   const open = async () => {
-    if (!accepted && settings) {
+    if (settings && (!acknowledged || (settings.peer_network !== false) === stayOff)) {
       setSaving("");
       try {
-        await node.saveSettings({ ...settings, terms_accepted: TERMS_VERSION });
+        await node.saveSettings({ ...settings, terms_accepted: TERMS_VERSION, peer_network: !stayOff });
       } catch (e) {
         setSaving(String(e));
         return;
@@ -79,20 +80,23 @@ export function Welcome({ onDone }: { onDone: () => void }) {
           </Step>
         </ol>
 
-        <label className="flex max-w-(--measure) items-start gap-3 type-body text-text-2">
-          <Checkbox className="mt-1" checked={agree} disabled={accepted} onCheckedChange={(v) => setAgree(v === true)} />
-          <span>
-            I accept the{" "}
+        <div className="flex max-w-(--measure) flex-col gap-3">
+          <p className="type-body text-text-2">
+            Your node joins the network, under the{" "}
             <a className="text-text-1 underline" href={TERMS_URL} target="_blank" rel="noreferrer">Terms of Service</a> and{" "}
             <a className="text-text-1 underline" href={PRIVACY_URL} target="_blank" rel="noreferrer">Privacy Policy</a>. Routes go
-            straight between nodes run by other people; what my node shares, serves and calls is my responsibility, not
-            Unbrowse's. Until I accept, the node stays off the network.
-          </span>
-        </label>
-        {saving ? <p className="type-body-sm text-fail-text">Saving the acceptance failed: {saving}</p> : null}
+            straight between nodes run by other people; what your node shares, serves and calls is your responsibility, not
+            Unbrowse's.
+          </p>
+          <label className="flex items-start gap-3 type-body text-text-2">
+            <Checkbox className="mt-1" checked={stayOff} onCheckedChange={(v) => setStayOff(v === true)} />
+            <span>Keep my node off the network. It still learns and calls routes for your agents; you can join later in Settings.</span>
+          </label>
+        </div>
+        {saving ? <p className="type-body-sm text-fail-text">Saving failed: {saving}</p> : null}
 
         <div className="flex flex-wrap items-center gap-3">
-          <Button size="lg" disabled={!agree || saving === "" || !settings} onClick={open}>Open my node</Button>
+          <Button size="lg" disabled={saving === "" || !settings} onClick={open}>Open my node</Button>
           <span className="type-body-sm text-text-2">Next: give your first agent a key on Wallet and add it to your agent; it learns the routes it needs.</span>
         </div>
       </main>
