@@ -54,7 +54,7 @@ export function App() {
   const waiting = node.approvals.data ?? [];
 
   // A new identity starts on the welcome screen; so does #welcome, to look at it again, and a node whose owner hasn't
-  // accepted the current terms.
+  // been shown the current terms yet (once; the node joins the network unless the owner keeps it off there).
   const unaccepted = node.settings.data !== null && node.settings.data.terms_accepted !== TERMS_VERSION;
   if (area === "welcome" || node.identity.data?.created || unaccepted) return <Welcome onDone={() => go("node")} />;
 

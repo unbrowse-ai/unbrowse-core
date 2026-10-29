@@ -30,6 +30,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(route(["vault", "import", "export.csv"]), ("unbrowse-node", ["vault", "import", "export.csv"]))
         self.assertEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), ("unbrowse-node", ["session", "import", "github.com", "--from", "cookies.txt"]))
         self.assertEqual(route(["terms", "accept"]), ("unbrowse-node", ["terms", "accept"]))
+        self.assertEqual(route(["network", "off"]), ("unbrowse-node", ["network", "off"]))
         self.assertEqual(route(["passkey", "import", "bitwarden.json"]), ("unbrowse-node", ["passkey", "import", "bitwarden.json"]))
         self.assertEqual(route(["do", "search", "--url", "https://x.test"]), ("unb", ["do", "search", "--url", "https://x.test"]))
 
