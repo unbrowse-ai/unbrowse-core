@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // `unbrowse`: the one command the package installs. It opens the window and runs the node and its programs, which come
-// in the platform package beside this one (`@unbrowse/darwin-arm64`) as Unbrowse.app: the window, with the node, `unb`
-// and the browser beside it in Contents/MacOS, kept together because each looks for the next beside itself.
+// in the platform package beside this one (`@unbrowse/darwin-arm64`, `@unbrowse/linux-x64`, `@unbrowse/win32-x64`, …):
+// on a Mac as Unbrowse.app, the window with the node, `unb` and the browser beside it in Contents/MacOS; elsewhere the
+// same four programs in `bin`. They are kept together because each looks for the next beside itself.
 //
 //   unbrowse app                    open the window (it starts the node when none is running)
 //   unbrowse start                  run the node without the window
@@ -10,7 +11,7 @@
 //   unbrowse where                  where the programs are
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -20,6 +21,11 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
 const NODE_COMMANDS = new Set(["agent", "vault", "wallet"]);
+
+/** A program's file name here: Windows' end in .exe. */
+function exe(program: string, platform = process.platform): string {
+  return platform === "win32" ? `${program}.exe` : program;
+}
 
 /** The platform package's name for this machine. */
 export function platformPackage(platform = process.platform, arch = process.arch): string {
@@ -36,26 +42,37 @@ function platformDir(): string | undefined {
 }
 
 /**
- * The Unbrowse app: `UNBROWSE_APP`, else the one the platform package brings, else one installed in Applications.
- * `undefined` when there is none.
+ * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one the platform package brings, else one installed in
+ * Applications. `undefined` when there is none.
  */
 export function appBundle(): string | undefined {
   const env = process.env.UNBROWSE_APP;
+  if (!env && process.platform !== "darwin") return undefined;
   const pkg = platformDir();
   const places = env ? [env] : [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
   return places.filter((a): a is string => !!a).find((a) => existsSync(join(a, "Contents", "MacOS", "unbrowse-window")));
 }
 
 /**
- * Where the programs are: `UNBROWSE_BIN`, else inside the Unbrowse app (the platform package's, else an installed one).
- * `undefined` when none has them, and the programs are then looked up on PATH.
+ * Where the programs are: `UNBROWSE_BIN`, else inside the Unbrowse app (the platform package's, else an installed one),
+ * else the platform package's `bin`. `undefined` when none has them, and the programs are then looked up on PATH.
  */
 export function binDir(): string | undefined {
   const env = process.env.UNBROWSE_BIN;
   if (env) return env;
   const app = appBundle();
-  const dir = app && join(app, "Contents", "MacOS");
-  return dir && existsSync(join(dir, "unbrowse-node")) ? dir : undefined;
+  const pkg = platformDir();
+  return [app && join(app, "Contents", "MacOS"), pkg && join(pkg, "bin")]
+    .filter((d): d is string => !!d)
+    .find((d) => existsSync(join(d, exe("unbrowse-node"))));
+}
+
+/** What to say when the programs aren't here. */
+function missing(what: string): string {
+  return (
+    `${what} comes in ${platformPackage()}, which isn't installed for this machine. ` +
+    "Reinstall unbrowse on a supported machine (macOS, Linux or Windows on x64 or arm64 as released), or set UNBROWSE_BIN."
+  );
 }
 
 /** The skill the package carries, else the one in the repository this runs from. */
@@ -84,26 +101,31 @@ function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse")): st
 /** Opens the window, which starts the node itself when none is running. */
 function openApp(): number {
   const app = appBundle();
-  if (!app) {
-    console.error(
-      `unbrowse: there's no Unbrowse app here. This package brings it for ${platformPackage("darwin", "arm64")}; ` +
-        "elsewhere, install it from the release or set UNBROWSE_APP.",
-    );
+  if (app) {
+    makeRunnable(join(app, "Contents", "MacOS"), [...PROGRAMS, "unbrowse-window"]);
+    const r = spawnSync("open", [app], { stdio: "inherit" });
+    if (r.error) {
+      console.error(`unbrowse: can't open ${app} (${r.error.message})`);
+      return 1;
+    }
+    return r.status ?? 1;
+  }
+  const dir = binDir();
+  const window = dir && join(dir, exe("unbrowse-window"));
+  if (!dir || !window || !existsSync(window)) {
+    console.error(`unbrowse: there's no Unbrowse app here. ${missing("The window")}`);
     return 1;
   }
-  makeRunnable(join(app, "Contents", "MacOS"), [...PROGRAMS, "unbrowse-window"]);
-  const r = spawnSync("open", [app], { stdio: "inherit" });
-  if (r.error) {
-    console.error(`unbrowse: can't open ${app} (${r.error.message})`);
-    return 1;
-  }
-  return r.status ?? 1;
+  makeRunnable(dir, [...PROGRAMS, "unbrowse-window"]);
+  // On its own: the window outlives this command, as an app opened from a launcher would.
+  spawn(window, [], { detached: true, stdio: "ignore" }).unref();
+  return 0;
 }
 
 /** A package manager may unpack the programs without their mode. */
 function makeRunnable(dir: string, programs: string[]) {
   try {
-    for (const p of programs) if (existsSync(join(dir, p))) chmodSync(join(dir, p), 0o755);
+    for (const p of programs) if (existsSync(join(dir, exe(p)))) chmodSync(join(dir, exe(p)), 0o755);
   } catch {
     // Read-only: they keep the mode they came with.
   }
@@ -111,14 +133,11 @@ function makeRunnable(dir: string, programs: string[]) {
 
 function run(program: string, args: string[]): number {
   const dir = binDir();
-  const path = dir ? join(dir, program) : program;
+  const path = dir ? join(dir, exe(program)) : program;
   if (dir) makeRunnable(dir, PROGRAMS);
   const r = spawnSync(path, args, { stdio: "inherit" });
   if (r.error) {
-    console.error(
-      `unbrowse: can't run ${program} (${r.error.message}). This package brings it for ${platformPackage("darwin", "arm64")}; ` +
-        "elsewhere, install the Unbrowse app or set UNBROWSE_BIN.",
-    );
+    console.error(`unbrowse: can't run ${program} (${r.error.message}). ${missing(program)}`);
     return 127;
   }
   return r.status ?? 1;

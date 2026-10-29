@@ -21,10 +21,12 @@ money; closing it leaves the node working for agents.
 
 ## Build and run
 
-macOS only for now: the root key lives in the Keychain. You need Rust and [Foundry](https://getfoundry.sh)
-(`~/.foundry/bin/anvil`: the node runs a local chain for payments). The node walks and browses in a Chromium browser
-(`app/src/browsers.rs`): the one the owner picked in Settings, else the Chrome for Testing it downloaded, else Chrome,
-else any Chromium browser in /Applications. With none, it downloads Chrome for Testing when it starts.
+macOS, Linux and Windows. The root key lives in the system's keystore: the Keychain, Windows' Credential Manager, or
+the Secret Service on Linux (on a Linux machine with no desktop session, `~/.unbrowse/root.key`, readable by its user
+alone). You need Rust and [Foundry](https://getfoundry.sh) (`~/.foundry/bin/anvil`: the node runs a local chain for
+payments). The node walks and browses in a Chromium browser (`app/src/browsers.rs`): the one the owner picked in
+Settings, else the Chrome for Testing it downloaded, else Chrome, else any Chromium browser installed here. With none,
+it downloads Chrome for Testing when it starts. The window is native everywhere; the web window (`--web`) is the Mac's.
 
 ```bash
 sh scripts/apply-tls-patch.sh            # once: vendor BoringSSL with Chrome's ClientHello extensions

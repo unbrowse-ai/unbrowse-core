@@ -18,7 +18,12 @@ pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("UNBROWSE_HOME") {
         return PathBuf::from(h);
     }
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".unbrowse")
+    user_home().join(".unbrowse")
+}
+
+/// The user's home folder: `HOME`, else Windows' `USERPROFILE`.
+pub fn user_home() -> PathBuf {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn now() -> u64 {

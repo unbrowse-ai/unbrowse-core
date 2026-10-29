@@ -204,6 +204,7 @@ pub const App = struct {
         const w = a.window orelse return;
         if (w.app.flags.hidden) return;
         if (!w.isVisible()) w.show();
+        if (@import("builtin").os.tag != .macos) return;
         const objc = nanoui.objc;
         _ = objc.msg(objc.NSInteger, w.app.nsapp, "requestUserAttention:", .{@as(objc.NSUInteger, 10)});
     }
