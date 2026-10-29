@@ -57,6 +57,12 @@ impl RouteClient {
     /// `target_path`), and the call is retried with the recomputed chain.
     pub fn with_root(mut self, root: &str, target_method: &str, target_path: &str) -> Self {
         self.root = Some(root.to_string());
+        // The heal walks the root, so it walks in the root's own profile, the one the route was learned in: a page
+        // of one site never runs in a profile kept for another.
+        if let (Some(b), Some(host)) = (self.browser.as_mut(), url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from))) {
+            b.profile = dirs::home_dir().map(|h| h.join(".unbrowse/profiles").join(&host).to_string_lossy().into_owned());
+            b._host = host;
+        }
         self.target = Some((target_method.to_string(), target_path.to_string()));
         self
     }
@@ -81,13 +87,17 @@ impl RouteClient {
     /// site walls. Without it, a walled step fails the call honestly.
     pub fn with_browser(mut self, browser: &str) -> Self {
         let host = self.graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string());
+        // Each client's walk is its own: its log is written and read back under a name no other heal shares, so one
+        // heal never reads another's walk as its sighting.
+        static CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let own = format!("route-client-{}-{}", std::process::id(), CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self.browser = host.map(|host| BrowserMint {
             frames: None,
             browser: browser.to_string(),
             cdp_endpoint: None,
             user_agent: Some("unbrowse-node/0.1.0".to_string()),
-            session: "route-client".into(),
-            capture_dir: std::env::temp_dir().join("route-client-capture"),
+            capture_dir: std::env::temp_dir().join(format!("{own}-capture")),
+            session: own,
             profile: dirs::home_dir().map(|h| h.join(".unbrowse/profiles").join(&host).to_string_lossy().into_owned()),
             _host: host,
         });
@@ -129,7 +139,7 @@ impl RouteClient {
         let Some(host) = self.host() else { return };
         let path = dir.join(format!("{host}.graph.json"));
         if let Ok(json) = serde_json::to_string(&self.graph) {
-            let _ = std::fs::write(path, json);
+            let _ = write_private(&path, json.as_bytes());
         }
     }
 
@@ -151,15 +161,21 @@ impl RouteClient {
 
     fn save_jar(&self) {
         if let (Some(dir), Some(host)) = (&self.store, self.host()) {
-            let _ = std::fs::create_dir_all(dir);
             if let Ok(json) = serde_json::to_string_pretty(&self.jar) {
-                let _ = std::fs::write(dir.join(format!("{host}.json")), json);
+                let _ = write_private(&dir.join(format!("{host}.json")), json.as_bytes());
+                let _ = narrow(dir);
             }
         }
     }
 
     fn host(&self) -> Option<String> {
-        self.graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string())
+        jar_name(&self.graph)
+    }
+
+    /// The route's own place: the scheme and host of its target, whose jar this client holds.
+    fn home(&self) -> Option<(String, String)> {
+        let u = url::Url::parse(&origin_of(&self.graph.steps.last()?.url)).ok()?;
+        Some((u.scheme().to_string(), u.host_str()?.to_ascii_lowercase()))
     }
 
     /// Calls the route with `inputs` and returns the target's parsed JSON body.
@@ -215,27 +231,31 @@ impl RouteClient {
         let (Some(root), Some((method, frag))) = (self.root.clone(), self.target.clone()) else {
             return (first, first_ledger);
         };
+        let home = self.home().map(|(_, h)| h);
         let Some(mint) = self.browser.as_mut() else { return (first, first_ledger) };
         // One re-walk per site at a time: a burst of calls that all fail must not open a browser each.
         let Some(_healing) = HealGuard::take(&root) else {
             eprintln!("   [heal] {root} is already being re-walked; this call fails instead of opening another browser");
             return (first, first_ledger);
         };
-        let sighting = match mint.sight(&root) {
+        let sighting = mint.sight(&root);
+        let _ = std::fs::remove_dir_all(&mint.capture_dir);
+        let sighting = match sighting {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("   [heal] root sighting failed: {e}");
                 return (first, first_ledger);
             }
         };
-        // The fresh walk's session values join the jar: the recomputed chain's
-        // Minted fields draw from the session that just minted them.
-        for (k, v) in sighting.session.cookies.into_iter().chain(sighting.session.tokens) {
-            self.jar.insert(k, v);
-        }
+        // The fresh walk's session values join the jar: the recomputed chain's Minted fields draw from the session
+        // that just minted them.
+        merge_sighting(&mut self.jar, home.as_deref(), &root, sighting.session);
+        // The route's target is on its own origin: the fresh chain's target must be the same origin's call, so a heal
+        // never moves the route, and its session, onto another host the root page also called.
+        let origin = self.graph.steps.last().map(|s| origin_of(&s.url));
         let mut g = match crate::graph::build(
             &[sighting.trace],
-            |ex| ex.method == method && ex.url.path().contains(&frag),
+            |ex| origin.as_deref().is_some_and(|o| heals_onto(ex, &method, &frag, o)),
         ) {
             Ok(g) => g,
             Err(e) => {
@@ -246,6 +266,10 @@ impl RouteClient {
         if !carry_inputs(&self.graph, &mut g) {
             eprintln!("   [heal] the fresh sighting has no place for the route's inputs; keeping the old chain");
             return (first, first_ledger);
+        }
+        // A header seen once with no source is the session's: the jar keeps it, the graph only names it.
+        for (k, v) in crate::graph::session_headers(&mut g) {
+            self.jar.insert(k, v);
         }
         eprintln!("   [heal] route drifted; chain recomputed from a fresh root sighting ({} steps)", g.steps.len());
         self.graph = g;
@@ -311,7 +335,7 @@ impl RouteClient {
             session_steps,
             walled: HashSet::new(),
             cache: HashMap::new(),
-            home: self.host(),
+            home: self.home(),
             not_cookies: graph
                 .steps
                 .iter()
@@ -383,21 +407,26 @@ struct Runner {
     walled: HashSet<usize>,
     /// Cached browser answers by exchange.
     cache: HashMap<usize, Exchange>,
-    /// The session's own site, whose calls carry its cookies.
-    home: Option<String>,
+    /// The session's own place, scheme and host: the jar holds what the browser sends there.
+    home: Option<(String, String)>,
     /// Jar entries that are not cookies: the header and body tokens the route mints.
     not_cookies: HashSet<String>,
 }
 
 impl Runner {
-    /// The session's cookies on a call to the session's own site, the way a browser sends what it holds. A walk
+    /// The session's cookies on a call to the session's own host, the way a browser sends what it holds. A walk
     /// records requests before Chrome attaches their cookies, so a route has no cookie fields for most of them, yet
-    /// the site still checks them (an anti-forgery header is only good with its cookie). Never sent to another site;
-    /// the jar's non-cookie values (header tokens, widget answers the route names) stay out of the cookie.
+    /// the site still checks them (an anti-forgery header is only good with its cookie). The jar's non-cookie values
+    /// (header tokens, widget answers the route names) stay out of the cookie.
+    ///
+    /// The jar holds the cookies the browser sends to its host, by name and value only: which were set for the whole
+    /// domain, and which were Secure, it no longer knows. So it goes only where every one of them would: to its own
+    /// host exactly (a host-only cookie goes nowhere else), on the scheme it was kept for, and never in the clear
+    /// ([`secure_context`]), where a Secure cookie never goes.
     fn with_session_cookies(&self, req: &Request) -> Request {
         let mut req = req.clone();
-        let (Some(home), Some(to)) = (self.home.as_deref(), req.url.host_str()) else { return req };
-        if !crate::identity::same_site(home, to) || self.jar.is_empty() {
+        let (Some((scheme, home)), Some(to)) = (self.home.as_ref(), req.url.host_str()) else { return req };
+        if !to.eq_ignore_ascii_case(home) || req.url.scheme() != scheme || !secure_context(&req.url) || self.jar.is_empty() {
             return req;
         }
         let at = req.headers.iter().position(|(k, _)| k.eq_ignore_ascii_case("cookie"));
@@ -483,6 +512,117 @@ impl Fetch for Runner {
     fn minted(&self, name: &str) -> Option<String> {
         self.jar.get(name).cloned()
     }
+}
+
+/// A heal's fresh session in the jar. Its tokens are the route's; its cookies are the ones the browser sends to the
+/// walked root's host, so they are this jar's only when the root is the jar's own host: another host's cookies never
+/// enter it, and so are never sent where the jar's are.
+fn merge_sighting(jar: &mut HashMap<String, String>, jar_host: Option<&str>, root: &str, session: crate::mint::MintedSession) {
+    let root_host = url::Url::parse(root).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+    if root_host.is_some() && root_host.as_deref() == jar_host {
+        jar.extend(session.cookies);
+    }
+    jar.extend(session.tokens);
+}
+
+/// The name a route's session jar is kept under: its target's host (and port, when it names one).
+pub fn jar_name(graph: &Graph) -> Option<String> {
+    graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string())
+}
+
+/// The origin (scheme, host and port) of a URL or a step's URL template, as text.
+fn origin_of(url: &str) -> String {
+    let mut parts = url.splitn(4, '/');
+    let (scheme, _, authority) = (parts.next().unwrap_or_default(), parts.next(), parts.next().unwrap_or_default());
+    match url::Url::parse(&format!("{scheme}//{authority}/")) {
+        Ok(u) => u.origin().ascii_serialization(),
+        Err(_) => format!("{scheme}//{authority}"),
+    }
+}
+
+/// Whether a request goes where a browser sends a Secure cookie: over TLS, or to this machine itself.
+pub fn secure_context(url: &url::Url) -> bool {
+    if matches!(url.scheme(), "https" | "wss") {
+        return true;
+    }
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost") || d.to_ascii_lowercase().ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Writes a file only its owner can read or change (0600), in a folder only its owner can enter (0700) when the
+/// folder is made here: session jars, routes and the activity record hold the owner's sessions and what was done with
+/// them. Written beside the file and moved over it, so a reader never sees half of it, and each write has its own
+/// temporary file: two writers of one record never write into the same one, so whichever renames last leaves a whole
+/// record, never a torn one.
+pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        private_dir(dir)?;
+    }
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
+    let mut f = private_file(&tmp, false)?;
+    f.write_all(bytes)?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+/// A folder only its owner may enter, made if it isn't there (a folder already there keeps its mode; [`narrow`]
+/// narrows one the caller owns).
+pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// Narrows a folder the node keeps its own state in to its owner alone (0700): one made before the node made its
+/// folders private.
+pub fn narrow(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Opens a file only its owner may read or change: emptied first, or appended to when `append`.
+pub fn private_file(path: &std::path::Path, append: bool) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true);
+    if append {
+        o.append(true);
+    } else {
+        o.write(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        o.mode(0o600);
+        let f = o.open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    o.open(path)
+}
+
+/// Whether a call in a heal's fresh walk is the route's target again: the same method, on the route's own origin,
+/// at a path that still holds the route's distinctive fragment. A call on another host the page also made is never
+/// it, however its path reads.
+fn heals_onto(ex: &Exchange, method: &str, frag: &str, origin: &str) -> bool {
+    ex.method == method && origin_of(ex.url.as_str()) == origin && ex.url.path().contains(frag)
 }
 
 /// A fresh sighting walks the page with its example values, so the rebuilt target sees the caller's inputs as
@@ -683,6 +823,122 @@ mod tests {
 
     #[allow(dead_code)]
     fn loc_is_public(_: Loc) {}
+
+    fn runner(home: &str) -> Runner {
+        Runner {
+            transport: Box::new(HttpFetch::new().unwrap()),
+            browser: None,
+            jar: HashMap::from([("sid".to_string(), "host-only-secret".to_string()), ("x-csrf-token".to_string(), "t".to_string())]),
+            session_steps: HashMap::new(),
+            walled: HashSet::new(),
+            cache: HashMap::new(),
+            home: url::Url::parse(home).ok().map(|u| (u.scheme().to_string(), u.host_str().unwrap().to_string())),
+            not_cookies: HashSet::from(["x-csrf-token".to_string()]),
+        }
+    }
+
+    fn get(url: &str) -> Request {
+        Request { method: "GET".into(), url: url.parse().unwrap(), exchange: 0, headers: vec![], body: None }
+    }
+
+    fn cookie(r: &Request) -> Option<&str> {
+        r.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.as_str())
+    }
+
+    /// The jar no longer knows which of its cookies were host-only or Secure, so it goes only where all of them
+    /// would: its own host, on its own scheme, never in the clear. A sibling host, an http step and another site get
+    /// none of it; the route's own tokens never ride as cookies.
+    #[test]
+    fn a_jar_goes_only_where_a_browser_would_send_all_of_it() {
+        let r = runner("https://www.shop.example/");
+        assert_eq!(cookie(&r.with_session_cookies(&get("https://www.shop.example/other/path"))), Some("sid=host-only-secret"));
+        assert_eq!(cookie(&r.with_session_cookies(&get("https://api.shop.example/v1/items"))), None, "a sibling host");
+        assert_eq!(cookie(&r.with_session_cookies(&get("http://www.shop.example/api/x"))), None, "another scheme, in the clear");
+        assert_eq!(cookie(&r.with_session_cookies(&get("https://shop.other/"))), None, "another site");
+        // A site served over plain http is reached in the clear only on this machine itself.
+        let r = runner("http://shop.example/");
+        assert_eq!(cookie(&r.with_session_cookies(&get("http://shop.example/api"))), None);
+        let r = runner("http://127.0.0.1:8080/");
+        assert_eq!(cookie(&r.with_session_cookies(&get("http://127.0.0.1:8080/api"))), Some("sid=host-only-secret"));
+    }
+
+    /// A heal's fresh session joins the jar only as far as it is the jar's: the cookies the browser sends to the
+    /// walked root are another host's when the root is on another host, and stay out.
+    #[test]
+    fn a_heal_never_puts_another_hosts_cookies_in_the_jar() {
+        let session = || crate::mint::MintedSession {
+            cookies: HashMap::from([("root_sid".to_string(), "dummy_a".to_string())]),
+            tokens: HashMap::from([("x-csrf-token".to_string(), "t2".to_string())]),
+        };
+        let mut jar = HashMap::new();
+        merge_sighting(&mut jar, Some("api.other.example"), "https://www.shop.example/", session());
+        assert!(!jar.contains_key("root_sid"), "{jar:?}");
+        assert_eq!(jar.get("x-csrf-token").map(String::as_str), Some("t2"));
+        let mut jar = HashMap::new();
+        merge_sighting(&mut jar, Some("www.shop.example"), "https://www.shop.example/", session());
+        assert_eq!(jar.get("root_sid").map(String::as_str), Some("dummy_a"));
+    }
+
+    /// A heal finds the route's target again on the route's own origin only: a call on another host whose path holds
+    /// the same fragment (a beacon the page fires after the site's own call) is never taken for it.
+    #[test]
+    fn a_heal_never_moves_the_route_to_another_host() {
+        let ex = |url: &str| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(r#"{"items":[1]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let origin = origin_of("https://a.example/p/{path[1]}/");
+        assert_eq!(origin, "https://a.example");
+        assert!(heals_onto(&ex("https://a.example/p/x/"), "GET", "p", &origin));
+        assert!(!heals_onto(&ex("https://metrics.example/p/collect"), "GET", "p", &origin));
+        assert!(!heals_onto(&ex("http://a.example/p/x/"), "GET", "p", &origin), "another scheme is another origin");
+        assert!(!heals_onto(&ex("https://a.example:8443/p/x/"), "GET", "p", &origin));
+        let trace = Trace { exchanges: vec![ex("https://a.example/p/x/"), ex("https://metrics.example/p/collect")], inputs: vec![] };
+        let g = build(&[trace], |e| heals_onto(e, "GET", "p", &origin)).unwrap();
+        assert_eq!(jar_name(&g).as_deref(), Some("a.example"));
+    }
+
+    /// Every client walks under its own capture: two heals running at once never share a log.
+    #[test]
+    fn each_heal_has_a_capture_of_its_own() {
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let a = RouteClient::new(g.clone()).with_browser("in-process").with_root("https://shop.example/app", "GET", "list");
+        let b = RouteClient::new(g).with_browser("in-process").with_root("https://other.example/", "GET", "list");
+        let (a, b) = (a.browser.unwrap(), b.browser.unwrap());
+        assert_ne!(a.capture_dir, b.capture_dir);
+        assert_ne!(a.session, b.session);
+        assert!(a.profile.as_deref().is_some_and(|p| p.ends_with("profiles/shop.example")), "the root's own profile: {:?}", a.profile);
+        assert!(b.profile.as_deref().is_some_and(|p| p.ends_with("profiles/other.example")));
+    }
+
+    /// A session jar, and the folder it is kept in, are the owner's alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_jar_is_readable_by_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("route-client-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        let mut client = RouteClient::new(g).with_session_store(&dir);
+        client.jar.insert("sid".into(), "dummy".into());
+        client.save_jar();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.join("shop.example.json")), 0o600);
+        assert_eq!(mode(&dir), 0o700, "a folder kept before is narrowed");
+        write_private(&dir.join("new/inner.json"), b"{}").unwrap();
+        assert_eq!(mode(&dir.join("new")), 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Target-first: a target whose fields are all minted answers without
     /// walking the chain; a target that derives from an earlier step falls

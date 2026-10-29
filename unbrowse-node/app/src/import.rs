@@ -93,16 +93,15 @@ fn read_cookies(exe: &str, work: &Path) -> Result<Vec<(String, String, String)>,
     Ok(unbrowse_learn::mint::cookies_of(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// Whether a cookie set for `domain` is sent to `host`: the host is that domain, or a name under it. The same rule
-/// the browser and the learner hold (`agent_browser_core::session::sent_to`).
+/// Whether a cookie set for `domain` is sent to `host`: a domain cookie (a leading dot) to that domain or a name
+/// under it, a host-only cookie to its own host alone. The learner's rule (`unbrowse_learn::mint::sent_to`).
 fn sent_to(domain: &str, host: &str) -> bool {
-    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+    unbrowse_learn::mint::sent_to(domain, host)
 }
 
 /// The cookies in `held` the browser would send to `host`, as a name→value jar. A cookie set for a parent domain is
-/// kept; one for another site is left out, so nothing but this host's session is stored.
+/// kept, a parent host's own cookie is not, and one for another site is left out, so nothing but this host's session
+/// is stored.
 fn jar_for(host: &str, held: &[(String, String, String)]) -> std::collections::BTreeMap<String, String> {
     // The newest wins when two cookies share a name (a host cookie over a domain one); the browser lists them in
     // that order, so a later one replacing an earlier is right.
@@ -164,6 +163,17 @@ mod tests {
         assert!(!jar.contains_key("other"), "another site's cookie is left out");
         assert!(!jar.contains_key("empty"));
         assert_eq!(jar.len(), 2);
+    }
+
+    /// A cookie the parent host set for itself alone (no leading dot) is not a subdomain's: a subdomain's jar never
+    /// holds it, so it is never sent there.
+    #[test]
+    fn a_parent_hosts_own_cookie_never_enters_a_subdomains_jar() {
+        let held = vec![("sid".into(), "dummy".into(), "shop.test".into()), ("pref".into(), "p".into(), ".shop.test".into())];
+        let jar = jar_for("help.shop.test", &held);
+        assert!(!jar.contains_key("sid"));
+        assert_eq!(jar.get("pref").map(String::as_str), Some("p"));
+        assert_eq!(jar_for("shop.test", &held).len(), 2);
     }
 
     /// Copying takes the cookie files, not the rest of the profile, and only when a cookie store is there.
