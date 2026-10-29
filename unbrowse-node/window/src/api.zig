@@ -129,11 +129,21 @@ pub const Net = struct {
         const last = n.spawned_at.load(.acquire);
         if (now - last < 10) return;
         if (n.spawned_at.cmpxchgStrong(last, now, .acq_rel, .acquire) != null) return;
+        const windows = @import("builtin").os.tag == .windows;
+        const name = if (windows) "unbrowse-node.exe" else "unbrowse-node";
         var buf: [1024]u8 = undefined;
-        const beside = std.fmt.bufPrint(&buf, "{s}/unbrowse-node", .{n.exe_dir}) catch return;
-        const exe = if (std.Io.Dir.cwd().access(n.io, beside, .{}) catch null) |_| beside else "unbrowse-node";
+        const beside = std.fmt.bufPrint(&buf, "{s}/{s}", .{ n.exe_dir, name }) catch return;
+        const exe = if (std.Io.Dir.cwd().access(n.io, beside, .{}) catch null) |_| beside else name;
         var lbuf: [600]u8 = undefined;
         const log = std.fmt.bufPrint(&lbuf, "{s}/node.log", .{n.dir}) catch return;
+        if (windows) {
+            // A child outlives its parent on Windows; it runs without a console window, this run's output in node.log.
+            std.Io.Dir.cwd().createDirPath(n.io, n.dir) catch {};
+            const f = std.Io.Dir.cwd().createFile(n.io, log, .{}) catch return;
+            defer f.close(n.io);
+            _ = std.process.spawn(n.io, .{ .argv = &.{exe}, .stdin = .ignore, .stdout = .{ .file = f }, .stderr = .{ .file = f }, .create_no_window = true }) catch return;
+            return;
+        }
         // The shell starts it in the background and exits at once: the node
         // is the system's child then, not this window's.
         var child = std.process.spawn(n.io, .{

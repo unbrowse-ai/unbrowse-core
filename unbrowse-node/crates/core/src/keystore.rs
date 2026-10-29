@@ -1,5 +1,5 @@
-//! Where the root key is kept. In the app this is the OS keystore (the macOS Keychain);
-//! in tests, memory.
+//! Where the root key is kept. In the app this is the OS keystore (the macOS Keychain, Windows' Credential Manager,
+//! the Secret Service on Linux), or a file only its owner can read; in tests, memory.
 
 use std::sync::Mutex;
 
@@ -91,14 +91,18 @@ impl KeyStore for FileStore {
 
     fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let err = |e: std::io::Error| KeystoreError::Unavailable(format!("{}: {e}", self.path.display()));
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(err)?;
         }
         let tmp = self.path.with_extension("tmp");
         let _ = std::fs::remove_file(&tmp);
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(err)?;
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        // Windows keeps a file in the user's profile to that user already.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut f = open.open(&tmp).map_err(err)?;
         f.write_all(Zeroizing::new(hex::encode(secret)).as_bytes()).map_err(err)?;
         std::fs::rename(&tmp, &self.path).map_err(err)
     }
@@ -126,6 +130,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn a_file_store_keeps_its_secret_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("unbrowse-filestore-{}", std::process::id()));
