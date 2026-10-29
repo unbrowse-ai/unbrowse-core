@@ -12,6 +12,7 @@ set -eu
 version=$1
 out=$2
 arch=$(uname -m)
+[ "$arch" = x86_64 ] && arch=x64
 root=$(git rev-parse --show-toplevel)
 programs="$root/unbrowse-node/target/release/unbrowse-node $root/unbrowse-node/target/release/unb $root/unbrowse-browser/cli/target/release/agent-browser"
 
