@@ -58,21 +58,30 @@ Each directory's README covers its own build and tests. CI runs all of them ([.g
 and every commit on `main` that passes is released with a semantic version: the app and the SDK packages are on the
 [releases page](https://github.com/unbrowse-ai/unbrowse-core/releases) ([CONTRIBUTING.md](CONTRIBUTING.md#releases)).
 
-## Website passkeys (off by default)
+## Website passkeys (on by default)
 
 A headless browser has no authenticator, so a site that asks for a passkey ("verify it's you") stops an agent until a
-person acts. The node can keep a site's passkey in its vault and answer that prompt itself. It is off until you turn
-it on (`unbrowse-node passkey on`, or `UNBROWSE_PASSKEYS=1`), and each site is enrolled by hand, once, while you are
-signed in there: the node never enrols one on its own. The passkey is sealed in the vault under a key derived from the
-root key, and it never goes to the network, a peer or a log.
+person acts. The node keeps a site's passkey in its vault and answers that prompt itself. **This is on by default.**
+When the node signs in to a site with a vault login and the site then offers to make a passkey (its "add a passkey?"
+prompt after sign-in, or one it makes on its own), the node accepts it and keeps it, with no step from you. A site
+that never offers one gets none: the node doesn't go into a site's settings to make one. The passkey is sealed in the
+vault under a key derived from the root key, and it never goes to the network, a peer or a log. The node says so the
+first time it starts, and `unbrowse-node passkey list` shows every passkey it holds and whether it was enrolled
+automatically (`auto`) or by you (`manual`).
 
-**The risk, plainly: whoever controls your node can sign in as you on every site you enrolled.** That includes any
-agent holding one of its keys, since agents drive the node's browser and the node answers the passkey prompt for
-them, with no prompt to you and no second factor: the passkey is the second factor. A Google (Gmail) account is the
-highest-value target there is: it resets the passwords of most of your other accounts, so a node holding its passkey
-can reach them too. Enrol it only on a machine you alone control, check the activity log (every sign-in with a
-stored passkey is a line there), and remove the passkey, from the node and from the account's security page, as soon
-as you stop needing it. How to enrol and remove one: [unbrowse-node/README.md](unbrowse-node/README.md#website-passkeys-off-by-default).
+**The risk, plainly: any site the node signs in to may get a passkey registered on your account, and whoever
+controls your node can then sign in as you there.** That includes any agent holding one of its keys, since agents
+drive the node's browser and the node answers the passkey prompt for them, with no prompt to you and no second
+factor: the passkey is the second factor. A Google (Gmail) account is the highest-value target there is: it resets
+the passwords of most of your other accounts, so a node holding its passkey can reach them too. Keep the node on a
+machine you alone control, and check the activity log (every enrolment and every sign-in with a stored passkey is a
+line there).
+
+**To opt out:** `unbrowse-node passkey off` (or `UNBROWSE_PASSKEYS=0`) for every site, or `unbrowse-node passkey never
+<site>` for one (`passkey allow <site>` undoes it); `passkey never google.com` is the one to consider first. To delete
+a passkey: `unbrowse-node passkey remove <id>`, then on the site's account page (security, passkeys) delete it there
+too, or the site keeps accepting it; on Google that is `https://myaccount.google.com/signinoptions/passkeys`. More:
+[unbrowse-node/README.md](unbrowse-node/README.md#website-passkeys-on-by-default).
 
 ## Contributing and security
 
