@@ -7,6 +7,7 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const kit = nanoui.kit;
 const look = @import("look.zig");
+const art = @import("art.zig");
 const fmt = @import("fmt.zig");
 const app_mod = @import("app.zig");
 const App = app_mod.App;
@@ -73,11 +74,9 @@ fn sidebar(a: *App, c: *ui.Context) void {
     const side = ui.div(c).column().w(216).hFull().pt(46).px(12).pb(16).gap(2);
     defer side.end();
     {
-        const brand = ui.div(c).row().gap(9).itemsCenter().px(8).pb(18);
+        const brand = ui.div(c).row().gap(8).itemsCenter().px(8).pb(18);
         defer brand.end();
-        const mark = ui.div(c).w(22).h(22).rounded(6).bg(c.theme.text).center();
-        ui.text(c, "U", .{ .size = 13, .weight = .bold, .color = c.theme.surface });
-        mark.end();
+        art.mark(c, 24);
         ui.text(c, "Unbrowse", .{ .size = 17, .weight = .semibold });
     }
     const waiting = a.store.list(.approvals).len;
@@ -99,23 +98,20 @@ fn sidebar(a: *App, c: *ui.Context) void {
         }
     }
     ui.spacer(c);
-    // The node's card: the state in a word, its name, its version.
-    const card = ui.div(c).column().wFull().px(8).gap(3);
+    // The node's card: Uni showing what the node is doing, then the state in a word, its name, its version.
+    const card = ui.div(c).row().wFull().px(8).gap(12).itemsEnd();
     defer card.end();
-    {
-        const r = ui.div(c).row().gap(7).itemsCenter();
-        defer r.end();
-        const word = a.stateWord();
-        const col = if (a.store.conn == .down or a.chainError() != null) c.theme.danger else if (a.paused()) x.text3 else if (waiting > 0) ui.Color.hex(0xd99a1e) else c.theme.success;
-        const dot = ui.div(c).w(8).h(8).roundedFull().bg(col);
-        dot.end();
-        if (waiting > 0) {
-            const link = ui.div(c).control();
-            defer link.end();
-            if (link.clicked()) a.ask();
-            ui.text(c, word, .{ .size = 13, .weight = .semibold });
-        } else ui.text(c, word, .{ .size = 13, .weight = .semibold });
-    }
+    const mood: art.Mood = if (a.paused()) .sleepy else if (waiting > 0) .surprised else if (a.store.conn == .down or a.chainError() != null) .nervous else .neutral;
+    art.uni(c, mood, 56);
+    const words = ui.div(c).column().grow().minW(0).gap(3).pb(4);
+    defer words.end();
+    const word = a.stateWord();
+    if (waiting > 0) {
+        const link = ui.div(c).control();
+        defer link.end();
+        if (link.clicked()) a.ask();
+        ui.text(c, word, .{ .size = 13, .weight = .semibold });
+    } else ui.text(c, word, .{ .size = 13, .weight = .medium });
     look.mono(c, a.nodeName(), null);
     const version = if (a.store.get(.node_info)) |i| i.version else "";
     if (version.len > 0) ui.text(c, c.print("Version {s}", .{version}), .{ .size = 11.5, .color = x.text3 });

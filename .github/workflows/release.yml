@@ -124,7 +124,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # `unbrowse` for npm and PyPI, each with the skill, the client and the macOS programs.
+  # `unbrowse` for npm and PyPI, each with the skill, the client and Unbrowse.app.
   sdks:
     name: unbrowse packages
     needs: [version, macos]
@@ -150,8 +150,8 @@ jobs:
           path: macos
       - name: Pack unbrowse
         run: |
-          tar -xzf "macos/unbrowse-$VERSION-macos-arm64.tar.gz" -C "$RUNNER_TEMP"
-          sh .github/scripts/pack-sdks.sh "$VERSION" "$RUNNER_TEMP/unbrowse-$VERSION-macos-arm64" dist
+          unzip -q "macos/Unbrowse-$VERSION-macos-arm64.zip" -d "$RUNNER_TEMP"
+          sh .github/scripts/pack-sdks.sh "$VERSION" "$RUNNER_TEMP/Unbrowse.app" dist
       - uses: actions/upload-artifact@v7
         with:
           name: sdks
@@ -185,7 +185,8 @@ jobs:
           \`xattr -dr com.apple.quarantine Unbrowse.app\`. The node browses in Chrome or another
           Chromium browser on the Mac, and downloads Chrome for Testing when there's none. It needs Foundry's Anvil (\`foundryup\`).
 
-          **\`unbrowse\`**, the node, its browser, the agent skill and the client in one package, run as \`unbrowse start\`:
+          **\`unbrowse\`**, the app, the node, its browser, the agent skill and the client in one package: \`unbrowse app\` opens
+          the window, \`unbrowse start\` runs the node without it. Installed this way nothing is quarantined:
           for npm, \`npm install -g unbrowse-darwin-arm64-$VERSION.tgz unbrowse-$VERSION.tgz\`; for Python,
           \`pip install unbrowse-$VERSION-py3-none-macosx_11_0_arm64.whl\` (\`unbrowse-$VERSION-py3-none-any.whl\` is the
           client alone, for any other machine).
