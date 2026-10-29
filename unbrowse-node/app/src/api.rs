@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agents::{self, Agent, Pending};
-use crate::{chain, learn, network, rank, run, store, update, vault, Node};
+use crate::{chain, learn, network, rank, run, store, telemetry, update, vault, Node};
 
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
@@ -604,35 +604,35 @@ struct RemoteCallBody {
 }
 
 async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Path<String>, Json(body): Json<RemoteCallBody>) -> Reply {
+    reply(observed("/v1/remote/call/{id}", serve_remote(&node, entry_id_hex, body)).await)
+}
+
+async fn serve_remote(node: &Arc<Node>, entry_id_hex: String, body: RemoteCallBody) -> Result<Value, Fail> {
     let entry_id = if entry_id_hex.starts_with("0x") { entry_id_hex.clone() } else { format!("0x{entry_id_hex}") };
     // Find the local route whose listing matches this entry.
     let route = match store::load_routes().into_iter().find(|r| r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.to_lowercase() == entry_id.to_lowercase())) {
         Some(r) => r,
-        None => return refuse(StatusCode::NOT_FOUND, "this node doesn't serve that entry"),
+        None => return Err((StatusCode::NOT_FOUND, "this node doesn't serve that entry".into())),
     };
 
     // Verify the voucher and the caller's on-chain authorization.
     let entry = match chain::entry(&node.chain, &route.id).await {
         Ok(Some(e)) if e.live => e,
-        _ => return refuse(StatusCode::NOT_FOUND, "the entry is not live"),
+        _ => return Err((StatusCode::NOT_FOUND, "the entry is not live".into())),
     };
-    let Ok(paid_for) = entry_id.parse() else { return refuse(StatusCode::BAD_REQUEST, "bad entry id") };
+    let Ok(paid_for) = entry_id.parse() else { return Err((StatusCode::BAD_REQUEST, "bad entry id".into())) };
     if let Err(e) = network::verify_voucher_on_chain(&node.chain, &body.voucher, paid_for, entry.fee).await {
-        return refuse(StatusCode::PAYMENT_REQUIRED, &e);
+        return Err((StatusCode::PAYMENT_REQUIRED, e));
     }
 
     // Run the route.
     let id = route.id.clone();
     let inputs = body.inputs;
     let who = format!("remote:{:#x}", body.voucher.payer);
-    let r = match tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, &who, None))
+    let r = tokio::task::spawn_blocking(move || run::call_watched(&id, &inputs, &who, None))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)))
-    {
-        Ok(r) => r,
-        Err((s, m)) => return refuse(s, &m),
-    };
+        .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)))?;
 
     // The caller pays: a passed call comes back as a line under its agent's running voucher (`serve_remote_receipt`).
     store::log_activity(&store::Activity {
@@ -649,7 +649,7 @@ async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Pa
     });
     let _ = node.events.emit("activity", ());
 
-    (StatusCode::OK, Json(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "possible_commit": r.possible_commit, "retry": r.retry })))
+    Ok(json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "possible_commit": r.possible_commit, "retry": r.retry }))
 }
 
 /// A line a caller's agent signed for a call this node served: checked, then kept for the node's next claim.
@@ -658,6 +658,15 @@ async fn serve_remote_receipt(State(node): State<Arc<Node>>, Json(paid): Json<ch
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
     }
+}
+
+/// A tool call, recorded on the node's telemetry as it ends: which tool, how it ended and how long it took. Nothing it
+/// was given or answered is recorded.
+async fn observed(tool: &'static str, call: impl std::future::Future<Output = Result<Value, Fail>>) -> Result<Value, Fail> {
+    let started = std::time::Instant::now();
+    let r = call.await;
+    telemetry::tool_call(tool, started.elapsed(), &r);
+    r
 }
 
 // ---- HTTP ----
@@ -676,7 +685,7 @@ async fn routes(State(node): State<Arc<Node>>, headers: HeaderMap, Query(q): Que
     if let Err((s, m)) = agent(&node, &headers) {
         return refuse(s, &m);
     }
-    (StatusCode::OK, Json(do_search(&node, &q.q).await))
+    reply(observed("/v1/routes", async { Ok(do_search(&node, &q.q).await) }).await)
 }
 
 #[derive(Deserialize)]
@@ -709,7 +718,7 @@ async fn browse_page(State(node): State<Arc<Node>>, headers: HeaderMap, Json(bod
         Ok(a) => a,
         Err((s, m)) => return refuse(s, &m),
     };
-    reply(do_browse(&node, &a, body.args, body.site, body.goal).await)
+    reply(observed("/v1/browse", do_browse(&node, &a, body.args, body.site, body.goal)).await)
 }
 
 async fn do_it(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Json<DoBody>) -> Reply {
@@ -717,7 +726,7 @@ async fn do_it(State(node): State<Arc<Node>>, headers: HeaderMap, Json(body): Js
         Ok(a) => a,
         Err((s, m)) => return refuse(s, &m),
     };
-    reply(do_goal(&node, &a, body).await)
+    reply(observed("/v1/do", do_goal(&node, &a, body)).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -737,7 +746,7 @@ async fn call(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: He
         Ok(a) => a,
         Err((s, m)) => return refuse(s, &m),
     };
-    reply(do_call(&node, &a, id, body.inputs, body.pays_usd, body.pays).await)
+    reply(observed("/v1/routes/{id}/call", do_call(&node, &a, id, body.inputs, body.pays_usd, body.pays)).await)
 }
 
 async fn logins(State(node): State<Arc<Node>>, headers: HeaderMap) -> Reply {
@@ -840,6 +849,7 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
             let name = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or_default();
             let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
             let s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let started = std::time::Instant::now();
             let r = match name {
                 "unbrowse_search" => Ok(do_search(&node, &s("query")).await),
                 "unbrowse_do" => {
@@ -870,6 +880,9 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
                 }
                 other => return err(-32602, format!("no tool {other}")),
             };
+            if let Some(tool) = telemetry::tool(name) {
+                telemetry::tool_call(tool, started.elapsed(), &r);
+            }
             match r {
                 Ok(v) => ok(text(v, false)),
                 Err((_, m)) => ok(text(json!({ "error": m }), true)),
