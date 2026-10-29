@@ -429,16 +429,16 @@ async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
     Ok(tx.unwrap_or_default())
 }
 
-async fn pledge(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(&node, chain::pledge(&node.chain, node.key()?, amount).await).await
+async fn post_bond(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::post_bond(&node.chain, node.key()?, amount).await).await
 }
 
-async fn request_unpledge(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(&node, chain::request_unpledge(&node.chain, node.key()?, amount).await).await
+async fn request_unbond(node: St<'_>, amount: f64) -> Result<String, String> {
+    done(&node, chain::request_unbond(&node.chain, node.key()?, amount).await).await
 }
 
-async fn unpledge(node: St<'_>) -> Result<String, String> {
-    done(&node, chain::unpledge(&node.chain, node.key()?).await).await
+async fn unbond(node: St<'_>) -> Result<String, String> {
+    done(&node, chain::unbond(&node.chain, node.key()?).await).await
 }
 
 async fn advance_day(node: St<'_>) -> Result<(), String> {
@@ -966,9 +966,9 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "request_withdraw" => out(request_withdraw(node, arg(a, "amount")?).await?),
         "withdraw" => out(withdraw(node).await?),
         "withdraw_vested" => out(withdraw_vested(node).await?),
-        "pledge" => out(pledge(node, arg(a, "amount")?).await?),
-        "request_unpledge" => out(request_unpledge(node, arg(a, "amount")?).await?),
-        "unpledge" => out(unpledge(node).await?),
+        "post_bond" => out(post_bond(node, arg(a, "amount")?).await?),
+        "request_unbond" => out(request_unbond(node, arg(a, "amount")?).await?),
+        "unbond" => out(unbond(node).await?),
         "advance_day" => out(advance_day(node).await?),
         "list_route" => out(list_route(node, arg(a, "id")?).await?),
         "set_pricing" => out(set_pricing(node, arg(a, "fee")?, arg(a, "auto")?, arg(a, "floor")?, arg(a, "ceiling")?).await?),
