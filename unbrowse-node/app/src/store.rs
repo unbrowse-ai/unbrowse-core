@@ -272,6 +272,13 @@ pub struct Settings {
     /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
     #[serde(default)]
     pub private_network: bool,
+    /// Whether the node fetches newer releases and restarts into them (`update.rs`).
+    #[serde(default = "on")]
+    pub auto_update: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -287,6 +294,7 @@ impl Default for Settings {
             auto_buy: true,
             auto_buy_level: 10_000.0,
             private_network: false,
+            auto_update: true,
         }
     }
 }

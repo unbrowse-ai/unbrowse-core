@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agents::{self, Agent, Pending};
-use crate::{chain, learn, network, rank, run, store, vault, Node};
+use crate::{chain, learn, network, rank, run, store, update, vault, Node};
 
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
@@ -957,7 +957,7 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
     let owner = Router::new()
         .route("/owner/events", get(owner_events))
         .route("/owner/frame", get(owner_frame))
-        .route("/owner/{cmd}", post(owner_command))
+        .route("/owner/{cmd}", post(owner_command).layer(axum::middleware::from_fn(counted)))
         .with_state(door);
     let app = Router::new()
         .route("/v1/whoami", get(whoami))
@@ -968,10 +968,27 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/remote/call/{id}", post(serve_remote_call))
         .route("/v1/logins", get(logins))
         .route("/mcp", post(mcp))
+        .layer(axum::middleware::from_fn(counted))
         .with_state(node)
         .merge(owner);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| format!("port {port}: {e}"))?;
+    // A node an update just started may find the port still held by the one it replaced, for a moment.
+    let mut tries = if update::handed_over() { 30 } else { 1 };
+    let listener = loop {
+        tries -= 1;
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => break l,
+            Err(e) if tries > 0 && e.kind() == std::io::ErrorKind::AddrInUse => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+            Err(e) => return Err(format!("port {port}: {e}")),
+        }
+    };
     axum::serve(listener, app).await.map_err(|e| e.to_string())
+}
+
+/// Counts agents' calls and the owner's commands while they run, so an update's restart waits for them. The event
+/// stream, open as long as the window is, isn't one.
+async fn counted(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let _busy = update::Busy::enter();
+    next.run(req).await
 }
 
 #[cfg(test)]

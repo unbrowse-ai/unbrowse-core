@@ -113,7 +113,7 @@ pub const App = struct {
             .wallet => &.{ .wallet, .agents_list, .agents_spend },
             .vault => &.{ .sessions, .vault_list },
             .board => &.{ .board, .wallet },
-            .settings => &.{.browsers},
+            .settings => &.{ .browsers, .update_status },
         };
     }
 
@@ -253,6 +253,8 @@ pub const App = struct {
             a.fetchPicture();
         } else if (is(name, "browser")) {
             a.store.fetch(.browsers);
+        } else if (is(name, "update")) {
+            a.store.fetch(.update_status);
         } else if (is(name, "identity") or is(name, "chain")) {
             for ([_]Res{ .identity, .chain_status, .wallet, .agents_spend, .routes_on_chain }) |r| a.store.fetch(r);
         }

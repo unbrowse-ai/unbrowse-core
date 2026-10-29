@@ -13,6 +13,7 @@ mod rank;
 mod run;
 mod socket;
 mod store;
+mod update;
 mod vault;
 
 use std::collections::HashMap;
@@ -766,6 +767,7 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "claim_now" => out(claim_now(node).await?),
         "board" => out(board(node).await?),
         "browsers" => out(browsers::view()),
+        "update_status" => out(update::status()),
         "choose_browser" => out(browsers::choose(arg(a, "path")?)?),
         "download_browser" => {
             browsers::download(node.clone());
@@ -788,6 +790,8 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("wallet") {
         std::process::exit(wallet_cli(&args[2..]));
     }
+    // A newer release unpacked here runs instead of this one.
+    update::run_newest();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
@@ -822,6 +826,7 @@ fn main() {
         if browsers::current().is_none() {
             browsers::download(node.clone());
         }
+        update::run(node.clone());
         // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
         // thread and nothing else holds for it.
         let n = node.clone();
@@ -841,7 +846,9 @@ fn main() {
                     while !n.unlocked() {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
-                    if let Ok(addr) = chain::owner_address(n.keys.as_ref()) {
+                    if update::below_minimum() {
+                        eprintln!("peers: this node is older than the network takes ({}); it joins once it has updated", update::min_version().unwrap_or_default());
+                    } else if let Ok(addr) = chain::owner_address(n.keys.as_ref()) {
                         if let Err(e) = network::advertise(&format!("{addr:#x}"), port, &n.info.name) {
                             eprintln!("network: couldn't advertise: {e}");
                         }

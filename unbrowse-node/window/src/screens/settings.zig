@@ -24,6 +24,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
         toggle(a, c, "Map while browsing", "Walks the node's browser makes can be kept as routes", s.map_while_browsing, "map_while_browsing");
         toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
+        toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
         if (!a.port_seeded) {
             a.port_field.set(c.print("{d}", .{s.api_port}));
             a.port_seeded = true;
@@ -114,6 +115,19 @@ fn browser(a: *App, c: *ui.Context) void {
         }
     }
     if (v.download_error) |e| look.status(c, .fail, c.print("The download failed: {s}", .{e}));
+}
+
+/// Where updates stand, in a line: what the node runs, what it's waiting to run, and what the network takes.
+fn updates(a: *App, c: *ui.Context, on: bool) []const u8 {
+    const u = a.store.get(.update_status) orelse return "New releases are fetched, checked against Unbrowse's signature and run once no call is under way.";
+    if (u.outdated) return c.print("Version {s} is older than the network takes ({s}): the node stays off it until it updates.", .{ u.running, u.min_version orelse "" });
+    if (!on) return c.print("Off: the node stays at version {s}.", .{u.running});
+    if (!u.enabled) return c.print("Version {s} was built from source, so it doesn't update itself.", .{u.running});
+    if (u.ready) |v| return c.print("Version {s} is ready: the node restarts into it once no call is running.", .{v});
+    if (u.checking) return "Checking for a newer release…";
+    if (u.@"error") |e| return c.print("The last check failed: {s}", .{e});
+    if (u.latest) |v| if (!same(u.latest, u.running)) return c.print("Running {s}; {s} is the latest.", .{ u.running, v });
+    return c.print("Up to date: version {s}. New releases are checked against Unbrowse's signature before they run.", .{u.running});
 }
 
 fn same(a: ?[]const u8, b: []const u8) bool {
