@@ -4,7 +4,7 @@ import { Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbPage, BreadcrumbS
 import { Button } from "@/components/quartz/ui/button";
 import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
-import { hasKey } from "./core";
+import { hasKey, TERMS_VERSION } from "./core";
 import { useNode } from "./node";
 import { Mark, Uni } from "./parts/Uni";
 import { ApprovalDialog } from "./screens/Approval";
@@ -53,8 +53,10 @@ export function App() {
   const [asking, setAsking] = useState(false);
   const waiting = node.approvals.data ?? [];
 
-  // A new identity starts on the welcome screen; so does #welcome, to look at it again.
-  if (area === "welcome" || node.identity.data?.created) return <Welcome onDone={() => go("node")} />;
+  // A new identity starts on the welcome screen; so does #welcome, to look at it again, and a node whose owner hasn't
+  // accepted the current terms.
+  const unaccepted = node.settings.data !== null && node.settings.data.terms_accepted !== TERMS_VERSION;
+  if (area === "welcome" || node.identity.data?.created || unaccepted) return <Welcome onDone={() => go("node")} />;
 
   const current = areas.find((a) => a.id === area)!;
   const paused = node.settings.data?.paused ?? false;

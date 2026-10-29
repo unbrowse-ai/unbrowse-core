@@ -1,5 +1,8 @@
+import { useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
+import { Checkbox } from "@/components/quartz/ui/checkbox";
 import { Status } from "@/components/quartz/ui/status";
+import { PRIVACY_URL, TERMS_URL, TERMS_VERSION } from "../core";
 import { useNode } from "../node";
 import { cityMap } from "../parts/art";
 import { Mark, Uni } from "../parts/Uni";
@@ -11,6 +14,24 @@ import { Mark, Uni } from "../parts/Uni";
 export function Welcome({ onDone }: { onDone: () => void }) {
   const node = useNode();
   const id = node.identity;
+  const settings = node.settings.data;
+  const accepted = settings?.terms_accepted === TERMS_VERSION;
+  const [agree, setAgree] = useState(accepted);
+  const [saving, setSaving] = useState<string | null>(null);
+
+  // The node joins the peer network only once the owner accepts the terms; the tick records which version.
+  const open = async () => {
+    if (!accepted && settings) {
+      setSaving("");
+      try {
+        await node.saveSettings({ ...settings, terms_accepted: TERMS_VERSION });
+      } catch (e) {
+        setSaving(String(e));
+        return;
+      }
+    }
+    onDone();
+  };
 
   return (
     <div className="app-frame grid min-h-dvh md:grid-cols-[minmax(0,5fr)_minmax(0,6fr)]">
@@ -58,8 +79,20 @@ export function Welcome({ onDone }: { onDone: () => void }) {
           </Step>
         </ol>
 
+        <label className="flex max-w-(--measure) items-start gap-3 type-body text-text-2">
+          <Checkbox className="mt-1" checked={agree} disabled={accepted} onCheckedChange={(v) => setAgree(v === true)} />
+          <span>
+            I accept the{" "}
+            <a className="text-text-1 underline" href={TERMS_URL} target="_blank" rel="noreferrer">Terms of Service</a> and{" "}
+            <a className="text-text-1 underline" href={PRIVACY_URL} target="_blank" rel="noreferrer">Privacy Policy</a>. Routes go
+            straight between nodes run by other people; what my node shares, serves and calls is my responsibility, not
+            Unbrowse's. Until I accept, the node stays off the network.
+          </span>
+        </label>
+        {saving ? <p className="type-body-sm text-fail-text">Saving the acceptance failed: {saving}</p> : null}
+
         <div className="flex flex-wrap items-center gap-3">
-          <Button size="lg" onClick={onDone}>Open my node</Button>
+          <Button size="lg" disabled={!agree || saving === "" || !settings} onClick={open}>Open my node</Button>
           <span className="type-body-sm text-text-2">Next: give your first agent a key on Wallet and add it to your agent; it learns the routes it needs.</span>
         </div>
       </main>
