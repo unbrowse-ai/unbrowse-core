@@ -24,6 +24,8 @@ jobs:
         working-directory: unbrowse-sdk/typescript
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -43,6 +45,8 @@ jobs:
         working-directory: unbrowse-sdk/python
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -56,6 +60,8 @@ jobs:
         working-directory: unbrowse-node/app/ui
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3
@@ -68,6 +74,8 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -104,6 +112,8 @@ jobs:
         working-directory: unbrowse-node
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       # BoringSSL with Chrome's extensions, vendored by the script (vendor/ isn't committed): made once per patch.
       - uses: actions/cache@v6
@@ -141,6 +151,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v6
         id: vendor
@@ -179,6 +191,8 @@ jobs:
         working-directory: unbrowse-node/window
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
@@ -206,6 +220,8 @@ jobs:
         working-directory: unbrowse-settlement
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.8.5

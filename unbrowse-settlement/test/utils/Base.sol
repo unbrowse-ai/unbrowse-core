@@ -51,8 +51,15 @@ abstract contract Base is Test {
     }
 
     function _authorize(address wallet, address agent, uint256 cap) internal {
+        bytes memory consent = _consent(agent == agent1 ? agent1Pk : agent2Pk, wallet);
         vm.prank(wallet);
-        s.authorizeAgent(agent, cap, type(uint64).max);
+        s.authorizeAgent(agent, cap, type(uint64).max, consent);
+    }
+
+    /// @dev The agent key's consent to pay from `wallet`.
+    function _consent(uint256 pk, address wallet) internal view returns (bytes memory) {
+        (uint8 r, bytes32 a, bytes32 b) = vm.sign(pk, s.agentBindingDigest(vm.addr(pk), wallet));
+        return abi.encodePacked(a, b, r);
     }
 
     function _voucher(address agent, address wallet, uint64 epoch, uint256 cumulative)

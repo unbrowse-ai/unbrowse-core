@@ -51,6 +51,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - id: next
         env:
           BUMP: ${{ inputs.bump || 'auto' }}
@@ -92,16 +93,23 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: actions/cache@v6
+      # A release builds from nothing but the commit and what its own steps fetch and check: no cache, since a cache's
+      # key names its inputs, not what was saved under it, and other runs (a pull request's among them) write caches.
+      # A pull request's dry run keeps its caches, for speed: nothing it builds is signed.
+      - if: github.event_name == 'pull_request'
+        uses: actions/cache@v6
         id: vendor
         with:
           path: unbrowse-node/vendor
           key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+      # Without a cache the script fetches btls-sys and checks it against crates.io's checksum.
       - if: steps.vendor.outputs.cache-hit != 'true'
         working-directory: unbrowse-node
         run: sh scripts/apply-tls-patch.sh
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.platform }}
           workspaces: |
@@ -110,15 +118,28 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
+          use-cache: ${{ github.event_name == 'pull_request' }}
 
-      # The node reports its version from the workspace's; the tag is the only place it changes.
+      # The node reports its version from the workspace's; the tag is the only place it changes. The lockfile's
+      # entries for the workspace's own crates follow it, so the build stays --locked to every other dependency.
       - name: Build the node and unb
         working-directory: unbrowse-node
         run: |
           sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml && rm Cargo.toml.bak
           grep -qx "version = \"$VERSION\"" Cargo.toml
+          py=$(command -v python3 || command -v python)
+          cargo metadata --no-deps --offline --format-version 1 | "$py" -c '
+          import json, re, sys
+          version = sys.argv[1]
+          ours = {p["name"] for p in json.load(sys.stdin)["packages"] if p["version"] == version}
+          lock = open("Cargo.lock").read()
+          # A crate of this workspace: its lockfile entry has no source line.
+          entry = re.compile(r"(\[\[package\]\]\nname = \"([^\"]+)\"\nversion = \")[^\"]+(\"\n)(?!source = )")
+          new = entry.sub(lambda m: m.group(1) + version + m.group(3) if m.group(2) in ours else m.group(0), lock)
+          open("Cargo.lock", "w", newline="\n").write(new)
+          ' "$VERSION"
           # A build the release makes keeps itself up to date (app/src/update.rs); one built from source doesn't.
-          UNBROWSE_RELEASE=1 cargo build --release --bin unbrowse-node --bin unb
+          UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb
       - name: Build the browser
         working-directory: unbrowse-browser/cli
         run: cargo build --release --locked
@@ -164,16 +185,22 @@ jobs:
     needs: [version, programs]
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    # The release key is a secret of the `release` environment, which GitHub hands only to a run of main (its
+    # deployment branch rule): a workflow edited on another branch can't sign with it, whatever its conditions say. A
+    # pull request's dry run signs nothing and runs outside it.
+    environment: ${{ github.event_name != 'pull_request' && 'release' || '' }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
+          # No cache in a release, as with the programs.
+          cache: ${{ github.event_name == 'pull_request' && 'npm' || '' }}
           cache-dependency-path: unbrowse-sdk/typescript/package-lock.json
       - uses: actions/setup-python@v7
         with:
@@ -189,7 +216,8 @@ jobs:
           sh .github/scripts/pack-platforms.sh "$VERSION" programs dist
           # Every machine made it into the packages.
           for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do test -f "dist/unbrowse-$p-$VERSION.tgz"; done
-      # The release key is in this step alone, and only for a release of main: a pull request's run never sees it.
+      # The release key is in this step alone, and only for a release of main: a pull request's run never sees it, and
+      # the environment keeps it from any other branch's run.
       - name: Sign the manifest
         if: github.event_name != 'pull_request'
         env:
@@ -255,12 +283,14 @@ jobs:
   # npm: each machine's programs first, then `unbrowse`, which names them. Published by trusted publishing: npm takes
   # this workflow's GitHub identity (OIDC) for each package, set on npmjs.com, so no npm token is kept anywhere. That
   # works from GitHub's own runners only. A version npm already has is left as it is, so a rerun finishes what an
-  # earlier run started.
+  # earlier run started. The job runs in the `release` environment, and npm's trusted publisher names it, so only a run
+  # of main GitHub lets into that environment can publish.
   npm:
     name: Publish to npm
     needs: [version, sdks, release]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: read
       id-token: write
@@ -275,8 +305,8 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      # Trusted publishing needs npm 11.5.1 or later.
-      - run: npm install -g npm@latest
+      # Trusted publishing needs npm 11.5.1 or later: this exact one, so the publisher is the npm this file names.
+      - run: npm install -g npm@11.6.2
       - name: Publish
         run: |
           publish() {
@@ -284,7 +314,7 @@ jobs:
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION is on npm already"
             elif ! npm publish "$1" --access public; then
-              echo "::error::npm refused $name (its error is above). If it says the package has no trusted publisher: on npmjs.com, give $name one (GitHub Actions, $GITHUB_REPOSITORY, workflow release.yml), then rerun this job"
+              echo "::error::npm refused $name (its error is above). If it says the package has no trusted publisher: on npmjs.com, give $name one (GitHub Actions, $GITHUB_REPOSITORY, workflow release.yml, environment release), then rerun this job"
               return 1
             fi
           }

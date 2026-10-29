@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use unbrowse_learn::identity::{at_or_under, on_site, site_of};
+use unbrowse_learn::identity::{at_or_under, on_site, same_site, site_of};
 
 use crate::store::{self, Activity};
 
@@ -19,11 +19,33 @@ const COMMANDS: &[&str] = &[
     "eval", "screenshot", "close",
 ];
 
-/// The flags those commands read. A flag outside these would be one that launches the browser some other way.
-const FLAGS: &[&str] = &[
-    "-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full", "--text", "--url", "--load",
-    "--fn", "--timeout", "--annotate", "--name", "--exact",
+/// The flags each command reads, as the browser reads them for that command. A flag means what its command makes of
+/// it (`-d` is a snapshot's depth, and a download's path to a wait), and the browser takes any other flag, anywhere in
+/// the command, as one that launches the browser some other way.
+const FLAGS: &[(&str, &[&str])] = &[
+    ("snapshot", &["-i", "--interactive", "-c", "--compact", "-d", "--depth", "-s", "--selector", "--full"]),
+    ("scroll", &["-s", "--selector"]),
+    ("screenshot", &["--full", "--annotate"]),
+    ("wait", &["--text", "--url", "--load", "--fn", "--timeout"]),
+    ("find", &["--name", "--exact"]),
 ];
+
+/// What the commands that ask the page something may ask: the page's own facts, never the browser's (its DevTools
+/// address is the whole browser, every command the node holds back included).
+const ASKS: &[(&str, &[&str])] = &[
+    ("get", &["text", "html", "value", "attr", "url", "title", "count", "box", "styles"]),
+    ("is", &["visible", "enabled", "checked"]),
+    ("find", &["role", "text", "label", "placeholder", "alt", "title", "testid", "first", "last", "nth"]),
+];
+
+/// Whether a command runs a script of the agent's in the page: `eval`, and a wait on a script's answer.
+fn runs_script(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("eval") => true,
+        Some("wait") => args.iter().any(|a| a == "--fn" || a == "-f"),
+        _ => false,
+    }
+}
 
 /// The site the agent last browsed, for a command that names none.
 static LAST: Mutex<Option<String>> = Mutex::new(None);
@@ -59,7 +81,7 @@ fn unsaid(site: &str, text: String) -> String {
 /// went through, or the agent opened something else), or the page holds no password field any more (an app that
 /// signs in without changing its address takes the form away), scripts run again.
 fn no_script_near_a_login(site: &str, args: &[String]) -> Result<(), String> {
-    if args.first().map(String::as_str) != Some("eval") {
+    if !runs_script(args) {
         return Ok(());
     }
     if !FILLED.lock().unwrap().iter().any(|(s, ..)| s == site) {
@@ -225,9 +247,20 @@ pub fn capture_dir() -> PathBuf {
     store::home().join("browse")
 }
 
-/// The session for a site: one browser per site, so a login holds across the agent's steps.
+/// The session for a site: one browser per site, so a login holds across the agent's steps. Two sites never share
+/// one: the name spells the site out in what a session name may hold (lower-case letters, digits, `_` and `-`), a dot
+/// as `_`, a hyphen as `--` and any other byte as `-` and its hex, so the name is that site's and no other's.
 pub fn session_of(site: &str) -> String {
-    format!("browse_{}", site.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
+    let mut name = String::from("browse_");
+    for b in site.bytes() {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' => name.push(b as char),
+            b'.' => name.push('_'),
+            b'-' => name.push_str("--"),
+            _ => name.push_str(&format!("-{b:02x}")),
+        }
+    }
+    name
 }
 
 /// The browser engine's CLI: `UNBROWSE_BROWSER`, else `agent-browser` beside the node, else the CLI built beside
@@ -254,10 +287,17 @@ fn site_for(args: &[String], site: Option<&str>) -> Result<(String, Option<url::
     if !COMMANDS.contains(&verb.as_str()) {
         return Err(format!("the node's browser doesn't take {verb}; it takes {}", COMMANDS.join(", ")));
     }
-    if let Some(flag) = args.iter().find(|a| a.starts_with('-') && a.len() > 1 && !FLAGS.contains(&a.split('=').next().unwrap_or(a))) {
-        if !flag[1..].chars().all(|c| c.is_ascii_digit() || c == '.') {
-            return Err(format!("{flag} isn't for agents: the node picks the browser, its profile and its session"));
+    if let Some((_, asks)) = ASKS.iter().find(|(v, _)| v == verb) {
+        if let Some(what) = args.get(1).filter(|w| !asks.contains(&w.as_str())) {
+            return Err(format!("{verb} {what} isn't for agents; {verb} takes {}", asks.join(", ")));
         }
+    }
+    // The browser reads its own flags from anywhere in the command, a value's place included, so every argument that
+    // reads as a flag is checked, each on its own: a number (`scroll down -500`) is none.
+    let flags = FLAGS.iter().find(|(v, _)| v == verb).map_or(&[][..], |(_, f)| *f);
+    let number = |a: &str| a[1..].chars().any(|c| c.is_ascii_digit()) && a[1..].chars().all(|c| c.is_ascii_digit() || c == '.');
+    if let Some(flag) = args[1..].iter().find(|a| a.starts_with('-') && a.len() > 1 && !flags.contains(&a.as_str()) && !number(a)) {
+        return Err(format!("{flag} isn't for agents here: the node picks the browser, its profile and its session"));
     }
     let opened = matches!(verb.as_str(), "open" | "goto" | "navigate")
         .then(|| args.get(1))
@@ -267,6 +307,9 @@ fn site_for(args: &[String], site: Option<&str>) -> Result<(String, Option<url::
     if let Some(u) = &opened {
         if !matches!(u.scheme(), "http" | "https") {
             return Err("only http and https pages can be browsed".into());
+        }
+        if this_machine(u) {
+            return Err("the node's browser browses the web, never this machine's own services".into());
         }
     }
     // A vault login is typed by the node, into its own field: anywhere else its name would go to the page as text.
@@ -278,8 +321,31 @@ fn site_for(args: &[String], site: Option<&str>) -> Result<(String, Option<url::
         (None, Some(s)) => Some(site_of(s.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(s))),
         (None, None) => LAST.lock().unwrap().clone(),
     }
+    .filter(|s| !s.is_empty())
     .ok_or("open a page first: [\"open\", \"https://…\"]")?;
     Ok((site, opened))
+}
+
+/// Whether a page's address is this machine: a loopback or unspecified address, or a name under `localhost`, which
+/// the browser answers from this machine without asking anyone. What listens there is the node's own (its browsers'
+/// control servers, its API), never a page of the web.
+fn this_machine(u: &url::Url) -> bool {
+    use std::net::IpAddr;
+    let own = |ip: IpAddr| match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    };
+    match u.host() {
+        Some(url::Host::Ipv4(ip)) => own(ip.into()),
+        Some(url::Host::Ipv6(ip)) => own(ip.into()),
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        None => false,
+    }
 }
 
 /// Which site a command acts on, once it is known to be one an agent may give.
@@ -300,9 +366,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
     if settings.paused {
         return Err("the node is paused by its owner".into());
     }
-    if settings.excluded.iter().any(|e| at_or_under(&site, e)) {
-        return Err(format!("{site} is excluded from mapping in Settings"));
-    }
+    excluded(&settings, &site)?;
     no_script_near_a_login(&site, args)?;
     if let Some(u) = &opened {
         runs_in(&sockets(), &site, &store::home().join("profiles").join(u.host_str().unwrap_or_default()));
@@ -358,9 +422,28 @@ pub fn act(args: &[String], site: Option<&str>, who: &str) -> Result<String, Str
     Ok(text)
 }
 
+/// Refuses a site the owner excluded. The site's browser goes anywhere on the site, so a host of it that was excluded
+/// excludes the whole site's browser.
+fn excluded(settings: &store::Settings, site: &str) -> Result<(), String> {
+    if settings.excluded.iter().any(|e| at_or_under(site, e) || same_site(site, e)) {
+        return Err(format!("{site} is excluded from mapping in Settings"));
+    }
+    Ok(())
+}
+
 /// The vault login a command fills, if it is `fill <target> vault:…`.
 pub fn vault_fill(args: &[String]) -> Option<crate::vault::Ref> {
     (args.len() == 3 && args[0] == "fill").then(|| crate::vault::Ref::parse(&args[2])).flatten()
+}
+
+/// What the browser's own frame check holds the field to: the login's site, and for a port-scoped login its whole
+/// origin (https, that port), so a frame of the right site on another port or scheme gets nothing either.
+fn frame_site(r: &crate::vault::Ref) -> String {
+    let site = unbrowse_learn::identity::site_of(&r.site);
+    match r.port() {
+        Some(port) => format!("https://{site}:{port}"),
+        None => site,
+    }
 }
 
 /// Fills a login from the vault into `target`, for `who`. The node types the password itself, and only into a field
@@ -377,19 +460,22 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     if let Some(why) = crate::hands::busy(&site) {
         return Err(why);
     }
+    excluded(&settings, &site)?;
     let target = &args[1];
     let page = cli(&site)?.args(["get", "url"]).output().map_err(|e| format!("the node's browser didn't answer: {e}"))?;
     let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
-    if url::Url::parse(&page).ok().and_then(|u| u.host_str().map(String::from)).is_none() {
-        return Err("open the login page first".into());
-    }
+    let at = url::Url::parse(&page).ok().and_then(|u| Some(format!("{}://{}", u.scheme(), u.host_str()?))).ok_or("open the login page first")?;
     if !r.fits_page(&page) {
-        return Err(format!("{} is the login for {}, and this page is {page}: the node fills a login only into its own origin (site, scheme and port)", r.name(), r.site));
+        return Err(format!(
+            "{} is the login for {}, and this page is on {at}: the node fills a login only into its own site, over https (and its own port, for a port-scoped login)",
+            r.name(),
+            r.site
+        ));
     }
     let password = crate::vault::secret_for(crate::DEV, keys, &r)?;
     // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
     // another site inside a page of the right one gets nothing.
-    let on = unbrowse_learn::identity::site_of(&r.site);
+    let on = frame_site(&r);
     let sent = send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on }));
     store::log_activity(&Activity {
         at: store::now(),
@@ -502,14 +588,36 @@ fn closed(sockets: &Path, site: &str) {
 }
 
 /// How a site's browser is launched, given on every command alike: a command that names a launch the browser isn't
-/// running, its profile left out included, relaunches it, and the page it had open is gone.
-fn launch(sockets: &Path, site: &str) -> Vec<String> {
-    match std::fs::read_to_string(profile_file(sockets, site)) {
-        Ok(profile) if !profile.trim().is_empty() => {
-            vec!["--profile".into(), profile.trim().into(), "--args".into(), "--disable-blink-features=AutomationControlled".into()]
+/// running relaunches it, and the page it had open is gone. Always in the site's own profile, from `profiles`: the
+/// one its first page opened in, else the site's own before any page has (a browser with no profile named would be
+/// the one every other profile-less browser on this machine shares).
+fn launch(sockets: &Path, profiles: &Path, site: &str) -> Vec<String> {
+    let profile = match std::fs::read_to_string(profile_file(sockets, site)) {
+        Ok(profile) if !profile.trim().is_empty() => profile.trim().to_string(),
+        _ => profiles.join(site).to_string_lossy().into_owned(),
+    };
+    vec!["--profile".into(), profile, "--args".into(), "--disable-blink-features=AutomationControlled".into()]
+}
+
+/// Has `cmd` run the browser CLI on the node's settings alone: none of the agent-browser settings this process was
+/// started with (its `AGENT_BROWSER_*` variables, a config file in the user's home or the folder it runs in) choose
+/// which browser a session attaches to, what it goes through or what it loads. The CLI reads a config file the node
+/// writes, holding nothing, runs in the node's own folder, and keeps any browser started without a profile in a
+/// folder of the node's.
+fn on_its_own(cmd: &mut Command, home: &Path) -> Result<(), String> {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
+            cmd.env_remove(&key);
         }
-        _ => Vec::new(),
     }
+    let _ = std::fs::create_dir_all(home);
+    let config = home.join("browser-config.json");
+    if std::fs::read_to_string(&config).ok().as_deref() != Some("{}") {
+        let fresh = home.join(format!("browser-config.json.{}", std::process::id()));
+        std::fs::write(&fresh, "{}").and_then(|_| std::fs::rename(&fresh, &config)).map_err(|e| format!("the node's browser has no settings: {e}"))?;
+    }
+    cmd.current_dir(home).env("AGENT_BROWSER_RUNTIME_DIR", home.join("browser-runtime")).arg("--config").arg(&config);
+    Ok(())
 }
 
 /// The browser CLI for a site's session. Every command the node gives goes through this, with capture on: the
@@ -520,9 +628,12 @@ fn cli(site: &str) -> Result<Command, String> {
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::create_dir_all(&sockets);
     let chromium = crate::browsers::current().ok_or_else(crate::browsers::missing)?;
-    let mut cmd = Command::new(binary()?);
+    // Named whole: the CLI runs in the node's folder, where a relative name would be another file.
+    let binary = binary()?;
+    let mut cmd = Command::new(std::path::absolute(&binary).unwrap_or(binary));
+    on_its_own(&mut cmd, &store::home())?;
     cmd.env("UNBROWSE_CAPTURE_DIR", &dir).env("AGENT_BROWSER_SOCKET_DIR", &sockets).env("AGENT_BROWSER_EXECUTABLE_PATH", chromium);
-    cmd.args(["--session", &session_of(site)]).args(launch(&sockets, site));
+    cmd.args(["--session", &session_of(site)]).args(launch(&sockets, &store::home().join("profiles"), site));
     Ok(cmd)
 }
 
@@ -598,19 +709,70 @@ mod tests {
     fn every_command_after_a_page_opens_launches_the_browser_the_same() {
         let sockets = std::env::temp_dir().join(format!("unbrowse-launch-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&sockets);
-        // Before a page opens, a command names no launch of its own.
-        assert!(launch(&sockets, "shop.example").is_empty());
+        let profiles = Path::new("/p");
         runs_in(&sockets, "shop.example", Path::new("/p/www.shop.example"));
-        let first = launch(&sockets, "shop.example");
+        let first = launch(&sockets, profiles, "shop.example");
         assert_eq!(first[..2], ["--profile".to_string(), "/p/www.shop.example".to_string()]);
         // A page of another host of the site opens in the browser that is open, and the next command says the same.
         runs_in(&sockets, "shop.example", Path::new("/p/help.shop.example"));
-        assert_eq!(launch(&sockets, "shop.example"), first);
-        // Another site's browser is its own.
-        assert!(launch(&sockets, "news.example").is_empty());
-        closed(&sockets, "shop.example");
-        assert!(launch(&sockets, "shop.example").is_empty());
+        assert_eq!(launch(&sockets, profiles, "shop.example"), first);
         let _ = std::fs::remove_dir_all(&sockets);
+    }
+
+    /// A command before any page of the site has opened, or after its browser closed, still runs in the site's own
+    /// profile: a browser launched with none would be the one every profile-less browser on this machine shares.
+    #[test]
+    fn a_session_always_runs_in_its_sites_own_profile() {
+        let sockets = std::env::temp_dir().join(format!("unbrowse-own-profile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sockets);
+        let profiles = Path::new("/p");
+        let own = |site: &str| launch(&sockets, profiles, site)[..2].to_vec();
+        assert_eq!(own("shop.example"), ["--profile", "/p/shop.example"]);
+        runs_in(&sockets, "shop.example", Path::new("/p/www.shop.example"));
+        assert_eq!(own("shop.example"), ["--profile", "/p/www.shop.example"]);
+        assert_eq!(own("news.example"), ["--profile", "/p/news.example"], "another site's browser is its own");
+        closed(&sockets, "shop.example");
+        assert_eq!(own("shop.example"), ["--profile", "/p/shop.example"]);
+        let _ = std::fs::remove_dir_all(&sockets);
+    }
+
+    /// Two sites never share a browser: whatever separates their names separates their sessions, and so their
+    /// profiles, logs and the guards kept for each.
+    #[test]
+    fn two_sites_never_share_a_session() {
+        let sites = ["shop.co.uk", "shop-co.uk", "shop_co.uk", "shop--co.uk", "shop.co-uk", "foo.github.io", "foo-github.io", "[::1]", "xn--bcher-kva.example"];
+        for (n, a) in sites.iter().enumerate() {
+            let name = session_of(a);
+            assert!(name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'), "{name}");
+            for b in &sites[n + 1..] {
+                assert_ne!(name, session_of(b), "{a} and {b}");
+            }
+        }
+        // A site's name stays what it was where nothing but dots separates its labels.
+        assert_eq!(session_of("shop.co.uk"), "browse_shop_co_uk");
+        // A name that holds no site is no session at all.
+        assert!(site_for(&args(&["snapshot"]), Some("/")).is_err());
+    }
+
+    /// The browser CLI runs on the node's settings alone: no agent-browser variable this process inherited, nor a
+    /// config file beside it or in the user's home, picks the browser a session attaches to or what it loads.
+    #[test]
+    fn the_browser_never_takes_settings_from_around_the_node() {
+        let home = std::env::temp_dir().join(format!("unbrowse-own-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::env::set_var("AGENT_BROWSER_CDP_PROBE_FOR_TEST", "9222");
+        let mut cmd = Command::new("agent-browser");
+        on_its_own(&mut cmd, &home).unwrap();
+        let envs: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned()))).collect();
+        assert!(envs.contains(&("AGENT_BROWSER_CDP_PROBE_FOR_TEST".into(), None)), "an inherited agent-browser variable is dropped");
+        assert!(envs.iter().any(|(k, v)| k == "AGENT_BROWSER_RUNTIME_DIR" && v.as_deref() == Some(home.join("browser-runtime").as_os_str())));
+        assert_eq!(cmd.get_current_dir(), Some(home.as_path()));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let config = home.join("browser-config.json");
+        assert_eq!(args, ["--config".to_string(), config.to_string_lossy().into_owned()]);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "{}");
+        std::env::remove_var("AGENT_BROWSER_CDP_PROBE_FOR_TEST");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn args(a: &[&str]) -> Vec<String> {
@@ -628,6 +790,7 @@ mod tests {
         assert!(holds_a_secret("d.example", page, || Some("0".into())), "no password field, and still the code");
         assert!(!holds_a_secret("d.example", "https://d.example/home", || Some("0".into())), "another address: the code went with the page");
         assert!(no_script_near_a_login("d.example", &args(&["click", "@e1"])).is_ok(), "only scripts");
+        assert!(no_script_near_a_login("d.example", &args(&["wait", "--text", "Welcome"])).is_ok(), "a wait on text runs none");
         assert_eq!(unsaid("d.example", "code: 492039".into()), "code: vault:code:d.example:me");
         // A password's page lets scripts back once its password field has gone.
         FILLED.lock().unwrap().push(("e.example".into(), "Zq9-pass".into(), "vault:e.example:me".into(), "https://e.example/login".into()));
@@ -673,6 +836,17 @@ mod tests {
         assert_eq!(unsaid("c.example", "Zq9-long-pass".into()), "Zq9-long-pass", "only the site it was filled on");
     }
 
+    /// Every command that runs the agent's script in the page is a script, whatever its verb: a wait on a script's
+    /// answer runs it and says it back as eval does.
+    #[test]
+    fn every_command_that_runs_page_script_is_held_near_a_login() {
+        assert!(runs_script(&args(&["eval", "1"])));
+        assert!(runs_script(&args(&["wait", "--fn", "document.title"])));
+        assert!(runs_script(&args(&["wait", "--timeout", "500", "--fn", "1"])));
+        assert!(!runs_script(&args(&["wait", "--text", "Welcome"])));
+        assert!(!runs_script(&args(&["get", "url"])));
+    }
+
     /// A vault login goes into one field by fill, never as text anywhere else, where the page would get its name.
     #[test]
     fn a_vault_login_goes_in_only_by_fill() {
@@ -697,10 +871,56 @@ mod tests {
         assert!(site_for(&args(&["auth", "login", "x"]), Some("a.example")).is_err());
         assert!(site_for(&args(&["open", "file:///etc/passwd"]), None).is_err());
         assert!(site_for(&args(&["scroll", "down", "-500"]), Some("a.example")).is_ok(), "a negative number is no flag");
+        // Every argument is read as the browser reads it: a number hides no flag after it, and a value's place holds none.
+        for after in ["--session", "--executable-path", "--profile", "--cdp", "--config"] {
+            assert!(site_for(&args(&["scroll", "down", "-1", after, "x"]), Some("a.example")).is_err(), "{after}");
+            assert!(site_for(&args(&["snapshot", "-s", after, "x"]), Some("a.example")).is_err(), "{after}");
+        }
+        assert!(site_for(&args(&["scroll", "-.", "--session", "x"]), Some("a.example")).is_err());
+        // A flag is what its own command makes of it: a snapshot's depth is a wait's download path.
+        assert!(site_for(&args(&["snapshot", "-d", "3"]), Some("a.example")).is_ok());
+        assert!(site_for(&args(&["wait", "-d", "/tmp/x"]), Some("a.example")).is_err());
+        assert!(site_for(&args(&["click", "@e1", "--timeout", "5"]), Some("a.example")).is_err());
+        assert!(site_for(&args(&["wait", "--text", "Sent", "--timeout", "5000"]), Some("a.example")).is_ok());
+        assert!(site_for(&args(&["screenshot", "--full", "--annotate"]), Some("a.example")).is_ok());
         // Flags that narrow what a command finds act on the page, not the browser.
         assert!(site_for(&args(&["find", "role", "button", "click", "--name", "Submit", "--exact"]), Some("a.example")).is_ok());
         // `--state` reads like wait's, but the browser takes it as a saved session to load: it picks the session.
         assert!(site_for(&args(&["wait", "#spinner", "--state", "/tmp/other-session.json"]), Some("a.example")).is_err());
+    }
+
+    /// An agent asks the page about itself, never the browser about its own address: that address is the whole
+    /// browser, every command the node holds back included.
+    #[test]
+    fn an_agent_never_learns_where_the_browser_listens() {
+        let on = |a: &[&str]| site_for(&args(a), Some("a.example"));
+        assert!(on(&["get", "cdp-url"]).is_err());
+        assert!(on(&["get", "url"]).is_ok() && on(&["get", "text", "@e1"]).is_ok() && on(&["get", "count", "input"]).is_ok());
+        assert!(on(&["is", "visible", "@e1"]).is_ok());
+        assert!(on(&["find", "role", "button", "click"]).is_ok());
+        assert!(on(&["is", "anything", "@e1"]).is_err() && on(&["find", "anything", "x"]).is_err());
+    }
+
+    /// The node's browser browses the web, never this machine: what listens on its own addresses is the node's
+    /// (its browsers' control servers, its API).
+    #[test]
+    fn an_agent_never_opens_this_machines_own_services() {
+        for page in ["http://127.0.0.1:9333/", "http://127.8.0.1/", "http://[::1]:80/", "http://0.0.0.0:8080/", "http://localhost:3000/", "http://app.localhost./", "http://[::ffff:127.0.0.1]/"] {
+            assert!(site_for(&args(&["open", page]), None).is_err(), "{page}");
+        }
+        assert!(site_for(&args(&["open", "https://shop.example/"]), None).is_ok());
+        assert!(site_for(&args(&["goto", "http://localhost.shop.example/"]), None).is_ok(), "a name that only starts with it is the web's");
+    }
+
+    /// A host the owner excluded excludes its whole site's browser, which goes anywhere on the site.
+    #[test]
+    fn an_excluded_host_excludes_its_sites_browser() {
+        let settings = store::Settings { excluded: vec!["www.bank.example".into()], ..Default::default() };
+        assert!(excluded(&settings, "bank.example").is_err());
+        assert!(excluded(&settings, "shop.example").is_ok());
+        let settings = store::Settings { excluded: vec!["bank.example".into()], ..Default::default() };
+        assert!(excluded(&settings, "bank.example").is_err());
+        assert!(excluded(&settings, "notbank.example").is_ok());
     }
 
     /// What was typed never reaches the activity log.
@@ -709,5 +929,13 @@ mod tests {
         assert_eq!(described(&args(&["fill", "@e4", "hunter2"])), "Typed into @e4");
         assert_eq!(described(&args(&["eval", "document.cookie"])), "Ran a script on the page");
         assert_eq!(described(&args(&["open", "https://a.example/s?q=secret"])), "Opened https://a.example/s");
+    }
+
+    #[test]
+    fn a_port_scoped_login_holds_the_field_to_its_whole_origin() {
+        let p = crate::vault::Ref::parse("vault:example.org:2083:admin").unwrap();
+        assert_eq!(frame_site(&p), "https://example.org:2083");
+        let g = crate::vault::Ref::parse("vault:github.com:me").unwrap();
+        assert_eq!(frame_site(&g), "github.com");
     }
 }

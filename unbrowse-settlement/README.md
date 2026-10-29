@@ -15,11 +15,12 @@ Nothing is minted or burned. UNB is an existing fixed-supply token from the laun
 
 - Credits move only against a voucher the payer's agent signed (EIP-712). The amount is capped by the agent's lifetime cap and by the wallet's credits.
 - Vouchers for epoch `e` redeem only during `e + 1`. Withdrawals wait two epochs, so a payer can't leave ahead of vouchers it has signed. `spendable()` gives route servers the credits net of pending withdrawals.
+- An agent key binds to a wallet for good, and only with its own consent: the first `authorizeAgent` carries the key's EIP-712 signature naming that wallet (`agentBindingDigest`).
 - While an agent is active, its cap only rises and its expiry can't be cut inside the current epoch. `revokeAgent` takes effect from the next epoch. An expired agent can be re-authorised only after its last epoch has settled.
 - Posted totals must sum exactly to what was redeemed. The network gets at most 10% and websites at most 30%; the rest goes to contributors and skill authors. Claims can't exceed an epoch's totals.
-- Claims open only after the council co-signs (`approveEpoch`) and the challenge window has passed. The council can void an epoch before claims open. The poster then reposts the roots, and the redemptions stand.
+- Claims open only after the council co-signs (`approveEpoch`) and the challenge window has passed. The council can void an epoch before claims open. The poster then reposts the roots, and the redemptions stand. Domain leaves are cumulative, so `claimEscrow` pays through epoch `n` only once every earlier epoch is settled (opened, or never able to accrue), and only out of what settled epochs accrued: a later leaf can't pay out an epoch the council may still void.
 - Disputes post a bond within the window. If the caller was right, the refund comes from the contributor's unvested earnings and the bond is returned. If not, the contributor gets the bond.
-- A skill that uses a state-changing route needs a bond. A challenge the author loses forfeits that bond to the challenger.
+- A skill that uses a state-changing route needs a bond. Any number of wallets may challenge it, one challenge each, so no challenger holds the only slot. The arbiter rules on each challenge. The first one it upholds takes the author's bond.
 - Poster, council, arbiter, admin, challenge window and bond sizes change only through a 7-day timelock. The split, the 10% cap and the vesting rules are constants.
 
 ## Off-chain (the epoch job, build step 5)
@@ -42,7 +43,7 @@ forge script script/Deploy.s.sol --rpc-url arc_testnet --broadcast   # needs PRI
 - USDC deposits converted to UNB through the in-protocol pool, keeping the swap fee. This waits on the launchpad and pool choice.
 - Pro-rating when a voucher is cut by cap or credits. The job must scale that agent's tally items to the redeemed amount.
 - A liveness fallback for when the poster never posts roots for redeemed vouchers. Right now those funds stay in the contract.
-- Escrow solvency is checked globally (`escrowPaidTotal <= escrowAccrued`), not per root.
+- Escrow solvency is checked globally (`escrowPaidTotal <= escrowSettledAccrued`), not per root. An epoch that redeemed vouchers but whose roots are never posted holds every later escrow claim until it is.
 - Phase 2: verifier stake, random panels, and the 20% finder share on clawbacks.
 - Testing against Arc's Foundry fork and Arc's EVM differences. The build targets `cancun`.
 

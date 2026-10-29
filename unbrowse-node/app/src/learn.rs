@@ -524,16 +524,47 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str) -> Result<Route
             }
         }
     }
+    // A header value seen once with no source (a bearer token the page held) is the session's: the jar keeps it,
+    // beside the cookies, and the route on disk only names it.
+    let held = unbrowse_learn::graph::session_headers(&mut graph);
+    let jar = unbrowse_learn::client::jar_name(&graph);
     let id = {
         let h = Keccak256::digest(format!("{} {}", target.method, target.url).as_bytes());
         hex::encode(&h[..8])
     };
     let what = if what.trim().is_empty() { format!("{} {}", target.method, target.url.path()) } else { what.trim().to_string() };
-    Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())
+    let route = Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())?;
+    // No session is kept for a host the owner excluded; the route itself is refused when it is kept.
+    if let Some(name) = jar.filter(|_| !held.is_empty() && store::excluded_host(&route, &store::load_settings().excluded).is_none()) {
+        let path = store::home().join("jars").join(format!("{name}.json"));
+        let mut jar: std::collections::BTreeMap<String, String> = store::read_json(&path);
+        jar.extend(held);
+        store::write_json(&path, &jar)?;
+    }
+    Ok(route)
 }
 
 fn save_learned(route: Route, who: &str) -> Result<Route, String> {
-    store::save_route(&route)?;
+    if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
+        return Err(format!("{host} is excluded from mapping in Settings: a route that reaches it isn't kept"));
+    }
+    let (route, kept) = store::keep_learned(route)?;
+    // The same call already held as a listed route or the owner's own stands as it is: say so, not that it was learned.
+    if !kept {
+        store::log_activity(&Activity {
+            at: store::now(),
+            who: who.to_string(),
+            site: route.site.clone(),
+            what: format!("Already knows {}", route.what),
+            kind: "learn".into(),
+            result: "skipped".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(if route.listing.is_some() { "it is listed, so it stays as listed" } else { "it is the owner's own, so it stays theirs" }.into()),
+        });
+        return Ok(route);
+    }
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -802,7 +833,9 @@ fn model_pick(trace: &Trace, view: &WalkView, goal: &str) -> Option<usize> {
         .collect();
     let a = judge.ask(Judgment::GoalRequest { goal, candidates: &rows })?;
     let picked = a.picked?;
-    a.trusted(judge.probability_bar, judge.confidence_bar).then_some(picked)
+    // Only a candidate the model was shown can be its pick: any other index names no call of this walk's.
+    let offered = view.candidates.iter().any(|c| c.index == picked && c.index < trace.exchanges.len());
+    (offered && a.trusted(judge.probability_bar, judge.confidence_bar)).then_some(picked)
 }
 
 /// What an agent asks for: walk `url`, find the call that answers `goal`, keep it as a route. No one picks by hand.
@@ -895,6 +928,8 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
     let _one = loop {
         match RUNNING.try_lock() {
             Ok(one) => break one,
+            // A learn that failed partway holds nothing the next one needs: the lock only keeps them one at a time.
+            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
             Err(_) if patient && since.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(100)),
             Err(_) => {
                 eprintln!("   [learn] {site}: another learn is running; this one is skipped");
@@ -1098,6 +1133,10 @@ fn known(route: &Route) -> Option<Route> {
 /// The host's jar takes the cookies the node's browser would send it now: the session a route browsed again runs
 /// with from then on.
 fn refresh_jar(host: &str, site: &str) {
+    let excluded = store::load_settings().excluded;
+    if excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)) {
+        return;
+    }
     let jar_path = store::home().join("jars").join(format!("{host}.json"));
     let tokens = store::load_routes()
         .into_iter()
@@ -1479,12 +1518,14 @@ fn learn_from_session(
             }
         }
     };
-    let c = candidate(index, &trace.exchanges[index]);
+    let Some(picked) = trace.exchanges.get(index) else { return Ok(Outcome::Nothing("the pick names no call the browsing made".into())) };
+    let c = candidate(index, picked);
     eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
     // The route is this flow, up to the target. What came before it (logging in, looking around) is the owner's
     // session: its values come from the jar, never from replaying it. Its inputs are what was typed in the flow, or
     // for a page that was only read, the page's own inputs; never every address visited.
     let flow: Vec<usize> = (0..=index).filter(|&i| in_flow(i)).collect();
+    let Some(last) = flow.len().checked_sub(1) else { return Ok(Outcome::Nothing("the pick is outside this flow".into())) };
     let inputs = if by == "what was typed" {
         session
             .actions
@@ -1530,7 +1571,7 @@ fn learn_from_session(
         inputs,
     };
     let secrets = unnamed(upto.inputs.iter().filter(|i| i.secret).map(|i| i.value.clone()));
-    let mut route = route_of(&upto, flow.len() - 1, goal.unwrap_or_default(), &page)?;
+    let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page)?;
     if goal.is_none_or(|g| g.trim().is_empty()) {
         route.what = name_of(target, route.write);
     }

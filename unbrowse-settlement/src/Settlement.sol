@@ -96,11 +96,6 @@ contract Settlement is EIP712, ReentrancyGuard {
         bool delisted;
     }
 
-    struct SkillChallenge {
-        address challenger;
-        uint256 bond;
-    }
-
     struct ClawbackLeaf {
         address account;
         uint64 sourceEpoch;
@@ -136,6 +131,8 @@ contract Settlement is EIP712, ReentrancyGuard {
     bytes32 public constant VOUCHER_TYPEHASH = keccak256(
         "Voucher(address agent,address wallet,uint64 epoch,uint256 cumulative,bytes32 tallyRoot)"
     );
+    /// @notice What an agent key signs to consent to paying from one wallet's credits.
+    bytes32 public constant AGENT_BINDING_TYPEHASH = keccak256("AgentBinding(address agent,address wallet)");
 
     uint256 public constant VEST_NOW_BPS = 2_500; // a quarter at once
     uint256 public constant VEST_DURATION = 90 days; // the rest linearly
@@ -178,10 +175,19 @@ contract Settlement is EIP712, ReentrancyGuard {
     mapping(bytes32 => uint64) public escrowEpoch; // domainHash → latest epoch claimed against
     uint256 public escrowAccrued;
     uint256 public escrowPaidTotal;
+    /// @notice Every epoch below this one is settled for escrow: it opened for claims, or it can
+    ///         never accrue (nothing redeemed, its redemption window closed, never posted). A
+    ///         cumulative domain leaf is only paid once every epoch it can fold in is settled.
+    uint64 public escrowSettledBefore;
+    /// @notice What the settled epochs accrued to domains: the most escrow can ever have paid.
+    uint256 public escrowSettledAccrued;
 
     mapping(bytes32 => bool) public stateChangingRoute;
     mapping(bytes32 => Skill) public skills;
-    mapping(bytes32 => SkillChallenge) public skillChallenges;
+    /// @notice skillId => challenger => its bond. Any wallet may challenge while the author's bond
+    ///         is at stake, so no challenger holds the only slot; the arbiter rules on each.
+    mapping(bytes32 => mapping(address => uint256)) public skillChallenges;
+    mapping(bytes32 => uint256) public openSkillChallenges;
 
     Dispute[] public disputes;
 
@@ -215,7 +221,7 @@ contract Settlement is EIP712, ReentrancyGuard {
     event SkillPublished(bytes32 indexed skillId, address indexed author, bytes32 contentHash, uint256 bond);
     event SkillRetired(bytes32 indexed skillId, uint64 bondUnlock);
     event SkillChallenged(bytes32 indexed skillId, address indexed challenger, uint256 bond);
-    event SkillChallengeResolved(bytes32 indexed skillId, bool authorAtFault);
+    event SkillChallengeResolved(bytes32 indexed skillId, address indexed challenger, bool authorAtFault);
     event ChangeProposed(Param indexed param, uint256 value, uint64 eta);
     event ChangeCancelled(Param indexed param);
     event ChangeExecuted(Param indexed param, uint256 value);
@@ -264,6 +270,7 @@ contract Settlement is EIP712, ReentrancyGuard {
     error NotAuthor();
     error NoPendingChange();
     error TimelockNotElapsed();
+    error EarlierEpochUnsettled();
 
     // ─────────────────────────────────────────────────────────────── modifiers
 
@@ -355,12 +362,16 @@ contract Settlement is EIP712, ReentrancyGuard {
     /// @notice Authorise an agent key, or raise its cap or extend its expiry.
     /// @dev While an agent is active its cap only rises and its expiry cannot fall inside the
     ///      current epoch, so a payer cannot dodge vouchers already signed. An expired agent can
-    ///      be re-authorised once its last epoch's redemption window has closed.
-    function authorizeAgent(address agent, uint256 cap, uint64 expiry) external {
+    ///      be re-authorised once its last epoch's redemption window has closed. A key binds to a
+    ///      wallet for good, so the first binding needs the key's own consent: `agentSig` is its
+    ///      signature over `agentBindingDigest(agent, msg.sender)`. Later calls ignore it.
+    function authorizeAgent(address agent, uint256 cap, uint64 expiry, bytes calldata agentSig) external {
         if (agent == address(0)) revert ZeroAddress();
         Agent storage a = agents[agent];
         uint64 nowTs = uint64(block.timestamp);
         if (a.wallet == address(0)) {
+            (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(agentBindingDigest(agent, msg.sender), agentSig);
+            if (err != ECDSA.RecoverError.NoError || signer != agent) revert BadSignature();
             a.wallet = msg.sender;
             a.activeFrom = nowTs;
         } else {
@@ -439,7 +450,8 @@ contract Settlement is EIP712, ReentrancyGuard {
     function voidEpoch(uint64 epoch) external only(council) {
         Epoch storage e = epochs[epoch];
         if (e.postedAt == 0 || e.voided) revert NotPosted();
-        if (claimsOpen(epoch)) revert ClaimsAlreadyOpen();
+        // Once settled, an epoch's accrual may already be paid through a later cumulative leaf.
+        if (claimsOpen(epoch) || epoch < escrowSettledBefore) revert ClaimsAlreadyOpen();
         e.voided = true;
         e.approved = false;
         escrowAccrued -= e.domainTotal;
@@ -483,7 +495,9 @@ contract Settlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice Pay a verified owner what its domain has accrued and not yet been paid.
-    /// @dev Domain leaves are cumulative, so any later epoch's root carries the full balance.
+    /// @dev Domain leaves are cumulative, so any later epoch's root carries the full balance. That
+    ///      is why every earlier epoch must be settled first, and why the bound is what settled
+    ///      epochs accrued: a leaf can't pay out accrual the council may still void.
     function claimEscrow(uint64 epoch, bytes32 domainHash, address owner, uint256 cumulative, bytes32[] calldata proof)
         external
         nonReentrant
@@ -491,6 +505,7 @@ contract Settlement is EIP712, ReentrancyGuard {
         if (!claimsOpen(epoch)) revert ClaimsNotOpen();
         if (owner == address(0)) revert ZeroAddress();
         if (epoch < escrowEpoch[domainHash]) revert StaleEscrowRoot();
+        if (_settleEscrow(epoch) <= epoch) revert EarlierEpochUnsettled();
         bytes32 leaf = domainLeaf(domainHash, owner, cumulative);
         if (!MerkleProof.verifyCalldata(proof, epochs[epoch].domainRoot, leaf)) revert InvalidProof();
         uint256 paid = escrowPaid[domainHash];
@@ -499,9 +514,35 @@ contract Settlement is EIP712, ReentrancyGuard {
         escrowPaid[domainHash] = cumulative;
         escrowEpoch[domainHash] = epoch;
         escrowPaidTotal += amount;
-        if (escrowPaidTotal > escrowAccrued) revert ExceedsEpochTotal();
+        if (escrowPaidTotal > escrowSettledAccrued) revert ExceedsEpochTotal();
         unb.safeTransfer(owner, amount);
         emit EscrowClaimed(epoch, domainHash, owner, amount);
+    }
+
+    /// @notice Moves the escrow watermark past every settled epoch up to `through`. claimEscrow
+    ///         does this itself; this lets anyone catch up in steps after a long quiet stretch.
+    function settleEscrow(uint64 through) external returns (uint64) {
+        return _settleEscrow(through);
+    }
+
+    function _settleEscrow(uint64 through) internal returns (uint64 k) {
+        k = escrowSettledBefore;
+        uint256 accrued = escrowSettledAccrued;
+        uint64 start = k;
+        while (k <= through && _escrowSettled(k)) {
+            accrued += epochs[k].domainTotal;
+            ++k;
+        }
+        if (k != start) {
+            escrowSettledBefore = k;
+            escrowSettledAccrued = accrued;
+        }
+    }
+
+    function _escrowSettled(uint64 epoch) internal view returns (bool) {
+        Epoch storage e = epochs[epoch];
+        if (e.postedAt == 0) return e.redeemed == 0 && currentEpoch() > epoch + 1;
+        return claimsOpen(epoch);
     }
 
     /// @notice Apply a clawback posted in `epoch`'s root: take up to `leaf.amount` from the
@@ -604,41 +645,53 @@ contract Settlement is EIP712, ReentrancyGuard {
         Skill storage s = skills[skillId];
         if (s.author != msg.sender) revert NotAuthor();
         if (s.bondUnlock == 0 || block.timestamp < s.bondUnlock) revert BondLocked();
-        if (skillChallenges[skillId].challenger != address(0)) revert ChallengeOpen();
+        if (openSkillChallenges[skillId] != 0) revert ChallengeOpen();
         uint256 bond = s.bond;
         if (bond == 0) revert NothingToClaim();
         s.bond = 0;
         unb.safeTransfer(msg.sender, bond);
     }
 
+    /// @notice Any number of wallets may challenge a skill whose bond is at stake, one challenge
+    ///         each: an open challenge never shuts others out, so an author can't fill the only
+    ///         slot from a wallet of its own and take its forfeited bond back.
     function challengeSkill(bytes32 skillId, uint256 bond) external nonReentrant {
         Skill storage s = skills[skillId];
         if (s.author == address(0)) revert UnknownSkill();
         if (s.delisted && (s.bond == 0 || block.timestamp >= s.bondUnlock)) revert SkillDelisted();
-        if (skillChallenges[skillId].challenger != address(0)) revert ChallengeOpen();
+        if (skillChallenges[skillId][msg.sender] != 0) revert ChallengeOpen();
         if (bond < challengeBond || bond == 0) revert BondTooSmall();
         uint256 received = _pull(msg.sender, bond);
-        skillChallenges[skillId] = SkillChallenge(msg.sender, received);
+        if (received == 0) revert BondTooSmall();
+        skillChallenges[skillId][msg.sender] = received;
+        openSkillChallenges[skillId] += 1;
         emit SkillChallenged(skillId, msg.sender, received);
     }
 
-    /// @notice At fault: the skill is delisted and the challenger takes the author's bond.
-    ///         Otherwise the author takes the challenger's bond. Clawback of the author's
-    ///         unvested skill earnings is posted through the clawback root.
-    function resolveSkillChallenge(bytes32 skillId, bool authorAtFault) external only(arbiter) nonReentrant {
-        SkillChallenge memory c = skillChallenges[skillId];
-        if (c.challenger == address(0)) revert NoChallenge();
-        delete skillChallenges[skillId];
+    /// @notice Rules on one challenger's challenge. At fault: the skill is delisted and this
+    ///         challenger takes back its bond plus the author's, if not already forfeited to an
+    ///         earlier ruling. Otherwise the author takes this challenger's bond. The arbiter
+    ///         chooses which challenge to uphold. Clawback of the author's unvested skill earnings
+    ///         is posted through the clawback root.
+    function resolveSkillChallenge(bytes32 skillId, address challenger, bool authorAtFault)
+        external
+        only(arbiter)
+        nonReentrant
+    {
+        uint256 bond = skillChallenges[skillId][challenger];
+        if (bond == 0) revert NoChallenge();
+        delete skillChallenges[skillId][challenger];
+        openSkillChallenges[skillId] -= 1;
         Skill storage s = skills[skillId];
         if (authorAtFault) {
             uint256 forfeited = s.bond;
             s.bond = 0;
             s.delisted = true;
-            unb.safeTransfer(c.challenger, c.bond + forfeited);
+            unb.safeTransfer(challenger, bond + forfeited);
         } else {
-            unb.safeTransfer(s.author, c.bond);
+            unb.safeTransfer(s.author, bond);
         }
-        emit SkillChallengeResolved(skillId, authorAtFault);
+        emit SkillChallengeResolved(skillId, challenger, authorAtFault);
     }
 
     // ─────────────────────────────────────────────────────────────── timelocked config
@@ -699,6 +752,11 @@ contract Settlement is EIP712, ReentrancyGuard {
         return _hashTypedDataV4(
             keccak256(abi.encode(VOUCHER_TYPEHASH, v.agent, v.wallet, v.epoch, v.cumulative, v.tallyRoot))
         );
+    }
+
+    /// @notice The EIP-712 digest an agent key signs to bind itself to `wallet`.
+    function agentBindingDigest(address agent, address wallet) public view returns (bytes32) {
+        return _hashTypedDataV4(keccak256(abi.encode(AGENT_BINDING_TYPEHASH, agent, wallet)));
     }
 
     // ─────────────────────────────────────────────────────────────── views
