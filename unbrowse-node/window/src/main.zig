@@ -5,14 +5,19 @@
 //!
 //! `--web` shows the node's web window (app/ui) in a webview instead of the
 //! native screens; `--web=<url>` loads it from there (its dev server, for
-//! reloads as you edit).
+//! reloads as you edit). Without its build the native screens show instead.
+//! nanoui's webview is the Mac's: on Linux and Windows the window is native.
 const std = @import("std");
+const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 const api = @import("api.zig");
 const fmt = @import("fmt.zig");
 const App = @import("app.zig").App;
 const shell = @import("shell.zig");
-const web = @import("web.zig");
+const mac = builtin.os.tag == .macos;
+const web = if (mac) @import("web.zig") else struct {
+    pub const Owner = void;
+};
 const build_options = @import("build_options");
 
 /// The window only ever speaks plain HTTP to 127.0.0.1.
@@ -34,7 +39,27 @@ const Tm = extern struct {
 extern "c" fn time(t: ?*c_long) c_long;
 extern "c" fn localtime_r(t: *const c_long, out: *Tm) ?*Tm;
 
+const TimeZone = extern struct {
+    bias: c_long,
+    standard_name: [32]u16,
+    standard_date: [8]u16,
+    standard_bias: c_long,
+    daylight_name: [32]u16,
+    daylight_date: [8]u16,
+    daylight_bias: c_long,
+};
+extern "kernel32" fn GetTimeZoneInformation(tz: *TimeZone) callconv(.winapi) u32;
+
+/// Seconds east of UTC, for the local times the screens show.
 fn localOffset() i64 {
+    if (builtin.os.tag == .windows) {
+        var tz: TimeZone = undefined;
+        // 2: daylight saving time is in effect. Windows' bias is minutes west.
+        const id = GetTimeZoneInformation(&tz);
+        if (id == 0xffffffff) return 0;
+        const bias: i64 = tz.bias + if (id == 2) tz.daylight_bias else tz.standard_bias;
+        return -bias * 60;
+    }
     var now = time(null);
     var tm: Tm = undefined;
     _ = localtime_r(&now, &tm) orelse return 0;
@@ -67,20 +92,21 @@ fn dockIcon() void {
     objc.release(image);
 }
 
-/// The web window: the page, its line to the node, and the node's events.
+/// The web window: the page, its line to the node, and the node's events. Its build is read before anything is
+/// bound, so a window without one goes on to the native screens.
 fn openWeb(init: std.process.Init, app: *nanoui.App, gpa: std.mem.Allocator, exe_dir: []const u8, url: ?[]const u8) !void {
-    owner = .{ .net = &net, .gpa = gpa };
-    try app.bind(&owner);
-    try app.registerEvent(web.Reply);
-    try app.registerEvent(web.NodeEvent);
     var page: nanoui.PageOptions = .{ .url = url orelse "/" };
     if (url == null) {
         const dir = uiDir(init.io, init.arena.allocator(), exe_dir);
         page.assets = web.assets(gpa, init.io, dir) catch |e| {
-            std.debug.print("the web window isn't built at {s} ({s}): cd app/ui && bun run build\n", .{ dir, @errorName(e) });
+            std.debug.print("the web window isn't built at {s} ({s}): the native screens instead (cd app/ui && bun run build)\n", .{ dir, @errorName(e) });
             return e;
         };
     }
+    owner = .{ .net = &net, .gpa = gpa };
+    try app.bind(&owner);
+    try app.registerEvent(web.Reply);
+    try app.registerEvent(web.NodeEvent);
     owner.window = try app.newWindow(.{
         .title = "Unbrowse",
         .width = 1180,
@@ -96,7 +122,7 @@ pub fn main(init: std.process.Init) !void {
     // Jobs may still be out when the window closes: no leak checks at exit.
     const gpa = std.heap.smp_allocator;
     fmt.setOffset(localOffset());
-    const home = init.environ_map.get("HOME") orelse "/tmp";
+    const home = init.environ_map.get("HOME") orelse init.environ_map.get("USERPROFILE") orelse ".";
     var exe_buf: [1024]u8 = undefined;
     const n = std.process.executableDirPath(init.io, &exe_buf) catch 0;
     try net.init(init.arena.allocator(), init.io, home, try init.arena.allocator().dupe(u8, exe_buf[0..n]));
@@ -108,13 +134,12 @@ pub fn main(init: std.process.Init) !void {
     dockIcon();
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    for (args) |arg| {
+    if (mac) for (args) |arg| {
         if (std.mem.eql(u8, arg, "--web") or std.mem.startsWith(u8, arg, "--web=")) {
             const url = if (arg.len > "--web=".len) arg["--web=".len..] else null;
-            try openWeb(init, app, gpa, net.exe_dir, url);
-            return app.run();
+            if (openWeb(init, app, gpa, net.exe_dir, url)) |_| return app.run() else |_| break;
         }
-    }
+    };
 
     state.init(gpa, init.io, &net);
     defer state.deinit();

@@ -9,11 +9,12 @@ The node keeps the routes, the logins and the browser; the client is how an agen
 
 ```bash
 pip install unbrowse
-unbrowse start        # runs the node (or run the Unbrowse app, which carries the same node)
+unbrowse app          # opens the window, which starts the node
+unbrowse start        # or runs the node without the window
 unbrowse skill        # puts the agent skill in ~/.claude/skills/unbrowse
 ```
 
-On an Apple silicon Mac the wheel carries the node, `unb` and the node's browser; `unbrowse do …`, `unbrowse browse …`
+On macOS, Linux and Windows the wheel for the machine carries the window, the node, `unb` and the node's browser (on a Mac as Unbrowse.app); `unbrowse do …`, `unbrowse browse …`
 and the rest are `unb`'s commands. Elsewhere it is the client alone.
 
 ## Connect

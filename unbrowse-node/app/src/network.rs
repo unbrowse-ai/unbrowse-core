@@ -28,10 +28,7 @@ pub fn network_dir() -> PathBuf {
     std::env::var_os("UNBROWSE_NETWORK_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".unbrowse-network")
+            store::user_home().join(".unbrowse-network")
         })
 }
 
@@ -257,8 +254,8 @@ fn spend(v: &Voucher, epoch: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies the voucher's signature, that it pays for `entry_id` at its fee, and the agent's authorization on chain,
-/// then marks it spent.
+/// Verifies the voucher's signature, that it pays for `entry_id` at its fee, the agent's authorization on chain and
+/// that the payer's deposit covers the fee, then marks it spent.
 pub async fn verify_voucher_on_chain(chain: &chain::Chain, v: &Voucher, entry_id: FixedBytes<32>, entry_fee: f64) -> Result<(), String> {
     let d = chain.deployed()?;
     verify_voucher(v, &chain::domain(&d))?;
@@ -271,6 +268,9 @@ pub async fn verify_voucher_on_chain(chain: &chain::Chain, v: &Voucher, entry_id
     }
 
     chain::check_agent(chain, v.payer, v.agent).await?;
+    if chain::spendable(chain, v.payer).await? < v.amount {
+        return Err("the payer's deposit doesn't cover the fee".into());
+    }
 
     let epoch = chain::current_epoch(chain).await.unwrap_or(0);
     if v.epoch != epoch && v.epoch + 1 != epoch {
@@ -278,6 +278,56 @@ pub async fn verify_voucher_on_chain(chain: &chain::Chain, v: &Voucher, entry_id
     }
 
     spend(v, epoch)
+}
+
+// ---- receipts for served calls ----
+
+/// Checks a line a payer's agent sent for a call this node served, and keeps it to claim: the running voucher's
+/// signature under Settlement's domain, the agent's authorization, the line's proof, that it passed, that it pays
+/// one of this node's live entries, and at least that entry's fee.
+pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), paid: &chain::PaidLine) -> Result<(), String> {
+    let d = chain.deployed()?;
+    let (v, l) = (paid.voucher(), paid.line());
+    let signer = recover_signer(&chain::voucher_digest(&d, &v), &format!("0x{}", hex::encode(&paid.signature)))?;
+    if signer != v.agent {
+        return Err("the voucher isn't signed by its agent".into());
+    }
+    chain::check_agent(chain, v.payer, v.agent).await?;
+    if !chain::proves(v.receiptsRoot, chain::line_leaf(&l), &paid.proof) {
+        return Err("the line isn't in the voucher".into());
+    }
+    if !l.passed {
+        return Err("only a passed line pays".into());
+    }
+    let me = chain::owner_address(keys)?;
+    match chain::entry_by_hash(chain, l.entryId).await? {
+        Some((contributor, e)) if contributor == me && e.live => {
+            if l.amount < chain::unb(e.fee) {
+                return Err(format!("the line pays {} UNB, under the fee of {}", chain::to_f(l.amount), e.fee));
+            }
+        }
+        _ => return Err("the line pays no live entry of this node".into()),
+    }
+    chain::owe(paid.clone())
+}
+
+/// Sends the node that served a call the line paying for it, under the agent's latest running voucher.
+pub async fn send_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), agent_index: u32, epoch: u64, line: u64, server: &str) -> Result<(), String> {
+    let endpoint = find_endpoint(server).ok_or_else(|| format!("can't reach the node at {server}"))?;
+    let run = chain::running_voucher(chain, keys, agent_index, epoch).await?.ok_or("no receipt lines to send")?;
+    let paid = chain::PaidLine::of(&run, line as usize).ok_or("no such receipt line")?;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{endpoint}/v1/remote/receipt"))
+        .json(&paid)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("sending the receipt: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("the serving node refused the receipt: {}", resp.text().await.unwrap_or_default()));
+    }
+    Ok(())
 }
 
 // ---- remote call (calling side) ----

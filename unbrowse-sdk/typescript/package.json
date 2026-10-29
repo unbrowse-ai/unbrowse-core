@@ -22,7 +22,9 @@
   "files": [
     "dist",
     "skill",
-    "README.md"
+    "README.md",
+    "manifest.json",
+    "manifest.sig"
   ],
   "engines": {
     "node": ">=20.3"

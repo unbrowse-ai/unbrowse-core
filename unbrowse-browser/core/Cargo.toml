@@ -30,7 +30,8 @@ thiserror = "1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_Security"] }
+# The CLI's version and features: windows_process.rs is the same file in both.
+windows-sys = { version = "0.52", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_System_IO", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_JobObjects", "Win32_System_StationsAndDesktops", "Win32_Graphics_Gdi"] }
 
 [build-dependencies]
 serde = { version = "1.0", features = ["derive"] }

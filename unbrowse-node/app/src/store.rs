@@ -18,7 +18,12 @@ pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("UNBROWSE_HOME") {
         return PathBuf::from(h);
     }
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".unbrowse")
+    user_home().join(".unbrowse")
+}
+
+/// The user's home folder: `HOME`, else Windows' `USERPROFILE`.
+pub fn user_home() -> PathBuf {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn now() -> u64 {
@@ -235,8 +240,13 @@ pub struct Activity {
 }
 
 pub fn log_activity(a: &Activity) {
-    let path = home().join("activity.jsonl");
-    let _ = fs::create_dir_all(home());
+    log_activity_in(&home(), a)
+}
+
+/// The same, into the activity log kept in `dir`.
+pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
+    let path = dir.join("activity.jsonl");
+    let _ = fs::create_dir_all(dir);
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         if let Ok(line) = serde_json::to_string(a) {
             let _ = writeln!(f, "{line}");
@@ -267,6 +277,20 @@ pub struct Settings {
     /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
     #[serde(default)]
     pub private_network: bool,
+    /// Whether the node fetches newer releases and restarts into them (`update.rs`).
+    #[serde(default = "on")]
+    pub auto_update: bool,
+    /// Whether the vault keeps website passkeys and signs in with them (`passkey.rs`): a site the node signs in to
+    /// may get one. On unless the owner turns it off; `UNBROWSE_PASSKEYS` overrides it either way.
+    #[serde(default = "on")]
+    pub passkeys: bool,
+    /// Sites the node never enrols a passkey on, nor signs in to with one (`passkey never <site>`).
+    #[serde(default)]
+    pub passkeys_never: Vec<String>,
+}
+
+fn on() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -282,6 +306,9 @@ impl Default for Settings {
             auto_buy: true,
             auto_buy_level: 10_000.0,
             private_network: false,
+            auto_update: true,
+            passkeys: true,
+            passkeys_never: Vec::new(),
         }
     }
 }

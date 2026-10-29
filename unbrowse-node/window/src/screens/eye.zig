@@ -31,10 +31,10 @@ pub fn view(a: *App, c: *ui.Context) void {
     const w = a.eye.walk;
     const st: look.Status = if (w == null) .idle else if (w.?.failed != null) .fail else if (w.?.saved != null) .ok else .running;
     const word = if (w) |k| (if (k.failed != null) "Failed" else if (k.saved != null) "Kept a route" else if (k.picked != null) "Keeping" else if (k.scored != null) "Weighing" else "Walking") else "Idle";
-    const p = look.panel(c, "Agent's eye", "");
+    const p = look.panelFill(c, "Agent's eye", "");
     defer p.end();
     look.status(c, st, word);
-    look.panelBody(c);
+    look.panelBodyFill(c);
     const b = look.pad(c);
     defer b.end();
     const walk = w orelse {

@@ -1,5 +1,5 @@
-# Every part of the repository, built and tested on Blacksmith runners. The node and its window are macOS apps (the
-# Keychain, WebKit), so they run on macOS; everything else runs on Linux.
+# Every part of the repository, built and tested on Blacksmith runners. The node and its window are tested on macOS,
+# and built on Linux and Windows too, where they are released as well; everything else runs on Linux.
 name: CI
 
 on:
@@ -125,6 +125,52 @@ jobs:
         run: cargo build --locked && ./target/debug/agent-browser install
       - run: cargo test --workspace --locked
 
+  # The node, the browser and the window build on Linux and Windows as they are released there, and the node finds
+  # the machine's browsers the way that system keeps them.
+  elsewhere:
+    name: Builds on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: Linux, runner: blacksmith-4vcpu-ubuntu-2204 }
+          - { os: Windows, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v6
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            unbrowse-node -> target
+            unbrowse-browser/cli -> target
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Build the node
+        working-directory: unbrowse-node
+        run: cargo build --workspace --all-targets --locked
+      - name: Find the browsers
+        working-directory: unbrowse-node
+        run: cargo test --locked -p unbrowse-node-app --bin unbrowse-node browsers
+      - name: Build the browser
+        working-directory: unbrowse-browser/cli
+        run: cargo build --locked
+      - name: Build the window
+        working-directory: unbrowse-node/window
+        run: zig build
+
   window:
     name: Window (nanoui)
     runs-on: blacksmith-6vcpu-macos-latest
@@ -138,6 +184,19 @@ jobs:
           version: 0.17.0
       - run: zig build test
       - run: zig build
+
+  telemetry:
+    name: Telemetry worker
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: unbrowse-telemetry
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: node --test test/*.test.mjs
 
   settlement:
     name: Settlement contracts
