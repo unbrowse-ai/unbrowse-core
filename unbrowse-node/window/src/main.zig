@@ -14,6 +14,7 @@ const api = @import("api.zig");
 const fmt = @import("fmt.zig");
 const App = @import("app.zig").App;
 const shell = @import("shell.zig");
+const door = @import("door.zig");
 const mac = builtin.os.tag == .macos;
 const web = if (mac) @import("web.zig") else struct {
     pub const Owner = void;
@@ -103,7 +104,8 @@ fn openWeb(init: std.process.Init, app: *nanoui.App, gpa: std.mem.Allocator, exe
             return e;
         };
     }
-    owner = .{ .net = &net, .gpa = gpa };
+    // The bridge answers this origin's page alone: a URL without a scheme is a path in the built window.
+    owner = .{ .net = &net, .gpa = gpa, .origin = door.origin(page.url) orelse "nanoui://localhost" };
     try app.bind(&owner);
     try app.registerEvent(web.Reply);
     try app.registerEvent(web.NodeEvent);

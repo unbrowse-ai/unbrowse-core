@@ -1,7 +1,22 @@
 //! Where the engine keeps its browser: the cache directory and the Chrome in it.
 
+use std::cmp::Ordering;
 use std::fs;
 use std::path::PathBuf;
+
+/// The dotted version a browser directory name ends in (`chrome-131.0.6778.85`,
+/// `mac_arm-131.0.6778.85`), as numbers.
+fn version_of(name: &str) -> Option<Vec<u64>> {
+    let tail = name.rsplit('-').next()?;
+    tail.split('.').map(|part| part.parse().ok()).collect()
+}
+
+/// Orders browser directory names by the version they end in, numerically, so
+/// `131.0.6778.264` comes after `131.0.6778.85`. A name with no version sorts
+/// below every versioned one, and by its text among its kind.
+pub fn version_order(a: &str, b: &str) -> Ordering {
+    version_of(a).cmp(&version_of(b)).then_with(|| a.cmp(b))
+}
 
 pub fn get_browsers_dir() -> PathBuf {
     dirs::home_dir()
@@ -26,8 +41,11 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
                 .is_some_and(|n| n.starts_with("chrome-"))
         })
         .collect();
-    versions.sort_by_key(|e| e.file_name());
-    versions.reverse();
+    // Newest version first, by number: the directory name's text would put
+    // `.85` above `.264`.
+    versions.sort_by(|a, b| {
+        version_order(&b.file_name().to_string_lossy(), &a.file_name().to_string_lossy())
+    });
     for entry in versions {
         let base = entry.path();
         let candidate = if cfg!(target_os = "macos") {
@@ -52,4 +70,26 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_order;
+    use std::cmp::Ordering;
+
+    fn newest(mut names: Vec<&str>) -> &str {
+        names.sort_by(|a, b| version_order(b, a));
+        names[0]
+    }
+
+    #[test]
+    fn the_newest_browser_is_the_highest_version_not_the_last_name() {
+        assert_eq!(newest(vec!["chrome-131.0.6778.85", "chrome-131.0.6778.264"]), "chrome-131.0.6778.264");
+        assert_eq!(newest(vec!["chrome-131.0.6778.264", "chrome-131.0.6778.85"]), "chrome-131.0.6778.264");
+        assert_eq!(newest(vec!["chrome-131.0.6778.264", "chrome-132.0.6834.83"]), "chrome-132.0.6834.83");
+        assert_eq!(newest(vec!["chrome-99.0.1.1", "chrome-100.0.1.1"]), "chrome-100.0.1.1");
+        assert_eq!(newest(vec!["mac_arm-131.0.6778.85", "mac_arm-131.0.6778.264"]), "mac_arm-131.0.6778.264");
+        assert_eq!(newest(vec!["chrome-latest", "chrome-1.0.0.0"]), "chrome-1.0.0.0");
+        assert_eq!(version_order("chrome-a", "chrome-b"), Ordering::Less);
+    }
 }
