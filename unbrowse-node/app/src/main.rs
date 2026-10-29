@@ -548,6 +548,7 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
         }
     })?
     .ok_or("the entry is delisted; the route was deleted meanwhile")?;
+    peers::listings_changed().await;
     let _ = node.events.emit("activity", ());
     Ok(route)
 }

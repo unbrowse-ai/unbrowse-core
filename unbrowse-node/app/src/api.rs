@@ -12,6 +12,7 @@
 //!          GET  /v1/routes?q=hn+search
 //!          POST /v1/routes/{id}/call     {"inputs": {"q": "tauri"}, "pays_usd": 12.5?}
 //!          GET  /v1/whoami, GET /v1/logins
+//!          GET  /v1/node/proof?challenge=…  the node proving it is itself, before a client sends it a token
 //!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_search,
 //!          unbrowse_call
 
@@ -662,9 +663,15 @@ async fn do_remote_call(node: &Arc<Node>, a: &Agent, entry_id: &str, inputs: Has
     let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
     chain::covers(epoch, ev.fee, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
 
-    let result = network::call_remote(&node.chain, node.keys.as_ref(), a.index, entry_id, &contributor_hex, inputs)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let result = match network::call_remote(&node.chain, node.keys.as_ref(), a.index, entry_id, &contributor_hex, inputs).await {
+        Ok(r) => r,
+        Err(network::RemoteFailure::Refused(e)) => return Err((StatusCode::BAD_GATEWAY, e)),
+        // The serving node may have run the call and its write may have landed: the agent hears that, not a bare
+        // error it might answer by sending the write again. Nothing came back to pay for.
+        Err(network::RemoteFailure::Unknown(e)) => {
+            return Ok(json!({ "ok": false, "data": null, "error": e, "paid_unb": null, "remote": true, "possible_commit": true, "retry": "check_first" }))
+        }
+    };
 
     let ok = remote_passed(&result);
 
@@ -719,6 +726,10 @@ async fn serve_remote_call(State(node): State<Arc<Node>>, Path(entry_id_hex): Pa
 }
 
 async fn serve_remote(node: &Arc<Node>, entry_id_hex: String, body: RemoteCallBody) -> Result<Value, Fail> {
+    // The owner's pause stops every caller's calls, other nodes' agents' as much as this node's own.
+    if store::load_settings().paused {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+    }
     let entry_id = if entry_id_hex.starts_with("0x") { entry_id_hex.clone() } else { format!("0x{entry_id_hex}") };
     // Find the local route whose listing matches this entry.
     let route = match store::load_routes().into_iter().find(|r| r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.to_lowercase() == entry_id.to_lowercase())) {
@@ -740,12 +751,15 @@ async fn serve_remote(node: &Arc<Node>, entry_id_hex: String, body: RemoteCallBo
     let inputs = vault::Filled::plain(body.inputs);
     let who = format!("remote:{:#x}", body.voucher.payer);
     let run = route.clone();
-    let r = tokio::task::spawn_blocking(move || run::call_watched(run, &inputs, &who, None))
+    let r = tokio::task::spawn_blocking(move || run::call_served(run, &inputs, &who))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)))?;
 
     // The caller pays: a passed call comes back as a line under its agent's running voucher (`serve_remote_receipt`).
+    if r.ok {
+        network::served(&body.voucher, chain::current_epoch(&node.chain).await.unwrap_or(0));
+    }
     store::log_activity(&store::Activity {
         at: store::now(),
         who: format!("remote:{:#x}", body.voucher.payer),
@@ -778,6 +792,39 @@ async fn observed(tool: &'static str, call: impl std::future::Future<Output = Re
     let r = call.await;
     telemetry::tool_call(tool, started.elapsed(), &r);
     r
+}
+
+#[derive(Deserialize)]
+struct ProofQuery {
+    challenge: String,
+}
+
+/// `GET /v1/node/proof?challenge=<32 bytes, hex>`: this node, proving it is the node a client means before the client
+/// sends it anything: the owner's key signs the challenge with the port (`network::proven`, for other nodes), and
+/// each live agent's token answers it (`unbrowse_core::node_proof`, for the node's own agents). Neither tells the
+/// asker anything it can use.
+async fn node_proof(State(node): State<Arc<Node>>, Query(q): Query<ProofQuery>) -> Reply {
+    use alloy::signers::SignerSync;
+    let challenge: alloy::primitives::FixedBytes<32> = match q.challenge.parse() {
+        Ok(c) => c,
+        Err(_) => return refuse(StatusCode::BAD_REQUEST, "the challenge is 32 bytes, in hex"),
+    };
+    if !node.unlocked() {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY);
+    }
+    let port = node.info.api_port;
+    let (Ok(owner), Ok(root)) = (chain::owner_signer(node.keys.as_ref()), unbrowse_core::RootKey::load(node.keys.as_ref())) else {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, crate::WAITING_FOR_KEY);
+    };
+    let Ok(sig) = owner.sign_hash_sync(&network::endpoint_digest(port, &challenge)) else {
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "couldn't sign");
+    };
+    let agents: Vec<String> = agents::list()
+        .into_iter()
+        .filter(|a| !a.revoked && a.expires > store::now())
+        .map(|a| hex::encode(unbrowse_core::node_proof(&agents::token_of(&root, &a), port, challenge.as_slice())))
+        .collect();
+    (StatusCode::OK, Json(json!({ "address": format!("{:#x}", owner.address()), "signature": format!("0x{}", hex::encode(sig.as_bytes())), "agents": agents })))
 }
 
 // ---- HTTP ----
@@ -1103,11 +1150,13 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/routes/{id}/call", post(call))
         .route("/v1/remote/call/{id}", post(serve_remote_call))
         .route("/v1/remote/receipt", post(serve_remote_receipt))
+        .route("/v1/node/proof", get(node_proof))
         .route("/v1/logins", get(logins))
         .route("/mcp", post(mcp))
         .layer(axum::middleware::from_fn(counted))
         .with_state(node)
-        .merge(owner);
+        .merge(owner)
+        .layer(axum::middleware::from_fn_with_state(port, own_host_only));
     // A node an update just started may find the port still held by the one it replaced, for a moment.
     let mut tries = if update::handed_over() { 30 } else { 1 };
     let listener = loop {
@@ -1119,6 +1168,25 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         }
     };
     axum::serve(listener, app).await.map_err(|e| e.to_string())
+}
+
+/// Whether a request's host is this listener's own: its loopback address, by number or by name, at its own port. A
+/// browser sends the name it looked up, so a page whose name was made to resolve here (DNS rebinding) names another
+/// host, and is same-origin with nothing on this listener.
+fn own_host(host: Option<&str>, port: u16) -> bool {
+    let Some(host) = host else { return false };
+    let host = host.trim().to_ascii_lowercase();
+    ["127.0.0.1", "localhost"].iter().any(|name| host == format!("{name}:{port}"))
+}
+
+/// Refuses, before any route sees it, a request that names a host other than this listener's own.
+async fn own_host_only(State(port): State<u16>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let host = req.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).map(String::from).or_else(|| req.uri().authority().map(|a| a.to_string()));
+    if !own_host(host.as_deref(), port) {
+        return refuse(StatusCode::MISDIRECTED_REQUEST, "this node answers to 127.0.0.1 and localhost only").into_response();
+    }
+    next.run(req).await
 }
 
 /// Counts agents' calls and the owner's commands while they run, so an update's restart waits for them. The event
@@ -1379,6 +1447,19 @@ mod tests {
         assert_eq!(ids("https://hn.algolia.com/?q=tauri"), ["algolia"]);
         assert_eq!(ids("https://uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query"), ["algolia"]);
         assert!(ids("https://other.example/?q=tauri").is_empty());
+    }
+
+    #[test]
+    fn a_request_naming_another_host_is_never_answered() {
+        assert!(own_host(Some("127.0.0.1:7788"), 7788));
+        assert!(own_host(Some("localhost:7788"), 7788));
+        assert!(own_host(Some("LocalHost:7788"), 7788));
+        // A page rebound onto the port names its own host; a missing host, or another port, isn't this listener.
+        assert!(!own_host(Some("rebound.example:7788"), 7788));
+        assert!(!own_host(Some("127.0.0.1.rebound.example:7788"), 7788));
+        assert!(!own_host(Some("127.0.0.1:7789"), 7788));
+        assert!(!own_host(Some("127.0.0.1"), 7788));
+        assert!(!own_host(None, 7788));
     }
 
     #[test]

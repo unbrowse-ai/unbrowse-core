@@ -34,6 +34,23 @@ const HELLO_PROTOCOL: &str = "/unbrowse/hello/1";
 const LISTINGS_PROTOCOL: &str = "/unbrowse/listings/1";
 /// Providers whose listings one lookup fetches, at most.
 const MAX_SOURCES: usize = 8;
+/// Providers one lookup takes from the table and may try to meet, at most: the peers answering a lookup choose who
+/// they name, so how much meeting a lookup does is set here, not by them.
+const MAX_PROVIDERS: usize = 4 * MAX_SOURCES;
+/// Providers met at once.
+const ADMITTING: usize = 4;
+/// Listings taken from one provider's answer, and from one lookup's answers together, at most.
+const MAX_LISTINGS_PER_SOURCE: usize = 32;
+const MAX_LISTINGS: usize = 64;
+/// The most bytes a listings answer, and a listings or hello request, may hold.
+const MAX_ANSWER_BYTES: u64 = 256 * 1024;
+const MAX_ASK_BYTES: u64 = 4 * 1024;
+/// Listings requests answered at once, from every peer together; one past this is dropped unanswered.
+const MAX_ANSWERING: usize = 16;
+/// Provider records held for a peer not yet judged, and peers held for, at most. Past either, a record is dropped:
+/// the peer announces again once it counts.
+const MAX_HELD_PER_PEER: usize = 64;
+const MAX_HELD_PEERS: usize = 256;
 
 /// One route as the network carries it between nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -199,8 +216,16 @@ impl Net {
             .with_behaviour(|k| Behaviour {
                 kad: kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg),
                 identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public()).with_agent_version(agent.clone())),
-                hello: request_response::json::Behaviour::new([(StreamProtocol::new(HELLO_PROTOCOL), ProtocolSupport::Full)], request_response::Config::default()),
-                listings: request_response::json::Behaviour::new([(StreamProtocol::new(LISTINGS_PROTOCOL), ProtocolSupport::Full)], request_response::Config::default()),
+                hello: request_response::json::Behaviour::with_codec(
+                    request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
+                    [(StreamProtocol::new(HELLO_PROTOCOL), ProtocolSupport::Full)],
+                    request_response::Config::default(),
+                ),
+                listings: request_response::json::Behaviour::with_codec(
+                    request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ANSWER_BYTES),
+                    [(StreamProtocol::new(LISTINGS_PROTOCOL), ProtocolSupport::Full)],
+                    request_response::Config::default().with_max_concurrent_streams(MAX_ANSWERING),
+                ),
             })
             .map_err(|e| e.to_string())?
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
@@ -241,26 +266,29 @@ impl Net {
     /// each asked for the site's listings.
     pub async fn find(&self, site: &str) -> Result<Found, String> {
         let providers = self.ask(|r| Cmd::Providers(site::site_key(site), r)).await?;
-        let standings = futures::future::join_all(providers.into_iter().filter(|p| *p != self.peer_id).map(|p| async move { (p, self.admit(p).await) })).await;
+        // A few met at a time, and no more once enough identities count.
+        let mut standings = futures::stream::iter(providers.into_iter().filter(|p| *p != self.peer_id).take(MAX_PROVIDERS))
+            .map(|p| async move { (p, self.admit(p).await) })
+            .buffer_unordered(ADMITTING);
         let mut by_identity: Vec<(String, PeerId)> = Vec::new();
-        for (p, s) in standings {
+        while let Some((p, s)) = standings.next().await {
             if let Standing::Counts(id) = s {
                 if !by_identity.iter().any(|(i, _)| *i == id) {
                     by_identity.push((id, p));
                 }
             }
+            if by_identity.len() >= MAX_SOURCES {
+                break;
+            }
         }
+        drop(standings);
         let fetched = futures::future::join_all(by_identity.into_iter().take(MAX_SOURCES).map(|(id, p)| async move { (id, self.fetch(p, site).await) })).await;
         let mut found = Found::default();
+        let mut seen = HashSet::new();
         for (id, answer) in fetched {
             let Ok(listings) = answer else { continue };
             found.sources.push(id);
-            // A provider answers for the site it was asked about; anything else it sends is dropped.
-            for l in listings.into_iter().filter(|l| l.site == site) {
-                if !found.listings.iter().any(|m| m.entry_id == l.entry_id) {
-                    found.listings.push(l);
-                }
-            }
+            found.listings.extend(kept(listings, site, &mut seen, MAX_LISTINGS - found.listings.len()));
         }
         found.checked = found.sources.len() >= self.sources;
         Ok(found)
@@ -308,6 +336,30 @@ impl Net {
 
     pub async fn save(&self) {
         let _ = self.tx.send(Cmd::Save).await;
+    }
+}
+
+/// The listings one provider's answer adds to a lookup: only for the site asked about (anything else it sends is
+/// dropped), each naming an entry id the chain could hold, none already taken, at most `MAX_LISTINGS_PER_SOURCE` and
+/// at most `room`.
+fn kept(listings: Vec<Listing>, site: &str, seen: &mut HashSet<String>, room: usize) -> Vec<Listing> {
+    let entry_id = |id: &str| id.strip_prefix("0x").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    listings
+        .into_iter()
+        .filter(|l| l.site == site && entry_id(&l.entry_id))
+        .filter(|l| seen.insert(l.entry_id.to_ascii_lowercase()))
+        .take(MAX_LISTINGS_PER_SOURCE.min(room))
+        .collect()
+}
+
+/// Holds a provider record from a peer not yet judged, within the bounds; a record past them is dropped.
+fn hold(held: &mut HashMap<PeerId, Vec<ProviderRecord>>, peer: PeerId, rec: ProviderRecord) {
+    if !held.contains_key(&peer) && held.len() >= MAX_HELD_PEERS {
+        return;
+    }
+    let recs = held.entry(peer).or_default();
+    if recs.len() < MAX_HELD_PER_PEER {
+        recs.push(rec);
     }
 }
 
@@ -385,6 +437,8 @@ struct State {
     finding: HashMap<QueryId, (HashSet<PeerId>, oneshot::Sender<HashSet<PeerId>>)>,
     locating: HashMap<QueryId, (PeerId, oneshot::Sender<Vec<Multiaddr>>)>,
     fetching: HashMap<OutboundRequestId, oneshot::Sender<Result<Vec<Listing>, String>>>,
+    /// Listings requests being answered now.
+    answering: usize,
 }
 
 impl State {
@@ -408,6 +462,7 @@ impl State {
             finding: HashMap::new(),
             locating: HashMap::new(),
             fetching: HashMap::new(),
+            answering: 0,
         }
     }
 
@@ -466,6 +521,7 @@ async fn run<R: Registry, L: Listings>(
             Some(inner) = irx.recv() => match inner {
                 Inner::Judged(peer, claim, verdict) => judged(&mut swarm, &mut st, peer, claim, verdict),
                 Inner::Answer(channel, ls) => {
+                    st.answering = st.answering.saturating_sub(1);
                     let _ = swarm.behaviour_mut().listings.send_response(channel, ListingsAnswer { listings: ls });
                 }
             },
@@ -580,6 +636,12 @@ fn event_of<R: Registry, L: Listings>(
                 ask_who(swarm, st, peer_id);
             }
         }
+        // A peer gone before it was judged takes the records held for it.
+        SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+            if st.standing(&peer_id).is_none() {
+                st.held.remove(&peer_id);
+            }
+        }
         SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } => {
             if !swarm.is_connected(&peer) && !st.asking.contains(&peer) {
                 st.tell(&peer, Standing::Unreachable);
@@ -617,10 +679,17 @@ fn event_of<R: Registry, L: Listings>(
         },
         SwarmEvent::Behaviour(BehaviourEvent::Hello(request_response::Event::OutboundFailure { peer, .. })) => {
             st.asking.remove(&peer);
+            // Never judged, so nothing it sent is kept.
+            st.held.remove(&peer);
             st.tell(&peer, Standing::Unreachable);
         }
         SwarmEvent::Behaviour(BehaviourEvent::Listings(request_response::Event::Message { message, .. })) => match message {
             request_response::Message::Request { request, channel, .. } => {
+                // Past the bound the request is dropped: the asker hears nothing and may ask again.
+                if st.answering >= MAX_ANSWERING {
+                    return;
+                }
+                st.answering += 1;
                 let (listings, itx) = (listings.clone(), itx.clone());
                 tokio::spawn(async move {
                     let ls = listings.site(&request.site).await;
@@ -653,7 +722,7 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, e: kad::Event) {
                 }
                 Some(_) => {}
                 None => {
-                    st.held.entry(peer).or_default().push(rec);
+                    hold(&mut st.held, peer, rec);
                     if swarm.is_connected(&peer) {
                         ask_who(swarm, st, peer);
                     }
@@ -668,12 +737,14 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, e: kad::Event) {
             }
             QueryResult::GetProviders(r) => {
                 let done = match r {
-                    Ok(GetProvidersOk::FoundProviders { providers, .. }) => {
-                        if let Some((found, _)) = st.finding.get_mut(&id) {
-                            found.extend(providers);
+                    Ok(GetProvidersOk::FoundProviders { providers, .. }) => match st.finding.get_mut(&id) {
+                        // Enough providers ends the lookup: the answering peers can name more, never make it take them.
+                        Some((found, _)) => {
+                            found.extend(providers.into_iter().take(MAX_PROVIDERS.saturating_sub(found.len())));
+                            step.last || found.len() >= MAX_PROVIDERS
                         }
-                        step.last
-                    }
+                        None => step.last,
+                    },
                     _ => true,
                 };
                 if done {
@@ -700,6 +771,41 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, e: kad::Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listing(id: &str, site: &str) -> Listing {
+        Listing { entry_id: id.into(), site: site.into(), description: String::new(), contributor: "0xc".into(), fee: 1.0 }
+    }
+
+    #[test]
+    fn a_providers_answer_adds_bounded_listings_once_each() {
+        let id = |n: usize| format!("0x{n:064x}");
+        let mut seen = HashSet::new();
+        let answer: Vec<_> = (0..1000).map(|n| listing(&id(n % 40), "example.com")).collect();
+        let got = kept(answer, "example.com", &mut seen, MAX_LISTINGS);
+        assert_eq!(got.len(), MAX_LISTINGS_PER_SOURCE, "one provider's share");
+        let ids: HashSet<_> = got.iter().map(|l| l.entry_id.clone()).collect();
+        assert_eq!(ids.len(), got.len(), "each entry once");
+        // Another site's, or an id the chain can't hold, is dropped; one already taken isn't taken again.
+        let more = vec![listing(&id(1), "example.com"), listing(&id(99), "other.example"), listing("route-1", "example.com"), listing(&id(500), "example.com")];
+        assert_eq!(kept(more, "example.com", &mut seen, 1).iter().map(|l| l.entry_id.clone()).collect::<Vec<_>>(), [id(500)]);
+        assert!(kept(vec![listing(&id(501), "example.com")], "example.com", &mut seen, 0).is_empty(), "no room left");
+    }
+
+    #[test]
+    fn records_held_for_unjudged_peers_are_bounded() {
+        let mut held = HashMap::new();
+        let rec = |peer: PeerId| ProviderRecord::new(RecordKey::new(&b"site"), peer, vec![]);
+        let one = PeerId::random();
+        for _ in 0..(MAX_HELD_PER_PEER * 3) {
+            hold(&mut held, one, rec(one));
+        }
+        assert_eq!(held[&one].len(), MAX_HELD_PER_PEER);
+        for _ in 0..(MAX_HELD_PEERS * 2) {
+            let p = PeerId::random();
+            hold(&mut held, p, rec(p));
+        }
+        assert_eq!(held.len(), MAX_HELD_PEERS);
+    }
 
     /// A peer is refused when it is older than the network takes, or doesn't say which release it is; with no
     /// minimum, every release is taken.

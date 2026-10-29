@@ -133,6 +133,19 @@ impl AgentKey {
     }
 }
 
+/// What a node answers to show a client holding agent `token` that it is the node the token is for, on the `port`
+/// the client dialed: a hash of the token with a fresh `challenge` the client chose. The client checks it before it
+/// sends the token, so a listener that took the port while the node was away learns nothing from the client.
+pub fn node_proof(token: &str, port: u16, challenge: &[u8]) -> [u8; 32] {
+    let mut h = Keccak256::new();
+    h.update(b"unbrowse/node-proof\n");
+    h.update(token.as_bytes());
+    h.update(b"\n");
+    h.update(port.to_be_bytes());
+    h.update(challenge);
+    h.finalize().into()
+}
+
 fn address_of(bytes: &[u8; 32]) -> Address {
     let secret = SecretKey::from_slice(bytes).expect("checked on load");
     Address::from_public_key(&secret.public_key())
@@ -171,6 +184,17 @@ mod tests {
         assert_ne!(k.api_token_with(Some("aa")), k.api_token_with(Some("bb")));
         assert_ne!(k.api_token_with(Some("aa")), k.api_token());
         assert_eq!(k.api_token_with(Some("aa")), root.agent(0).api_token_with(Some("aa")));
+    }
+
+    #[test]
+    fn a_node_proof_holds_for_one_token_port_and_challenge() {
+        let (_, root) = root();
+        let token = root.agent(0).api_token();
+        let p = node_proof(&token, 7788, &[1; 32]);
+        assert_eq!(p, node_proof(&token, 7788, &[1; 32]));
+        assert_ne!(p, node_proof(&root.agent(1).api_token(), 7788, &[1; 32]), "another agent's token");
+        assert_ne!(p, node_proof(&token, 7789, &[1; 32]), "another port");
+        assert_ne!(p, node_proof(&token, 7788, &[2; 32]), "an old challenge");
     }
 
     #[test]
