@@ -650,7 +650,9 @@ async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String
         }
         deposit = chain::spendable(&node.chain, me).await.map(chain::to_f).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     }
-    let inputs = vault::fill_inputs(crate::DEV, node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?, &route, &inputs)
+    let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let inputs = vault::fill_inputs(&keep, keys, &route, &inputs)
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
     let who = a.name.clone();
     let route_id = id.clone();

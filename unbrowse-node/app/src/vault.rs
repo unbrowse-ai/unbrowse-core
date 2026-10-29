@@ -11,9 +11,17 @@
 //! A login can keep the key for its site's one-time codes too (two-step sign-in). `vault:code:<site>:<account>` names
 //! the code: the node makes it from the key when it types it, so an agent gets past both steps holding neither the
 //! key nor a code. A code an agent could read is one it could be talked into handing over.
+//!
+//! Secrets are kept beside the root key ([`Keep`]): in the system's keystore when the root key is there, or sealed
+//! under the root key in `vault.sealed.json` when the node keeps its root key in a file (a dev build, or a Linux
+//! machine with no desktop session and so no Secret Service). A headless node can then import and use logins too.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use base64::Engine;
 use serde::{Deserialize, Serialize};
-use unbrowse_core::{KeyStore, RootKey};
+use unbrowse_core::{KeyStore, RootKey, Sealer};
 
 use crate::store::{self, Activity};
 
@@ -52,6 +60,105 @@ fn code_entry(dev: bool, site: &str, account: &str) -> Result<keyring::Entry, St
     keyring::Entry::new(&format!("{}.code", service(dev)), &format!("{site}|{account}")).map_err(|e| e.to_string())
 }
 
+/// Which of a login's secrets: its password, or the key its one-time codes are made from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slot {
+    Password,
+    Code,
+}
+
+impl Slot {
+    fn label(self) -> &'static str {
+        match self {
+            Slot::Password => "password",
+            Slot::Code => "code",
+        }
+    }
+}
+
+/// Where the vault keeps a login's secrets: beside the root key. A node whose root key is in the system's keystore
+/// keeps each secret there as an item of its own; a node that keeps its root key in a file (a dev build, or a Linux
+/// machine with no desktop session) seals each one under that key in `vault.sealed.json`, bound to its login, so the
+/// file holds no secret in the clear and a record moved onto another login doesn't open. Reading looks in the sealed
+/// file first and then the keystore, so a login kept before still reads.
+pub struct Keep {
+    dev: bool,
+    sealed: Option<(Sealer, PathBuf)>,
+}
+
+impl Keep {
+    /// Secrets in the system's keystore: the Keychain, Windows' Credential Manager or the Secret Service.
+    pub fn keychain(dev: bool) -> Keep {
+        Keep { dev, sealed: None }
+    }
+
+    /// Secrets sealed under the root key in `dir`, for a node that keeps its root key in a file.
+    pub fn sealed(dev: bool, keys: &dyn KeyStore, dir: &Path) -> Result<Keep, String> {
+        let root = RootKey::load(keys).map_err(|e| format!("the vault seals its secrets under this node's key, and it doesn't read ({e}): start the node once first"))?;
+        Ok(Keep { dev, sealed: Some((Sealer::from_root(&root, "vault"), dir.to_path_buf())) })
+    }
+
+    /// Whether secrets are sealed in a file rather than kept in the system's keystore.
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.is_some()
+    }
+
+    fn keystore(&self, slot: Slot, site: &str, account: &str) -> Result<keyring::Entry, String> {
+        match slot {
+            Slot::Password => entry(self.dev, site, account),
+            Slot::Code => code_entry(self.dev, site, account),
+        }
+    }
+
+    fn put(&self, slot: Slot, site: &str, account: &str, secret: &str) -> Result<(), String> {
+        let Some((sealer, dir)) = &self.sealed else {
+            return self.keystore(slot, site, account)?.set_password(secret).map_err(|e| e.to_string());
+        };
+        let name = sealed_name(slot, site, account);
+        let sealed = sealer.seal(sealed_about(&name).as_bytes(), secret.as_bytes()).map_err(|e| e.to_string())?;
+        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir));
+        all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
+        store::write_json(&sealed_file(dir), &all)
+    }
+
+    fn get(&self, slot: Slot, site: &str, account: &str) -> Result<String, String> {
+        if let Some((sealer, dir)) = &self.sealed {
+            let name = sealed_name(slot, site, account);
+            if let Some(b64) = store::read_json::<BTreeMap<String, String>>(&sealed_file(dir)).get(&name) {
+                let damaged = || format!("the vault's {} for {account} on {site} is damaged", slot.label());
+                let sealed = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| damaged())?;
+                let plain = sealer.open(sealed_about(&name).as_bytes(), &sealed).map_err(|_| damaged())?;
+                return String::from_utf8(plain.to_vec()).map_err(|_| damaged());
+            }
+        }
+        self.keystore(slot, site, account)?.get_password().map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, slot: Slot, site: &str, account: &str) {
+        if let Some((_, dir)) = &self.sealed {
+            let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir));
+            if all.remove(&sealed_name(slot, site, account)).is_some() {
+                let _ = store::write_json(&sealed_file(dir), &all);
+            }
+        }
+        let _ = self.keystore(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
+    }
+}
+
+fn sealed_file(dir: &Path) -> PathBuf {
+    dir.join("vault.sealed.json")
+}
+
+/// A sealed secret's name in `vault.sealed.json`: which secret, of which login.
+fn sealed_name(slot: Slot, site: &str, account: &str) -> String {
+    format!("{}|{site}|{account}", slot.label())
+}
+
+/// What a sealed secret is bound to, so it opens only as the secret of the login it was sealed for.
+fn sealed_about(name: &str) -> String {
+    format!("unbrowse/vault/v1|{name}")
+}
+
 fn clean_site(site: &str) -> Result<String, String> {
     let s = site.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or_default().to_ascii_lowercase();
     if s.is_empty() || !s.contains('.') {
@@ -60,7 +167,7 @@ fn clean_site(site: &str) -> Result<String, String> {
     Ok(s)
 }
 
-pub fn add(dev: bool, site: &str, account: &str, kind: &str, password: Option<&str>, who: &str) -> Result<Login, String> {
+pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<&str>, who: &str) -> Result<Login, String> {
     let site = clean_site(site)?;
     let account = account.trim().to_string();
     if account.is_empty() {
@@ -73,7 +180,7 @@ pub fn add(dev: bool, site: &str, account: &str, kind: &str, password: Option<&s
     match kind {
         "stored" => {
             let pw = password.filter(|p| !p.is_empty()).ok_or("enter the password to store")?;
-            entry(dev, &site, &account)?.set_password(pw).map_err(|e| e.to_string())?;
+            keep.put(Slot::Password, &site, &account, pw)?;
         }
         "derived" => {}
         _ => return Err("a login is derived or stored".into()),
@@ -96,25 +203,25 @@ pub fn add(dev: bool, site: &str, account: &str, kind: &str, password: Option<&s
     Ok(login)
 }
 
-pub fn remove(dev: bool, site: &str, account: &str) -> Result<(), String> {
+pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
     let mut all = list();
     let before = all.len();
     all.retain(|l| !(l.site == site && l.account == account));
     if all.len() == before {
         return Err("no such login".into());
     }
-    let _ = entry(dev, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
-    let _ = code_entry(dev, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
+    keep.delete(Slot::Password, site, account);
+    keep.delete(Slot::Code, site, account);
     store::write_json(&path(), &all)
 }
 
 /// Keeps the one-time code key for a login: the `otpauth://` address or the secret the site showed when two-step
 /// sign-in was turned on. Read before it is kept, so a key that makes no codes is refused here, not at sign-in.
-pub fn set_code(dev: bool, site: &str, account: &str, key: &str, who: &str) -> Result<Login, String> {
+pub fn set_code(keep: &Keep, site: &str, account: &str, key: &str, who: &str) -> Result<Login, String> {
     unbrowse_core::CodeKey::parse(key).ok_or("that isn't a one-time code key: paste the otpauth:// address or the secret the site showed")?;
     let mut all = list();
     let l = all.iter_mut().find(|l| l.site == site && l.account == account).ok_or("no such login")?;
-    code_entry(dev, site, account)?.set_password(key.trim()).map_err(|e| e.to_string())?;
+    keep.put(Slot::Code, site, account, key.trim())?;
     l.code = true;
     let out = l.clone();
     store::write_json(&path(), &all)?;
@@ -134,13 +241,13 @@ pub fn set_code(dev: bool, site: &str, account: &str, key: &str, who: &str) -> R
 }
 
 /// The password, for the owner who asked to see it. Never sent to an agent.
-pub fn reveal(dev: bool, keys: &dyn KeyStore, site: &str, account: &str) -> Result<String, String> {
+pub fn reveal(keep: &Keep, keys: &dyn KeyStore, site: &str, account: &str) -> Result<String, String> {
     let l = list().into_iter().find(|l| l.site == site && l.account == account).ok_or("no such login")?;
     if l.kind == "derived" {
         let root = RootKey::load(keys).map_err(|e| e.to_string())?;
         return Ok(root.password(&l.site, l.counter, 20).to_string());
     }
-    entry(dev, site, account)?.get_password().map_err(|e| e.to_string())
+    keep.get(Slot::Password, site, account)
 }
 
 /// Rotates a derived password: the counter goes up, so the next one is new and the old one is gone.
@@ -221,16 +328,16 @@ impl Ref {
 /// The secret `r` names, for the node to type or send itself: the login's password, or its one-time code as of now.
 /// A `vault:new:` login that isn't in the vault yet gets its derived password here, and is kept by [`keep_new`] once
 /// that password went in.
-pub fn secret_for(dev: bool, keys: &dyn KeyStore, r: &Ref) -> Result<String, String> {
+pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<String, String> {
     if r.code {
         let l = list().into_iter().find(|l| l.site == r.site && l.account == r.account && l.code);
         l.ok_or(format!("{} has no one-time code key in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()))?;
-        let key = code_entry(dev, &r.site, &r.account)?.get_password().map_err(|e| e.to_string())?;
+        let key = keep.get(Slot::Code, &r.site, &r.account)?;
         let key = unbrowse_core::CodeKey::parse(&key).ok_or("the kept one-time code key no longer reads")?;
         return Ok(key.now().to_string());
     }
     if list().iter().any(|l| l.site == r.site && l.account == r.account) {
-        return reveal(dev, keys, &r.site, &r.account);
+        return reveal(keep, keys, &r.site, &r.account);
     }
     if !r.new {
         return Err(format!("{} isn't in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()));
@@ -240,9 +347,9 @@ pub fn secret_for(dev: bool, keys: &dyn KeyStore, r: &Ref) -> Result<String, Str
 }
 
 /// Keeps the login a `vault:new:` reference made, once its password was typed: a fill that failed leaves nothing.
-pub fn keep_new(dev: bool, r: &Ref, who: &str) -> Result<(), String> {
+pub fn keep_new(keep: &Keep, r: &Ref, who: &str) -> Result<(), String> {
     if r.new && !list().iter().any(|l| l.site == r.site && l.account == r.account) {
-        add(dev, &r.site, &r.account, "derived", None, who)?;
+        add(keep, &r.site, &r.account, "derived", None, who)?;
     }
     Ok(())
 }
@@ -290,7 +397,12 @@ fn may_carry(r: &Ref, address: &str) -> bool {
 /// secret input too. Either way the login goes only where every request (or socket) that carries it is on the
 /// login's own site, over an encrypted connection. Only a secret input takes a login: anything else a route sends,
 /// the site may show to others.
-pub fn fill_inputs(dev: bool, keys: &dyn KeyStore, route: &store::Route, given: &std::collections::HashMap<String, String>) -> Result<Filled, String> {
+pub fn fill_inputs(
+    keep: &Keep,
+    keys: &dyn KeyStore,
+    route: &store::Route,
+    given: &std::collections::HashMap<String, String>,
+) -> Result<Filled, String> {
     let mut out = given.clone();
     let mut secrets = Vec::new();
     for (name, value) in given {
@@ -313,12 +425,16 @@ pub fn fill_inputs(dev: bool, keys: &dyn KeyStore, route: &store::Route, given: 
         if let Some(to) = destinations(route, &i.name).into_iter().find(|to| !may_carry(&r, to)) {
             return Err(format!("{} is the login for {}, and this route sends {} to {to}: a login goes only to its own site, encrypted", r.name(), r.site, i.name));
         }
-        let secret = secret_for(dev, keys, &r)?;
+        let secret = secret_for(keep, keys, &r)?;
         secrets.push((secret.clone(), r.name()));
         out.insert(i.name.clone(), secret);
     }
     Ok(Filled { values: out, secrets })
 }
+
+/// Why an import left a login out when the system's keystore wouldn't take its password. Over SSH a Mac's login
+/// Keychain is locked until `security unlock-keychain`.
+const REFUSED: &str = "the system's keystore refused it (over SSH on a Mac, run `security unlock-keychain` first)";
 
 /// One login read from an export.
 #[derive(Debug, PartialEq)]
@@ -348,11 +464,75 @@ pub struct Skipped {
     pub count: usize,
 }
 
+/// The logins in an export: a CSV ([`read_csv`]) or a password manager's JSON ([`read_json`]).
+pub fn read_export(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
+    let text = text.trim_start_matches('\u{feff}');
+    if is_json(text) {
+        return read_json(text);
+    }
+    read_csv(text)
+}
+
+/// Whether an export is JSON rather than a CSV: a CSV's first cell is never an object or a list.
+pub fn is_json(text: &str) -> bool {
+    matches!(text.trim_start_matches('\u{feff}').trim_start().chars().next(), Some('{' | '['))
+}
+
+/// The logins in a password manager's JSON export: Bitwarden's (`items[].login`) and the FIDO Alliance's Credential
+/// Exchange Format (`accounts[].items[]`, a `basic-auth` credential scoped to the item's URLs). A file with no logins
+/// in it (one passkey, say) reads as none: the caller says what else it held. An encrypted export can't be read here.
+pub fn read_json(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| "this JSON doesn't read: export it again, unencrypted".to_string())?;
+    if v["encrypted"].as_bool() == Some(true) || v["passwordProtected"].as_bool() == Some(true) {
+        return Err("this export is encrypted: export it again as plain JSON (or CSV), import it, then delete the file".into());
+    }
+    let (mut out, mut skipped) = (Vec::new(), Vec::<(String, usize)>::new());
+    let mut skip = |why: &str| match skipped.iter_mut().find(|(w, _)| w == why) {
+        Some((_, n)) => *n += 1,
+        None => skipped.push((why.to_string(), 1)),
+    };
+    let s = |v: &serde_json::Value| v.as_str().map(str::trim).unwrap_or_default().to_string();
+    let mut take = |address: Option<String>, account: String, password: String, code: Option<String>| {
+        let Some(site) = address.as_deref().and_then(web_site) else {
+            return skip("no address on the web (an app's login or a note)");
+        };
+        if account.is_empty() {
+            return skip("no username");
+        }
+        if password.is_empty() {
+            return skip("no password");
+        }
+        out.push(Exported { site, account, password, code: code.filter(|c| !c.is_empty()) });
+    };
+    // Bitwarden: one item per entry; a login item holds its addresses, username, password and code key.
+    for item in v["items"].as_array().into_iter().flatten() {
+        let Some(login) = item.get("login").filter(|l| l.is_object()) else { continue };
+        let address = login["uris"].as_array().into_iter().flatten().map(|u| s(&u["uri"])).find(|u| web_site(u).is_some());
+        let password = login["password"].as_str().unwrap_or_default().to_string();
+        let has_passkey = login["fido2Credentials"].as_array().is_some_and(|p| !p.is_empty());
+        if password.is_empty() && has_passkey {
+            continue; // a passkey alone: the passkey import takes it
+        }
+        take(address, s(&login["username"]), password, Some(s(&login["totp"])));
+    }
+    // CXF: accounts hold items; an item's credentials are typed, and its scope names the sites it is for.
+    for item in v["accounts"].as_array().into_iter().flatten().flat_map(|a| a["items"].as_array().into_iter().flatten()) {
+        let urls = |c: &serde_json::Value| c["urls"].as_array().into_iter().flatten().map(s).collect::<Vec<_>>();
+        let scope: Vec<String> = item["scope"]["urls"].as_array().into_iter().flatten().map(s).collect();
+        for c in item["credentials"].as_array().into_iter().flatten().filter(|c| c["type"] == "basic-auth") {
+            let address = scope.iter().chain(urls(c).iter()).find(|u| web_site(u).is_some()).cloned();
+            let field = |k: &str| c[k].get("value").map(|x| x.as_str().unwrap_or_default().to_string()).unwrap_or_else(|| c[k].as_str().unwrap_or_default().to_string());
+            take(address, field("username").trim().to_string(), field("password"), None);
+        }
+    }
+    Ok((out, skipped))
+}
+
 /// The logins in a CSV a browser or a password manager exported. Every exporter writes one header row and one row
 /// per login, and names its columns its own way (`url`, `login_uri`, `Web Site`; `username`, `login_username`,
 /// `Login Name`), so the columns are found by what their names say: the page's address, the account, the password.
 /// A row without an address on the web (an app's login, a note), an account or a password is left out and counted.
-pub fn read_export(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
+pub fn read_csv(text: &str) -> Result<(Vec<Exported>, Vec<(String, usize)>), String> {
     let rows = csv_rows(text.trim_start_matches('\u{feff}'));
     let header = rows.first().ok_or("the file is empty")?;
     let names: Vec<String> = header.iter().map(|h| h.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()).collect();
@@ -435,9 +615,9 @@ fn csv_rows(text: &str) -> Vec<Vec<String>> {
     rows
 }
 
-/// Imports an export into the vault: each login's password goes into the Keychain, as a stored login. A login the
-/// vault already has keeps the vault's password.
-pub fn import(dev: bool, text: &str, who: &str) -> Result<Imported, String> {
+/// Imports an export into the vault: each login's password is kept as a stored login ([`Keep`]: the system's
+/// keystore, or sealed beside a root key kept in a file). A login the vault already has keeps the vault's password.
+pub fn import(keep: &Keep, text: &str, who: &str) -> Result<Imported, String> {
     let (logins, mut skipped) = read_export(text)?;
     let mut all = list();
     let mut done = Imported::default();
@@ -446,16 +626,17 @@ pub fn import(dev: bool, text: &str, who: &str) -> Result<Imported, String> {
             done.known += 1;
             continue;
         }
-        if entry(dev, &l.site, &l.account).and_then(|e| e.set_password(&l.password).map_err(|e| e.to_string())).is_err() {
-            match skipped.iter_mut().find(|(w, _)| w == "the Keychain refused it") {
+        if keep.put(Slot::Password, &l.site, &l.account, &l.password).is_err() {
+            let why = REFUSED;
+            match skipped.iter_mut().find(|(w, _)| w == why) {
                 Some((_, n)) => *n += 1,
-                None => skipped.push(("the Keychain refused it".into(), 1)),
+                None => skipped.push((why.into(), 1)),
             }
             continue;
         }
         // A code key that makes no codes (a counter-based or vendor one) leaves the login, without it.
         let code = l.code.as_deref().filter(|c| unbrowse_core::CodeKey::parse(c).is_some());
-        let code = code.is_some_and(|c| code_entry(dev, &l.site, &l.account).and_then(|e| e.set_password(c).map_err(|e| e.to_string())).is_ok());
+        let code = code.is_some_and(|c| keep.put(Slot::Code, &l.site, &l.account, c).is_ok());
         done.codes += code as usize;
         all.push(Login { site: l.site, account: l.account, kind: "stored".into(), counter: 0, created: store::now(), code });
         done.added += 1;
@@ -526,6 +707,68 @@ mod tests {
         }
     }
 
+    /// A password manager's JSON export reads too: Bitwarden's items and the Credential Exchange Format's accounts.
+    /// A passkey-only entry is left to the passkey import, and an encrypted export is refused rather than misread.
+    #[test]
+    fn a_json_export_is_read_whoever_wrote_it() {
+        let bitwarden = r#"{"encrypted":false,"folders":[],"items":[
+            {"type":1,"name":"GitHub","login":{"uris":[{"match":null,"uri":"androidapp://com.github"},{"uri":"https://github.com/login"}],"username":"me","password":"p,w \"1","totp":"GEZDGNBV","fido2Credentials":[]}},
+            {"type":1,"name":"Passkey only","login":{"uris":[{"uri":"https://shop.example"}],"username":"me","password":null,"fido2Credentials":[{"rpId":"shop.example"}]}},
+            {"type":2,"name":"A note","secureNote":{"type":0}},
+            {"type":1,"name":"No address","login":{"uris":[],"username":"me","password":"x"}}]}"#;
+        let (logins, skipped) = read_export(bitwarden).unwrap();
+        assert_eq!(logins, [Exported { site: "github.com".into(), account: "me".into(), password: "p,w \"1".into(), code: Some("GEZDGNBV".into()) }]);
+        assert_eq!(skipped, [("no address on the web (an app's login or a note)".to_string(), 1)]);
+
+        let cxf = r#"{"version":{"major":1,"minor":0},"exporterRpId":"manager.example","accounts":[{"id":"a","username":"me","items":[
+            {"id":"i1","title":"GitHub","scope":{"urls":["https://github.com/"]},"credentials":[
+                {"type":"basic-auth","username":{"fieldType":"string","value":"me"},"password":{"fieldType":"concealed-string","value":"pw1"}},
+                {"type":"passkey","rpId":"github.com"}]}]}]}"#;
+        let (logins, skipped) = read_export(cxf).unwrap();
+        assert_eq!(logins, [Exported { site: "github.com".into(), account: "me".into(), password: "pw1".into(), code: None }]);
+        assert!(skipped.is_empty());
+
+        assert!(read_export(r#"{"encrypted":true,"encKeyValidation_DO_NOT_EDIT":"x","data":"y"}"#).unwrap_err().contains("encrypted"));
+        assert_eq!(read_export(r#"{"credentialId":"x","relyingParty":"a.example","privateKey":"k"}"#).unwrap().0, []);
+        assert!(is_json(" {") && is_json("\u{feff}[") && !is_json("url,username,password\n"));
+    }
+
+    /// A node with its root key in a file seals each secret under that key: the file holds no secret in the clear, a
+    /// record opens only as the secret it was sealed for, and removing a login removes its secrets.
+    #[test]
+    fn sealed_secrets_round_trip_with_nothing_in_the_clear() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-vault-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let keep = Keep::sealed(true, &keys, &dir).unwrap();
+        assert!(keep.is_sealed());
+        keep.put(Slot::Password, "github.com", "me", "correct horse").unwrap();
+        keep.put(Slot::Code, "github.com", "me", "GEZDGNBV").unwrap();
+        assert_eq!(keep.get(Slot::Password, "github.com", "me").unwrap(), "correct horse");
+        assert_eq!(keep.get(Slot::Code, "github.com", "me").unwrap(), "GEZDGNBV");
+        let disk = std::fs::read_to_string(sealed_file(&dir)).unwrap();
+        assert!(!disk.contains("correct horse") && !disk.contains("GEZDGNBV"), "{disk}");
+
+        // A record moved onto another login doesn't open.
+        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&dir));
+        let moved = all[&sealed_name(Slot::Password, "github.com", "me")].clone();
+        all.insert(sealed_name(Slot::Password, "github.com", "you"), moved);
+        store::write_json(&sealed_file(&dir), &all).unwrap();
+        assert!(keep.get(Slot::Password, "github.com", "you").unwrap_err().contains("damaged"));
+
+        // Another node's key opens nothing.
+        let other = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&other).unwrap();
+        assert!(Keep::sealed(true, &other, &dir).unwrap().get(Slot::Password, "github.com", "me").is_err());
+
+        keep.delete(Slot::Password, "github.com", "me");
+        keep.delete(Slot::Code, "github.com", "me");
+        let left: BTreeMap<String, String> = store::read_json(&sealed_file(&dir));
+        assert!(!left.keys().any(|k| k.ends_with("|github.com|me")), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A vault index written before code keys existed still reads, each login without one.
     #[test]
     fn an_older_vault_index_reads() {
@@ -584,24 +827,24 @@ mod tests {
     fn a_vault_login_goes_only_to_requests_on_its_own_site() {
         let keys = with_login();
         let ok = route_sending_pw(&["https://auth.example.com/session", "https://example.com/api"], None);
-        let filled = fill_inputs(false, &keys, &ok, &given("vault:example.com:me")).unwrap();
+        let filled = fill_inputs(&Keep::keychain(true), &keys, &ok, &given("vault:example.com:me")).unwrap();
         assert_ne!(filled.values["pw"], "vault:example.com:me");
         assert_eq!(filled.secrets, [(filled.values["pw"].clone(), "vault:example.com:me".to_string())]);
         // An earlier step on another site would carry it there: refused, though the target is the login's.
         let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], None);
-        assert!(fill_inputs(false, &keys, &off, &given("vault:example.com:me")).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &given("vault:example.com:me")).is_err());
         // Never in the clear.
         let plain = route_sending_pw(&["http://example.com/api"], None);
-        assert!(fill_inputs(false, &keys, &plain, &given("vault:example.com:me")).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &plain, &given("vault:example.com:me")).is_err());
     }
 
     #[test]
     fn a_bound_vault_default_is_checked_like_a_given_one() {
         let keys = with_login();
         let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], Some("vault:example.com:me"));
-        assert!(fill_inputs(false, &keys, &off, &Default::default()).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &Default::default()).is_err());
         let on = route_sending_pw(&["https://example.com/api"], Some("vault:example.com:me"));
-        assert!(fill_inputs(false, &keys, &on, &Default::default()).is_ok());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &on, &Default::default()).is_ok());
     }
 
     #[test]
@@ -616,9 +859,9 @@ mod tests {
             server_first: false,
             frame: vec![store::Piece::Input { name: "pw".into() }],
         });
-        assert!(fill_inputs(false, &keys, &r, &given("vault:example.com:me")).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me")).is_err());
         r.socket.as_mut().unwrap().url = "wss://chat.example.com/ws".into();
-        assert!(fill_inputs(false, &keys, &r, &given("vault:example.com:me")).is_ok());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me")).is_ok());
     }
 
     /// A login goes to its own site and its subdomains, never a lookalike.

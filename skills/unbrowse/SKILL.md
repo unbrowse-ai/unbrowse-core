@@ -72,9 +72,17 @@ unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step s
 - The sign-in you drive becomes a route whose password input is the reference. Every later call (`unbrowse_do` or
   `unbrowse_call`) signs in again from the vault with no browser. You may also pass a reference yourself for a
   route's **secret** input on the login's own site; any other input refuses it.
-- A login the vault doesn't have: ask the owner to sign in on the page themselves (below), or to add it in the
-  Unbrowse app (Vault) or import their saved passwords there (Import passwords, or
-  `unbrowse-node vault import export.csv`).
+- A login the vault doesn't have: ask the owner to sign in on the page themselves (below), to add it in the Unbrowse
+  app (Vault), or to import it. Imports are the owner's, from the window or from a shell with no window (`unbrowse
+  start` nodes too); you never run them and never see what they hold:
+  - passwords from a browser's or password manager's export: `unbrowse vault import export.csv` (a Bitwarden or
+    CXF `.json` too);
+  - a site's signed-in session, one host at a time: `unbrowse session import github.com` (from the owner's browser)
+    or `unbrowse session import github.com --from cookies.txt` (from an exported cookie file). Calls and the node's
+    browser are then signed in to that host, with nothing for you to fill;
+  - passkeys a password manager exported (Bitwarden `.json`, CXF, KeePassXC `.passkey`):
+    `unbrowse passkey import bitwarden.json`. iCloud Keychain, Google Password Manager, Windows Hello and security
+    keys never let a passkey out; for those sites the owner enrols one for the node (`unbrowse passkey enrol <site>`).
 
 ## When the page needs the owner
 
