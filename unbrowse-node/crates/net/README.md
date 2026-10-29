@@ -37,10 +37,27 @@ The saved routing table first; the registry's seeds only if none of those peers 
 node's own ID, which fills its buckets. The registry is a trait: the node implements it with ERC-8004 identities and
 their metadata (`app/src/erc8004.rs`), and with a folder of node ads on a devnet that forks nothing.
 
+## Being reached
+
+A devnet's nodes share one machine and listen on loopback (`announce_listen`). Elsewhere a node listens on every
+interface, and three protocols settle how others reach it:
+
+- AutoNAT asks connected peers to dial it back. A private address counts once a peer dials it: on a LAN or a tailnet
+  the nodes that reach it are on that network too. Under `Serve::Auto` a node serves the table while it is reachable
+  and only asks it while it isn't; `Serve::Server` and `Serve::Client` fix it.
+- Circuit relay v2. A reachable node relays for others, with a few reservations and short, small circuits. A node
+  AutoNAT finds unreachable holds reservations on up to two admitted peers that relay, and its relayed address is
+  one it publishes.
+- DCUtR turns a relayed connection into a direct one by punching through both routers.
+
+What a node publishes (`reach::published`) is what another machine could dial: the addresses its owner names
+(`announce`), those peers confirmed, and its interface addresses, never loopback, unspecified or link-local. A peer's
+own loopback addresses are dropped too, outside a devnet.
+
 ## Not built yet
 
-- AutoNAT, circuit relay v2 and DCUtR. Today a node serves the table or only asks it as configured (`Serve`), and the
-  devnet's nodes share one machine.
+- A provider that only asks the table (one behind a router) is fetched from only if the seeker already has an
+  address for it: the addresses in its provider record last only as long as the lookup.
 - Rate limits on provider queries per peer.
 - A real anchor without ERC-8004. On a devnet that forks nothing, the folder stand-in draws each node's anchor from
   its address, so a node there is placed but nothing stops an identity from choosing its address.
@@ -48,7 +65,8 @@ their metadata (`app/src/erc8004.rs`), and with a folder of node ads on a devnet
 - Remote calls still go over the contributor's HTTP endpoint, not a libp2p protocol.
 
 ```bash
-cargo test -p unbrowse-net    # unit tests, and six nodes over TCP: one unlisted, one identity with two nodes
+cargo test -p unbrowse-net    # unit tests; six nodes over TCP, one unlisted, one identity with two nodes; two nodes
+                              # on every interface reaching each other at the addresses they publish
 ```
 
 ## Licence

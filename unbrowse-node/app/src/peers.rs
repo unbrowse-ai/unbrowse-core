@@ -5,6 +5,10 @@
 //! the owner's `agentId`, its metadata says where its nodes are, and the hash of the block that registered it is the
 //! anchor that fixes each node's position. A devnet that forks nothing has no registry, so there the identity is the
 //! owner's wallet address and the folder of node ads stands in.
+//!
+//! A devnet runs on one machine, so its nodes listen on loopback. On a live chain other machines' nodes read the same
+//! registry, so a node listens on every interface on a port it keeps across restarts, and publishes the addresses
+//! another machine could dial (`unbrowse_net::reach`), again whenever they change.
 
 use std::sync::Arc;
 
@@ -17,6 +21,23 @@ use crate::{chain, network, store, Node};
 
 /// Which of the owner's nodes this is. A devnet identity runs one.
 const INDEX: u32 = 0;
+
+/// The ports a node picks its peer port from: below every common OS's range for outgoing connections, so the port is
+/// still free when the node starts again.
+const PORTS: std::ops::Range<u16> = 20_000..30_000;
+
+/// How long a node runs before an address it published and hasn't seen again is taken as gone: long enough for peers
+/// to dial it back and a relay to take its reservation.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How often a running node checks whether its addresses changed.
+const RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the node is on a live chain, which nodes on other machines share: one with an ERC-8004 registry that isn't
+/// a devnet on this machine.
+fn live(node: &Node) -> bool {
+    erc8004::registry_of(&node.chain).is_some() && !node.chain.is_local()
+}
 
 /// The anchor on a devnet that forks nothing. It has no registration to draw one from, so it is drawn from the address
 /// alone: a node there can be placed, but nothing stops an identity from choosing its address.
@@ -139,6 +160,106 @@ fn key_for(identity: &str, anchor: [u8; 32], bits: u32) -> Result<Keypair, Strin
     Ok(k)
 }
 
+/// The peer port, chosen once: the one `UNBROWSE_PEER_PORT` names, else the one saved last time while it is free,
+/// else a fresh free one from `PORTS`, which is then saved. The same port on every start keeps the addresses the node
+/// publishes the same, so starting costs no write.
+fn choose_port(named: Option<&str>, saved: Option<u16>, free: impl Fn(u16) -> bool, mut fresh: impl FnMut() -> u16) -> Result<(u16, bool), String> {
+    if let Some(n) = named {
+        return n.trim().parse().ok().filter(|p| *p != 0).map(|p| (p, false)).ok_or_else(|| format!("UNBROWSE_PEER_PORT={n} isn't a port"));
+    }
+    if let Some(p) = saved.filter(|p| *p != 0 && free(*p)) {
+        return Ok((p, false));
+    }
+    (0..64).map(|_| fresh()).find(|p| free(*p)).map(|p| (p, true)).ok_or_else(|| "no free port for the peer network".into())
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PeerPort {
+    port: u16,
+}
+
+fn peer_port() -> Result<u16, String> {
+    let path = store::home().join("peer-port.json");
+    let saved: PeerPort = store::read_json(&path);
+    // Free for both transports on every interface: TCP and QUIC share the port.
+    let free = |p: u16| std::net::TcpListener::bind(("0.0.0.0", p)).is_ok() && std::net::UdpSocket::bind(("0.0.0.0", p)).is_ok();
+    let fresh = || {
+        let mut b = [0u8; 2];
+        let _ = getrandom::fill(&mut b);
+        PORTS.start + u16::from_be_bytes(b) % (PORTS.end - PORTS.start)
+    };
+    let named = std::env::var("UNBROWSE_PEER_PORT").ok();
+    let (port, new) = choose_port(named.as_deref(), Some(saved.port), free, fresh)?;
+    if new {
+        store::write_json(&path, &PeerPort { port })?;
+    }
+    Ok(port)
+}
+
+/// The addresses the owner names in `UNBROWSE_ANNOUNCE`, comma-separated multiaddrs; one that doesn't read is
+/// skipped and said.
+fn announced(named: &str) -> Vec<Multiaddr> {
+    named
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .filter_map(|a| a.parse().map_err(|e| eprintln!("peers: UNBROWSE_ANNOUNCE: {a} isn't an address ({e})")).ok())
+        .collect()
+}
+
+/// What the node published last, and for which identity and peer.
+#[derive(Default, Serialize, Deserialize)]
+struct Published {
+    identity: String,
+    peer_id: String,
+    addrs: Vec<String>,
+}
+
+/// The addresses to publish, given what was published last and what the node finds now. Until the node has run
+/// `SETTLE`, an address published before and not seen yet is kept: peers haven't had time to confirm it again, and
+/// dropping it now to add it back a minute later is two writes for nothing. The same addresses in another order are
+/// what was published.
+fn to_publish(last: &[String], now: &[String], settled: bool) -> Vec<String> {
+    let mut out = now.to_vec();
+    if !settled {
+        out.extend(last.iter().filter(|a| !now.contains(a)).cloned());
+    }
+    let same = out.len() == last.len() && out.iter().all(|a| last.contains(a));
+    if same { last.to_vec() } else { out }
+}
+
+/// Says where the node is: in its ad, and on a chain with a registry, in its identity's metadata (which writes only
+/// what changed).
+async fn publish(node: &Node, me: &str, registration: Option<&erc8004::Registration>, peer: &PeerId, addrs: &[String]) -> Result<(), String> {
+    network::advertise_peer(me, &peer.to_string(), addrs)?;
+    if let Some(r) = registration {
+        erc8004::publish(node.keys.as_ref(), r, &node.info.name, peer, addrs).await?;
+    }
+    let identity = registration.map(|r| r.agent_id.clone()).unwrap_or_else(|| me.to_string());
+    store::write_json(&store::home().join("peer-published.json"), &Published { identity, peer_id: peer.to_string(), addrs: addrs.to_vec() })
+}
+
+/// What the node finds it can be reached at, once its interfaces have been reported: they come one at a time.
+async fn settled_addresses(net: &Net) -> Vec<String> {
+    let mut addrs = Vec::new();
+    for _ in 0..50 {
+        addrs = net.published().await;
+        if !addrs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = net.published().await;
+        if now == addrs {
+            break;
+        }
+        addrs = now;
+    }
+    addrs.iter().map(|a| a.to_string()).collect()
+}
+
 /// Joins the peer network as the owner's identity and announces every site the node has listed routes for.
 pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     let me = format!("{:#x}", chain::owner_address(node.keys.as_ref())?);
@@ -151,10 +272,18 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
         None => (me.clone(), anchor(&me), Registries::Devnet(DevnetRegistry), None),
     };
     let mut cfg = Config::new(Claim { identity: identity.clone(), index: INDEX });
-    // The devnet's nodes share one machine: they listen on loopback and every address they listen on is reachable.
-    // On Arc a node listens on every interface and AutoNAT decides whether it serves the table or only asks it.
-    cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().map_err(|e| format!("{e}"))?];
-    cfg.announce_listen = true;
+    let live = live(&node);
+    if live {
+        // On a live chain a node listens on every interface, and serves the table once a peer has dialled it back;
+        // until then, or if none can, it only asks, and is reached through a relay.
+        cfg.listen = unbrowse_net::listen_all(tokio::task::spawn_blocking(peer_port).await.map_err(|e| e.to_string())??);
+        cfg.announce = announced(&std::env::var("UNBROWSE_ANNOUNCE").unwrap_or_default());
+    } else {
+        // The devnet's nodes share one machine: they listen on loopback and every address they listen on is reachable.
+        cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().map_err(|e| format!("{e}"))?];
+        cfg.announce_listen = true;
+    }
+    let identity_name = identity.clone();
     cfg.saved = Some(store::home().join("peer-table.json"));
     cfg.version = crate::update::RUNNING.into();
     cfg.min_peer_version = crate::update::network_minimum();
@@ -162,18 +291,35 @@ pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
     let net = Net::start(key, cfg, Arc::new(registry), Arc::new(OwnListings(node.clone()))).await?;
 
-    let mut addrs = Vec::new();
-    for _ in 0..50 {
-        addrs = net.listening().await;
-        if !addrs.is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // What was published last stands until the node has seen its addresses again; a devnet's are all known at once.
+    let saved: Published = store::read_json(&store::home().join("peer-published.json"));
+    let peer = net.peer_id();
+    let mut last = if saved.identity == identity_name && saved.peer_id == peer.to_string() { saved.addrs } else { vec![] };
+    let started = std::time::Instant::now();
+    let target = to_publish(&last, &settled_addresses(&net).await, !live);
+    if target.is_empty() {
+        eprintln!("peers: no address another machine could dial yet; the node publishes once it has one");
+    } else {
+        publish(&node, &me, registration.as_ref(), &peer, &target).await?;
+        last = target;
     }
-    let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-    network::advertise_peer(&me, &net.peer_id().to_string(), &addrs)?;
-    if let Some(r) = &registration {
-        erc8004::publish(node.keys.as_ref(), r, &node.info.name, &net.peer_id(), &addrs).await?;
+    {
+        let (node, net, me) = (node.clone(), net.clone(), me.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(RECHECK).await;
+                let now: Vec<String> = net.published().await.iter().map(|a| a.to_string()).collect();
+                let target = to_publish(&last, &now, !live || started.elapsed() >= SETTLE);
+                if target.is_empty() || target == last {
+                    continue;
+                }
+                // A write that fails is tried again at the next check.
+                match publish(&node, &me, registration.as_ref(), &peer, &target).await {
+                    Ok(()) => last = target,
+                    Err(e) => eprintln!("peers: couldn't publish where the node is: {e}"),
+                }
+            }
+        });
     }
 
     let n = net.clone();
@@ -264,6 +410,47 @@ pub async fn find(node: &Node, query: &str) -> Option<(Vec<network::NetworkRoute
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_peer_port_stays_the_same_across_starts() {
+        let free = |_: u16| true;
+        let mut picks = [21_000u16, 22_000, 23_000].into_iter();
+        // The first start picks one and saves it; later starts keep it while it is free.
+        assert_eq!(choose_port(None, None, free, || picks.next().unwrap()), Ok((21_000, true)));
+        assert_eq!(choose_port(None, Some(21_000), free, || unreachable!()), Ok((21_000, false)));
+        // Taken by something else: a fresh free one, saved.
+        let mut picks = [21_000u16, 22_000].into_iter();
+        assert_eq!(choose_port(None, Some(21_000), |p| p != 21_000, || picks.next().unwrap()), Ok((22_000, true)));
+        // The owner's choice wins, isn't saved, and must be a port.
+        assert_eq!(choose_port(Some("4001"), Some(21_000), free, || unreachable!()), Ok((4001, false)));
+        assert!(choose_port(Some("forty"), None, free, || 21_000).is_err());
+        assert!(choose_port(Some("0"), None, free, || 21_000).is_err());
+    }
+
+    #[test]
+    fn unchanged_addresses_are_not_published_again() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let last = v(&["/ip4/203.0.113.9/tcp/4001", "/ip4/100.64.0.7/tcp/4001"]);
+        // The same set in another order is what was published.
+        assert_eq!(to_publish(&last, &v(&["/ip4/100.64.0.7/tcp/4001", "/ip4/203.0.113.9/tcp/4001"]), true), last);
+        // Just after a restart, an address peers haven't confirmed again yet is kept; a new one is added at once.
+        assert_eq!(to_publish(&last, &v(&["/ip4/100.64.0.7/tcp/4001"]), false), last);
+        assert_eq!(
+            to_publish(&last, &v(&["/ip4/100.64.0.7/tcp/4001", "/ip4/192.168.1.4/tcp/4001"]), false),
+            v(&["/ip4/100.64.0.7/tcp/4001", "/ip4/192.168.1.4/tcp/4001", "/ip4/203.0.113.9/tcp/4001"])
+        );
+        // Once the node has run a while, one nobody reaches any more goes.
+        assert_eq!(to_publish(&last, &v(&["/ip4/100.64.0.7/tcp/4001"]), true), v(&["/ip4/100.64.0.7/tcp/4001"]));
+    }
+
+    #[test]
+    fn the_owner_names_addresses_comma_separated() {
+        assert_eq!(announced(" /ip4/203.0.113.9/tcp/4001, nonsense ,,/ip6/2001:db8::7/udp/4001/quic-v1"), [
+            "/ip4/203.0.113.9/tcp/4001".parse::<Multiaddr>().unwrap(),
+            "/ip6/2001:db8::7/udp/4001/quic-v1".parse().unwrap()
+        ]);
+        assert!(announced("").is_empty());
+    }
 
     #[test]
     fn the_market_is_the_middle_fee() {
