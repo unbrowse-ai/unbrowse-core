@@ -6,6 +6,7 @@ mod browsers;
 mod chain;
 mod erc8004;
 mod frames;
+mod import;
 mod learn;
 mod network;
 mod peers;
@@ -767,6 +768,7 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "claim_now" => out(claim_now(node).await?),
         "board" => out(board(node).await?),
         "browsers" => out(browsers::view()),
+        "import_session" => out(serde_json::json!({ "cookies": import::session(&arg::<String>(a, "host")?)? })),
         "update_status" => out(update::status()),
         "choose_browser" => out(browsers::choose(arg(a, "path")?)?),
         "download_browser" => {
