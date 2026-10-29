@@ -15,6 +15,7 @@ mod rank;
 mod run;
 mod socket;
 mod store;
+mod telemetry;
 mod update;
 mod vault;
 
@@ -928,6 +929,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("wallet") {
         std::process::exit(wallet_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("telemetry") {
+        std::process::exit(telemetry::cli(&args[2..]));
+    }
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
     passkey::announce();
@@ -1020,6 +1024,7 @@ fn main() {
             }
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
+        telemetry::start(&node.info.version, DEV);
         if let Err(e) = api::serve(node, port, owner_token).await {
             eprintln!("agent API: {e}");
             std::process::exit(1);

@@ -1,0 +1,22 @@
+{
+  "fields": ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class"],
+  "required": ["event", "version", "os", "install_id", "outcome"],
+  "events": ["node_start", "tool_call"],
+  "tools": [
+    "unbrowse_search",
+    "unbrowse_do",
+    "unbrowse_browse",
+    "unbrowse_call",
+    "/v1/routes",
+    "/v1/do",
+    "/v1/browse",
+    "/v1/routes/{id}/call",
+    "/v1/remote/call/{id}"
+  ],
+  "outcomes": ["ok", "failed", "error"],
+  "error_classes": ["bad_request", "unauthorized", "payment_required", "forbidden", "not_found", "conflict", "unavailable", "internal", "site", "other"],
+  "oses": ["macos", "linux", "windows", "other"],
+  "max_duration_ms": 86400000,
+  "max_events": 100,
+  "max_body_bytes": 65536
+}
