@@ -185,6 +185,19 @@ jobs:
       - run: zig build test
       - run: zig build
 
+  telemetry:
+    name: Telemetry worker
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: unbrowse-telemetry
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: node --test test/*.test.mjs
+
   settlement:
     name: Settlement contracts
     runs-on: blacksmith-2vcpu-ubuntu-2404
