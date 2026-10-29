@@ -247,28 +247,59 @@ pub fn keep_new(dev: bool, r: &Ref, who: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The values a call sends, and the secrets filled into them from the vault, each beside the reference that named
+/// it: whatever the call hands back says the reference where the site said the secret.
+#[derive(Clone, Debug, Default)]
+pub struct Filled {
+    pub values: std::collections::HashMap<String, String>,
+    /// (the secret, the reference that named it)
+    pub secrets: Vec<(String, String)>,
+}
+
+impl Filled {
+    /// Values a caller sent with nothing filled from the vault.
+    pub fn plain(values: std::collections::HashMap<String, String>) -> Self {
+        Filled { values, secrets: Vec::new() }
+    }
+}
+
+/// Every place a call of `route` sends input `name`, as an address: each request whose fields take it, or the socket
+/// whose frame carries it.
+fn destinations(route: &store::Route, name: &str) -> Vec<String> {
+    if let Some(s) = &route.socket {
+        let carries = s.frame.iter().any(|p| matches!(p, store::Piece::Input { name: n } if n == name));
+        return if carries { vec![s.url.clone()] } else { Vec::new() };
+    }
+    route
+        .graph
+        .steps
+        .iter()
+        .filter(|s| s.fields.iter().any(|f| matches!(&f.class, unbrowse_learn::Class::Input { name: n, .. } if n == name)))
+        .map(|s| s.url.clone())
+        .collect()
+}
+
+/// Whether a login may be sent to `address`: over an encrypted connection, to a host on the login's own site.
+fn may_carry(r: &Ref, address: &str) -> bool {
+    let Ok(u) = url::Url::parse(&address.replace('{', "%7B").replace('}', "%7D")) else { return false };
+    matches!(u.scheme(), "https" | "wss") && u.host_str().is_some_and(|h| r.fits(h))
+}
+
 /// The values a call sends, with every vault login filled in. A secret input bound to a login when the route was
 /// learned (the login was typed from the vault then, into its own site) takes it again; a caller may name one for a
-/// secret input too, if it is the route's own site's. Only a secret input takes a login: anything else a route sends,
+/// secret input too. Either way the login goes only where every request (or socket) that carries it is on the
+/// login's own site, over an encrypted connection. Only a secret input takes a login: anything else a route sends,
 /// the site may show to others.
-pub fn fill_inputs(
-    dev: bool,
-    keys: &dyn KeyStore,
-    route: &store::Route,
-    given: &std::collections::HashMap<String, String>,
-) -> Result<std::collections::HashMap<String, String>, String> {
+pub fn fill_inputs(dev: bool, keys: &dyn KeyStore, route: &store::Route, given: &std::collections::HashMap<String, String>) -> Result<Filled, String> {
     let mut out = given.clone();
+    let mut secrets = Vec::new();
     for (name, value) in given {
         if Ref::parse(value).is_some() && !route.inputs.iter().any(|i| &i.name == name) {
             return Err(format!("the route has no input {name} to fill a vault login into"));
         }
     }
     for i in &route.inputs {
-        let (value, bound) = match (given.get(&i.name), &i.default) {
-            (Some(v), _) => (v, false),
-            (None, Some(d)) => (d, true),
-            (None, None) => continue,
-        };
+        let Some(value) = given.get(&i.name).or(i.default.as_ref()) else { continue };
         let Some(r) = Ref::parse(value) else { continue };
         if !i.secret {
             return Err(format!("{} isn't a secret input: a vault login goes only where the site checks it, never where it may show it", i.name));
@@ -276,12 +307,17 @@ pub fn fill_inputs(
         if r.new {
             return Err("vault:new: makes a login while browsing a sign-up page; a call takes a login that exists".into());
         }
-        if !bound && !r.fits(&route.site) {
+        if !r.fits(&route.site) {
             return Err(format!("{} is the login for {}, and this route calls {}: a login goes only to its own site", r.name(), r.site, route.site));
         }
-        out.insert(i.name.clone(), secret_for(dev, keys, &r)?);
+        if let Some(to) = destinations(route, &i.name).into_iter().find(|to| !may_carry(&r, to)) {
+            return Err(format!("{} is the login for {}, and this route sends {} to {to}: a login goes only to its own site, encrypted", r.name(), r.site, i.name));
+        }
+        let secret = secret_for(dev, keys, &r)?;
+        secrets.push((secret.clone(), r.name()));
+        out.insert(i.name.clone(), secret);
     }
-    Ok(out)
+    Ok(Filled { values: out, secrets })
 }
 
 /// One login read from an export.
@@ -515,6 +551,74 @@ mod tests {
         assert_eq!((p.site.as_str(), p.account.as_str(), p.port()), ("example.org:2083", "admin", Some(2083)));
         assert_eq!(p.name(), "vault:example.org:2083:admin");
         assert_eq!(Ref::parse("vault:github.com:me").unwrap().port(), None);
+    }
+
+    /// A route whose steps are at `urls`, each taking the secret input `pw` (the last is the target).
+    fn route_sending_pw(urls: &[&str], default: Option<&str>) -> store::Route {
+        let steps: Vec<serde_json::Value> = urls
+            .iter()
+            .enumerate()
+            .map(|(n, u)| {
+                serde_json::json!({ "exchange": n, "method": "POST", "status": 200, "url": u, "needs_browser": false, "sets_cookie": false,
+                    "fields": [{ "loc": { "in": "header", "key": "x-pw" }, "class": "input", "name": "pw", "secret": true, "default": default }] })
+            })
+            .collect();
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
+        store::Route::from_graph("r".into(), "sign in".into(), "https://example.com/".into(), graph).unwrap()
+    }
+
+    fn with_login() -> unbrowse_core::MemoryStore {
+        store::scratch_home("vault-fill");
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let login = Login { site: "example.com".into(), account: "me".into(), kind: "derived".into(), counter: 0, created: 0, code: false };
+        store::write_json(&path(), &vec![login]).unwrap();
+        keys
+    }
+
+    fn given(v: &str) -> std::collections::HashMap<String, String> {
+        std::collections::HashMap::from([("pw".to_string(), v.to_string())])
+    }
+
+    #[test]
+    fn a_vault_login_goes_only_to_requests_on_its_own_site() {
+        let keys = with_login();
+        let ok = route_sending_pw(&["https://auth.example.com/session", "https://example.com/api"], None);
+        let filled = fill_inputs(false, &keys, &ok, &given("vault:example.com:me")).unwrap();
+        assert_ne!(filled.values["pw"], "vault:example.com:me");
+        assert_eq!(filled.secrets, [(filled.values["pw"].clone(), "vault:example.com:me".to_string())]);
+        // An earlier step on another site would carry it there: refused, though the target is the login's.
+        let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], None);
+        assert!(fill_inputs(false, &keys, &off, &given("vault:example.com:me")).is_err());
+        // Never in the clear.
+        let plain = route_sending_pw(&["http://example.com/api"], None);
+        assert!(fill_inputs(false, &keys, &plain, &given("vault:example.com:me")).is_err());
+    }
+
+    #[test]
+    fn a_bound_vault_default_is_checked_like_a_given_one() {
+        let keys = with_login();
+        let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], Some("vault:example.com:me"));
+        assert!(fill_inputs(false, &keys, &off, &Default::default()).is_err());
+        let on = route_sending_pw(&["https://example.com/api"], Some("vault:example.com:me"));
+        assert!(fill_inputs(false, &keys, &on, &Default::default()).is_ok());
+    }
+
+    #[test]
+    fn a_vault_login_goes_only_to_a_socket_on_its_own_site() {
+        let keys = with_login();
+        let mut r = route_sending_pw(&["https://example.com/api"], None);
+        r.graph.steps.clear();
+        r.socket = Some(store::SocketRoute {
+            url: "wss://chat.other.example/ws".into(),
+            headers: vec![],
+            opening: vec![],
+            server_first: false,
+            frame: vec![store::Piece::Input { name: "pw".into() }],
+        });
+        assert!(fill_inputs(false, &keys, &r, &given("vault:example.com:me")).is_err());
+        r.socket.as_mut().unwrap().url = "wss://chat.example.com/ws".into();
+        assert!(fill_inputs(false, &keys, &r, &given("vault:example.com:me")).is_ok());
     }
 
     /// A login goes to its own site and its subdomains, never a lookalike.
