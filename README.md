@@ -48,6 +48,10 @@ cargo run --bin unbrowse-node
 cd unbrowse-node/window && zig build run
 ```
 
+Passwords, a site's cookies and passkeys import from the window's Vault or from a shell with no window
+(`unbrowse vault import export.csv`, `unbrowse vault session <host>`, `unbrowse passkey import <file>`):
+[unbrowse-node/README.md](unbrowse-node/README.md#imports-from-the-window-or-a-shell).
+
 Make an agent key in the window (Wallet, New agent key), then connect an agent:
 
 ```bash
@@ -63,7 +67,9 @@ and every commit on `main` that passes is released with a semantic version: the 
 A headless browser has no authenticator, so a site that asks for a passkey ("verify it's you") stops an agent until a
 person acts. The node can keep a site's passkey in its vault and answer that prompt itself. It is off until you turn
 it on (`unbrowse-node passkey on`, or `UNBROWSE_PASSKEYS=1`), and each site is enrolled by hand, once, while you are
-signed in there: the node never enrols one on its own. The passkey is sealed in the vault under a key derived from the
+signed in there: the node never enrols one on its own. A passkey a password manager exported (Bitwarden, CXF,
+KeePassXC) can be imported instead; iCloud Keychain, Google Password Manager, Windows Hello and security keys don't let
+one out. The passkey is sealed in the vault under a key derived from the
 root key, and it never goes to the network, a peer or a log.
 
 **The risk, plainly: whoever controls your node can sign in as you on every site you enrolled.** That includes any

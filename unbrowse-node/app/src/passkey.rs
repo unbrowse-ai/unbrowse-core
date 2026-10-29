@@ -292,6 +292,224 @@ fn note(dir: &Path, who: &str, site: &str, what: &str, note: Option<String>) {
     });
 }
 
+// ---- importing ----
+//
+// A passkey leaves its authenticator only where the authenticator lets it. Password managers that keep passkeys as
+// data can export them: Bitwarden in its unencrypted JSON export (`login.fido2Credentials`), any manager that writes
+// the FIDO Alliance's Credential Exchange Format (a `passkey` credential), and KeePassXC one at a time (`.passkey`).
+// The private key in each is a PKCS#8 key, which the browser's virtual authenticator takes as it is. Platform
+// authenticators don't let one out to a file: iCloud Keychain and Google Password Manager hand passkeys only to another
+// credential manager app on the same device (the Credential Exchange Protocol), and Windows Hello and security keys
+// never release them. For those sites the owner enrols a new passkey for the node instead ([`enrol`]).
+
+/// Where a passkey import's reader finds nothing it can use, and what the owner can do instead.
+pub const NONE_IN_FILE: &str = "no passkeys in this file. A passkey comes out of a password manager that exports them: Bitwarden's unencrypted .json export, a FIDO Credential Exchange (CXF) .json, or KeePassXC's .passkey. iCloud Keychain, Google Password Manager, Windows Hello and security keys never let one out to a file: for those sites, enrol a new passkey for the node with `unbrowse-node passkey enrol <site>`";
+
+/// What a passkey import did: the passkeys it kept (no credential, key or counter), and counts of the rest.
+#[derive(Debug, Default, Serialize)]
+pub struct Imported {
+    pub added: Vec<View>,
+    /// Already in the vault: the vault's own copy, with its counter, is kept.
+    pub known: usize,
+    /// Passkeys left out, counted by why.
+    pub skipped: Vec<(String, usize)>,
+}
+
+/// How many passkeys an export holds, read without a key: to say what an import would take while passkeys are off.
+pub fn count_in(text: &str) -> usize {
+    let (found, skipped) = read_export(text);
+    found.len() + skipped.iter().map(|(_, n)| n).sum::<usize>()
+}
+
+/// Imports the passkeys in an export into the vault, sealed like an enrolled one. Off unless passkeys are on.
+pub fn import(text: &str, keys: &dyn KeyStore, who: &str) -> Result<Imported, String> {
+    if !enabled() {
+        return Err(OFF.into());
+    }
+    import_in(&store::home(), &sealer(keys)?, text, who)
+}
+
+fn import_in(dir: &Path, sealer: &Sealer, text: &str, who: &str) -> Result<Imported, String> {
+    if serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}').trim()).is_ok_and(|v| encrypted(&v)) {
+        return Err("this export is encrypted: export it again as plain JSON, import it, then delete the file".into());
+    }
+    let (found, skipped) = read_export(text);
+    if found.is_empty() && skipped.is_empty() {
+        return Err(NONE_IN_FILE.into());
+    }
+    let mut done = Imported { skipped, ..Default::default() };
+    for s in found {
+        if list_in(dir).iter().any(|p| p.id == short_id(&s.credential_id)) {
+            done.known += 1;
+            continue;
+        }
+        let p = keep(dir, sealer, &s)?;
+        let account = if p.account.is_empty() { String::new() } else { format!(" for {}", p.account) };
+        note(dir, who, &p.site, &format!("Imported a passkey{account}"), None);
+        done.added.push(View::from(&p));
+    }
+    Ok(done)
+}
+
+/// The passkeys in an export, whichever manager wrote it, and counts of those left out by why. Every object in the
+/// JSON is looked at, so the envelope (Bitwarden's items, CXF's accounts, a lone `.passkey`) doesn't matter: a passkey
+/// is known by its fields.
+fn read_export(text: &str) -> (Vec<Secret>, Vec<(String, usize)>) {
+    let Ok(v) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}').trim()) else { return (Vec::new(), Vec::new()) };
+    if encrypted(&v) {
+        return (Vec::new(), Vec::new());
+    }
+    let (mut found, mut skipped) = (Vec::new(), Vec::<(String, usize)>::new());
+    let mut each = |c: &Value| {
+        let Some(read) = exported(c) else { return };
+        match read {
+            Ok(s) if !found.iter().any(|f: &Secret| f.credential_id == s.credential_id) => found.push(s),
+            Ok(_) => {}
+            Err(why) => match skipped.iter_mut().find(|(w, _)| *w == why) {
+                Some((_, n)) => *n += 1,
+                None => skipped.push((why, 1)),
+            },
+        }
+    };
+    walk(&v, &mut each);
+    (found, skipped)
+}
+
+/// Whether an export is encrypted (Bitwarden's account- or password-protected export): its fields don't read here.
+fn encrypted(v: &Value) -> bool {
+    v["encrypted"].as_bool() == Some(true) || v["passwordProtected"].as_bool() == Some(true)
+}
+
+fn walk(v: &Value, f: &mut impl FnMut(&Value)) {
+    match v {
+        Value::Object(m) => {
+            f(v);
+            m.values().for_each(|x| walk(x, f));
+        }
+        Value::Array(a) => a.iter().for_each(|x| walk(x, f)),
+        _ => {}
+    }
+}
+
+/// One passkey read from an export, if `c` is one: `None` when it isn't a passkey at all, `Err` with why when it is
+/// one the node can't use.
+fn exported(c: &Value) -> Option<Result<Secret, String>> {
+    let s = |k: &str| c.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
+    // Bitwarden: keyValue (base64url PKCS#8), credentialId ("b64.<base64url>" or a UUID), counter and discoverable as strings.
+    // CXF: a "passkey" credential with key (base64url PKCS#8). KeePassXC: privateKey (PEM) and relyingParty.
+    let (key, credential_id, rp_id, user_name, counter, resident) = if c.get("keyValue").is_some() && c.get("rpId").is_some() {
+        if !matches!(s("keyAlgorithm").as_str(), "" | "ECDSA") || !matches!(s("keyCurve").as_str(), "" | "P-256") {
+            return Some(Err(UNSUPPORTED.into()));
+        }
+        let counter = c.get("counter").and_then(|n| n.as_u64().or_else(|| n.as_str().and_then(|t| t.trim().parse().ok()))).unwrap_or(0);
+        (b64(&s("keyValue")), bitwarden_id(&s("credentialId")), s("rpId"), s("userName"), counter, s("discoverable") != "false")
+    } else if c.get("type").and_then(Value::as_str) == Some("passkey") && c.get("key").is_some() {
+        (b64(&s("key")), b64(&s("credentialId")), s("rpId"), s("username"), 0, true)
+    } else if c.get("privateKey").is_some() && c.get("relyingParty").is_some() {
+        (pem(&s("privateKey")), b64(&s("credentialId")), s("relyingParty"), s("username"), 0, true)
+    } else {
+        return None;
+    };
+    let (Some(key), Some(credential_id)) = (key, credential_id) else { return Some(Err("its key or id doesn't read".into())) };
+    let rp_id = rp_id.trim_start_matches("https://").trim_end_matches('/').to_ascii_lowercase();
+    if site_of(&rp_id).is_empty() || !(rp_id.contains('.') || rp_id == "localhost") {
+        return Some(Err("it names no site".into()));
+    }
+    if !p256(&key) {
+        return Some(Err(UNSUPPORTED.into()));
+    }
+    let user_handle = ["userHandle"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)).and_then(b64).map(|h| STD.encode(h)).unwrap_or_default();
+    Some(Ok(Secret {
+        credential_id: STD.encode(credential_id),
+        rp_id,
+        user_handle,
+        private_key: STD.encode(&*key),
+        sign_count: counter,
+        resident,
+        user_name,
+        // A password manager's passkeys are synced ones: backup-eligible and backed up, as the site saw them made.
+        backup_eligibility: Some(true),
+        backup_state: Some(true),
+    }))
+}
+
+const UNSUPPORTED: &str = "not a P-256 key (the browser's authenticator signs with ECDSA P-256 only)";
+
+const STD: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// Bytes from base64 in either alphabet, padded or not, as exporters write it.
+fn b64(text: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let clean: String = text.chars().filter(|c| !c.is_whitespace() && *c != '=').map(|c| match c {
+        '+' => '-',
+        '/' => '_',
+        c => c,
+    }).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(clean).ok().map(zeroize::Zeroizing::new)
+}
+
+/// A Bitwarden credential id: `b64.` and base64url, or a UUID (its 16 bytes), as Bitwarden's clients encode it.
+fn bitwarden_id(text: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    if let Some(rest) = text.strip_prefix("b64.") {
+        return b64(rest);
+    }
+    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    if hex.len() == 32 {
+        if let Ok(bytes) = hex::decode(&hex) {
+            return Some(zeroize::Zeroizing::new(bytes));
+        }
+    }
+    b64(text)
+}
+
+/// A PEM private key's DER: a PKCS#8 key as it is, a SEC1 EC key wrapped into PKCS#8 for P-256.
+fn pem(text: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let label = text.lines().find_map(|l| l.trim().strip_prefix("-----BEGIN ")?.strip_suffix("-----").map(String::from))?;
+    let body: String = text.lines().filter(|l| !l.trim().starts_with("-----")).collect();
+    let der = b64(&body)?;
+    match label.as_str() {
+        "PRIVATE KEY" => Some(der),
+        // A SEC1 key names its curve inside; PKCS#8 wraps it with the algorithm in front.
+        "EC PRIVATE KEY" if contains(&der, P256) => {
+            let mut algo = vec![0x30, (EC_KEY.len() + P256.len()) as u8];
+            algo.extend_from_slice(EC_KEY);
+            algo.extend_from_slice(P256);
+            let mut body = vec![0x02, 0x01, 0x00];
+            body.extend_from_slice(&algo);
+            body.extend(der_len(0x04, der.len()));
+            body.extend_from_slice(&der);
+            let mut out = der_len(0x30, body.len());
+            out.extend_from_slice(&body);
+            Some(zeroize::Zeroizing::new(out))
+        }
+        _ => None,
+    }
+}
+
+/// A DER tag and length.
+fn der_len(tag: u8, n: usize) -> Vec<u8> {
+    match n {
+        0..=0x7f => vec![tag, n as u8],
+        0x80..=0xff => vec![tag, 0x81, n as u8],
+        _ => vec![tag, 0x82, (n >> 8) as u8, n as u8],
+    }
+}
+
+/// The DER of the EC public key algorithm (1.2.840.10045.2.1) and of the P-256 curve (1.2.840.10045.3.1.7).
+const EC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const P256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+/// Whether a PKCS#8 key is an EC key on P-256: its algorithm and curve are both named in it.
+fn p256(der: &[u8]) -> bool {
+    der.first() == Some(&0x30) && contains(der, EC_KEY) && contains(der, P256)
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
 // ---- the browser's authenticator ----
 
 /// Where a browser's DevTools answer: the node's own browser for a site, or an address the owner gave.
@@ -1054,6 +1272,123 @@ const signin = (n = 5) => tries(n, async (signal) => {
         wait_for("the refusal", || std::fs::read_to_string(dir.join("activity.jsonl")).unwrap_or_default().contains("Refused a passkey"));
         assert_eq!(list_in(&dir).len(), 1);
         drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A P-256 key made for these tests (PKCS#8 and its public key, base64url), and a P-384 one the authenticator
+    /// can't sign with. Fixtures only: no site knows them.
+    const P256_PKCS8: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQImqJmqdSbqyOcnAN-Ifwmczrin9qbfTxx-8Mo7AuGahRANCAAQG3gg1HpE2n-V5c6rNd6N1BgO0JVotAdG62MzBn2jNDyw5pXpVQ-_0NtIUtFS60OEkQ-LM6LNLrsk4UxnYMd3o";
+    const P256_SPKI: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEBt4INR6RNp_leXOqzXejdQYDtCVaLQHRutjMwZ9ozQ8sOaV6VUPv9DbSFLRUutDhJEPizOizS67JOFMZ2DHd6A";
+    const P384_PKCS8: &str = "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDB4v35HV7wxW6ZEEp1ahHGe7Xtwo7UfmBP13l2WQqdSaPCBLhkZUiT7JPgP-wlQsOChZANiAASGejDzEZotO-aWDFAZSzKPhqnLhDOsOe2Se_iWOHRv1Di0ZlqxEiJRIdlPGyguLyDnbVPOFx6T91GNCFeu2t8lIKCGApAhmzRqD6rE-hUC4l-xUdUJfgnrcbRH_kJUt7E";
+    const P256_SEC1_PEM: &str = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIECJqiZqnUm6sjnJwDfiH8JnM64p/am308cfvDKOwLhmoAoGCCqGSM49\nAwEHoUQDQgAEBt4INR6RNp/leXOqzXejdQYDtCVaLQHRutjMwZ9ozQ8sOaV6VUPv\n9DbSFLRUutDhJEPizOizS67JOFMZ2DHd6A==\n-----END EC PRIVATE KEY-----\n";
+
+    /// A Bitwarden export with one passkey on `rp`, its credential id `b64.<id>`.
+    fn bitwarden(rp: &str, id_b64url: &str, key: &str) -> String {
+        json!({ "encrypted": false, "items": [{ "type": 1, "name": "Demo", "login": {
+            "uris": [{ "uri": format!("https://{rp}/") }], "username": "me@demo.example", "password": null, "totp": null,
+            "fido2Credentials": [{ "credentialId": format!("b64.{id_b64url}"), "keyType": "public-key", "keyAlgorithm": "ECDSA",
+                "keyCurve": "P-256", "keyValue": key, "rpId": rp, "userHandle": "dXNlci0x", "userName": "me@demo.example",
+                "counter": "7", "rpName": "Demo", "userDisplayName": "Me", "discoverable": "true", "creationDate": "2026-01-01T00:00:00Z" }] } }] })
+        .to_string()
+    }
+
+    /// Each manager that exports passkeys writes them its own way; each reads into the credential the browser's
+    /// authenticator takes: the id and user handle as bytes, the PKCS#8 key, the counter, the site. A key on a curve
+    /// the authenticator can't sign with is counted, never kept, and a file with no passkey reads as none.
+    #[test]
+    fn a_passkey_export_is_read_whoever_wrote_it() {
+        let std_of = |b64url: &str| STD.encode(&*b64(b64url).unwrap());
+        let (found, skipped) = read_export(&bitwarden("shop.example", "AQIDBA", P256_PKCS8));
+        assert!(skipped.is_empty());
+        let s = &found[0];
+        assert_eq!((s.credential_id.as_str(), s.rp_id.as_str(), s.user_handle.as_str(), s.user_name.as_str()), ("AQIDBA==", "shop.example", "dXNlci0x", "me@demo.example"));
+        assert_eq!((s.private_key.clone(), s.sign_count, s.resident), (std_of(P256_PKCS8), 7, true));
+
+        // Bitwarden's own passkeys have a UUID for an id: its 16 bytes.
+        let uuid = bitwarden("shop.example", "x", P256_PKCS8).replace("b64.x", "0f8fad5b-d9cb-469f-a165-70867728950e");
+        assert_eq!(read_export(&uuid).0[0].credential_id, STD.encode(hex::decode("0f8fad5bd9cb469fa16570867728950e").unwrap()));
+
+        let cxf = json!({ "version": { "major": 1, "minor": 0 }, "exporterRpId": "manager.example", "accounts": [{ "id": "a", "items": [{ "id": "i", "title": "Shop",
+            "credentials": [{ "type": "passkey", "credentialId": "AQIDBA", "rpId": "shop.example", "username": "me", "userDisplayName": "Me", "userHandle": "dXNlci0x", "key": P256_PKCS8 }] }] }] });
+        let (found, _) = read_export(&cxf.to_string());
+        assert_eq!((found[0].credential_id.as_str(), found[0].private_key.clone(), found[0].user_name.as_str()), ("AQIDBA==", std_of(P256_PKCS8), "me"));
+
+        let pkcs8_pem = format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", STD.encode(&*b64(P256_PKCS8).unwrap()));
+        for key in [pkcs8_pem.as_str(), P256_SEC1_PEM] {
+            let keepassxc = json!({ "credentialId": "AQIDBA", "privateKey": key, "relyingParty": "shop.example", "url": "https://shop.example", "userHandle": "dXNlci0x", "username": "me" });
+            let (found, skipped) = read_export(&keepassxc.to_string());
+            assert!(skipped.is_empty(), "{skipped:?}");
+            let der = STD.decode(&found[0].private_key).unwrap();
+            assert!(p256(&der), "a P-256 PKCS#8 key");
+        }
+
+        let (found, skipped) = read_export(&bitwarden("shop.example", "AQIDBA", P384_PKCS8).replace("P-256", "P-384"));
+        assert!(found.is_empty());
+        assert_eq!(skipped, [(UNSUPPORTED.to_string(), 1)]);
+        let (found, skipped) = read_export(&bitwarden("shop.example", "AQIDBA", P384_PKCS8));
+        assert!(found.is_empty() && skipped.len() == 1, "a P-384 key labelled P-256 is still refused");
+        assert_eq!(read_export(r#"{"items":[{"login":{"username":"me","password":"pw"}}]}"#).0.len(), 0);
+        assert_eq!(count_in("url,username,password\nhttps://a.example,me,pw\n"), 0);
+    }
+
+    /// An imported passkey is sealed like an enrolled one, with nothing secret on disk, and importing it again keeps
+    /// the vault's copy (and its counter).
+    #[test]
+    fn an_imported_passkey_is_sealed_and_kept_once() {
+        let (dir, keys) = (temp("import"), root());
+        let sealer = sealer(&keys).unwrap();
+        let text = bitwarden("shop.example", "AQIDBAUG", P256_PKCS8);
+        let done = import_in(&dir, &sealer, &text, "You").unwrap();
+        assert_eq!(done.added.len(), 1);
+        assert_eq!((done.added[0].site.as_str(), done.added[0].account.as_str()), ("shop.example", "me@demo.example"));
+        let disk = std::fs::read_to_string(file(&dir)).unwrap();
+        let key = STD.encode(&*b64(P256_PKCS8).unwrap());
+        assert!(!disk.contains(&key[..40]) && !disk.contains("AQIDBAUG") && !disk.contains(P256_PKCS8), "{disk}");
+        let opened = secrets_for(&dir, &sealer, "shop.example");
+        assert_eq!(opened[0].1.private_key, key);
+        set_count(&dir, &sealer, &done.added[0].id, 12, None).unwrap();
+        let again = import_in(&dir, &sealer, &text, "You").unwrap();
+        assert_eq!((again.added.len(), again.known), (0, 1));
+        assert_eq!(secrets_for(&dir, &sealer, "shop.example")[0].1.sign_count, 12, "the vault's counter is kept");
+        let log = std::fs::read_to_string(dir.join("activity.jsonl")).unwrap();
+        assert!(log.contains("Imported a passkey for me@demo.example") && !log.contains("AQIDBAUG"));
+        assert!(import_in(&dir, &sealer, "{\"items\":[]}", "You").unwrap_err().contains("never let one out"));
+        let locked = text.replacen("\"encrypted\":false", "\"encrypted\":true", 1);
+        assert!(import_in(&dir, &sealer, &locked, "You").unwrap_err().contains("encrypted"), "an encrypted export is refused, not misread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End to end: a site registered a passkey somewhere else (its public key is on the site's server); the owner
+    /// imports the password manager's export of it, and a browser with an empty profile signs in with it from the
+    /// vault alone. The site checks the signature against the key it registered.
+    #[test]
+    fn an_imported_passkey_signs_in_from_the_vault() {
+        std::env::set_var("UNBROWSE_PASSKEYS", "1");
+        let (dir, keys) = (temp("import-e2e"), root());
+        let port = serve_demo();
+        let page = format!("http://localhost:{port}/");
+        let id = "q83vASNFZ4mrze8BI0VniQ";
+        {
+            use std::io::{Read, Write};
+            let body = json!({ "id": id, "key": STD.encode(&*b64(P256_SPKI).unwrap()) }).to_string();
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(c, "POST /register HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut answer = String::new();
+            let _ = c.read_to_string(&mut answer);
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        }
+        let done = import_in(&dir, &sealer(&keys).unwrap(), &bitwarden("localhost", id, P256_PKCS8), "You").unwrap();
+        assert_eq!(done.added.len(), 1);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let browser = Chrome::launch("import-e2e");
+        assert!(run_on_page(&rt, &browser.ws, &page, "signin(1)").is_err(), "no authenticator, no sign-in");
+        assert_eq!(hold("localhost", &Browser::At(browser.ws.clone()), &keys, dir.clone()).unwrap(), 1);
+        let answer: Value = serde_json::from_str(&run_on_page(&rt, &browser.ws, &page, "signin()").expect("the site signs in")).unwrap();
+        assert_eq!(answer["id"], json!(id), "the imported passkey");
+        assert_eq!(answer["ok"], json!(true), "the site verified the signature: {answer}");
+        assert!(answer["count"].as_u64().unwrap() > 7, "the counter carries on from the export's: {answer}");
+        drop(browser);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -347,7 +347,8 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     if !r.fits(&host) {
         return Err(format!("{} is the login for {}, and this page is on {host}: the node fills a login only into its own site", r.name(), r.site));
     }
-    let password = crate::vault::secret_for(crate::DEV, keys, &r)?;
+    let keep = crate::vault_keep(Ok(keys))?;
+    let password = crate::vault::secret_for(&keep, keys, &r)?;
     // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
     // another site inside a page of the right one gets nothing.
     let on = unbrowse_learn::identity::site_of(&r.site);
@@ -365,7 +366,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
         note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
     });
     sent?;
-    crate::vault::keep_new(crate::DEV, &r, who)?;
+    crate::vault::keep_new(&keep, &r, who)?;
     {
         let mut filled = FILLED.lock().unwrap();
         filled.retain(|(s, p, ..)| !(s == &site && p == &password));
@@ -508,6 +509,17 @@ pub fn cdp_of(site: &str) -> Option<String> {
     let out = cli(&site).ok()?.args(["get", "cdp-url"]).output().ok()?;
     let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && url.starts_with("ws")).then_some(url)
+}
+
+/// The profile the node's browser for a site is running in, when one is running: a profile is open in one browser at
+/// a time, so anything else that writes to it goes through that browser.
+pub fn profile_in_use(site: &str) -> Option<PathBuf> {
+    let site = site_of(site);
+    if !sockets().join(format!("{}.sock", session_of(&site))).exists() {
+        return None;
+    }
+    let p = std::fs::read_to_string(profile_file(&sockets(), &site)).ok()?;
+    (!p.trim().is_empty()).then(|| PathBuf::from(p.trim()))
 }
 
 /// The last site browsed, if any.

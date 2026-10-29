@@ -14,6 +14,13 @@ const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 test("start and the node's own commands go to the node; the rest to unb", () => {
   assert.deepEqual(route(["start"]), { program: "unbrowse-node", args: [] });
   assert.deepEqual(route(["wallet", "show"]), { program: "unbrowse-node", args: ["wallet", "show"] });
+  // Imports run on the node from a shell, with no window: passwords and cookies under vault, passkeys under passkey.
+  assert.deepEqual(route(["vault", "import", "export.csv"]), { program: "unbrowse-node", args: ["vault", "import", "export.csv"] });
+  assert.deepEqual(route(["vault", "session", "github.com", "--from", "cookies.txt"]), {
+    program: "unbrowse-node",
+    args: ["vault", "session", "github.com", "--from", "cookies.txt"],
+  });
+  assert.deepEqual(route(["passkey", "import", "bitwarden.json"]), { program: "unbrowse-node", args: ["passkey", "import", "bitwarden.json"] });
   assert.deepEqual(route(["do", "search", "--url", "https://x.test"]), {
     program: "unb",
     args: ["do", "search", "--url", "https://x.test"],
