@@ -1,0 +1,20 @@
+// The telemetry worker. Not deployed by CI: see README.md for the first deploy.
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "unbrowse-telemetry",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-12",
+  "workers_dev": false,
+  "routes": [{ "pattern": "telemetry.unbrowse.ai", "custom_domain": true }],
+  "d1_databases": [
+    {
+      "binding": "TELEMETRY_DB",
+      "database_name": "unbrowse-telemetry",
+      // Made by `npx wrangler d1 create unbrowse-telemetry`; put its id here before the first deploy.
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  // Invocation logs would record each request's URL and headers, the caller's address among them: kept off, and the
+  // worker logs nothing itself.
+  "observability": { "enabled": false }
+}

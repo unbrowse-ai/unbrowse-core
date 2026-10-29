@@ -180,6 +180,15 @@ nodes sit. A new devnet forks Arc testnet, so it uses the real registry. A devne
 (`UNBROWSE_DEVNET_FORK=none`, or offline) has no registry: there the identity is the wallet address and the folder of
 node ads in `~/.unbrowse-network` (`UNBROWSE_NETWORK_DIR` moves it) stands in. The design is spec §53 in the papers.
 
+## Usage telemetry
+
+On by default in a release build, off in a dev build (`UNBROWSE_TELEMETRY=1` turns it on there). At each start the
+node says on stderr whether it is on and how to turn it off. `unbrowse-node telemetry [on | off]` shows or sets the
+choice, kept in `~/.unbrowse/telemetry.json` with the random install id; `UNBROWSE_TELEMETRY=0` overrides the file;
+`UNBROWSE_TELEMETRY_URL` sends elsewhere. An event is which tool ran, how it ended, how long it took, the version, the
+OS and the install id: the full list, and what is never sent, is in the [README](../README.md#usage-telemetry). The
+code is `app/src/telemetry.rs`; the worker that takes the events is [`unbrowse-telemetry`](../unbrowse-telemetry).
+
 ## Tests
 
 ```bash
