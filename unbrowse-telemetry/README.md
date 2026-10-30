@@ -58,18 +58,27 @@ POST https://telemetry.unbrowse.ai/v1/reports
 ```
 
 The fields, their lists and lengths are `reports` in [schema.json](schema.json), which the node's tests read too, with
-examples of the scrub and the fingerprint that both sides must produce. A report with any other field, a URL with a
-query, or a route with anything but its shape is refused whole. The text is scrubbed again here ([src/report.js](src/report.js)),
-whatever the node did: query strings, logins in URLs, emails, IP addresses, long numbers, hex, tokens and vault
-references.
+examples of the scrub and the fingerprint that both sides must produce (each scrub example lists what must not be
+left of it). A report with any other field, a URL with a query, or a route with anything but its shape is refused
+whole. The text is scrubbed again here ([src/report.js](src/report.js)), whatever the node did, after decoding and
+dropping hidden characters: query strings and fragments, logins in URLs, emails, IP addresses, numbers of nine digits
+or more however spaced, hex, tokens, values of fields named as secrets, and vault references; hosts keep only the
+site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page's path only its plain words.
 
-- **One problem, one issue.** The fingerprint is a hash of the kind, the tool, the route's method, host and path, and
-  the error's first line (numbers as `#`), or the summary when there is neither route nor error. The first report of a
-  fingerprint opens an issue, labelled `agent-report` and the kind, with the summary as its title and the rest in a
-  fixed template where every value sits in a code block (no markdown, link or mention renders). Later reports bump
-  its count and add a "seen again" comment at most once a day.
-- **Limits.** 20 reports an install a day, and 30 new issues a day from everyone, so a flood can't bury the
-  repository. The install id is only read for the first: D1 keeps today's count under `sha256(install_id:day)`.
+- **One problem, one issue.** The fingerprint is a hash of what the node says about a report, never an agent's free
+  text: the kind, the tool, the route's method, host and path, the page's host, the last failed call's class and
+  error (the node's own words: `Failed: step 2 of 2 answered 403`), and, for a report that says it is the node's, its
+  error. The first report of a fingerprint opens an issue, labelled `agent-report` and the kind, with the summary as
+  its title and the rest in a fixed template where every value sits in a code block (no markdown, link or mention
+  renders). Later reports bump its count and add a "seen again" comment, at most once a day, that holds only the
+  count: nothing a sender wrote. A problem whose issue was closed opens a new issue that names the old one. If D1 loses
+  a new issue's number, the next day's report finds it by its fingerprint (GitHub's search) before opening another.
+- **Limits.** 20 reports an install a day, 30 new issues and 100 comments a day from everyone, so a flood can't bury
+  the repository. The install id is the sender's own word, so its limit only slows an honest node; the daily caps hold
+  whatever ids are sent, and the edge rate limit below slows one address. D1 keeps today's count under
+  `sha256(install_id:day)`, and drops earlier days' counts by an index on the day.
+- **Source.** A report that says `source: "node"` is labelled as unverified in its issue: the relay can't tell a node
+  from anyone else.
 - **What D1 keeps** (`report_issues`, `report_limits` in [schema.sql](schema.sql)): each fingerprint's issue, kind,
   count and days, and today's counts. Never a report's text, which lives only in the public issue; never the install
   id itself, the caller's IP address or a header.
@@ -114,7 +123,11 @@ The relay answers 503 (and nodes keep their reports queued, for up to a week) un
    ```bash
    npx wrangler secret put GITHUB_TOKEN
    ```
-5. **Deploy**: `npx wrangler deploy`. Then a report from a node with reports on opens an issue; `REPORTS_REPO` in
+5. **A rate limit at the edge**, by IP, so one sender can't spend the day's issues and comments: in the Cloudflare
+   dashboard for `unbrowse.ai`, Security → WAF → Rate limiting rules, create a rule matching
+   `http.host eq "telemetry.unbrowse.ai" and http.request.uri.path eq "/v1/reports"`, counting by IP, 10 requests per
+   10 minutes, action Block for 1 hour. Cloudflare counts at its edge; the worker still never receives or keeps the IP.
+6. **Deploy**: `npx wrangler deploy`. Then a report from a node with reports on opens an issue; `REPORTS_REPO` in
    [wrangler.jsonc](wrangler.jsonc) says which repository.
 
 To stop filing at once, delete the secret (`npx wrangler secret delete GITHUB_TOKEN`): the relay answers 503 and

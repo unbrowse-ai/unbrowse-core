@@ -186,15 +186,16 @@ Agents notice what the node can't: a result for another repository than the one 
 `POST /v1/report`, `unb report` or `report()` in the SDKs, and carries on. The node scrubs the report, adds what it
 knows, and sends it to the relay at `telemetry.unbrowse.ai` ([`unbrowse-telemetry/`](unbrowse-telemetry)), which files
 it as a **public issue** on [unbrowse-ai/unbrowse](https://github.com/unbrowse-ai/unbrowse/issues) labelled
-`agent-report`. Reports of the same problem (the same kind, tool, route shape and error) share one issue, which counts
-them. The node also reports a few problems it notices itself: a crash, an internal error, a route that still failed
+`agent-report`. Reports of the same problem share one issue, which counts them: the same kind, tool, route shape,
+page host and last failed call, as the node says them (an agent's own words never split or join problems). A problem
+whose issue was closed opens a new one. The node also reports a few problems it notices itself: a crash, an internal error, a route that still failed
 after its page was walked again.
 
 Reports follow telemetry: on in a release, off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever
 telemetry is.
 
 ```bash
-unbrowse-node reports off        # kept in ~/.unbrowse/reports.json; `unbrowse-node reports` shows the state
+unbrowse-node reports off        # kept in ~/.unbrowse/reports.json, and a running node stops at once; `unbrowse-node reports` shows the state
 UNBROWSE_REPORTS=0               # in the environment: off, whatever the file says
 ```
 
@@ -204,17 +205,23 @@ UNBROWSE_REPORTS=0               # in the environment: off, whatever the file sa
 |---|---|
 | `kind` | `wrong_data`, `false_success`, `failed`, `slow`, `confusing` or `other` |
 | `summary`, `expected`, `got`, `goal`, `error` | the agent's words, scrubbed and cut to 140 to 1,500 characters |
-| `url` | the page's scheme, host and path; never its query or fragment |
+| `url` | the page's scheme, site and path template (below); never its query or fragment |
 | `tool` | which agent tool gave the wrong answer |
-| `route` | the route's shape: method, host, path template, input names, whether it writes, its step count |
-| `last_error` | the agent's last failed call in the past ten minutes: its tool, class and error, scrubbed |
+| `route` | the route's shape: method, site, path template, input names, whether it writes, its step count |
+| `last_error` | the agent's last failed call in the past ten minutes: its tool, class, and the status or kind of error the node saw (`Failed: step 2 of 2 answered 403`); never what the site said |
 | `version`, `os`, `source` | the node's version and OS, and whether an agent or the node filed it |
 | `install_id` | for the relay's limit of 20 reports an install a day; never published, kept only hashed with the day |
 
-**Scrubbed before it leaves**, then again by the relay: query strings and fragments, logins in URLs, emails, IP
-addresses, numbers of nine digits or more (four or more in a path), hex, tokens and keys, vault references, your home
-folder, user name, machine name and vault account names. A route's input values and defaults, cookies, headers and
-bodies are never read into a report. The site's host and path stay: a report says which site the agent was using.
+**Scrubbed before it leaves**, then again by the relay, after decoding what is encoded (`%40`, `\/`, `&#64;`) and
+dropping hidden characters (zero-width, bidi): query strings and fragments, logins in URLs, emails, IP addresses,
+numbers of nine digits or more however they are spaced (cards, phone numbers, national ids; four or more in a path),
+hex, tokens and keys, the value of any field whose name says it's a secret (`password=`, `"api_key": …`, `code:`),
+vault references, your home folder, user name, machine name and vault account names. A host keeps only the site's
+own name: the names in front of it are `*` (`*.atlassian.net`), a machine on your network is `[internal]`, an
+address `[ip]`. A route's or page's path keeps only plain lowercase words, templates and versions; anything else (a
+handle, an id, a file name) is `{id}`. A route's input values and defaults, cookies, headers and bodies are never
+read into a report, and nor is anything a site said: the node's own reports and `last_error` carry only the error's
+kind and status. A report says which site the agent was using, never whose account.
 
 The reply tells the agent what happened (`sent` with the issue's URL, `queued` while the relay can't be reached,
 `already_sent` for a problem this node reported today, or `off`), what was scrubbed, and the report exactly as filed.

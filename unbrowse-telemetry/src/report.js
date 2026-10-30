@@ -17,19 +17,139 @@ export const MAX_STEPS = 100;
 export const MAX_BODY_BYTES = 16_384;
 export const PER_INSTALL_PER_DAY = 20;
 export const NEW_ISSUES_PER_DAY = 30;
+export const COMMENTS_PER_DAY = 100;
 
 const OSES = ["macos", "linux", "windows", "other"];
 const ERROR_CLASSES = ["bad_request", "unauthorized", "payment_required", "forbidden", "not_found", "conflict", "unavailable", "internal", "site", "other"];
 
-// ---- scrubbing: the same rules as the node's `report::scrub` ----
+// ---- scrubbing: the same rules as the node's `report::scrub`, step for step ----
+//
+// 1. Characters that hide or reorder text (zero-width, bidi controls, BOM) go.
+// 2. What is encoded is decoded, so it is judged as it reads: `\/`, `\uXXXX`, `&#NN;`, and percent-encoding.
+// 3. A run of 9 digits or more is a number (a card, a phone, an id), even split by spaces, `-`, `.` or brackets.
+// 4. Each word (text between spaces, quotes, brackets and `,;|`) loses its query or fragment, then is judged: a vault
+//    reference, an address, a URL (scheme, host and path), a host, or pieces split at `/ : & = ?`, each classified,
+//    and the value after a key whose name says it's secret (`password=`, `"api_key": "…"`) masked.
 
-const SEPARATORS = /([\s"'<>()[\]{},;`]+)/;
-const TOKEN_CHARS = /^[A-Za-z0-9_\-+=.~%]+$/;
+const SEPARATORS = new Set([..."\"'<>()[]{},;`|"]);
+const PIECE_DELIMS = new Set([..."/:&=?|"]);
+const TOKEN_CHARS = /^[A-Za-z0-9_\-+.~%]+$/;
+// Rust's `char::is_whitespace`: JavaScript's \s and U+0085 (U+FEFF, which \s holds, is gone before this is asked).
+const isSpace = (c) => /\s/u.test(c) || c === "\u0085";
+const isDigit = (c) => c >= "0" && c <= "9";
+const isAlnum = (c) => /^[A-Za-z0-9]$/.test(c);
+const isHex = (c) => /^[0-9A-Fa-f]$/.test(c);
 
-function isIpv4(s) {
+/** Zero-width characters, bidi controls and the byte-order mark: they hide or reorder text. */
+export function isInvisible(cp) {
+  return (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) || cp === 0xfeff;
+}
+
+function validChar(cp) {
+  return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
+}
+
+/** One pass of decoding: `\/`, `\uXXXX`, `&#NN;` / `&#xHH;`, then runs of `%XX` that make UTF-8. */
+function decodeOnce(t) {
+  t = t.replace(/\\\//g, "/");
+  t = t.replace(/\\u([0-9A-Fa-f]{4})/g, (m, h) => {
+    const cp = parseInt(h, 16);
+    return validChar(cp) ? String.fromCodePoint(cp) : m;
+  });
+  t = t.replace(/&#(?:([0-9]{1,7})|[xX]([0-9A-Fa-f]{1,6}));/g, (m, d, h) => {
+    const cp = d !== undefined ? parseInt(d, 10) : parseInt(h, 16);
+    return validChar(cp) ? String.fromCodePoint(cp) : m;
+  });
+  t = t.replace(/(?:%[0-9A-Fa-f]{2})+/g, (m) => {
+    const bytes = new Uint8Array(m.length / 3);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(m.slice(i * 3 + 1, i * 3 + 3), 16);
+    try {
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      return m;
+    }
+  });
+  return t;
+}
+
+/** Text with nothing hidden and nothing encoded: invisible characters out, then decoded until it stops changing
+ *  (at most three times). */
+export function prepare(text) {
+  let t = Array.from(String(text)).filter((c) => !isInvisible(c.codePointAt(0))).join("");
+  for (let i = 0; i < 3; i++) {
+    const next = decodeOnce(t);
+    if (next === t) break;
+    t = next;
+  }
+  return Array.from(t).filter((c) => !isInvisible(c.codePointAt(0))).join("");
+}
+
+function count(counts, k) {
+  counts[k] = (counts[k] || 0) + 1;
+}
+
+export function isIpv4(s) {
   const bare = s.replace(/:[0-9]+$/, "");
   const parts = bare.split(".");
   return parts.length === 4 && parts.every((p) => /^[0-9]{1,3}$/.test(p));
+}
+
+/** An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`. */
+export function isIpv6(s) {
+  const halves = s.split("::");
+  if (halves.length > 2) return false;
+  const groups = (h) => (h === "" ? [] : h.split(":"));
+  const all = halves.flatMap(groups);
+  if (!all.every((g) => g.length >= 1 && g.length <= 4 && Array.from(g).every(isHex))) return false;
+  return halves.length === 2 ? all.length < 8 : all.length === 8;
+}
+
+const SEP_IN_NUMBER = new Set([..." -()."]);
+
+/** Step 3: every run of 9 digits or more (a card, phone or national id, written with spaces, dashes, dots or
+ *  brackets between its groups) as `[number]`. A run that starts or ends inside a word, or right after a `/`, is the
+ *  word's, and an IPv4 address is judged as one. */
+export function maskDigitRuns(text, counts = {}) {
+  const c = Array.from(text);
+  let out = "";
+  let i = 0;
+  while (i < c.length) {
+    const prev = i > 0 ? c[i - 1] : "";
+    const prev2 = i > 1 ? c[i - 2] : "";
+    const starts = isDigit(c[i]) && !(isAlnum(prev) || prev === "_" || prev === "/") && !(SEP_IN_NUMBER.has(prev) && prev !== " " && (isAlnum(prev2) || prev2 === "_"));
+    if (!starts) {
+      out += c[i];
+      i += 1;
+      continue;
+    }
+    let k = i;
+    let digits = 0;
+    let end = i;
+    for (;;) {
+      while (k < c.length && isDigit(c[k])) {
+        k += 1;
+        digits += 1;
+      }
+      end = k;
+      let s = k;
+      while (s < c.length && s - k < 3 && SEP_IN_NUMBER.has(c[s])) s += 1;
+      if (s > k && s < c.length && isDigit(c[s])) {
+        k = s;
+        continue;
+      }
+      break;
+    }
+    const run = c.slice(i, end).join("");
+    const next = end < c.length ? c[end] : "";
+    if (digits >= 9 && !isAlnum(next) && next !== "_" && !isIpv4(run)) {
+      out += "[number]";
+      count(counts, "number");
+    } else {
+      out += run;
+    }
+    i = end;
+  }
+  return out;
 }
 
 /**
@@ -56,8 +176,126 @@ export function classify(s, inPath = false) {
   return null;
 }
 
-function count(counts, k) {
-  counts[k] = (counts[k] || 0) + 1;
+// A key names a secret (or a person) when a word of its name says so: part of it (`access_token`, `x-api-key`,
+// `jsessionid`), or the whole of one of its words (`code`, `pin`, `sig`). Stated as a rule of names, never of sites.
+const SECRET_IN_NAME = ["token", "secret", "passw", "session", "sessid", "apikey", "auth", "cookie", "signature", "credential", "csrf", "xsrf", "bearer", "private"];
+const SECRET_NAME_WORDS = ["key", "code", "pwd", "pass", "sig", "sid", "otp", "jwt", "pin", "ssn", "email", "phone", "nonce", "ticket"];
+
+/** Whether a key's name says its value is a secret or a person's. */
+export function isSecretKey(name) {
+  const k = name.replace(/^-+/, "");
+  if (!k || k.length > 40 || !/^[A-Za-z0-9_.-]+$/.test(k)) return false;
+  const lower = k.toLowerCase();
+  if (SECRET_IN_NAME.some((w) => lower.includes(w))) return true;
+  const words = k.split(/[-_.]/).flatMap((p) => p.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(" ")).map((w) => w.toLowerCase());
+  return words.some((w) => SECRET_NAME_WORDS.includes(w));
+}
+
+/** A value no key makes secret: a number of three digits or fewer (a status, a count), true, false or null. */
+function isPlainValue(v) {
+  return /^[0-9]{1,3}$/.test(v) || ["true", "false", "null"].includes(v.toLowerCase());
+}
+
+/** A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
+ *  other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
+ *  last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
+ *  what goes there. Masks are kept. */
+export function maskHost(host, counts = {}, withPort = true) {
+  let h = host.toLowerCase().replace(/\.$/, "");
+  if (!h) return h;
+  if (/^\[[a-z]+\]$/.test(h)) return h;
+  if (h.startsWith("[")) {
+    count(counts, "ip");
+    return "[ip]";
+  }
+  let port = "";
+  const m = withPort ? /^(.*):([0-9]+)$/.exec(h) : null;
+  if (m) {
+    h = m[1];
+    port = m[2];
+  }
+  if (isIpv4(h) || isIpv6(h)) {
+    count(counts, "ip");
+    return "[ip]";
+  }
+  const labels = h.split(".");
+  if (labels.length === 1 || labels.some((l) => !l) || (port && port !== "80" && port !== "443")) {
+    count(counts, "internal");
+    return "[internal]";
+  }
+  const keep = labels.length >= 3 && labels[labels.length - 2].length <= 3 ? 3 : 2;
+  if (labels.length > keep) {
+    if (labels[0] !== "*" || labels.length > keep + 1) count(counts, "subdomain");
+    return `*.${labels.slice(-keep).join(".")}`;
+  }
+  return h;
+}
+
+/** A word's query and fragment: cut from the first `?` or `#` that follows something path- or host-like, or that
+ *  starts something holding `=`. */
+export function dropQuery(core, counts = {}) {
+  const c = Array.from(core);
+  for (let i = 0; i < c.length; i++) {
+    if (c[i] !== "?" && c[i] !== "#") continue;
+    const before = c.slice(0, i).join("");
+    const after = c.slice(i + 1).join("");
+    if (before && after && (before.includes("/") || before.includes(".") || after.includes("="))) {
+      count(counts, "query");
+      return before;
+    }
+  }
+  return core;
+}
+
+/** Pieces of a word, split at `/ : & = ? |`, each classified, the value after a secret key masked. Returns the text
+ *  and what the word ends on: `key` (a secret key's name), `value` (a secret key and its `=` or `:`), or null. */
+function scrubPieces(core, counts, inPath) {
+  const pieces = [""];
+  const delims = [];
+  for (const ch of core) {
+    if (PIECE_DELIMS.has(ch)) {
+      delims.push(ch);
+      pieces.push("");
+    } else pieces[pieces.length - 1] += ch;
+  }
+  const mask = (k) => (inPath ? `{${k}}` : `[${k}]`);
+  let out = "";
+  let ends = null;
+  let k = 0;
+  while (k < pieces.length) {
+    const p = pieces[k];
+    const kind = classify(p, inPath);
+    if (kind) count(counts, kind);
+    out += kind ? mask(kind) : p;
+    if (k === pieces.length - 1) {
+      if (!kind && isSecretKey(p)) ends = "key";
+      break;
+    }
+    const d = delims[k];
+    out += d;
+    if (!kind && isSecretKey(p) && (d === "=" || d === ":")) {
+      let m = k + 1;
+      let value = pieces[m];
+      while (m < delims.length && delims[m] !== "&") {
+        value += delims[m] + pieces[m + 1];
+        m += 1;
+      }
+      if (!value && m === pieces.length - 1) {
+        ends = "value";
+        break;
+      }
+      if (value && !isPlainValue(value)) {
+        count(counts, "secret");
+        out += mask("secret");
+        if (m >= delims.length) break;
+        out += delims[m];
+        k = m + 1;
+        continue;
+      }
+    }
+    k += 1;
+  }
+  return [out, ends];
 }
 
 /** A URL as a report keeps it: scheme, host and path, with ids in the path masked; never a query, fragment or login. */
@@ -73,45 +311,133 @@ export function reduceUrl(u, counts = {}) {
     auth = auth.slice(at + 1);
     count(counts, "login");
   }
-  let host = auth.toLowerCase();
-  if (isIpv4(host)) {
-    host = "[ip]";
-    count(counts, "ip");
-  }
-  const path = m[3]
-    .split("/")
-    .map((seg) => {
-      const k = classify(seg, true);
-      if (!k) return seg;
-      count(counts, k);
-      return `{${k}}`;
-    })
-    .join("/");
+  const host = maskHost(auth, counts);
+  const [path] = scrubPieces(m[3], counts, true);
   if (m[4]) count(counts, "query");
   return `${m[1].toLowerCase()}://${host}${path}`;
 }
 
-function scrubPiece(p, counts) {
-  const k = classify(p);
-  if (!k) return p;
-  count(counts, k);
-  return `[${k}]`;
-}
+const URL_START = /(?:https?|wss?):\/\//i;
+const HOST_LIKE = /^(\*|[A-Za-z0-9-]+)(\.[A-Za-z0-9-]+)+$/;
 
+/** One word, judged. Returns its text and what it ends on (see `scrubPieces`). */
 function scrubWord(w, counts) {
-  if (!w) return w;
-  const [, core, tail] = /^(.*?)([.,:!?]*)$/s.exec(w);
-  const at = core.search(/(?:https?|wss?):\/\//i);
-  if (at >= 0) return scrubWord(core.slice(0, at), counts) + reduceUrl(core.slice(at), counts) + tail;
-  return core.split("/").map((p) => scrubPiece(p, counts)).join("/") + tail;
+  if (!w) return [w, null];
+  const [, rawCore, tail] = /^(.*?)([.,:!?]*)$/s.exec(w);
+  const core = dropQuery(rawCore, counts);
+  if (!core) return [tail, null];
+  if (core.toLowerCase().includes("vault:")) {
+    count(counts, "vault");
+    return ["[vault]" + tail, null];
+  }
+  if (isIpv4(core) || isIpv6(core)) {
+    count(counts, "ip");
+    return ["[ip]" + tail, null];
+  }
+  const at = core.search(URL_START);
+  if (at >= 0) {
+    const [before] = at > 0 ? scrubWord(core.slice(0, at), counts) : [""];
+    return [before + reduceUrl(core.slice(at), counts) + tail, null];
+  }
+  const whole = classify(core);
+  if (whole) {
+    count(counts, whole);
+    return [`[${whole}]` + tail, null];
+  }
+  const slash = core.indexOf("/");
+  const head = slash >= 0 ? core.slice(0, slash) : core;
+  let lead = "";
+  let rest = core;
+  if (HOST_LIKE.test(head) && head.split(".").length >= 3 && /^[A-Za-z]{2,}$/.test(head.slice(head.lastIndexOf(".") + 1))) {
+    lead = maskHost(head, counts, false);
+    rest = core.slice(head.length);
+  }
+  const [out, ends] = scrubPieces(rest, counts, false);
+  const state = ends === "key" ? (tail.startsWith(":") ? "value" : tail ? null : "key") : ends;
+  return [lead + out + tail, state];
 }
 
-/** Text as a report keeps it: every word checked by `classify`, every URL cut to its scheme, host and path. */
+/** Whether a separator keeps a key's value coming: spaces, tabs and quotes only. */
+function carries(sep) {
+  return Array.from(sep).every((ch) => ch === " " || ch === "\t" || ch === '"' || ch === "'" || ch === "`");
+}
+
+/** Text as a report keeps it: steps 1 to 4 above. */
 export function scrub(text, counts = {}) {
-  return String(text)
-    .split(SEPARATORS)
-    .map((w, i) => (i % 2 === 1 ? w : scrubWord(w, counts)))
-    .join("");
+  const t = maskDigitRuns(prepare(text), counts);
+  const parts = [];
+  let word = "";
+  let sep = "";
+  for (const ch of t) {
+    if (isSpace(ch) || SEPARATORS.has(ch)) {
+      if (word) {
+        parts.push([word, false]);
+        word = "";
+      }
+      sep += ch;
+    } else {
+      if (sep) {
+        parts.push([sep, true]);
+        sep = "";
+      }
+      word += ch;
+    }
+  }
+  if (word) parts.push([word, false]);
+  if (sep) parts.push([sep, true]);
+  let out = "";
+  let state = null;
+  for (const [p, isSep] of parts) {
+    if (isSep) {
+      if (!carries(p)) state = null;
+      out += p;
+      continue;
+    }
+    if (state === "value") {
+      const [, core, tail] = /^(.*?)([.,:!?]*)$/s.exec(p);
+      state = null;
+      if (core && !isPlainValue(core)) {
+        count(counts, "secret");
+        out += "[secret]" + tail;
+        continue;
+      }
+    }
+    if (state === "key" && (p[0] === ":" || p[0] === "=")) {
+      state = null;
+      const rest = p.slice(1);
+      if (!rest) {
+        out += p;
+        state = "value";
+        continue;
+      }
+      if (!isPlainValue(rest)) {
+        count(counts, "secret");
+        out += p[0] + "[secret]";
+        continue;
+      }
+    }
+    const [s, ends] = scrubWord(p, counts);
+    out += s;
+    state = ends;
+  }
+  return out;
+}
+
+const DICTIONARY_SEGMENT = /^[a-z]+(?:[-_.][a-z]+)*$/;
+
+/** A path as a report keeps a route's or a page's: each segment kept only when it is a template (`{name}`), a mask,
+ *  a version (`v2`) or plain lowercase words of 32 characters or fewer; else `{number}` or `{id}`. A handle, a
+ *  name with digits, an id or a file named for someone never reads through. */
+export function templatePath(path, counts = {}) {
+  return path
+    .split("/")
+    .map((seg) => {
+      if (!seg || /^\{[A-Za-z0-9_.\-[\]]+\}$/.test(seg) || /^\[[a-z]+\]$/.test(seg) || /^v[0-9]{1,3}$/.test(seg)) return seg;
+      if (seg.length <= 32 && DICTIONARY_SEGMENT.test(seg)) return seg;
+      count(counts, "path");
+      return /^[0-9]+$/.test(seg) ? "{number}" : "{id}";
+    })
+    .join("/");
 }
 
 /** At most `max` characters, cut with an ellipsis. */
@@ -120,27 +446,39 @@ export function cap(s, max) {
   return chars.length <= max ? s : chars.slice(0, max - 1).join("") + "…";
 }
 
-/** No control characters but newlines and tabs; one line when `oneLine`. */
+/** No control characters but newlines and tabs, and nothing invisible; one line when `oneLine`. */
 function clean(s, oneLine) {
-  let t = s.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
+  let t = Array.from(s).filter((c) => !isInvisible(c.codePointAt(0))).join("").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
   if (oneLine) t = t.replace(/[\n\t]+/g, " ");
   return t.trim();
 }
 
 // ---- the fingerprint: which reports are the same problem ----
 
-/** The first line, in lower case, with numbers as # and spaces collapsed, cut to 80 characters. */
-export function norm(s) {
-  const first = String(s || "").split("\n")[0].toLowerCase().replace(/[0-9]+/g, "#").replace(/\s+/g, " ").trim();
-  return Array.from(first).slice(0, 80).join("");
+/** The host of a report's page, or "". */
+function pageHost(url) {
+  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]*)/.exec(url || "");
+  return m ? m[1] : "";
 }
 
-/** Reports of one kind, from one tool, on one route shape, with one error (or, with neither route nor error, one
- *  summary) are one problem: one issue. 16 hex digits of a SHA-256. */
+/** Reports are one problem, one issue, when they share what the node, not the writer, says about them: the kind, the
+ *  tool, the route's shape, the page's host, and the class and error of the last failed call; and, for the node's
+ *  own report, its error, which the node makes from the error's variant and status alone. Never the free text an
+ *  agent wrote: it differs for one problem, and anyone can vary it. 16 hex digits of a SHA-256. */
 export async function fingerprint(r) {
   const route = r.route || {};
-  const basis = r.error ? r.error : r.route ? "" : r.summary;
-  const text = [r.kind, r.tool || "", route.method || "", route.host || "", route.path || "", norm(basis)].join("\n");
+  const last = r.last_error || {};
+  const text = [
+    r.kind,
+    r.tool || "",
+    route.method || "",
+    route.host || "",
+    route.path || "",
+    pageHost(r.url),
+    last.class || "",
+    last.error || "",
+    r.source === "node" ? r.error || "" : "",
+  ].join("\n");
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
 }
@@ -178,14 +516,14 @@ export function check(r) {
   if ("tool" in r && !TOOLS.includes(r.tool)) return "tool is not an allowed value";
   if ("url" in r) {
     if (typeof r.url !== "string" || r.url.length > MAX_CHARS.url) return `url is a string of at most ${MAX_CHARS.url} characters`;
-    if (!/^(https?|wss?):\/\/[A-Za-z0-9.\-[\]:]+(\/[^?#\s@]*)?$/.test(r.url)) return "url is a scheme, host and path only";
+    if (!/^(https?|wss?):\/\/[A-Za-z0-9.\-[\]:*]+(\/[^?#\s@]*)?$/.test(r.url)) return "url is a scheme, host and path only";
   }
   if ("route" in r) {
     const t = r.route;
     if (!isObject(t)) return "route is an object";
     for (const k of Object.keys(t)) if (!ROUTE_FIELDS.includes(k)) return `route field not allowed: ${k}`;
     if (!METHODS.includes(t.method)) return "route.method is not an allowed value";
-    if (typeof t.host !== "string" || t.host.length > MAX_CHARS.host || !/^[A-Za-z0-9.\-[\]:]+$/.test(t.host)) return "route.host is a host";
+    if (typeof t.host !== "string" || t.host.length > MAX_CHARS.host || !/^[A-Za-z0-9.\-[\]:*]+$/.test(t.host)) return "route.host is a host";
     if (typeof t.path !== "string" || t.path.length > MAX_CHARS.path || !/^\/[A-Za-z0-9\-._~!$&'()*+,;=:%/{}[\]]*$/.test(t.path)) return "route.path is a path";
     if (!Array.isArray(t.inputs) || t.inputs.length > MAX_INPUTS) return `route.inputs is a list of at most ${MAX_INPUTS} names`;
     for (const i of t.inputs) {
@@ -213,10 +551,11 @@ export function publicReport(r) {
     if (typeof r[k] === "string" && r[k].trim()) out[k] = cap(clean(scrub(r[k], counts), k === "summary" || k === "goal"), MAX_CHARS[k]);
   }
   if (r.tool) out.tool = r.tool;
-  if (r.url) out.url = reduceUrl(r.url, counts);
-  if (r.route) {
-    out.route = { ...r.route, host: isIpv4(r.route.host) ? "[ip]" : r.route.host.toLowerCase(), path: reduceUrl(`x://h${r.route.path}`, counts).slice("x://h".length) };
+  if (r.url) {
+    const page = /^([a-z]+):\/\/([^/]*)(.*)$/is.exec(r.url);
+    out.url = `${page[1].toLowerCase()}://${maskHost(page[2], counts)}${templatePath(page[3], counts)}`;
   }
+  if (r.route) out.route = { ...r.route, host: maskHost(r.route.host, counts), path: templatePath(r.route.path, counts) };
   if (r.last_error) {
     out.last_error = { tool: r.last_error.tool, class: r.last_error.class };
     if (r.last_error.error) out.last_error.error = cap(clean(scrub(r.last_error.error, counts), false), MAX_CHARS.last_error);
@@ -238,12 +577,14 @@ export function title(r) {
   return cap(`${r.kind}: ${r.summary}`.replace(/@/g, "@\u200b").replace(/[`*[\]<>]/g, ""), 160);
 }
 
-const SOURCE_SAYS = { agent: "an agent using the node", node: "the node itself" };
+// What a report says of its source, and nothing more: anyone can send a report that says it is the node's.
+const SOURCE_SAYS = { agent: "an agent using the node", node: "the node itself (as the report says: the relay can't verify it)" };
 
 /** The issue's body: a fixed template, every value the report carries in a block that renders as plain text. */
-export function issueBody(r, fp) {
+export function issueBody(r, fp, previous = null) {
   const lines = [
     `Reported by ${SOURCE_SAYS[r.source]}${r.tool ? `, after \`${r.tool}\`` : ""}. Node ${r.version} on ${r.os}. Kind: \`${r.kind}\`.`,
+    ...(Number.isSafeInteger(previous) ? ["", `Seen again after #${previous} was closed.`] : []),
     "",
     "### Summary",
     fenced(r.summary),
@@ -271,10 +612,8 @@ export function issueBody(r, fp) {
   return lines.join("\n");
 }
 
-/** The comment a known problem gets, at most once a day. */
+/** The comment a known problem gets, at most once a day: a count and the node's version, and no text a report
+ *  carries, so a comment can't be made to say anything. */
 export function seenAgainBody(r, reports) {
-  const lines = [`Seen again: ${reports} reports so far. This one from ${SOURCE_SAYS[r.source]}, node ${r.version} on ${r.os}.`];
-  if (r.got) lines.push("", "Got:", fenced(r.got));
-  if (r.error) lines.push("", "Error:", fenced(r.error));
-  return lines.join("\n");
+  return `Seen again: ${reports} reports so far. The latest from ${r.source === "node" ? "a node" : "an agent"}, node ${r.version} on ${r.os}.`;
 }

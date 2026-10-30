@@ -7730,6 +7730,7 @@ dependencies = [
  "hex",
  "keyring",
  "percent-encoding",
+ "psl",
  "reqwest 0.12.28",
  "rustls",
  "semver 1.0.28",
