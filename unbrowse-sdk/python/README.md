@@ -227,7 +227,7 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `do(goal, url=None, inputs=None, pays_usd=None, pays=False)` | `POST /v1/do` |
 | `call(id, inputs, pays_usd=None, pays=False)` | `POST /v1/routes/:id/call` |
 | `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal"}`) |
-| `logins()` | `GET /v1/logins` |
+| `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `mcp_server()` | `POST /mcp` |
 
 ## Develop
