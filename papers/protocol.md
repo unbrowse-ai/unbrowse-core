@@ -651,6 +651,8 @@ Serving is a market, like listing, and the map is stored peer to peer, the way B
 
 *Informative.* The model is BitTorrent's: Mainline DHT (BEP 5) peer records expire in about 30 minutes and clients announce again every 15 to 30 minutes, a peer leaving a tracker says "stopped", and clients expect dead peers. A node that crashes says nothing, so the short validity bounds how long it stays findable; a lookup tries connected providers first and reaches the rest in parallel with a short timeout, so a provider that has gone costs it one timeout, not one each.
 
+*Informative.* A node's store of bodies is a bounded cache, as IPFS keeps one: a node pins the bodies of the entries it lists and the bodies its own agents used lately, lets the others go least recently used first once the store is over the space its owner gives it, and stops providing each body it lets go. It provides only bodies it would serve. A record of a body let go may still stand on other peers until it lapses; a caller sent there is refused and asks the next provider; the refusal is an answer, so the node is not dropped for it (R7.20).
+
 **R7.19** A client MUST check every body it is served against the content identifier in the entry's signed listing (R2.4, R2.14). A body that does not match is a failed try of that provider, is never paid, and is never used. So a seeder can serve a recipe but cannot change it. *(client)* (spec §52.1 item 2)
 
 **R7.20** A provider that answers nothing, or serves a body that does not match, is dropped from that entry's providers in the client on the doubling schedule of R7.12, up to 32 epochs. An entry is dark (R7.11) only when none of its providers serves it. *(client)* (spec §52.1 item 4)
