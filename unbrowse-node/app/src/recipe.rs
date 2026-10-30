@@ -434,6 +434,8 @@ pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Re
             response_shape: s.response_shape.clone(),
             needs_browser: s.needs_browser,
             sets_cookie: s.sets_cookie,
+            // Whether a page sends it by itself is this node's own reading of its own walk, never a body's word.
+            on_load: false,
         })
         .collect();
     let digest = listing.content_id.strip_prefix(HASH_PREFIX).unwrap_or(&listing.content_id);

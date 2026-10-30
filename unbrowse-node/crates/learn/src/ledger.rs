@@ -19,14 +19,19 @@ use serde::{Deserialize, Serialize};
 use crate::graph::{Graph, Step};
 
 /// Whether a step changes state on the site. Anything but GET and HEAD does, except the POSTs sites use only to ask:
-/// a search or query endpoint, or a GraphQL request that is a query rather than a mutation. Those read, and are not
-/// commits. One rule, used by the ledger and by the store's labelling.
+/// a search or query endpoint, a GraphQL request that is a query rather than a mutation, or a call the page sent by
+/// itself as it loaded, before anything was done on it, that answered 2xx with data and set no cookie: every visit
+/// to the page sends that call again, so calling it does nothing a visit doesn't. Those read, and are not commits.
+/// One rule, used by the ledger and by the store's labelling.
 pub fn writes(step: &Step) -> bool {
     if matches!(step.method.as_str(), "GET" | "HEAD") {
         return false;
     }
     if step.method != "POST" {
         return true;
+    }
+    if step.on_load && (200..300).contains(&step.status) && !step.sets_cookie {
+        return false;
     }
     let path = step.url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
@@ -277,6 +282,7 @@ mod tests {
             response_shape: None,
             needs_browser: false,
             sets_cookie,
+            on_load: false,
         }
     }
 
@@ -415,5 +421,25 @@ mod tests {
         assert!(writes(&step(0, "POST", "https://shop.example/api/orders", false)));
         assert!(writes(&step(0, "DELETE", "https://shop.example/api/orders/1", false)));
         assert!(!writes(&step(0, "GET", "https://shop.example/api/orders/1", false)));
+    }
+
+    /// A POST the page sent by itself as it loaded, answering 2xx with data and setting no cookie, is a read: every
+    /// visit sends it again. One that set a cookie, was refused, or that nobody marked as sent on load still writes.
+    #[test]
+    fn a_post_the_page_sends_as_it_loads_is_a_read() {
+        let on_load = |sets_cookie: bool, status: u16| {
+            let mut s = step(0, "POST", "https://adstransparency.example.com/anji/_/rpc/SearchService/SearchCreatives", sets_cookie);
+            s.on_load = true;
+            s.status = status;
+            s
+        };
+        assert!(!writes(&on_load(false, 200)));
+        assert!(writes(&on_load(true, 200)), "a cookie set: the site's session bookkeeping");
+        assert!(writes(&on_load(false, 403)));
+        assert!(writes(&step(0, "POST", "https://adstransparency.example.com/anji/_/rpc/SearchService/SearchCreatives", false)));
+        // Only POST: a page's DELETE is a write however it was sent.
+        let mut delete = on_load(false, 200);
+        delete.method = "DELETE".into();
+        assert!(writes(&delete));
     }
 }
