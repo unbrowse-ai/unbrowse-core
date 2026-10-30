@@ -13,6 +13,7 @@ import os
 import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 NODES = ["node-1", "node-2", "node-3"]
@@ -87,6 +88,20 @@ def agent(name, token):
 
 def agent_post(name, token, path, body, timeout=120):
     return _post(f"{base(name)}{path}", body, {"authorization": f"Bearer {token}"}, timeout)
+
+
+def network_search(name, token, query="search items shop.example.com"):
+    """A caller's search as the node answers it: (routes, answered by the peer network). A reply the peer network gave
+    carries `checked`; one without it fell back to reading every listed entry off the chain (api.rs `ask_network`)."""
+    req = urllib.request.Request(f"{base(name)}/v1/routes?q={urllib.parse.quote(query)}", headers={"authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as res:
+            body = json.loads(res.read())
+    except urllib.error.HTTPError as e:
+        return None, e.code
+    except Exception as e:
+        raise NodeDown(f"{name}: {e}") from None
+    return body.get("routes", []), "checked" in body
 
 
 def up(name, timeout=5):

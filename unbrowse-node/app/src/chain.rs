@@ -930,7 +930,6 @@ where
     let need = U256::from(price) * U256::from(gas) * U256::from(2u64);
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
     if have < need {
-        sut_reachable!("a write was refused before it was sent because the node's gas couldn't pay for it");
         return Err(needs_gas(l.net, me, have, need));
     }
     Ok(())

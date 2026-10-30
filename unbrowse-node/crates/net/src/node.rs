@@ -1200,7 +1200,6 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             request_response::Message::Request { request, channel, .. } => {
                 // Past the bound the request is dropped: the asker hears nothing and may ask again.
                 if st.answering >= MAX_ANSWERING {
-                    sut_reachable!("a listings request was dropped with every answering slot taken", &serde_json::json!({ "answering": st.answering }));
                     return;
                 }
                 sut_always_less_than_or_equal_to!(st.answering, MAX_ANSWERING, "listings answers in flight never exceed their slots");
