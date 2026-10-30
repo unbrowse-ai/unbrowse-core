@@ -72,7 +72,8 @@ pub fn by_name(name: &str) -> Option<&'static Network> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::providers::{Provider, ProviderBuilder};
+    use crate::rpc::ProviderBuilder;
+    use alloy::providers::Provider;
     use alloy::sol;
 
     sol! {

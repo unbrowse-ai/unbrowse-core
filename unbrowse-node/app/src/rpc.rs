@@ -1,0 +1,212 @@
+//! How the node reaches its chain. Every provider the node makes comes from `ProviderBuilder` here, which takes the
+//! place of alloy's under the same name and the same calls. alloy's own builder connects with an HTTP client that has
+//! no timeout, so one RPC that never answers would hold whatever called it for good: a claim pass, with the claim lock
+//! it holds, and every pass after it. Here each request has a bound, a sent write is waited on for a bounded time
+//! (`mined!`), and the node's writes go out one at a time, each with the nonce the chain gives it then, so two writes
+//! made at once never take the same nonce.
+
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use alloy::network::EthereumWallet;
+use alloy::providers::fillers::BlobGasFiller;
+use alloy::providers::Provider;
+use alloy::transports::http::reqwest;
+
+/// How long one request to the chain may take, and connecting for it. A healthy RPC answers in well under a second;
+/// a log read over a wide window takes a few.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a sent write is waited on to be mined. A chain makes a block every few seconds at most; a write not mined
+/// in this time is reported as failed, and whoever sent it decides whether to send it again.
+pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One HTTP client for every provider: the bounds above, and its connections kept for the next request.
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
+
+/// Held while a write is sent and mined (`mined!`): the node's writes go one at a time. Each write's provider asks the
+/// chain for the signer's next nonce as it sends (`SimpleNonceManager`), and with no other write in flight, the
+/// answer is one no other write takes. A write is bounded (`REQUEST_TIMEOUT`, `RECEIPT_TIMEOUT`), so the lock is too.
+pub static WRITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The node's provider builder: alloy's, connected through `CLIENT`.
+pub struct ProviderBuilder;
+
+impl ProviderBuilder {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        ProviderBuilder
+    }
+
+    /// A provider that reads.
+    pub fn connect_http(self, url: reqwest::Url) -> impl Provider + Clone {
+        alloy::providers::ProviderBuilder::new().connect_reqwest(CLIENT.clone(), url)
+    }
+
+    /// A provider that signs as `wallet`.
+    pub fn wallet(self, wallet: EthereumWallet) -> Signing {
+        Signing(wallet)
+    }
+}
+
+/// A provider builder that signs.
+pub struct Signing(EthereumWallet);
+
+impl Signing {
+    /// alloy's recommended fillers, but the nonce read from the chain for each write rather than counted up from the
+    /// first: a provider that sends more than one write would otherwise reuse a nonce another write took between them.
+    pub fn connect_http(self, url: reqwest::Url) -> impl Provider + Clone {
+        alloy::providers::ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .with_gas_estimation()
+            .filler(BlobGasFiller::default())
+            .with_simple_nonce_management()
+            .fetch_chain_id()
+            .wallet(self.0)
+            .connect_reqwest(CLIENT.clone(), url)
+    }
+}
+
+/// Sends a contract write and waits, a bounded time, for it to be mined: its receipt, or the error, prefixed with what
+/// the write was, returned from the enclosing function. No other write the node makes is in flight meanwhile.
+macro_rules! mined {
+    ($call:expr, $what:expr) => {{
+        let _writing = $crate::rpc::WRITING.lock().await;
+        let pending = $call.send().await.map_err(|e| format!("{}: {}", $what, e))?;
+        pending.with_timeout(Some($crate::rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?
+    }};
+}
+pub(crate) use mined;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An RPC that takes the connection and never answers, as a chain behind a partition that holds packets does: a
+    /// read gives up within its bound instead of holding its caller for good.
+    #[tokio::test]
+    async fn a_chain_read_gives_up_on_an_rpc_that_never_answers() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap()).parse().unwrap();
+        std::thread::spawn(move || {
+            let held = silent.accept();
+            std::thread::sleep(REQUEST_TIMEOUT * 3);
+            drop(held);
+        });
+        let t = std::time::Instant::now();
+        let read = tokio::time::timeout(REQUEST_TIMEOUT * 2, ProviderBuilder::new().connect_http(url).get_chain_id()).await;
+        assert!(matches!(read, Ok(Err(_))), "the read ends in an error of its own, not the outer timeout: {read:?}");
+        assert!(t.elapsed() < REQUEST_TIMEOUT + Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    // ---- on Anvil: `cargo test -p unbrowse-node-app rpc -- --ignored --nocapture` ----
+
+    use crate::{chain, store, testchain};
+
+    /// A devnet of the test's own, started the way a node starts one, forking nothing.
+    async fn devnet(name: &str) -> (std::path::PathBuf, std::sync::Arc<crate::Node>) {
+        let home = testchain::home(name);
+        std::env::set_var("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string());
+        std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
+        let n = testchain::node(name);
+        n.chain.start().await.expect("the devnet");
+        (home, n)
+    }
+
+    /// Owner-key writes made at once (the claim loop, an owner's command, the address republish) each take a nonce of
+    /// their own: none fails because another took its nonce.
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn owner_key_writes_never_share_a_nonce() {
+        let _one = testchain::one_at_a_time().await;
+        let (home, n) = devnet("nonce").await;
+        let keys = n.keys.as_ref();
+        let entry = |i: u8| format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(i));
+        for round in 0..10u8 {
+            let (a, b, c) = futures_util::future::join3(
+                chain::set_fee(&n.chain, keys, 0.1 + f64::from(round), None),
+                chain::set_fee(&n.chain, keys, 0.2 + f64::from(round), None),
+                chain::hold_entry(&n.chain, keys, &entry(round + 1), true),
+            )
+            .await;
+            assert!(a.is_ok() && b.is_ok() && c.is_ok(), "round {round}: {a:?} {b:?} {c:?}");
+        }
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A write the chain takes and never mines is given up on within its bound, rather than holding its caller, and
+    /// the next write goes through once the chain mines again.
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn background_pass_completes_after_chain_faults_stop() {
+        let _one = testchain::one_at_a_time().await;
+        let (home, n) = devnet("receipt").await;
+        let p = ProviderBuilder::new().connect_http(chain::url());
+        let _: serde_json::Value = p.raw_request("evm_setAutomine".into(), (false,)).await.unwrap();
+        let t = std::time::Instant::now();
+        let stuck = tokio::time::timeout(RECEIPT_TIMEOUT * 2, chain::set_fee(&n.chain, n.keys.as_ref(), 0.3, None)).await;
+        assert!(matches!(stuck, Ok(Err(_))), "the write ends in an error of its own: {stuck:?}");
+        assert!(t.elapsed() < RECEIPT_TIMEOUT + Duration::from_secs(10), "{:?}", t.elapsed());
+        let _: serde_json::Value = p.raw_request("evm_setAutomine".into(), (true,)).await.unwrap();
+        let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        chain::set_fee(&n.chain, n.keys.as_ref(), 0.4, None).await.expect("the next write, once the chain mines");
+        assert_eq!(chain::fee_of(&n.chain, n.keys.as_ref()).await.unwrap(), 0.4);
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A node that boots while its live network's RPC doesn't answer starts its chain once it does, with no restart,
+    /// and keeps looking for Settlement: an RPC that doesn't answer is told apart from a chain with no Settlement on
+    /// it, and Settlement deployed later is taken.
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn boot_failures_heal_without_restart() {
+        let _one = testchain::one_at_a_time().await;
+        let home = testchain::home("boot");
+        let anvil = testchain::Anvil::start(crate::arc::ARC_TESTNET.chain_id).await;
+        let cut = testchain::Cut::to(anvil.port);
+        let _env = testchain::Env::set(&[("UNBROWSE_CHAIN", crate::arc::ARC_TESTNET.name.into()), ("UNBROWSE_RPC", cut.url())]);
+        let n = testchain::node("boot");
+        // The network's file names a Settlement where there is none yet.
+        let net = &crate::arc::ARC_TESTNET;
+        let mut file = chain::network_file(net).unwrap();
+        file.deployment = Some(chain::Deployment { settlement: alloy::primitives::Address::repeat_byte(0x5e), chain_id: net.chain_id, ..Default::default() });
+        store::write_json(&chain::home_network_file(net), &file).unwrap();
+
+        cut.set(false);
+        let booting = tokio::spawn({
+            let n = n.clone();
+            async move { crate::start_chain(&n).await }
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(n.chain_error.lock().unwrap().is_some(), "the chain's status says why it isn't up");
+        cut.set(true);
+        tokio::time::timeout(Duration::from_secs(30), booting).await.expect("the chain starts once its RPC answers").unwrap();
+        assert!(n.chain_error.lock().unwrap().is_none());
+        assert_eq!(n.chain.network().map(|net| net.name), Some(crate::arc::ARC_TESTNET.name));
+
+        // No Settlement on this chain: the chain said so, and that is asked again rarely.
+        assert!(matches!(n.chain.find_settlement().await, Err(chain::Missing::Absent(_))));
+        // The RPC stops answering: that is no word on Settlement, and is asked again soon.
+        cut.set(false);
+        assert!(matches!(n.chain.find_settlement().await, Err(chain::Missing::Unreachable(_))));
+        cut.set(true);
+        // Settlement is deployed while the node runs: it is taken without a restart.
+        let owner = chain::owner_address(n.keys.as_ref()).unwrap();
+        anvil.fund(owner).await;
+        let Ok(chain::Mode::Live(l)) = chain::chosen() else { panic!("arc-testnet") };
+        let (_, file) = chain::deploy_shared(&l, n.keys.as_ref()).await.expect("deployed");
+        n.chain.find_settlement().await.expect("Settlement found");
+        assert_eq!(n.chain.deployed().unwrap().settlement, file.deployment.unwrap().settlement);
+
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

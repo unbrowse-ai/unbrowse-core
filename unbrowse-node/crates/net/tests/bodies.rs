@@ -23,8 +23,8 @@ const PAID: &[u8] = b"voucher: paid";
 struct Reg(Mutex<HashMap<String, Identity>>);
 
 impl Registry for Reg {
-    async fn identity(&self, id: &str) -> Option<Identity> {
-        self.0.lock().unwrap().get(id).cloned()
+    async fn identity(&self, id: &str) -> Result<Option<Identity>, String> {
+        Ok(self.0.lock().unwrap().get(id).cloned())
     }
     async fn seeds(&self) -> Vec<(PeerId, Multiaddr)> {
         let ids = self.0.lock().unwrap();

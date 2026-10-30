@@ -30,8 +30,9 @@ pub struct Identity {
 
 /// Where identities are read from: on Arc, ERC-8004 identities and their metadata; on a devnet, a stand-in.
 pub trait Registry: Send + Sync + 'static {
-    /// The identity with this id, if it is registered.
-    fn identity(&self, id: &str) -> impl Future<Output = Option<Identity>> + Send;
+    /// The identity with this id, if it is registered; an error when the registry couldn't be read. A peer whose
+    /// identity couldn't be read is not judged on it: it is asked again soon, never refused as unregistered.
+    fn identity(&self, id: &str) -> impl Future<Output = Result<Option<Identity>, String>> + Send;
     /// Registered nodes to make first contact with, when a node knows nobody.
     fn seeds(&self) -> impl Future<Output = Vec<(PeerId, Multiaddr)>> + Send;
 }
@@ -56,6 +57,8 @@ pub enum Refusal {
     IndexTooHigh,
     /// The peer doesn't sit where the identity's node must.
     Misplaced,
+    /// The peer runs a release older than the network takes, whatever the registry says of it.
+    TooOld,
 }
 
 /// Whether `peer`, claiming `claim`, counts, given what the registry holds for the identity it named.
