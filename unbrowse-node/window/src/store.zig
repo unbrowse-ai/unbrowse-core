@@ -24,7 +24,7 @@ const Slot = struct {
 };
 
 /// What an action's answer is for, so the app can take it.
-pub const Tag = enum { generic, settings, call_route, agent_create, vault_reveal, vault_import, wallet_phrase, wallet_restore, decide, close };
+pub const Tag = enum { generic, settings, call_route, agent_create, vault_reveal, vault_import, wallet_phrase, wallet_restore, close };
 
 pub const Done = struct {
     tag: Tag,
@@ -300,9 +300,9 @@ const Job = struct {
 test "put and get" {
     var s: Store = .{ .gpa = std.testing.allocator, .net = null };
     defer s.deinit();
-    s.put(.approvals, "[{\"id\":\"p1\",\"agent\":\"Claude\",\"site\":\"x.com\",\"what\":\"Buy\",\"amount_usd\":30,\"threshold_usd\":25,\"asked_at\":1,\"expires_at\":300}]");
-    try std.testing.expectEqual(@as(usize, 1), s.list(.approvals).len);
-    try std.testing.expectEqualStrings("Claude", s.list(.approvals)[0].agent);
-    s.actWith(.decide, "approve", "decide", .{ .id = "p1", .approve = true });
-    try std.testing.expectEqualStrings("decide {\"id\":\"p1\",\"approve\":true}", s.lastLog());
+    s.put(.agents_list, "[{\"index\":1,\"name\":\"Claude\",\"address\":\"0xa1c7\",\"cap_unb\":10,\"expires\":300,\"created\":1,\"revoked\":false}]");
+    try std.testing.expectEqual(@as(usize, 1), s.list(.agents_list).len);
+    try std.testing.expectEqualStrings("Claude", s.list(.agents_list)[0].name);
+    s.actWith(.generic, "revoke", "agent_revoke", .{ .index = 1 });
+    try std.testing.expectEqualStrings("agent_revoke {\"index\":1}", s.lastLog());
 }
