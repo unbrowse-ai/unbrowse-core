@@ -517,6 +517,12 @@
         "settlement": {
           "type": "string"
         },
+        "dnssec": {
+          "type": "string"
+        },
+        "escrow_wait": {
+          "type": "integer"
+        },
         "delegate": {
           "type": "string"
         },
@@ -536,6 +542,8 @@
         "unb",
         "pool",
         "settlement",
+        "dnssec",
+        "escrow_wait",
         "delegate",
         "chain_id",
         "block",
@@ -2613,6 +2621,9 @@
         "bond_join_epoch": {
           "type": "integer"
         },
+        "bond_left": {
+          "type": "boolean"
+        },
         "join_price": {
           "type": "number"
         },
@@ -2683,6 +2694,7 @@
         "bond_unbonding",
         "bond_unbond_epoch",
         "bond_join_epoch",
+        "bond_left",
         "join_price",
         "earned",
         "vesting",
