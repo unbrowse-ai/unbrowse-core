@@ -207,10 +207,10 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | R9.24 | The reserve MAY lend bonds only to named partners | contract | **not built** | |
 | R9.25 | Anyone MAY recall a partner bond idle 14 epochs | contract | **not built** | |
 | R9.26 | Partner bonds at most 30% of the reserve's allocation | contract | **not built** | |
-| R9.27 | The pool is named in Settlement; every protocol swap goes through it; call payments never do | contract | **partly** | `pool`, `setPool`, `_checkPool`, `poolBuy` and `_tryBuy` for withholding and the burn; payments stay USDC (`_claim`). A stand-in `UnbPool` is deployed unless the network file names a pool (`chain::deploy_as`). Not built: bond buys (wallets post UNB they hold), bounty and onboarding swaps |
+| R9.27 | The pool is named in Settlement; every protocol swap goes through it; call payments never do | contract | **partly** | `pool` (immutable, named at construction), `_checkPool`, `poolBuy` and `_tryBuy` for withholding and `burnBatch`; payments stay USDC (`_claim`). A stand-in `UnbPool` is deployed unless the network file names a pool (`chain::deploy_as`). Not built: bond buys (wallets post UNB they hold), bounty and onboarding swaps |
 | R9.28 | 4% fee to liquidity providers pro rata, 3% from 20,000 daily active agents; D-fee3 OPEN | contract | **partly** | `UnbPool.FEE_BPS` 400, left in the reserves for shareholders. No step down to 3% |
 | R9.28a | A 4% trade tax to Unbrowse, PROPOSED | | **not built** | |
-| R9.29 | Burned: 5% of detail fees and of skill and execute prices, bounty burn shares, forfeits, rejected submissions, lost escalation bonds | contract | **partly** | The detail-fee burn share (5% with the unserved serving share and dust) is bought and burned per claim (`_burnShare`, `IBurnable.burn`; `test_aClaimBatchSwapsOncePerEarnerAndOnceToBurn`). Differs: with no swap the USDC goes to `0x…dEaD` (`BurnedAsUsdc`). Not built: the other sources |
+| R9.29 | Burned: 5% of detail fees and of skill and execute prices, bounty burn shares, forfeits, rejected submissions, lost escalation bonds | contract | **partly** | The detail-fee burn share (5% with the unserved serving share and dust) fills the burn buffer and is bought and burned once an epoch (`burnBatch`, `IBurnable.burn`; `test_burnBatchSwapsTheBufferForUnbAndBurnsIt`); a batch that can't swap reverts and the buffer waits. Not built: the other sources |
 | R9.30 | Unburned supply only shrinks; the burn share is disclosed as a buyback | | **n/a** | Disclosure. `docs/MONEY.md` says the share buys UNB and burns it, without the word buyback |
 
 ## §10. What no version may change
@@ -290,7 +290,7 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `fees.smallest_unit` | $0.000001 | Arc USDC at 6 decimals (`networks/*.json` `existing.usdc`); a devnet's test USDC has 18 | yes |
 | `fees.suggested_detail` | $0.01 | `main.rs` `STARTING_FEE` 0.01 | yes |
 | `fees.fetch_authorisation` | 1 epoch | no pay-on-fetch | not built |
-| `fees.burn_batch_max_share` | 0.5% | the burn is per claim; a swap moving the pool over 1% is refused and the USDC goes to `0x…dEaD` (`MAX_IMPACT_BPS` 100) | no |
+| `fees.burn_batch_max_share` | 0.5% | `LeanSettlement.sol` `BURN_BATCH_BPS` 50 | yes |
 | `refund.min_lines` | 20 | no refund right | not built |
 | `refund.min_sites` | 3 | | not built |
 | `refund.min_epochs` | 2 epochs | | not built |
@@ -377,7 +377,7 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `launch.gate_payers` | 50 | | n/a |
 | `launch.pilot_agents` | 1,000 | | n/a |
 | `launch.pilot_length` | not set | | n/a |
-| `relay.margin` | 10% | the sponsor pays relayed gas with no margin | not built |
+| `relay.margin` | 10% | `LeanSettlement.sol` `RELAY_MARGIN_BPS` 1,000, for the `burnBatch` caller only; the sponsor pays relayed gas with no margin | partly |
 | `listing.reserve_root_interval` | 1 hour | no reserve; each node posts its own roots (`listing::publish`) | not built |
 | `routes.description_max` | not set | no limit; a signed listing is at most 7 KiB (`peers::MAX_SIGNED_BYTES`) and an agent is shown 300 characters (`api::listed_text`) | n/a |
 | `routes.binding_window` | 30 epochs | | not built |
