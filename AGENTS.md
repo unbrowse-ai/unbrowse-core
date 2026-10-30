@@ -113,6 +113,14 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
   a hand-made `/v1` route or MCP tool: both are made from that list. Then rewrite `unbrowse-node/agent-api.json`
   (`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`) and give `unb` and
   both SDKs what it adds; their tests read that file and fail until they have it.
+- **An owner command is one entry, too.** Add or change one in `OWNER_COMMANDS` (`unbrowse-node/app/src/commands.rs`),
+  never as an arm of its own: `owner()` runs it from there and the manifest carries it. Its entry says what it takes,
+  what it answers (named types in `apischema.rs`), and whether the web window may send it, which `window/src/door.zig`
+  judges by. Then rewrite `agent-api.json` the same way.
+- **Generated files are never edited by hand.** `unbrowse-sdk/codegen/generate.py` writes the SDKs' typed layers
+  (`typescript/src/generated.ts`, `python/src/unbrowse/_generated.py`) and the window's `door_commands.zig` from
+  `agent-api.json`: run it after rewriting the manifest (CI runs `--check`). On main, the SDK polish workflow drafts the
+  hand-written follow-ups (friendlier methods, READMEs, the skill) as a pull request.
 
 - **One identity end to end.** The browser mints under the same user agent the
   browserless client presents, so a clearance is bound to a name the stack

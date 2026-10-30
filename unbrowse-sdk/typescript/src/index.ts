@@ -19,6 +19,9 @@ export {
 export { Browser, type BrowserOptions, type SnapshotOptions, type WaitFor, type GetWhat } from "./browser.js";
 export type * from "./types.js";
 export type * from "./owner-types.js";
+// The node's records as they cross the wire, in its own snake case, generated from its agent-api.json: `wire.DoResult`.
+export type * as wire from "./generated.js";
+export { OwnerCommands } from "./generated.js";
 
 import { UnbrowseNode as Default } from "./client.js";
 export default Default;
