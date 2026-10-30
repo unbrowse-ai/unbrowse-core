@@ -35,6 +35,22 @@ impl KeychainStore {
             Err(e) => Err(unavailable(e)),
         }
     }
+
+    /// Whether this OS keystore stores a secret and hands the same bytes back. Some Linux keyrings accept a secret
+    /// but return other bytes (a Secret Service that seals under a key it cannot itself read), which would leave the
+    /// node holding a root key it can't use and unable to notice: a corrupt read is not an error. When the keystore
+    /// fails this check the node keeps its key in a file instead. The probe writes 32 random bytes under a separate
+    /// account, reads them back, and removes them; any error or mismatch means not reliable.
+    pub fn reliable(service: &str) -> bool {
+        let Ok(probe) = Self::new(service, "round-trip-probe") else { return false };
+        let mut want = [0u8; 32];
+        if getrandom::fill(&mut want).is_err() {
+            return false;
+        }
+        let ok = probe.set(&want).is_ok() && matches!(probe.get(), Ok(Some(got)) if got.as_slice() == want);
+        let _ = probe.delete();
+        ok
+    }
 }
 
 impl KeyStore for KeychainStore {
@@ -140,5 +156,15 @@ mod tests {
         assert_eq!(store.get().unwrap().unwrap().as_slice(), &[1, 2, 3]);
         assert_eq!(std::fs::metadata(dir.join("root.key")).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reports this machine's real OS keystore round-trip. Ignored in CI (no keystore there); run by hand on a box
+    /// whose keyring is suspect: `cargo test -p unbrowse-core --ignored -- --nocapture`. On a keystore that corrupts
+    /// secrets (some Linux KWallet setups) it prints false, which is why the node falls back to a file there.
+    #[test]
+    #[ignore = "touches this machine's real OS keystore"]
+    fn reports_this_machines_keystore_round_trip() {
+        let service = if cfg!(debug_assertions) { "network.unbrowse.node.dev" } else { "network.unbrowse.node" };
+        println!("OS keystore round-trips a secret: {}", KeychainStore::reliable(service));
     }
 }
