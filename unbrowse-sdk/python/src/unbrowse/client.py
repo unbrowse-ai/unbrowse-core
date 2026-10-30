@@ -10,7 +10,7 @@ import warnings
 from typing import Any, Dict, List, Mapping, Optional, Union
 
 from .browser import Browser
-from .models import BrowseReply, CallResult, DoResult, Login, Route, Whoami
+from .models import BrowseReply, CallResult, Card, DoResult, Login, Route, Whoami
 
 DEFAULT_NODE = "http://127.0.0.1:7788"
 
@@ -237,7 +237,14 @@ class UnbrowseNode:
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
         r = self._request("GET", "/v1/logins")
-        return [Login(ref=x.get("ref", ""), site=x.get("site", "")) for x in (r or {}).get("logins") or []]
+        return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code")) for x in (r or {}).get("logins") or []]
+
+    def cards(self) -> List[Card]:
+        """Payment cards saved on the node, each by its label and last four digits, with a reference for every field a
+        checkout asks for. Fill one into a page with the browser (``fill(target, card.number)``): the node types it,
+        and asks the owner to approve the payment first. Card numbers never leave the node."""
+        r = self._request("GET", "/v1/logins")
+        return [Card.of(x) for x in (r or {}).get("cards") or []]
 
     def browser(self, goal: str = "", site: str = "") -> Browser:
         """The node's browser, driven by hand, for a page that needs it (``do`` says so with ``how == "browse"``).

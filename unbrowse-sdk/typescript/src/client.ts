@@ -1,6 +1,6 @@
 import { Browser, type BrowserOptions } from "./browser.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
-import type { BrowseReply, CallOptions, CallResult, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Route, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, Card, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Route, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -146,6 +146,16 @@ export class UnbrowseNode {
   async logins(): Promise<Login[]> {
     const r = await this.request("GET", "/v1/logins");
     return r?.logins ?? [];
+  }
+
+  /**
+   * Payment cards saved on the node: each by its label and last four digits, with a `vault:card:<label>:<field>` reference for every field a
+   * checkout asks for. Fill one into a page with the browser (`fill(target, card.number)`): the node types it, and asks the owner to approve
+   * the payment first. Card numbers never leave the node.
+   */
+  async cards(): Promise<Card[]> {
+    const r = await this.request("GET", "/v1/logins");
+    return r?.cards ?? [];
   }
 
   /**

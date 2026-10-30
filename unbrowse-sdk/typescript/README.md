@@ -293,7 +293,7 @@ bodies use the API's snake case; results come back camel-cased.
 | `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
-| `logins()` | `GET /v1/logins` |
+| `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `mcpServer()` | `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
