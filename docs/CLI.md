@@ -24,7 +24,7 @@ those two (`unbrowse-sdk/typescript/src/cli.ts`).
 ## 1. Running the node
 
 `unbrowse-node` with no command starts the node: it runs a newer release unpacked under `~/.unbrowse/versions` instead
-if there is one, says on stderr whether passkeys, sharing and telemetry are on, starts the chain, joins the peer
+if there is one, says on stderr whether passkeys, sharing, telemetry and bug reports are on, starts the chain, joins the peer
 network once its key is unlocked, runs the background pass once a minute, and serves the agent and owner APIs on
 `127.0.0.1:<api_port>` (7788 by default, Settings). It keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves
 it). It prints, among its log lines:
@@ -104,6 +104,13 @@ the risk. Enrolling and using need the running node; the rest reads and writes t
 | `session import <host> --from <file \| ->` | The same from a cookie file: a cookie extension's JSON, `cookies.txt`, a Playwright or Puppeteer storage state, a `Cookie:` header; says to delete the file |
 | `session forget <host>` | Drops the host's session |
 
+### reports
+
+| Command | What it does and prints |
+|---|---|
+| `reports` | Bug reports on or off, and whether telemetry or `UNBROWSE_REPORTS` set it, what a report holds, and how to stop them |
+| `reports on` \| `reports off` | Sets the choice in `~/.unbrowse/reports.json`: off stops a running node at once, on takes the next start. Reports are off whenever telemetry is |
+
 ### share
 
 Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
@@ -171,7 +178,7 @@ password is the window's alone.
 |---|---|
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window |
-| `unbrowse agent`, `chain`, `max-fetch`, `network`, `passkey`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
+| `unbrowse agent`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
@@ -193,6 +200,7 @@ exits 1 when the reply has an `error`.
 | `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
 | `unb logins` | `GET /v1/logins` |
 | `unb whoami` | `GET /v1/whoami` |
+| `unb report <kind> <summary…> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]` | `POST /v1/report` |
 | `unb connect [agent index]` | Derives agent `index`'s token (default 0) from the root key, checks the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it, so the token never passes through a terminal |
 
 An older script's `--pays-usd` is read past: the node pays a route's fee itself, up to the owner's per-fetch maximum.
@@ -205,7 +213,7 @@ goes in by reference: `fill <ref> vault:<site>:<account>`, `vault:code:<site>:<a
 `vault:new:<site>:<account>` for a fresh derived password, `vault:card:<label>:<field>` for a card.
 
 The same surface is a library: `Unbrowse` (also `UnbrowseNode`) in the `unbrowse` package for TypeScript and Python
-has `do`, `call`, `search`, `browser()`, `logins`, `cards` and `whoami`, reads the same two variables, and is tested
+has `do`, `call`, `search`, `browser()`, `logins`, `cards`, `whoami` and `report`, reads the same two variables, and is tested
 against the same `agent-api.json` ([unbrowse-sdk/README.md](../unbrowse-sdk/README.md)).
 
 ---
@@ -226,6 +234,7 @@ and both SDKs read that file, so a primitive added fails them until each surface
 | `POST /v1/routes/{id}/call` `{inputs}` | `unbrowse_call` | `call` | Calls a route, or another contributor's entry by id, with inputs |
 | `GET /v1/logins` | `unbrowse_logins` | `logins` | The vault's logins and cards, by reference only |
 | `GET /v1/whoami` | `unbrowse_whoami` | `whoami` | The agent's identity |
+| `POST /v1/report` `{kind, summary, expected, got, route_id?, goal?, url?, tool?, error?}` | `unbrowse_report` | `report` | Reports a problem with Unbrowse itself (`kind`: `wrong_data`, `false_success`, `failed`, `slow`, `confusing`, `other`). The node scrubs it, adds the route's shape and the agent's last error, and sends it to the relay, which files it as a public issue on unbrowse-ai/unbrowse (`app/src/report.rs`; the root README's [Bug reports](../README.md#bug-reports)). The reply's `report` is `sent`, `queued`, `already_sent`, `limited`, `off` or `refused`, with what was scrubbed and the report as filed |
 
 MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and
 `tools/call`.
@@ -343,6 +352,8 @@ setting where both exist.
 | `UNBROWSE_PASSKEYS` | `0` or `1`, over the passkeys setting |
 | `UNBROWSE_TELEMETRY` | `0` or `1`, over the telemetry file; a dev build sends only with `1` |
 | `UNBROWSE_TELEMETRY_URL` | Where telemetry goes |
+| `UNBROWSE_REPORTS` | `0` or `1`, over `reports.json`; reports are off whenever telemetry is, and a dev build sends only with `1` |
+| `UNBROWSE_REPORTS_URL` | Where bug reports go (the relay's `/v1/reports`) |
 | `UNBROWSE_REGISTRY` | The npm registry updates are read from (`https://registry.npmjs.org`) |
 | `UNBROWSE_BROWSER` | The browser to walk and browse in |
 | `UNBROWSE_CDP` | A DevTools address for walks to use instead of launching a browser |
@@ -390,7 +401,7 @@ source and fails if this page doesn't name it:
 | Surface | Read from |
 |---|---|
 | top-level commands | the `Some("<command>")` checks in `main()` before the node starts |
-| subcommands | every `usage: unbrowse-node …` line in `main.rs` and `telemetry.rs`, `WALLET_USAGE`, and `chain::names` |
+| subcommands | every `usage: unbrowse-node …` line in `main.rs`, `telemetry.rs` and `report.rs`, `WALLET_USAGE`, and `chain::names` |
 | owner commands | the match arms of `pub async fn owner` in `main.rs` |
 | agent API | `agent-api.json`, and every `.route("…")` in `api.rs` |
 | `unb` | the `Some("<command>")` arms in `bin/unb.rs` |

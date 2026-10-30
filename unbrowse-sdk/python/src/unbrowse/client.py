@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Union
 from . import _generated as wire
 from ._generated import primitive_request
 from .browser import Browser
-from .models import BrowseReply, CallResult, Card, DoResult, Login, Route, Whoami
+from .models import BrowseReply, CallResult, Card, DoResult, Login, ReportResult, Route, Whoami
 
 DEFAULT_NODE = "http://127.0.0.1:7788"
 
@@ -241,6 +241,34 @@ class UnbrowseNode:
         r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
         return [Card.of(x) for x in (r or {}).get("cards") or []]
 
+    def report(
+        self,
+        kind: str,
+        summary: str,
+        expected: str,
+        got: str,
+        *,
+        route_id: Optional[str] = None,
+        goal: Optional[str] = None,
+        url: Optional[str] = None,
+        tool: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> ReportResult:
+        """Report a problem with Unbrowse itself, so it gets fixed.
+
+        ``kind``: ``wrong_data`` (a result for another thing than asked), ``false_success`` (ok with a block page,
+        captcha, error page or no data), ``failed`` (a call failed or needed a workaround), ``slow``, ``confusing`` or
+        ``other``. Once per distinct problem, then carry on. The node scrubs it (no query strings, emails, tokens or
+        your names), adds the route's shape and your last error, and sends it to be filed as a public GitHub issue on
+        unbrowse-ai/unbrowse. Never for a site that is simply down, and never with personal data. ``report`` in the
+        result says whether it was sent, queued or off.
+        """
+        # An optional field left empty is None, which the request leaves out: the node reads it as not given.
+        given = {"route_id": route_id, "goal": goal, "url": url, "tool": tool, "error": error}
+        args: Dict[str, Any] = {"kind": kind, "summary": summary, "expected": expected, "got": got, **{k: v or None for k, v in given.items()}}
+        r: wire.ReportResult = self._primitive("unbrowse_report", args)
+        return ReportResult.of(r or {})
+
     def browser(self, goal: str = "", site: str = "", session: Optional[str] = None) -> Browser:
         """The node's browser, driven by hand, for a page that needs it (``do`` says so with ``how == "browse"``).
 
@@ -264,8 +292,8 @@ class UnbrowseNode:
     def mcp_server(self) -> Dict[str, Any]:
         """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.
 
-        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search`` and ``unbrowse_call``. Carries the token:
-        keep it out of logs.
+        Tools ``unbrowse_do``, ``unbrowse_browse``, ``unbrowse_search``, ``unbrowse_call`` and ``unbrowse_report``.
+        Carries the token: keep it out of logs.
         """
         if not self._token:
             raise error_for("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized")

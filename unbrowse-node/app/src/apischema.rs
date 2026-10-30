@@ -120,6 +120,28 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         ("Whoami", all(json!({ "agent": s(), "address": s(), "node": s() }))),
+        // A bug report (`report.rs`): the route's shape and the agent's last error are the node's additions, and
+        // `contents` is the report as the relay is sent it, without the install id.
+        ("ReportRoute", all(json!({ "method": s(), "host": s(), "path": s(), "inputs": list(s()), "write": yes(), "steps": int() }))),
+        ("ReportLastError", obj(json!({ "tool": one_of(crate::report::TOOLS), "class": s(), "error": s() }), &["tool", "class"])),
+        (
+            "ReportContents",
+            obj(
+                json!({ "kind": one_of(crate::report::KINDS), "summary": s(), "expected": s(), "got": s(), "goal": s(), "error": s(), "url": s(),
+                    "tool": one_of(crate::report::TOOLS), "route": r("ReportRoute"), "last_error": r("ReportLastError"), "version": s(), "os": s(),
+                    "source": one_of(&["agent", "node"]) }),
+                &["kind", "version", "os", "source"],
+            ),
+        ),
+        (
+            "ReportResult",
+            obj(
+                json!({ "report": one_of(&["sent", "queued", "already_sent", "limited", "off", "refused"]), "fingerprint": s(),
+                    "scrubbed": { "type": "object", "additionalProperties": int() }, "contents": r("ReportContents"), "public": s(), "next": s(),
+                    "why": s(), "issue": s(), "new_issue": yes(), "reports": int() }),
+                &["report", "fingerprint", "scrubbed", "contents", "public", "next"],
+            ),
+        ),
         ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
         (
             "Card",

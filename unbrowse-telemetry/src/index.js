@@ -1,13 +1,16 @@
-// The telemetry worker: takes batches of usage events from nodes and keeps them in D1 for aggregate queries.
+// The telemetry worker: takes batches of usage events from nodes and keeps them in D1 for aggregate queries, and
+// relays agents' bug reports to GitHub issues.
 //
 //   POST /v1/events   {"events": [{"event": "tool_call", "version": "1.4.2", "os": "macos", "install_id": "…",
 //                                  "tool": "unbrowse_do", "outcome": "ok", "duration_ms": 120}]}
+//   POST /v1/reports  {"kind": "wrong_data", "summary": "…", "expected": "…", "got": "…", "version": "1.4.2", …}
 //
 // A batch is kept whole or refused whole (400): every event must hold the allowed fields only, each value from its
 // list or of its shape (./schema.js). Nothing else about the request is kept: not the caller's IP address, its
 // headers, its country or the exact time. An event's row holds its own fields and the hour it arrived.
 
 import { checkBatch, MAX_BODY_BYTES } from "./schema.js";
+import * as report from "./report.js";
 
 const COLUMNS = ["event", "version", "os", "install_id", "tool", "outcome", "duration_ms", "error_class"];
 const INSERT = `INSERT INTO events (received_hour, ${COLUMNS.join(", ")}) VALUES (?, ${COLUMNS.map(() => "?").join(", ")})`;
@@ -17,6 +20,11 @@ function answer(status, body) {
     status,
     headers: body === undefined ? {} : { "content-type": "application/json" },
   });
+}
+
+/** Whether the request says its body is JSON. */
+function isJson(request) {
+  return (request.headers.get("content-type") || "").toLowerCase().startsWith("application/json");
 }
 
 /** The request's body as text, or null when it is longer than `limit` bytes. */
@@ -51,13 +59,12 @@ export function hourOf(now) {
   return Math.floor(now / 3_600_000) * 3600;
 }
 
-export async function handle(request, env, now = Date.now()) {
+export async function handle(request, env, now = Date.now(), fetcher = (url, init) => fetch(url, init)) {
   const { pathname } = new URL(request.url);
+  if (pathname === "/v1/reports") return relay(request, env, now, fetcher);
   if (pathname !== "/v1/events") return answer(404, { error: "not found" });
   if (request.method !== "POST") return answer(405, { error: "POST a batch of events" });
-  if (!(request.headers.get("content-type") || "").toLowerCase().startsWith("application/json")) {
-    return answer(415, { error: "send JSON" });
-  }
+  if (!isJson(request)) return answer(415, { error: "send JSON" });
   const text = await readCapped(request, MAX_BODY_BYTES);
   if (text === null) return answer(413, { error: `at most ${MAX_BODY_BYTES} bytes a batch` });
   let body;
@@ -76,6 +83,161 @@ export async function handle(request, env, now = Date.now()) {
     return answer(503, { error: "not kept; the node drops it" });
   }
   return answer(204);
+}
+
+// ---- bug reports ----
+//
+// A report becomes an issue in REPORTS_REPO (unbrowse-ai/unbrowse), filed with GITHUB_TOKEN, a Worker secret. Its text
+// is scrubbed again here (./report.js), whatever the node did. Reports of one problem (one fingerprint) share one
+// issue: the first opens it, later ones bump its count and add a comment that says only the count, at most once a
+// day per issue and at most COMMENTS_PER_DAY a day in all. A problem whose issue was closed opens a new one. D1 keeps
+// the fingerprint, its issue and its counts, and a count of reports per install per day under a hash of the install
+// id and the day; never a report's text, which lives only in the public issue.
+//
+// The install id is the sender's own word, so the per-install limit only slows an honest node: the daily caps on new
+// issues and comments hold whatever ids are sent, and a rate limit by IP at Cloudflare's edge (README) slows one
+// sender, without the worker ever seeing the IP.
+
+const DAY_MS = 86_400_000;
+const REPO = "unbrowse-ai/unbrowse";
+const GITHUB_API = "https://api.github.com";
+
+const BUMP = `INSERT INTO report_limits (key, day, count) VALUES (?, ?, 1)
+  ON CONFLICT (key) DO UPDATE SET count = count + 1 RETURNING count`;
+const CLAIM = `INSERT INTO report_issues (fingerprint, kind, issue_number, issue_url, reports, first_day, last_day, last_comment_day)
+  VALUES (?, ?, 0, '', 1, ?, ?, -1)
+  ON CONFLICT (fingerprint) DO UPDATE SET reports = reports + 1, last_day = excluded.last_day
+  RETURNING issue_number, issue_url, reports, first_day, last_comment_day`;
+const RECORD = "UPDATE report_issues SET issue_number = ?, issue_url = ?, reports = ?, first_day = ?, last_comment_day = ? WHERE fingerprint = ?";
+
+/** A call to GitHub's API for the repository, with the Worker's token: a POST with `body`, or a GET without. */
+function github(env, fetcher, path, body, { repoPath = true } = {}) {
+  const base = env.GITHUB_API || GITHUB_API;
+  return fetcher(repoPath ? `${base}/repos/${env.REPORTS_REPO || REPO}${path}` : `${base}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {
+      authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      accept: "application/vnd.github+json",
+      "content-type": "application/json",
+      "user-agent": "unbrowse-report-relay",
+      "x-github-api-version": "2022-11-28",
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+/** The JSON of a call that answered 2xx, or null; `undefined` when the call didn't complete. */
+async function json(call) {
+  const res = await call.catch(() => undefined);
+  if (res === undefined) return undefined;
+  return res.ok ? res.json().catch(() => null) : null;
+}
+
+/** The issue a fingerprint was filed under, found by its fingerprint in the body: for a claim whose issue may have
+ *  been opened without its number being kept. `undefined` when GitHub couldn't be asked. */
+async function findIssue(env, fetcher, fp) {
+  const q = encodeURIComponent(`repo:${env.REPORTS_REPO || REPO} is:issue in:body ${fp}`);
+  const found = await json(github(env, fetcher, `/search/issues?q=${q}`, undefined, { repoPath: false }));
+  if (found === undefined || found === null) return undefined;
+  const issue = (found.items || []).find((i) => Number.isSafeInteger(i.number) && String(i.body || "").includes(fp));
+  return issue ? { number: issue.number, html_url: issue.html_url } : null;
+}
+
+/** Writes a statement, once more if it fails the first time. */
+async function write(stmt) {
+  try {
+    await stmt.run();
+  } catch {
+    await stmt.run();
+  }
+}
+
+async function relay(request, env, now, fetcher) {
+  if (request.method !== "POST") return answer(405, { error: "POST a report" });
+  if (!isJson(request)) return answer(415, { error: "send JSON" });
+  const text = await readCapped(request, report.MAX_BODY_BYTES);
+  if (text === null) return answer(413, { error: `at most ${report.MAX_BODY_BYTES} bytes a report` });
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return answer(400, { error: "not JSON" });
+  }
+  const why = report.check(body);
+  if (why) return answer(400, { error: why });
+  if (!env.GITHUB_TOKEN || !env.TELEMETRY_DB) return answer(503, { error: "reports aren't taken yet; the node keeps it and tries later" });
+
+  const r = report.publicReport(body);
+  const fp = await report.fingerprint(r);
+  const day = Math.floor(now / DAY_MS);
+  const db = env.TELEMETRY_DB;
+  try {
+    // Yesterday's counts go (report_limits is indexed by day).
+    await db.prepare("DELETE FROM report_limits WHERE day < ?").bind(day).run();
+    const mine = await db.prepare(BUMP).bind(await report.sha256hex(`${body.install_id}:${day}`), day).first();
+    if (mine.count > report.PER_INSTALL_PER_DAY) {
+      return answer(429, { error: `at most ${report.PER_INSTALL_PER_DAY} reports an install a day` });
+    }
+    let row = await db.prepare(CLAIM).bind(fp, r.kind, day, day).first();
+
+    // A claim from an earlier day that never got its number: the issue may have been opened and its number lost.
+    // GitHub is asked before another is opened.
+    let open = row.reports === 1;
+    if (row.issue_number === 0 && row.reports > 1 && row.first_day < day) {
+      const found = await findIssue(env, fetcher, fp);
+      if (found === undefined) return answer(502, { error: "GitHub couldn't be asked; the node tries later" });
+      if (found) {
+        await write(db.prepare(RECORD).bind(found.number, found.html_url, row.reports, row.first_day, row.last_comment_day, fp));
+        row = { ...row, issue_number: found.number, issue_url: found.html_url };
+      } else open = true;
+    }
+
+    /** Opens the problem's issue (`previous`: the closed one it follows), within the day's cap. */
+    const file = async (previous) => {
+      const filed = await db.prepare(BUMP).bind(`issues:${day}`, day).first();
+      if (filed.count > report.NEW_ISSUES_PER_DAY) return { capped: true };
+      const res = await github(env, fetcher, "/issues", { title: report.title(r), body: report.issueBody(r, fp, previous), labels: ["agent-report", r.kind] }).catch(() => undefined);
+      if (res === undefined) return { lost: true };
+      const issue = res.ok ? await res.json().catch(() => null) : null;
+      if (!issue || !Number.isSafeInteger(issue.number)) return {};
+      // The issue exists now, whatever D1 does next: a failed write leaves a claim GitHub is asked about later,
+      // never a second issue.
+      await write(db.prepare(RECORD).bind(issue.number, issue.html_url, 1, day, day, fp)).catch(() => {});
+      return { issue };
+    };
+
+    if (open) {
+      const { issue, capped, lost } = await file(null);
+      if (!issue) {
+        // A request that didn't complete may have opened the issue: its claim stays, for GitHub to be asked later.
+        if (!lost) await db.prepare("DELETE FROM report_issues WHERE fingerprint = ? AND issue_number = 0").bind(fp).run();
+        return capped
+          ? answer(429, { error: "the relay has opened as many issues as it opens in a day; the node tries tomorrow" })
+          : answer(502, { error: "GitHub didn't take the issue; the node tries later" });
+      }
+      return answer(201, { issue: issue.html_url, number: issue.number, new: true, reports: 1, fingerprint: fp });
+    }
+    if (row.issue_number === 0) return answer(202, { issue: null, new: false, reports: row.reports, fingerprint: fp });
+    if (row.last_comment_day < day) {
+      const known = await json(github(env, fetcher, `/issues/${row.issue_number}`));
+      if (known && known.state === "closed") {
+        // Closed means fixed, or not a bug: the problem seen again is a new issue, pointing at the old one.
+        const { issue } = await file(row.issue_number);
+        if (issue) return answer(201, { issue: issue.html_url, number: issue.number, new: true, reports: 1, fingerprint: fp });
+      } else {
+        const said = await db.prepare(BUMP).bind(`comments:${day}`, day).first();
+        if (said.count <= report.COMMENTS_PER_DAY) {
+          const commented = await github(env, fetcher, `/issues/${row.issue_number}/comments`, { body: report.seenAgainBody(r, row.reports) }).catch(() => null);
+          if (commented && commented.ok) {
+            await db.prepare("UPDATE report_issues SET last_comment_day = ? WHERE fingerprint = ?").bind(day, fp).run();
+          }
+        }
+      }
+    }
+    return answer(200, { issue: row.issue_url, number: row.issue_number, new: false, reports: row.reports, fingerprint: fp });
+  } catch {
+    return answer(503, { error: "not kept; the node tries later" });
+  }
 }
 
 export default {

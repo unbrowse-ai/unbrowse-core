@@ -14,6 +14,8 @@
       "database_id": "00000000-0000-0000-0000-000000000000"
     }
   ],
+  // Where bug reports are filed as issues. The token that files them is a secret, never here: GITHUB_TOKEN (README).
+  "vars": { "REPORTS_REPO": "unbrowse-ai/unbrowse" },
   // Invocation logs would record each request's URL and headers, the caller's address among them: kept off, and the
   // worker logs nothing itself.
   "observability": { "enabled": false }
