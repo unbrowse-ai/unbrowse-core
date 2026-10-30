@@ -452,8 +452,12 @@ client bounds each request to 30 s and each connect to 10 s (`REQUEST_TIMEOUT`, 
 waited on for 60 s (`RECEIPT_TIMEOUT`, `mined!`); past that it is reported as failed and its caller decides whether to
 send it again. Writes from the node's key go **one at a time** under one lock (`WRITING`, `write_turn`), each with the
 nonce the chain gives it as it is sent (`with_simple_nonce_management`), so two writes made at once (the claim loop, an
-owner command, an address republish) never take the same nonce. Because every write is bounded, so is the lock. The
-same layer decides whether a write the key can't pay for goes to the sponsor ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)).
+owner command, an address republish) never take the same nonce. Because every write is bounded, so is the lock. A
+mined write counts only once its block is **final**: the chain's `finalized` block has reached it and it is still the
+block at its height (`rpc::finalized`, waited on for at most 60 s, `FINALITY_TIMEOUT`). A write whose block a reorg drops
+first is reported as failed, so nothing the node records for it (a claim mark, `held.json`, a listing) is written. Arc
+finalizes each block as it commits it, so there this is a read or two after the receipt. The same layer decides
+whether a write the key can't pay for goes to the sponsor ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)).
 
 **Boot steps** (`main.rs`). Each retries on a wait that starts at 2 s and doubles to 120 s (`BOOT_RETRY`,
 `BOOT_RETRY_MAX`), saying why on the log meanwhile:
