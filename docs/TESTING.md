@@ -128,6 +128,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |
 | `a_socket_never_follows_a_public_name_inside` | `app/src/socket.rs` | DNS | |
 | `the_node_s_clients_refuse_a_name_pointed_inside` | `crates/learn/src/egress.rs` | DNS | |
+| `someone_elses_route_reaches_a_public_https_host` | `crates/learn/src/egress.rs` | the internet | |
 | `learns_and_calls_a_real_route`, `learns_the_goal_without_a_human` | `app/src/main.rs` | the internet and Chrome | |
 | `pick_from_a_recorded_walk` | `app/src/learn.rs` | `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL`; returns at once without them | |
 | `reports_this_machines_keystore_round_trip` | `crates/core/src/keystore.rs` | the machine's real keystore | |
