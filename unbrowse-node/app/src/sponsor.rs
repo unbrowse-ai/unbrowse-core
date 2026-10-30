@@ -635,9 +635,10 @@ mod tests {
 
     /// A new owner starts with no gas and no USDC: on a live network (Arc testnet's ID, on a local Anvil with the real
     /// contracts and a stand-in registry that mints as Arc's does), the node's sign-in signs the owner up with the
-    /// sponsor, which grants no trial credit, since the node holds no eligibility deposit (R9.21, R9.23); the node has
-    /// its key delegated, and with no gas of its own registers its ERC-8004 identity, lists a route and authorises an
-    /// agent key, each write paid by the sponsor. With nothing to pay with, a paid fetch is refused before it runs.
+    /// sponsor, which grants it the 0.50 USDC sign-up credit with no deposit asked (R9.21); the node has its key
+    /// delegated, and with no gas of its own registers its ERC-8004 identity, lists a route and authorises an
+    /// agent key, each write paid by the sponsor. With no deposit, a paid fetch is refused before it runs (every line the
+    /// node writes today is a paid line, drawn on the deposit; the credit pays only credit lines).
     /// A write the sponsor doesn't pay for is refused
     /// without asking it, and one past the budget is refused with the sponsor's numbers. The node never holds USDC.
     /// `cargo test -p unbrowse-node-app sponsor -- --ignored --nocapture` (needs Anvil).
@@ -708,7 +709,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(execute_digest(net.chain_id, me, &calls, U256::from(7), U256::from(99)), theirs);
-        assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.0, "no trial credit without the eligibility deposit");
+        assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.5, "the sign-up credit, with no deposit");
         assert_eq!(chain::spendable_usdc(&node.chain, me).await.unwrap(), 0.0);
         assert_eq!(crate::top_up(&node).await, false, "there's no USDC to move");
 
@@ -738,7 +739,8 @@ mod tests {
         assert!(e.contains("for gas"), "{e}");
         assert_eq!(sponsor.state.lock().unwrap().asked, asked, "the sponsor wasn't asked");
 
-        // With no deposit, a paid fetch has nothing to be drawn on, so it is refused before it runs.
+        // With no deposit, a paid line has nothing to be drawn on, so the fetch is refused before it runs. The credit
+        // pays only lines marked as paid from it, which the node doesn't write yet.
         let epoch = chain::current_epoch(&node.chain).await.unwrap();
         let (spent, _) = chain::agent_spend(&node.chain, keys, 0, epoch).await.unwrap();
         let can = chain::spendable_usdc(&node.chain, me).await.unwrap();
