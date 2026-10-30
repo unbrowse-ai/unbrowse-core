@@ -23,6 +23,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer sec.end();
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
         toggle(a, c, "Map while browsing", "Walks the node's browser makes can be kept as routes", s.map_while_browsing, "map_while_browsing");
+        toggle(a, c, "Serve routes for others", c.print("Hold and serve other nodes' routes (up to {d} GB) so you earn the 5% serving share when a seeker routes through you. Your bond backs it; holding locks nothing.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
         toggle(a, c, "Reach private networks", "Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused.", s.private_network, "private_network");
         toggle(a, c, "Keep up to date", updates(a, c, s.auto_update), s.auto_update, "auto_update");
         if (!a.port_seeded) {

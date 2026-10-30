@@ -88,8 +88,9 @@ impl Registry for Registries {
 }
 
 /// What this node answers when a seeker asks for a site's listings: its own signed listings for that site, each with
-/// its leaf, root and proof, whose entries are live on the chain.
-struct OwnListings(Arc<Node>);
+/// its leaf, root and proof, whose entries are live on the chain; and, when the owner has turned on holding (§6 serving
+/// role), the signed listings of the other contributors' routes it holds for that site.
+struct ServedListings(Arc<Node>);
 
 /// How long this node's own listings, as read from the chain, answer seekers before the chain is read again.
 const OWN_LISTINGS_FOR: std::time::Duration = std::time::Duration::from_secs(60);
@@ -103,7 +104,7 @@ static OWN: tokio::sync::Mutex<Option<std::collections::HashMap<Address, (std::t
 /// bound on an answer.
 const MAX_SIGNED_BYTES: usize = 7 * 1024;
 
-impl OwnListings {
+impl ServedListings {
     async fn read(&self) -> Option<Vec<Listing>> {
         let me = chain::owner_address(self.0.keys.as_ref()).ok()?;
         let live: std::collections::HashMap<FixedBytes<32>, f64> = chain::listed_entries(&self.0.chain)
@@ -136,7 +137,7 @@ impl OwnListings {
     }
 }
 
-impl Listings for OwnListings {
+impl Listings for ServedListings {
     async fn site(&self, site: &str) -> Vec<Listing> {
         let Ok(me) = chain::owner_address(self.0.keys.as_ref()) else { return vec![] };
         let mut all = OWN.lock().await;
@@ -146,7 +147,21 @@ impl Listings for OwnListings {
                 own.insert(me, (std::time::Instant::now(), read));
             }
         }
-        own.get(&me).map(|(_, ls)| ls.iter().filter(|l| l.site == site).cloned().collect()).unwrap_or_default()
+        let mut out: Vec<Listing> = own.get(&me).map(|(_, ls)| ls.iter().filter(|l| l.site == site).cloned().collect()).unwrap_or_default();
+        // When holding is on, also serve the routes this node holds for others (§6 serving role), each as its
+        // contributor signed it: a seeker keeps only signed listings, so a held route whose listing this node hasn't
+        // checked itself isn't offered.
+        if store::load_settings().hold_routes {
+            for h in store::load_held().into_iter().filter(|h| h.site == site) {
+                if out.iter().any(|l| l.entry_id == h.entry_id) {
+                    continue;
+                }
+                let Some(p) = h.entry_id.parse::<FixedBytes<32>>().ok().and_then(|id| self.0.share.known(id)) else { continue };
+                let Some(signed) = serde_json::to_value(&p).ok().filter(|v| v.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
+                out.push(Listing { entry_id: h.entry_id, site: site.to_string(), description: h.description, contributor: h.contributor, fee: h.fee, signed: Some(signed) });
+            }
+        }
+        out
     }
 }
 
@@ -327,7 +342,7 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     cfg.min_peer_version = crate::update::network_minimum();
     let bits = cfg.rules.position_bits;
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
-    let net = Net::start_with_bodies(key, cfg, Arc::new(registry), Arc::new(OwnListings(node.clone())), bodies).await?;
+    let net = Net::start_with_bodies(key, cfg, Arc::new(registry), Arc::new(ServedListings(node.clone())), bodies).await?;
 
     // What was published last stands until the node has seen its addresses again; a devnet's are all known at once.
     let saved: Published = store::read_json(&store::home().join("peer-published.json"));
@@ -402,6 +417,99 @@ pub async fn provide(node: &Node, domain: &str) {
     let (Some(net), Some(site)) = (node.net.get(), unbrowse_net::site_of(domain)) else { return };
     if let Err(e) = net.provide(&site).await {
         eprintln!("peers: couldn't announce {site}: {e}");
+    }
+}
+
+/// How many routes the node may hold for others, from the `storage_gb` setting. A held listing is light metadata, so
+/// this is a generous per-route estimate rather than a true byte count (the pilot's stand-in; §7 leaves the accounting
+/// to the owner, R7.3).
+fn max_held(storage_gb: f64) -> usize {
+    const PER_ROUTE_KB: f64 = 64.0;
+    ((storage_gb * 1_000_000.0 / PER_ROUTE_KB) as usize).max(1)
+}
+
+/// The §6 serving role, run on a tick: when the owner has turned on holding, the node finds other contributors' routes
+/// for the sites it already touches, registers as a holder on-chain and stores each so it serves them (earning the
+/// serving share when a seeker names it). Over the `storage_gb` bound it drops the oldest; turned off, it releases all.
+///
+/// The pilot discovers routes for the sites the node already engages — its own routes and what it already holds —
+/// rather than by its exact DHT position; holding by position is a follow-up (§26, §53).
+pub async fn hold_tick(node: &Arc<Node>) {
+    use std::collections::BTreeSet;
+    let s = store::load_settings();
+    let mut held = store::load_held();
+    if !s.hold_routes {
+        for h in &held {
+            let _ = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await;
+        }
+        if !held.is_empty() {
+            let _ = store::save_held(&[]);
+        }
+        return;
+    }
+    let cap = max_held(s.storage_gb);
+    // The sites the node engages with: its own listed routes, the hosts it has walked, and what it already holds.
+    let sites: BTreeSet<String> = store::load_routes()
+        .iter()
+        .filter_map(|r| unbrowse_net::site_of(&r.site))
+        .chain(store::walked_hosts().iter().filter_map(|h| unbrowse_net::site_of(h)))
+        .chain(held.iter().filter_map(|h| unbrowse_net::site_of(&h.site)))
+        .collect();
+    let mut changed = false;
+    for site in &sites {
+        if held.len() >= cap {
+            break;
+        }
+        let Some((routes, _)) = find(node, site).await else { continue };
+        for r in routes {
+            if held.len() >= cap {
+                break;
+            }
+            if held.iter().any(|h| h.entry_id == r.entry_id) {
+                continue;
+            }
+            if chain::hold_entry(&node.chain, node.keys.as_ref(), &r.entry_id, true).await.is_ok() {
+                held.push(store::HeldRoute {
+                    entry_id: r.entry_id,
+                    site: site.clone(),
+                    contributor: r.contributor,
+                    description: r.description,
+                    fee: r.fee,
+                    held_at: store::now(),
+                });
+                changed = true;
+                store::log_activity(&store::Activity {
+                    at: store::now(),
+                    who: "Node".into(),
+                    site: site.clone(),
+                    what: "Held a route to serve for others".into(),
+                    kind: "bond".into(),
+                    result: "done".into(),
+                    ms: None,
+                    unb: None,
+                    tx: None,
+                    note: Some("Earns the 5% serving share when a seeker routes through this node".into()),
+                });
+            }
+        }
+    }
+    // Over the bound: drop the oldest, releasing each on-chain.
+    if held.len() > cap {
+        held.sort_by(|a, b| a.held_at.cmp(&b.held_at));
+        let drop = held.len() - cap;
+        for h in held.drain(0..drop) {
+            let _ = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await;
+        }
+        changed = true;
+    }
+    if changed {
+        let _ = store::save_held(&held);
+    }
+    // Make this node findable as a provider for the sites it now serves.
+    if let Some(net) = node.net.get() {
+        for site in held.iter().filter_map(|h| unbrowse_net::site_of(&h.site)).collect::<BTreeSet<_>>() {
+            let _ = net.provide(&site).await;
+        }
     }
 }
 
@@ -529,6 +637,14 @@ mod tests {
         assert_eq!(median(vec![0.04, 0.01, 0.02, 0.03]), Some(0.025));
     }
 
+    #[test]
+    fn the_storage_setting_bounds_how_many_routes_are_held() {
+        // The bound grows with the setting and is never zero, so a holder always has room for at least one.
+        assert!(max_held(4.0) > max_held(2.0));
+        assert_eq!(max_held(0.0), 1);
+        assert_eq!(max_held(4.0), 62_500); // 4 GB / 64 KB a route
+    }
+
     fn node(keys: unbrowse_core::MemoryStore, name: &str) -> Arc<Node> {
         let id = unbrowse_core::load_or_create(&keys).unwrap();
         Arc::new(Node {
@@ -563,7 +679,6 @@ mod tests {
         let keys = a.keys.as_ref();
         chain::faucet(&a.chain, keys, 50_000.0).await.unwrap();
         chain::deposit(&a.chain, keys, 20_000.0).await.unwrap();
-        chain::pledge(&a.chain, keys, 2_000.0).await.unwrap();
         chain::set_fee(&a.chain, keys, 0.5, None).await.unwrap();
         // a lists a route of its own the way its owner does: its body made, signed, and under a posted root.
         let route: store::Route = serde_json::from_value(serde_json::json!({
@@ -629,6 +744,29 @@ mod tests {
         let (root, proofs) = chain::merkle(&[unposted.leaf, FixedBytes::repeat_byte(9)]);
         (unposted.root, unposted.proof) = (root, proofs[0].clone());
         assert!(listing::verify(&b.chain, &unposted).await.unwrap_err().contains("no posted root"));
+        // b turns on the serving role (§6): it holds a's route and serves it, so a line it serves names it a holder and
+        // it earns the serving share. b engages example.com (a walked profile), which seeds what it holds.
+        std::fs::create_dir_all(store::home().join("profiles").join("example.com")).unwrap();
+        let mut set = store::load_settings();
+        set.hold_routes = true;
+        store::save_settings(&set).unwrap();
+        hold_tick(&b).await;
+        let held = store::load_held();
+        let entry_hex = format!("{:#x}", chain::entry_id("route-flights"));
+        assert_eq!(held.len(), 1, "b holds a's route");
+        assert_eq!(held[0].entry_id, entry_hex);
+        let b_me = chain::owner_address(b.keys.as_ref()).unwrap();
+        assert!(chain::is_holding(&b.chain, b_me, &entry_hex).await.unwrap(), "b is a holder on-chain");
+        let served = ServedListings(b.clone()).site("example.com").await;
+        assert!(served.iter().any(|l| l.entry_id == entry_hex), "b serves the held route to seekers");
+
+        // Turning it off releases what it held.
+        set.hold_routes = false;
+        store::save_settings(&set).unwrap();
+        hold_tick(&b).await;
+        assert!(store::load_held().is_empty(), "b drops its held routes");
+        assert!(!chain::is_holding(&b.chain, b_me, &entry_hex).await.unwrap(), "and releases them on-chain");
+
         // Once a delists, its listing no longer checks.
         crate::delist_route(&a, "route-flights".into()).await.unwrap();
         assert!(listing::verify(&b.chain, &v.proven).await.unwrap_err().contains("delisted"));
