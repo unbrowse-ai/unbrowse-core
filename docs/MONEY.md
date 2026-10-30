@@ -203,9 +203,15 @@ flowchart TB
     burn -->|"buys UNB through the pool"| gone["UNB burned<br/>(or USDC to 0x…dEaD if no swap)"]
 ```
 
+**A node's own routes are free to its own agents.** A route the node learned itself runs for its agents with no fee,
+whether or not the node lists it: no voucher, no receipt line, nothing held under the key's cap, and no chain read for
+the fee (`api.rs` `run_route`; R3.12, R3.34). Listing a route lets *other* nodes pay to fetch its body. The only call
+that pays is a fetch of another contributor's body on a cache miss; a body already kept runs again for free.
+
 **Deposit and vouchers.** The node's key deposits Settlement USDC (`deposit`) and authorises each agent key with a
 cap per epoch and an expiry (`authorizeAgent`). An epoch is 24 hours (`EPOCH`, `epochLength`). Each paid fetch adds a
-receipt line to the agent's running voucher: the entry, the fee, and the node that served the body. Before the site is
+receipt line to the agent's running voucher: the entry, the fee, and the node that served the body, written with the
+line and never changed (`chain::Reserved::network_line`). Before the site is
 called, the node checks the line fits under the key's cap and the deposit (`chain::reserve`). A voucher for epoch `e`
 can be claimed in `e` and `e + 1` (`CLAIM_WINDOW`). A withdrawal waits two epochs, so every voucher's window closes
 before the payer can leave.
@@ -252,7 +258,7 @@ withdraw any of it. Delisting releases nothing: the one bond stands behind every
 | By itself | Bounded by | The owner sets it with |
 |---|---|---|
 | Another contributor's fee for a route body | `max_fetch_usdc`, 0.05 USDC a fetch by default; a dearer route is passed over. A body already paid for is reused with no new payment | Settings, or `unbrowse-node max-fetch <usdc>` (0 pays for nothing) |
-| An agent's fees in an epoch | the key's cap (`capPerEpoch`), and its expiry | When making the key: the window starts at 100 an epoch and 30 days; `agent new <name> [cap] [days]` at 10 and 30 |
+| An agent's fees in an epoch, for fetches of other contributors' bodies (the node's own routes count nothing) | the key's cap (`capPerEpoch`), and its expiry | When making the key: the window starts at 100 an epoch and 30 days; `agent new <name> [cap] [days]` at 10 and 30 |
 | All fees together | the fee credit (spent first) and the deposit | `deposit`, `request_withdraw`; the credit is set at signup (§5) |
 | Its own fee | auto pricing: up a tenth after a busier epoch, down after a quieter one, between floor 0.0001 and ceiling 1.0 USDC | `set_pricing` (fee, auto, floor, ceiling) |
 | Gas for identity writes, claims, repricing, holds, automatic listing | what the node holds; each write is sent only if the node can pay its own estimate, and a deposit always leaves the gas for a full claim batch (§2). While the node can't, the sponsor pays the sponsored ones up to the node's budget (§5) | Topping up gas (§5); when the node claims (`claim_gas_share`) |

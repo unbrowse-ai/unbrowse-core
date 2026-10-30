@@ -1155,12 +1155,12 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
 /// Runs a route on this node, under the owner's session and the checks every call gets: the owner's exclusions, the
 /// egress rule, the vault's binding of each login to its own site, and, for a route made from another contributor's
 /// body, `share::bound` and the rule someone else's route runs under (`share::egress`: HTTPS and the public internet
-/// only, on every request). A listed entry of this node's own is a paid detail fetch (FR-6): its fee goes on the agent's
-/// running voucher, within the key's cap, and only if the call passes. `paying` is the use of another contributor's
-/// entry whose body was just fetched for this call: its line, passed or failed, names the node that served it, and a
-/// passed one goes to the contributor. A fetched route run again from the cache pays nothing; one that fails is let
-/// go, so the next call fetches the entry afresh. A call the rule refused was never made: it makes no line, and its
-/// body is set aside.
+/// only, on every request). A route this node learned itself is free to the node's own agents, listed or not: no
+/// voucher, no line, nothing held under the cap (R3.12, R3.34). Only a body fetched from another node is paid, once,
+/// on the fetch: `paying` is that use, whose body was just fetched for this call. Its line, passed or failed, names the
+/// node that served it, and a passed one goes to the contributor. A fetched route run again from the cache pays
+/// nothing; one that fails is let go, so the next call fetches the entry afresh. A call the rule refused was never
+/// made: it makes no line, and its body is set aside.
 async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>) -> Result<Value, Fail> {
     let id = route.id.clone();
     let (inputs, ignored) = bind_inputs(&route, inputs);
@@ -1175,24 +1175,6 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
             "a kept route that writes runs only on a fresh answer that its entry is live",
             &serde_json::json!({ "route": route.id, "write": route.write })
         );
-    }
-    // Route ids are content addressed, so anyone can list one: the entry bills only when the owner listed it.
-    let me = chain::owner_address(node.keys.as_ref()).ok();
-    let entry = match &route.fetched {
-        Some(_) => None,
-        None => chain::entry_by_hash(&node.chain, chain::entry_id(&id)).await.ok().flatten().filter(|(contributor, e)| e.live && Some(*contributor) == me).map(|(_, e)| e),
-    };
-    // The fee's place under the cap and the deposit is taken before the site is called, for the epoch the line is
-    // filed under: a call that can't be covered, or whose epoch the chain can't say, never reaches the site.
-    let mut held = None;
-    if let (Some(e), Some(me)) = (&entry, me) {
-        let epoch = chain::current_epoch(&node.chain).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("the chain didn't say the epoch, so the call wasn't made: {e}")))?;
-        let (spent, cap) = match chain::agent_spend(&node.chain, node.keys.as_ref(), a.index, epoch).await {
-            Ok((s, c)) if c > 0.0 => (s, c),
-            _ => return Err((StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into())),
-        };
-        let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-        held = Some(chain::reserve(a.index, epoch, e.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?);
     }
     let mut paying = paying;
     // A host the check refuses is never sent anything, so the try makes no line (R2.28).
@@ -1233,10 +1215,6 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
         return Err((StatusCode::FORBIDDEN, format!("this route is another contributor's, and the call wasn't made: {why}. It is set aside: use another route for the site, or learn one with unbrowse_do")));
     }
     let mut paid = None;
-    if let Some(held) = held {
-        let line = held.line(&id, None, None, r.ok).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
-        paid = Some(line.amount);
-    }
     let mut note = None;
     if let Some(u) = paying.as_mut() {
         // The caller judged the call itself, from what it received: the line passes only on that. Only then is the
