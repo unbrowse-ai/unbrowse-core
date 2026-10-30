@@ -52,7 +52,6 @@ pub const App = struct {
     hands_offer: Text = .{},
     toaster: kit.Toaster,
 
-    approval_open: bool = false,
     dialog: Dialog = .none,
     dialog_open: bool = false,
     /// What the dialog acts on: a route's id, a site and account, a host.
@@ -82,6 +81,9 @@ pub const App = struct {
     exclude: ui.TextBuffer = .{},
     port_field: ui.TextBuffer = .{},
     port_seeded: bool = false,
+    /// The per-fetch maximum as the owner types it, seeded once from the node's settings.
+    max_fetch_field: ui.TextBuffer = .{},
+    max_fetch_seeded: bool = false,
 
     pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
         a.* = .{
@@ -113,7 +115,7 @@ pub const App = struct {
 
     // ---- what each screen reads ----
 
-    const always = [_]Res{ .node_info, .identity, .settings, .chain_status, .approvals };
+    const always = [_]Res{ .node_info, .identity, .settings, .chain_status };
 
     fn wants(s: Screen) []const Res {
         return switch (s) {
@@ -273,13 +275,6 @@ pub const App = struct {
         a.revealed_key.len = 0;
     }
 
-    /// The approval sheet, and the window brought forward (without taking
-    /// the keys from what the owner is typing in).
-    pub fn ask(a: *App) void {
-        a.approval_open = true;
-        a.forward();
-    }
-
     /// The window brought forward, and the Dock asks for the owner's attention.
     fn forward(a: *App) void {
         const w = a.window orelse return;
@@ -317,13 +312,6 @@ pub const App = struct {
         }.f;
         if (is(name, "activity")) {
             a.refresh();
-        } else if (is(name, "approval")) {
-            a.store.fetch(.approvals);
-            // Shown at once from the event itself, before the list is back.
-            if (std.json.parseFromSliceLeaky(types.Pending, scratch, data, types.parse_options)) |p| {
-                if (!a.hasPending(p.id)) a.addPending(data);
-            } else |_| {}
-            a.ask();
         } else if (is(name, "call")) {
             a.calls.apply(scratch, data);
             a.burst.apply(scratch, data);
@@ -356,23 +344,6 @@ pub const App = struct {
         }
     }
 
-    fn hasPending(a: *App, id: []const u8) bool {
-        for (a.store.list(.approvals)) |p| if (std.mem.eql(u8, p.id, id)) return true;
-        return false;
-    }
-
-    /// The approvals list with one more, put in place until the fetch lands.
-    fn addPending(a: *App, json: []const u8) void {
-        const old = a.store.raw(.approvals);
-        const inner = std.mem.trim(u8, old, " \n");
-        const body = if (inner.len > 2)
-            std.fmt.allocPrint(a.gpa, "[{s},{s}", .{ json, inner[1..] }) catch return
-        else
-            std.fmt.allocPrint(a.gpa, "[{s}]", .{json}) catch return;
-        defer a.gpa.free(body);
-        a.store.put(.approvals, body);
-    }
-
     fn onDone(ctx: *anyopaque, d: store_mod.Done) void {
         const a: *App = @ptrCast(@alignCast(ctx));
         a.done(d);
@@ -382,17 +353,12 @@ pub const App = struct {
         defer a.refresh();
         if (!d.ok) {
             a.fail(d.text);
-            if (d.tag == .decide) a.store.fetch(.approvals);
             return;
         }
         a.err.len = 0;
         switch (d.tag) {
             .generic, .settings => {},
             .close => a.close(),
-            .decide => {
-                a.store.fetch(.approvals);
-                if (a.store.list(.approvals).len <= 1) a.approval_open = false;
-            },
             .call_route => {
                 const r = std.json.parseFromSliceLeaky(types.CallResult, d.arena, d.text, types.parse_options) catch {
                     a.fail("The node's answer couldn't be read.");
@@ -473,7 +439,6 @@ pub const App = struct {
     pub fn stateWord(a: *App) []const u8 {
         if (a.store.conn == .down) return "Not reachable";
         if (a.paused()) return "Paused";
-        if (a.store.list(.approvals).len > 0) return "Waiting on you";
         if (a.chainError() != null) return "Chain unavailable";
         return "Online";
     }
