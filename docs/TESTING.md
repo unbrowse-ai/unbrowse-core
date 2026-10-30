@@ -146,11 +146,9 @@ Two of them print what they measure:
   30 October 2026: 301,302 gas for one line (model 312,000), 2,436,882 for 40 (model 2,496,000), and 1,494,169 for
   10 lines paying 11 wallets (model 1,518,000).
 - `a_node_with_no_gas_starts_through_the_sponsor` runs a node with no gas and no USDC through a stand-in sponsor: it
-  signs up, delegates, registers its identity, lists a route and authorises an agent key. With no eligibility deposit
-  it is granted no trial credit (R9.21, R9.23), so a paid fetch is refused before it runs. It prints the gas the
-  sponsor paid. Its figures before 31 October 2026, when the credit still paid fees: the delegation 46,067,
-  `register` 360,151, `listEntry` 202,490, `postRoot` 66,321, `authorizeAgent` 69,789. [MONEY.md](MONEY.md) §5 has
-  the full table from `sponsored-gas.sh`.
+  signs up, delegates, registers its identity and makes its first deposit, the three sponsored writes; then it pays
+  its own gas. It prints the gas the sponsor paid: on 31 October 2026, the delegation 46,067, `register` 360,151, the
+  metadata batch 355,360, and `approve` with `deposit` 129,317. [MONEY.md](MONEY.md) §5 has the full table.
 
 ---
 
@@ -249,8 +247,8 @@ it on Linux and Windows.
 
 **The landing site's worker** (the unbrowse-landing repository; its `README.md` has the detail): `npm test`, which is
 `node --import ./test/workers-stub.mjs --test test/*.test.mjs`. 34 tests in `worker.test.mjs`, `sponsor.test.mjs` and
-`anvil.test.mjs`, all passed. The eight in `anvil.test.mjs` run the sponsor against a local Anvil at the Prague
-hardfork with the real compiled contracts, and skip with "anvil isn't installed" unless they find `$ANVIL`,
+`anvil.test.mjs`, all passed on 31 October 2026. The six in `anvil.test.mjs` run the sponsor against a local Anvil at
+the Prague hardfork with the real compiled contracts (core's LeanSettlement, with no trial credit), and skip with "anvil isn't installed" unless they find `$ANVIL`,
 `~/.foundry/bin/anvil` or `anvil` on the path.
 
 **Elsewhere in this repository:**

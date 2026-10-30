@@ -15,8 +15,9 @@ export type LinkStart = W.LinkStart;
 /** What the node's key lacks for gas on a live chain, and what the owner is told. */
 export type GasShort = W.GasShort;
 /**
- * Where the node stands with the site's sponsor on a live chain: whether its key is set up for sponsored writes, its fee
- * credit (route fees only), the gas budget the sponsor gives and has left for it, and the calls it pays for.
+ * Where the node stands with the site's sponsor on a live chain: whether its key is set up for sponsored writes, the
+ * writes the sponsor pays the gas of and which are left, its deposit against the floor it keeps and what to send to
+ * reach it.
  */
 export type SponsorStatus = W.SponsorStatus;
 /**

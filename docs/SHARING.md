@@ -129,7 +129,7 @@ At 0 the node uses only free routes and its own. A maximum the node can't read (
 **Paying and fetching** (`api.rs` `call_entry`, `share::fetch`):
 
 1. Read the entry from the chain: live, its contributor, its fee.
-2. Take the fee's place under the agent key's cap per epoch and the payer's fee credit plus deposit (`chain::reserve`),
+2. Take the fee's place under the agent key's cap per epoch and the payer's deposit (`chain::reserve`),
    before the body is fetched or the site hears anything. A call the cap or the funds can't cover is refused here, and
    two calls running at once can't both take the last room.
 3. Ask the contributor's own nodes first (from its identity's metadata), then the providers the table lists, without
