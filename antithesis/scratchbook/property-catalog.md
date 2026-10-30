@@ -1,0 +1,115 @@
+---
+sut_path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/antithesis
+commit: 9111520494c5399d61a6b044050a293219f19ff1
+updated: 2026-10-30
+external_references:
+  - path: /Users/lewistham/unbrowse/papers/protocol.md
+    why: Numbered protocol requirements (R2, R3, R6, R7) read as claims to test.
+  - path: /Users/lewistham/unbrowse/papers/economy.md
+    why: Fee rail, split, bond, withholding, vesting, burn, read as claims to test.
+  - path: AGENTS.md, CLAUDE.md (repo root)
+    why: Network rules ("one owner is one source", standing from the registry); fixes stated as properties.
+  - path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/autofetch (branch autonomous-fetch, PR #53)
+    why: The no-approval spending path; read as a lead by the wildcard focus.
+---
+
+# Property catalog: the Unbrowse node's network and money paths
+
+The research ran as an ensemble: one SUT-analysis agent, then four discovery agents.
+
+| Agent | Focuses |
+|---|---|
+| Money | 1 Data Integrity, 6 Security Boundaries, 9 Idempotency and Replay |
+| Peer network | 7 Distributed Coordination, 4 Protocol Contracts, 10 Version Compatibility |
+| Concurrency and lifecycle | 2 Concurrency, 3 Failure Recovery, 5 Resource Boundaries, 8 Lifecycle Transitions |
+| Wildcard | 11 |
+
+Each property has an evidence file at `properties/{slug}.md`. That file holds the full Property, Invariant, Antithesis Angle, Why It Matters and Open Questions fields, the code paths and the investigation log.
+
+The repo has no Antithesis SDK, so every assertion named here is missing (see `existing-assertions.md`).
+
+**Status:**
+- **C**: confirmed defect, shown by a probe or test in a scratch copy.
+- **R**: confirmed by reading control flow that doesn't depend on timing.
+- **S**: suspected.
+- **H**: expected to hold; kept as a regression guard.
+
+**Priority:**
+- **P0**: money or security harm on the live path.
+- **P1**: the network or node stops working.
+- **P2**: degraded behaviour or a guard.
+
+## A. Settlement and money
+
+| Slug | Type | Main assertion | Pri | Status |
+|---|---|---|---|---|
+| `settlement-unb-covers-every-bond` | Safety | `Always` UNB held ≥ filled + unbonding bonds | P0 | **C**: a 0-bond wallet unbonds UNB withheld from USDC; 12 held against 22 owed (`LeanSettlement.sol:694-699,522-531`) |
+| `settlement-usdc-equals-its-liabilities` | Safety | `Always` USDC held == deposits + escrow + vesting | P0 | **C**: the withheld USDC is stranded with no way out |
+| `serving-share-pays-the-node-that-served` | Safety | `Always` the named server is credited 5% | P0 | **C**: paid only to `holding[h][entry]`; seeders never hold, so the share burns (`:980`, `store.rs:464`) |
+| `cap-is-checked-before-the-site-is-called` | Safety | `Always` a cap refusal made no site request | P0 | **C**: the pre-check misses pending lines; the 402 comes after the site call, so a retry writes twice (`api.rs:750`, `chain.rs:1228`) |
+| `a-kept-body-was-paid-for` | Safety | `Always` each kept fetched body has a line | P0 | **C**: the reads-only 409, a cap refusal or a crash keeps the body with no line, and reuse is free (`api.rs:782-786,673,686`) |
+| `no-passed-line-past-the-cap` | Safety | `Always` signed total ≤ cap for the line's epoch | P1 | **S**: a claim or epoch roll mid-call leaves a signed line that can't be paid |
+| `one-unpayable-line-never-blocks-the-rest` | Safety at quiescence | `Always` every individually payable line is spent | P1 | **C**: `claim()` sends one all-or-nothing batch; one OverCap line reverts the rest; gas caps a batch at about 135-275 lines |
+| `vesting-stays-withdrawable` | Safety | `Always` `withdrawVested` fits the block gas limit | P1 | **C**: walks every entry; 2,500 entries revert at 30M gas |
+| `each-line-is-paid-at-most-once` | Safety | `Always` no line paid twice; claimed total ≤ cap and deposit | P2 | **H** |
+| `passed-lines-are-claimed-within-their-window` | Liveness | `Always` at window close: covered lines spent | P1 | **S**: no RPC timeouts; own-route lines filed under epoch 0 (`api.rs:839`) |
+| `receipt-ledger-never-shrinks` | Safety | `Always` file length ≥ high-water mark; dense indexes | P1 | **C**: an unreadable file reads as empty and is overwritten from index 0, past the cap (`store.rs:60-62`) |
+| `body-voucher-releases-one-body` | Safety | `Always` a replayed voucher is refused | P2 | **R**: `SPENT` lives only in memory and names no server (low value) |
+| `the-per-fetch-maximum-bounds-the-same-currency-the-fee-is-in` | Safety | `Always` committed USDC ≤ `max_fetch_usdc` | P0 (live) | **S**: the fee is labelled UNB and compared raw to a USDC maximum; a fixed 12-decimal shift is wrong for 6-decimal USDC |
+| `a-server-never-releases-a-body-for-less-than-its-current-fee` | Safety | `Always` voucher ≥ the fee read in the same serve | P2 | **H/S**: a reprice can race the read and the pay |
+| `auto-pricing-moves-the-fee-once-per-epoch` | Safety | `Always` ≤1 `FeeSet` per contributor per epoch | P2 | **R**: the epoch is saved only after `setFee`; a landed-but-errored write compounds the move (`main.rs:604-610`) |
+
+## B. Shared routes: integrity and what a caller runs
+
+| Slug | Type | Main assertion | Pri | Status |
+|---|---|---|---|---|
+| `network-write-never-auto-run-for-a-read-intent` | Safety | `AlwaysOrUnreachable` no paid write for a read goal | P0 | **R, fixed on PR #53** (61365f6a): the network path read intent from the goal's first word only |
+| `a-state-change-is-never-classified-a-read-by-its-endpoint-name` | Safety | `AlwaysOrUnreachable` the read label isn't contributor-controlled | P1 | **S**: `ledger::writes` uses the method plus the path's last word |
+| `a-shared-body-never-reaches-a-host-off-its-site-nor-a-private-address` | Safety | `Always` credentials stay on the route's site; `Unreachable` private hop | P0 | **S**: three host parsers; a re-walk after a heal skips the second `bound` check |
+| `a-delisted-or-superseded-route-is-not-run-from-cache` | Safety | `AlwaysOrUnreachable` a cached run's entry is live | P1 | **R**: the cache path does no live check; a delist never reaches caches |
+| `caller-runs-only-the-signed-body` | Safety | `Always` body hash == signed content id from the contributor | P0 | **H** |
+| `served-body-matches-signed-content-id` | Safety | `Always` at `share.rs:307` | P0 | **H**; open: a crash between `save_body` and `save_route` |
+| `delisted-or-underpaid-body-never-released` | Safety | `Always` `e.live && amount >= fee` at release | P1 | **H** for servers; caches as above |
+| `lookup-keeps-newest-listing-version` | Safety | `Always` chosen version ≥ newest heard | P2 | **S**: `kept()` keeps the first answer (`node.rs:540`) |
+| `entry-dark-only-when-providers-served-nothing` | Safety | `Always` dark ⇒ providers were asked and none served | P2 | **R**: the caller's own RPC or write errors mark an entry dark (`api.rs:757-759`) |
+
+## C. Peer network
+
+| Slug | Type | Main assertion | Pri | Status |
+|---|---|---|---|---|
+| `nodes-booting-together-find-each-other` | Liveness | `Always` after quiet: every pair in each other's table | P1 | **C** (two agents): seeds are read once at 3 s (`node.rs:562-580`) |
+| `admission-recovers-after-registry-stall` | Liveness | `Always` after quiet: registered peers count | P1 | **C**: no timeout; `asking` stays set, so the peer is never re-asked (`node.rs:752-756,1011-1018`) |
+| `too-old-peer-never-counts` | Safety | `Always` `standing()` ≠ Counts for a too-old peer | P1 | **C**: reconnecting older under the same key keeps `admitted` (`node.rs:955-960,681-684`); the in-flight race didn't reproduce |
+| `listings-answering-survives-a-stuck-answer` | Liveness | `Always` answering < 16 or the oldest is under 15 s | P1 | **C**: 16 stuck answers silence a provider for every site |
+| `listings-answer-fits-its-bound` | Safety | `Always` answer ≤ 256 KiB | P1 | **C**: 48 listings of 6 KiB are dropped whole |
+| `node-on-network-after-first-publish-fails` | Liveness | `Always` after recovery: lookups and publish work | P1 | **S**: `peers::start` returns `Err` after the swarm started; never retried |
+| `checked-lookup-spans-two-identities` | Safety | `Always` checked ⇒ two distinct registered identities | P1 | **H**; inherits the admission defects |
+| `two-distinct-identities-is-only-as-strong-as-registration-is-costly` | Safety | `AlwaysOrUnreachable` the sources are economically distinct | P2 | needs human input (registry cost) |
+| `table-role-follows-reachability` | Safety | `Always` Kad mode and relay follow reachability | P2 | **H** |
+| `light-mode-answers-no-queries-on-any-protocol` | Safety | `Always` light ⇒ no listings and no fetched-body answers | P2 | **S**: only Kademlia goes client-mode; the listings handler stays |
+
+## D. Node lifecycle and concurrency
+
+| Slug | Type | Main assertion | Pri | Status |
+|---|---|---|---|---|
+| `owner-key-writes-never-share-a-nonce` | Safety | `Unreachable` nonce-refused owner write | P1 | **C**: 10/10 rounds, a fresh provider per write (`chain.rs:574-627`) |
+| `one-erc8004-identity-per-owner` | Safety | `Always` ≤1 `Registered(owner)` | P1 | **C**: a lost file or two concurrent `ensure` calls register twice (`erc8004.rs:76-116`) |
+| `holding-on-chain-converges-to-held-json` | Safety at quiescence | `Always` chain holds == `held.json` | P1 | **C**: a failed release is cleared anyway (`peers.rs:441-448`); after a crash `AlreadyHolding` |
+| `background-pass-completes-after-chain-faults-stop` | Liveness | `Always` now − last pass ≤ Q + 60 s + T | P1 | **C**: no timeout on chain reads; one hang stalls claims for every agent |
+| `boot-failures-heal-without-restart` | Liveness | `Sometimes` fully up after a boot-time failure | P1 | **R**: four one-shots (`main.rs:1429-1437`, `chain.rs:408`) |
+| `claim-loop-runs-while-off-the-peer-network` | Liveness | `Sometimes` a claim pass ran with the network off | P1 | **R**: the loop is gated on `network_on()` (`main.rs:1416`); opted-out nodes never claim |
+| `kept-manifest-pair-never-lowers-min-version` | Safety | `Always` min after restart ≥ max ever kept | P2 | **C**: two plain writes tear; an older release then lowers the minimum (`update.rs:360-369`) |
+
+## Open questions needing human input
+
+These are short versions; full context is in each evidence file.
+
+1. **Booking withheld USDC as UNB at par:** is it a devnet stand-in? `chain deploy` puts the same bytecode on live networks. What pool or actor swaps withheld USDC (economy.md:89, R6.8)?
+2. **Serving share:** is a hold record required to earn the 5%, or does R7.3 hold ("a seeder needs no record to serve")? If the hold check is dropped, the payer picks who is paid.
+3. **The reads-only 409 after a fetch:** should it bill the use or drop the body?
+4. **Delisting:** should it reach bodies other nodes have cached, at least write routes?
+5. **Fee unit:** is `feeOf` USDC or UNB? On live Arc, how should a 6-decimal USDC be scaled?
+6. **Opted-out nodes:** should a node with `peer_network` off still claim its own-entry lines?
+7. **Registry cost:** what does an ERC-8004 identity cost, and is `checked` meant to carry weight on a devnet with no registry?
+8. **Superseded listing versions:** are they equal choices (R2.6), or does the newest win (R2.18)?
+9. ~~The deck's disk-full update~~ **Resolved.** The deck's update ran through its own hand-written `~/.local/bin/unbrowse` script, not through `update.rs`. That script was made fail-safe on 2026-10-30. One finding remains: `api.rs:899` tells users to run `unbrowse update`, and no such command exists.
