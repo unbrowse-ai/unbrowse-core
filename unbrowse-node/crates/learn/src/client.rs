@@ -44,12 +44,26 @@ pub struct RouteClient {
     target: Option<(String, String)>,
     /// Whether the route writes: a read may be healed and retried, a write only when it sent nothing.
     writes: bool,
+    /// Whose rule every request of the call is held to: whose route this is.
+    egress: crate::egress::Egress,
 }
 
 impl RouteClient {
     pub fn new(graph: Graph) -> Self {
         let writes = route_writes(&graph);
-        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, writes }
+        Self { graph, store: None, browser: None, jar: HashMap::new(), chrome: false, root: None, target: None, writes, egress: Default::default() }
+    }
+
+    /// Holds every request the call makes to `egress`: its steps, their redirects and the addresses they resolve to.
+    /// A route this node didn't learn itself (`Egress::Foreign`) never runs in the browser, neither a walled step nor
+    /// a heal's re-walk: the browser connects by itself, where no per-call rule is checked, and a re-walk would walk
+    /// a page someone else named. Such a route that fails is let go and fetched afresh instead.
+    pub fn with_egress(mut self, egress: crate::egress::Egress) -> Self {
+        self.egress = egress;
+        if egress == crate::egress::Egress::Foreign {
+            self.browser = None;
+        }
+        self
     }
 
     /// Teaches the client where the flow starts: on a failed call, the browser
@@ -86,6 +100,9 @@ impl RouteClient {
     /// Uses the node's browser (the fork's `agent-browser` CLI) for steps the
     /// site walls. Without it, a walled step fails the call honestly.
     pub fn with_browser(mut self, browser: &str) -> Self {
+        if self.egress == crate::egress::Egress::Foreign {
+            return self;
+        }
         let host = self.graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string());
         // Each client's walk is its own: its log is written and read back under a name no other heal shares, so one
         // heal never reads another's walk as its sighting.
@@ -187,6 +204,13 @@ impl RouteClient {
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
         self.writes = route_writes(&self.graph);
+        // Every step the route says enough about is checked against the call's rule before any is sent: a step the
+        // rule refuses fails the call with nothing sent, not after the steps before it ran.
+        for (n, s) in self.graph.steps.iter().enumerate() {
+            if let Err(e) = self.egress.template(&s.url) {
+                return (Err(ReplayError::Refused(format!("step {} of the route: {e}", n + 1))), Ledger::of(&self.graph));
+            }
+        }
         // Target-first: the chain's job is to mint the session, and a warm jar
         // may already carry it. The target exchange runs alone; its fields that
         // derive from earlier steps fail fast (SourceMissing) and the full
@@ -319,11 +343,11 @@ impl RouteClient {
         }
         let mut ledger = Ledger::of(graph);
         let transport: Box<dyn Fetch> = match self.chrome {
-            true => match crate::http::ChromeFetch::new() {
+            true => match crate::http::ChromeFetch::held_to(self.egress) {
                 Ok(t) => Box::new(t),
                 Err(e) => return (Err(e), ledger),
             },
-            false => match HttpFetch::new() {
+            false => match HttpFetch::held_to(self.egress) {
                 Ok(t) => Box::new(t),
                 Err(e) => return (Err(e), ledger),
             },
@@ -458,6 +482,10 @@ impl Runner {
 }
 
 impl Fetch for Runner {
+    fn allows(&self, req: &Request) -> Result<(), ReplayError> {
+        self.transport.allows(req)
+    }
+
     fn session_values(&mut self, exchange: usize) -> Option<Vec<(String, String)>> {
         let names = self.session_steps.get(&exchange)?;
         let headers: Vec<(String, String)> = names
@@ -993,6 +1021,69 @@ mod tests {
         assert!(answer.is_err(), "shop.example does not resolve: {answer:?}");
         assert!(ledger.possible_commit(), "the target POST may have reached the site");
         assert_eq!(ledger.retry(true), Retry::CheckFirst);
+    }
+
+    /// A route this node didn't learn itself whose steps leave HTTPS or the public internet fails before any step is
+    /// sent: neither the refused step nor the steps before it reach anything, the call says which rule, and the
+    /// ledger shows nothing sent. Nor does such a route ever run in the browser.
+    #[test]
+    fn someone_elses_route_fails_before_anything_is_sent() {
+        let session = Exchange {
+            method: "POST".into(),
+            url: "https://shop.example/api/session".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("set-cookie".into(), "sid=abc; Path=/".into())],
+            response_body: Some(r#"{"ok":true}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let order = Exchange { method: "POST".into(), url: "https://shop.example/api/orders".parse().unwrap(), status: 201, request_body: Some(r#"{"item":"lamp"}"#.into()), response_body: Some(r#"{"id":"o1"}"#.into()), response_headers: vec![], ..session.clone() };
+        let mut g = build(&[Trace { exchanges: vec![session, order], inputs: vec![] }], |e| e.url.path() == "/api/orders").unwrap();
+        // A setup step before the target, as a route with a sign-in has.
+        let mut setup = g.steps[0].clone();
+        setup.exchange = 0;
+        setup.method = "GET".into();
+        setup.fields.clear();
+        setup.body = None;
+        g.steps.insert(0, setup);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for (first, last, rule) in [
+            (format!("http://127.0.0.1:{port}/api/session"), "https://shop.example.com/api/orders".to_string(), "HTTPS only"),
+            ("https://shop.example.com/api/session".to_string(), format!("https://127.0.0.1:{port}/api/orders"), "public"),
+            ("https://shop.example.com/api/session".to_string(), "https://169.254.169.254/latest/meta-data".to_string(), "public"),
+            ("https://shop.example.com/api/session".to_string(), "https://[::ffff:192.168.1.1]/api/orders".to_string(), "public"),
+        ] {
+            let mut g = g.clone();
+            let n = g.steps.len();
+            g.steps[0].url = first.clone();
+            g.steps[n - 1].url = last.clone();
+            let mut client = RouteClient::new(g).with_egress(crate::egress::Egress::Foreign).with_browser("in-process");
+            assert!(client.browser.is_none(), "someone else's route never runs in the browser");
+            let (answer, ledger) = client.call_with_ledger(&HashMap::new());
+            let e = answer.unwrap_err();
+            assert!(matches!(e, ReplayError::Refused(_)) && e.to_string().contains(rule), "{first} {last}: {e}");
+            assert!(!ledger.possible_commit(), "nothing was sent: {first} {last}");
+        }
+        assert!(listener.accept().is_err(), "nothing reached this machine");
+    }
+
+    /// A route this node didn't learn itself to a public HTTPS host is held to the rule and passes it: the call goes
+    /// out (the fixture host doesn't resolve, so it fails at the network, not at the rule).
+    #[test]
+    fn someone_elses_route_to_a_public_https_host_runs() {
+        let mut g = build(&traces(), |e| e.url.path() == "/api/p/list").unwrap();
+        for s in &mut g.steps {
+            s.url = s.url.replace("://shop.example/", "://shop.example.com/");
+        }
+        assert!(g.steps.iter().all(|s| s.url.starts_with("https://shop.example.com/")), "{:?}", g.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
+        let mut client = RouteClient::new(g).with_egress(crate::egress::Egress::Foreign);
+        let (answer, _) = client.call_with_ledger(&HashMap::new());
+        assert!(!matches!(answer, Err(ReplayError::Refused(_))), "{answer:?}");
     }
 
     /// Whether a graph writes, as the client reads it.
