@@ -203,6 +203,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     IUnbPool public pool;
 
     mapping(address => Account) private _accounts;
+    /// @notice Fee credit per payer, funded by the platform (or anyone) for route fees only: a claim draws on it
+    ///         before the deposit, and it can never be withdrawn.
+    mapping(address => uint256) private _credit;
     mapping(address => mapping(address => AgentKey)) private _agents;
     /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
     mapping(address => mapping(address => mapping(uint64 => Terms))) private _kept;
@@ -265,6 +268,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     // ─────────────────────────────────────────────────────────────── events
 
     event Deposited(address indexed payer, uint256 amount);
+    event CreditGranted(address indexed payer, address indexed from, uint256 amount);
     event WithdrawRequested(address indexed payer, uint256 amount, uint64 availableAt);
     event Withdrawn(address indexed payer, uint256 amount);
     event AgentAuthorized(address indexed payer, address indexed agent, uint256 capPerEpoch, uint64 expiry);
@@ -451,6 +455,20 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _accounts[msg.sender].balance += amount;
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit Deposited(msg.sender, amount);
+    }
+
+    /// @notice Grants `payer` fee credit of `amount`, pulled from the sender. Anyone may; the credit pays route fees
+    ///         only (a claim spends it before the deposit), so no one can take it back out, the payer included.
+    function grantCredit(address payer, uint256 amount) external nonReentrant {
+        if (amount == 0) revert ZeroAmount();
+        _credit[payer] += amount;
+        usdc.safeTransferFrom(msg.sender, address(this), amount);
+        emit CreditGranted(payer, msg.sender, amount);
+    }
+
+    /// @notice The fee credit `payer` has left.
+    function creditOf(address payer) external view returns (uint256) {
+        return _credit[payer];
     }
 
     /// @notice Asks to withdraw. Adds to any pending amount and restarts the delay, so every
@@ -1145,9 +1163,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
         // The whole balance backs signed vouchers, pending withdrawals included: that is what
         // the withdrawal delay is for.
+        // The credit pays first; the rest comes from the deposit.
+        uint256 credit = _credit[v.payer];
+        uint256 fromCredit = amount < credit ? amount : credit;
+        _credit[v.payer] = credit - fromCredit;
         Account storage a = _accounts[v.payer];
-        if (amount > a.balance) revert InsufficientDeposit();
-        a.balance -= amount;
+        uint256 fromDeposit = amount - fromCredit;
+        if (fromDeposit > a.balance) revert InsufficientDeposit();
+        a.balance -= fromDeposit;
         if (a.pending > a.balance) a.pending = a.balance;
 
         Entry storage e = _entries[line.entryId];

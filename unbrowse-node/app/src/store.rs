@@ -487,9 +487,9 @@ pub struct Settings {
     /// settings file from before this setting reads the default.
     #[serde(default = "max_fetch")]
     pub max_fetch_usdc: f64,
-    /// On a live chain, the deposit the node keeps its agents' fetches paid from: while the deposit is below this,
-    /// Settlement's USDC the wallet holds is moved in, up to it (`chain::top_up`). The start grant arrives this way.
-    /// 0: the node never deposits by itself.
+    /// On a live chain, what the node keeps its agents' fetches paid from: while the fee credit and the deposit together
+    /// are below this, Settlement's USDC the wallet holds (sent by an owner who has some) is moved in, up to it
+    /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
     /// Where the deposit's USDC is also the chain's gas (`chain::gas_is_usdc`), the USDC a top-up always leaves in the
@@ -533,7 +533,8 @@ fn gas_reserve() -> f64 {
     GAS_RESERVE_USDC
 }
 
-/// The deposit a node keeps topped up from its wallet until its owner says otherwise: the start grant's deposit.
+/// What a node keeps its fee credit and deposit topped up to from its wallet until its owner says otherwise: the
+/// sponsor's sign-up credit meets it, so a new owner's node deposits nothing.
 pub const DEPOSIT_FLOOR_USDC: f64 = 0.5;
 
 fn deposit_floor() -> f64 {
