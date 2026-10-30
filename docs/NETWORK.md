@@ -89,12 +89,14 @@ ground for (`peers::key_for`). A node always runs as index 0 (`peers::INDEX`).
 
 **One owner is one source.** Several nodes of one identity answering a lookup count once (`Net::find`, `counted`).
 
-**The version gate.** Each release's signed manifest carries `min_version`, from
+**The version gate.** Each release's signed update targets carry `min_version`, from
 [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (13.0.0 now). A released node takes it as the network's
 minimum (`update::network_minimum`). Identify tells each peer the other's release; one older than the minimum, or one
 that doesn't say, is refused and disconnected, whatever its admission said, until Identify says it is new enough
 (`too_old`, `event_of`). A node that is itself older stays off the network until it has updated (`main.rs`
-`join_peers`, `update::below_minimum`). A build the release didn't make (`UNBROWSE_RELEASE` unset, as on a devnet)
+`join_peers`, `update::below_minimum`). Nor does a node join before its chain, Settlement and root key are ready
+(`health::to_join`), so it announces and serves nothing it couldn't be paid for; `GET /v1/health` says which part it
+waits on. A build the release didn't make (`UNBROWSE_RELEASE` unset, as on a devnet)
 takes any version.
 
 **The registry read is bounded.** Reading a peer's identity may take 30 s (`registry_timeout`). A read that times out
@@ -409,7 +411,7 @@ and deposit top-up, each bounded, on the peer network or off it. Repricing waits
 give their slot back however they end (§5, §6); a search waits 3 s on the network when the node has a route of its own
 to answer with, 15 s when it has none (`api.rs` `NETWORK_WAIT`, `NETWORK_WAIT_ALONE`), and a slower answer is left out.
 
-**Writes that must converge.** The saved peer table and the kept release manifest are written whole. Holds converge
+**Writes that must converge.** The saved peer table and the kept update metadata (`versions/trust.json`) are written whole. Holds converge
 with the chain (§8).
 
 The tests: `cargo test -p unbrowse-net` runs `tests/liveness.rs` (nodes booting together, a registry that stalls or
