@@ -69,7 +69,7 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | Command | What it does and prints |
 |---|---|
 | `max-fetch` | The most the node pays to fetch one route another contributor lists (`max_fetch_usdc`, 0.05 USDC by default) |
-| `max-fetch <usdc>` | Sets it, zero or more; at once. 0 uses only free routes and the node's own |
+| `max-fetch <usdc>` | Sets it, zero or more; at once. 0 uses only free routes and the node's own, which are always free to its own agents |
 
 ### network
 
