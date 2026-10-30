@@ -59,7 +59,6 @@ pub struct Node {
     /// whether this build may read it: the window and the agent API run meanwhile and say what they're waiting on.
     identity: std::sync::RwLock<Option<Result<IdentityView, String>>>,
     info: NodeInfo,
-    approvals: agents::Approvals,
     walks: learn::Walks,
     chain: chain::Chain,
     /// Why the chain isn't up, if it isn't.
@@ -228,6 +227,7 @@ fn settings() -> store::Settings {
 }
 
 fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
+    store::check_max_fetch(settings.max_fetch_usdc)?;
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
     Ok(settings)
@@ -263,7 +263,7 @@ fn activity(limit: Option<usize>) -> Vec<store::Activity> {
     store::read_activity(limit.unwrap_or(200))
 }
 
-// ---- agents and approvals ----
+// ---- agents ----
 
 fn agents_list() -> Vec<agents::Agent> {
     agents::list()
@@ -277,8 +277,8 @@ struct NewAgent {
 }
 
 /// Creates the key and sets its cap and expiry on the chain (authorizeAgent), so the contract enforces them too.
-async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64, approval_usd: f64) -> Result<NewAgent, String> {
-    let (mut agent, setup) = agents::create(node.key()?, &name, cap_unb, days, approval_usd, node.info.api_port)?;
+async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64) -> Result<NewAgent, String> {
+    let (mut agent, setup) = agents::create(node.key()?, &name, cap_unb, days, node.info.api_port)?;
     match chain::authorize(&node.chain, node.key()?, agent.index, cap_unb, agent.expires).await {
         Ok(tx) => {
             agents::set_tx(agent.index, &tx);
@@ -290,13 +290,12 @@ async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64, appro
     Ok(NewAgent { agent, setup })
 }
 
-/// Revokes here first, whatever the chain does: from this moment the key's token opens nothing on this node, its
-/// waiting calls are declined, and the node signs nothing more for it. Then on the chain (vouchers signed before
+/// Revokes here first, whatever the chain does: from this moment the key's token opens nothing on this node, and the
+/// node signs nothing more for it. Then on the chain (vouchers signed before
 /// still pay, nothing signed after does, US-004); a chain that is down or no longer knows the key is said in the
 /// log, and never leaves the key live here.
 async fn agent_revoke(node: St<'_>, index: u32) -> Result<agents::Agent, String> {
     let a = agents::revoke(index)?;
-    node.approvals.decline_for(index);
     if a.tx.is_some() {
         let on_chain = match node.key() {
             Ok(keys) => chain::revoke(&node.chain, keys, index).await,
@@ -320,14 +319,6 @@ async fn agent_revoke(node: St<'_>, index: u32) -> Result<agents::Agent, String>
     }
     let _ = node.events.emit("activity", ());
     Ok(a)
-}
-
-fn approvals(node: St) -> Vec<agents::Pending> {
-    node.approvals.list()
-}
-
-fn decide(node: St, id: String, approve: bool) -> Result<(), String> {
-    node.approvals.decide(&id, approve)
 }
 
 // ---- vault ----
@@ -702,15 +693,15 @@ async fn board(node: St<'_>) -> Result<Vec<chain::BoardRow>, String> {
     chain::board(&node.chain).await
 }
 
-/// `unbrowse-node agent new <name> [cap_unb] [days] [approval_usd]`: a key for an agent on a machine where no
+/// `unbrowse-node agent new <name> [cap_unb] [days]`: a key for an agent on a machine where no
 /// one clicks Wallet, made from the same root key and authorised on the chain the same way. Prints the setup once.
 fn agent_new(args: &[String]) -> i32 {
     let Some(name) = args.first() else {
-        eprintln!("usage: unbrowse-node agent new <name> [cap_unb] [days] [approval_usd]");
+        eprintln!("usage: unbrowse-node agent new <name> [cap_unb] [days]");
         return 2;
     };
     let num = |i: usize, d: f64| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
-    let (cap, days, approval) = (num(1, 10.0), num(2, 30.0) as u64, num(3, 5.0));
+    let (cap, days) = (num(1, 10.0), num(2, 30.0) as u64);
     let keys = match root_store() {
         Ok(k) => k,
         Err(e) => {
@@ -719,7 +710,7 @@ fn agent_new(args: &[String]) -> i32 {
         }
     };
     let _ = open_identity(keys.as_ref());
-    let (mut agent, setup) = match agents::create(keys.as_ref(), name, cap, days, approval, store::load_settings().api_port) {
+    let (mut agent, setup) = match agents::create(keys.as_ref(), name, cap, days, store::load_settings().api_port) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{e}");
@@ -823,6 +814,52 @@ fn network_cli(args: &[String]) -> i32 {
         }
         _ => {
             eprintln!("usage: unbrowse-node network [on|off|light|full]");
+            return 2;
+        }
+    };
+    match store::save_settings(&s) {
+        Ok(()) => {
+            println!("{said}");
+            0
+        }
+        Err(e) => {
+            eprintln!("saving the setting: {e}");
+            1
+        }
+    }
+}
+
+/// `unbrowse-node max-fetch [usdc]`: the most the node pays to fetch one route another contributor lists, or setting
+/// it. Agents spend up to it on their own, with nothing to approve; an entry over it is passed over. The running node
+/// reads it at every call, so a change holds at once.
+fn max_fetch_cli(args: &[String]) -> i32 {
+    let mut s = store::load_settings();
+    let said = match args {
+        [] => {
+            let max = s.max_fetch();
+            if max == 0.0 {
+                println!("0 USDC: the node pays for no fetch, and uses only free routes and its own");
+            } else {
+                println!("{max} USDC: the most the node pays to fetch one route; a route that costs more is passed over");
+            }
+            return 0;
+        }
+        [usdc] => match usdc.trim().parse::<f64>().map_err(|_| String::new()).and_then(store::check_max_fetch) {
+            Ok(max) => {
+                s.max_fetch_usdc = max;
+                if max == 0.0 {
+                    "0 USDC: from now the node pays for no fetch, and uses only free routes and its own".to_string()
+                } else {
+                    format!("{max} USDC: from now the node pays at most this to fetch one route")
+                }
+            }
+            Err(_) => {
+                eprintln!("the most the node pays to fetch one route is a sum of USDC, zero or more (e.g. 0.05)");
+                return 2;
+            }
+        },
+        _ => {
+            eprintln!("usage: unbrowse-node max-fetch [usdc]");
             return 2;
         }
     };
@@ -1243,10 +1280,8 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
         "call_route" => out(call_route(node, arg(a, "id")?, arg::<Option<_>>(a, "inputs")?.unwrap_or_default()).await?),
         "activity" => out(activity(arg(a, "limit")?)),
         "agents_list" => out(agents_list()),
-        "agent_create" => out(agent_create(node, arg(a, "name")?, arg(a, "cap_unb")?, arg(a, "days")?, arg(a, "approval_usd")?).await?),
+        "agent_create" => out(agent_create(node, arg(a, "name")?, arg(a, "cap_unb")?, arg(a, "days")?).await?),
         "agent_revoke" => out(agent_revoke(node, arg(a, "index")?).await?),
-        "approvals" => out(approvals(node)),
-        "decide" => out(decide(node, arg(a, "id")?, arg(a, "approve")?)?),
         "vault_list" => out(vault_list()),
         "vault_add" => out(vault_add(node, arg(a, "site")?, arg(a, "account")?, arg(a, "kind")?, arg(a, "password")?)?),
         "vault_remove" => out(vault_remove(node, arg(a, "site")?, arg(a, "account")?)?),
@@ -1335,6 +1370,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("max-fetch") {
+        std::process::exit(max_fetch_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("chain") {
         std::process::exit(chain_cli(&args[2..]));
     }
@@ -1375,7 +1413,6 @@ fn main() {
             keys,
             identity: std::sync::RwLock::new(None),
             info: NodeInfo { name: host_name(), version: env!("CARGO_PKG_VERSION").into(), api_port: port, dev: DEV },
-            approvals: agents::Approvals::default(),
             walks: learn::Walks::default(),
             chain: chain::Chain::default(),
             chain_error: std::sync::Mutex::new(None),

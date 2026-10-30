@@ -243,7 +243,10 @@ anything else driving that browser over DevTools can sign in with the loaded pas
 
 The node runs Anvil in `~/.unbrowse/devnet`, deploys the test UNB token and the lean Settlement contract
 (`app/contracts/`), and signs with the owner's root key. An agent's paid calls are running vouchers signed by its key,
-capped by the key's limit; a call over the key's approval threshold waits for the owner. The full contracts are in
+capped by the key's limit. No call waits for the owner: the node pays another contributor's fee for a route by itself,
+up to the owner's per-fetch maximum (`max_fetch_usdc` in Settings, 0.05 USDC by default; `unbrowse-node max-fetch
+[usdc]` shows or sets it). A route that costs more is passed over as if it weren't offered, and at 0 the node uses only
+free routes and its own. A body it has paid for is reused with no new payment. The full contracts are in
 [`unbrowse-settlement`](../unbrowse-settlement). Devnet only for now: the faucet mints test UNB.
 
 ## The peer network
