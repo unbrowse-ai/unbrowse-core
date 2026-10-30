@@ -364,9 +364,10 @@ Found while measuring; none is fixed here.
   full 40-line `claimBatch` takes about 2.7 million. A node that passes the check can still be short for that send
   (2.7 million gas at the 45 gwei fee cap is 0.12 USDC), and it is refused. The comment on `CLAIM_BATCH` still gives
   the per-line cost from before the pool (110k–220k).
-- **The web window and the TypeScript SDK use old bond commands.** They still send `pledge`, `request_unpledge` and
-  `set_route_fee`, which the node no longer answers. The web Wallet also says deposits move UNB. The native window uses
-  the current ones (`post_bond`, `request_unbond`, `unbond`, `withdraw_vested`, `set_pricing`).
+- **The native window still labels some USDC amounts UNB.** Its commands are current (`post_bond`, `request_unbond`,
+  `unbond`, `withdraw_vested`, `set_pricing`), and so are the web window's and the TypeScript SDK's now, but its
+  Wallet's deposit dialog, price, agent caps and spend, the Routes listing dialog and the Activity column still say UNB
+  for amounts that are USDC, and quote the old 60/30/10 split and pledges.
 - **Withheld UNB is locked until the bond reaches its target.** With the price at 250,000 UNB and small fees, a
   contributor's withheld UNB can't be unbonded for a long time.
 
