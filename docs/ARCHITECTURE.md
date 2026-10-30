@@ -347,6 +347,11 @@ name:
 - **Timeouts.** Each request is bounded to 30 s and each connect to 10 s; a sent write is waited on for 60 s
   (`REQUEST_TIMEOUT`, `CONNECT_TIMEOUT`, `RECEIPT_TIMEOUT`). One RPC that never answers can no longer hold a claim pass,
   and every pass after it, for good.
+- **Finality.** A write counts once its block is final, not when its receipt arrives (`rpc::finalized`, inside
+  `mined!`): the chain's `finalized` block has reached it and it is still the block at its height. A write a reorg
+  drops before then is an error, and its caller records nothing. Reads that decide a write already happened (a spent
+  line, a hold) are made at the final block (`rpc::SETTLED`). Arc's blocks are final as they are committed, so on Arc
+  this costs a read or two; the devnet's Anvil runs with `--slots-in-an-epoch 0` so its blocks are too.
 - **The write lock.** The node's key sends one write at a time (`WRITING`), each with the nonce the chain gives it as it
   is sent, so the claim loop, an owner command and an address republish never take the same nonce.
 - **The relay.** Before each write on a live network the node checks it can pay that write's own gas estimate at twice
