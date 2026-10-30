@@ -84,7 +84,7 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
 /// once that file exists it is the key, so the identity never moves between the two.
 fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
-    if root_in_file(&keychain) {
+    if root_in_file() {
         let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
         return Ok(Box::new(FileStore::new(file, Some(keychain))));
     }
@@ -93,17 +93,18 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
 
 /// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, or a Linux machine
 /// with no Secret Service to keep it (and, once that file exists, always there).
-fn root_in_file(keychain: &KeychainStore) -> bool {
-    // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in.
+fn root_in_file() -> bool {
+    // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
+    // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
+    // otherwise the node would write a root key it can never read back, with no way to notice or recover.
     static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IN_FILE.get_or_init(|| DEV || (cfg!(target_os = "linux") && (store::home().join("root.key").exists() || keychain.get().is_err())))
+    *IN_FILE.get_or_init(|| DEV || (cfg!(target_os = "linux") && (store::home().join("root.key").exists() || !KeychainStore::reliable(KEYCHAIN_SERVICE))))
 }
 
 /// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
 /// system's keystore doesn't, so a node still waiting on the Keychain can keep a login there.
 pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, String> {
-    let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
-    if root_in_file(&keychain) {
+    if root_in_file() {
         return vault::Keep::sealed(DEV, keys?, &store::home());
     }
     Ok(vault::Keep::keychain(DEV))
@@ -113,8 +114,7 @@ pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, St
 /// node's first run, so a headless machine can import before the node has ever started.
 fn cli_vault_keep() -> Result<vault::Keep, String> {
     let keys = root_store()?;
-    let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
-    if root_in_file(&keychain) {
+    if root_in_file() {
         open_identity(keys.as_ref())?;
     }
     vault_keep(Ok(keys.as_ref()))
