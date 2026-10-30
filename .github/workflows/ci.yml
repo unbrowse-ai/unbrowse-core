@@ -144,7 +144,7 @@ jobs:
       matrix:
         include:
           - { os: Linux, runner: blacksmith-4vcpu-ubuntu-2204 }
-          - { os: Windows, runner: windows-2025 }
+          - { os: Windows, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
