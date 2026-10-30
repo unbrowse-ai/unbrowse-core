@@ -23,6 +23,7 @@ mod passkey;
 mod peers;
 mod rank;
 mod recipe;
+mod report;
 mod rpc;
 mod run;
 mod share;
@@ -820,8 +821,8 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served: now, when the owner asks, or once they are worth their gas, as the
-/// claim loop does (`chain::ClaimWhen`). One claim that fails doesn't hold up the others: each is tried, and the first
-/// failure is reported after.
+/// claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due (`chain::burn_batch`). One claim
+/// that fails doesn't hold up the others: each is tried, and the first failure is reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     let mut n = 0;
@@ -839,6 +840,10 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
         }
     }
     count(chain::claim_owed(&node.chain, node.key()?, when).await);
+    // The burn batch is no claim, so it isn't counted, but its failure is said like one.
+    if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
+        failed.get_or_insert(e);
+    }
     if n > 0 {
         let _ = node.events.emit("activity", ());
     }
@@ -2007,6 +2012,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("restart") {
         std::process::exit(restart_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("reports") {
+        std::process::exit(report::cli(&args[2..]));
+    }
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
     passkey::announce();
@@ -2038,7 +2046,7 @@ fn main() {
             chain_error: std::sync::Mutex::new(None),
             events: api::Events::default(),
             net: std::sync::OnceLock::new(),
-            share: share::Share::default(),
+            share: share::Share::kept(&store::home()),
         });
         // The browser walks and browsing launch: the one found, or Chrome for Testing downloaded when there's none.
         browsers::apply();
@@ -2075,11 +2083,54 @@ fn main() {
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
         telemetry::start(&node.info.version, DEV);
-        if let Err(e) = api::serve(node, port, owner_token).await {
-            eprintln!("agent API: {e}");
-            std::process::exit(1);
+        report::start(&node.info.version, DEV, &node.info.name);
+        // A stop the owner or the system asks for (SIGTERM from a service stop or a logout, SIGINT from the terminal,
+        // SIGHUP when it closes) is a clean one: the node tells its peers it is leaving before it goes, so it drops
+        // out of every lookup at once rather than when its records lapse. A crash says nothing; the records' short
+        // life covers it.
+        tokio::select! {
+            served = api::serve(node.clone(), port, owner_token) => {
+                if let Err(e) = served {
+                    eprintln!("agent API: {e}");
+                    peers::leave(&node).await;
+                    std::process::exit(1);
+                }
+            }
+            why = stop_asked() => {
+                eprintln!("unbrowse-node: {why}: leaving the peer network and stopping");
+                peers::leave(&node).await;
+                std::process::exit(0);
+            }
         }
     });
+}
+
+/// Resolves when the owner or the system asks the node to stop, naming how.
+async fn stop_asked() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = term.recv() => "asked to stop (SIGTERM)",
+            _ = int.recv() => "interrupted (SIGINT)",
+            _ = hup.recv() => "its terminal closed (SIGHUP)",
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let (Ok(mut c), Ok(mut close), Ok(mut shutdown)) = (windows::ctrl_c(), windows::ctrl_close(), windows::ctrl_shutdown()) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = c.recv() => "interrupted (Ctrl-C)",
+            _ = close.recv() => "its console closed",
+            _ = shutdown.recv() => "the system is shutting down",
+        }
+    }
 }
 
 #[cfg(test)]

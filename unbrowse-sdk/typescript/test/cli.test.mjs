@@ -31,6 +31,7 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
   assert.deepEqual(route(["passkey", "list"]), { program: "unbrowse-node", args: ["passkey", "list"] });
   assert.deepEqual(route(["session", "import", "github.com"]), { program: "unbrowse-node", args: ["session", "import", "github.com"] });
   assert.deepEqual(route(["telemetry", "off"]), { program: "unbrowse-node", args: ["telemetry", "off"] });
+  assert.deepEqual(route(["reports", "off"]), { program: "unbrowse-node", args: ["reports", "off"] });
   // The commands the node tells its owner to run.
   assert.deepEqual(route(["update"]), { program: "unbrowse-node", args: ["update"] });
   assert.deepEqual(route(["update", "channel", "canary"]), { program: "unbrowse-node", args: ["update", "channel", "canary"] });
