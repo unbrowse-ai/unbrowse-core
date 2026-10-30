@@ -15,7 +15,7 @@ be claimed, so the files then hold every line the chain had claimed.
 `check()` emits each assertion from one call site, so the anytime and finally commands share them.
 """
 
-from antithesis.assertions import always, always_greater_than_or_equal_to, always_less_than_or_equal_to, reachable, sometimes
+from antithesis.assertions import always, always_greater_than_or_equal_to, always_less_than_or_equal_to, always_or_unreachable, reachable, sometimes, unreachable
 
 import helper_chain as C
 import helper_nodes as N
@@ -36,6 +36,10 @@ def _check():
     c = C.contracts()
     s, usdc, unb = c["settlement"], c["usdc"], c["unb"]
     at = C.block_number()
+    if C.rolled_back(at):
+        print("settlement check skipped: the chain restarted from an older state", flush=True)
+        return False
+    length = s.call("epochLength", block=at)[0]
 
     listed = s.logs("EntryListed", at)
     claimed = s.logs("Claimed", at)
@@ -72,9 +76,18 @@ def _check():
         for idx, epoch, line in N.receipts(name):
             lines.setdefault((name, idx), []).append((epoch, line))
 
-    def signed_lines(agent, entry, index):
+    def signed_lines(agent, entry, index, epochs=None):
         name, idx = index_of.get(agent, (None, None))
-        return [(e, l) for e, l in lines.get((name, idx), []) if l.get("passed") and str(l.get("entry", "")).lower() == entry and l.get("index") == index]
+        return [
+            (e, l)
+            for e, l in lines.get((name, idx), [])
+            if l.get("passed") and str(l.get("entry", "")).lower() == entry and l.get("index") == index and (epochs is None or e in epochs)
+        ]
+
+    def claimable_epochs(block):
+        """The voucher epochs a claim mined in `block` can be for: the block's epoch and the one before (the window)."""
+        now = int(C.rpc("eth_getBlockByNumber", [hex(block), False])["timestamp"], 16) // length
+        return {now, now - 1}
 
     # each-line-is-paid-at-most-once
     times = {}
@@ -105,21 +118,28 @@ def _check():
         vest_topic, withheld_topic = s.topic("Vesting"), s.topic("BondWithheld")
         earned = {"0x" + l["topics"][1][-40:] for l in r["logs"] if l["address"].lower() == s.address.lower() and l["topics"][0] in (vest_topic, withheld_topic)}
         named, may_earn = set(), set()
+        epochs = claimable_epochs(int(r["blockNumber"], 16))
         for ev in (e for e in claimed if e["tx"] == tx):
             payer, agent, entry = ev["payer"].lower(), ev["agent"].lower(), ev["entryId"].lower()
             own = {payer} | {a for a, p in payer_of.items() if p == payer}
             may_earn.add(contributor_of.get(entry, ""))
-            for _e, line in signed_lines(agent, entry, ev["index"]):
+            # Indexes restart in each epoch's file: a line is told apart only when one claimable epoch has it.
+            candidates = signed_lines(agent, entry, ev["index"], epochs)
+            if len(candidates) != 1:
+                continue
+            for _e, line in candidates:
                 for h in line.get("holders") or []:
                     h = h.lower()
                     if h not in own and h != "0x" + "0" * 40:
                         named.add(h)
                         may_earn.add(h)
         for h in named:
-            always(h in earned, "the serving share of a claimed line reaches the server it names", {"tx": tx, "server": h})
+            always_or_unreachable(h in earned, "the serving share of a claimed line reaches the server it names", {"tx": tx, "server": h})
         sometimes(len(named) > 0, "a claimed line named a server other than its payer", {"tx": tx})
         for w in earned:
-            always(w in may_earn, "nobody earns from a claim but its contributors and the servers its lines name", {"tx": tx, "earner": w})
+            if any(len(signed_lines(e["agent"].lower(), e["entryId"].lower(), e["index"], epochs)) != 1 for e in claimed if e["tx"] == tx):
+                break  # a line this claim paid isn't told apart on disk: who it names is unknown
+            always_or_unreachable(w in may_earn, "nobody earns from a claim but its contributors and the servers its lines name", {"tx": tx, "earner": w})
 
     # vesting-stays-withdrawable
     limit = C.block_gas_limit()
@@ -132,7 +152,46 @@ def _check():
             gas = s.estimate("withdrawVested", w)
         except C.ChainError as e:
             # Withdrawn meanwhile is fine; any other failure is the withdrawal not fitting or reverting.
-            always(nothing in str(e) or "NothingVested" in str(e), "withdrawing vested earnings never fails for an earner who has some", {"wallet": w, "error": str(e)[:300]})
+            always_or_unreachable(nothing in str(e) or "NothingVested" in str(e), "withdrawing vested earnings never fails for an earner who has some", {"wallet": w, "error": str(e)[:300]})
             continue
         always_less_than_or_equal_to(gas, limit, "withdrawing vested earnings fits in a block", {"wallet": w})
     return True
+
+
+REGISTRY = "0x8004A818BFB912233c491871b3d84c89A494BD9e"
+
+
+def identities():
+    """one-erc8004-identity-per-owner: each node's owner registers one ERC-8004 identity, however its boots and
+    republishes interleave. Read from the registry's own `Registered` logs."""
+    topic = "0x" + C.keccak256(b"Registered(uint256,string,address)").hex()
+    try:
+        logs = C.rpc("eth_getLogs", [{"address": REGISTRY, "fromBlock": "0x0", "toBlock": "latest", "topics": [topic]}], timeout=30)
+    except C.ChainError:
+        return
+    count = {}
+    for l in logs:
+        owner = "0x" + l["topics"][2][-40:]
+        count[owner] = count.get(owner, 0) + 1
+    for name, owner in N.OWNER.items():
+        always_less_than_or_equal_to(count.get(owner, 0), 1, "an owner registers at most one ERC-8004 identity", {"node": name})
+
+
+def ledgers():
+    """receipt-ledger-never-shrinks: a receipt file only grows. The workload keeps each file's high-water mark; a
+    file read shorter than its mark lost lines (and their indexes would be signed again)."""
+    marks = N.recall("ledger-marks", {})
+    for name in N.CALLERS:
+        try:
+            lines = N.receipts(name)
+        except (OSError, ValueError):
+            continue  # caught mid-write: next time
+        sizes = {}
+        for idx, epoch, _l in lines:
+            sizes[f"{name}/{idx}-{epoch}"] = sizes.get(f"{name}/{idx}-{epoch}", 0) + 1
+        for k, n in sizes.items():
+            always_greater_than_or_equal_to(n, marks.get(k, 0), "a receipt file never holds fewer lines than it once did", {"file": k})
+            marks[k] = max(n, marks.get(k, 0))
+        for k in [k for k in marks if k.startswith(f"{name}/") and k not in sizes]:
+            unreachable("a receipt file that held lines is lost", {"file": k})
+    N.remember("ledger-marks", marks)

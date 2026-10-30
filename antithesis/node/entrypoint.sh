@@ -4,7 +4,8 @@
 #
 #   NODE_NAME     node-1, node-2, node-3
 #   NODE_KEY      the owner's root key (one of Anvil's published test keys)
-#   NODE_ROLE     contributor (keeps the shop's two routes to list: a search, and one that writes) or caller
+#   NODE_ROLE     contributor (keeps the shop's routes to list: a search; one that writes; and one that writes but
+#                 is listed in read words) or caller
 #                 (signed in to the shop)
 #
 # The node's agent API listens on 127.0.0.1 only and answers only Host headers naming that address
@@ -40,9 +41,16 @@ if [ ! -f "$UNBROWSE_HOME/root.key" ]; then
 EOF
   mkdir -p "$UNBROWSE_HOME/jars" "$UNBROWSE_HOME/routes"
   case "$NODE_ROLE" in
-    contributor) cp /opt/unbrowse-antithesis/route-items.json /opt/unbrowse-antithesis/route-cart.json "$UNBROWSE_HOME/routes/" ;;
+    contributor) cp /opt/unbrowse-antithesis/route-*.json "$UNBROWSE_HOME/routes/" ;;
     caller) printf '{"sid":"%s-session"}' "$NODE_NAME" > "$UNBROWSE_HOME/jars/shop.example.com:8080.json" ;;
   esac
+fi
+
+# NODE_ANNOUNCE=self names the container's own address as the node's, as an owner who knows it sets UNBROWSE_ANNOUNCE;
+# left unset, AutoNAT decides whether the node is reachable.
+if [ "${NODE_ANNOUNCE:-}" = self ]; then
+  ip=$(hostname -i | awk '{print $1}')
+  export UNBROWSE_ANNOUNCE="/ip4/$ip/tcp/4001,/ip4/$ip/udp/4001/quic-v1"
 fi
 
 socat TCP-LISTEN:7700,fork,reuseaddr TCP:127.0.0.1:7788 &

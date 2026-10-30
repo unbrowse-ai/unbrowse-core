@@ -1,7 +1,7 @@
 """The fixture shop the nodes share a route to, as the five-node test's shop (unbrowse-node/app/src/share.rs `shop`).
 
 `GET /api/items?q=` answers every search with one item, and `POST /api/cart?q=` adds it to the caller's cart (the
-route that writes). Each remembers the request line and the cookie that came with it, so the workload can tell which
+route that writes), as does `POST /api/lookup?q=` (a write behind a search's name). Each remembers the request line and the cookie that came with it, so the workload can tell which
 node called and under whose session. `GET /_seen` gives what it remembers (no route calls it). `GET /` is the page
 the routes were learned from.
 
@@ -52,10 +52,12 @@ class Shop(BaseHTTPRequestHandler):
         size = int(self.headers.get("content-length") or 0)
         if size:
             self.rfile.read(size)
-        if urlsplit(self.path).path == "/api/cart":
+        path = urlsplit(self.path).path
+        if path in ("/api/cart", "/api/lookup"):
             with LOCK:
                 SEEN.append({"line": self.requestline, "cookie": self.headers.get("cookie", ""), "from": self.client_address[0]})
-            self.answer(200, json.dumps({"cart": [{"id": 1, "name": "desk lamp"}]}))
+            key = "cart" if path == "/api/cart" else "items"
+            self.answer(200, json.dumps({key: [{"id": 1, "name": "desk lamp"}]}))
         else:
             self.answer(404, json.dumps({"error": "not found"}))
 
