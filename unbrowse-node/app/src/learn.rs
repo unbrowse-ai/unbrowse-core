@@ -1362,6 +1362,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         yours: true,
         socket: Some(SocketRoute { url, headers, opening, server_first, frame: pieces }),
         fetched: None,
+        share: None,
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true },
     })
 }

@@ -40,6 +40,8 @@ pub fn view(a: *App, c: *ui.Context) void {
         f.end();
     }
     look.rule(c);
+    sharing(a, c, s.share_routes, s.list_per_day);
+    look.rule(c);
     paying(a, c, s.max_fetch_usdc);
     look.rule(c);
     browser(a, c);
@@ -74,6 +76,37 @@ pub fn view(a: *App, c: *ui.Context) void {
         setExcluded(a, s.excluded, host, null);
         a.exclude.clear();
     }
+}
+
+/// What each sharing mode does, in a line (the web window's SHARE_HINTS).
+pub fn shareHint(mode: []const u8) []const u8 {
+    if (std.mem.eql(u8, mode, "all")) return "Lists every route you learn, once it has run successfully.";
+    if (std.mem.eql(u8, mode, "off")) return "Lists nothing by itself. What is listed stays listed until you delist it.";
+    return "Lists the routes your agents keep using, so listing costs stay small.";
+}
+
+/// Share routes I learn: which routes the node lists by itself, and delisting them all.
+fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
+    const sec = section(c, "Share routes I learn", "Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing a route costs gas, so the node lists a few at a time and a bounded number a day.");
+    defer sec.end();
+    {
+        const r = ui.div(c).row().gap(4).itemsCenter();
+        defer r.end();
+        for ([_][2][]const u8{ .{ "used", "Used" }, .{ "all", "All" }, .{ "off", "Off" } }) |m| {
+            ui.key(c, m[0]);
+            const on = std.mem.eql(u8, mode, m[0]);
+            const pressed = if (on) look.primary(c, m[1], .{}) else look.secondary(c, m[1], .{});
+            if (pressed and !on) {
+                a.saveSetting("share_routes", .{ .string = m[0] });
+            }
+        }
+    }
+    const day: f64 = per_day orelse if (std.mem.eql(u8, mode, "all")) 20 else if (std.mem.eql(u8, mode, "off")) 0 else 5;
+    look.small(c, if (std.mem.eql(u8, mode, "off")) shareHint(mode) else c.print("{s} At most {d} a day.", .{ shareHint(mode), @as(u64, @intFromFloat(day)) }));
+    const r = ui.div(c).row().gap(8).itemsCenter();
+    defer r.end();
+    if (look.secondary(c, "Delist every route", .{ .loading = a.store.isBusy("delist_all") })) a.store.act(.generic, "delist_all", "delist_all", "{}");
+    look.small(c, "Turning sharing off delists nothing; this does, and keeps each off until you share it again.");
 }
 
 /// The most the node pays to fetch one route another contributor lists. Agents spend up to it on their own: nothing

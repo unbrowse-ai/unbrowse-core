@@ -1,0 +1,558 @@
+//! Sharing the routes the node learns, by itself, with the owner able to say no (`share_routes`, a route's own
+//! `share`). Listing costs gas, so it is spent where it pays: in the default mode (`used`) a route is listed once the
+//! node's agents have shown they keep using it, the most used first, and in every mode the node lists a few routes a
+//! pass and a bounded number a day.
+//!
+//! A route is listed only when all of these hold:
+//! - it has run successfully through this node: a recording that never worked is never published;
+//! - in `used` mode it has earned it ([`earned`]): passed on [`DAYS_EARNED`] different days, or [`RUNS_EARNED`] times;
+//! - nothing the owner said keeps it off: the mode isn't `off`, its own `share` isn't `false`, no host it reaches is
+//!   excluded, and it isn't one they delisted before (a delisted route comes back only when they share it again);
+//! - it can be shared at all: not learned from the owner's own browsing, not another contributor's body, and its body
+//!   carries nothing of the session (`recipe::of_route` refuses one that would, and that refusal stands);
+//! - the node can list: its key is unlocked, it is on the peer network, Settlement is deployed on its chain, and its
+//!   key can pay the gas. When it can't pay, it says so once and waits; the funds arriving resume it.
+//!
+//! Turning sharing off delists nothing: what is listed stays until the owner delists it (`delist_route`, one route;
+//! `delist_all`, every one).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+use crate::store::{self, Route, Settings, ShareMode};
+use crate::{chain, recipe, Node};
+
+/// In `used` mode, a route that passed on this many different days has earned a listing.
+pub const DAYS_EARNED: u32 = 3;
+/// Or one that passed this many times, whatever the days.
+pub const RUNS_EARNED: u64 = 5;
+/// Routes listed at most in one pass of the background loop (once a minute): a first run with many routes waiting
+/// spreads its writes out.
+pub const PER_TICK: usize = 2;
+/// How long a route whose listing failed (not for gas) waits before it is tried again.
+const RETRY_AFTER: u64 = 3_600;
+
+/// Why a route isn't listed (yet), as the owner is shown it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "why", rename_all = "snake_case")]
+pub enum Waiting {
+    /// Listed and live.
+    Listed,
+    /// Sharing is off.
+    Off,
+    /// The owner keeps this route off the network, or delisted it before.
+    OptedOut,
+    /// It reaches a site the owner excluded.
+    Excluded { host: String },
+    /// It can't be shared: what `recipe` or the record says.
+    NotShareable { reason: String },
+    /// It hasn't run successfully through this node yet.
+    NotRunYet,
+    /// In `used` mode, it hasn't been used enough yet.
+    BelowThreshold { days: u32, runs: u64, days_needed: u32, runs_needed: u64 },
+    /// It will be listed: in this many passes, at most, if nothing else stops it.
+    Queued,
+    /// Today's listings are spent; it waits for tomorrow.
+    CapReached { per_day: u32 },
+    /// The node can't list now; why.
+    Blocked { reason: Blocked },
+    /// The last try failed; it is tried again later.
+    Failed { error: String },
+}
+
+/// What keeps the node from listing anything right now.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Blocked {
+    Locked,
+    NetworkOff,
+    NoSettlement { error: String },
+    NoGas { have: f64, need: f64, message: String },
+}
+
+/// Whether a route has been used enough to earn a listing in `used` mode.
+pub fn earned(route: &Route) -> bool {
+    route.stats.pass_days >= DAYS_EARNED || route.stats.passed >= RUNS_EARNED
+}
+
+/// How much a route is used, to list the most used first: runs that passed, then days, then the latest.
+fn usage(r: &Route) -> (u64, u32, u64) {
+    (r.stats.passed, r.stats.pass_days, r.stats.last_at.unwrap_or(0))
+}
+
+/// Where each route stands, and the routes that may be listed, most used first. Nothing here reads the chain: what
+/// the owner said, what the route is, and how it has been used.
+pub fn plan(routes: &[Route], s: &Settings) -> (Vec<String>, HashMap<String, Waiting>) {
+    let mut standing = HashMap::new();
+    let mut ready: Vec<&Route> = Vec::new();
+    for r in routes {
+        let w = match (&r.listing, r.share) {
+            (Some(l), _) if l.live => Some(Waiting::Listed),
+            _ if r.fetched.is_some() => Some(Waiting::NotShareable { reason: "its body is another contributor's listing".into() }),
+            _ if r.yours => Some(Waiting::NotShareable { reason: "it was learned from your own browsing and acts as you".into() }),
+            (_, Some(false)) => Some(Waiting::OptedOut),
+            // Delisted before and never shared again since: the owner's delist stands.
+            (Some(_), None) => Some(Waiting::OptedOut),
+            _ if s.share_routes == ShareMode::Off && r.share != Some(true) => Some(Waiting::Off),
+            _ => None,
+        };
+        let w = w.or_else(|| store::excluded_host(r, &s.excluded).map(|host| Waiting::Excluded { host }));
+        let w = w.or_else(|| recipe::of_route(r).err().map(|reason| Waiting::NotShareable { reason }));
+        let w = w.or_else(|| (r.stats.passed == 0).then_some(Waiting::NotRunYet));
+        // A route the owner shared by hand needn't earn it; in `all` mode none must.
+        let must_earn = s.share_routes == ShareMode::Used && r.share != Some(true);
+        let w = w.or_else(|| {
+            (must_earn && !earned(r)).then_some(Waiting::BelowThreshold {
+                days: r.stats.pass_days,
+                runs: r.stats.passed,
+                days_needed: DAYS_EARNED,
+                runs_needed: RUNS_EARNED,
+            })
+        });
+        match w {
+            Some(w) => {
+                standing.insert(r.id.clone(), w);
+            }
+            None => {
+                ready.push(r);
+                standing.insert(r.id.clone(), Waiting::Queued);
+            }
+        }
+    }
+    ready.sort_by(|a, b| usage(b).cmp(&usage(a)).then_with(|| a.id.cmp(&b.id)));
+    (ready.into_iter().map(|r| r.id.clone()).collect(), standing)
+}
+
+/// How many routes the node listed by itself today, kept across restarts so a restart never resets the day's cap.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Today {
+    pub day: u64,
+    pub listed: u32,
+}
+
+impl Today {
+    fn on(mut self, day: u64) -> Self {
+        if self.day != day {
+            self = Today { day, listed: 0 };
+        }
+        self
+    }
+}
+
+fn today_path() -> std::path::PathBuf {
+    store::home().join("autolist.json")
+}
+
+fn today() -> Today {
+    store::read_json::<Today>(&today_path()).on(store::now() / 86_400)
+}
+
+/// Which of the ready routes this pass lists: at most [`PER_TICK`], and no more than today leaves under the cap.
+pub fn this_pass(ready: &[String], per_day: u32, listed_today: u32) -> Vec<String> {
+    let left = per_day.saturating_sub(listed_today) as usize;
+    ready.iter().take(left.min(PER_TICK)).cloned().collect()
+}
+
+/// What the loop knows between passes: why it last stopped, whether it said so, and the routes whose listing failed.
+#[derive(Default)]
+struct State {
+    blocked: Option<Blocked>,
+    said: bool,
+    failed: std::collections::BTreeMap<String, (u64, String)>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { blocked: None, said: false, failed: std::collections::BTreeMap::new() });
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What keeps the node from listing now, if anything: asked before any write, so a node that can't pay sends nothing.
+async fn blocked(node: &Node) -> Option<Blocked> {
+    if !node.unlocked() {
+        return Some(Blocked::Locked);
+    }
+    if !crate::network_on() {
+        return Some(Blocked::NetworkOff);
+    }
+    if let Err(error) = node.chain.deployed() {
+        return Some(Blocked::NoSettlement { error });
+    }
+    match chain::gas_short(node.key().ok()?).await {
+        Ok(Some(g)) => Some(Blocked::NoGas { have: g.have, need: g.need, message: g.why }),
+        // A chain that didn't answer: this pass lists nothing, the next asks again.
+        Err(error) => Some(Blocked::NoSettlement { error }),
+        Ok(None) => None,
+    }
+}
+
+/// One pass of the background loop: lists the routes this pass may, most used first. What it listed.
+pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
+    let s = store::load_settings();
+    let (ready, _) = plan(&store::load_routes(), &s);
+    let now = store::now();
+    let ready: Vec<String> = {
+        let st = state();
+        ready.into_iter().filter(|id| st.failed.get(id).is_none_or(|(at, _)| now >= at + RETRY_AFTER)).collect()
+    };
+    if ready.is_empty() {
+        return Vec::new();
+    }
+    let why = blocked(node).await;
+    {
+        let mut st = state();
+        if why != st.blocked {
+            st.said = false;
+        }
+        st.blocked = why.clone();
+        if let Some(b) = &why {
+            if !st.said {
+                st.said = true;
+                drop(st);
+                eprintln!("sharing: {} route{} waiting to be listed: {}", ready.len(), if ready.len() == 1 { "" } else { "s" }, said(b));
+                let _ = node.events.emit("activity", ());
+            }
+            return Vec::new();
+        }
+    }
+    let mut day = today();
+    let mut listed = Vec::new();
+    for id in this_pass(&ready, s.list_per_day(), day.listed) {
+        // Counted before the write: a listing that lands but answers an error still counts against the day.
+        day.listed += 1;
+        let _ = store::write_json(&today_path(), &day);
+        match crate::list_route(node, id.clone()).await {
+            Ok(_) => {
+                state().failed.remove(&id);
+                listed.push(id);
+            }
+            Err(e) => {
+                let gas = e.contains("for gas");
+                eprintln!("sharing: listing {id}: {e}");
+                state().failed.insert(id, (if gas { 0 } else { now }, e));
+                // Out of gas part way: the rest wait for the funds, the most used still first.
+                if gas {
+                    break;
+                }
+            }
+        }
+    }
+    if !listed.is_empty() {
+        let _ = node.events.emit("activity", ());
+    }
+    listed
+}
+
+fn said(b: &Blocked) -> String {
+    match b {
+        Blocked::Locked => "the node's key isn't unlocked yet".into(),
+        Blocked::NetworkOff => "the node is off the peer network (`unbrowse-node network on` joins)".into(),
+        Blocked::NoSettlement { error } => format!("Settlement can't be used: {error}"),
+        Blocked::NoGas { message, .. } => format!("{message}; `unbrowse-node start-funds` signs you up for the funds to start"),
+    }
+}
+
+/// Wakes the loop's waits when something they wait on may have changed (the start funds arrived).
+pub fn retry_now() {
+    let mut st = state();
+    st.blocked = None;
+    st.said = false;
+    st.failed.retain(|_, (at, _)| *at != 0);
+}
+
+/// What the owner is shown: the mode, today's count against the cap, what stops listing now, and each route's
+/// standing.
+#[derive(Serialize)]
+pub struct View {
+    pub mode: ShareMode,
+    pub per_day: u32,
+    pub listed_today: u32,
+    pub blocked: Option<Blocked>,
+    pub routes: Vec<RouteView>,
+}
+
+#[derive(Serialize)]
+pub struct RouteView {
+    pub id: String,
+    pub site: String,
+    pub what: String,
+    pub share: Option<bool>,
+    pub passed: u64,
+    pub days: u32,
+    #[serde(flatten)]
+    pub standing: Waiting,
+}
+
+pub fn view() -> View {
+    let s = store::load_settings();
+    let routes = store::load_routes();
+    let (ready, mut standing) = plan(&routes, &s);
+    let st = state();
+    let day = today();
+    let per_day = s.list_per_day();
+    // Those today's cap leaves for later, and those a stop holds back, are said so.
+    let room = per_day.saturating_sub(day.listed) as usize;
+    for (i, id) in ready.iter().enumerate() {
+        let w = if let Some((_, e)) = st.failed.get(id) {
+            Waiting::Failed { error: e.clone() }
+        } else if let Some(b) = &st.blocked {
+            Waiting::Blocked { reason: b.clone() }
+        } else if i >= room {
+            Waiting::CapReached { per_day }
+        } else {
+            Waiting::Queued
+        };
+        standing.insert(id.clone(), w);
+    }
+    let routes = routes
+        .into_iter()
+        .map(|r| RouteView {
+            standing: standing.remove(&r.id).unwrap_or(Waiting::NotRunYet),
+            id: r.id,
+            site: r.site,
+            what: r.what,
+            share: r.share,
+            passed: r.stats.passed,
+            days: r.stats.pass_days,
+        })
+        .collect();
+    View { mode: s.share_routes, per_day, listed_today: day.listed, blocked: st.blocked.clone(), routes }
+}
+
+/// The owner's say on one route: on shares it (even one they delisted before, and in `used` mode before it has
+/// earned it), off keeps it off the network and delists it if it is listed.
+pub async fn share_route(node: &std::sync::Arc<Node>, id: String, on: bool) -> Result<Route, String> {
+    let route = store::update_route(&id, |r| r.share = Some(on))?.ok_or("no such route")?;
+    let route = match (&route.listing, on) {
+        (Some(l), false) if l.live => crate::delist_route(node, id).await?,
+        _ => route,
+    };
+    state().failed.remove(&route.id);
+    let _ = node.events.emit("activity", ());
+    Ok(route)
+}
+
+/// Delists every route this node lists, and keeps each off the network until the owner shares it again. What it
+/// delisted; a delist that fails is said and the rest go on.
+pub async fn delist_all(node: &std::sync::Arc<Node>) -> Result<Vec<String>, String> {
+    let mut done = Vec::new();
+    let mut failed = None;
+    for r in store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)) {
+        match crate::delist_route(node, r.id.clone()).await {
+            Ok(_) => done.push(r.id),
+            Err(e) => {
+                failed.get_or_insert(format!("delisting {}: {e}", r.id));
+            }
+        }
+    }
+    let _ = node.events.emit("activity", ());
+    match failed {
+        Some(e) if done.is_empty() => Err(e),
+        Some(e) => Err(format!("delisted {} and stopped: {e}", done.len())),
+        None => Ok(done),
+    }
+}
+
+/// What the owner is told once, the first time the node runs with sharing on.
+pub fn notice(mode: ShareMode) -> Option<String> {
+    let how = "`unbrowse-node share off` stops it, `unbrowse-node share route <id> off` keeps one route off, and Settings has the same";
+    match mode {
+        ShareMode::Used => Some(format!(
+            "sharing is on: once your agents keep using a route this node learned (passed on {DAYS_EARNED} days or {RUNS_EARNED} times), the node lists it on the network so others can fetch it and you earn its fee. Nothing of your session goes with it; {how}"
+        )),
+        ShareMode::All => Some(format!("sharing is on for every route: each route this node learns is listed once it has run successfully. Nothing of your session goes with it; {how}")),
+        ShareMode::Off => None,
+    }
+}
+
+/// Says the notice on the node's log the first time it runs with sharing on, and records that it did. The window
+/// shows the same once, and marks it seen the same way.
+pub fn announce() {
+    let mut s = store::load_settings();
+    if s.share_notice_seen {
+        return;
+    }
+    if let Some(n) = notice(s.share_routes) {
+        eprintln!("{n}");
+        s.share_notice_seen = true;
+        let _ = store::save_settings(&s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Listing, RouteStats};
+
+    /// A route a node learned of a public search: nothing of the session in its body.
+    fn route(id: &str, site: &str, passed: u64, days: u32) -> Route {
+        let mut r: Route = serde_json::from_value(serde_json::json!({
+            "id": id, "site": site, "what": "search items", "method": "GET", "path": "/api/items",
+            "root": format!("https://{site}/"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1,
+            "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://{site}/api/items?q={{q}}"),
+                "needs_browser": false, "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
+        }))
+        .unwrap();
+        r.stats = RouteStats { calls: passed, passed, pass_days: days, last_pass_day: 1, ..Default::default() };
+        r
+    }
+
+    fn mode(m: ShareMode) -> Settings {
+        Settings { share_routes: m, ..Settings::default() }
+    }
+
+    /// In `used` mode a route waits until the node's agents keep using it, and is listed from the run that crosses
+    /// the line: on enough days, or enough runs on one.
+    #[test]
+    fn a_route_is_listed_once_its_use_crosses_the_threshold() {
+        let s = mode(ShareMode::Used);
+        let mut r = route("r", "shop.example", 1, 1);
+        let (ready, standing) = plan(std::slice::from_ref(&r), &s);
+        assert!(ready.is_empty());
+        assert!(matches!(standing["r"], Waiting::BelowThreshold { days: 1, runs: 1, .. }), "{:?}", standing["r"]);
+        // Two more days of use.
+        for day in [2, 3] {
+            r.stats.passed_at(day * 86_400 + 5);
+        }
+        assert_eq!(r.stats.pass_days, 3);
+        assert_eq!(plan(std::slice::from_ref(&r), &s).0, ["r"], "three days earns it");
+        // Or many runs in one day.
+        let mut busy = route("b", "shop.example", 0, 0);
+        for i in 0..RUNS_EARNED {
+            busy.stats.passed_at(86_400 * 9 + i);
+        }
+        assert_eq!(busy.stats.pass_days, 1, "a burst is one day");
+        assert_eq!(plan(&[busy], &s).0, ["b"], "{RUNS_EARNED} runs earn it");
+    }
+
+    /// The most used routes go first, so a node short of gas or at its cap spends it where agents spend theirs.
+    #[test]
+    fn the_most_used_routes_are_listed_first() {
+        let routes = [route("few", "a.example", 5, 1), route("most", "b.example", 40, 9), route("some", "c.example", 12, 3)];
+        assert_eq!(plan(&routes, &mode(ShareMode::Used)).0, ["most", "some", "few"]);
+        assert_eq!(plan(&routes, &mode(ShareMode::All)).0, ["most", "some", "few"]);
+    }
+
+    /// Each pass lists a few, and the day's cap holds whatever is waiting: the rest are said to wait for it.
+    #[test]
+    fn the_daily_cap_holds() {
+        let ready: Vec<String> = (0..10).map(|i| format!("r{i}")).collect();
+        assert_eq!(this_pass(&ready, 5, 0), ["r0", "r1"], "a pass lists at most PER_TICK");
+        assert_eq!(this_pass(&ready, 5, 4), ["r0"], "one left today");
+        assert!(this_pass(&ready, 5, 5).is_empty(), "the cap is reached");
+        assert!(this_pass(&ready, 5, 9).is_empty());
+        assert_eq!(Settings::default().list_per_day(), ShareMode::Used.per_day());
+        assert!(ShareMode::Used.per_day() < ShareMode::All.per_day(), "listing everything is allowed more a day");
+        assert_eq!(Settings { list_per_day: Some(1), ..mode(ShareMode::All) }.list_per_day(), 1, "the owner's number wins");
+        assert_eq!(Settings { list_per_day: Some(9), ..mode(ShareMode::Off) }.list_per_day(), 0, "off lists nothing");
+        // A new day starts the count again; the same day keeps it, a restart included.
+        assert_eq!(Today { day: 3, listed: 5 }.on(3).listed, 5);
+        assert_eq!(Today { day: 3, listed: 5 }.on(4), Today { day: 4, listed: 0 });
+    }
+
+    /// Opted in to everything, a route is listed after its first successful run, and not before.
+    #[test]
+    fn all_lists_every_route_after_its_first_successful_run() {
+        let s = mode(ShareMode::All);
+        let fresh = route("fresh", "a.example", 0, 0);
+        let once = route("once", "b.example", 1, 1);
+        let (ready, standing) = plan(&[fresh, once], &s);
+        assert_eq!(ready, ["once"]);
+        assert_eq!(standing["fresh"], Waiting::NotRunYet, "a recording that never ran is never published");
+    }
+
+    /// Off lists nothing, however much a route is used; a route the owner shares by hand is theirs to share.
+    #[test]
+    fn off_lists_nothing() {
+        let s = mode(ShareMode::Off);
+        let (ready, standing) = plan(&[route("r", "a.example", 50, 20)], &s);
+        assert!(ready.is_empty());
+        assert_eq!(standing["r"], Waiting::Off);
+        let mut mine = route("m", "a.example", 1, 1);
+        mine.share = Some(true);
+        assert_eq!(plan(&[mine], &s).0, ["m"]);
+    }
+
+    /// The owner's exclusions and opt-outs, and the routes that can't be shared, keep a route off in every mode; a
+    /// route listed and live, or delisted before, is never listed again by itself.
+    #[test]
+    fn exclusions_and_opt_outs_keep_a_route_off() {
+        let mut s = mode(ShareMode::All);
+        s.excluded = vec!["private.example".into()];
+        let excluded = route("x", "api.private.example", 9, 9);
+        let mut opted = route("o", "a.example", 9, 9);
+        opted.share = Some(false);
+        let mut delisted = route("d", "b.example", 9, 9);
+        delisted.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: false });
+        let mut listed = route("l", "c.example", 9, 9);
+        listed.listing = Some(Listing { entry_id: "0x3".into(), tx: "0x4".into(), listed_at: 1, live: true });
+        let mut yours = route("y", "d.example", 9, 9);
+        yours.yours = true;
+        let mut session = route("s", "e.example", 9, 9);
+        // A body that would carry the contributor's session value is refused, not scrubbed.
+        session.graph.steps[0].fields.push(serde_json::from_value(serde_json::json!({ "loc": { "in": "header", "key": "authorization" }, "class": "constant", "value": "Bearer abc.def", "origin": null })).unwrap());
+        let (ready, standing) = plan(&[excluded, opted, delisted.clone(), listed, yours, session], &s);
+        assert!(ready.is_empty(), "{ready:?}");
+        assert_eq!(standing["x"], Waiting::Excluded { host: "api.private.example".into() });
+        assert_eq!(standing["o"], Waiting::OptedOut);
+        assert_eq!(standing["d"], Waiting::OptedOut, "a delist stands");
+        assert_eq!(standing["l"], Waiting::Listed);
+        assert!(matches!(standing["y"], Waiting::NotShareable { .. }));
+        assert!(matches!(&standing["s"], Waiting::NotShareable { reason } if !reason.is_empty()), "{:?}", standing["s"]);
+        // Shared again by the owner, the delisted route is listed once more.
+        delisted.share = Some(true);
+        assert_eq!(plan(&[delisted], &s).0, ["d"]);
+    }
+
+    /// With no Settlement on the node's chain nothing is listed, and the owner is shown why.
+    #[tokio::test]
+    async fn no_listing_without_settlement() {
+        let home = store::scratch_home("autolist-no-settlement");
+        let s = Settings { share_routes: ShareMode::All, ..Settings::default() };
+        store::save_settings(&s).unwrap();
+        store::save_route(&route("r", "shop.example", 3, 2)).unwrap();
+        let node = crate::testchain::node("autolist");
+        assert!(tick(&node).await.is_empty());
+        let v = view();
+        assert!(matches!(v.blocked, Some(Blocked::NoSettlement { .. })), "{:?}", v.blocked);
+        assert!(matches!(v.routes[0].standing, Waiting::Blocked { reason: Blocked::NoSettlement { .. } }));
+        assert!(store::load_route("r").unwrap().listing.is_none());
+        assert!(!home.join("autolist.json").exists(), "nothing was counted against the day");
+        *STATE.lock().unwrap() = State::default();
+    }
+
+    /// The node lists by itself on a local chain: the route most used first, a pass at a time, and no more than the
+    /// day's cap however many are waiting. `cargo test -p unbrowse-node-app autolist -- --ignored` (needs Anvil).
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn the_node_lists_what_it_uses_within_its_cap_on_a_local_chain() {
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("autolist-anvil");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let node = crate::testchain::node("autolist");
+        node.chain.start().await.expect("the devnet");
+        store::save_settings(&Settings { share_routes: ShareMode::Used, list_per_day: Some(3), ..Settings::default() }).unwrap();
+        for (id, passed, days) in [("light", 5, 1), ("heavy", 30, 6), ("middle", 9, 3), ("next", 7, 2), ("new", 1, 1)] {
+            store::save_route(&route(id, &format!("{id}.example"), passed, days)).unwrap();
+        }
+        assert_eq!(tick(&node).await, ["heavy", "middle"], "the most used first, PER_TICK a pass");
+        assert_eq!(tick(&node).await, ["next"], "the day's cap of three");
+        assert!(tick(&node).await.is_empty(), "the cap holds");
+        let v = view();
+        let at = |id: &str| v.routes.iter().find(|r| r.id == id).unwrap().standing.clone();
+        assert_eq!(at("heavy"), Waiting::Listed);
+        assert_eq!(at("light"), Waiting::CapReached { per_day: 3 });
+        assert!(matches!(at("new"), Waiting::BelowThreshold { .. }));
+        assert_eq!(v.listed_today, 3);
+        // Delisting one keeps it off: it isn't listed again tomorrow.
+        share_route(&node, "heavy".into(), false).await.unwrap();
+        assert_eq!(store::load_route("heavy").unwrap().share, Some(false));
+        assert!(!store::load_route("heavy").unwrap().listing.unwrap().live);
+        assert_eq!(delist_all(&node).await.unwrap().len(), 2);
+        assert!(plan(&store::load_routes(), &store::load_settings()).0 == ["light"], "only the one never listed waits");
+        *STATE.lock().unwrap() = State::default();
+    }
+}

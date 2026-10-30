@@ -119,10 +119,10 @@ pub const App = struct {
 
     fn wants(s: Screen) []const Res {
         return switch (s) {
-            .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list },
+            .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list, .funding, .link_status },
             .live => &.{.routes},
             .hands => &.{.hands},
-            .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet },
+            .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet, .share_status },
             .activity => &.{.activity},
             .access => &.{.agents_list},
             .wallet => &.{ .wallet, .agents_list, .agents_spend },
@@ -340,7 +340,7 @@ pub const App = struct {
         } else if (is(name, "update")) {
             a.store.fetch(.update_status);
         } else if (is(name, "identity") or is(name, "chain")) {
-            for ([_]Res{ .identity, .chain_status, .wallet, .agents_spend, .routes_on_chain }) |r| a.store.fetch(r);
+            for ([_]Res{ .identity, .chain_status, .wallet, .agents_spend, .routes_on_chain, .funding, .link_status }) |r| a.store.fetch(r);
         }
     }
 
