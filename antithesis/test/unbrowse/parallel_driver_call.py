@@ -35,7 +35,7 @@ def weights():
     """Shape axis: how this timeline leans between the kinds of call, drawn once per timeline and kept."""
     w = N.recall("call-weights")
     if w is None:
-        w = {k: random_choice([0, 1, 5, 20]) for k in ("read_goal", "write_goal", "call_items", "call_cart", "search")}
+        w = {k: random_choice([0, 1, 5, 20]) for k in ("read_goal", "write_goal", "call_items", "call_cart", "call_lookup", "search")}
         if not any(w.values()):
             w["read_goal"] = 1
         N.remember("call-weights", w)
@@ -77,7 +77,8 @@ def one(name, agent, kind, entries):
             goal = random_choice(["search items", "look up items"]) if kind == "read_goal" else "add an item to the cart"
             status, reply = N.agent_post(name, token, "/v1/do", {"goal": goal, "url": f"{N.SITE}/?q=lamps", "inputs": {"q": q}})
         else:
-            entry = entries["route-items" if kind == "call_items" else "route-cart"]
+            # route-lookup lists the same body as route-cart: either entry's voucher is paid for as that entry.
+            entry = entries[{"call_items": "route-items", "call_cart": "route-cart", "call_lookup": "route-lookup"}[kind]]
             status, reply = N.agent_post(name, token, f"/v1/routes/{entry}/call", {"inputs": {"q": q}})
     except N.NodeDown as e:
         with N.db() as c:
@@ -110,8 +111,11 @@ def check(name, kind, status, reply, result, net, paid, ok):
         reachable("a caller paid for a body, fetched it and ran it itself", {"node": name, "paid": paid})
     if ok and net.get("cached"):
         always_or_unreachable(not paid, "a caller runs a kept body again without paying", {"node": name, "paid": paid})
-    if ok and kind in ("write_goal", "call_cart"):
+    if ok and kind in ("write_goal", "call_cart", "call_lookup"):
         reachable("a route that writes ran for a call that asks for a change", {"node": name, "kind": kind})
+    if kind == "call_lookup":
+        # every-listed-entry-is-served-even-when-its-body-is-shared: the second entry of a shared body is served too.
+        sometimes(ok and bool(net) and not net.get("cached"), "an entry whose body another entry also lists was paid for and fetched", {"node": name, "status": status})
 
 
 def main():

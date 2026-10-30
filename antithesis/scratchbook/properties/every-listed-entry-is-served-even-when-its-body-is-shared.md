@@ -37,3 +37,17 @@ case isn't driven by default.
 
 - Should a body served under several entries be looked up by (content id, entry) from the voucher, or should
   listing a second entry with an existing body be refused?
+
+## Fixed (branch `harness-defects`, from ddb3b462)
+
+`share::held` now returns every entry a body serves (each own listing version that names it, each fetched entry
+that keeps it), and `release` takes the entry from the voucher: it must be one of those, or (for a seeder) an entry
+whose signed listing this node read and checked names the same body (`seen_under`). Live, fee and, for an own
+entry, contributor are checked against that entry. A voucher for an entry whose listing names another body is
+refused ("the voucher pays for an entry this node doesn't serve that body under"). `provide_all` announces each body
+once; `drop_cached` and the delist path keep a body and its record while another entry still serves it.
+
+Test: `share::tests::every_listed_entry_is_served_even_when_its_body_is_shared` (Anvil). Before the fix it failed with
+"route-lookup: the voucher pays for another entry". The fixture's `route-lookup` is a duplicate body of `route-cart`
+again, and `parallel_driver_call` calls it (`call_lookup`), with `Sometimes` "an entry whose body another entry also
+lists was paid for and fetched".

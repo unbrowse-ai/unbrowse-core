@@ -370,34 +370,28 @@ fn browser_made(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: 
 
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>) -> Vec<Field> {
     let b_slots: Option<Vec<Slot>> = b.map(|b| j.map(|j| slots(&b.exchanges[j])).unwrap_or_default());
-    slots(&a.exchanges[i])
-        .into_iter()
-        .map(|slot| {
-            // A caller's value sitting in a path segment is an input wherever it sits. In the path it is matched
-            // case-insensitively: a site may canonicalise the case on a redirect (?search=planet -> /wiki/Planet),
-            // and the value must still bind as the input, not freeze as the route's address (#23).
-            if matches!(slot.loc, Loc::Path(_)) {
-                if let Some(inp) = a.inputs.iter().find(|inp| inp.value.eq_ignore_ascii_case(&slot.value)) {
-                    return Field {
-                        class: Class::Input { name: inp.name.clone(), secret: inp.secret, default: Some(inp.value.clone()) },
-                        loc: slot.loc,
-                    };
-                }
+    let all = slots(&a.exchanges[i]);
+    all.iter()
+        .enumerate()
+        .map(|(n, slot)| (input_at(&a.inputs, &all, n), slot.clone()))
+        .map(|(chosen, slot)| {
+            // A caller's value is an input wherever it sits, and the input it is the one its own place names
+            // (`input_at`). In a path segment it is matched case-insensitively: a site may canonicalise the case on a
+            // redirect (?search=planet -> /wiki/Planet), and the value must still bind as the input, not freeze as the
+            // route's address (#23).
+            if let Some(inp) = chosen {
+                return Field {
+                    class: Class::Input { name: inp.name.clone(), secret: inp.secret, default: Some(inp.value.clone()) },
+                    loc: slot.loc,
+                };
             }
             // With a second trace: the value there, or `Some(None)` if it's missing there.
             let other = b_slots.as_ref().map(|b| b.iter().find(|s| s.loc == slot.loc).map(|s| s.value.as_str()));
-            // A path segment that doesn't change is part of the route's address, not a value; unless it is a value
-            // the caller asked for (`/search/iphone%2015/`), which is an input wherever it sits.
-            let path_input = matches!(slot.loc, Loc::Path(_))
-                .then(|| a.inputs.iter().find(|inp| inp.value.eq_ignore_ascii_case(&slot.value)))
-                .flatten();
-            let asked = path_input.is_some() || a.inputs.iter().any(|inp| inp.value == slot.value);
-            let address = !asked
-                && matches!(slot.loc, Loc::Path(_))
+            // A path segment that doesn't change is part of the route's address, not a value (a value the caller
+            // asked for, `/search/iphone%2015/`, was bound as an input above).
+            let address = matches!(slot.loc, Loc::Path(_))
                 && (other == Some(Some(slot.value.as_str())) || (other.is_none() && find_origin_on(a, i, &slot.value, host).is_none()));
-            let class = if let Some(input) = path_input {
-                Class::Input { name: input.name.clone(), secret: input.secret, default: Some(input.value.clone()) }
-            } else if address {
+            let class = if address {
                 Class::Constant { value: slot.value.clone(), origin: None }
             } else {
                 classify_value(a, i, &slot.value, other, host)
@@ -424,6 +418,38 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
             Field { class, loc: slot.loc }
         })
         .collect()
+}
+
+/// The caller's input that slot `n` of a request holds, if it holds one. Two inputs may hold the same value
+/// (`?limit=25&offset=25`), so the value alone never decides: the input the slot's own key names comes first, then
+/// one no other slot of the request is named for. Path pieces have no key, and keep their order: the k-th piece
+/// holding a value is the k-th input holding it, so `/firecrawl/firecrawl` asked as two inputs stays two.
+fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Option<&'t crate::trace::Input> {
+    let slot = &all[n];
+    let path = matches!(slot.loc, Loc::Path(_));
+    let same = |v: &str| if path { v.eq_ignore_ascii_case(&slot.value) } else { v == slot.value };
+    let holding: Vec<&crate::trace::Input> = inputs.iter().filter(|i| same(&i.value)).collect();
+    if holding.len() <= 1 {
+        return holding.first().copied();
+    }
+    if path {
+        let before = all[..n].iter().filter(|s| matches!(s.loc, Loc::Path(_)) && same(&s.value)).count();
+        return holding.get(before).or(holding.last()).copied();
+    }
+    let key = |loc: &Loc| -> Option<String> {
+        match loc {
+            Loc::Query(k) | Loc::Form(k) | Loc::Header(k) | Loc::Cookie(k) => Some(k.clone()),
+            Loc::Part(k, p) if p.is_empty() => Some(k.clone()),
+            Loc::Json(p) | Loc::Part(_, p) => p.rsplit('/').next().map(|k| k.replace("~1", "/").replace("~0", "~")),
+            Loc::Path(_) => None,
+        }
+    };
+    let own = key(&slot.loc);
+    if let Some(named) = holding.iter().find(|i| own.as_deref() == Some(i.name.as_str())) {
+        return Some(named);
+    }
+    let others: Vec<String> = all.iter().enumerate().filter(|(m, _)| *m != n).filter_map(|(_, s)| key(&s.loc)).collect();
+    holding.iter().find(|i| !others.contains(&i.name)).or(holding.first()).copied()
 }
 
 /// `in_b` is `None` with a single trace, else the value in the second trace if it has one.
@@ -1016,6 +1042,42 @@ mod page_read_tests {
         let fields = classify(&a, None, 0, None, None);
         let seg = fields.iter().find(|f| f.loc == Loc::Path(1)).expect("the /wiki/{x} segment");
         assert!(matches!(&seg.class, Class::Input { name, .. } if name == "search"), "Planet binds to input search case-insensitively, got {:?}", seg.class);
+    }
+
+    /// Two inputs that happen to hold the same value each bind to the slot their own name says, never both to the
+    /// first: `?limit=25&offset=25` keeps `{offset}` filled from `offset`, so a later `offset=48` reaches the site.
+    #[test]
+    fn inputs_sharing_a_value_bind_to_the_slot_their_name_says() {
+        // From the walk that exposed it: api.apify.com/v2/store?limit=25&offset=25&sortBy=popularity.
+        let get = ex("GET", "https://api.apify.com/v2/store?limit=25&offset=25&sortBy=popularity", "application/json", r#"{"data":{"total":1,"items":[]}}"#, None);
+        let inputs = vec![crate::trace::Input::new("limit", "25"), crate::trace::Input::new("offset", "25"), crate::trace::Input::new("sortBy", "popularity")];
+        let fields = classify(&Trace { exchanges: vec![get], inputs }, None, 0, None, None);
+        let bound = |key: &str| match &fields.iter().find(|f| f.loc == Loc::Query(key.into())).unwrap().class {
+            Class::Input { name, .. } => name.clone(),
+            other => panic!("{key} isn't an input: {other:?}"),
+        };
+        assert_eq!(bound("limit"), "limit");
+        assert_eq!(bound("offset"), "offset");
+        // A body field binds the same way, by its own key.
+        let post = ex("POST", "https://shop.example/api/search", "application/json", r#"{"items":[]}"#, Some(r#"{"page":2,"size":2}"#));
+        let inputs = vec![crate::trace::Input::new("size", "2"), crate::trace::Input::new("page", "2")];
+        let fields = classify(&Trace { exchanges: vec![post], inputs }, None, 0, None, None);
+        let page = fields.iter().find(|f| f.loc == Loc::Json("/page".into())).unwrap();
+        assert!(matches!(&page.class, Class::Input { name, .. } if name == "page"), "{:?}", page.class);
+    }
+
+    /// Path pieces holding the same value keep their order: the page `/repos/firecrawl/firecrawl` asked as two
+    /// inputs is a call that takes two, so another owner's other repo fills both.
+    #[test]
+    fn path_pieces_sharing_a_value_stay_separate_inputs() {
+        let get = ex("GET", "https://api.github.com/repos/firecrawl/firecrawl", "application/json", r#"{"name":"firecrawl","owner":{"login":"firecrawl"}}"#, None);
+        let inputs = vec![crate::trace::Input::new("repos", "firecrawl"), crate::trace::Input::new("part2", "firecrawl")];
+        let fields = classify(&Trace { exchanges: vec![get], inputs }, None, 0, None, None);
+        let at = |k: usize| match &fields.iter().find(|f| f.loc == Loc::Path(k)).unwrap().class {
+            Class::Input { name, .. } => name.clone(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!((at(1), at(2)), ("repos".to_string(), "part2".to_string()));
     }
 
     /// An item's internal id that only its page carries is read from the page: the page becomes the route's first
