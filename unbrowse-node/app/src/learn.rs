@@ -516,10 +516,11 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str) -> Result<Route
     if let Some(step) = graph.steps.last_mut() {
         drop_cursors(step, &cursors);
     }
-    // The graph rides on the route to disk: a secret input keeps no value there either, only a vault login's name.
+    // The graph rides on the route to disk: a secret input keeps no value there either, only a vault login's or
+    // card's name.
     for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
         if let unbrowse_learn::Class::Input { secret: true, default, .. } = &mut f.class {
-            if default.as_deref().is_some_and(|d| crate::vault::Ref::parse(d).is_none()) {
+            if default.as_deref().is_some_and(|d| !crate::vault::is_ref(d)) {
                 *default = None;
             }
         }
@@ -1582,7 +1583,7 @@ fn learn_from_session(
 
 /// The secrets among `values` the record still holds as typed: not already a name the engine or the vault gave it.
 fn unnamed(values: impl Iterator<Item = String>) -> Vec<String> {
-    values.filter(|v| !v.starts_with("secret:") && crate::vault::Ref::parse(v).is_none()).collect()
+    values.filter(|v| !v.starts_with("secret:") && !crate::vault::is_ref(v)).collect()
 }
 
 /// Whether a value typed at `after` is one the site only checks: a password, a code, a card's security number. Its
