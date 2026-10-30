@@ -155,6 +155,9 @@ fn extract_command_id(msg: &str) -> Option<u64> {
     envelope.id.filter(|id| *id > 0)
 }
 
+/// How long a DevTools command waits for its answer by default.
+pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub struct CdpClient {
     ws_tx: WsTx,
     socket: socket2::Socket,
@@ -486,6 +489,19 @@ impl CdpClient {
         params: Option<Value>,
         session_id: Option<&str>,
     ) -> Result<Value, String> {
+        self.send_command_within(method, params, session_id, COMMAND_TIMEOUT).await
+    }
+
+    /// Unbrowse fork: [`send_command`](Self::send_command) with its own wait for the answer, for a
+    /// command that may rightly take longer than [`COMMAND_TIMEOUT`] (a page script the caller gave a
+    /// longer timeout).
+    pub async fn send_command_within(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        session_id: Option<&str>,
+        within: std::time::Duration,
+    ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
 
         let cmd = CdpCommand {
@@ -520,7 +536,7 @@ impl CdpClient {
             }
         }
 
-        let response = match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+        let response = match tokio::time::timeout(within, rx).await {
             Ok(Ok(resp)) => {
                 guard.done = true;
                 resp

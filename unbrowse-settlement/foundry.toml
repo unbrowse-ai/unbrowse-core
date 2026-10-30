@@ -10,6 +10,8 @@ via_ir = true
 remappings = [
   "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
   "forge-std/=lib/forge-std/src/",
+  "@ensdomains/dnssec-oracle/=lib/ens-contracts/contracts/dnssec-oracle/",
+  "@ensdomains/buffer/=lib/ensdomains-buffer/",
 ]
 
 [fuzz]

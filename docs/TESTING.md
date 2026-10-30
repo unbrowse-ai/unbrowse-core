@@ -121,6 +121,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_node_finds_another_nodes_route_by_naming_its_site` | `app/src/peers.rs` | Anvil forking Arc testnet | 8598 |
 | `the_node_lists_what_it_uses_within_its_cap_on_a_local_chain` | `app/src/autolist.rs` | Anvil | free |
 | `a_delisted_entrys_kept_body_stops_running_within_the_bound` | `app/src/share.rs` | Anvil | free |
+| `the_nodes_own_listed_route_is_free_to_its_own_agents` | `app/src/share.rs` | Anvil | free |
 | `a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read` | `app/src/share.rs` | Anvil and a relay it cuts | free |
 | `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share.rs` | Anvil and DNS for `localtest.me` | 8597 |
 | `owner_key_writes_never_share_a_nonce` | `app/src/rpc.rs` | Anvil | free |
@@ -128,6 +129,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |
 | `a_socket_never_follows_a_public_name_inside` | `app/src/socket.rs` | DNS | |
 | `the_node_s_clients_refuse_a_name_pointed_inside` | `crates/learn/src/egress.rs` | DNS | |
+| `someone_elses_route_reaches_a_public_https_host` | `crates/learn/src/egress.rs` | the internet | |
 | `learns_and_calls_a_real_route`, `learns_the_goal_without_a_human` | `app/src/main.rs` | the internet and Chrome | |
 | `pick_from_a_recorded_walk` | `app/src/learn.rs` | `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL`; returns at once without them | |
 | `reports_this_machines_keystore_round_trip` | `crates/core/src/keystore.rs` | the machine's real keystore | |
@@ -144,10 +146,10 @@ Two of them print what they measure:
   30 October 2026: 301,302 gas for one line (model 312,000), 2,436,882 for 40 (model 2,496,000), and 1,494,169 for
   10 lines paying 11 wallets (model 1,518,000).
 - `a_node_with_no_gas_starts_through_the_sponsor` runs a node with no gas and no USDC through a stand-in sponsor: it
-  signs up, delegates, registers its identity, lists a route, authorises an agent key, and pays for a fetch from its
-  credit. It prints the gas the sponsor paid: the delegation 46,067, `register` 360,151, `listEntry` 202,490,
-  `postRoot` 66,321, `authorizeAgent` 69,789, a claim 512,823, and the sponsor's own `grantCredit` 83,225. The node
-  ends with 0.49 USDC of credit, about 0.237 of its 0.25 budget left, no gas and no USDC. [MONEY.md](MONEY.md) §5 has
+  signs up, delegates, registers its identity, lists a route and authorises an agent key. With no eligibility deposit
+  it is granted no trial credit (R9.21, R9.23), so a paid fetch is refused before it runs. It prints the gas the
+  sponsor paid. Its figures before 31 October 2026, when the credit still paid fees: the delegation 46,067,
+  `register` 360,151, `listEntry` 202,490, `postRoot` 66,321, `authorizeAgent` 69,789. [MONEY.md](MONEY.md) §5 has
   the full table from `sponsored-gas.sh`.
 
 ---

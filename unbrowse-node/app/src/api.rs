@@ -186,12 +186,13 @@ fn is_network_entry(id: &str) -> bool {
 /// mechanically, off the agent's path (`learn::learn_auto`): a call that sent what was typed as soon as it lands,
 /// and a page that was only read when the agent leaves it. Closing the browser ends the flow first, while the
 /// browser still holds the session the route will run with.
-async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String) -> Result<Value, Fail> {
+async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
+    let session = browse_session(a, named);
     if args.first().map(String::as_str) == Some("ask_owner") {
-        return ask_owner(node, a, &args, &site).await;
+        return ask_owner(node, a, &args, &site, &session).await;
     }
     if let Some(card) = crate::browse::card_fill(&args) {
-        approve_checkout(node, a, &args, &site, &card).await?;
+        approve_checkout(node, a, &args, &site, &session, &card).await?;
     }
     let who = a.name.clone();
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
@@ -209,25 +210,25 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
             _ => events.tell("eye", &e),
         }
     };
-    let (who2, eye2, goal2, verb2) = (who.clone(), eye.clone(), goal.clone(), verb.clone());
+    let (who2, eye2, goal2, verb2, session2) = (who.clone(), eye.clone(), goal.clone(), verb.clone(), session.clone());
     let opened_for = goal.trim().to_string();
     let n = node.clone();
     let out = tokio::task::spawn_blocking(move || {
-        let goal = goal2;
+        let (goal, session) = (goal2, session2);
         let named = Some(site.as_str()).filter(|s| !s.is_empty());
-        let on = crate::browse::site(&args, named)?;
+        let on = crate::browse::site(&args, named, &session)?;
         // A goal names the flow it was given in. One given with a page to open is that page's: the flow being left
         // keeps its own, and is learned under it below.
         if !goal.trim().is_empty() && !leaves {
-            crate::browse::set_goal(&on, &goal);
+            crate::browse::set_goal(&on, &session, &goal);
         }
         if learning && closes {
             if let Some(r) = learn::learn_auto(&on, Some(started), &who2, &eye2) {
-                crate::browse::note_learned(&on, &r.id);
+                crate::browse::note_learned(&on, &session, &r.id);
             }
         }
         if closes {
-            crate::browse::set_goal(&on, "");
+            crate::browse::set_goal(&on, &session, "");
         }
         // A site with a passkey in the vault gets the node's authenticator before the page can ask for it, and again
         // once a command has started its browser.
@@ -235,9 +236,9 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
             crate::passkey::on_browse(&on, keys);
         }
         let done = match (crate::browse::card_fill(&args), crate::browse::vault_fill(&args)) {
-            (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(&args, named, &who2, keys)),
-            (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, keys)),
-            (None, None) => crate::browse::act(&args, named, &who2),
+            (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(&args, named, &who2, &session, keys)),
+            (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys)),
+            (None, None) => crate::browse::act(&args, named, &who2, &session),
         };
         if let (Ok(_), Ok(keys)) = (&done, n.key()) {
             crate::passkey::on_browse(&on, keys);
@@ -253,7 +254,7 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
             let quiet = std::time::Duration::from_millis(if sends { 2000 } else { 1000 });
             crate::browse::settle(&on, quiet, std::time::Duration::from_secs(6));
             if let Some(r) = learn::learn_now(&on, &who2, &eye2) {
-                crate::browse::note_learned(&on, &r.id);
+                crate::browse::note_learned(&on, &session, &r.id);
             }
         }
         done.map(|text| (on, text))
@@ -265,25 +266,25 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
     // learns from what the browser did either way.
     let on = match &out {
         Ok((on, _)) => Some(on.clone()),
-        Err(_) => crate::browse::last_site(),
+        Err(_) => crate::browse::last_site(&session),
     };
     if let (true, Some(on)) = (leaves && !learning, &on) {
-        crate::browse::set_goal(on, &goal);
+        crate::browse::set_goal(on, &session, &goal);
     }
     if let (true, false, Some(on)) = (learning, closes, on) {
-        let n = node.clone();
+        let (n, session) = (node.clone(), session.clone());
         tokio::task::spawn_blocking(move || {
             if leaves {
                 if let Some(r) = learn::learn_auto(&on, Some(started), &who, &eye) {
-                    crate::browse::note_learned(&on, &r.id);
+                    crate::browse::note_learned(&on, &session, &r.id);
                 }
-                crate::browse::set_goal(&on, &goal);
+                crate::browse::set_goal(&on, &session, &goal);
             }
             // What the command set off lands in the log once it settles. A command that acts on the page was learned
             // from before its reply; this catches what landed later still.
             std::thread::sleep(std::time::Duration::from_secs(2));
             if let Some(r) = learn::learn_auto(&on, None, &who, &eye) {
-                crate::browse::note_learned(&on, &r.id);
+                crate::browse::note_learned(&on, &session, &r.id);
             }
             n.events.emit("activity", ());
         });
@@ -294,7 +295,7 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
     // agent calls the route, no more clicking through that flow.
     let routes = store::load_routes();
     let brief = |r: &store::Route| json!({ "route_id": r.id, "what": r.what, "inputs": r.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), "write": r.write });
-    let learned: Vec<Value> = crate::browse::learned(&on).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
+    let learned: Vec<Value> = crate::browse::learned(&on, &session).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
     let site = unbrowse_learn::identity::site_of(&on);
     let for_goal = Some(opened_for.as_str())
         .filter(|g| leaves && !g.is_empty())
@@ -309,9 +310,17 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
         reply["note"] = json!("A route does this now: call it with unbrowse_call (route_id, inputs) instead of clicking through the flow again. Ask first when write is true.");
     }
     if closes {
-        crate::browse::forget_learned(&on);
+        crate::browse::forget_learned(&on, &session);
     }
     Ok(reply)
+}
+
+/// The browsing session an agent's command belongs to: its key, and the session it runs in (`session`: the MCP
+/// session its client opened, else one it names, e.g. one per SDK client). Each session has its own tab in a site's
+/// browser (`browse::tab_of`), so agents browsing the same site at once each read and drive their own page, even two
+/// sharing one key; a key's commands that name no session share one tab, as before sessions.
+fn browse_session(a: &Agent, named: &str) -> String {
+    format!("{}:{}", a.index, named.trim())
 }
 
 /// Asks the owner to approve paying with a card from the vault, and waits for their answer: the window shows them
@@ -357,11 +366,13 @@ async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, pay: crate::hands::Pa
 /// A card goes into a checkout page only once the owner approved paying with it there. One approval covers the
 /// checkout's fields (number, expiry, code, name) on that page's site for `browse::CARD_GRANT_SECS`; a later purchase
 /// asks again.
-async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, card: &vault::CardRef) -> Result<(), Fail> {
-    let (named, args2) = (site.trim().to_string(), args.to_vec());
+async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
+    let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
     let (browser, on) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
-        let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()))?;
-        let (on, _) = crate::browse::checkout_site(&browser)?;
+        let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        let (on, _) = crate::browse::checkout_site(&browser, &session2)?;
+        // The owner's window shows the checkout of the session asking.
+        crate::browse::to_front(&browser, &session2);
         Ok((browser, on))
     })
     .await
@@ -395,15 +406,17 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
 /// person can pass). The window shows them the site's page live, and they click and type on it themselves; the
 /// agent's call waits until they give it back, or until its time is up. The agent hears how it went and where the
 /// page is now, never what was typed. The session the owner earned stays in the site's profile.
-async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str) -> Result<Value, Fail> {
+async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str) -> Result<Value, Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
     let (why, wait) = crate::hands::parse_ask(args).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let named = site.trim().to_string();
+    let (named, session2) = (site.trim().to_string(), session.to_string());
     let on = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()))?;
+        let on = crate::browse::site(&["snapshot".to_string()], Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
         crate::browse::cdp_of(&on).ok_or_else(|| format!("{on}'s browser isn't open: open the page that needs the owner first ([\"open\", \"https://…\"]), then ask_owner"))?;
+        // The owner's window shows the page of the session asking, not whichever tab acted last.
+        crate::browse::to_front(&on, &session2);
         Ok(on)
     })
     .await
@@ -430,8 +443,8 @@ async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str) -> 
         events.emit("activity", ());
     })
     .await;
-    let s2 = on.clone();
-    let url = tokio::task::spawn_blocking(move || crate::browse::page_url(&s2)).await.ok().flatten().unwrap_or_default();
+    let (s2, tab) = (on.clone(), crate::browse::tab_of(session));
+    let url = tokio::task::spawn_blocking(move || crate::browse::page_url(&s2, Some(&tab))).await.ok().flatten().unwrap_or_default();
     let (output, note) = match answer {
         crate::hands::Answer::Done => (
             "The owner did it on the page and gave it back.",
@@ -492,6 +505,8 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             Ok(r) => failed = Some(json!({ "route_id": route.id, "error": r["error"] })),
             // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.
             Err((StatusCode::GONE, e)) if route.fetched.is_some() => failed = Some(json!({ "route_id": route.id, "error": e })),
+            // So does a kept copy whose call its rule refused: it was set aside, and nothing was sent.
+            Err((StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => failed = Some(json!({ "route_id": route.id, "error": e })),
             Err(e) => return Err(e),
         }
     }
@@ -518,7 +533,22 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         return Err((StatusCode::FORBIDDEN, why));
     }
-    let learned = learn_page(node, &a.name, &url, &goal).await;
+    // A url that answers with data itself is its own route, learned with no browser; a refusal is said as the site
+    // said it, and one the browser can't change ends here.
+    let (plain, refusal) = match learn_plain(&a.name, &url, &goal).await {
+        learn::Plain::Route(route) => (Some(Ok((route, "the page itself, a plain request"))), None),
+        learn::Plain::Refused(why) => return Err((StatusCode::BAD_GATEWAY, why)),
+        learn::Plain::Page(refusal) => (None, refusal),
+    };
+    let learned = match plain {
+        Some(learned) => learned,
+        None => learn_page(node, &a.name, &url, &goal).await,
+    };
+    // A walk that failed says what the site said to a plain request for the page, when it refused it.
+    let learned = learned.map_err(|why| match &refusal {
+        Some(said) => format!("{why}; {said}"),
+        None => why,
+    });
     // A read-only goal that could only learn a write (e.g. a background admin POST) is not answered by it: the write
     // is dropped and the page handed to the browser, not reported as a route (#25).
     let learned = match learned {
@@ -541,9 +571,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
         // here, in the node's browser, and every step it takes is learned from.
         Err(why) => {
-            let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone()).await?;
+            let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone(), &body.session).await?;
             let site = opened["site"].as_str().unwrap_or_default().to_string();
-            let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new()).await?;
+            let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new(), &body.session).await?;
             json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
                     "next": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." })
         }
@@ -619,7 +649,9 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
         .filter(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said)
         .filter(|v| {
             let entry = chain::entry_id(&v.proven.listing.route_id);
-            !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}"))) && node.share.off_until(entry, epoch).is_none()
+            !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}")))
+                && node.share.off_until(entry, epoch).is_none()
+                && node.share.refused(&v.proven.listing.content_id).is_none()
         })
         .collect();
     candidates.sort_by(|x, y| x.fee.total_cmp(&y.fee));
@@ -920,6 +952,12 @@ fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
     !has_query_value || !route.inputs.is_empty()
 }
 
+/// What a plain request for `url` says (`learn::learn_plain`): a route when the page answers with data itself.
+async fn learn_plain(who: &str, url: &str, goal: &str) -> learn::Plain {
+    let (who, url, goal) = (who.to_string(), url.to_string(), goal.to_string());
+    tokio::task::spawn_blocking(move || learn::learn_plain(&url, &goal, &who)).await.unwrap_or(learn::Plain::Page(None))
+}
+
 /// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.
 async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), String> {
     let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
@@ -1028,6 +1066,10 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("no node served this entry's body lately, so it is off the ranking until epoch {back}: use another route for the site, or learn one with unbrowse_do")));
     }
     let listed = share::listing_of(node, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    // A body this node already found goes where a route it didn't learn itself may not is never paid for again.
+    if let Some(why) = node.share.refused(&listed.proven.listing.content_id) {
+        return Err((StatusCode::FORBIDDEN, format!("this entry's body is set aside, so nothing was paid and nothing reached the site: {why}")));
+    }
     // The last word before paying: the fee as the chain has it now, the one the voucher would be signed for, is never
     // paid past the owner's per-fetch maximum (R3.3).
     if let Some(why) = over_max(listed.fee, store::load_settings().max_fetch()) {
@@ -1049,7 +1091,25 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
 
     let got = match share::fetch(node, a.index, &listed).await {
         Ok(g) => g,
-        Err(share::NoBody { why, dark }) => {
+        // The listed body was served and goes where a route this node didn't learn itself may not: the call is never
+        // made, so it makes no line, and the body is set aside (R2.28). The place under the cap is given back.
+        Err(share::NoBody { why, refused: true, .. }) => {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: a.name.clone(),
+                site: listed.proven.listing.site.clone(),
+                what: format!("Set aside the body of entry {:.10}…", entry_hex.trim_start_matches("0x")),
+                kind: "network".into(),
+                result: "refused".into(),
+                ms: None,
+                unb: Some(0.0),
+                tx: None,
+                note: Some(why.clone()),
+            });
+            let _ = node.events.emit("activity", ());
+            return Err((StatusCode::FORBIDDEN, format!("this route's body is another contributor's and goes where the node never runs one, so nothing was paid and nothing reached the site: {why}")));
+        }
+        Err(share::NoBody { why, dark, .. }) => {
             // Only providers that were asked and served nothing set the entry aside; the caller's own failure doesn't.
             if dark {
                 share::tried(node, entry, epoch, false);
@@ -1128,11 +1188,13 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
 
 /// Runs a route on this node, under the owner's session and the checks every call gets: the owner's exclusions, the
 /// egress rule, the vault's binding of each login to its own site, and, for a route made from another contributor's
-/// body, `share::bound`. A listed entry of this node's own is a paid detail fetch (FR-6): its fee goes on the agent's
-/// running voucher, within the key's cap, and only if the call passes. `paying` is the use of another contributor's
-/// entry whose body was just fetched for this call: its line, passed or failed, names the node that served it, and a
-/// passed one goes to the contributor. A fetched route run again from the cache pays nothing; one that fails is let
-/// go, so the next call fetches the entry afresh.
+/// body, `share::bound` and the rule someone else's route runs under (`share::egress`: HTTPS and the public internet
+/// only, on every request). A route this node learned itself is free to the node's own agents, listed or not: no
+/// voucher, no line, nothing held under the cap (R3.12, R3.34). Only a body fetched from another node is paid, once,
+/// on the fetch: `paying` is that use, whose body was just fetched for this call. Its line, passed or failed, names the
+/// node that served it, and a passed one goes to the contributor. A fetched route run again from the cache pays
+/// nothing; one that fails is let go, so the next call fetches the entry afresh. A call the rule refused was never
+/// made: it makes no line, and its body is set aside.
 async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>) -> Result<Value, Fail> {
     let id = route.id.clone();
     let (inputs, ignored) = bind_inputs(&route, inputs);
@@ -1147,24 +1209,6 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
             "a kept route that writes runs only on a fresh answer that its entry is live",
             &serde_json::json!({ "route": route.id, "write": route.write })
         );
-    }
-    // Route ids are content addressed, so anyone can list one: the entry bills only when the owner listed it.
-    let me = chain::owner_address(node.keys.as_ref()).ok();
-    let entry = match &route.fetched {
-        Some(_) => None,
-        None => chain::entry_by_hash(&node.chain, chain::entry_id(&id)).await.ok().flatten().filter(|(contributor, e)| e.live && Some(*contributor) == me).map(|(_, e)| e),
-    };
-    // The fee's place under the cap and the deposit is taken before the site is called, for the epoch the line is
-    // filed under: a call that can't be covered, or whose epoch the chain can't say, never reaches the site.
-    let mut held = None;
-    if let (Some(e), Some(me)) = (&entry, me) {
-        let epoch = chain::current_epoch(&node.chain).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("the chain didn't say the epoch, so the call wasn't made: {e}")))?;
-        let (spent, cap) = match chain::agent_spend(&node.chain, node.keys.as_ref(), a.index, epoch).await {
-            Ok((s, c)) if c > 0.0 => (s, c),
-            _ => return Err((StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into())),
-        };
-        let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-        held = Some(chain::reserve(a.index, epoch, e.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?);
     }
     let mut paying = paying;
     // A host the check refuses is never sent anything, so the try makes no line (R2.28).
@@ -1194,11 +1238,17 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
             return Err(e);
         }
     };
-    let mut paid = None;
-    if let Some(held) = held {
-        let line = held.line(&id, None, None, r.ok).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
-        paid = Some(line.amount);
+    // A request the rule refused was never sent, so the call was never made: no line, passed or failed, and the body
+    // is set aside so the entry is skipped (R2.28). The place the fetch took under the cap is given back.
+    if let (Some(why), Some(f)) = (&r.refused, &route.fetched) {
+        node.share.set_aside(&f.content_id, why);
+        if paying.is_none() {
+            share::drop_cached(node, &route).await;
+        }
+        node.events.tell("call", &started.end(&r, None));
+        return Err((StatusCode::FORBIDDEN, format!("this route is another contributor's, and the call wasn't made: {why}. It is set aside: use another route for the site, or learn one with unbrowse_do")));
     }
+    let mut paid = None;
     let mut note = None;
     if let Some(u) = paying.as_mut() {
         // The caller judged the call itself, from what it received: the line passes only on that. Only then is the
@@ -1236,7 +1286,7 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
     }
     node.events.tell("call", &started.end(&r, paid));
     let _ = node.events.emit("activity", ());
-    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry });
+    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated });
     if !ignored.is_empty() {
         out["ignored_inputs"] = json!(ignored);
         out["inputs"] = json!(route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>());
@@ -1379,7 +1429,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
             "properties": {
                 "goal": { "type": "string", "description": "What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time." },
                 "url": { "type": "string", "description": "A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs." },
-                "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent." }
+                "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent." },
+                "session": { "type": "string", "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session." }
             },
             "required": ["goal"]
         }),
@@ -1388,7 +1439,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         cli: "do",
         run: |node, a, args| {
             Box::pin(async move {
-                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")) };
+                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session") };
                 do_goal(node, a, body).await
             })
         },
@@ -1398,13 +1449,14 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/browse",
         renamed: &[],
-        description: "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; unbrowse_logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js>, screenshot, ask_owner <what you need>, close.",
+        description: "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; unbrowse_logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
         schema: || json!({
             "type": "object",
             "properties": {
                 "do": { "type": "array", "items": { "type": "string" }, "description": "The command and its arguments, e.g. [\"open\", \"https://example.com\"], [\"snapshot\", \"-i\"], [\"fill\", \"@e4\", \"hello\"]" },
                 "site": { "type": "string", "description": "Which site's browser, when you have several open; defaults to the last one used." },
-                "goal": { "type": "string", "description": "What you're doing here, e.g. 'post a listing': the node names what it learns from this browsing after it." }
+                "goal": { "type": "string", "description": "What you're doing here, e.g. 'post a listing': the node names what it learns from this browsing after it." },
+                "session": { "type": "string", "description": "Which of your browsing sessions this is: each session has its own tab in a site's browser, so agents browsing the same site at once each read and drive their own page. Over MCP your client's session is used already; name one to keep several pages apart, or (over HTTP) to keep your page apart from other agents on your key. The SDKs send one per client." }
             },
             "required": ["do"]
         }),
@@ -1418,7 +1470,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                     .and_then(|d| d.as_array())
                     .map(|d| d.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
                     .unwrap_or_default();
-                do_browse(node, a, steps, text_arg(&args, "site"), text_arg(&args, "goal")).await
+                do_browse(node, a, steps, text_arg(&args, "site"), text_arg(&args, "goal"), &text_arg(&args, "session")).await
             })
         },
     },
@@ -1561,6 +1613,9 @@ pub(crate) struct DoBody {
     url: String,
     #[serde(default)]
     inputs: HashMap<String, String>,
+    /// The browsing session a page this opens belongs to (`browse_session`).
+    #[serde(default)]
+    session: String,
     // An older agent's `pays_usd` and `pays` are read past: the node pays a route's fee itself, up to the owner's
     // per-fetch maximum, whatever the agent says.
 }
@@ -1597,7 +1652,38 @@ fn strings(v: Option<&Value>) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
-async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<Value>) -> (StatusCode, Json<Value>) {
+/// The MCP session a client opened (`Mcp-Session-Id`, issued at `initialize`), joined to a session the agent named:
+/// the browsing session its tools run in (`browse_session`).
+fn in_mcp_session(headers: &HeaderMap, mut args: Value) -> Value {
+    let Some(mcp) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) else { return args };
+    let named = text_arg(&args, "session");
+    let session = if named.trim().is_empty() { format!("mcp:{mcp}") } else { format!("mcp:{mcp}/{}", named.trim()) };
+    if let Some(o) = args.as_object_mut() {
+        o.insert("session".into(), json!(session));
+    }
+    args
+}
+
+/// A fresh MCP session id: what each client that connects is told at `initialize` and sends on every request after.
+fn new_mcp_session() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<Value>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // Every client gets its own session at `initialize`, and its browsing runs in a tab of its own (`in_mcp_session`).
+    let fresh = msg.get("method").and_then(|m| m.as_str()) == Some("initialize") && msg.get("id").is_some();
+    let answer = mcp_answer(node, &headers, msg).await;
+    if fresh {
+        let sid = new_mcp_session();
+        return ([(axum::http::HeaderName::from_static("mcp-session-id"), sid)], answer).into_response();
+    }
+    answer.into_response()
+}
+
+async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (StatusCode, Json<Value>) {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or_default();
     // Notifications get no answer.
@@ -1616,12 +1702,12 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
         "ping" => ok(json!({})),
         "tools/list" => ok(json!({ "tools": tools() })),
         "tools/call" => {
-            let a = match agent(&node, &headers) {
+            let a = match agent(&node, headers) {
                 Ok(a) => a,
                 Err((_, m)) => return err(-32001, m),
             };
             let name = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or_default();
-            let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+            let args = in_mcp_session(headers, msg.pointer("/params/arguments").cloned().unwrap_or(json!({})));
             let Some(p) = PRIMITIVES.iter().find(|p| p.tool == name) else { return err(-32602, format!("no tool {name}")) };
             if let Some(k) = missing_arg(p, &args) {
                 return err(-32602, format!("{name} needs {k}"));
@@ -2406,6 +2492,8 @@ mod tests {
         }))
         .unwrap();
         cached.fetched = Some(store::Fetched { entry_id: entry.clone(), route_id: "route-items".into(), agent_id: "7".into(), content_id: format!("sha256:{}", "cd".repeat(32)), listed_as: "search items".into(), fetched_at: 1 });
+        // The site is plain HTTP on this machine, where no route of someone else's goes: the test runs it as its own.
+        crate::share::run_as_own_in_tests(&format!("sha256:{}", "cd".repeat(32)));
         store::save_route(&cached).unwrap();
         store::save_settings(&store::Settings { max_fetch_usdc: 0.0, ..store::Settings::default() }).unwrap();
 
@@ -2444,6 +2532,66 @@ mod tests {
         assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
     }
 
+    /// A kept copy of another contributor's route whose steps go over plain HTTP, or to an address inside the owner's
+    /// network, is refused before anything is sent, even with Reach private networks on: the site on this machine
+    /// hears nothing, no line is written, the copy is let go and its body set aside, and the agent hears which rule.
+    #[test]
+    fn someone_elses_route_never_reaches_this_network() {
+        let home = store::scratch_home("foreign-inside");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        site.set_nonblocking(true).unwrap();
+        let port = site.local_addr().unwrap().port();
+        store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (agent, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        for (n, (url, rule)) in [
+            (format!("http://127.0.0.1:{port}/api/items?q={{q}}"), "HTTPS only"),
+            (format!("https://127.0.0.1:{port}/api/items?q={{q}}"), "public"),
+            ("https://169.254.169.254/latest/meta-data?q={q}".to_string(), "public"),
+            (format!("https://[::ffff:127.0.0.1]:{port}/api/items?q={{q}}"), "public"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = format!("0x{}", format!("{:02x}", n + 1).repeat(32));
+            let content_id = format!("sha256:{}", format!("{:02x}", n + 0x10).repeat(32));
+            let mut kept: store::Route = serde_json::from_value(json!({
+                "id": format!("fetched-{n}"), "site": "shop.example.com", "what": "Search items", "method": "GET", "path": "/api/items",
+                "root": "https://shop.example.com/?q=lamps", "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
+                "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+                "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url,
+                    "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
+                    "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
+            }))
+            .unwrap();
+            kept.fetched = Some(store::Fetched { entry_id: entry.clone(), route_id: format!("route-{n}"), agent_id: "7".into(), content_id: content_id.clone(), listed_as: "search items".into(), fetched_at: 1 });
+            store::save_route(&kept).unwrap();
+            let (at, agent) = (node.clone(), agent.clone());
+            let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
+            let (status, why) = rt.block_on(async move { do_call(&at, &agent, entry, inputs).await }).expect_err("refused");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+            assert!(why.contains(rule) && why.contains("wasn't made"), "{url}: {why}");
+            assert!(store::load_route(&format!("fetched-{n}")).is_none(), "the copy is let go");
+            assert!(node.share.refused(&content_id).is_some(), "and its body set aside");
+        }
+        assert!(site.accept().is_err(), "nothing reached this machine");
+        assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
+    }
+
     /// An agent on MCP finds the vault's references the way one on HTTP does: one view, references only.
     #[test]
     fn an_mcp_agent_lists_the_vaults_references_as_http_does() {
@@ -2471,7 +2619,7 @@ mod tests {
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         let call = |headers: HeaderMap, msg: Value| {
             let node = node.clone();
-            rt.block_on(async move { mcp(State(node), headers, Json(msg)).await.1 .0 })
+            rt.block_on(async move { mcp_answer(node, &headers, msg).await.1 .0 })
         };
         let listed = call(headers.clone(), json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         assert!(listed["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "unbrowse_logins"), "{listed}");
@@ -2514,7 +2662,7 @@ mod tests {
         let over_mcp = |tool: &str, args: Value| {
             let (node, headers) = (node.clone(), headers.clone());
             let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
-            rt.block_on(async move { mcp(State(node), headers, Json(msg)).await.1 .0 })
+            rt.block_on(async move { mcp_answer(node, &headers, msg).await.1 .0 })
         };
         let over_http = |p: &'static Primitive, path: &[(&str, &str)], query: &[(&str, &str)], body: Value| {
             let (node, headers) = (node.clone(), headers.clone());
@@ -2563,6 +2711,46 @@ mod tests {
         // No key, no answer, on either.
         let (status, _) = rt.block_on(answer_http(&PRIMITIVES[0], node.clone(), HeaderMap::new(), HashMap::new(), HashMap::new(), b""));
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Each MCP client gets its own session at initialize, and its tools run in it: two clients on one key browse in
+    /// two sessions (two tabs of a site's browser), and a session the agent names is kept apart within its client's.
+    #[test]
+    fn each_mcp_client_browses_in_its_own_session() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(unbrowse_core::MemoryStore::default()),
+            identity: std::sync::RwLock::new(None),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let opened = |node: Arc<Node>| rt.block_on(mcp(State(node), HeaderMap::new(), Json(init.clone()))).headers().get("mcp-session-id").map(|v| v.to_str().unwrap().to_string());
+        let (one, two) = (opened(node.clone()).expect("initialize names a session"), opened(node.clone()).unwrap());
+        assert_ne!(one, two, "each client its own");
+        // A request after initialize gets no new session.
+        let later = rt.block_on(mcp(State(node), HeaderMap::new(), Json(json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))));
+        assert!(later.headers().get("mcp-session-id").is_none());
+
+        let with = |sid: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("mcp-session-id", sid.parse().unwrap());
+            h
+        };
+        let a = Agent { index: 3, name: "a".into(), address: String::new(), cap_unb: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None };
+        let session = |h: &HeaderMap, args: Value| browse_session(&a, &text_arg(&in_mcp_session(h, args), "session"));
+        let (s1, s2) = (session(&with(&one), json!({ "do": ["snapshot"] })), session(&with(&two), json!({ "do": ["snapshot"] })));
+        assert_ne!(s1, s2, "two clients on one key are two sessions");
+        assert_ne!(crate::browse::tab_of(&s1), crate::browse::tab_of(&s2), "and two tabs");
+        assert_ne!(session(&with(&one), json!({ "session": "b" })), s1, "a session named inside a client's is its own");
+        assert_eq!(session(&HeaderMap::new(), json!({ "session": "b" })), "3:b", "over HTTP, the session named");
+        let other = Agent { index: 4, ..a.clone() };
+        assert_ne!(browse_session(&other, "b"), browse_session(&a, "b"), "one name on two keys is two sessions");
     }
 
     /// `agent-api.json` is the primitives as the other surfaces' tests read them: it says what PRIMITIVES says.

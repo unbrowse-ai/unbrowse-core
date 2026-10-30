@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
@@ -9,6 +10,7 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Bond} from "./Bond.sol";
 import {IUnbPool} from "./IUnbPool.sol";
+import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 
 /// @dev A token that can burn its holder's own balance. UNB is burned this way when it can be; one without `burn` is
 ///      sent to the burn address instead.
@@ -22,27 +24,34 @@ interface IBurnable {
 ///         the agent's voucher signature, and is paid from the payer's deposit at once.
 /// @dev Stake gates capacity, never earnings (§24.1, §6): the bond is an anti-sybil entry fee, network-priced by the
 ///      join rate (§6.2), that earns nothing and buys no capacity. It fills from zero via withholding (§6.3), its
-///      target follows a wallet's fee share φ̄ (R6.22), and it unbonds over a delay. The epoch is only a clock.
+///      target follows a wallet's fee share φ̄ (R6.22), and it unbonds over a delay. A wallet may leave at any time
+///      (R6.14): its entries leave the live set and its whole bond unbonds. The epoch is only a clock.
 ///
-///      The two currencies meet only in the pool (R9.27), named here and replaceable by the platform: the withheld
-///      part of a claim buys UNB there for the bond (R6.8), and the burn share buys UNB there to burn (R4.6). A claim
-///      never waits on the pool: when a swap can't be made, the claim is paid in full, or the burn share goes to the
-///      burn address as USDC, and an event says why.
+///      Nothing here has an owner or an admin (R10.3, R1.10): every address is fixed at construction and no function
+///      is callable only by one party. The two currencies meet only in the pool named at construction (R9.27): the
+///      withheld part of a claim buys UNB there for the bond (R6.8), and the burn share buys UNB there to burn (R4.6).
+///      A claim never waits on the pool: when a swap can't be made, the claim is paid in full, or the burn share goes
+///      to the burn address as USDC, and an event says why.
 ///
-///      A payer's fee credit (`grantCredit`) is USDC someone else put in for it, spent only on fees: a claim draws on
-///      it before the deposit, and nothing withdraws it. It is how the platform starts a new owner off without handing
-///      them USDC they could spend on anything else.
+///      A site claims its domain's escrow by proving, with DNSSEC, a TXT record at `_unbrowse.<domain>` that names its
+///      wallet (R4.14). The proof is checked by a verifier this contract makes in its own constructor, ENS's DNSSEC
+///      oracle with its algorithms fixed and no owner (`FixedDNSSEC`), and the record is read here.
 ///
-///      Next, not built here: relayed writes paid in UNB (§24.3), the starter pledge (§25.1), the ERC-8004 identity
-///      and Reputation registries
-///      (§25.4), and DNSSEC domain proofs (the admin binds domains by hand on devnet).
-///      Two §6 pieces wait on that infrastructure, by design, not oversight:
+///      A payer's trial credit (`grantCredit`, R9.21 to R9.23) is at most $0.10 of USDC someone else put in for it,
+///      only once it holds the $5.00 eligibility deposit. A line marked as paid from credit draws on that credit alone
+///      and pays nobody (R3.35): its USDC goes back to whoever granted it. Credit never leaves any other way.
+///
+///      Next, not built here: relayed writes paid in UNB (§24.3), the ERC-8004 identity and Reputation registries
+///      (§25.4), and proof of personhood (R1.34, OPEN). Two §6 pieces wait on that infrastructure, by design, not
+///      oversight:
 ///        - Moved identity (R6.21): leaving a wallet when its ERC-8004 ownerOf changes. Needs the identity registry
-///          above; until it exists there is no owner to check.
+///          above; until it exists there is no owner to check. `leave` is the same exit, asked for by the wallet.
 ///        - Fraud forfeit (R6.15–16): the forfeit arithmetic is in Bond.forfeit and proved, but the trigger — what
 ///          counts as provable fraud — is itself OPEN (owner) in the spec, and no on-chain oracle decides it. The
 ///          only way to force it now would be a privileged seize, which this contract forbids on purpose (no owner
-///          can touch a balance). It lands with the fraud-proof mechanism, never as an admin power.
+///          can touch a balance). It lands with the fraud-proof mechanism, never as an admin power. Once it does, a
+///          late proof against a wallet that left still reaches its whole bond, which waits in `unbonding` for
+///          `unbondEpochs`, longer than any claim vests, and every claim of its still vesting.
 contract LeanSettlement is EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -60,12 +69,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice One receipt line. `holders` are the nodes that served the use (R3.14 `server`, §27.8 servedBy).
+    ///         `credit` marks a line paid from the payer's trial credit (R3.14 `credit`): it draws on the credit alone and
+    ///         pays nobody (R3.35), so a server knows when it serves whether it will be paid, and MAY decline (R9.22).
     struct Line {
         uint256 index;
         bytes32 entryId;
         uint256 amount;
         bool passed;
         address[] holders;
+        bool credit;
     }
 
     struct Account {
@@ -98,20 +110,42 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice A wallet's one entry bond (§33.2, R6.1). `filled` is the UNB it has posted and withheld; `base` is its
     ///         base price (R6.10), the join price at `joinedEpoch`. `unbonding`/`unbondAt` is stake on its way out.
+    ///         `left` says the wallet left (R6.14) and hasn't listed since; `tenure` counts its leavings, and an entry
+    ///         listed in an earlier tenure is no longer live.
     struct BondState {
         uint256 filled;
         uint256 base;
         uint64 joinedEpoch;
         uint64 baseEpoch; // the first epoch whose close is not yet folded into `base` (R6.10)
         bool joined;
+        bool left;
+        uint32 tenure;
         uint256 unbonding;
         uint64 unbondAt;
     }
 
+    /// @notice A listed entry. It is live while `live` holds and its contributor hasn't left since it was listed
+    ///         (`tenure` is the contributor's tenure then), so leaving takes every entry out at once, however many.
     struct Entry {
         address contributor;
-        bytes32 domainHash;
         bool live;
+        uint32 tenure;
+        bytes32 domainHash;
+    }
+
+    /// @notice Part of a payer's trial credit and who put it in. A line paid from credit spends the oldest part first
+    ///         and returns its USDC to that part's granter.
+    struct Grant {
+        address from;
+        uint256 left;
+    }
+
+    /// @notice A domain's proven wallet (R4.14): the wallet its `_unbrowse` TXT record named, the epoch that proof
+    ///         was first accepted for that wallet, and the signature's inception, so only a newer proof replaces it.
+    struct Site {
+        address wallet;
+        uint64 since;
+        uint32 inception;
     }
 
     /// @dev What one `claim` or `claimBatch` call owes, gathered over its lines and settled once at the end: each
@@ -183,6 +217,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         long since decayed to the floor, so it snaps there (§6 informative: quiet sits at the floor).
     uint64 private constant MAX_CATCHUP = 120;
 
+    // Domain proofs (R4.14). A site names its wallet in a TXT record at `_unbrowse.<domain>`, one of whose strings is
+    // `wallet=0x` and the wallet's 40 hex digits.
+    bytes4 private constant VERIFY_RRSET = bytes4(keccak256("verifyRRSet((bytes,bytes)[])"));
+    bytes private constant RECORD_LABEL = "\x09_unbrowse";
+    bytes9 private constant WALLET_KEY = "wallet=0x";
+    uint256 private constant TXT_IN = 0x00100001; // a record's type, TXT (16), and class, IN (1)
+
     // ─────────────────────────────────────────────────────────────── state
 
     /// @notice The fee currency: USDC (spec §41). Deposits, claims and the split settle in it.
@@ -196,19 +237,33 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256 public immutable bondOpen;
     /// @notice Stake leaving a bond waits this many epochs; it must exceed VEST_EPOCHS so a late fraud still finds it.
     uint64 public immutable unbondEpochs;
-    /// @notice Binds domains to owners. Devnet only: the network design proves domains with
-    ///         DNSSEC (§27.8), and this role goes away with that.
-    address public immutable admin;
-    /// @notice The platform share's recipient (spec §47.2), and the one address that may name the pool.
+    /// @notice The platform share's recipient (spec §47.2). It has no other role: no function is its alone (R1.10).
     address public immutable platform;
-    /// @notice The UNB/USDC pool every swap goes through (R9.27). Held in storage so the platform can replace the
-    ///         stand-in with the real pool (`setPool`); zero means none, and then nothing is swapped. Its pair must be
-    ///         this contract's own USDC and UNB, which never change: a bond held in one UNB is never owed in another.
-    IUnbPool public pool;
+    /// @notice The UNB/USDC pool every swap goes through (R9.27), fixed at construction like every other address here
+    ///         (R10.3); zero means none, and then nothing is swapped. Its pair is this contract's own USDC and UNB.
+    IUnbPool public immutable pool;
+    /// @notice The DNSSEC verifier domain proofs are checked by (R4.14): ENS's DNSSEC oracle, made by this contract's
+    ///         constructor, so its code is part of this contract's, with its algorithms and digests fixed and no owner
+    ///         left to change them. Its trust anchors, the root's DS records, are its `anchors()`.
+    address public immutable dnssec;
+    /// @notice How many epochs after a domain's wallet is proven its escrow is released to it and its later shares are
+    ///         paid to it directly (R4.14, `escrow.wait`, OPEN in the spec; the node deploys with 14).
+    uint64 public immutable escrowWait;
+    /// @notice The most trial credit one payer may be granted over its life (R9.21, `onboarding.credit`): $0.10, in
+    ///         this deployment's USDC.
+    uint256 public immutable creditCap;
+    /// @notice The deposit a payer must hold, net of pending withdrawals, before it may be granted credit (R9.23,
+    ///         `onboarding.eligibility_deposit`): $5.00. It stays the payer's own, as its call deposit.
+    uint256 public immutable eligibilityDeposit;
 
     mapping(address => Account) private _accounts;
-    /// @dev payer => fee credit: USDC granted to it that only fees can spend (`grantCredit`).
+    /// @dev payer => trial credit unspent: USDC granted to it that only credit lines can spend (`grantCredit`).
     mapping(address => uint256) private _credit;
+    /// @dev payer => all the credit it was ever granted, which the cap bounds.
+    mapping(address => uint256) private _granted;
+    /// @dev payer => its credit by granter, oldest first; `_grantHead` is the first part not yet spent.
+    mapping(address => Grant[]) private _grants;
+    mapping(address => uint256) private _grantHead;
     mapping(address => mapping(address => AgentKey)) private _agents;
     /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
     mapping(address => mapping(address => mapping(uint64 => Terms))) private _kept;
@@ -263,7 +318,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     mapping(address => mapping(bytes32 => bool)) public holding;
 
     mapping(bytes32 => uint256) public escrow;
-    mapping(bytes32 => address) public domainOwner;
+    /// @dev domain hash => the wallet its DNSSEC proof named (R4.14).
+    mapping(bytes32 => Site) private _sites;
 
     /// @dev listing root => the block it was first posted in (zero: never posted).
     mapping(bytes32 => uint64) private _rootBlock;
@@ -273,10 +329,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Deposited(address indexed payer, uint256 amount);
     event WithdrawRequested(address indexed payer, uint256 amount, uint64 availableAt);
     event Withdrawn(address indexed payer, uint256 amount);
-    /// @notice `from` put `amount` of USDC into `payer`'s fee credit.
+    /// @notice `from` put `amount` of USDC into `payer`'s trial credit.
     event CreditGranted(address indexed payer, address indexed from, uint256 amount);
-    /// @notice A claim paid `amount` of a fee from `payer`'s fee credit (the rest of it, if any, from the deposit).
+    /// @notice A line paid from credit spent `amount` of `payer`'s credit.
     event CreditSpent(address indexed payer, uint256 amount);
+    /// @notice `amount` of `payer`'s spent credit went back to `granter`, who put it in.
+    event CreditReturned(address indexed payer, address indexed granter, uint256 amount);
     event AgentAuthorized(address indexed payer, address indexed agent, uint256 capPerEpoch, uint64 expiry);
     event AgentRevoked(address indexed payer, address indexed agent);
     event Joined(address indexed identity, uint64 epoch, uint256 joinPrice);
@@ -290,8 +348,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event BoughtAndBurned(uint256 usdcIn, uint256 unbBurned);
     /// @notice The burn share couldn't be swapped, so its USDC went to the burn address instead.
     event BurnedAsUsdc(uint256 usdc, NoSwap why);
-    event PoolSet(address indexed previous, address indexed pool);
     event UnbondRequested(address indexed identity, uint256 amount, uint64 availableAt);
+    /// @notice The wallet left (R6.14): its entries left the live set and `released` UNB of bond began unbonding, all of
+    ///         it waiting until `availableAt`.
+    event Left(address indexed identity, uint256 released, uint64 availableAt);
     event Unbonded(address indexed identity, uint256 amount);
     event BondPriceClosed(uint64 indexed epoch, uint256 price);
     event EntryListed(
@@ -305,7 +365,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Claimed(
         address indexed payer, address indexed agent, bytes32 indexed entryId, uint256 amount, uint256 index
     );
-    event DomainBound(bytes32 indexed domainHash, string domain, address indexed owner);
+    /// @notice A DNSSEC proof named `wallet` for `domain` (R4.14); its escrow is released to it from `releaseAt`.
+    event DomainProven(bytes32 indexed domainHash, string domain, address indexed wallet, uint64 releaseAt);
+    /// @notice `amount` of a domain's escrow was released to its proven wallet.
     event EscrowClaimed(bytes32 indexed domainHash, address indexed owner, uint256 amount);
     event RootPosted(bytes32 indexed root, address indexed poster, uint64 blockNumber);
     event Vesting(address indexed who, uint64 epoch, uint256 amount);
@@ -328,9 +390,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error NotContributor();
     error AlreadyHolding();
     error NotHolding();
-    error NotAdmin();
     error ZeroAddress();
-    error DomainUnbound();
+    error DomainUnproven();
+    error NotJoined();
+    error NotEligible();
+    error OverCreditCap();
+    error GrantTooSmall();
+    error InsufficientCredit();
+    error NotTheDomainsRecord();
+    error NoWalletInRecord();
+    error TwoWalletsInRecord();
+    error StaleProof();
     error BadSignature();
     error AgentRevokedKey();
     error AgentExpired();
@@ -344,10 +414,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error LengthMismatch();
     error BadDomain();
     error ZeroRoot();
-    error NotPlatform();
     error WrongPool();
     error Refused(NoSwap why);
 
+    /// @param pool_ The UNB/USDC pool every swap goes through, for good; zero for none (then nothing is swapped).
+    /// @param anchors_ The DNSSEC trust anchors domain proofs start from: the root's DS records in wire form, the IANA
+    ///        root's on every network the node deploys to (`chain::ROOT_ANCHORS`).
+    /// @param escrowWait_ The epochs between a domain's proof and the release of its escrow (`escrow.wait`).
     constructor(
         IERC20 usdc_,
         IERC20 unb_,
@@ -356,7 +429,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 bondOpen_,
         uint64 unbondEpochs_,
         address platform_,
-        IUnbPool pool_
+        IUnbPool pool_,
+        bytes memory anchors_,
+        uint64 escrowWait_
     ) EIP712("Unbrowse Settlement", "1") {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
@@ -369,26 +444,20 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bondFloor = bondFloor_;
         bondOpen = bondOpen_;
         unbondEpochs = unbondEpochs_;
-        admin = msg.sender;
         platform = platform_;
         bondPrice = bondOpen_;
         _pricedEpoch = epoch();
         _checkPool(pool_);
         pool = pool_;
-        emit PoolSet(address(0), address(pool_));
+        dnssec = address(new FixedDNSSEC(anchors_));
+        escrowWait = escrowWait_;
+        // $0.10 and $5.00 in the USDC's own units (Annex A `onboarding.credit`, `onboarding.eligibility_deposit`).
+        uint256 dollar = 10 ** IERC20Metadata(address(usdc_)).decimals();
+        creditCap = dollar / 10;
+        eligibilityDeposit = 5 * dollar;
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
-
-    /// @notice Names the pool every swap goes through, replacing the last; zero stops swapping. Only the platform may,
-    ///         and only a pool of this contract's own USDC and UNB. The pool never holds a balance of this contract's:
-    ///         each swap approves exactly what it sells and checks what came back, so a new pool reaches no bond.
-    function setPool(IUnbPool pool_) external {
-        if (msg.sender != platform) revert NotPlatform();
-        _checkPool(pool_);
-        emit PoolSet(address(pool), address(pool_));
-        pool = pool_;
-    }
 
     function _checkPool(IUnbPool p) private view {
         if (address(p) == address(0)) return;
@@ -494,29 +563,77 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return (a.balance, a.pending, a.availableAt);
     }
 
-    /// @notice The deposit net of pending withdrawals. A fee can also be paid from the payer's fee credit, so what a
-    ///         route server can count on before serving is this plus `creditOf(payer)`.
+    /// @notice The deposit net of pending withdrawals: what a line that isn't paid from credit can be drawn on. A credit
+    ///         line draws on `creditOf(payer)` alone.
     function spendable(address payer) external view returns (uint256) {
         Account storage a = _accounts[payer];
         return a.balance - a.pending;
     }
 
-    // ─────────────────────────────────────────────────────────────── fee credit
+    // ─────────────────────────────────────────────────────────────── trial credit (R9.21 to R9.23, R3.35)
 
-    /// @notice Puts `amount` of the caller's USDC into `payer`'s fee credit. Anyone may: the platform starts new
-    ///         owners off this way. Credit pays fees only, before the deposit, and can never be withdrawn, by the payer
-    ///         or by whoever granted it, so it is never USDC the payer could spend on anything else.
+    /// @notice Puts `amount` of the caller's USDC into `payer`'s trial credit. Anyone may, for a payer that holds the
+    ///         eligibility deposit net of pending withdrawals (R9.23), up to the cap less all the credit it was ever
+    ///         granted (R9.21). A grant is at least a tenth of the cap, or whatever room is left, so a payer's credit has
+    ///         few granters and spending it stays cheap. Credit pays only credit lines, which pay nobody; their USDC goes
+    ///         back to the granter, oldest grant first. Nothing else withdraws it and it can't be moved to another payer.
     function grantCredit(address payer, uint256 amount) external nonReentrant {
         if (payer == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
+        Account storage a = _accounts[payer];
+        if (a.balance - a.pending < eligibilityDeposit) revert NotEligible();
+        uint256 room = _creditCapOf(payer) - _granted[payer];
+        if (amount > room) revert OverCreditCap();
+        if (amount < creditCap / 10 && amount != room) revert GrantTooSmall();
+        _granted[payer] += amount;
         _credit[payer] += amount;
+        Grant[] storage g = _grants[payer];
+        uint256 n = g.length;
+        if (n > _grantHead[payer] && g[n - 1].from == msg.sender) g[n - 1].left += amount;
+        else g.push(Grant(msg.sender, amount));
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit CreditGranted(payer, msg.sender, amount);
     }
 
-    /// @notice The payer's fee credit still unspent.
+    /// @dev The most credit `payer` may be granted over its life. Five times the cap with a proof of personhood (R9.21,
+    ///      R1.33), once the spec settles which proofs count (R1.34, OPEN); until then, the cap for everyone.
+    function _creditCapOf(address) private view returns (uint256) {
+        return creditCap;
+    }
+
+    /// @notice The payer's trial credit still unspent.
     function creditOf(address payer) external view returns (uint256) {
         return _credit[payer];
+    }
+
+    /// @notice How much more credit `payer` may be granted: zero until it holds the eligibility deposit, then the cap
+    ///         less all it was ever granted.
+    function creditRoomOf(address payer) external view returns (uint256) {
+        Account storage a = _accounts[payer];
+        if (a.balance - a.pending < eligibilityDeposit) return 0;
+        return _creditCapOf(payer) - _granted[payer];
+    }
+
+    /// @dev Spends `amount` of `payer`'s credit for a credit line, oldest grant first, and sends each part back to its
+    ///      granter. A granter the USDC can't reach makes its credit lines unclaimable, which costs nobody anything: they
+    ///      pay nobody.
+    function _spendCredit(address payer, uint256 amount) private {
+        uint256 c = _credit[payer];
+        if (amount > c) revert InsufficientCredit();
+        _credit[payer] = c - amount;
+        emit CreditSpent(payer, amount);
+        Grant[] storage g = _grants[payer];
+        uint256 i = _grantHead[payer];
+        while (amount != 0) {
+            Grant storage x = g[i];
+            uint256 take = x.left < amount ? x.left : amount;
+            x.left -= take;
+            amount -= take;
+            if (x.left == 0) ++i;
+            usdc.safeTransfer(x.from, take);
+            emit CreditReturned(payer, x.from, take);
+        }
+        _grantHead[payer] = i;
     }
 
     // ─────────────────────────────────────────────────────────────── agent keys
@@ -668,7 +785,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice Starts taking bond above the target out; it waits unbondEpochs (R6.14, R6.22). Only stake over the
-    ///         target may leave — a wallet short of its target keeps every pick, but cannot withdraw the bond.
+    ///         target is taken this way — a wallet short of its target keeps every pick; to take the rest it leaves.
     function requestUnbond(uint256 amount) external {
         _accrue();
         _foldBase(msg.sender);
@@ -684,6 +801,33 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit UnbondRequested(msg.sender, amount, b.unbondAt);
     }
 
+    /// @notice The caller leaves the network (R6.14). Its entries leave the live set, all at once, and its whole filled
+    ///         bond, posted and withheld alike, starts unbonding with whatever was unbonding already: all of it returns
+    ///         `unbondEpochs` from now, whatever the target, which no longer applies. Claims still vesting go on vesting
+    ///         and vested ones stay withdrawable. Nothing of its join stays: listing again is a new join, at the price
+    ///         of that epoch (R6.10). The bond waits longer than any claim vests, so a fraud proof made late still finds
+    ///         it (R6.16, not built).
+    function leave() external {
+        _accrue();
+        _foldBase(msg.sender);
+        _syncPhi(msg.sender);
+        BondState storage b = _bond[msg.sender];
+        if (!b.joined && b.filled == 0) revert NotJoined();
+        uint256 out = b.filled;
+        b.filled = 0;
+        b.unbonding += out;
+        b.unbondAt = epoch() + unbondEpochs;
+        b.joined = false;
+        b.left = true;
+        b.tenure += 1;
+        b.base = 0;
+        b.joinedEpoch = 0;
+        b.baseEpoch = 0;
+        // Its fees leave the reference with it (R6.22): a wallet that left has no bond to weigh them against.
+        _dropEarner(msg.sender);
+        emit Left(msg.sender, out, b.unbondAt);
+    }
+
     /// @notice Returns finished unbonding bond to the caller.
     function unbond() external nonReentrant {
         BondState storage b = _bond[msg.sender];
@@ -696,14 +840,24 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit Unbonded(msg.sender, amount);
     }
 
-    /// @notice A wallet's bond: `filled` UNB posted and withheld, its base price, its target, and any unbonding.
+    /// @notice A wallet's bond: `filled` UNB posted and withheld, its base price, its target, any unbonding, and
+    ///         whether it has left (R6.14) and not listed since. A wallet that left has no base and no target, and its
+    ///         bond is in `unbonding` until `unbondAt`.
     function bondOf(address identity)
         external
         view
-        returns (uint256 filled, uint256 base, uint256 target, uint64 joinedEpoch, uint256 unbonding, uint64 unbondAt)
+        returns (
+            uint256 filled,
+            uint256 base,
+            uint256 target,
+            uint64 joinedEpoch,
+            uint256 unbonding,
+            uint64 unbondAt,
+            bool left
+        )
     {
         BondState storage b = _bond[identity];
-        return (b.filled, b.base, _targetOf(identity), b.joinedEpoch, b.unbonding, b.unbondAt);
+        return (b.filled, b.base, _targetOf(identity), b.joinedEpoch, b.unbonding, b.unbondAt, b.left);
     }
 
     /// @notice The price a wallet joining right now would pay (R6.5), with the network price caught up in view.
@@ -786,16 +940,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 last = _phiEpoch[a];
         if (last == e) return;
         if (e - last >= VEST_EPOCHS) {
-            if (_inSet[a]) {
-                _totalClean -= _phi[a];
-                _totalWeight -= _countedWeight[a];
-                _inSet[a] = false;
-                _countedWeight[a] = 0;
-            }
-            _phi[a] = 0;
-            for (uint64 i; i < VEST_EPOCHS; ++i) {
-                _phiRing[a][i] = 0;
-            }
+            _dropEarner(a);
         } else {
             for (uint64 ep = last + 1; ep <= e; ++ep) {
                 uint256 idx = ep % VEST_EPOCHS;
@@ -815,6 +960,21 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _phiEpoch[a] = e;
     }
 
+    /// @dev Takes a wallet out of the earner set and empties its φ window: its window has run out, or it left (R6.14)
+    ///      and joins again, if it does, as new.
+    function _dropEarner(address a) private {
+        if (_inSet[a]) {
+            _totalClean -= _phi[a];
+            _totalWeight -= _countedWeight[a];
+            _inSet[a] = false;
+            _countedWeight[a] = 0;
+        }
+        _phi[a] = 0;
+        for (uint64 i; i < VEST_EPOCHS; ++i) {
+            _phiRing[a][i] = 0;
+        }
+    }
+
     /// @dev Keeps a wallet's fillWeight current in the aggregate after its filled bond changed.
     function _syncWeight(address a) private {
         if (!_inSet[a]) return;
@@ -823,8 +983,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _countedWeight[a] = w;
     }
 
-    /// @dev Records a wallet's join the first time it lists (R6.10): its base price is the join price of this epoch,
-    ///      and the join counts toward the epoch's pressure. A wallet that only calls or holds never joins here.
+    /// @dev Records a wallet's join the first time it lists (R6.10), and again the first time after it left (R6.14): its
+    ///      base price is the join price of this epoch, and the join counts toward the epoch's pressure. A wallet that
+    ///      only calls or holds never joins here.
     function _join(address who) private {
         BondState storage b = _bond[who];
         if (b.joined) return;
@@ -833,6 +994,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 jp = Bond.joinPrice(bondFloor, ALPHA_BPS, price, _joinsThisEpoch, _fraudsThisEpoch, jbar);
         b.base = jp;
         b.joined = true;
+        b.left = false;
         b.joinedEpoch = epoch();
         b.baseEpoch = epoch(); // fold from this epoch's close onward (R6.10)
         emit Joined(who, b.joinedEpoch, jp);
@@ -929,7 +1091,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         host accrues to the same escrow; the event is the registry (§25.3).
     function listEntry(bytes32 entryId, string calldata domain, string calldata description) external {
         Entry storage e = _entries[entryId];
-        if (e.live) revert EntryTaken();
+        if (_isLive(e)) revert EntryTaken();
         if (e.contributor != address(0) && e.contributor != msg.sender) revert EntryTaken();
         _accrue();
         _join(msg.sender);
@@ -937,6 +1099,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         e.contributor = msg.sender;
         e.domainHash = keccak256(name);
         e.live = true;
+        e.tenure = _bond[msg.sender].tenure;
         emit EntryListed(entryId, msg.sender, string(name), description);
     }
 
@@ -952,9 +1115,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     function delistEntry(bytes32 entryId) external {
         Entry storage e = _entries[entryId];
         if (e.contributor != msg.sender) revert NotContributor();
-        if (!e.live) revert EntryNotLive();
+        if (!_isLive(e)) revert EntryNotLive();
         e.live = false;
         emit EntryDelisted(entryId, msg.sender, 0);
+    }
+
+    /// @dev Whether an entry is in the live set: listed, not delisted, and its contributor hasn't left since.
+    function _isLive(Entry storage e) private view returns (bool) {
+        return e.live && e.tenure == _bond[e.contributor].tenure;
     }
 
     function entry(bytes32 entryId)
@@ -963,7 +1131,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         returns (address contributor, bytes32 domainHash, uint256 fee, bool live)
     {
         Entry storage e = _entries[entryId];
-        return (e.contributor, e.domainHash, feeOf[e.contributor], e.live);
+        return (e.contributor, e.domainHash, feeOf[e.contributor], _isLive(e));
     }
 
     // ─────────────────────────────────────────────────────────────── listing roots
@@ -1031,49 +1199,138 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (labelStart) revert BadDomain();
     }
 
-    function bindDomain(string calldata domain, address owner) external {
-        if (msg.sender != admin) revert NotAdmin();
-        if (owner == address(0)) revert ZeroAddress();
+    /// @notice Proves the wallet a domain's escrow is paid to (R4.14). Anyone may submit the proof: a DNSSEC chain, in
+    ///         the form ENS's `verifyRRSet` takes (`abi.encode` of its `RRSetWithSignature[]`, from the root's DNSKEY set
+    ///         down), ending in the TXT record set at `_unbrowse.<domain>`, one string of which is `wallet=0x` and the
+    ///         wallet's 40 hex digits. `escrowWait` epochs after a wallet is first proven, the escrow accrued so far is
+    ///         released to it (`releaseEscrow`) and later shares are paid to it as they are claimed. Only a proof signed
+    ///         later than the last one accepted may name another wallet, and the wait starts again for it. A domain
+    ///         that never proves keeps accruing (R4.16, OPEN). The name proven is the one claimed, exactly: a proof for
+    ///         a domain says nothing about the hosts under it, each of which proves its own.
+    function claimEscrow(string calldata domain, bytes calldata proof) external {
         bytes memory name = canonicalDomain(domain);
         bytes32 h = keccak256(name);
-        domainOwner[h] = owner;
-        emit DomainBound(h, string(name), owner);
-    }
-
-    /// @notice Whom a domain's escrow pays: the owner bound to the name itself, or else to its
-    ///         nearest bound parent. Whoever owns a domain owns its hosts' escrow, unless a host
-    ///         is bound on its own.
-    function escrowOwnerOf(string calldata domain) external view returns (address) {
-        return _ownerOf(canonicalDomain(domain));
-    }
-
-    function _ownerOf(bytes memory name) private view returns (address owner) {
-        uint256 n = name.length;
-        uint256 i;
-        while (true) {
-            bytes32 h;
-            assembly ("memory-safe") {
-                h := keccak256(add(add(name, 32), i), sub(n, i))
-            }
-            owner = domainOwner[h];
-            if (owner != address(0)) return owner;
-            while (i < n && name[i] != ".") ++i;
-            if (i == n) return address(0);
-            ++i;
+        (address wallet, uint32 inception) = _proven(name, proof);
+        Site storage st = _sites[h];
+        bool newer;
+        unchecked {
+            newer = int32(inception - st.inception) > 0; // serial-number order (RFC 1982), as DNSSEC compares times
+        }
+        if (st.wallet == wallet) {
+            if (newer) st.inception = inception;
+        } else {
+            if (st.wallet != address(0) && !newer) revert StaleProof();
+            st.wallet = wallet;
+            st.since = epoch();
+            st.inception = inception;
+            emit DomainProven(h, string(name), wallet, epoch() + escrowWait);
         }
     }
 
-    /// @notice Pays a domain's escrow to its owner (`escrowOwnerOf`). Anyone may trigger it.
-    function claimEscrow(string calldata domain) external nonReentrant {
-        bytes memory name = canonicalDomain(domain);
-        bytes32 h = keccak256(name);
-        address owner = _ownerOf(name);
-        if (owner == address(0)) revert DomainUnbound();
+    /// @notice Pays a domain's accrued escrow to its proven wallet, once `escrowWait` epochs have passed since that
+    ///         wallet was proven. Anyone may.
+    function releaseEscrow(string calldata domain) external nonReentrant {
+        bytes32 h = keccak256(canonicalDomain(domain));
+        Site storage st = _sites[h];
+        if (st.wallet == address(0)) revert DomainUnproven();
+        if (epoch() < st.since + escrowWait) revert TooEarly();
         uint256 amount = escrow[h];
         if (amount == 0) revert ZeroAmount();
         escrow[h] = 0;
-        usdc.safeTransfer(owner, amount);
-        emit EscrowClaimed(h, owner, amount);
+        usdc.safeTransfer(st.wallet, amount);
+        emit EscrowClaimed(h, st.wallet, amount);
+    }
+
+    /// @notice A domain's proven wallet, the epoch its escrow is released to it from, and the proof's inception; all
+    ///         zero for a domain never proven.
+    function siteOf(string calldata domain) external view returns (address wallet, uint64 releaseAt, uint32 inception) {
+        Site storage st = _sites[keccak256(canonicalDomain(domain))];
+        if (st.wallet == address(0)) return (address(0), 0, 0);
+        return (st.wallet, st.since + escrowWait, st.inception);
+    }
+
+    /// @dev Checks a DNSSEC proof with the verifier and reads the wallet the proven record names for `name` (canonical,
+    ///      without the trailing dot), with the inception of the record's signature. The verifier's own reason is
+    ///      passed on when it refuses.
+    function _proven(bytes memory name, bytes calldata proof) private view returns (address wallet, uint32 inception) {
+        (bool ok, bytes memory ret) = dnssec.staticcall(bytes.concat(VERIFY_RRSET, proof));
+        bytes memory rrs;
+        assembly ("memory-safe") {
+            if iszero(ok) { revert(add(ret, 32), mload(ret)) }
+            // `(bytes rrs, uint32 inception)`, as the verifier encodes it.
+            rrs := add(add(ret, 32), mload(add(ret, 32)))
+            inception := mload(add(ret, 64))
+        }
+        bytes32 owner = keccak256(_recordName(name));
+        uint256 ownerLen = name.length + 12;
+        // Every record in the proven set must be a TXT record of class IN at the domain's own `_unbrowse` name: the
+        // verifier has already checked they share one name and one type, signed by the zone above it.
+        uint256 o;
+        uint256 n = rrs.length;
+        while (o < n) {
+            if (o + ownerLen + 10 > n || _hash(rrs, o, ownerLen) != owner) revert NotTheDomainsRecord();
+            o += ownerLen;
+            // type, class, TTL and RDATA length, then the record's character strings, each a length byte and its bytes.
+            if (_word(rrs, o) >> 224 != TXT_IN) revert NotTheDomainsRecord();
+            uint256 end = o + 10 + (_word(rrs, o + 8) >> 240);
+            if (end > n) revert NotTheDomainsRecord();
+            for (o += 10; o < end;) {
+                uint256 len = _word(rrs, o) >> 248;
+                ++o;
+                if (o + len > end) revert NotTheDomainsRecord();
+                if (len == 49 && bytes9(bytes32(_word(rrs, o))) == WALLET_KEY) {
+                    address w = _hexAddress(rrs, o + 9);
+                    if (wallet != address(0) && w != wallet) revert TwoWalletsInRecord();
+                    wallet = w;
+                }
+                o += len;
+            }
+        }
+        if (wallet == address(0)) revert NoWalletInRecord();
+    }
+
+    /// @dev The DNS wire form of `_unbrowse.<name>.`: each label after its length, ending in the root's empty label.
+    function _recordName(bytes memory name) private pure returns (bytes memory w) {
+        uint256 n = name.length;
+        w = bytes.concat(RECORD_LABEL, new bytes(1), name, new bytes(1));
+        uint256 at = 10; // where the current label's length goes
+        for (uint256 i; i <= n; ++i) {
+            if (i == n || name[i] == ".") {
+                if (11 + i - at > 64) revert BadDomain();
+                w[at] = bytes1(uint8(10 + i - at));
+                at = 11 + i;
+            }
+        }
+    }
+
+    /// @dev The 32 bytes of `b` from `at` (past its end, whatever memory follows; callers check lengths first).
+    function _word(bytes memory b, uint256 at) private pure returns (uint256 v) {
+        assembly ("memory-safe") {
+            v := mload(add(add(b, 32), at))
+        }
+    }
+
+    function _hash(bytes memory b, uint256 at, uint256 len) private pure returns (bytes32 h) {
+        assembly ("memory-safe") {
+            h := keccak256(add(add(b, 32), at), len)
+        }
+    }
+
+    /// @dev 40 hex digits, either case, as an address; anything else is no wallet.
+    function _hexAddress(bytes memory b, uint256 at) private pure returns (address) {
+        uint256 v;
+        for (uint256 i; i < 40; ++i) {
+            uint256 c = _word(b, at + i) >> 248;
+            unchecked {
+                uint256 d = c - 48; // a digit, or else past 9 (wrapping below '0')
+                if (d > 9) {
+                    d = (c | 32) - 87; // a letter of either case, a to f as 10 to 15
+                    if (d < 10 || d > 15) revert NoWalletInRecord();
+                }
+                v = v << 4 | d;
+            }
+        }
+        return address(uint160(v));
     }
 
     // ─────────────────────────────────────────────────────────────── claims
@@ -1091,27 +1348,23 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             bytes.concat(
                 keccak256(
                     abi.encode(
-                        line.index, line.entryId, line.amount, line.passed, keccak256(abi.encodePacked(line.holders))
+                        line.index,
+                        line.entryId,
+                        line.amount,
+                        line.passed,
+                        keccak256(abi.encodePacked(line.holders)),
+                        line.credit
                     )
                 )
             )
         );
     }
 
-    /// @notice Claims one passed receipt line. Anyone may submit; payees are paid wherever
-    ///         the line says, never to the submitter.
-    function claim(Voucher calldata v, bytes calldata agentSig, Line calldata line, bytes32[] calldata proof)
-        external
-        nonReentrant
-    {
-        _verify(v, agentSig);
-        Owed memory o = _owed(1 + line.holders.length);
-        _claim(v, line, proof, o);
-        _settle(o);
-    }
-
-    /// @notice Claims many lines in one transaction, so a claim's write cost stays below what it
-    ///         pays (§27.8). All or nothing. A voucher repeated on consecutive items is checked once.
+    /// @notice Claims passed receipt lines, one or many in one transaction, so a claim's write cost stays below what it
+    ///         pays (§27.8). All or nothing. A voucher repeated on consecutive items is checked once. Anyone may submit;
+    ///         payees are paid wherever the lines say, never to the submitter.
+    /// @dev The one way to claim: a single line is a batch of one. A second entry point for one line would carry its own
+    ///      copy of the claim's code, and the contract must stay within EIP-170's 24,576 bytes.
     function claimBatch(
         Voucher[] calldata vs,
         bytes[] calldata agentSigs,
@@ -1171,29 +1424,33 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (claimed > cap) revert OverCap();
         _claimed[v.payer][v.agent][v.epoch] = claimed;
 
-        // The fee credit pays first, then the deposit. The whole deposit backs signed vouchers, pending withdrawals
-        // included: that is what the withdrawal delay is for. Spending credit first leaves a payer's own USDC where it
-        // can still be withdrawn for as long as the credit lasts.
-        uint256 credit = _credit[v.payer];
-        uint256 fromCredit = credit < amount ? credit : amount;
-        uint256 fromDeposit = amount - fromCredit;
-        Account storage a = _accounts[v.payer];
-        if (fromDeposit > a.balance) revert InsufficientDeposit();
-        if (fromCredit != 0) {
-            _credit[v.payer] = credit - fromCredit;
-            emit CreditSpent(v.payer, fromCredit);
-        }
-        if (fromDeposit != 0) {
-            a.balance -= fromDeposit;
-            if (a.pending > a.balance) a.pending = a.balance;
-        }
-
         Entry storage e = _entries[line.entryId];
         address contributor = e.contributor;
         if (contributor == address(0)) revert UnknownEntry();
 
+        // A line paid from trial credit draws on the credit alone and pays nobody (R3.35, R9.22): no contributor,
+        // website, server, burn or platform share. Its USDC goes back to whoever granted the credit.
+        if (line.credit) {
+            _spendCredit(v.payer, amount);
+            emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
+            return;
+        }
+        // Any other line draws on the deposit. The whole deposit backs signed vouchers, pending withdrawals included:
+        // that is what the withdrawal delay is for.
+        Account storage a = _accounts[v.payer];
+        if (amount > a.balance) revert InsufficientDeposit();
+        a.balance -= amount;
+        if (a.pending > a.balance) a.pending = a.balance;
+
+        // The site's share accrues to its domain's escrow, or, once the domain's wallet is proven and its wait is over,
+        // is paid to that wallet directly (R4.14). A wallet the transfer can't reach leaves it in escrow instead, so no
+        // site can stop a claim.
         uint256 site = amount * SITE_PCT / 100;
-        escrow[e.domainHash] += site;
+        Site storage st = _sites[e.domainHash];
+        if (
+            site == 0 || st.wallet == address(0) || epoch() < st.since + escrowWait
+                || !usdc.trySafeTransfer(st.wallet, site)
+        ) escrow[e.domainHash] += site;
         uint256 platformCut = amount * PLATFORM_PCT / 100;
         if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
         uint256 paidHolders = _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, o);

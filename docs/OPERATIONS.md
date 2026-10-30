@@ -157,13 +157,14 @@ unbrowse-node chain deploy [--pool <usdc> <unb>]
 ```
 
 It runs on the live chain the node is set to (`UNBROWSE_CHAIN`, else the `chain` setting; the RPC from `arc.rs` unless
-`UNBROWSE_RPC` names another), signed by the node's own root key, which becomes Settlement's `admin` and `platform`. It
+`UNBROWSE_RPC` names another), signed by the node's own root key, which becomes Settlement's `platform` (the 5% share's recipient, with no other
+power: the pool, the DNSSEC trust anchors and the escrow wait are fixed by the deploy). It
 needs no running node. It refuses:
 
 - on the devnet;
 - when the RPC's chain id isn't the network's (`check_rpc`);
 - when the network file already names a Settlement with code on chain ("a second deployment would split the network");
-- when the key holds less gas than 14,000,000 at twice the gas price (0.70 USDC at 25 gwei);
+- when the key holds less gas than 16,000,000 at twice the gas price (0.80 USDC at 25 gwei);
 - when a contract the file names has no code, a named pool's tokens differ from the named ones, or a named UNB isn't
   18 decimals;
 - when a stand-in pool would sit beside a token the network names and no `--pool` seed is given;
@@ -194,7 +195,7 @@ unbrowse-node chain arc-testnet       # or run the next line with UNBROWSE_CHAIN
 unbrowse-node chain deploy --pool 1000 1000
 ```
 
-The deployer needs the gas (0.70 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
+The deployer needs the gas (0.80 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
 the deployer owns its faucet.
 
 ### Arc mainnet
@@ -404,7 +405,7 @@ systemctl --user status unbrowse-node
 
 | Role | Key | Fund it with | Why |
 |---|---|---|---|
-| Deployer (Settlement's `admin` and `platform`) | the root key of the node that runs `chain deploy` | gas (0.70 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It receives the 5% platform share, is the only one who may `setPool`, and the only one who may `bindDomain` |
+| Deployer (Settlement's `platform`) | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It receives the 5% platform share and has no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
 | Sponsor | `SPONSOR_KEY`, the worker's secret | native USDC and Settlement's USDC (one balance on Arc): at least a day's cap to be safe, 100 USDC by default | delegations, relays, and each signup's credit |
 | Each node's key | the node's root key | nothing at first: the sponsor pays its own writes and its credit pays its first fees. Later, USDC for gas once its budget is spent, and any deposit | its writes, deposits and fees |
 | Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
