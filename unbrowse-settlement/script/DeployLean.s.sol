@@ -4,10 +4,12 @@ pragma solidity 0.8.28;
 import {Script, console} from "forge-std/Script.sol";
 import {UNB} from "../src/lean/UNB.sol";
 import {USDC} from "../src/lean/USDC.sol";
+import {UnbPool} from "../src/lean/Pool.sol";
 import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
 
-/// @notice Deploys the test UNB and the lean Settlement (spec §27) to a devnet, such as the
-///         node app's local Anvil. The deployer owns the faucet, is the domain admin and the platform-share recipient.
+/// @notice Deploys the test USDC and UNB, a stand-in UNB/USDC pool seeded from the deployer's faucets, and the lean
+///         Settlement (spec §27) to a devnet, such as the node app's local Anvil. The deployer owns the faucets, is
+///         the domain admin and the platform-share recipient, and so the one who may later name the real pool.
 ///
 ///   forge script script/DeployLean.s.sol --rpc-url http://127.0.0.1:8545 --broadcast \
 ///     --private-key <anvil key>
@@ -18,15 +20,24 @@ contract DeployLean is Script {
     uint256 constant BOND_FLOOR = 50_000e18;
     uint256 constant BOND_OPEN = 250_000e18;
     uint64 constant UNBOND_EPOCHS = 30;
+    // The stand-in pool opens at one USDC a UNB, deep enough that a day's claims barely move it.
+    uint256 constant SEED = 1_000_000e18;
 
-    function run() external returns (USDC usdc, UNB unb, LeanSettlement settlement) {
+    function run() external returns (USDC usdc, UNB unb, UnbPool pool, LeanSettlement settlement) {
         vm.startBroadcast();
         usdc = new USDC();
         unb = new UNB();
-        settlement = new LeanSettlement(usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender);
+        pool = new UnbPool(usdc, unb);
+        usdc.faucet(msg.sender, SEED);
+        unb.faucet(msg.sender, SEED);
+        usdc.approve(address(pool), SEED);
+        unb.approve(address(pool), SEED);
+        pool.addLiquidity(SEED, SEED, 0, msg.sender);
+        settlement = new LeanSettlement(usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool);
         vm.stopBroadcast();
         console.log("USDC:", address(usdc));
         console.log("UNB:", address(unb));
+        console.log("Pool:", address(pool));
         console.log("LeanSettlement:", address(settlement));
     }
 }

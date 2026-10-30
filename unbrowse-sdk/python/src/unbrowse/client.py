@@ -53,6 +53,70 @@ class UnbrowseError(Exception):
         self.body = body
 
 
+# One class per way a request fails, all ``UnbrowseError`` s, so a caller catches what it can handle and lets the rest
+# through: ``except AuthenticationError: ...``. ``code`` and ``status`` are the same as before. The connection errors
+# carry ``Node`` in their names so they don't hide Python's own ``ConnectionError`` and ``TimeoutError``.
+
+
+class BadRequestError(UnbrowseError):
+    """400: a call the node couldn't run with these inputs."""
+
+
+class AuthenticationError(UnbrowseError):
+    """401: no token, or a key that is unknown, revoked or expired."""
+
+
+class PaymentRequiredError(UnbrowseError):
+    """402: a paid route this key isn't authorised for, past its cap, or over the owner's per-fetch maximum."""
+
+
+class PermissionDeniedError(UnbrowseError):
+    """403: the owner declined, or turned learning off, or excluded the site."""
+
+
+class NotFoundError(UnbrowseError):
+    """404: no such route; or nothing does the goal yet and no ``url`` was given."""
+
+
+class ConflictError(UnbrowseError):
+    """409: routes on more than one site do the goal: give ``url`` to say which."""
+
+
+class UnprocessableEntityError(UnbrowseError):
+    """422: the browser or the learner couldn't do it; the message says why."""
+
+
+class NodeUnavailableError(UnbrowseError):
+    """503: the node is paused by its owner, or waiting for Keychain access."""
+
+
+class NodeConnectionError(UnbrowseError):
+    """Status 0: the node isn't running, or nothing answers at its address."""
+
+
+class NodeTimeoutError(NodeConnectionError):
+    """Status 0: the node didn't answer in time. Also a ``NodeConnectionError``."""
+
+
+_CLASSES = {
+    "bad_request": BadRequestError,
+    "unauthorized": AuthenticationError,
+    "payment_required": PaymentRequiredError,
+    "forbidden": PermissionDeniedError,
+    "not_found": NotFoundError,
+    "conflict": ConflictError,
+    "unprocessable": UnprocessableEntityError,
+    "unavailable": NodeUnavailableError,
+    "unreachable": NodeConnectionError,
+    "timeout": NodeTimeoutError,
+}
+
+
+def error_for(message: str, status: int, code: str, body: Any = None) -> UnbrowseError:
+    """The error for a failure: the class its ``code`` names, else a plain ``UnbrowseError``."""
+    return _CLASSES.get(code, UnbrowseError)(message, status, code, body)
+
+
 Value = Union[str, int, float, bool]
 
 
@@ -77,7 +141,7 @@ class UnbrowseNode:
 
     def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Any:
         if not self._token:
-            raise UnbrowseError(
+            raise error_for(
                 "no agent token: pass token= or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
                 401,
                 "unauthorized",
@@ -95,15 +159,15 @@ class UnbrowseNode:
             text = e.read().decode("utf-8", "replace")
             parsed = _json(text)
             why = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) else (text or e.reason)
-            raise UnbrowseError(str(why), e.code, CODES.get(e.code, f"http_{e.code}"), parsed if parsed is not None else text) from None
+            raise error_for(str(why), e.code, CODES.get(e.code, f"http_{e.code}"), parsed if parsed is not None else text) from None
         except urllib.error.URLError as e:
             if isinstance(e.reason, (socket.timeout, TimeoutError)):
-                raise UnbrowseError(f"the node didn't answer within {self.timeout} s", 0, "timeout") from None
-            raise UnbrowseError(f"couldn't reach the node at {self.base_url}: is the Unbrowse app running? ({e.reason})", 0, "unreachable") from None
+                raise error_for(f"the node didn't answer within {self.timeout} s", 0, "timeout") from None
+            raise error_for(f"couldn't reach the node at {self.base_url}: is the Unbrowse app running? ({e.reason})", 0, "unreachable") from None
         except (socket.timeout, TimeoutError):
-            raise UnbrowseError(f"the node didn't answer within {self.timeout} s", 0, "timeout") from None
+            raise error_for(f"the node didn't answer within {self.timeout} s", 0, "timeout") from None
         except ConnectionError as e:
-            raise UnbrowseError(f"couldn't reach the node at {self.base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
+            raise error_for(f"couldn't reach the node at {self.base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
         return _json(text)
 
     def whoami(self) -> Whoami:
@@ -193,7 +257,7 @@ class UnbrowseNode:
         keep it out of logs.
         """
         if not self._token:
-            raise UnbrowseError("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized")
+            raise error_for("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized")
         return {"type": "http", "url": f"{self.base_url}/mcp", "headers": {"Authorization": f"Bearer {self._token}"}}
 
 
