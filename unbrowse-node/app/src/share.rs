@@ -245,9 +245,14 @@ pub struct Got {
     pub body: Vec<u8>,
 }
 
-/// Why no body came back from any provider.
+/// Why no body came back. `dark` says whether that is the entry's providers serving nothing (R7.11, R7.20): some
+/// were asked and none served the listed body. A failure of the caller's own (its chain, its keys, its disk, no
+/// provider found to ask) says nothing about the entry and doesn't set it aside.
 #[derive(Debug)]
-pub struct NoBody(pub String);
+pub struct NoBody {
+    pub why: String,
+    pub dark: bool,
+}
 
 /// Fetches the body `v` lists (R3.9–R3.11, R7.9): from the contributor's own nodes, read from its identity's metadata
 /// (R1.15), then the providers the table lists (R7.18), without any set aside for this body (R7.20). Each ask pays
@@ -256,7 +261,8 @@ pub struct NoBody(pub String);
 /// a route (`recipe::into_route`) and handed back unsaved: the caller writes the use's line and only then keeps it
 /// (`keep`), so a crash, a refusal or a failed run between the two never leaves a body kept that no line paid for.
 pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got, NoBody> {
-    let fail = |e: String| NoBody(e);
+    // The caller's own failure, before any provider is asked or after one served the listed body.
+    let fail = |e: String| NoBody { why: e, dark: false };
     let l = &v.proven.listing;
     // The identifier comes from the contributor's signed word, never from whoever serves the body.
     let content_id = l.content_id.as_str();
@@ -267,7 +273,7 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
     let epoch = chain::current_epoch(&node.chain).await.map_err(fail)?;
 
     let contributors: Vec<PeerId> = match peers::registry(node) {
-        Ok(r) => r.identity(&l.agent_id).await.map(|i| i.nodes.into_iter().map(|(p, _)| p).collect()).unwrap_or_default(),
+        Ok(r) => r.identity(&l.agent_id).await.ok().flatten().map(|i| i.nodes.into_iter().map(|(p, _)| p).collect()).unwrap_or_default(),
         Err(_) => vec![],
     };
     let mut asked = contributors.clone();
@@ -321,7 +327,8 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
         };
         return Ok(Got { route, server, body });
     }
-    Err(fail(why.join("; ")))
+    // Every provider asked answered nothing, refused, or served another body: the entry served nothing.
+    Err(NoBody { why: why.join("; "), dark: true })
 }
 
 /// Keeps a fetched body whose use has a passed line: the body and its route on disk, reused with no new payment while
@@ -401,6 +408,39 @@ mod tests {
         assert_eq!(d.off_until(FixedBytes::repeat_byte(2), 300), None, "another entry stands");
         d.served(e);
         assert_eq!(d.off_until(e, 300), None);
+    }
+
+    /// A fetch that fails for the caller's own reasons (here, it isn't on the peer network, and has no chain) asked no
+    /// provider, so it says nothing about the entry: the entry isn't set aside for it.
+    #[tokio::test]
+    async fn entry_dark_only_when_providers_served_nothing() {
+        let _home = store::scratch_home("dark");
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let node = Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "n".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: crate::api::Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: Share::default(),
+        };
+        let listing: listing::SignedListing = serde_json::from_value(serde_json::json!({
+            "route_id": "r1", "site": "shop.example", "content_id": format!("sha256:{}", "ab".repeat(32)), "agent_id": "7",
+            "version": 1, "supersedes": null, "terms": { "description": "search the shop", "response": null, "price": listing::Price::default() }, "sig": ""
+        }))
+        .unwrap();
+        let v = listing::Verified {
+            proven: listing::Proven { listing, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, proof: vec![] },
+            contributor: Address::ZERO,
+            fee: 0.01,
+            root_block: 1,
+        };
+        let e = fetch(&node, 0, &v).await.err().expect("no body");
+        assert!(!e.dark, "{}", e.why);
     }
 
     fn fetched_route(steps: serde_json::Value) -> store::Route {
@@ -645,6 +685,8 @@ mod tests {
     #[test]
     #[ignore]
     fn a_route_body_travels_between_nodes_and_runs_on_the_caller() {
+        // It sets the process's chain, as the other tests on Anvil do: one at a time.
+        let _one = crate::testchain::one_at_a_time_blocking();
         let scratch = std::env::temp_dir().join(format!("unbrowse-share-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).unwrap();

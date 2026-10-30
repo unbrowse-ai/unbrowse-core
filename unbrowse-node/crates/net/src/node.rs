@@ -62,6 +62,13 @@ const MAX_HELD_PER_PEER: usize = 64;
 const MAX_HELD_PEERS: usize = 256;
 /// Relays a node others can't reach holds reservations on at once.
 const MAX_RELAYS: usize = 2;
+/// How soon a node that knows nobody tries its saved peers and the registry's seeds again, at first and at most: a
+/// node that booted with others, before any of them had said where it is, finds them once they have.
+const JOIN_RETRY: Duration = Duration::from_secs(3);
+const JOIN_RETRY_MAX: Duration = Duration::from_secs(120);
+/// How soon a peer whose identity couldn't be read is asked again, at first and at most.
+const UNREAD_RETRY: Duration = Duration::from_secs(5);
+const UNREAD_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// One route as the network carries it between nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,7 +84,8 @@ pub struct Listing {
     pub signed: Option<serde_json::Value>,
 }
 
-/// Where a node's own listings for a site come from when a seeker asks it.
+/// Where a node's own listings for a site come from when a seeker asks it, in the order the node would have a seeker
+/// see them: an answer carries as many as fit its bounds, first first (`fit`).
 pub trait Listings: Send + Sync + 'static {
     fn site(&self, site: &str) -> impl Future<Output = Vec<Listing>> + Send;
 }
@@ -120,6 +128,9 @@ pub struct Config {
     /// How long a refusal stands. Shorter: a peer refused because its identity hadn't yet said where it is should
     /// count as soon as it has.
     pub refusal_ttl: Duration,
+    /// How long reading a peer's identity from the registry may take. Past it the peer isn't judged, and is asked
+    /// again soon: a read that hangs never keeps a peer out for good.
+    pub registry_timeout: Duration,
     /// Where the routing table is saved, so a restart starts from it.
     pub saved: Option<PathBuf>,
     /// This node's release, which Identify tells peers (`unbrowse/<version>`).
@@ -147,6 +158,7 @@ impl Config {
             provider_refresh: day,
             admission_ttl: day,
             refusal_ttl: Duration::from_secs(600),
+            registry_timeout: Duration::from_secs(30),
             saved: None,
             version: env!("CARGO_PKG_VERSION").into(),
             min_peer_version: None,
@@ -256,8 +268,36 @@ enum Cmd {
 
 enum Inner {
     Judged(PeerId, Claim, Result<(), Refusal>),
-    Answer(ResponseChannel<ListingsAnswer>, Vec<Listing>),
+    /// The registry couldn't be read for this peer's identity, in time or at all.
+    Unread(PeerId),
+    /// Time to ask a peer whose identity couldn't be read again.
+    AskAgain(PeerId),
+    /// A listings answer, or none when it couldn't be made in time: the asker then hears nothing.
+    Answer(ResponseChannel<ListingsAnswer>, Option<Vec<Listing>>),
     Body(ResponseChannel<BodyAnswer>, BodyAnswer),
+}
+
+/// A listings answer being made. However making it ends (an answer, the timeout, a panic), the slot it holds among
+/// `MAX_ANSWERING` is given back.
+struct Answering {
+    itx: mpsc::UnboundedSender<Inner>,
+    channel: Option<ResponseChannel<ListingsAnswer>>,
+}
+
+impl Answering {
+    fn answer(mut self, listings: Option<Vec<Listing>>) {
+        if let Some(c) = self.channel.take() {
+            let _ = self.itx.send(Inner::Answer(c, listings));
+        }
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        if let Some(c) = self.channel.take() {
+            let _ = self.itx.send(Inner::Answer(c, None));
+        }
+    }
 }
 
 /// The node's handle on its network.
@@ -542,6 +582,27 @@ fn kept(listings: Vec<Listing>, site: &str, seen: &mut HashSet<String>, room: us
         .collect()
 }
 
+/// What of a node's listings one answer carries: in the order given, as many as fit the bounds the asker reads an answer
+/// within, `MAX_LISTINGS_PER_SOURCE` listings and `MAX_ANSWER_BYTES` bytes. One that doesn't fit is left out and the
+/// next is tried, so an answer past the bound is never sent whole, to be refused whole by the asker.
+fn fit(listings: Vec<Listing>) -> Vec<Listing> {
+    // `{"listings":[` and `]}`, and a comma between listings.
+    let mut bytes = r#"{"listings":[]}"#.len();
+    let mut out = Vec::new();
+    for l in listings {
+        if out.len() >= MAX_LISTINGS_PER_SOURCE {
+            break;
+        }
+        let Ok(size) = serde_json::to_vec(&l).map(|v| v.len()) else { continue };
+        let more = size + usize::from(!out.is_empty());
+        if bytes + more <= MAX_ANSWER_BYTES as usize {
+            bytes += more;
+            out.push(l);
+        }
+    }
+    out
+}
+
 /// Holds a provider record from a peer not yet judged, within the bounds; a record past them is dropped.
 fn hold(held: &mut HashMap<PeerId, Vec<ProviderRecord>>, peer: PeerId, rec: ProviderRecord) {
     if !held.contains_key(&peer) && held.len() >= MAX_HELD_PEERS {
@@ -553,14 +614,36 @@ fn hold(held: &mut HashMap<PeerId, Vec<ProviderRecord>>, peer: PeerId, rec: Prov
     }
 }
 
-/// First contact: the saved routing table first, the registry's seeds only if none of those peers counts any more,
-/// then a lookup of the node's own ID, which fills its buckets. Repeated, with a save, every ten minutes.
+/// First contact (`first_contact`), then a lookup of the node's own ID, which fills its buckets. Repeated, with a
+/// save, every ten minutes; a node whose table has emptied makes first contact again.
 async fn join<R: Registry>(net: Net, registry: Arc<R>, saved: Option<PathBuf>) {
-    for (peer, addrs) in saved.as_deref().map(load_table).unwrap_or_default() {
-        net.dial_peer(peer, addrs).await;
+    loop {
+        first_contact(&net, registry.as_ref(), saved.as_deref()).await;
+        let _ = net.tx.send(Cmd::Bootstrap).await;
+        loop {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            if net.table().await.is_empty() {
+                break;
+            }
+            let _ = net.tx.send(Cmd::Bootstrap).await;
+            net.save().await;
+        }
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    if net.table().await.is_empty() {
+}
+
+/// Dials the saved routing table first, and the registry's seeds only if none of those peers counts (R7.24), until
+/// the table holds a peer. Both are tried again on a doubling wait for as long as it holds none: nodes that boot
+/// together each read the registry before the others have said where they are, and a dial or a read that failed
+/// once may not fail again.
+async fn first_contact<R: Registry>(net: &Net, registry: &R, saved: Option<&std::path::Path>) {
+    let mut wait = JOIN_RETRY;
+    loop {
+        for (peer, addrs) in saved.map(load_table).unwrap_or_default() {
+            net.dial_peer(peer, addrs).await;
+        }
+        if table_within(net, JOIN_RETRY).await {
+            return;
+        }
         let mut seeds: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
         for (peer, addr) in registry.seeds().await {
             if peer != net.peer_id {
@@ -570,18 +653,24 @@ async fn join<R: Registry>(net: Net, registry: Arc<R>, saved: Option<PathBuf>) {
         for (peer, addrs) in seeds {
             net.dial_peer(peer, addrs).await;
         }
-    }
-    loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        if !net.table().await.is_empty() {
-            let _ = net.tx.send(Cmd::Bootstrap).await;
-            break;
+        if table_within(net, wait).await {
+            return;
         }
+        wait = (wait * 2).min(JOIN_RETRY_MAX);
     }
+}
+
+/// Whether the routing table holds a peer within `wait`.
+async fn table_within(net: &Net, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
     loop {
-        tokio::time::sleep(Duration::from_secs(600)).await;
-        let _ = net.tx.send(Cmd::Bootstrap).await;
-        net.save().await;
+        tokio::time::sleep(Duration::from_secs(1).min(wait)).await;
+        if !net.table().await.is_empty() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
     }
 }
 
@@ -600,10 +689,17 @@ fn load_table(path: &std::path::Path) -> Vec<(PeerId, Vec<Multiaddr>)> {
         .collect()
 }
 
+/// Saves the routing table whole or not at all: written beside it and renamed over it, so a node stopped mid-write
+/// starts from the last table it saved. An empty table isn't saved: the peers known last time are a better start.
 fn save_table(path: &std::path::Path, table: &[(PeerId, Vec<Multiaddr>)]) {
+    if table.is_empty() {
+        return;
+    }
     let saved: Vec<SavedPeer> = table.iter().map(|(p, a)| SavedPeer { peer: p.to_string(), addrs: a.iter().map(|a| a.to_string()).collect() }).collect();
-    if let Ok(text) = serde_json::to_string_pretty(&saved) {
-        let _ = std::fs::write(path, text);
+    let Ok(text) = serde_json::to_string_pretty(&saved) else { return };
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -612,6 +708,7 @@ struct State {
     rules: Rules,
     admission_ttl: Duration,
     refusal_ttl: Duration,
+    registry_timeout: Duration,
     announce_listen: bool,
     announce: Vec<Multiaddr>,
     serve: Serve,
@@ -627,6 +724,11 @@ struct State {
     refused: HashMap<PeerId, Instant>,
     /// Peers asked who they are and not yet judged.
     asking: HashSet<PeerId>,
+    /// Peers whose identity couldn't be read, and how many times in a row: each is asked again, later each time.
+    unread: HashMap<PeerId, u32>,
+    /// Peers Identify last said are older than the network takes. Such a peer never counts, whatever its admission
+    /// said, until Identify says it is new enough.
+    too_old: HashSet<PeerId>,
     /// Addresses of peers that serve the table, from Identify.
     routable: HashMap<PeerId, Vec<Multiaddr>>,
     /// Provider records from peers not yet judged.
@@ -651,6 +753,7 @@ impl State {
             rules: cfg.rules,
             admission_ttl: cfg.admission_ttl,
             refusal_ttl: cfg.refusal_ttl,
+            registry_timeout: cfg.registry_timeout,
             announce_listen: cfg.announce_listen,
             announce: cfg.announce.clone(),
             serve: cfg.serve,
@@ -663,6 +766,8 @@ impl State {
             admitted: HashMap::new(),
             refused: HashMap::new(),
             asking: HashSet::new(),
+            unread: HashMap::new(),
+            too_old: HashSet::new(),
             routable: HashMap::new(),
             held: HashMap::new(),
             waiting: HashMap::new(),
@@ -786,9 +891,19 @@ async fn run<R: Registry, L: Listings, B: Bodies>(
             }
             Some(inner) = irx.recv() => match inner {
                 Inner::Judged(peer, claim, verdict) => judged(&mut swarm, &mut st, peer, claim, verdict),
+                Inner::Unread(peer) => unread(&mut st, &itx, peer),
+                Inner::AskAgain(peer) => {
+                    if swarm.is_connected(&peer) && st.standing(&peer).is_none() {
+                        ask_who(&mut swarm, &mut st, peer);
+                    }
+                }
                 Inner::Answer(channel, ls) => {
                     st.answering = st.answering.saturating_sub(1);
-                    let _ = swarm.behaviour_mut().listings.send_response(channel, ListingsAnswer { listings: ls });
+                    // None: the answer couldn't be made in time. The channel goes unanswered, so the asker hears no
+                    // answer at all rather than an empty one, which would count this node as a source with nothing.
+                    if let Some(ls) = ls {
+                        let _ = swarm.behaviour_mut().listings.send_response(channel, ListingsAnswer { listings: fit(ls) });
+                    }
                 }
                 Inner::Body(channel, answer) => {
                     st.answering_bodies = st.answering_bodies.saturating_sub(1);
@@ -896,6 +1011,9 @@ fn table_of(swarm: &mut Swarm<Behaviour>) -> Vec<(PeerId, Vec<Multiaddr>)> {
 
 fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, claim: Claim, verdict: Result<(), Refusal>) {
     st.asking.remove(&peer);
+    st.unread.remove(&peer);
+    // A verdict read before Identify said the peer is too old lands after it: the version wins.
+    let verdict = if st.too_old.contains(&peer) { verdict.and(Err(Refusal::TooOld)) } else { verdict };
     match verdict {
         Ok(()) => {
             st.admitted.insert(peer, (claim.identity.clone(), Instant::now()));
@@ -915,6 +1033,21 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, claim: Cla
             st.tell(&peer, Standing::Refused);
         }
     }
+}
+
+/// The registry couldn't say who a peer is. The peer isn't judged on that: anyone waiting hears it can't be reached now,
+/// and it is asked again after a wait that doubles each time in a row, so a registry that is back takes it at once.
+fn unread(st: &mut State, itx: &mpsc::UnboundedSender<Inner>, peer: PeerId) {
+    st.asking.remove(&peer);
+    st.tell(&peer, Standing::Unreachable);
+    let tries = st.unread.entry(peer).or_insert(0);
+    *tries += 1;
+    let wait = UNREAD_RETRY.saturating_mul(1 << (*tries - 1).min(16)).min(UNREAD_RETRY_MAX);
+    let itx = itx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        let _ = itx.send(Inner::AskAgain(peer));
+    });
 }
 
 fn event_of<R: Registry, L: Listings, B: Bodies>(
@@ -938,10 +1071,13 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             }
         }
         // A peer gone before it was judged takes the records held for it. A relay is one only while connected.
+        // Nor is it being asked any more: it is asked again when it is next met.
         SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
             st.hop.remove(&peer_id);
+            st.asking.remove(&peer_id);
             if st.standing(&peer_id).is_none() {
                 st.held.remove(&peer_id);
+                st.tell(&peer_id, Standing::Unreachable);
             }
         }
         SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } => {
@@ -952,13 +1088,23 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
         SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
             // A peer older than the network takes is refused: a change older nodes can't mix with reaches the
             // network as they update, and none stays behind on it.
+            // It wins over an admission it had, and over one still being read for it.
             if too_old(&info.agent_version, st.min_peer.as_ref()) {
+                st.too_old.insert(peer_id);
+                st.admitted.remove(&peer_id);
+                st.asking.remove(&peer_id);
+                st.held.remove(&peer_id);
                 st.refused.insert(peer_id, Instant::now());
                 st.routable.remove(&peer_id);
                 swarm.behaviour_mut().kad.remove_peer(&peer_id);
                 st.tell(&peer_id, Standing::Refused);
                 let _ = swarm.disconnect_peer_id(peer_id);
             } else {
+                // A peer refused for its version that comes back new enough is judged again.
+                if st.too_old.remove(&peer_id) {
+                    st.refused.remove(&peer_id);
+                    ask_who(swarm, st, peer_id);
+                }
                 // A peer's loopback address is this machine, not the peer, unless the network shares one machine.
                 let addrs: Vec<Multiaddr> =
                     info.listen_addrs.into_iter().filter(|a| st.announce_listen || reach::dialable(a)).collect();
@@ -1008,12 +1154,20 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             request_response::Message::Request { channel, .. } => {
                 let _ = swarm.behaviour_mut().hello.send_response(channel, st.claim.clone());
             }
+            // The registry read is bounded: one that hangs, or fails, leaves the peer unjudged (`unread`), never stuck
+            // as being asked nor refused as unregistered.
             request_response::Message::Response { response: claim, .. } => {
-                let (registry, itx, rules) = (registry.clone(), itx.clone(), st.rules);
+                let (registry, itx, rules, wait) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout);
                 tokio::spawn(async move {
-                    let identity = registry.identity(&claim.identity).await;
-                    let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
-                    let _ = itx.send(Inner::Judged(peer, claim, verdict));
+                    match tokio::time::timeout(wait, registry.identity(&claim.identity)).await {
+                        Ok(Ok(identity)) => {
+                            let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
+                            let _ = itx.send(Inner::Judged(peer, claim, verdict));
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            let _ = itx.send(Inner::Unread(peer));
+                        }
+                    }
                 });
             }
         },
@@ -1029,11 +1183,12 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 if st.answering >= MAX_ANSWERING {
                     return;
                 }
+                // An answer that takes longer than a body's is given up, as the body's is: the slot goes back either way.
                 st.answering += 1;
-                let (listings, itx) = (listings.clone(), itx.clone());
+                let (listings, slot) = (listings.clone(), Answering { itx: itx.clone(), channel: Some(channel) });
                 tokio::spawn(async move {
-                    let ls = listings.site(&request.site).await;
-                    let _ = itx.send(Inner::Answer(channel, ls));
+                    let ls = tokio::time::timeout(SERVE_TIMEOUT, listings.site(&request.site)).await.ok();
+                    slot.answer(ls);
                 });
             }
             request_response::Message::Response { request_id, response } => {
@@ -1166,6 +1321,26 @@ mod tests {
         assert!(kept(vec![listing(&id(501), "example.com")], "example.com", &mut seen, 0).is_empty(), "no room left");
     }
 
+    /// What a node answers always reads within the asker's bounds, keeping the listings it put first.
+    #[test]
+    fn a_listings_answer_fits_the_bound_its_asker_reads() {
+        let id = |n: usize| format!("0x{n:064x}");
+        let sized = |n: usize, bytes: usize| Listing { description: "d".repeat(bytes), ..listing(&id(n), "example.com") };
+        let size = |ls: &[Listing]| serde_json::to_vec(&ListingsAnswer { listings: ls.to_vec() }).unwrap().len() as u64;
+        // Many small ones: the count bounds it.
+        let got = fit((0..100).map(|n| sized(n, 10)).collect());
+        assert_eq!(got.len(), MAX_LISTINGS_PER_SOURCE);
+        assert_eq!(got[0].entry_id, id(0));
+        // Large ones: the bytes bound it, and the answer is never past them.
+        let got = fit((0..48).map(|n| sized(n, 7 * 1024)).collect());
+        assert!(size(&got) <= MAX_ANSWER_BYTES && !got.is_empty() && got.len() < 48);
+        assert_eq!(got.iter().map(|l| l.entry_id.clone()).collect::<Vec<_>>(), (0..got.len()).map(id).collect::<Vec<_>>(), "the first ones");
+        // One that alone is past the bound is left out, and those after it still go.
+        let got = fit(vec![sized(0, MAX_ANSWER_BYTES as usize), sized(1, 10)]);
+        assert_eq!(got.iter().map(|l| l.entry_id.clone()).collect::<Vec<_>>(), [id(1)]);
+        assert!(size(&fit((0..32).map(|n| sized(n, 8 * 1024)).collect())) <= MAX_ANSWER_BYTES);
+    }
+
     #[test]
     fn records_held_for_unjudged_peers_are_bounded() {
         let mut held = HashMap::new();
@@ -1180,6 +1355,23 @@ mod tests {
             hold(&mut held, p, rec(p));
         }
         assert_eq!(held.len(), MAX_HELD_PEERS);
+    }
+
+    /// The saved table is replaced whole: what loads is the last table saved, never a part of one, and an empty table
+    /// leaves the last one standing.
+    #[test]
+    fn the_saved_table_is_replaced_whole() {
+        let path = std::env::temp_dir().join(format!("unbrowse-peer-table-{}.json", std::process::id()));
+        let table: Vec<(PeerId, Vec<Multiaddr>)> = (0..3).map(|i| (PeerId::random(), vec![format!("/ip4/127.0.0.1/tcp/{}", 4000 + i).parse().unwrap()])).collect();
+        save_table(&path, &table);
+        assert_eq!(load_table(&path), table);
+        save_table(&path, &[]);
+        assert_eq!(load_table(&path), table, "an empty table doesn't replace the peers known last");
+        save_table(&path, &table[..1]);
+        assert_eq!(load_table(&path), table[..1]);
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(&format!("unbrowse-peer-table-{}.", std::process::id()))).collect();
+        assert!(left.iter().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")), "nothing half-written is left beside it");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A peer is refused when it is older than the network takes, or doesn't say which release it is; with no
