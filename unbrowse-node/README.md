@@ -3,8 +3,21 @@
 The node on your machine. An agent says what it wants from a website; the node calls the route that does it, or
 learns one from the page and calls that. Routes, logins, sessions and keys stay on this machine.
 
-It runs headless. The window (native, or the web window inside it) watches, approves payments, handles the money and
-lets the owner use a page the node's browser has open (below); closing it leaves the node working for agents.
+It runs headless. The window (native, or the web window inside it) watches, approves card checkouts, handles the money
+and lets the owner use a page the node's browser has open (below); closing it leaves the node working for agents.
+
+This README is the node's entry point. The rest is in [`docs/`](../docs/README.md):
+
+| | |
+|---|---|
+| Every command, owner command, agent primitive, environment variable and build flag | [CLI.md](../docs/CLI.md) |
+| A new owner from install to first earnings: the address, the sign-in, the sponsored start | [ONBOARDING.md](../docs/ONBOARDING.md) |
+| The peer network | [NETWORK.md](../docs/NETWORK.md) |
+| Sharing routes: bodies, listings, automatic sharing, fetching and paying | [SHARING.md](../docs/SHARING.md) |
+| What every write costs and where a fee goes | [MONEY.md](../docs/MONEY.md) |
+| Releases, networks, the sponsor, running a node as a service | [OPERATIONS.md](../docs/OPERATIONS.md) |
+| Every test suite | [TESTING.md](../docs/TESTING.md) |
+| The whole system | [ARCHITECTURE.md](../docs/ARCHITECTURE.md) |
 
 ## What's here
 
@@ -51,28 +64,11 @@ unb connect                             # register agent 0 with Claude Code
 ```
 
 Installed from npm or PyPI, the same commands are `unbrowse vault …`, `unbrowse session …`, `unbrowse passkey …` and
-`unbrowse agent …`.
+`unbrowse agent …`. Every command, and what it prints: [CLI.md](../docs/CLI.md).
 
-### What a build starts a fresh install with
-
-Three values are fixed when the node is built (`app/src/build_config.rs`, read with `option_env!`). A plain
-`cargo build` sets none of them and behaves as before. The release workflow (`.github/workflows/release.yml`) passes
-each from the repository variable of the same name, so going live is setting the variables and cutting a release.
-
-| Flag | What it sets | Unset |
-|---|---|---|
-| `UNBROWSE_DEFAULT_CHAIN` | the chain a fresh install runs on, by its network file's name: `devnet`, `arc-testnet`, `arc-mainnet` | `devnet` |
-| `UNBROWSE_SITE` | the website tried first for the owner's sign-in, its relay, its sponsor (`{site}/sponsor`) and the linked owner's events (`https://…`, no path) | the public sites, `https://unbrowse.ai` then `https://unbrowse.si` |
-| `UNBROWSE_SHARE_DEFAULT` | which routes a fresh install lists by itself: `used`, `all` or `off` | `used` |
-
-They are defaults only. A settings file the owner already has keeps what it says: a node that has run before stays on
-its chain (`unbrowse-node chain <name>` moves it). `UNBROWSE_CHAIN` and `UNBROWSE_SITE` set at run time still win. A
-value the node wouldn't take (a chain it doesn't know, a mode that isn't one, a site that isn't an `https` origin)
-fails the build. An empty value counts as unset, since an unset repository variable reaches the build empty.
-
-```bash
-UNBROWSE_DEFAULT_CHAIN=arc-testnet UNBROWSE_SHARE_DEFAULT=used cargo build --release --bin unbrowse-node
-```
+Three values are fixed when the node is built (`app/src/build_config.rs`): the chain a fresh install runs on
+(`UNBROWSE_DEFAULT_CHAIN`), the site it signs in through (`UNBROWSE_SITE`) and which routes it shares by itself
+(`UNBROWSE_SHARE_DEFAULT`). A plain `cargo build` sets none of them: [CLI.md §8](../docs/CLI.md#8-build-flags).
 
 ## Imports, from the window or a shell
 
@@ -127,25 +123,11 @@ root key); stored passwords, sessions and passkeys move as exports, by the owner
 
 ## The agent API
 
-On 127.0.0.1 only. Every request carries the agent's token from its setup.
-
-| HTTP | MCP tool | What it does |
-|---|---|---|
-| `POST /v1/do` `{"goal", "url"}` | `unbrowse_do` | Calls the route for the goal, or learns one from `url` and calls it, or opens the page for the agent to drive |
-| `POST /v1/browse` `{"do": ["click", "@e3"]}` | `unbrowse_browse` | Drives the node's browser by hand; the node learns a route from the steps. `["ask_owner", "sign in"]` hands the page to the owner and waits until they give it back. Each session (the MCP client's, else `session`) has its own tab in a site's browser |
-| `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows and other nodes' routes for the query, ranked together (BM25 over what each does, its site, path and answer's fields) |
-| `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs; a call that pays with a vault card waits for the owner |
-| `GET /v1/logins` | `unbrowse_logins` | The vault's logins and cards, by reference only |
-| `GET /v1/whoami` | `unbrowse_whoami` | The agent's identity |
-
-Each row is one entry in `PRIMITIVES` (`app/src/api.rs`): the HTTP route and the MCP tool are both made from it and
-run the same code. `agent-api.json` is written from that list, and the tests of `unb` and both SDKs read it, so a
-primitive added to the node fails them until each surface has it. Rewrite the file with
-`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`.
-
-MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the owner's token from
-`~/.unbrowse/owner.token`. Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions:
-[`skills/unbrowse`](../skills/unbrowse/SKILL.md).
+On 127.0.0.1 only, each request with the agent's token from its setup: `POST /v1/do`, `POST /v1/browse`,
+`GET /v1/routes`, `POST /v1/routes/{id}/call`, `GET /v1/logins`, `GET /v1/whoami`, and the same six as MCP tools at
+`POST /mcp`. Each is one entry in `PRIMITIVES` (`app/src/api.rs`), from which `agent-api.json` is written; the window
+uses `/owner/*` with the owner's token. What each does, and every owner command: [CLI.md](../docs/CLI.md#5-the-agent-api-and-mcp-tools).
+Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions: [`skills/unbrowse`](../skills/unbrowse/SKILL.md).
 
 ## The owner's hands on a page
 
@@ -270,125 +252,26 @@ the very first load of a browser that just started may need its "Try again". The
 passkeys; browsing does. `--cdp` takes a browser on this machine only (the credential crosses DevTools in the clear), and
 anything else driving that browser over DevTools can sign in with the loaded passkey too: treat it as holding it.
 
-## Payments
+## Payments, sharing and the peer network
 
-The node runs Anvil in `~/.unbrowse/devnet`, deploys the test UNB token and the lean Settlement contract
-(`app/contracts/`), and signs with the owner's root key. An agent's paid calls are running vouchers signed by its key,
-capped by the key's limit. No call waits for the owner: the node pays another contributor's fee for a route by itself,
-up to the owner's per-fetch maximum (`max_fetch_usdc` in Settings, 0.05 USDC by default; `unbrowse-node max-fetch
-[usdc]` shows or sets it). A route that costs more is passed over as if it weren't offered, and at 0 the node uses only
-free routes and its own. A body it has paid for is reused with no new payment. Fees settle in USDC and the per-wallet
-entry bond in UNB (spec §41); each detail fee splits 55/30/5/5/5 — contributor, website escrow, platform, serving
-holders, buy-and-burn (spec §47.2). The full contracts, and the current economics, are in
-[`unbrowse-settlement`](../unbrowse-settlement) ([MIGRATION.md](../unbrowse-settlement/MIGRATION.md)). On a devnet the
-faucet mints test USDC and UNB. On Arc, Settlement is built on the network's own USDC (`existing.usdc` in
-`app/networks/<name>.json`): the ERC-20 face of the gas, so one balance pays the gas and the deposit. It counts in 6
-decimals, and the node counts each token in its own (the deployment records USDC's; UNB and the gas are 18).
-`unbrowse-node chain deploy --pool <usdc> <unb>` seeds the stand-in pool beside it from the deployer's own USDC.
-
-On a live network every write costs real gas, paid by the node's own key unless the sponsor pays it (below), and a
-write the node can't pay for is never sent from its key. [docs/MONEY.md](../docs/MONEY.md) lists every action that
-needs gas or tokens, what each costs (measured), which the node does by itself and which wait for the owner, where a
-fee goes, and the sponsored start a new owner gets by signing in.
-
-The node's own address, the key that signs its writes and pays their gas, is what to send gas to:
+The node runs Anvil in `~/.unbrowse/devnet` and deploys the contracts there itself, or runs on a live Arc network whose
+contracts its network file names (`app/networks/<name>.json`). It pays another contributor's fee for a route by itself,
+up to the owner's per-fetch maximum (`max_fetch_usdc`, 0.05 USDC), lists the routes its agents keep using
+(`app/src/autolist.rs`), and finds other nodes' routes through a Kademlia table keyed by site (`crates/net`,
+`app/src/peers.rs`). On a live chain a new owner's node starts through the sponsor, which pays the gas of its own
+Unbrowse writes and grants a fee credit for its first fees (`app/src/sponsor.rs`).
 
 ```bash
-unbrowse-node wallet                     # the address, the linked owner wallet, the network and the gas held there
-unbrowse-node wallet address --copy      # the address alone, to pipe, and on the clipboard
+unbrowse-node wallet                     # the node's address, the linked owner wallet, the network and its gas
+unbrowse-node wallet address --copy      # the address alone, and on the clipboard
+unbrowse-node start-funds                # on a live chain with no gas: sign up for sponsored actions
+unbrowse-node share                      # what the node lists by itself, and why each route waits
+unbrowse-node network [on|off|light|full]
 ```
 
-Both read the root key store, so they work with no node running, and print nothing secret. The window shows the same
-address with a copy button in the sidebar, the Wallet's Identity panel and the sponsored start.
-
-### Sharing the routes it learns
-
-The node lists the routes it learns on the network by itself (`app/src/autolist.rs`), so other nodes can fetch them
-and pay their fee. Listing costs gas, so `share_routes` decides which routes get listed:
-
-- **`used`** (the default) lists a route once the node's agents keep using it: it has passed on 3 different days, or
-  5 times. The most used go first.
-- **`all`** lists every route once it has run successfully once.
-- **`off`** lists nothing by itself.
-
-In every mode a route is listed only after it has run successfully through this node, so a broken recording is never
-published. The node also needs Settlement deployed on its chain, an unlocked key and the peer network on. It never
-lists a route that reaches an excluded site, one the owner kept off, one learned from the owner's own browsing,
-another contributor's body, or one whose body would carry a session value (`recipe::of_route` refuses those). It lists
-at most 2 routes a pass (once a minute), and at most `list_per_day` a day: 5 in `used` mode and 20 in `all` mode
-unless the owner sets a number. When the key can't pay gas, the node says so once and waits. Turning sharing off
-delists nothing.
-
-```bash
-unbrowse-node share                      # the mode, today's listings, and why each route waits if it does
-unbrowse-node share used|all|off
-unbrowse-node share route <id> off       # keep one route off the network, delisting it if listed (`on` shares it)
-unbrowse-node share per-day 3
-unbrowse-node share delist               # delist every route, each kept off until shared again
-```
-
-The window shows the same in Settings ("Share routes I learn") and on Routes, where each route says whether it is
-shared, why it waits if it isn't (below the threshold, today's cap reached, no gas), and has a toggle. The first run
-with sharing on says so once, on the node's log and in the window.
-
-### Sponsored start
-
-On a live chain a new node's key has no gas to register its identity or list a route, and a new owner is never sent
-USDC to spend as they like. Instead the site's sponsor (`{site}/sponsor`) pays the gas of the node's own Unbrowse
-actions, and Settlement holds a fee credit for its first route fees (`app/src/sponsor.rs`). The owner signs in with
-Privy on the website (`app/src/link.rs`), the same sign-in that links their wallet to the node. When the key can't pay
-gas, the page the node opens carries `&sponsor=<chain id>` in its fragment, and after the link is signed it signs the
-owner up with the sponsor, which grants the credit. The node never sees the Privy tokens. It then signs an EIP-7702
-authorization pointing its key at the network's `UnbrowseAccount` (the delegate its network file names, and no other),
-the sponsor submits it, and the node waits up to 10 minutes for the chain to show it. Its key keeps its address, so
-its identity, Settlement roles and receipts are unchanged.
-
-From then on, every write the key can't pay for is signed as an `UnbrowseAccount` batch and sent through the sponsor,
-inside the write layer (`rpc::mined!`, `sponsor::relay`), when it is one the sponsor's terms list: the identity's
-writes, listing, the fee, roots, claims, holds, agent keys and vested withdrawals. Deposits, withdrawals, the bond,
-transfers and approvals are never sponsored; they still need the node's own gas, and the node says so without asking
-the sponsor. The sponsor pays within a gas budget per sign-up, and says when it's spent.
-
-The credit is spent on route fees before the deposit and can't be withdrawn. The node counts it with the deposit
-wherever it checks what agents can spend (`chain::spendable`). An owner who holds USDC of their own can still send it to
-the node: while the credit and the deposit together are below `deposit_floor_usdc` (0.5 USDC), the node moves
-Settlement's USDC from its wallet into the deposit, once a pass, on a live chain only (`chain::top_up`), and where the
-deployment's USDC is the chain's own gas token, it always leaves `gas_reserve_usdc` (0.25 USDC) in the wallet for gas.
-On the devnet nothing changes.
-
-```bash
-unbrowse-node start-funds                # where the node stands with the sponsor; signs up if it isn't set up yet
-```
-
-`funding` (the owner command) shows the fee credit, the gas budget left and whether the key is set up. The window
-offers the sign-up where the node needs it: "Get started: sign up for sponsored actions", on the welcome screen and the
-overview.
-
-## The peer network
-
-No node holds the whole map. Once its identity is unlocked, the node joins a Kademlia table (`crates/net`) and
-announces every site it has listed routes for under that site's key, its registrable domain. Every search with
-words also asks the network: a query naming a site asks the table for that site's providers, fetches their listings,
-and keeps each listing the chain shows as live and as that contributor's (`app/src/peers.rs`); a query naming no site
-falls back to matching every listed entry, the work an index node does. What comes back is ranked with the node's own
-routes as one list; the network gets 3 seconds when the node has a route of its own to answer with (15 when it has
-none), and a slower answer is left out.
-
-A peer enters the routing table, and its provider records are kept, only if the registry lists its peer ID under the
-identity it names and it sits where that identity's node must; several nodes of one identity count as one source.
-The registry is Arc's ERC-8004 IdentityRegistry (`app/src/erc8004.rs`): the node registers its owner's identity once,
-and its metadata names the node's peer ID and addresses; the block the identity was registered in fixes where its
-nodes sit. A new devnet forks Arc testnet, so it uses the real registry. A devnet that forks nothing
-(`UNBROWSE_DEVNET_FORK=none`, or offline) has no registry: there the identity is the wallet address and the folder of
-node ads in `~/.unbrowse-network` (`UNBROWSE_NETWORK_DIR` moves it) stands in. The design is spec §53 in the papers.
-
-A devnet lives on one machine, so its nodes listen on loopback. On a live chain a node listens on every interface,
-TCP and QUIC, on one port it picks once and keeps in `~/.unbrowse/peer-port.json` (`UNBROWSE_PEER_PORT` sets it), and
-publishes only addresses another machine could dial: its interface addresses (a LAN or tailnet address counts), those
-peers confirmed by dialling it back (AutoNAT), a relayed address when nobody can, and any the owner names in
-`UNBROWSE_ANNOUNCE` (comma-separated multiaddrs, such as a forwarded port). It writes them again only when they
-change. It serves the table while others reach it and only asks it while they don't; behind a router it is reached
-through a relay and hole punching.
+The detail: [MONEY.md](../docs/MONEY.md) (every cost, the split, decimals), [ONBOARDING.md](../docs/ONBOARDING.md) (the
+sponsored start), [SHARING.md](../docs/SHARING.md) (what is shared and how) and [NETWORK.md](../docs/NETWORK.md) (the
+peer network). The contracts are [`unbrowse-settlement`](../unbrowse-settlement).
 
 ## Usage telemetry
 
@@ -409,12 +292,11 @@ A node with no linked owner sends none.
 
 ```bash
 cargo test --workspace
-cargo test -p unbrowse-node-app peers -- --ignored   # two nodes on a local chain find each other's routes by site
+cargo test -p unbrowse-node-app peers -- --ignored   # on Anvil: two nodes find each other's routes by site
 ```
 
 Tests run their own chain (`UNBROWSE_DEVNET_PORT`) and their own home (`UNBROWSE_HOME`), so they never touch the
-owner's data. Tests that need the network are `#[ignore]`d. The passkey test drives a local headless Chrome (Chrome
-for Testing from `agent-browser install` will do) against a WebAuthn page it serves itself.
+owner's data. Every suite, and how to run the Anvil tests one per process: [TESTING.md](../docs/TESTING.md).
 
 ## Licence
 
