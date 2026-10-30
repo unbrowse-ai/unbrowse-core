@@ -472,7 +472,7 @@ export class UnbrowseOwner {
     return this.command("delist_all");
   }
 
-  /** Whether the node needs the funds to start: on a live chain, what its key lacks for gas. */
+  /** Whether the node needs the sponsored start: on a live chain, what its own key lacks for gas, and where it stands with the sponsor. */
   funding(): Promise<Funding> {
     return this.command("funding");
   }

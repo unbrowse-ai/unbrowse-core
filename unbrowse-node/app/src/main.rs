@@ -22,6 +22,7 @@ mod rpc;
 mod run;
 mod share;
 mod socket;
+mod sponsor;
 mod store;
 mod telemetry;
 #[cfg(test)]
@@ -1011,9 +1012,10 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `unbrowse-node start-funds`: on a live chain where the node's key can't pay its gas, the sign-in that brings the
-/// funds to start. It prints the page to open (and opens it), waits for the owner to sign in and link this node, then
-/// for the gas the site's faucet sends; the node carries on by itself once it arrives.
+/// `unbrowse-node start-funds`: on a live chain where the node's key can't pay its gas, the sign-in that starts its
+/// sponsored actions. It says where the node stands (its fee credit, the sponsor's gas budget left, whether its key is
+/// set up), and when it isn't set up yet, prints the page to open (and opens it), waits for the owner to sign in and
+/// link this node, then for its key to be set up for sponsored writes; the node carries on by itself from there.
 fn start_funds_cli(args: &[String]) -> i32 {
     if !args.is_empty() {
         eprintln!("usage: unbrowse-node start-funds");
@@ -1022,16 +1024,31 @@ fn start_funds_cli(args: &[String]) -> i32 {
     let done = (|| -> Result<(), String> {
         let f = owner_call("funding", serde_json::json!({}))?;
         let Some(net) = f["live"].as_str() else {
-            println!("the node runs on its devnet, which pays its own gas: there are no funds to start with to get");
+            println!("the node runs on its devnet, which pays its own gas: there's no sponsor to sign up with");
             return Ok(());
         };
+        let s = &f["sponsor"];
+        let usdc = |v: &serde_json::Value| v.as_f64().map(|x| format!("{x} USDC")).unwrap_or_else(|| "unknown".into());
+        if s["delegated"] == true {
+            println!(
+                "sponsored actions are on for this node on {net}: fee credit {}, gas budget left {} of {}",
+                usdc(&s["credit_usdc"]),
+                usdc(&s["budget_left_usdc"]),
+                usdc(&s["budget_usdc"])
+            );
+            println!("the sponsor pays the gas of the node's own Unbrowse actions; anything else needs the node's own gas");
+            return Ok(());
+        }
         if f["short"].is_null() {
             println!("this node's key can already pay its gas on {net}: nothing to get");
             return Ok(());
         }
         println!("{}", f["short"]["why"].as_str().unwrap_or_default());
+        if let Some(e) = s["error"].as_str() {
+            println!("the sponsor: {e}");
+        }
         let started = owner_call("link_start", serde_json::json!({}))?;
-        println!("sign up to receive the funds to start: open {}", started["url"].as_str().unwrap_or_default());
+        println!("sign up to start sponsored actions (the network pays the gas of your node's own actions, and a fee credit its first route fees): open {}", started["url"].as_str().unwrap_or_default());
         if started["opened"] == true {
             println!("(opened in your browser)");
         }
@@ -1044,19 +1061,19 @@ fn start_funds_cli(args: &[String]) -> i32 {
                 return Err(e.to_string());
             }
             if !said_linked && st["owner"].is_string() && st["funds"].is_string() {
-                println!("linked to {}; waiting for the funds…", st["owner"].as_str().unwrap_or_default());
+                println!("linked to {}; setting the node up for sponsored writes…", st["owner"].as_str().unwrap_or_default());
                 said_linked = true;
             }
             match st["funds"].as_str() {
                 Some("arrived") => {
-                    println!("the funds arrived: the node registers its identity, joins the network and lists its routes by itself now");
+                    println!("sponsored actions are on: the node registers its identity, joins the network and lists its routes by itself now");
                     return Ok(());
                 }
-                Some("timed_out") => return Err("the funds didn't arrive in 10 minutes: the sign-in page said why (each owner and node is granted once)".into()),
+                Some("timed_out") => return Err("the node wasn't set up for sponsored writes in 10 minutes: the sign-in page said why (each owner and node signs up once)".into()),
                 _ => {}
             }
             if st["waiting"] == false && st["funds"].is_null() {
-                return Err("the sign-in ended without asking for the funds; run `unbrowse-node start-funds` again".into());
+                return Err("the sign-in ended without signing up with the sponsor; run `unbrowse-node start-funds` again".into());
             }
         }
         Err("nothing happened in 30 minutes; run `unbrowse-node start-funds` again".into())
@@ -1692,8 +1709,8 @@ async fn claim_loop(n: &Arc<Node>) {
     }
 }
 
-/// Moves Settlement's USDC the wallet holds into the deposit, up to the owner's floor, at most once a pass: how the
-/// start grant becomes what agents pay with. Whether it deposited.
+/// Moves Settlement's USDC the wallet holds into the deposit while the fee credit and the deposit together are below
+/// the owner's floor, at most once a pass, for an owner who holds USDC of their own. Whether it deposited.
 pub async fn top_up(n: &Node) -> bool {
     let Ok(keys) = n.key() else { return false };
     let s = store::load_settings();

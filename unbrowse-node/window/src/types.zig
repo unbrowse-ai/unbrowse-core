@@ -252,9 +252,13 @@ pub const ShareRoute = struct {
 pub const ShareStatus = struct { mode: []const u8 = "used", per_day: f64 = 0, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
 /// What the node's key lacks for gas on a live chain.
 pub const GasShort = struct { have: f64 = 0, need: f64 = 0, why: []const u8 = "", chain_id: f64 = 0 };
-/// Whether the node needs the funds to start: `short` is null on the devnet and whenever its key can pay.
-pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, funds: ?[]const u8 = null };
-/// The owner's wallet linked to this node, a sign-in waited on, and the start funds it asked for.
+/// Where the node stands with the site's sponsor: whether its key is set up for sponsored writes, its fee credit and
+/// the gas budget the sponsor has left for it.
+pub const Sponsor = struct { enabled: bool = false, delegated: bool = false, credit_usdc: ?f64 = null, budget_usdc: ?f64 = null, budget_left_usdc: ?f64 = null, @"error": ?[]const u8 = null };
+/// Whether the node needs the sponsored start: `short` is null on the devnet and whenever its own key can pay, and
+/// `sponsor` says where it stands with the sponsor on a live chain.
+pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, funds: ?[]const u8 = null, sponsor: ?Sponsor = null };
+/// The owner's wallet linked to this node, a sign-in waited on, and the sponsored start it asked for.
 pub const OwnerLink = struct { owner: ?[]const u8 = null, waiting: bool = false, @"error": ?[]const u8 = null, funds: ?[]const u8 = null };
 
 /// The node's resources the window reads, each a command with no arguments
