@@ -9,11 +9,14 @@ mod frames;
 mod hands;
 mod import;
 mod learn;
+mod listing;
 mod network;
 mod passkey;
 mod peers;
 mod rank;
+mod recipe;
 mod run;
+mod share;
 mod socket;
 mod store;
 mod telemetry;
@@ -64,6 +67,8 @@ pub struct Node {
     events: api::Events,
     /// The peer network, once the node has joined it.
     net: std::sync::OnceLock<unbrowse_net::Net>,
+    /// Other nodes' bodies: which providers and entries this node sets aside, and the listings it checked.
+    share: share::Share,
 }
 
 type St<'a> = &'a Arc<Node>;
@@ -444,12 +449,23 @@ struct ChainStatus {
     up: bool,
     error: Option<String>,
     rpc: String,
+    /// `devnet`, or the live network the node runs on.
+    network: String,
     deployment: Option<chain::Deployment>,
 }
 
 fn chain_status(node: St) -> ChainStatus {
     let d = node.chain.deployment.lock().unwrap().clone();
-    ChainStatus { up: d.is_some(), error: node.chain_error.lock().unwrap().clone(), rpc: "Local devnet (Anvil)".into(), deployment: d }
+    let mut error = node.chain_error.lock().unwrap().clone();
+    let (network, rpc) = match node.chain.network() {
+        Some(net) => {
+            // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
+            error = error.or_else(|| node.chain.deployed().err());
+            (net.name.to_string(), chain::url().to_string())
+        }
+        None => (chain::DEVNET.to_string(), "Local devnet (Anvil)".into()),
+    };
+    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d }
 }
 
 async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
@@ -509,15 +525,33 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     if route.yours {
         return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
     }
-    if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
-        let why = "the suggested starting fee; it moves with demand and the market".to_string();
-        chain::set_fee(&node.chain, node.key()?, STARTING_FEE, Some(why)).await?;
+    if route.fetched.is_some() {
+        return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
     }
-    let tx = chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?;
+    // The body others will fetch, with nothing of the owner's in it; a route that can't be shared is refused here,
+    // before anything is written to the chain.
+    let body = recipe::of_route(&route)?;
+    let me = chain::owner_address(node.key()?)?;
+    let entry = chain::entry_by_hash(&node.chain, chain::entry_id(&id)).await?;
+    // A route listed and still live is listed again only as a new version of its body (R2.6): the entry stands.
+    let tx = match entry {
+        Some((by, e)) if e.live && by == me => route.listing.as_ref().map(|l| l.tx.clone()).unwrap_or_default(),
+        _ => {
+            if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
+                let why = "the suggested starting fee; it moves with demand and the market".to_string();
+                chain::set_fee(&node.chain, node.key()?, STARTING_FEE, Some(why)).await?;
+            }
+            chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?
+        }
+    };
+    // Signed, and under a posted root, before the network hears of it (R2.19).
+    let listed = listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body).await?;
     // Set on the record as it is now: a call that ran meanwhile keeps its stats.
     let listing = store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true };
     let route = store::update_route(&id, |r| r.listing = Some(listing))?.ok_or("the route was deleted while it was listed; delist the entry")?;
     peers::provide(node, &route.site).await;
+    // Its body is served from here: callers fetch it, pay for it and run it themselves (R7.1).
+    share::provide(node, &listed.listing.content_id, true).await;
     let _ = node.events.emit("activity", ());
     Ok(route)
 }
@@ -753,26 +787,48 @@ fn terms_cli(args: &[String]) -> i32 {
     }
 }
 
-/// `unbrowse-node network [on|off]`: whether the node joins the peer network, or turning that on or off. Turning it
-/// off takes effect when the node next starts; turning it on, as soon as the running node sees it.
+/// `unbrowse-node network [on|off|light|full]`: whether the node joins the peer network, or turning that on or off, or
+/// light mode on (`light`) or off (`full`). Turning it off, and either mode, take effect when the node next starts;
+/// turning it on, as soon as the running node sees it.
 fn network_cli(args: &[String]) -> i32 {
-    let set = match args.first().map(String::as_str) {
+    let mut s = store::load_settings();
+    let said = match args.first().map(String::as_str) {
         None => {
-            println!("{}", if network_on() { "on: the node joins the peer network" } else { "off: the node stays off the peer network" });
+            let how = if !network_on() {
+                "off: the node stays off the peer network"
+            } else if s.light {
+                "on, light: the node asks the peer network, answers no lookups and seeds no body it fetched"
+            } else {
+                "on: the node joins the peer network and seeds the route bodies it fetched"
+            };
+            println!("{how}");
             return 0;
         }
-        Some("on") => true,
-        Some("off") => false,
+        Some("on") => {
+            s.peer_network = true;
+            "on: the node joins the peer network"
+        }
+        Some("off") => {
+            s.peer_network = false;
+            "off: the node stays off the peer network from its next start (`unbrowse restart` now)"
+        }
+        // Light mode: the node still finds and fetches other nodes' routes, and serves its own listed routes' bodies.
+        Some("light") => {
+            s.light = true;
+            "light: from its next start the node only asks the peer network and seeds no body it fetched (`unbrowse restart` now)"
+        }
+        Some("full") => {
+            s.light = false;
+            "full: from its next start the node answers lookups and seeds the route bodies it fetched (`unbrowse restart` now)"
+        }
         _ => {
-            eprintln!("usage: unbrowse-node network [on|off]");
+            eprintln!("usage: unbrowse-node network [on|off|light|full]");
             return 2;
         }
     };
-    let mut s = store::load_settings();
-    s.peer_network = set;
     match store::save_settings(&s) {
         Ok(()) => {
-            println!("{}", if set { "on: the node joins the peer network" } else { "off: the node stays off the peer network from its next start (`unbrowse restart` now)" });
+            println!("{said}");
             0
         }
         Err(e) => {
@@ -780,6 +836,80 @@ fn network_cli(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `unbrowse-node chain …`: which chain the node runs on, from a shell.
+///
+///   unbrowse-node chain                 the chain, its RPC, and whether its Settlement is deployed
+///   unbrowse-node chain <name>          devnet (the node's own Anvil), arc-testnet or arc-mainnet, from the next start
+///   unbrowse-node chain deploy          deploys UNB and Settlement to the live chain, signed by the owner's key, and
+///                                       writes ~/.unbrowse/networks/<name>.json
+fn chain_cli(args: &[String]) -> i32 {
+    let done = match args.first().map(String::as_str) {
+        None => chain_show(),
+        Some("deploy") if args.len() == 1 => chain_deploy(),
+        Some(name) if args.len() == 1 && chain::names().contains(&name) => {
+            let mut s = store::load_settings();
+            s.chain = name.into();
+            store::save_settings(&s).map(|_| {
+                println!("{name}: the node runs on it from its next start (`unbrowse restart` now)");
+                if let Some(env) = std::env::var("UNBROWSE_CHAIN").ok().filter(|e| !e.trim().is_empty() && e != name) {
+                    println!("UNBROWSE_CHAIN={env} is set in this shell, and a node started from it runs on {env} instead");
+                }
+            })
+        }
+        _ => {
+            eprintln!("usage: unbrowse-node chain [{} | deploy]", chain::names().join(" | "));
+            return 2;
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// What `chain` says with no argument. It reads the setting and the network's file, never the chain.
+fn chain_show() -> Result<(), String> {
+    let why = match std::env::var("UNBROWSE_CHAIN").ok().filter(|e| !e.trim().is_empty()) {
+        Some(_) => "UNBROWSE_CHAIN",
+        None => "the setting",
+    };
+    match chain::chosen()? {
+        chain::Mode::Devnet => println!("devnet ({why}): the node's own Anvil on 127.0.0.1, with test UNB from its faucet"),
+        chain::Mode::Live(l) => {
+            println!("{} ({why}), chain {}, RPC {}", l.net.name, l.net.chain_id, l.rpc);
+            let home = chain::home_network_file(l.net);
+            let from = if home.exists() { home.display().to_string() } else { format!("the built-in networks/{}.json", l.net.name) };
+            match chain::network_file(l.net)?.deployment {
+                Some(d) => println!("Settlement {:#x}, UNB {:#x}, from block {} ({from})", d.settlement, d.unb, d.block),
+                None => println!("Settlement isn't deployed on {} yet ({from}); the owner deploys it with `unbrowse-node chain deploy`", l.net.name),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `chain deploy`: the shared contracts on the live chain, signed by the owner's key, then what to copy into the
+/// repository so every node on the network uses them.
+fn chain_deploy() -> Result<(), String> {
+    let chain::Mode::Live(l) = chain::chosen()? else {
+        return Err("`chain deploy` is for a live chain (`unbrowse-node chain arc-testnet` first); the devnet deploys its own contracts when it starts".into());
+    };
+    let keys = root_store()?;
+    let owner = open_identity(keys.as_ref())?.address;
+    println!("deploying UNB and Settlement on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref()))?;
+    let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
+    println!("deployed on {}: Settlement {:#x}, UNB {:#x}, in block {}", l.net.name, d.settlement, d.unb, d.block);
+    println!("wrote {}: this node uses it from its next start", path.display());
+    println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
+    println!("{}", serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?);
+    Ok(())
 }
 
 /// `unbrowse-node vault …`: the owner's logins from a shell, with no window: the same ones the window's Vault shows. Nothing here needs the node running. Revealing a password stays in the window: a shell's scrollback
@@ -1205,6 +1335,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("chain") {
+        std::process::exit(chain_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("passkey") {
         std::process::exit(passkey_cli(&args[2..]));
     }
@@ -1248,6 +1381,7 @@ fn main() {
             chain_error: std::sync::Mutex::new(None),
             events: api::Events::default(),
             net: std::sync::OnceLock::new(),
+            share: share::Share::default(),
         });
         // The browser walks and browsing launch: the one found, or Chrome for Testing downloaded when there's none.
         browsers::apply();
@@ -1268,7 +1402,11 @@ fn main() {
         let n = node.clone();
         tokio::spawn(async move {
             match n.chain.start().await {
-                Ok(_) => {
+                Ok(d) => {
+                    if let Some(net) = n.chain.network() {
+                        let settlement = d.map(|d| format!("Settlement {:#x}", d.settlement)).or_else(|| n.chain.deployed().err()).unwrap_or_default();
+                        eprintln!("chain: {} at {}; {settlement}", net.name, chain::url());
+                    }
                     n.events.emit("chain", ());
                     // Wait for identity, then advertise this node so others on the network can reach it: on unless
                     // the owner opted out, and joined as soon as they turn it back on.
@@ -1299,7 +1437,8 @@ fn main() {
                 }
             }
             loop {
-                if !n.unlocked() {
+                // On a live network with no Settlement deployed there is nothing to claim or price.
+                if !n.unlocked() || n.chain.deployed().is_err() {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     continue;
                 }

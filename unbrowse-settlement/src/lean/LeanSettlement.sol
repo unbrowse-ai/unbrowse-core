@@ -208,6 +208,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     mapping(bytes32 => uint256) public escrow;
     mapping(bytes32 => address) public domainOwner;
 
+    /// @dev listing root => the block it was first posted in (zero: never posted).
+    mapping(bytes32 => uint64) private _rootBlock;
+
     // ─────────────────────────────────────────────────────────────── events
 
     event Deposited(address indexed payer, uint256 amount);
@@ -234,6 +237,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     );
     event DomainBound(bytes32 indexed domainHash, string domain, address indexed owner);
     event EscrowClaimed(bytes32 indexed domainHash, address indexed owner, uint256 amount);
+    event RootPosted(bytes32 indexed root, address indexed poster, uint64 blockNumber);
     event Vesting(address indexed who, uint64 epoch, uint256 amount);
     event VestedWithdrawn(address indexed who, uint256 amount);
 
@@ -269,6 +273,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error InsufficientDeposit();
     error LengthMismatch();
     error BadDomain();
+    error ZeroRoot();
 
     constructor(
         IERC20 usdc_,
@@ -740,6 +745,26 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     {
         Entry storage e = _entries[entryId];
         return (e.contributor, e.domainHash, feeOf[e.contributor], e.live);
+    }
+
+    // ─────────────────────────────────────────────────────────────── listing roots
+
+    /// @notice Posts the Merkle root of a batch of listing hashes (protocol R2.17). Anyone may,
+    ///         at any time, with no bond: a root only proves that each listing under it existed
+    ///         by the block it was first posted in, so posting one costs others nothing. A root
+    ///         posted again keeps its first block: a later post can't move a listing's priority.
+    ///         The poster publishes the leaf list off chain, beside the listings.
+    function postRoot(bytes32 root) external {
+        if (root == bytes32(0)) revert ZeroRoot();
+        if (_rootBlock[root] != 0) return;
+        uint64 at = uint64(block.number);
+        _rootBlock[root] = at;
+        emit RootPosted(root, msg.sender, at);
+    }
+
+    /// @notice The block a listing root was first posted in; zero when it never was.
+    function rootBlock(bytes32 root) external view returns (uint64) {
+        return _rootBlock[root];
     }
 
     // ─────────────────────────────────────────────────────────────── holding

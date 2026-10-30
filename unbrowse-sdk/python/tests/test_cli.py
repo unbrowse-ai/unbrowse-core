@@ -31,6 +31,9 @@ class Cli(unittest.TestCase):
         self.assertEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), ("unbrowse-node", ["session", "import", "github.com", "--from", "cookies.txt"]))
         self.assertEqual(route(["terms", "accept"]), ("unbrowse-node", ["terms", "accept"]))
         self.assertEqual(route(["network", "off"]), ("unbrowse-node", ["network", "off"]))
+        # Which chain the node runs on, and deploying the shared contracts to it, are the node's.
+        self.assertEqual(route(["chain", "arc-testnet"]), ("unbrowse-node", ["chain", "arc-testnet"]))
+        self.assertEqual(route(["chain", "deploy"]), ("unbrowse-node", ["chain", "deploy"]))
         self.assertEqual(route(["passkey", "import", "bitwarden.json"]), ("unbrowse-node", ["passkey", "import", "bitwarden.json"]))
         self.assertEqual(route(["do", "search", "--url", "https://x.test"]), ("unb", ["do", "search", "--url", "https://x.test"]))
 

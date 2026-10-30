@@ -1161,6 +1161,51 @@ contract LeanSettlementTest is Test {
         assertEq(target, base1);
     }
 
+    // ─────────────────────────────────────────── listing roots
+
+    function test_postRoot_anyoneWithNoBond_recordsTheBlock() public {
+        address stranger = makeAddr("stranger");
+        bytes32[] memory leaves = new bytes32[](3);
+        leaves[0] = keccak256("listing-1");
+        leaves[1] = keccak256("listing-2");
+        leaves[2] = keccak256("listing-3");
+        bytes32 root = Merkle.root(leaves);
+        vm.roll(42);
+        uint256 held = unb.balanceOf(address(s));
+        vm.expectEmit(true, true, false, true, address(s));
+        emit LeanSettlement.RootPosted(root, stranger, 42);
+        vm.prank(stranger);
+        s.postRoot(root);
+        assertEq(s.rootBlock(root), 42);
+        // Nothing was asked of the poster: no bond posted, no token moved.
+        (uint256 filled,,, uint64 joined,,) = s.bondOf(stranger);
+        assertEq(filled, 0);
+        assertEq(joined, 0);
+        assertEq(unb.balanceOf(address(s)), held);
+    }
+
+    function test_postRoot_postedAgainKeepsItsFirstBlock() public {
+        bytes32 root = keccak256("root");
+        vm.roll(10);
+        vm.prank(contributor);
+        s.postRoot(root);
+        vm.roll(99);
+        vm.recordLogs();
+        vm.prank(contributor2);
+        s.postRoot(root);
+        assertEq(vm.getRecordedLogs().length, 0, "a repeat post says nothing");
+        assertEq(s.rootBlock(root), 10, "a later post never moves a listing's priority");
+    }
+
+    function test_postRoot_refusesTheZeroRoot() public {
+        vm.expectRevert(LeanSettlement.ZeroRoot.selector);
+        s.postRoot(bytes32(0));
+    }
+
+    function test_rootBlock_aRootNeverPostedReadsZero() public view {
+        assertEq(s.rootBlock(keccak256("never posted")), 0);
+    }
+
     function test_constructorViews() public view {
         assertEq(address(s.unb()), address(unb));
         assertEq(address(s.usdc()), address(usdc));

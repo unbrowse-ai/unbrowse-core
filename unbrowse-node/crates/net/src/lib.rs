@@ -4,16 +4,28 @@
 //! - `site`: the key a site is found under, its registrable domain.
 //! - `position`: where a node sits in the table, fixed by its identity so it can't aim at a site's key.
 //! - `admission`: which peers enter the routing table and whose provider records are kept.
-//! - `node`: the running swarm and the handle the node uses: provide a site, find a site's listings.
+//! - `reach`: which of a node's addresses another machine could dial, and so are published.
+//! - `body`: route bodies by content id: the key their providers are recorded under, and `/unbrowse/body/1`, where a
+//!   caller asks a provider for one, paying for it. Bodies are opaque bytes here.
+//! - `providers`: which of a body's providers a caller still tries, on R7.20's doubling schedule.
+//! - `node`: the running swarm and the handle the node uses: provide a site, find a site's listings; provide, find
+//!   and fetch a body.
 
 pub mod admission;
+pub mod body;
 pub mod node;
 pub mod position;
+pub mod providers;
+pub mod reach;
 pub mod site;
 
 pub use admission::{admit, Claim, Identity, Refusal, Registry, Rules};
+pub use body::{body_key, Bodies, FetchError, NoBodies, BODY_PROTOCOL, MAX_BODY_BYTES, MAX_BODY_PROVIDERS, MAX_CONTENT_ID_BYTES, MAX_PAYMENT_BYTES};
 pub use libp2p::identity::Keypair;
+pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use node::{Config, Found, Listing, Listings, Net, Serve, Standing, KAD_PROTOCOL};
 pub use position::{grind, placed, position, target};
+pub use providers::{exclusion, Providers, MAX_EXCLUSION};
+pub use reach::{dialable, listen_all, published};
 pub use site::{site_key, site_of};
