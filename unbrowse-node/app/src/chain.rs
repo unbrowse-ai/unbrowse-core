@@ -66,6 +66,14 @@ sol!(
     UnbrowseAccount,
     "contracts/UnbrowseAccount.json"
 );
+sol! {
+    /// What the node reads of Settlement's DNSSEC verifier (`FixedDNSSEC`, made by Settlement's own constructor, so its
+    /// code is part of Settlement's): the trust anchors it proves domains from.
+    #[sol(rpc)]
+    interface DnssecVerifier {
+        function anchors() external view returns (bytes);
+    }
+}
 
 /// The devnet's port; `UNBROWSE_DEVNET_PORT` moves it (tests run their own chain beside the app's).
 fn port() -> u16 {
@@ -77,6 +85,18 @@ const EPOCH: u64 = 86_400;
 pub const BOND_FLOOR: u64 = 50_000;
 pub const BOND_OPEN: u64 = 250_000;
 const UNBOND: u64 = 30;
+/// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`). The spec leaves it
+/// OPEN for the owner; two weeks, as long as a claim vests, gives a domain's real owner time to notice a hijacked
+/// record and prove a newer one before any USDC moves.
+pub const ESCROW_WAIT: u64 = 14;
+/// The DNSSEC trust anchors every Settlement this node deploys proves domains from (R4.14): the IANA root's DS records
+/// for KSK-2017 (key tag 20326) and KSK-2024 (38696), algorithm 8, SHA-256, in the wire form ENS's verifier reads
+/// (https://data.iana.org/root-anchors/root-anchors.xml). A live network's Settlement with other anchors is refused
+/// (`usable`), so a test zone's root never decides a real domain's escrow.
+pub const ROOT_ANCHORS: [u8; 94] = alloy::hex!(
+    "00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d"
+    "00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16"
+);
 /// What a stand-in pool is seeded with when its deployer mints both tokens, in whole tokens of each: one USDC a UNB,
 /// deep enough that a day of a devnet's claims barely moves it (Settlement refuses a swap that would move it 1%).
 const POOL_SEED: u64 = 1_000_000;
@@ -274,7 +294,16 @@ async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result
     // Every amount on it is counted in its USDC's decimals, so they are the token's own word, not the file's: a file
     // written by hand, or before they were recorded, may say none or other ones.
     let usdc_decimals = USDC::new(d.usdc, p).decimals().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's USDC on {}: {e}", net.name)))?;
-    Ok(Deployment { usdc_decimals, ..d.clone() })
+    // The code hash covers the verifier's code, which Settlement's constructor makes, but not the trust anchors it was
+    // given: a Settlement on any root but the DNS's own would let whoever signs that root decide every site's escrow.
+    let s = LeanSettlement::new(d.settlement, p);
+    let dnssec = s.dnssec().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's DNSSEC verifier on {}: {e}", net.name)))?;
+    let anchors = DnssecVerifier::new(dnssec, p).anchors().call().await.map_err(|e| Missing::Unreachable(format!("reading its trust anchors on {}: {e}", net.name)))?;
+    if anchors.as_ref() != ROOT_ANCHORS {
+        return Err(Missing::Absent(format!("Settlement on {} proves domains from other trust anchors than the DNS root's; update the network file", net.name)));
+    }
+    let escrow_wait = s.escrowWait().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's escrow wait on {}: {e}", net.name)))?;
+    Ok(Deployment { usdc_decimals, dnssec, escrow_wait, ..d.clone() })
 }
 
 // ---- amounts ----
@@ -373,11 +402,17 @@ pub struct Deployment {
     #[serde(default = "eighteen")]
     pub usdc_decimals: u8,
     pub unb: Address,
-    /// The UNB/USDC pool Settlement was deployed with (R9.27). The platform may name another later
-    /// (`LeanSettlement.setPool`), so the pool it swaps through now is `LeanSettlement.pool()`.
+    /// The UNB/USDC pool Settlement swaps through (R9.27), fixed when it was deployed: nobody can name another.
     #[serde(default)]
     pub pool: Address,
     pub settlement: Address,
+    /// Settlement's DNSSEC verifier (`LeanSettlement.dnssec()`), made by its constructor on `ROOT_ANCHORS`; zero in a
+    /// deployment made before it existed.
+    #[serde(default)]
+    pub dnssec: Address,
+    /// The epochs a proven domain waits before its escrow is released (`LeanSettlement.escrowWait()`).
+    #[serde(default)]
+    pub escrow_wait: u64,
     /// The EIP-7702 delegate (`UnbrowseAccount`) a node's key points at so that a sponsor can pay the gas of writes the
     /// key signed. One per network, deployed beside Settlement; zero in a deployment made before it existed.
     #[serde(default)]
@@ -397,6 +432,8 @@ impl Default for Deployment {
             unb: Address::ZERO,
             pool: Address::ZERO,
             settlement: Address::ZERO,
+            dnssec: Address::ZERO,
+            escrow_wait: 0,
             delegate: Address::ZERO,
             chain_id: 0,
             block: 0,
@@ -767,8 +804,9 @@ pub struct PoolSeed {
 /// faucets the signer then owns, and a constant-product pool of the two, seeded with `seed`. The seed of a token the
 /// signer deployed is minted; of one the network has, it comes from the signer's own balance, checked before anything
 /// is sent. With no seed, a pool of two test tokens gets `POOL_SEED` of each, and a deploy that would stand one up
-/// beside a network's own token is refused: how much of real money goes into it is never assumed. The signer is Settlement's admin and
-/// platform-share recipient, and so the one who may name another pool later.
+/// beside a network's own token is refused: how much of real money goes into it is never assumed. The signer is
+/// Settlement's platform-share recipient and has no other power over it: the pool, the DNSSEC trust anchors
+/// (`ROOT_ANCHORS`) and the escrow wait (`ESCROW_WAIT`) are fixed by the deploy.
 async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test_usdc_decimals: u8, seed: Option<PoolSeed>) -> Result<Deployment, String> {
     let me = signer.address();
     let platform = me;
@@ -836,16 +874,30 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
         }
     };
     let receipt = crate::rpc::mined!(
-        LeanSettlement::deploy_builder(&p, usdc, token, EPOCH, unb_units(BOND_FLOOR as f64), unb_units(BOND_OPEN as f64), UNBOND, platform, pool),
+        LeanSettlement::deploy_builder(
+            &p,
+            usdc,
+            token,
+            EPOCH,
+            unb_units(BOND_FLOOR as f64),
+            unb_units(BOND_OPEN as f64),
+            UNBOND,
+            platform,
+            pool,
+            Bytes::from_static(&ROOT_ANCHORS),
+            ESCROW_WAIT
+        ),
         "deploy Settlement"
     );
     let settlement = made("Settlement", &receipt)?;
+    // Its constructor made the verifier.
+    let dnssec = LeanSettlement::new(settlement, &p).dnssec().call().await.map_err(|e| format!("reading Settlement's DNSSEC verifier: {e}"))?;
     // Settlement's logs start in the block that made it.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
     // The delegate holds no state and names no other contract, so one per network serves every node's key.
     let delegate = made("the account delegate", &crate::rpc::mined!(UnbrowseAccount::deploy_builder(&p), "deploy the account delegate"))?;
     let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
-    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, delegate, chain_id, block, code: code_hash() })
+    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, escrow_wait: ESCROW_WAIT, delegate, chain_id, block, code: code_hash() })
 }
 
 /// The contracts a network names, checked before anything is sent: each is a contract, a named pool's pair fills in
@@ -881,7 +933,7 @@ async fn named(p: &impl Provider, existing: &Existing) -> Result<Existing, Strin
 }
 
 /// Deploys the contracts every node on a live network shares, signed by the owner's key: Settlement, with the owner as
-/// its admin and platform-share recipient, on the USDC, UNB and pool the network's file names under `existing`, and a
+/// its platform-share recipient (its only part in it), on the USDC, UNB and pool the network's file names under `existing`, and a
 /// stand-in for each it doesn't (test tokens whose faucets the owner then holds, a pool seeded with `seed`). Only the owner runs this, by
 /// hand (`unbrowse-node chain deploy`); never when the network's file already names a Settlement on chain, since a
 /// second one would split the network. Writes the owner's copy of the network's file, and returns where.
@@ -908,8 +960,9 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
 /// its writes (`gas_short`). Each write is still checked against its own estimate as it is sent (`short_of`), and a
 /// claim is sized to what the node holds (`claim_fits`).
 pub(crate) const WRITE_GAS: u64 = 1_000_000;
-/// The gas deploying the tokens, the pool, seeding it and Settlement take together, with room.
-const DEPLOY_GAS: u64 = 14_000_000;
+/// The gas deploying the tokens, the pool, seeding it and Settlement (with the DNSSEC verifier its constructor makes)
+/// take together, with room: about 11.6 million on a local Anvil.
+const DEPLOY_GAS: u64 = 16_000_000;
 
 /// A provider that signs as `signer`, paying its own gas. Nothing is checked ahead: each write checks its own gas as
 /// it is sent (`rpc::mined!`).
@@ -1132,7 +1185,8 @@ pub struct WalletView {
     pub held: f64,
     pub unb_held: f64,
     pub deposit: f64,
-    /// The fee credit left (`creditOf`): route fees only, spent before the deposit, never withdrawn.
+    /// The trial credit left (`creditOf`): spent only by lines marked as paid from credit, which pay nobody, and never
+    /// withdrawn.
     pub credit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
@@ -1144,6 +1198,9 @@ pub struct WalletView {
     pub bond_unbonding: f64,
     pub bond_unbond_epoch: u64,
     pub bond_join_epoch: u64,
+    /// Whether the wallet has left (R6.14) and not listed since: its whole bond is unbonding and its entries are out of
+    /// the live set.
+    pub bond_left: bool,
     pub join_price: f64,
     pub earned: Earned,
     /// Earnings still vesting (locked until §33's vesting window passes) and those vested and withdrawable now, in USDC.
@@ -1203,6 +1260,7 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         bond_unbonding: unb_f(bond.unbonding),
         bond_unbond_epoch: bond.unbondAt,
         bond_join_epoch: bond.joinedEpoch,
+        bond_left: bond.left,
         join_price: unb_f(join_price),
         earned: earned(&p, &d, me).await.unwrap_or_default(),
         vesting: d.usdc_f(vesting),
@@ -1329,9 +1387,9 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
 }
 
 /// On a live chain with Settlement, moves Settlement's USDC that the node's wallet holds into its deposit while what
-/// agents can pay from, the fee credit and the deposit together, is below `floor`: as much as brings it up to the
-/// floor, no more, so USDC the owner keeps in the wallet for something else stays there, and an owner whose sign-up
-/// credit covers the floor deposits nothing. It moves only USDC the wallet holds: a node with none deposits nothing.
+/// agents' paid lines can be drawn on, the deposit, is below `floor`: as much as brings it up to the floor, no more,
+/// so USDC the owner keeps in the wallet for something else stays there. Trial credit doesn't count: it pays only
+/// credit lines. It moves only USDC the wallet holds: a node with none deposits nothing.
 /// One deposit a call; the devnet's owner deposits by hand. What it deposited, if anything.
 ///
 /// When the deployment's USDC is the chain's gas token (the network's own USDC interface, `arc::Network::usdc`), the
@@ -1347,7 +1405,7 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    let deposited = s.account(me).call().await.map_err(|e| e.to_string())?.balance.saturating_add(s.creditOf(me).call().await.map_err(|e| e.to_string())?);
+    let deposited = s.account(me).call().await.map_err(|e| e.to_string())?.balance;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     // Both in the deployment's USDC units: the reserve rounded up, so at least it stays for gas, and the floor down.
     let held = if gas_is_usdc(net, &d) {
@@ -1661,6 +1719,10 @@ pub struct Receipt {
     /// none.
     #[serde(default)]
     pub holders: Option<Vec<Address>>,
+    /// Whether the line is paid from the payer's trial credit (`Line.credit`): it draws on the credit alone and pays
+    /// nobody (R3.35). Every line the node writes today is a paid line.
+    #[serde(default)]
+    pub credit: bool,
 }
 
 fn receipts_path(agent: u32, epoch: u64) -> PathBuf {
@@ -1884,6 +1946,7 @@ fn write_line(
         at: store::now(),
         entry: Some(entry),
         holders: Some(holders),
+        credit: false,
     };
     all.push(r.clone());
     // A passed line is written only within the cap as it stands now (a failed one adds nothing, and an owner may
@@ -1910,15 +1973,23 @@ fn line_of(r: &Receipt, decimals: u8) -> LeanSettlement::Line {
         amount: usdc_fee_units(r.amount, decimals),
         passed: r.passed,
         holders: r.holders.clone().unwrap_or_default(),
+        credit: r.credit,
     }
 }
 
 /// The Merkle leaf the contract computes for a line (`lineLeaf`): OpenZeppelin's double hash over the line, with
-/// the holders packed as 32-byte words.
+/// the holders packed as 32-byte words, and whether it is paid from credit last.
 pub fn line_leaf(l: &LeanSettlement::Line) -> FixedBytes<32> {
     use alloy::sol_types::SolValue;
     let packed: Vec<u8> = l.holders.iter().flat_map(|h| h.into_word().0).collect();
-    keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed)).abi_encode_params()))
+    keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed), l.credit).abi_encode_params()))
+}
+
+/// One line as a batch of one, the one way Settlement takes a single line (`claimBatch`).
+macro_rules! one_line {
+    ($s:expr, $v:expr, $sig:expr, $l:expr, $proof:expr) => {
+        $s.claimBatch(vec![$v.clone()], vec![$sig.clone()], vec![$l.clone()], vec![$proof.to_vec()])
+    };
 }
 
 /// The key the contract marks a claimed line spent under (`spentLine`).
@@ -2154,19 +2225,23 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let open: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
     let paid = s.claimedOf(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?;
     let cap = s.termsFor(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?.capPerEpoch;
-    // A claim draws on the payer's fee credit first, then its whole deposit.
-    let credit = s.creditOf(v.payer).call().await.map_err(|e| e.to_string())?;
-    let mut room = s.account(v.payer).call().await.map_err(|e| e.to_string())?.balance.saturating_add(credit);
+    // A paid line draws on the payer's whole deposit, a credit line on its trial credit alone.
+    let mut credit = s.creditOf(v.payer).call().await.map_err(|e| e.to_string())?;
+    let mut room = s.account(v.payer).call().await.map_err(|e| e.to_string())?.balance;
     let mut under_cap = cap.saturating_sub(paid);
     let mut under_voucher = v.cumulative.saturating_sub(paid);
     for i in open {
         let l = &run.lines[i];
         if s.spentLine(spent_key(v, line_leaf(l))).call().await.map_err(|e| e.to_string())? {
             spent.push(i);
-        } else if l.amount > room {
+        } else if l.amount > if l.credit { credit } else { room } {
             // The deposit may grow again before the window closes: left for a later try.
-        } else if l.amount <= under_cap && l.amount <= under_voucher && s.claim(v.clone(), run.sig.clone(), l.clone(), run.proofs[i].clone()).call().await.is_ok() {
-            room -= l.amount;
+        } else if l.amount <= under_cap && l.amount <= under_voucher && one_line!(s, v, run.sig, l, run.proofs[i]).call().await.is_ok() {
+            if l.credit {
+                credit -= l.amount;
+            } else {
+                room -= l.amount;
+            }
             under_cap -= l.amount;
             under_voucher -= l.amount;
             todo.push(i);
@@ -2216,11 +2291,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         let whole: Vec<Vec<usize>> = if batch_of(batch).call().await.is_ok() { vec![batch.to_vec()] } else { batch.iter().map(|&i| vec![i]).collect() };
         for part in whole {
             let sent: Result<String, String> = async {
-                Ok(if let [i] = part[..] {
-                    send!(s.claim(v.clone(), run.sig.clone(), run.lines[i].clone(), run.proofs[i].clone()), "claiming a line")
-                } else {
-                    send!(batch_of(&part), "claiming")
-                })
+                Ok(if part.len() == 1 { send!(batch_of(&part), "claiming a line") } else { send!(batch_of(&part), "claiming") })
             }
             .await;
             match sent {
@@ -2301,6 +2372,9 @@ pub struct PaidLine {
     pub passed: bool,
     pub holders: Vec<Address>,
     pub proof: Vec<FixedBytes<32>>,
+    /// Paid from the payer's trial credit, so it pays nobody (R3.35): a server knows before it serves.
+    #[serde(default)]
+    pub credit: bool,
 }
 
 impl PaidLine {
@@ -2320,6 +2394,7 @@ impl PaidLine {
             passed: l.passed,
             holders: l.holders.clone(),
             proof: proof.clone(),
+            credit: l.credit,
         })
     }
 
@@ -2328,7 +2403,7 @@ impl PaidLine {
     }
 
     pub fn line(&self) -> LeanSettlement::Line {
-        LeanSettlement::Line { index: self.index, entryId: self.entry_id, amount: self.amount, passed: self.passed, holders: self.holders.clone() }
+        LeanSettlement::Line { index: self.index, entryId: self.entry_id, amount: self.amount, passed: self.passed, holders: self.holders.clone(), credit: self.credit }
     }
 }
 
@@ -2407,7 +2482,7 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
             gone.push(owed_key(&o));
             continue;
         }
-        if s.claim(v, o.signature.clone(), l, o.proof.clone()).call().await.is_ok() {
+        if one_line!(s, v, o.signature, l, o.proof).call().await.is_ok() {
             todo.push(o);
         }
     }
@@ -2450,7 +2525,7 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
             }
         } else {
             for o in part {
-                let one = s.claim(o.voucher(), o.signature.clone(), o.line(), o.proof.clone());
+                let one = one_line!(s, o.voucher(), o.signature, o.line(), o.proof);
                 let sent: Result<String, String> = async { Ok(send!(one, "claiming a served call")) }.await;
                 if let Ok(t) = sent {
                     tx = Some(t);
@@ -2510,19 +2585,16 @@ pub async fn withdraw_vested(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Res
     Ok(Some(tx))
 }
 
-/// What a payer can still be drawn on for: its fee credit (`creditOf`), which a claim spends first, and its deposit
-/// less any withdrawal it has asked for.
+/// What a payer's paid lines can still be drawn on for: its deposit less any withdrawal it has asked for. Its trial
+/// credit (`credit_of`) pays only credit lines, so it isn't in this.
 pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    let s = LeanSettlement::new(d.settlement, &p);
-    let deposit = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
-    let credit = s.creditOf(payer).call().await.map_err(|e| e.to_string())?;
-    Ok(deposit.saturating_add(credit))
+    LeanSettlement::new(d.settlement, &p).spendable(payer).call().await.map_err(|e| e.to_string())
 }
 
-/// The fee credit a payer has left: route fees only, granted by the platform at sign-up, spent before the deposit and
-/// never withdrawn.
+/// The trial credit a payer has left: granted once it holds the eligibility deposit, at most $0.10 for life, spent only
+/// by credit lines, which pay nobody and return its USDC to the granter, and never withdrawn.
 pub async fn credit_of(chain: &Chain, payer: Address) -> Result<f64, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
@@ -2763,7 +2835,7 @@ mod tests {
         assert!(f.deployment.is_none(), "absent: no deployment recorded");
         assert_eq!(f.registry_from, Some(7));
 
-        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), delegate: Address::repeat_byte(5), chain_id: net.chain_id, block: 9, code: code_hash() };
+        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), escrow_wait: ESCROW_WAIT, delegate: Address::repeat_byte(5), chain_id: net.chain_id, block: 9, code: code_hash() };
         let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
         store::write_json(&home, &mine).unwrap();
         let f = read_network_file(net, &home, shipped).unwrap();
@@ -2795,8 +2867,8 @@ mod tests {
     }
 
     /// USDC an owner sends to the node's address lands in its wallet (a deposit credits whoever sends it); the node
-    /// moves it into its deposit, up to the floor, once a call, on a live chain only, counting its fee credit toward
-    /// the floor. Here with a test USDC of the network's own making (18 decimals), whose balance is apart from the gas,
+    /// moves it into its deposit, up to the floor, once a call, on a live chain only, never counting its trial credit
+    /// toward the floor. Here with a test USDC of the network's own making (18 decimals), whose balance is apart from the gas,
     /// so none of it is held back.
     /// `cargo test -p unbrowse-node-app top_up -- --ignored` (needs Anvil).
     #[tokio::test]
@@ -2844,20 +2916,24 @@ mod tests {
         assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "the deposit is at the floor");
         assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), Some(0.5), "up to a higher floor, and no more");
         assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), d.usdc_units(1.5));
-        // Fee credit counts toward the floor: with 1.0 deposited and 1.0 of credit, a floor of 2.0 is met, and the
-        // wallet's USDC stays the owner's.
+        // Trial credit doesn't count toward the floor: it pays only credit lines. With the 5.00 eligibility deposit
+        // in, a sponsor may grant 0.10 of it (and no more), and a floor of 5.5 still moves 0.5 from the wallet.
+        send_usdc(&operator, &d, me, 4.0).await.unwrap();
+        assert_eq!(top_up(&chain, &node, 5.0, 0.25).await.unwrap(), Some(4.0), "up to the eligibility deposit");
         async {
             let op = as_signer(owner_signer(&operator).unwrap()).await.unwrap();
             let _ = send_usdc(&operator, &d, owner_address(&operator).unwrap(), 1.0).await;
             let _ = crate::rpc::mined!(USDC::new(d.usdc, &op).approve(d.settlement, U256::MAX), "approving");
-            let _ = crate::rpc::mined!(LeanSettlement::new(d.settlement, &op).grantCredit(me, d.usdc_units(1.0)), "granting credit");
+            let s = LeanSettlement::new(d.settlement, &op);
+            assert!(s.grantCredit(me, d.usdc_units(0.11)).call().await.is_err(), "past the cap");
+            let _ = crate::rpc::mined!(s.grantCredit(me, d.usdc_units(0.1)), "granting credit");
             Ok::<(), String>(())
         }
         .await
         .unwrap();
-        assert_eq!(credit_of(&chain, me).await.unwrap(), 1.0);
-        assert_eq!(top_up(&chain, &node, 2.0, 0.25).await.unwrap(), None, "the credit and the deposit meet the floor");
-        assert_eq!(top_up(&chain, &node, 2.5, 0.25).await.unwrap(), Some(0.5), "only what the floor lacks past the credit");
+        assert_eq!(credit_of(&chain, me).await.unwrap(), 0.1);
+        assert_eq!(top_up(&chain, &node, 5.0, 0.25).await.unwrap(), None, "the deposit meets the floor");
+        assert_eq!(top_up(&chain, &node, 5.5, 0.25).await.unwrap(), Some(0.5), "the credit counts for nothing toward it");
         assert!(!gas_is_usdc(l.net, &d), "a test USDC of its own: its gas is apart, so no reserve is held back from it");
         let native = Deployment { usdc: l.net.usdc, ..d.clone() };
         assert!(gas_is_usdc(l.net, &native), "the network's own USDC is its gas");
@@ -2964,7 +3040,7 @@ mod tests {
     #[test]
     fn a_batch_counts_each_wallet_it_pays_once() {
         let (a, b) = (FixedBytes::repeat_byte(1), FixedBytes::repeat_byte(2));
-        let line = |entry, holders: Vec<Address>| LeanSettlement::Line { index: U256::ZERO, entryId: entry, amount: U256::ZERO, passed: true, holders };
+        let line = |entry, holders: Vec<Address>| LeanSettlement::Line { index: U256::ZERO, entryId: entry, amount: U256::ZERO, passed: true, holders, credit: false };
         let server = Address::repeat_byte(9);
         assert_eq!(earners(&[line(a, vec![]), line(a, vec![])]), 1, "the payer's own lines pay their contributor");
         assert_eq!(earners(&[line(a, vec![server]), line(a, vec![server]), line(b, vec![server])]), 3);
@@ -3294,6 +3370,7 @@ mod tests {
             at: 0,
             entry: None,
             holders: None,
+            credit: false,
         };
         store::write_json(&folder.join("0-9.json"), &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
         store::write_json(&folder.join("1-10.json"), &vec![line(3.0, true, false)]).unwrap();
@@ -3315,7 +3392,7 @@ mod tests {
     }
 
     fn line(amount: f64, passed: bool, claimed: bool) -> Receipt {
-        Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]) }
+        Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]), credit: false }
     }
 
     /// The cap counts every passed line signed for the epoch, claimed or not, and every place a call in flight holds,
@@ -3595,7 +3672,7 @@ mod tests {
             let v = LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: d.fee_units(1.5), receiptsRoot: keccak256(b"receipts") };
             assert_eq!(voucher_digest(&d, &v), s.voucherDigest(v.clone()).call().await.unwrap(), "voucher digest");
             for holders in [vec![], vec![me], vec![me, agent]] {
-                let l = LeanSettlement::Line { index: U256::from(3), entryId: entry_id("route-a"), amount: d.fee_units(0.5), passed: true, holders };
+                let l = LeanSettlement::Line { index: U256::from(3), entryId: entry_id("route-a"), amount: d.fee_units(0.5), passed: true, holders, credit: false };
                 assert_eq!(line_leaf(&l), s.lineLeaf(l.clone()).call().await.unwrap(), "line leaf with {} holder(s)", l.holders.len());
             }
         }
@@ -3705,7 +3782,7 @@ mod tests {
         let now = current_epoch(&chain).await.unwrap();
         let written = |agent: u32, n: usize, amount: f64| {
             let lines: Vec<Receipt> = (0..n)
-                .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None })
+                .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None, credit: false })
                 .collect();
             store::write_json(&receipts_path(agent, now), &lines).unwrap();
         };

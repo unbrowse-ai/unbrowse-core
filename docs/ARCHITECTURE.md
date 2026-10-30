@@ -357,8 +357,9 @@ name:
 ### The sponsor and `UnbrowseAccount`
 
 A new owner starts with no gas and no USDC, and is never sent USDC to spend as they like. Instead the site's sponsor
-(`{site}/sponsor`) grants the node a **fee credit** in Settlement that only route fees can spend (`grantCredit`,
-`creditOf`, spent before the deposit, never withdrawn), and pays the gas of the node's own Unbrowse writes within a
+(`{site}/sponsor`) grants the node **trial credit** in Settlement once it holds the 5.00 USDC eligibility deposit,
+at most 0.10 USDC, that only credit lines can spend, which pay nobody (`grantCredit`, `creditOf`, never withdrawn),
+and pays the gas of the node's own Unbrowse writes within a
 **budget** per signup. The owner signs up by signing in with Privy at `{site}/link`. The node's key then delegates to
 `UnbrowseAccount` under EIP-7702: it keeps its address, its identity and its Settlement roles, and a batch it signs
 (`Execute(calls, nonce, deadline)`) runs at its own address when the sponsor submits it. There is no ERC-4337, bundler
@@ -420,7 +421,7 @@ pie showData
 | Share | Who | Notes |
 |---|---|---|
 | 55% | the contributor whose entry served the call | up to half bought as UNB into its bond while the bond is short of its target; the rest vests 14 epochs, then `withdrawVested` |
-| 30% | the website, per domain | escrow; paid by `claimEscrow` once an owner is bound to the domain |
+| 30% | the website, per domain | escrow; released by `releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`), then paid to it directly |
 | 5% | platform | sent at once |
 | 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
 | 5% | bought-and-burned | the remainder, so the five always sum to the fee; buys UNB through the pool and burns it |
