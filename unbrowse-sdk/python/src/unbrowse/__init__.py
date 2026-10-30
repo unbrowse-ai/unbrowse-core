@@ -20,7 +20,7 @@ from .client import (
 
 # The familiar name: ``Unbrowse()`` reads UNBROWSE_AGENT_TOKEN and UNBROWSE_NODE, as ``OpenAI()`` reads its key.
 Unbrowse = UnbrowseNode
-from .models import BrowseReply, CallResult, Card, DoResult, LearnedRoute, Login, NetworkEntry, NetworkSkipped, Retry, Route, RouteFailure, RouteInput, SkippedEntry, Whoami
+from .models import BrowseReply, CallResult, Card, DoResult, LearnedRoute, Login, NetworkEntry, NetworkSkipped, ReportResult, Retry, Route, RouteFailure, RouteInput, SkippedEntry, Whoami
 
 __version__ = "0.1.0"
 
@@ -52,6 +52,7 @@ __all__ = [
     "LearnedRoute",
     "BrowseReply",
     "Whoami",
+    "ReportResult",
     "Login",
     "Card",
 ]

@@ -174,6 +174,47 @@ counts above stay as they are: no wallet, only the random install id.
 Telemetry never slows the node: an event is queued without waiting, a full queue drops it, and a batch the worker
 doesn't take within a few seconds is dropped, never retried. With the worker down, everything works the same.
 
+## Bug reports
+
+Agents notice what the node can't: a result for another repository than the one asked for, a block page answered as
+`ok: true`, a call that only worked with a workaround. So an agent reports it, with `unbrowse_report` (MCP),
+`POST /v1/report`, `unb report` or `report()` in the SDKs, and carries on. The node scrubs the report, adds what it
+knows, and sends it to the relay at `telemetry.unbrowse.ai` ([`unbrowse-telemetry/`](unbrowse-telemetry)), which files
+it as a **public issue** on [unbrowse-ai/unbrowse](https://github.com/unbrowse-ai/unbrowse/issues) labelled
+`agent-report`. Reports of the same problem (the same kind, tool, route shape and error) share one issue, which counts
+them. The node also reports a few problems it notices itself: a crash, an internal error, a route that still failed
+after its page was walked again.
+
+Reports follow telemetry: on in a release, off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever
+telemetry is.
+
+```bash
+unbrowse-node reports off        # kept in ~/.unbrowse/reports.json; `unbrowse-node reports` shows the state
+UNBROWSE_REPORTS=0               # in the environment: off, whatever the file says
+```
+
+**What a report holds**, and nothing else (the relay refuses any other field):
+
+| Field | What it is |
+|---|---|
+| `kind` | `wrong_data`, `false_success`, `failed`, `slow`, `confusing` or `other` |
+| `summary`, `expected`, `got`, `goal`, `error` | the agent's words, scrubbed and cut to 140 to 1,500 characters |
+| `url` | the page's scheme, host and path; never its query or fragment |
+| `tool` | which agent tool gave the wrong answer |
+| `route` | the route's shape: method, host, path template, input names, whether it writes, its step count |
+| `last_error` | the agent's last failed call in the past ten minutes: its tool, class and error, scrubbed |
+| `version`, `os`, `source` | the node's version and OS, and whether an agent or the node filed it |
+| `install_id` | for the relay's limit of 20 reports an install a day; never published, kept only hashed with the day |
+
+**Scrubbed before it leaves**, then again by the relay: query strings and fragments, logins in URLs, emails, IP
+addresses, numbers of nine digits or more (four or more in a path), hex, tokens and keys, vault references, your home
+folder, user name, machine name and vault account names. A route's input values and defaults, cookies, headers and
+bodies are never read into a report. The site's host and path stay: a report says which site the agent was using.
+
+The reply tells the agent what happened (`sent` with the issue's URL, `queued` while the relay can't be reached,
+`already_sent` for a problem this node reported today, or `off`), what was scrubbed, and the report exactly as filed.
+A queued report is sent within the next quarter hour, for up to a week.
+
 ## When a page needs you
 
 Some pages only you can get past: a sign-in your vault has no login for, a two-step code, a check that wants a

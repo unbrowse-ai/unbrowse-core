@@ -18,5 +18,42 @@
   "oses": ["macos", "linux", "windows", "other"],
   "max_duration_ms": 86400000,
   "max_events": 100,
-  "max_body_bytes": 65536
+  "max_body_bytes": 65536,
+  "reports": {
+    "fields": ["kind", "summary", "expected", "got", "goal", "url", "tool", "error", "route", "last_error", "version", "os", "source", "install_id"],
+    "required": ["kind", "summary", "version", "os", "source", "install_id"],
+    "kinds": ["wrong_data", "false_success", "failed", "slow", "confusing", "other"],
+    "sources": ["agent", "node"],
+    "tools": ["unbrowse_search", "unbrowse_do", "unbrowse_browse", "unbrowse_logins", "unbrowse_call", "unbrowse_whoami"],
+    "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS"],
+    "route_fields": ["method", "host", "path", "inputs", "write", "steps"],
+    "last_error_fields": ["tool", "class", "error"],
+    "max_chars": { "summary": 140, "expected": 600, "got": 1500, "goal": 200, "url": 300, "error": 600, "host": 253, "path": 300, "input": 64, "last_error": 300 },
+    "max_inputs": 30,
+    "max_steps": 100,
+    "max_body_bytes": 16384,
+    "per_install_per_day": 20,
+    "new_issues_per_day": 30,
+    "scrub_examples": [
+      { "in": "returned firecrawl/firecrawl for https://github.com/superdesigndev/treg?tab=readme#top, not treg", "out": "returned firecrawl/firecrawl for https://github.com/superdesigndev/treg, not treg" },
+      { "in": "signed in as lewis@unbrowse.ai with vault:github.com:lewis and token ghp_abcdefghijklmnopqrstuvwxyz0123456789", "out": "signed in as [email] with [vault] and token [token]" },
+      { "in": "called https://user:pw@api.example.com/v1/users/12345678/orders/9f8b7c6d5e4f3a2b1c0d?key=s3cret", "out": "called https://api.example.com/v1/users/{number}/orders/{hex}" },
+      { "in": "server 10.0.0.12:8080 said 503; wallet 0x52908400098527886E0F7030069857D2E4169EE7; order 123456789012", "out": "server [ip] said 503; wallet [hex]; order [number]" },
+      { "in": "ok:true but data was \"Skip to main content\" (count: 100, got 25 items)", "out": "ok:true but data was \"Skip to main content\" (count: 100, got 25 items)" },
+      { "in": "path /api/v1/repos/firecrawl/firecrawl/contents/README.md failed: mint unresolved (refused)", "out": "path /api/v1/repos/firecrawl/firecrawl/contents/README.md failed: mint unresolved (refused)" },
+      { "in": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U in the header", "out": "jwt [token] in the header" },
+      { "in": "uuid 550e8400-e29b-41d4-a716-446655440000 and key AbC123xYz789Q.", "out": "uuid [token] and key [token]." }
+    ],
+    "fingerprint_examples": [
+      {
+        "report": { "kind": "wrong_data", "summary": "unbrowse_do for superdesigndev/treg returned firecrawl/firecrawl", "tool": "unbrowse_do", "route": { "method": "GET", "host": "api.github.com", "path": "/repos/firecrawl/firecrawl", "inputs": [], "write": false, "steps": 1 } },
+        "fingerprint": "1392a3941a151c5e"
+      },
+      {
+        "report": { "kind": "false_success", "summary": "a block page came back as ok:true", "tool": "unbrowse_do", "error": "The site answered 200: You've been blocked by network security (ref 4821)" },
+        "fingerprint": "30db56fcd4ca3b86"
+      },
+      { "report": { "kind": "confusing", "summary": "GitHub's rate limit surfaced as Mint unresolved (refused)" }, "fingerprint": "53516d219cd52840" }
+    ]
+  }
 }

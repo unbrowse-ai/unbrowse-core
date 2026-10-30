@@ -162,6 +162,47 @@ export type BrowseReply = {
   url: string | null;
 };
 
+/** What went wrong, for `report()`. */
+export type ReportKind = "wrong_data" | "false_success" | "failed" | "slow" | "confusing" | "other";
+
+/** A problem with Unbrowse itself, as an agent reports it. The node scrubs it and adds the route's shape. */
+export type Report = {
+  /** `wrong_data`: a result for another thing than asked. `false_success`: ok with a block, captcha, error page or no
+   * data. `failed`: a call failed or needed a workaround. `slow`, `confusing`, `other`. */
+  kind: ReportKind;
+  /** One line: what went wrong. */
+  summary: string;
+  expected: string;
+  /** What came back instead, trimmed. No personal data. */
+  got: string;
+  routeId?: string;
+  goal?: string;
+  /** The page you gave; only its scheme, host and path are kept. */
+  url?: string;
+  /** The tool whose answer was wrong, e.g. `unbrowse_do`. */
+  tool?: string;
+  /** The node's error, if there was one. */
+  error?: string;
+};
+
+export type ReportResult = {
+  /** `sent` (to the relay, which files or counts the issue), `queued` (offline: the node sends it later),
+   * `already_sent` (this problem was reported from this node today), `limited`, `off` (the owner turned reports off)
+   * or `refused`. */
+  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused";
+  /** The GitHub issue, once known. */
+  issue: string | null;
+  /** Whether this report opened the issue. */
+  newIssue: boolean;
+  why: string | null;
+  /** Which problem this is: reports with the same fingerprint share one issue. */
+  fingerprint: string;
+  /** What scrubbing took out, by kind: `{ query: 1, email: 2 }`. */
+  scrubbed: Record<string, number>;
+  /** The report as it was (or would be) filed. */
+  contents: Json;
+};
+
 export type Whoami = {
   /** The agent key's name. */
   agent: string;

@@ -66,6 +66,12 @@ function answer(req, body) {
         cards: [{ label: "visa", last4: "4242", number: "vault:card:visa:number", expiry: "vault:card:visa:expiry", month: "vault:card:visa:month",
           year: "vault:card:visa:year", yy: "vault:card:visa:yy", cvv: "vault:card:visa:cvv", name: "vault:card:visa:name" }],
       }];
+    case "POST /v1/report":
+      if (!body.kind || !body.summary) return [400, { error: "unbrowse_report needs kind" }];
+      return [200, {
+        report: "queued", why: "the relay didn't answer (offline?); the node keeps it and sends it later", fingerprint: "1392a3941a151c5e",
+        scrubbed: { query: 1 }, contents: { kind: body.kind, summary: body.summary, url: "https://github.com/superdesigndev/treg", source: "agent" },
+      }];
     case "POST /v1/browse": {
       const [verb, arg] = body.do;
       const site = verb === "open" ? new URL(arg).hostname : body.site || "last.example";
@@ -311,6 +317,17 @@ test("cards come from the vault as references, never numbers", async () => {
   assert.deepEqual(cards.map((c) => [c.label, c.last4, c.number, c.cvv]), [["visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"]]);
 });
 
+test("a report goes in the API's names and comes back saying it was scrubbed and queued", async () => {
+  const r = await node().report({ kind: "wrong_data", summary: "returned another repo", expected: "treg", got: "firecrawl", routeId: "r1", url: "https://github.com/superdesigndev/treg?tab=1" });
+  assert.deepEqual(last().body, { kind: "wrong_data", summary: "returned another repo", expected: "treg", got: "firecrawl", route_id: "r1", url: "https://github.com/superdesigndev/treg?tab=1" });
+  assert.equal(last().url, "/v1/report");
+  assert.equal(r.report, "queued");
+  assert.equal(r.issue, null);
+  assert.equal(r.newIssue, false);
+  assert.deepEqual(r.scrubbed, { query: 1 });
+  assert.equal(r.contents.url, "https://github.com/superdesigndev/treg");
+});
+
 // The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and reach its
 // route: a primitive added to the node fails this until the SDK has it, and says how to call it here.
 test("every primitive the node has is reachable from the SDK", async () => {
@@ -327,6 +344,7 @@ test("every primitive the node has is reachable from the SDK", async () => {
     cards: () => node.cards(),
     call: () => node.call("hn-search", { q: "x" }),
     whoami: () => node.whoami(),
+    report: () => node.report({ kind: "wrong_data", summary: "x", expected: "x", got: "y" }),
   };
   for (const p of manifest.primitives) {
     for (const m of p.sdk) {

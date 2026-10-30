@@ -137,6 +137,7 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 | `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs; a call that pays with a vault card waits for the owner |
 | `GET /v1/logins` | `unbrowse_logins` | The vault's logins and cards, by reference only |
 | `GET /v1/whoami` | `unbrowse_whoami` | The agent's identity |
+| `POST /v1/report` `{"kind", "summary", "expected", "got"}` | `unbrowse_report` | Reports a problem with Unbrowse: scrubbed, given the route's shape, and filed by the relay as a public issue on unbrowse-ai/unbrowse (`app/src/report.rs`; the root README's "Bug reports") |
 
 Each row is one entry in `PRIMITIVES` (`app/src/api.rs`): the HTTP route and the MCP tool are both made from it and
 run the same code. `agent-api.json` is written from that list, and the tests of `unb` and both SDKs read it, so a

@@ -1,6 +1,6 @@
 import { Browser, type BrowserOptions } from "./browser.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
-import type { BrowseReply, CallOptions, CallResult, Card, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Route, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, Card, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Report, ReportResult, Route, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -156,6 +156,30 @@ export class UnbrowseNode {
   async cards(): Promise<Card[]> {
     const r = await this.request("GET", "/v1/logins");
     return r?.cards ?? [];
+  }
+
+  /**
+   * Report a problem with Unbrowse itself, so it gets fixed: a result for another thing than asked, ok with a block page
+   * or no data, a call that failed or needed a workaround, a confusing answer. Once per distinct problem, then carry
+   * on. The node scrubs it (no query strings, emails, tokens or your names), adds the route's shape and your last
+   * error, and sends it to be filed as a public GitHub issue on unbrowse-ai/unbrowse. Never for a site that is simply
+   * down, and never with personal data. `report` in the result says whether it was sent, queued or off.
+   */
+  async report(r: Report, opts: { signal?: AbortSignal } = {}): Promise<ReportResult> {
+    const body: Record<string, unknown> = { kind: r.kind, summary: r.summary, expected: r.expected, got: r.got };
+    for (const [k, v] of [["route_id", r.routeId], ["goal", r.goal], ["url", r.url], ["tool", r.tool], ["error", r.error]] as const) {
+      if (v) body[k] = v;
+    }
+    const x = await this.request("POST", "/v1/report", body, opts.signal);
+    return {
+      report: x.report,
+      issue: str(x.issue),
+      newIssue: x.new_issue === true,
+      why: str(x.why),
+      fingerprint: x.fingerprint ?? "",
+      scrubbed: x.scrubbed ?? {},
+      contents: x.contents ?? null,
+    };
   }
 
   /**

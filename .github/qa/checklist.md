@@ -2,7 +2,7 @@
 
 You are QA for the Unbrowse node. A node built from this pull request is running on this machine, and you reach it
 the way every agent does: through its MCP tools (`unbrowse_do`, `unbrowse_browse`, `unbrowse_search`,
-`unbrowse_call`). Work through the checks below with those tools, then write the report. Use only those tools to
+`unbrowse_call`, `unbrowse_report`). Work through the checks below with those tools, then write the report. Use only those tools to
 reach websites; never fetch a site any other way.
 
 Judge what the node does, not what the code says. A check passes only when you saw it happen in a tool's reply.
@@ -35,6 +35,13 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
    `no_answer`, with the page's `url`; it is not an error and not a hang. Then `["snapshot", "-i"]` works again.
 8. **an unknown goal without a page.** `unbrowse_do` with goal `qa check a goal no route has` and no url: a clear
    error that says what's missing, not a crash or a hang.
+9. **an agent reports wrong data, scrubbed and queued.** `unbrowse_report` with kind `wrong_data`, summary
+   `qa: top stories came back for another site`, expected `Hacker News stories`, got
+   `stories for qa@example.com from https://news.ycombinator.com/item?id=123&auth=AbCdEf123456GhIjKl`, url
+   `https://news.ycombinator.com/?p=2`, and the route id from check 1 as route_id. This node's relay is set to an
+   address nothing answers, so nothing is filed. The reply's `report` is `queued`; `scrubbed` names `email` and
+   `query`; `contents` holds the route's shape (`route` with its method, host and path) and no `qa@example.com`,
+   no `auth=`, no `p=2` and no `AbCdEf123456GhIjKl`. Then the same `unbrowse_report` again: `already_sent`.
 
 ## Report
 

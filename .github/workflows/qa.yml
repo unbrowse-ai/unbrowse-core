@@ -95,7 +95,11 @@ jobs:
           [ -n "$token" ] || { echo "::error::couldn't make an agent key"; exit 1; }
           echo "::add-mask::$token"
 
-          nohup "$node" > "$RUNNER_TEMP/node.log" 2>&1 &
+          # Telemetry and bug reports on, sent to an address nothing answers: check 9's report is queued, and no QA run
+          # ever files a real issue.
+          UNBROWSE_TELEMETRY=1 UNBROWSE_TELEMETRY_URL=http://127.0.0.1:9/v1/events \
+          UNBROWSE_REPORTS=1 UNBROWSE_REPORTS_URL=http://127.0.0.1:9/v1/reports \
+            nohup "$node" > "$RUNNER_TEMP/node.log" 2>&1 &
           for _ in $(seq 60); do
             curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:7788/v1/whoami > /dev/null && break
             sleep 2
@@ -130,7 +134,7 @@ jobs:
           # read from the runner's temp folder, where the node's keys and the MCP config are.
           claude_args: >-
             --mcp-config ${{ runner.temp }}/mcp.json
-            --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,Read,Write"
+            --allowedTools "mcp__unbrowse__unbrowse_do,mcp__unbrowse__unbrowse_browse,mcp__unbrowse__unbrowse_search,mcp__unbrowse__unbrowse_call,mcp__unbrowse__unbrowse_report,Read,Write"
             --disallowedTools "Bash,WebFetch,WebSearch,Edit,NotebookEdit,Glob,Grep,Read(/${{ runner.temp }}/**)"
             --max-turns 80
 
