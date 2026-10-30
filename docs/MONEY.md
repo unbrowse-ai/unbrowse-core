@@ -9,11 +9,6 @@ stand-in pool `Pool.sol` and the test tokens. The node's side is [`unbrowse-node
 the network, holding) and `main.rs` (the owner commands and the background loop). The map of the whole system is
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> **Landing now.** Three pieces are being built on other branches and are described here as designed:
-> automatic sharing (§4) and the build-time defaults land with **go-live-defaults**; the start grant (§5) lands with
-> **go-live-defaults** and the landing site's **`faucet`** branch. Until they merge, a node lists a route only when the
-> owner asks, and gets its first funds by hand.
-
 - [1. Three balances](#1-three-balances)
 - [2. Every action that needs funds](#2-every-action-that-needs-funds)
 - [3. Where money flows](#3-where-money-flows)
@@ -226,9 +221,6 @@ bond.
 
 ## 4. Sharing routes, and what a day of it costs
 
-> Landing with **go-live-defaults**. The modes, thresholds and caps below are as that branch has them now
-> (`autolist.rs`, `store::ShareMode`); check them there once it merges.
-
 Each listing costs gas (§2), so automatic sharing spends where it pays. `share_routes` has three modes:
 
 - **`used`** (the default): the node lists only routes its agents keep using. A route has to have run successfully on
@@ -256,9 +248,6 @@ The day at the cap is measured. The typical day is an assumption about how many 
 ---
 
 ## 5. The start grant
-
-> Landing with **go-live-defaults** and the landing site's **`faucet`** branch (`unbrowse-landing`). Until both
-> merge, an owner on a live network funds the node's address by hand.
 
 A new owner on a live network holds no gas, so the node can't register its identity, list, or claim. The start grant
 pays the minimum to begin, once, through the site's existing sign-in:
