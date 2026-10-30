@@ -74,7 +74,7 @@ services:
         # A route's site is a registrable domain, never an address: the nodes reach the shop by this name.
         aliases: [shop.example.com]
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2)"]
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2)\""]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -86,6 +86,9 @@ services:
     environment:
       <<: *node-env
       NODE_NAME: node-1
+      # Names its own address (UNBROWSE_ANNOUNCE), as an owner who knows it does, so it serves the table from the
+      # start. node-3 doesn't: AutoNAT decides for it, so both ways a node becomes reachable run.
+      NODE_ANNOUNCE: self
       NODE_ROLE: contributor
       NODE_KEY: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
     volumes:
@@ -99,6 +102,7 @@ services:
     environment:
       <<: *node-env
       NODE_NAME: node-2
+      NODE_ANNOUNCE: self
       NODE_ROLE: caller
       NODE_KEY: "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a"
     volumes:

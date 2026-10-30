@@ -154,6 +154,19 @@ def block_number():
     return int(rpc("eth_blockNumber", []), 16)
 
 
+def rolled_back(at):
+    """Whether the chain is behind a block the workload has seen: a restarted Anvil reloads state saved up to a second
+    before it stopped (`--state-interval 1`), which no real chain does, so nothing is judged across that. Remembers
+    the highest block seen."""
+    import helper_nodes as N
+
+    high = N.recall("chain-high", 0)
+    if at < high:
+        return True
+    N.remember("chain-high", at)
+    return False
+
+
 def block_gas_limit():
     return int(rpc("eth_getBlockByNumber", ["latest", False])["gasLimit"], 16)
 

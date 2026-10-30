@@ -1,6 +1,6 @@
 ---
 sut_path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/antithesis
-commit: 9111520494c5399d61a6b044050a293219f19ff1
+commit: e96f00c1e97085c40dd1455335a4d75bd7fb5c09
 updated: 2026-10-30
 external_references:
   - path: /Users/lewistham/unbrowse/papers/protocol.md
@@ -38,6 +38,60 @@ The repo has no Antithesis SDK, so every assertion named here is missing (see `e
 - **P0**: money or security harm on the live path.
 - **P1**: the network or node stops working.
 - **P2**: degraded behaviour or a guard.
+
+## Status at e96f00c1, and where each property is checked
+
+The research ran at 91115204. PRs #59-#68 since then fixed most of what it confirmed, so most properties are now
+regression guards: **H** below means expected to hold on current code. The research-time status stays in the tables
+further down. "SUT" names the node's own assertions (behind the `antithesis` feature, `unbrowse-node/app/src/antithesis.rs`
+and `crates/net/src/antithesis.rs`); "workload" names a test command under `antithesis/test/unbrowse/`. Details,
+the assertion messages and the deferred list are in `harness.md`.
+
+| Slug | Now | Implemented |
+|---|---|---|
+| `settlement-unb-covers-every-bond` | H (#59 pool) | workload `helper_invariants.check` (anytime, finally) |
+| `settlement-usdc-equals-its-liabilities` | H (#59) | workload `helper_invariants.check` |
+| `serving-share-pays-the-node-that-served` | H (#60); a payer naming a second wallet it owns can't be told apart (human) | workload `helper_invariants.check`; call driver's seeder reach claim |
+| `cap-is-checked-before-the-site-is-called` | H (#60 `chain::reserve`); residual: a disk error writing the line after the site call | SUT `chain::reserve`, `Reserved::line` |
+| `a-kept-body-was-paid-for` | H (#60) | SUT `api.rs` before each `share::keep`; workload bounds in `finally_settlement_and_bounds` |
+| `no-passed-line-past-the-cap` | H (#60) | SUT `chain::write_line`; workload claimed ≤ cap per epoch |
+| `one-unpayable-line-never-blocks-the-rest` | H (#60, #68 batches by gas) | workload `eventually_lines_claimed` |
+| `vesting-stays-withdrawable` | H (#60 buckets) | workload `helper_invariants.check` (estimate per earner) |
+| `each-line-is-paid-at-most-once` | H | workload `helper_invariants.check` |
+| `passed-lines-are-claimed-within-their-window` | H while the payer's node runs (#60, #61, #68 `claim_due`); receipts still can't cross machines (`send_receipt`) | SUT `chain::claim` (`claim_due` never holds back a closed epoch); workload `eventually_lines_claimed` |
+| `receipt-ledger-never-shrinks` | H (#60 strict reads) | workload `helper_invariants.ledgers` |
+| `body-voucher-releases-one-body` | open, low value (`SPENT` in memory) | deferred: needs a raw body client (net-only harness) |
+| `the-per-fetch-maximum-bounds-the-same-currency-the-fee-is-in` | H (#66) | partly: call driver bounds what a call pays; the owner driver moves the maximum around the fee |
+| `a-server-never-releases-a-body-for-less-than-its-current-fee` | H server side; caller-side reprice race open | partly: owner driver reprices during calls; no SUT assertion |
+| `auto-pricing-moves-the-fee-once-per-epoch` | H (#60) | deferred: manual and automatic `FeeSet` can't be told apart on chain |
+| `network-write-never-auto-run-for-a-read-intent` | H on the paid path (#53); residual: `do_goal`'s local pick of a kept write route for a goal with no read or write word | SUT `call_entry` (the 409 and the run); workload call driver (read and write goals, a write route fixture) |
+| `a-state-change-is-never-classified-a-read-by-its-endpoint-name` | open (`ledger::writes`) | deferred: a learner property, better as a unit test |
+| `a-shared-body-never-reaches-a-host-off-its-site-nor-a-private-address` | open (re-walk after a heal) | partly: the shop sees only the callers' own sessions; deferred for a hostile body (needs an adversarial node) |
+| `a-delisted-or-superseded-route-is-not-run-from-cache` | H for delisting (#65); superseded versions run by design | SUT `share::still_listed`, `run_route`; workload call driver after a delist |
+| `caller-runs-only-the-signed-body` | H | partly: kept-body checks; tampered provider deferred (adversarial node) |
+| `served-body-matches-signed-content-id` | H | as above |
+| `delisted-or-underpaid-body-never-released` | H | not added: the check is the code itself (`share::release`) |
+| `lookup-keeps-newest-listing-version` | open, human (Q8) | deferred |
+| `entry-dark-only-when-providers-served-nothing` | H (#61) | deferred: needs provider internals |
+| `nodes-booting-together-find-each-other` | H (#61) | workload `eventually_network_recovers`; the three nodes boot together |
+| `admission-recovers-after-registry-stall` | H (#61) | SUT `node.rs` (unread, asked again, admitted after a failed read); workload `eventually_network_recovers` |
+| `too-old-peer-never-counts` | H (#61) | SUT `node.rs` `standing`, `judged`; unreachable here (no `min_peer_version` outside release builds) |
+| `listings-answering-survives-a-stuck-answer` | H (#61) | SUT `node.rs` slots and the given-up answer |
+| `listings-answer-fits-its-bound` | H (#61) | SUT `node.rs` before `send_response` |
+| `node-on-network-after-first-publish-fails` | H (#61) | workload `eventually_network_recovers` |
+| `checked-lookup-spans-two-identities` | H | deferred: the search reply's `checked` with a seeder serving is a follow-up |
+| `two-distinct-identities-is-only-as-strong-as-registration-is-costly` | human | deferred |
+| `table-role-follows-reachability` | H | deferred: a flat network makes every node a server |
+| `light-mode-answers-no-queries-on-any-protocol` | H as narrowed (#61) | partly: the owner driver toggles light on node-3; no assertion yet |
+| `owner-key-writes-never-share-a-nonce` | H (#61 `rpc::WRITING`) | SUT `rpc::write_turn`, `rpc::not_sent` |
+| `one-erc8004-identity-per-owner` | H (#61) | workload `helper_invariants.identities` |
+| `holding-on-chain-converges-to-held-json` | H in `hold_tick`; the owner's `hold_route` still writes no record | SUT `peers.rs`; workload `eventually_network_recovers` (the driver never sends `hold_route`) |
+| `background-pass-completes-after-chain-faults-stop` | H (#61 bounds) | SUT `main.rs` `claim_loop`; workload `eventually_lines_claimed` |
+| `boot-failures-heal-without-restart` | H (#61) | workload `eventually_network_recovers` |
+| `claim-loop-runs-while-off-the-peer-network` | H (#61) | owner driver turns `peer_network` off; `eventually_lines_claimed` doesn't turn it back on |
+| `kept-manifest-pair-never-lowers-min-version` | H (#61) | deferred: the update path isn't in this topology |
+| `every-listed-entry-is-served-even-when-its-body-is-shared` (new, found on the deck) | **C** (local run): the second of two entries with one body is never served | deferred: fixture bodies made distinct (`properties/every-listed-entry-is-served-even-when-its-body-is-shared.md`) |
+| `a-site-listed-by-nodes-booting-together-is-found` (new, found on the deck) | **C** (local run): callers found no listing for 10+ min until they restarted | workload `eventually_network_recovers`; setup works around it (`properties/a-site-listed-by-nodes-booting-together-is-found.md`) |
 
 ## A. Settlement and money
 

@@ -17,8 +17,8 @@ ARG DEBIAN_IMAGE=${PYTHON_IMAGE}
 # ---- the node binary, instrumented ----
 FROM ${RUST_IMAGE} AS node-build
 # BoringSSL (the learner's TLS) builds with cmake, clang, Go and ninja; the TLS patch script needs Python.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends cmake clang libclang-dev golang-go ninja-build pkg-config libssl-dev python3 \
+RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update \
+ && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends cmake clang libclang-dev golang-go ninja-build pkg-config libssl-dev python3 \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY unbrowse-browser/core unbrowse-browser/core
@@ -46,8 +46,8 @@ RUN nm /out/unbrowse-node | grep -q ' T antithesis_load_libvoidstar' \
 
 # ---- what every node-side image runs on ----
 FROM ${DEBIAN_IMAGE} AS node-base
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates socat curl \
+RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update \
+ && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends ca-certificates socat curl \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=node-build /out/unbrowse-node /usr/local/bin/unbrowse-node
 # Antithesis symbolizes coverage from the unstripped binary.
@@ -58,7 +58,7 @@ ENV NO_COLOR=1 \
 # ---- a node ----
 FROM node-base AS node
 COPY antithesis/node/entrypoint.sh /usr/local/bin/unbrowse-antithesis-node
-COPY antithesis/node/route-items.json antithesis/node/route-cart.json /opt/unbrowse-antithesis/
+COPY antithesis/node/route-items.json antithesis/node/route-cart.json antithesis/node/route-lookup.json /opt/unbrowse-antithesis/
 ENTRYPOINT ["/usr/local/bin/unbrowse-antithesis-node"]
 
 # ---- the chain ----
@@ -69,7 +69,7 @@ RUN curl -fsSL "https://github.com/foundry-rs/foundry/releases/download/${FOUNDR
  && echo "${FOUNDRY_SHA256}  /tmp/foundry.tgz" | sha256sum -c - \
  && tar -xzf /tmp/foundry.tgz -C /usr/local/bin anvil cast \
  && rm /tmp/foundry.tgz \
- && apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
+ && apt-get update && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
 # The stand-ins the node's own tests use (testchain.rs, chain.rs `stand_in_usdc`): the registry's runtime code, and the
 # test USDC whose code is put at Arc's USDC address.
 COPY unbrowse-node/app/tests/fixtures/erc8004/Erc8004StandIn.runtime.hex /opt/unbrowse-antithesis/Erc8004StandIn.runtime.hex
