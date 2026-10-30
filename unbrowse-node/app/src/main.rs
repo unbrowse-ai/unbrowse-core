@@ -2,12 +2,14 @@
 mod antithesis;
 mod agents;
 mod api;
+mod apischema;
 mod arc;
 mod autolist;
 mod browse;
 mod browsers;
 mod build_config;
 mod chain;
+mod commands;
 mod erc8004;
 mod frames;
 mod hands;
@@ -1653,100 +1655,12 @@ fn out<T: Serialize>(v: T) -> Result<serde_json::Value, OwnerError> {
     serde_json::to_value(v).map_err(|e| OwnerError::Failed(e.to_string()))
 }
 
-/// The window's commands, by name, with their arguments as a JSON object: what `POST /owner/{command}` runs.
+/// The window's commands, by name, with their arguments as a JSON object: what `POST /owner/{command}` runs. Each is
+/// one entry in `commands::OWNER_COMMANDS`.
 pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<serde_json::Value, OwnerError> {
-    let a = &a;
-    match cmd {
-        "identity" => out(identity(node)?),
-        "link_status" => out(link::status(node)?),
-        "link_start" => out(link::start(node).await?),
-        "unlink" => out(link::unlink(node)?),
-        "funding" => out(link::funding(node).await?),
-        "share_status" => out(autolist::view()),
-        "share_route" => out(autolist::share_route(node, arg(a, "id")?, arg(a, "on")?).await?),
-        "delist_all" => out(autolist::delist_all(node).await?),
-        "node_info" => out(node_info(node)),
-        "sites" => out(sites()),
-        "sessions" => out(sessions()),
-        "forget_session" => out(forget_session(arg(a, "host")?)?),
-        "settings" => out(settings()),
-        "save_settings" => out(save_settings(arg(a, "settings")?)?),
-        "routes" => out(routes()),
-        "delete_route" => out(delete_route(arg(a, "id")?)?),
-        "call_route" => out(call_route(node, arg(a, "id")?, arg::<Option<_>>(a, "inputs")?.unwrap_or_default()).await?),
-        "activity" => out(activity(arg(a, "limit")?)),
-        "agents_list" => out(agents_list()),
-        "agent_create" => out(agent_create(node, arg(a, "name")?, arg(a, "cap_unb")?, arg(a, "days")?).await?),
-        "agent_revoke" => out(agent_revoke(node, arg(a, "index")?).await?),
-        "vault_list" => out(vault_list()),
-        "vault_add" => out(vault_add(node, arg(a, "site")?, arg(a, "account")?, arg(a, "kind")?, arg(a, "password")?)?),
-        "vault_remove" => out(vault_remove(node, arg(a, "site")?, arg(a, "account")?)?),
-        "vault_reveal" => out(vault_reveal(node, arg(a, "site")?, arg(a, "account")?)?),
-        "vault_rotate" => out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?),
-        "vault_code" => out(vault::set_code(&node_vault(node)?, &arg::<String>(a, "site")?, &arg::<String>(a, "account")?, &arg::<String>(a, "key")?, "You")?),
-        "vault_import" => out(vault::import(&node_vault(node)?, &arg::<String>(a, "csv")?, "You")?),
-        "passkeys" => out(serde_json::json!({ "on": passkey::enabled(), "never": passkey::never(), "passkeys": passkey::list() })),
-        "passkey_never" => out(passkey::set_never(&arg::<String>(a, "site")?, arg::<Option<bool>>(a, "never")?.unwrap_or(true))?),
-        "passkey_remove" => out(passkey::remove(&arg::<String>(a, "id")?, "You")?),
-        "passkey_enrol" | "passkey_use" => {
-            let (site, cdp, minutes) = (arg::<String>(a, "site")?, arg::<Option<String>>(a, "cdp")?, arg::<Option<u64>>(a, "minutes")?.unwrap_or(10));
-            node.key()?;
-            let (n, enrol) = (node.clone(), cmd == "passkey_enrol");
-            let done = tokio::task::spawn_blocking(move || {
-                let keys = n.key()?;
-                let browser = passkey_browser(cdp);
-                if enrol {
-                    passkey::enrol(&site, &browser, minutes, keys).and_then(|armed| serde_json::to_value(armed).map_err(|e| e.to_string()))
-                } else {
-                    passkey::use_in(&site, &browser, keys).map(|held| serde_json::json!({ "held": held }))
-                }
-            })
-            .await
-            .map_err(|e| OwnerError::Failed(e.to_string()))?;
-            out(done?)
-        }
-        "wallet_phrase" => out(wallet_phrase(node)?),
-        "wallet_restore" => out(wallet_restore(node, arg(a, "words")?)?),
-        "chain_status" => out(chain_status(node)),
-        "wallet" => out(wallet(node).await?),
-        "faucet" => out(faucet(node, arg(a, "amount")?).await?),
-        "deposit" => out(deposit(node, arg(a, "amount")?).await?),
-        "request_withdraw" => out(request_withdraw(node, arg(a, "amount")?).await?),
-        "withdraw" => out(withdraw(node).await?),
-        "withdraw_vested" => out(withdraw_vested(node).await?),
-        "post_bond" => out(post_bond(node, arg(a, "amount")?).await?),
-        "request_unbond" => out(request_unbond(node, arg(a, "amount")?).await?),
-        "unbond" => out(unbond(node).await?),
-        "advance_day" => out(advance_day(node).await?),
-        "list_route" => out(list_route(node, arg(a, "id")?).await?),
-        "set_pricing" => out(set_pricing(node, arg(a, "fee")?, arg(a, "auto")?, arg(a, "floor")?, arg(a, "ceiling")?).await?),
-        "delist_route" => out(delist_route(node, arg(a, "id")?).await?),
-        "hold_route" => out(hold_route(node, arg(a, "id")?, arg(a, "on")?).await?),
-        "routes_on_chain" => out(routes_on_chain(node).await?),
-        "agents_spend" => out(agents_spend(node).await?),
-        "claim_now" => out(claim_now(node).await?),
-        "board" => out(board(node).await?),
-        // The owner's hands on a site's browser: its live picture, clicks and keys passed on, and giving it back.
-        "hands" => out(hands::list().await),
-        "hands_watch" => out(hands::watch(&arg::<String>(a, "site")?, &node.events).await?),
-        "hands_stop" => {
-            hands::stop();
-            out(serde_json::json!({}))
-        }
-        "hands_input" => out(hands::input(&arg::<String>(a, "site")?, a, &node.events).await?),
-        "hands_give_back" => {
-            let how = if arg::<Option<bool>>(a, "done")?.unwrap_or(true) { hands::Answer::Done } else { hands::Answer::Declined };
-            out(hands::give_back(&arg::<String>(a, "site")?, how, &node.events).await?)
-        }
-        "browsers" => out(browsers::view()),
-        "import_session" => out(serde_json::json!({ "cookies": import::session(&arg::<String>(a, "host")?)?.cookies })),
-        "update_status" => out(update::status()),
-        "choose_browser" => out(browsers::choose(arg(a, "path")?)?),
-        "download_browser" => {
-            browsers::download(node.clone());
-            out(browsers::view())
-        }
-        _ => Err(OwnerError::Unknown),
+    match commands::OWNER_COMMANDS.iter().find(|c| c.name == cmd) {
+        Some(c) => c.run(node, &a).await,
+        None => Err(OwnerError::Unknown),
     }
 }
 
@@ -2049,36 +1963,6 @@ mod tests {
         assert!(!is_host("a/b.com"));
         assert!(forget_session("../../etc/passwd".into()).is_err());
         assert!(store::load_route("../x").is_none());
-    }
-
-    /// The quoted words between `from` and `to` in `text`.
-    fn quoted(text: &str, from: &str, to: &str) -> std::collections::BTreeSet<String> {
-        let start = text.find(from).expect(from);
-        let end = start + text[start..].find(to).expect(to);
-        text[start..end].split('"').skip(1).step_by(2).filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).map(String::from).collect()
-    }
-
-    /// The web window's page reaches the node only through the app's bridge, which passes on the commands it lists
-    /// (`window/src/door.zig`): every one of them is a command the owner door answers, so a command the node drops
-    /// can't linger in the window as a button that does nothing.
-    #[test]
-    fn every_command_the_bridge_passes_on_is_one_the_node_answers() {
-        // The dispatch's arms: each line that starts with a command's name, up to its `=>`.
-        let main = include_str!("main.rs");
-        let start = main.find("pub async fn owner(").unwrap();
-        let end = start + main[start..].find("_ => Err(OwnerError::Unknown)").unwrap();
-        let answered: std::collections::BTreeSet<String> = main[start..end]
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with('"') && l.contains("=>"))
-            .flat_map(|l| quoted(l, "\"", "=>"))
-            .collect();
-        assert!(answered.contains("post_bond") && answered.contains("set_pricing"), "the dispatch was read");
-        let door = include_str!("../../window/src/door.zig");
-        let passed: Vec<String> = quoted(door, "const sent = ", "};").into_iter().chain(quoted(door, "const asked = ", "};").into_iter().filter(|w| w.contains('_'))).collect();
-        assert!(passed.len() > 40, "{passed:?}");
-        let unknown: Vec<&String> = passed.iter().filter(|c| !answered.contains(*c)).collect();
-        assert!(unknown.is_empty(), "the bridge passes on commands the node doesn't answer: {unknown:?}");
     }
 
     /// Reads this machine's real profiles and jars; prints what the window would get.
