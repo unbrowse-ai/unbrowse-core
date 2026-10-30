@@ -104,7 +104,7 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
     {
         const cell = look.cellBox(c, cols[4]);
         defer cell.end();
-        if (ch != null and ch.?.live) look.figure(c, c.print("{s} UNB", .{fmt.unb(fa, ch.?.fee)}), false) else look.figure(c, "Not listed", true);
+        if (ch != null and ch.?.live) look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, ch.?.fee, 3)}), false) else look.figure(c, "Not listed", true);
     }
     {
         const cell = look.cellBox(c, cols[5]);
@@ -250,21 +250,22 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
     const fa = c.alloc();
     const ch = chainOf(a, r.id);
     const live = ch != null and ch.?.live;
+    const wallet = a.store.get(.wallet) orelse types.Wallet{};
+    const split = wallet.split;
     const d = kit.dialog(c, "list", &a.dialog_open, .{
         .title = if (live) r.what else c.print("List {s}", .{r.what}),
-        .description = if (live) "Agents pay your node's fee per detail fetch that passes. 60% comes to you, 30% to the site, 10% to the nodes holding it." else "Listing lets other agents find and pay for this route. It locks a refundable listing pledge of 1,000 UNB from your pledged UNB; it never buys ranking.",
+        .description = if (live) c.print("Agents pay your node's fee per detail fetch that passes. {d}% comes to you, {d}% to the site, {d}% to the nodes that serve it.", .{ split.contributor, split.site, split.serving }) else "Listing lets other agents find this route, fetch its body and pay your node's fee for it. It posts no bond up front: your one entry bond fills from claims. It never buys ranking.",
         .ok = "",
         .cancel = "",
         .width = 500,
     }) orelse return;
-    const wallet = a.store.get(.wallet) orelse types.Wallet{};
     const n = wallet.fee;
     {
         const row_ = ui.div(c).row().wFull().gap(16).itemsCenter();
         defer row_.end();
         const col = ui.div(c).column().grow().gap(2);
-        look.label(c, if (n > 0) c.print("{s} UNB a fetch, your node's fee", .{fmt.unbd(fa, n, 3)}) else "Your node has no fee yet");
-        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. You earn {s} UNB each time an agent's fetch passes; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.unbd(fa, n * 0.6, 3) }) else "Set one on Wallet; it prices every route you list.");
+        look.label(c, if (n > 0) c.print("{s} USDC a fetch, your node's fee", .{fmt.usdcd(fa, n, 3)}) else "Your node has no fee yet");
+        look.small(c, if (n > 0) c.print("Every route you list is priced the same{s}. You earn {s} USDC each time an agent's fetch passes; a failed call is never charged.", .{ if (wallet.pricing.auto) ", following demand" else "", fmt.usdcd(fa, n * split.contributor / 100, 4) }) else "Set one on Wallet; it prices every route you list.");
         col.end();
         if (look.secondary(c, "Change on Wallet", .{})) {
             a.close();
@@ -276,7 +277,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
         defer row_.end();
         const w = ui.div(c).column().grow().gap(2);
         look.label(c, "Hold this route for the network");
-        look.small(c, "Locks a 100 UNB holding pledge; the holders share 10% of every fetch.");
+        look.small(c, c.print("Your node keeps the body and serves it, earning the {d}% serving share; your one bond backs it, and holding locks nothing.", .{split.serving}));
         w.end();
         if (look.secondary(c, if (ch.?.held) "Stop holding" else "Hold it", .{ .loading = a.store.isBusy("hold") })) a.store.actWith(.close, "hold", "hold_route", .{ .id = r.id, .on = !ch.?.held });
     }
@@ -295,7 +296,7 @@ fn listDialog(a: *App, c: *ui.Context, r: types.Route) void {
 
 fn deleteDialog(a: *App, c: *ui.Context, r: types.Route) void {
     const ch = chainOf(a, r.id);
-    const d = kit.dialog(c, "delete", &a.dialog_open, .{ .title = c.print("Delete {s}?", .{r.what}), .description = "The route is removed from this node. If it is listed, delist it first so its pledge starts unbonding.", .ok = "", .cancel = "" }) orelse return;
+    const d = kit.dialog(c, "delete", &a.dialog_open, .{ .title = c.print("Delete {s}?", .{r.what}), .description = "The route is removed from this node. If it is listed, delist it first so other nodes stop fetching it.", .ok = "", .cancel = "" }) orelse return;
     if (a.err.len > 0) look.failText(c, a.err.get());
     {
         const f = ui.div(c).row().wFull().gap(8).justifyEnd().pt(4);
