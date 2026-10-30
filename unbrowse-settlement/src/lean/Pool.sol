@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {IUnbPool} from "./IUnbPool.sol";
+
+/// @title A stand-in UNB/USDC pool
+/// @notice A minimal constant-product market maker of UNB against USDC, with the launch fee of 4% a trade left in the
+///         reserves for its liquidity providers (R9.28). It exists so a devnet and a testnet have a pool to swap
+///         through; the real pool replaces it by `LeanSettlement.setPool`, and nothing else names it.
+/// @dev The reserves are counted here, never read from balances, so a token sent to the pool unasked changes no
+///      price and is nobody's. Liquidity shares are this contract's own ERC-20; the first deposit locks
+///      MINIMUM_LIQUIDITY of them at the burn address, as Uniswap v2 does, so the share price can't be inflated
+///      against a later provider. Tokens that take a fee on transfer are not supported.
+contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    /// @notice The liquidity providers' fee on every swap, in basis points: 4% at launch (R9.28).
+    uint256 public constant FEE_BPS = 400;
+    uint256 private constant BPS = 10_000;
+    /// @notice Shares the first deposit locks forever, so the pool never empties to a price one wei can set.
+    uint256 public constant MINIMUM_LIQUIDITY = 1_000;
+    address private constant LOCKED = 0x000000000000000000000000000000000000dEaD;
+
+    IERC20 private immutable _usdc;
+    IERC20 private immutable _unb;
+
+    uint256 public reserveUsdc;
+    uint256 public reserveUnb;
+
+    event LiquidityAdded(address indexed provider, address indexed to, uint256 usdcIn, uint256 unbIn, uint256 shares);
+    event LiquidityRemoved(
+        address indexed provider, address indexed to, uint256 usdcOut, uint256 unbOut, uint256 shares
+    );
+    event Swapped(address indexed trader, address indexed to, bool usdcForUnb, uint256 amountIn, uint256 amountOut);
+
+    error ZeroAddress();
+    error SameToken();
+    error ZeroAmount();
+    error BelowMinimum();
+    error NoLiquidity();
+
+    constructor(IERC20 usdc_, IERC20 unb_) ERC20("Unbrowse UNB/USDC pool share", "UNB-USDC") {
+        if (address(usdc_) == address(0) || address(unb_) == address(0)) revert ZeroAddress();
+        if (address(usdc_) == address(unb_)) revert SameToken();
+        _usdc = usdc_;
+        _unb = unb_;
+    }
+
+    function usdc() external view returns (address) {
+        return address(_usdc);
+    }
+
+    function unb() external view returns (address) {
+        return address(_unb);
+    }
+
+    // ─────────────────────────────────────────────────────────────── liquidity
+
+    /// @notice Adds liquidity at the pool's current ratio, taking at most `usdcMax` and `unbMax` and minting shares to
+    ///         `to`. The first deposit sets the price. Of the two amounts, the one that buys fewer shares binds; the
+    ///         other is taken only in proportion, rounded up in the pool's favour.
+    function addLiquidity(uint256 usdcMax, uint256 unbMax, uint256 minShares, address to)
+        external
+        nonReentrant
+        returns (uint256 shares, uint256 usdcIn, uint256 unbIn)
+    {
+        if (to == address(0)) revert ZeroAddress();
+        uint256 supply = totalSupply();
+        if (supply == 0) {
+            (usdcIn, unbIn) = (usdcMax, unbMax);
+            uint256 root = Math.sqrt(usdcIn * unbIn);
+            if (root <= MINIMUM_LIQUIDITY) revert ZeroAmount();
+            shares = root - MINIMUM_LIQUIDITY;
+            _mint(LOCKED, MINIMUM_LIQUIDITY);
+        } else {
+            shares = Math.min(usdcMax * supply / reserveUsdc, unbMax * supply / reserveUnb);
+            if (shares == 0) revert ZeroAmount();
+            usdcIn = Math.mulDiv(shares, reserveUsdc, supply, Math.Rounding.Ceil);
+            unbIn = Math.mulDiv(shares, reserveUnb, supply, Math.Rounding.Ceil);
+        }
+        if (shares < minShares) revert BelowMinimum();
+        reserveUsdc += usdcIn;
+        reserveUnb += unbIn;
+        _mint(to, shares);
+        _usdc.safeTransferFrom(msg.sender, address(this), usdcIn);
+        _unb.safeTransferFrom(msg.sender, address(this), unbIn);
+        emit LiquidityAdded(msg.sender, to, usdcIn, unbIn, shares);
+    }
+
+    /// @notice Burns `shares` of the caller's and pays `to` their part of both reserves, rounded down in the pool's
+    ///         favour, fees earned included.
+    function removeLiquidity(uint256 shares, uint256 minUsdc, uint256 minUnb, address to)
+        external
+        nonReentrant
+        returns (uint256 usdcOut, uint256 unbOut)
+    {
+        if (to == address(0)) revert ZeroAddress();
+        if (shares == 0) revert ZeroAmount();
+        uint256 supply = totalSupply();
+        usdcOut = shares * reserveUsdc / supply;
+        unbOut = shares * reserveUnb / supply;
+        if (usdcOut < minUsdc || unbOut < minUnb) revert BelowMinimum();
+        _burn(msg.sender, shares);
+        reserveUsdc -= usdcOut;
+        reserveUnb -= unbOut;
+        _usdc.safeTransfer(to, usdcOut);
+        _unb.safeTransfer(to, unbOut);
+        emit LiquidityRemoved(msg.sender, to, usdcOut, unbOut, shares);
+    }
+
+    // ─────────────────────────────────────────────────────────────── quotes
+
+    function quoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        return _out(usdcIn, reserveUsdc, reserveUnb);
+    }
+
+    function quoteUsdcIn(uint256 unbOut) external view returns (uint256) {
+        return _in(unbOut, reserveUsdc, reserveUnb);
+    }
+
+    /// @notice The USDC `swapUnbForUsdc(unbIn, …)` would pay right now, after the fee.
+    function quoteUsdcOut(uint256 unbIn) external view returns (uint256) {
+        return _out(unbIn, reserveUnb, reserveUsdc);
+    }
+
+    /// @dev What `amountIn` buys from reserves `rIn`/`rOut` after the fee: the constant-product rule with the fee kept
+    ///      in the pool, rounded down.
+    function _out(uint256 amountIn, uint256 rIn, uint256 rOut) private pure returns (uint256) {
+        if (amountIn == 0 || rIn == 0 || rOut == 0) return 0;
+        uint256 net = amountIn * (BPS - FEE_BPS);
+        return net * rOut / (rIn * BPS + net);
+    }
+
+    /// @dev The least `amountIn` whose `_out` is at least `amountOut` (Uniswap v2's getAmountIn), or the largest number
+    ///      when the pool doesn't hold that much.
+    function _in(uint256 amountOut, uint256 rIn, uint256 rOut) private pure returns (uint256) {
+        if (amountOut == 0) return 0;
+        if (rIn == 0 || amountOut >= rOut) return type(uint256).max;
+        return rIn * amountOut * BPS / ((rOut - amountOut) * (BPS - FEE_BPS)) + 1;
+    }
+
+    // ─────────────────────────────────────────────────────────────── swaps
+
+    function swapUsdcForUnb(uint256 usdcIn, uint256 minUnbOut, address to)
+        external
+        nonReentrant
+        returns (uint256 unbOut)
+    {
+        unbOut = _swap(_usdc, _unb, true, usdcIn, minUnbOut, to);
+    }
+
+    /// @notice The other way, for anyone: sells exactly `unbIn` UNB for at least `minUsdcOut` USDC.
+    function swapUnbForUsdc(uint256 unbIn, uint256 minUsdcOut, address to)
+        external
+        nonReentrant
+        returns (uint256 usdcOut)
+    {
+        usdcOut = _swap(_unb, _usdc, false, unbIn, minUsdcOut, to);
+    }
+
+    function _swap(IERC20 tin, IERC20 tout, bool usdcForUnb, uint256 amountIn, uint256 minOut, address to)
+        private
+        returns (uint256 amountOut)
+    {
+        if (to == address(0)) revert ZeroAddress();
+        if (amountIn == 0) revert ZeroAmount();
+        (uint256 rIn, uint256 rOut) = usdcForUnb ? (reserveUsdc, reserveUnb) : (reserveUnb, reserveUsdc);
+        amountOut = _out(amountIn, rIn, rOut);
+        if (amountOut == 0) revert NoLiquidity();
+        if (amountOut < minOut) revert BelowMinimum();
+        if (usdcForUnb) {
+            reserveUsdc = rIn + amountIn;
+            reserveUnb = rOut - amountOut;
+        } else {
+            reserveUnb = rIn + amountIn;
+            reserveUsdc = rOut - amountOut;
+        }
+        tin.safeTransferFrom(msg.sender, address(this), amountIn);
+        tout.safeTransfer(to, amountOut);
+        emit Swapped(msg.sender, to, usdcForUnb, amountIn, amountOut);
+    }
+}
