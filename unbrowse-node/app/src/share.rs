@@ -50,7 +50,7 @@ impl Share {
         all.values().filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str())).cloned().collect()
     }
 
-    fn known(&self, entry: FixedBytes<32>) -> Option<listing::Proven> {
+    pub(crate) fn known(&self, entry: FixedBytes<32>) -> Option<listing::Proven> {
         self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).cloned()
     }
 
@@ -656,8 +656,9 @@ mod tests {
         let cid = recipe::content_id(&body);
         a.on(move |n| async move {
             let keys = n.keys.as_ref();
-            chain::faucet(&n.chain, keys, 50_000.0).await.unwrap();
-            chain::pledge(&n.chain, keys, 2_000.0).await.unwrap();
+            // Enough for the opening bond (in UNB) and the faucet's USDC besides.
+            chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
+            chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
             store::save_route(&route).unwrap();
             crate::list_route(&n, "route-items".into()).await.expect("a lists its route");

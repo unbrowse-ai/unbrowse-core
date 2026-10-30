@@ -7,19 +7,26 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Bond} from "./Bond.sol";
 
 /// @title Unbrowse Settlement, the lean design (spec §27)
-/// @notice Deposits, agent keys, pledges, listings, holdings and direct claims. There are no
+/// @notice Deposits, agent keys, one entry bond per wallet, listings, holdings and direct claims. There are no
 ///         epochs to post: each payee claims a passed receipt line with its Merkle proof and
 ///         the agent's voucher signature, and is paid from the payer's deposit at once.
-/// @dev Stake gates capacity, never earnings (§24.1): pledges limit how many entries an
-///      identity lists and how many routes it holds, and play no part in what a claim pays.
-///      The epoch is only a clock, for withdrawal delays, unbonding and claim windows.
+/// @dev Stake gates capacity, never earnings (§24.1, §6): the bond is an anti-sybil entry fee, network-priced by the
+///      join rate (§6.2), that earns nothing and buys no capacity. It fills from zero via withholding (§6.3), its
+///      target follows a wallet's fee share φ̄ (R6.22), and it unbonds over a delay. The epoch is only a clock.
 ///
 ///      Next, not built here: relayed writes paid in UNB (§24.3), the starter pledge and
 ///      trial credits (§25.1, §26.2), the ERC-8004 identity and Reputation registries
-///      (§25.4), forfeiture for provable fraud, and DNSSEC domain proofs (the admin binds
-///      domains by hand on devnet).
+///      (§25.4), and DNSSEC domain proofs (the admin binds domains by hand on devnet).
+///      Two §6 pieces wait on that infrastructure, by design, not oversight:
+///        - Moved identity (R6.21): leaving a wallet when its ERC-8004 ownerOf changes. Needs the identity registry
+///          above; until it exists there is no owner to check.
+///        - Fraud forfeit (R6.15–16): the forfeit arithmetic is in Bond.forfeit and proved, but the trigger — what
+///          counts as provable fraud — is itself OPEN (owner) in the spec, and no on-chain oracle decides it. The
+///          only way to force it now would be a privileged seize, which this contract forbids on purpose (no owner
+///          can touch a balance). It lands with the fraud-proof mechanism, never as an admin power.
 contract LeanSettlement is EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -60,6 +67,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 revokedAt;
     }
 
+    /// @notice An earner's claim, vesting `VEST_EPOCHS` after `epoch`.
+    struct Vest {
+        uint64 epoch;
+        uint256 amount;
+    }
+
     /// @notice The most generous terms a key held while vouchers for one epoch could be signed: a
     ///         re-authorisation never judges them by lower terms set later.
     struct Terms {
@@ -67,16 +80,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 expiry;
     }
 
-    struct Pledge {
-        uint256 free;
-        uint256 locked; // live listings and holdings, plus their unbonding
-        uint256 unpledging;
-        uint64 unpledgeAt;
-    }
-
-    struct Unbond {
-        uint256 amount;
-        uint64 availableAt;
+    /// @notice A wallet's one entry bond (§33.2, R6.1). `filled` is the UNB it has posted and withheld; `base` is its
+    ///         base price (R6.10), the join price at `joinedEpoch`. `unbonding`/`unbondAt` is stake on its way out.
+    struct BondState {
+        uint256 filled;
+        uint256 base;
+        uint64 joinedEpoch;
+        uint64 baseEpoch; // the first epoch whose close is not yet folded into `base` (R6.10)
+        bool joined;
+        uint256 unbonding;
+        uint64 unbondAt;
     }
 
     struct Entry {
@@ -101,6 +114,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     // The detail-fee split (spec §47.2, 27 Oct 2026): 55 contributor / 30 website escrow / 5 platform / 5 the
     // holders that served / 5 bought-and-burned (the remainder). Pre-§41 the fee is UNB, so the burn share is UNB
     // sent out of circulation; under §41 (USDC fees) it becomes buy-and-burn.
+    /// @notice A claim vests this many epochs after it is made (§33, proofs §4 `vested`); only then is it
+    ///         withdrawable, and until then a fraud proof can claw it back.
+    uint64 public constant VEST_EPOCHS = 14;
+
     uint256 private constant CONTRIB_PCT = 55;
     uint256 private constant SITE_PCT = 30;
     uint256 private constant PLATFORM_PCT = 5;
@@ -108,12 +125,31 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Where the burn share goes: out of circulation, no key.
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
+    // The entry bond (§33.2, §48, §49; params in protocol/params.toml [bond]). The price reacts to the join rate; it
+    // never falls more than FALL_BPS an epoch and never below the floor. These are protocol constants, not knobs.
+    uint256 private constant ALPHA_BPS = 1250; // α: price reaction to the join rate
+    uint256 private constant FALL_BPS = 1250; // most the price may fall in one epoch
+    uint256 private constant FRAUD_WEIGHT = 10; // each proven fraud counts as this many joins in the pressure
+    uint256 private constant MIN_MEAN_JOINS = 20; // J̄ is at least this
+    uint64 private constant JOIN_WINDOW = 30; // epochs in the mean join rate J̄
+    uint256 private constant WITHHELD_BPS = 5000; // share of each USDC claim withheld into the bond while short
+    uint256 private constant SHARE_MULTIPLE_BPS = 10000; // m (R6.22); the φ̄ fee-share target lands in a later step
+    /// @notice A prolonged-quiet price catch-up closes at most this many epochs in one write; past it the price has
+    ///         long since decayed to the floor, so it snaps there (§6 informative: quiet sits at the floor).
+    uint64 private constant MAX_CATCHUP = 120;
+
     // ─────────────────────────────────────────────────────────────── state
 
+    /// @notice The fee currency: USDC (spec §41). Deposits, claims and the split settle in it.
+    IERC20 public immutable usdc;
+    /// @notice The bond currency: UNB (spec §41). One bond per wallet stands behind all it lists; no per-route pledge.
     IERC20 public immutable unb;
     uint64 public immutable epochLength;
-    uint256 public immutable pList;
-    uint256 public immutable pHold;
+    /// @notice The entry bond's floor and opening price, in UNB (§49.1). The floor is the least a wallet's target can
+    ///         be; the opening price is where the network price starts and sits when joins are quiet.
+    uint256 public immutable bondFloor;
+    uint256 public immutable bondOpen;
+    /// @notice Stake leaving a bond waits this many epochs; it must exceed VEST_EPOCHS so a late fraud still finds it.
     uint64 public immutable unbondEpochs;
     /// @notice Binds domains to owners. Devnet only: the network design proves domains with
     ///         DNSSEC (§27.8), and this role goes away with that.
@@ -131,10 +167,38 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///      payers can produce byte-identical lines.
     mapping(bytes32 => bool) public spentLine;
 
-    mapping(address => Pledge) private _pledges;
-    /// @dev identity => id (entry or route) => unbonding. A contributor that also holds its own
-    ///      route unbonds both under one id; they merge and release together.
-    mapping(address => mapping(bytes32 => Unbond)) private _unbonds;
+    /// @notice Each wallet's one entry bond (§33.2).
+    mapping(address => BondState) private _bond;
+    /// @notice The network bond price at the open of the running epoch (`B_t`), advanced lazily at each epoch close.
+    uint256 public bondPrice;
+    /// @dev The epoch whose open `bondPrice` holds; writes catch the price up from here.
+    uint64 private _pricedEpoch;
+    /// @dev Joins and proven frauds recorded in the running (not yet closed) epoch.
+    uint256 private _joinsThisEpoch;
+    uint256 private _fraudsThisEpoch;
+    /// @dev A ring of the last JOIN_WINDOW epochs' join pressure, with its running sum, for the trailing mean J̄.
+    uint256[JOIN_WINDOW] private _jWindow;
+    uint256 private _jWindowSum;
+    uint64 private _jWindowCount;
+    /// @dev Each closed epoch's close price, so a wallet can fold the min of the closes since it joined (R6.10).
+    mapping(uint64 => uint256) private _closeAt;
+
+    // The φ̄ fee-share target (R6.22). A wallet's target rises above its base when its clean fees φ_a are above the
+    // clean fees per filled bond φ̄. φ_a is the wallet's claims over the last VEST_EPOCHS, in a per-wallet ring.
+    // φ̄ = Σφ_b / Σ fillWeight(S_b,B_b) over the wallets with any φ (the "earners"), kept as running aggregates and
+    // snapshotted at each epoch close (R6.22: the target reads φ̄ of the last close). The aggregates fold a dormant
+    // wallet's decay in only when it is next touched, so φ̄ can run slightly high — conservative (never withholds less).
+    /// @notice The clean fees per filled bond at the last epoch close, bps-scaled (`UnbShare.refFees`).
+    uint256 public phiBar;
+    uint256 private _totalClean; // Σ φ_b over earners
+    uint256 private _totalWeight; // Σ fillWeight(S_b, B_b) over earners
+    mapping(address => uint256) private _phi; // a wallet's windowed clean fees
+    mapping(address => uint64) private _phiEpoch; // the epoch its φ ring was last advanced to
+    mapping(address => uint256[VEST_EPOCHS]) private _phiRing; // its clean fees by epoch, over the window
+    mapping(address => bool) private _inSet; // whether it is currently counted in the aggregates
+    mapping(address => uint256) private _countedWeight; // the fillWeight currently added for it
+    /// @notice An earner's claims waiting to vest: each (epoch made, amount). Withdrawn with `withdrawVested`.
+    mapping(address => Vest[]) private _vesting;
 
     mapping(bytes32 => Entry) private _entries;
     /// @notice Each node's detail fee in UNB: one price for every entry it contributes.
@@ -154,9 +218,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Withdrawn(address indexed payer, uint256 amount);
     event AgentAuthorized(address indexed payer, address indexed agent, uint256 capPerEpoch, uint64 expiry);
     event AgentRevoked(address indexed payer, address indexed agent);
-    event Pledged(address indexed identity, uint256 amount);
-    event UnpledgeRequested(address indexed identity, uint256 amount, uint64 availableAt);
-    event Unpledged(address indexed identity, uint256 amount);
+    event Joined(address indexed identity, uint64 epoch, uint256 joinPrice);
+    event BondFilled(address indexed identity, uint256 amount, uint256 filled);
+    event BondWithheld(address indexed identity, uint256 withheld, uint256 filled);
+    event UnbondRequested(address indexed identity, uint256 amount, uint64 availableAt);
+    event Unbonded(address indexed identity, uint256 amount);
+    event BondPriceClosed(uint64 indexed epoch, uint256 price);
     event EntryListed(
         bytes32 indexed entryId, address indexed contributor, string domain, string description
     );
@@ -171,16 +238,20 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event DomainBound(bytes32 indexed domainHash, string domain, address indexed owner);
     event EscrowClaimed(bytes32 indexed domainHash, address indexed owner, uint256 amount);
     event RootPosted(bytes32 indexed root, address indexed poster, uint64 blockNumber);
+    event Vesting(address indexed who, uint64 epoch, uint256 amount);
+    event VestedWithdrawn(address indexed who, uint256 amount);
 
     // ─────────────────────────────────────────────────────────────── errors
 
     error ZeroAmount();
     error InsufficientSpendable();
     error NothingPending();
+    error NothingVested();
     error TooEarly();
     error BadCap();
     error NotAuthorized();
-    error InsufficientFreePledge();
+    error BadParam();
+    error AboveFilled();
     error EntryTaken();
     error EntryNotLive();
     error UnknownEntry();
@@ -204,18 +275,30 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error BadDomain();
     error ZeroRoot();
 
-    constructor(IERC20 unb_, uint64 epochLength_, uint256 pList_, uint256 pHold_, uint64 unbondEpochs_, address platform_)
-        EIP712("Unbrowse Settlement", "1")
-    {
-        if (address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
+    constructor(
+        IERC20 usdc_,
+        IERC20 unb_,
+        uint64 epochLength_,
+        uint256 bondFloor_,
+        uint256 bondOpen_,
+        uint64 unbondEpochs_,
+        address platform_
+    ) EIP712("Unbrowse Settlement", "1") {
+        if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
+        if (bondOpen_ < bondFloor_) revert BadParam();
+        // Unbonding must outlast vesting (R6.14), so a fraud found as a claim's vesting ends still finds the bond.
+        if (unbondEpochs_ <= VEST_EPOCHS) revert BadParam();
+        usdc = usdc_;
         unb = unb_;
         epochLength = epochLength_;
-        pList = pList_;
-        pHold = pHold_;
+        bondFloor = bondFloor_;
+        bondOpen = bondOpen_;
         unbondEpochs = unbondEpochs_;
         admin = msg.sender;
         platform = platform_;
+        bondPrice = bondOpen_;
+        _pricedEpoch = epoch();
     }
 
     /// @notice The current epoch. A clock only: nothing is posted per epoch.
@@ -228,7 +311,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     function deposit(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
         _accounts[msg.sender].balance += amount;
-        unb.safeTransferFrom(msg.sender, address(this), amount);
+        usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit Deposited(msg.sender, amount);
     }
 
@@ -254,7 +337,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         a.balance -= amount;
         a.pending = 0;
         a.availableAt = 0;
-        unb.safeTransfer(msg.sender, amount);
+        usdc.safeTransfer(msg.sender, amount);
         emit Withdrawn(msg.sender, amount);
     }
 
@@ -352,124 +435,307 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return _claimed[payer][agent][epoch_];
     }
 
-    // ─────────────────────────────────────────────────────────────── pledges
+    // ─────────────────────────────────────────────────────────────── the entry bond (§33.2)
 
-    /// @notice Adds UNB to the caller's pledged pool. Pledged UNB is capacity to list and hold;
-    ///         it never changes what anyone earns.
-    function pledge(uint256 amount) external nonReentrant {
+    /// @notice Advances the network bond price to the current epoch, closing each elapsed epoch in turn (R6.4): the
+    ///         close reacts to that epoch's join pressure against the trailing mean, and never falls more than FALL_BPS
+    ///         below its open. A write pays for the epochs since the last; a long quiet run has decayed the price to the
+    ///         floor, so past MAX_CATCHUP it snaps there rather than loop unboundedly.
+    function _accrue() private {
+        uint64 e = epoch();
+        if (e <= _pricedEpoch) return;
+        uint64 gap = e - _pricedEpoch;
+        if (gap > MAX_CATCHUP) {
+            bondPrice = bondFloor;
+            _jWindowSum = 0;
+            _jWindowCount = 0;
+            _joinsThisEpoch = 0;
+            _fraudsThisEpoch = 0;
+            _pricedEpoch = e;
+            phiBar = Bond.refFees(_totalClean, _totalWeight);
+            emit BondPriceClosed(e - 1, bondFloor);
+            return;
+        }
+        for (uint64 i; i < gap; ++i) {
+            uint256 jbar = _jbar();
+            uint256 close =
+                Bond.closePrice(bondFloor, ALPHA_BPS, FALL_BPS, bondPrice, _joinsThisEpoch, _fraudsThisEpoch, jbar);
+            _pushWindow(Bond.joinPressure(_joinsThisEpoch, _fraudsThisEpoch));
+            bondPrice = close;
+            _closeAt[_pricedEpoch] = close;
+            emit BondPriceClosed(_pricedEpoch, close);
+            _pricedEpoch += 1;
+            _joinsThisEpoch = 0;
+            _fraudsThisEpoch = 0;
+        }
+        // φ̄ of the last close drives the next epoch's targets (R6.22), read from the running aggregates.
+        phiBar = Bond.refFees(_totalClean, _totalWeight);
+    }
+
+    /// @dev The trailing mean join rate J̄, floored at MIN_MEAN_JOINS (§33.2).
+    function _jbar() private view returns (uint256) {
+        uint256 n = _jWindowCount < JOIN_WINDOW ? _jWindowCount : JOIN_WINDOW;
+        uint256 mean = n == 0 ? 0 : _jWindowSum / n;
+        return Bond.jbarOf(MIN_MEAN_JOINS, mean);
+    }
+
+    /// @dev Folds one closed epoch's join pressure into the trailing window.
+    function _pushWindow(uint256 j) private {
+        uint256 idx = _jWindowCount % JOIN_WINDOW;
+        if (_jWindowCount >= JOIN_WINDOW) _jWindowSum -= _jWindow[idx];
+        _jWindow[idx] = j;
+        _jWindowSum += j;
+        _jWindowCount += 1;
+    }
+
+    /// @notice Posts UNB into the caller's bond (R6.8, R6.23). The UNB may come from any address; once posted it is the
+    ///         wallet's alone. Listing needs none up front — the bond also fills from withheld claims (R6.9).
+    function postBond(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
-        _pledges[msg.sender].free += amount;
+        _accrue();
+        _foldBase(msg.sender);
+        _syncPhi(msg.sender);
+        _bond[msg.sender].filled += amount;
+        _syncWeight(msg.sender);
         unb.safeTransferFrom(msg.sender, address(this), amount);
-        emit Pledged(msg.sender, amount);
+        emit BondFilled(msg.sender, amount, _bond[msg.sender].filled);
     }
 
-    /// @notice Starts taking free pledge out. Only unlocked UNB can go; it waits unbondEpochs.
-    function requestUnpledge(uint256 amount) external {
-        if (amount == 0) revert ZeroAmount();
-        Pledge storage p = _pledges[msg.sender];
-        if (amount > p.free) revert InsufficientFreePledge();
-        p.free -= amount;
-        p.unpledging += amount;
-        p.unpledgeAt = epoch() + unbondEpochs;
-        emit UnpledgeRequested(msg.sender, amount, p.unpledgeAt);
+    /// @notice Starts taking bond above the target out; it waits unbondEpochs (R6.14, R6.22). Only stake over the
+    ///         target may leave — a wallet short of its target keeps every pick, but cannot withdraw the bond.
+    function requestUnbond(uint256 amount) external {
+        _accrue();
+        _foldBase(msg.sender);
+        _syncPhi(msg.sender);
+        BondState storage b = _bond[msg.sender];
+        uint256 t = _targetOf(msg.sender);
+        uint256 excess = b.filled > t ? b.filled - t : 0;
+        if (amount == 0 || amount > excess) revert AboveFilled();
+        b.filled -= amount;
+        _syncWeight(msg.sender);
+        b.unbonding += amount;
+        b.unbondAt = epoch() + unbondEpochs;
+        emit UnbondRequested(msg.sender, amount, b.unbondAt);
     }
 
-    function unpledge() external nonReentrant {
-        Pledge storage p = _pledges[msg.sender];
-        uint256 amount = p.unpledging;
+    /// @notice Returns finished unbonding bond to the caller.
+    function unbond() external nonReentrant {
+        BondState storage b = _bond[msg.sender];
+        uint256 amount = b.unbonding;
         if (amount == 0) revert NothingPending();
-        if (epoch() < p.unpledgeAt) revert TooEarly();
-        p.unpledging = 0;
-        p.unpledgeAt = 0;
+        if (epoch() < b.unbondAt) revert TooEarly();
+        b.unbonding = 0;
+        b.unbondAt = 0;
         unb.safeTransfer(msg.sender, amount);
-        emit Unpledged(msg.sender, amount);
+        emit Unbonded(msg.sender, amount);
     }
 
-    /// @return total everything pledged and not yet paid out
-    /// @return locked behind live entries and holdings, unbonding, or waiting to unpledge
-    /// @return free available to list, hold or unpledge
-    function pledges(address identity) external view returns (uint256 total, uint256 locked, uint256 free) {
-        Pledge storage p = _pledges[identity];
-        locked = p.locked + p.unpledging;
-        free = p.free;
-        total = locked + free;
+    /// @notice A wallet's bond: `filled` UNB posted and withheld, its base price, its target, and any unbonding.
+    function bondOf(address identity)
+        external
+        view
+        returns (uint256 filled, uint256 base, uint256 target, uint64 joinedEpoch, uint256 unbonding, uint64 unbondAt)
+    {
+        BondState storage b = _bond[identity];
+        return (b.filled, b.base, _targetOf(identity), b.joinedEpoch, b.unbonding, b.unbondAt);
     }
 
-    /// @notice An unpledge in progress.
-    function unpledging(address identity) external view returns (uint256 amount, uint64 availableAt) {
-        Pledge storage p = _pledges[identity];
-        return (p.unpledging, p.unpledgeAt);
+    /// @notice The price a wallet joining right now would pay (R6.5), with the network price caught up in view.
+    function joinPriceNow() public view returns (uint256) {
+        (uint256 price, uint256 jbar) = _priceNow();
+        return Bond.joinPrice(bondFloor, ALPHA_BPS, price, _joinsThisEpoch + 1, _fraudsThisEpoch, jbar);
     }
 
-    /// @notice A listing or holding pledge unbonding under `id` (an entry or route id).
-    function unbonding(address identity, bytes32 id) external view returns (uint256 amount, uint64 availableAt) {
-        Unbond storage u = _unbonds[identity][id];
-        return (u.amount, u.availableAt);
+    /// @dev The network price and trailing mean as of the current epoch, read-only (mirrors `_accrue`).
+    function _priceNow() private view returns (uint256 price, uint256 jbar) {
+        price = bondPrice;
+        uint64 e = epoch();
+        if (e <= _pricedEpoch) return (price, _jbar());
+        uint64 gap = e - _pricedEpoch;
+        if (gap > MAX_CATCHUP) return (bondFloor, Bond.jbarOf(MIN_MEAN_JOINS, 0));
+        // Replay the closes over a scratch copy of the window.
+        uint256 sum = _jWindowSum;
+        uint64 count = _jWindowCount;
+        uint256 joins = _joinsThisEpoch;
+        uint256 frauds = _fraudsThisEpoch;
+        for (uint64 i; i < gap; ++i) {
+            uint256 n = count < JOIN_WINDOW ? count : JOIN_WINDOW;
+            uint256 jb = Bond.jbarOf(MIN_MEAN_JOINS, n == 0 ? 0 : sum / n);
+            price = Bond.closePrice(bondFloor, ALPHA_BPS, FALL_BPS, price, joins, frauds, jb);
+            uint256 j = Bond.joinPressure(joins, frauds);
+            if (count >= JOIN_WINDOW) sum -= _jWindow[count % JOIN_WINDOW];
+            sum += j;
+            count += 1;
+            joins = 0;
+            frauds = 0;
+        }
+        uint256 nn = count < JOIN_WINDOW ? count : JOIN_WINDOW;
+        jbar = Bond.jbarOf(MIN_MEAN_JOINS, nn == 0 ? 0 : sum / nn);
     }
 
-    /// @notice Returns a finished unbonding under `id` to the caller's free pledge.
-    function release(bytes32 id) external {
-        Unbond storage u = _unbonds[msg.sender][id];
-        uint256 amount = u.amount;
-        if (amount == 0) revert NothingPending();
-        if (epoch() < u.availableAt) revert TooEarly();
-        delete _unbonds[msg.sender][id];
-        Pledge storage p = _pledges[msg.sender];
-        p.locked -= amount;
-        p.free += amount;
-        emit Released(msg.sender, id, amount);
+    /// @dev A wallet's bond target (R6.22): at least its base price, more when its clean fees φ_a are above the clean
+    ///      fees per filled bond φ̄ of the last close. φ_a is read with the current claim already counted. The base is
+    ///      whatever `_foldBase` last persisted; write paths fold it current before reading the target.
+    function _targetOf(address a) private view returns (uint256) {
+        return Bond.target(_bond[a].base, SHARE_MULTIPLE_BPS, phiBar, _phiNow(a));
     }
 
-    function _lock(address identity, uint256 amount) private {
-        Pledge storage p = _pledges[identity];
-        if (amount > p.free) revert InsufficientFreePledge();
-        p.free -= amount;
-        p.locked += amount;
+    /// @dev Folds a joined wallet's base price down to the lowest close since it joined (R6.10): a price rise leaves it,
+    ///      a fall lowers it, so a wave's price lands on the wave and never raises an existing wallet's target. Run
+    ///      after `_accrue`, so the closes are stored and `_pricedEpoch` is current.
+    function _foldBase(address a) private {
+        BondState storage b = _bond[a];
+        if (!b.joined || b.baseEpoch >= _pricedEpoch) return;
+        if (_pricedEpoch - b.baseEpoch > MAX_CATCHUP) {
+            b.base = bondFloor; // a long span of closes has reached the floor
+        } else {
+            uint256 base = b.base;
+            for (uint64 ep = b.baseEpoch; ep < _pricedEpoch; ++ep) {
+                uint256 c = _closeAt[ep];
+                if (c != 0 && c < base) base = c;
+            }
+            b.base = base;
+        }
+        b.baseEpoch = _pricedEpoch;
+        _syncWeight(a); // a lower base raises fillWeight
     }
 
-    /// @dev Stays counted in `locked` until release(). Merging restarts the clock for both.
-    function _unbond(address identity, bytes32 id, uint256 amount) private returns (uint64 at) {
-        at = epoch() + unbondEpochs;
-        Unbond storage u = _unbonds[identity][id];
-        u.amount += amount;
-        u.availableAt = at;
+    /// @dev A wallet's windowed clean fees as of now, expiring buckets older than VEST_EPOCHS, read-only.
+    function _phiNow(address a) private view returns (uint256) {
+        uint64 e = epoch();
+        uint64 last = _phiEpoch[a];
+        if (last == e) return _phi[a];
+        if (e - last >= VEST_EPOCHS) return 0;
+        uint256 phi = _phi[a];
+        for (uint64 ep = last + 1; ep <= e; ++ep) {
+            phi -= _phiRing[a][ep % VEST_EPOCHS];
+        }
+        return phi;
+    }
+
+    /// @dev Advances a wallet's φ window to the current epoch, expiring old buckets and keeping `_phi` and the global
+    ///      aggregates in step. A wallet whose φ falls to zero leaves the earner set.
+    function _syncPhi(address a) private {
+        uint64 e = epoch();
+        uint64 last = _phiEpoch[a];
+        if (last == e) return;
+        if (e - last >= VEST_EPOCHS) {
+            if (_inSet[a]) {
+                _totalClean -= _phi[a];
+                _totalWeight -= _countedWeight[a];
+                _inSet[a] = false;
+                _countedWeight[a] = 0;
+            }
+            _phi[a] = 0;
+            for (uint64 i; i < VEST_EPOCHS; ++i) {
+                _phiRing[a][i] = 0;
+            }
+        } else {
+            for (uint64 ep = last + 1; ep <= e; ++ep) {
+                uint256 idx = ep % VEST_EPOCHS;
+                uint256 old = _phiRing[a][idx];
+                if (old != 0) {
+                    _phi[a] -= old;
+                    if (_inSet[a]) _totalClean -= old;
+                    _phiRing[a][idx] = 0;
+                }
+            }
+            if (_inSet[a] && _phi[a] == 0) {
+                _totalWeight -= _countedWeight[a];
+                _inSet[a] = false;
+                _countedWeight[a] = 0;
+            }
+        }
+        _phiEpoch[a] = e;
+    }
+
+    /// @dev Keeps a wallet's fillWeight current in the aggregate after its filled bond changed.
+    function _syncWeight(address a) private {
+        if (!_inSet[a]) return;
+        uint256 w = Bond.fillWeight(_bond[a].filled, _bond[a].base);
+        _totalWeight = _totalWeight - _countedWeight[a] + w;
+        _countedWeight[a] = w;
+    }
+
+    /// @dev Records a wallet's join the first time it lists (R6.10): its base price is the join price of this epoch,
+    ///      and the join counts toward the epoch's pressure. A wallet that only calls or holds never joins here.
+    function _join(address who) private {
+        BondState storage b = _bond[who];
+        if (b.joined) return;
+        _joinsThisEpoch += 1;
+        (uint256 price, uint256 jbar) = _priceNow();
+        uint256 jp = Bond.joinPrice(bondFloor, ALPHA_BPS, price, _joinsThisEpoch, _fraudsThisEpoch, jbar);
+        b.base = jp;
+        b.joined = true;
+        b.joinedEpoch = epoch();
+        b.baseEpoch = epoch(); // fold from this epoch's close onward (R6.10)
+        emit Joined(who, b.joinedEpoch, jp);
+    }
+
+    /// @dev Credits an earner's USDC claim share, withholding part into its bond while short (R6.9). The paid part
+    ///      vests (§33); the withheld part fills the bond. On devnet the withheld USDC fills the bond at par — mainnet
+    ///      swaps it for UNB through the pool (R6.8), the same step as the burn's buy-and-burn, above this contract.
+    function _earn(address who, uint256 amount) private {
+        // Fold the base to the lowest close since joining (R6.10) before it is read for the target or fillWeight.
+        _foldBase(who);
+        // Count the claim in φ before withholding (R6.22), joining the earner set on a wallet's first clean fee.
+        _syncPhi(who);
+        _phiRing[who][epoch() % VEST_EPOCHS] += amount;
+        _phi[who] += amount;
+        if (!_inSet[who]) {
+            _inSet[who] = true;
+            _totalClean += _phi[who];
+            uint256 w0 = Bond.fillWeight(_bond[who].filled, _bond[who].base);
+            _countedWeight[who] = w0;
+            _totalWeight += w0;
+        } else {
+            _totalClean += amount;
+        }
+        // Withhold half into the bond while short of the target (R6.9); the rest vests. The whole share is who's.
+        uint256 w = Bond.withheld(amount, _bond[who].filled, _targetOf(who));
+        if (w != 0) {
+            _bond[who].filled += w;
+            emit BondWithheld(who, w, _bond[who].filled);
+            _syncWeight(who);
+        }
+        uint256 pay = amount - w;
+        if (pay != 0) _vest(who, pay);
     }
 
     // ─────────────────────────────────────────────────────────────── listing
 
-    /// @notice Lists an entry in the live set, locking pList from the caller's free pledge.
-    ///         The first lister of an id is its contributor; only it can relist after delisting.
-    ///         The event is the registry: description and domain live in the log (§25.3). The
-    ///         domain is kept in its canonical form (`canonicalDomain`), so every spelling of one
-    ///         host accrues to the same escrow.
+    /// @notice Lists an entry in the live set. The first lister of an id is its contributor and joins the network here,
+    ///         fixing its base price (R6.10); only that contributor can relist after delisting. Listing posts no bond
+    ///         up front (R6.8). The domain is kept in its canonical form (`canonicalDomain`), so every spelling of one
+    ///         host accrues to the same escrow; the event is the registry (§25.3).
     function listEntry(bytes32 entryId, string calldata domain, string calldata description) external {
         Entry storage e = _entries[entryId];
         if (e.live) revert EntryTaken();
         if (e.contributor != address(0) && e.contributor != msg.sender) revert EntryTaken();
+        _accrue();
+        _join(msg.sender);
         bytes memory name = canonicalDomain(domain);
-        _lock(msg.sender, pList);
         e.contributor = msg.sender;
         e.domainHash = keccak256(name);
         e.live = true;
         emit EntryListed(entryId, msg.sender, string(name), description);
     }
 
-    /// @notice Sets the caller's detail fee in UNB, for every entry it contributes at once.
+    /// @notice Sets the caller's detail fee in USDC, for every entry it contributes at once.
     ///         Vouchers carry their own amounts; this is the published price clients charge at.
     function setFee(uint256 fee) external {
         feeOf[msg.sender] = fee;
         emit FeeSet(msg.sender, fee);
     }
 
-    /// @notice Takes the entry out of the live set and starts unbonding its pledge. Lines
-    ///         already signed for it stay claimable.
+    /// @notice Takes the entry out of the live set. Its one bond stands behind every entry, so delisting unbonds
+    ///         nothing on its own. Lines already signed for it stay claimable.
     function delistEntry(bytes32 entryId) external {
         Entry storage e = _entries[entryId];
         if (e.contributor != msg.sender) revert NotContributor();
         if (!e.live) revert EntryNotLive();
         e.live = false;
-        uint64 at = _unbond(msg.sender, entryId, pList);
-        emit EntryDelisted(entryId, msg.sender, at);
+        emit EntryDelisted(entryId, msg.sender, 0);
     }
 
     function entry(bytes32 entryId)
@@ -503,20 +769,19 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── holding
 
-    /// @notice Starts holding a route, locking pHold. Only pledged holders share the 5%.
+    /// @notice Starts serving a route. Only a holder of a route shares its serving 5% (R4.3). Holding locks nothing:
+    ///         one bond per wallet stands behind all of it (R6.3).
     function holdRoute(bytes32 routeId) external {
         if (holding[msg.sender][routeId]) revert AlreadyHolding();
-        _lock(msg.sender, pHold);
         holding[msg.sender][routeId] = true;
         emit HoldStarted(msg.sender, routeId);
     }
 
-    /// @notice Stops holding and starts unbonding the holding pledge.
+    /// @notice Stops serving a route.
     function releaseHold(bytes32 routeId) external {
         if (!holding[msg.sender][routeId]) revert NotHolding();
         holding[msg.sender][routeId] = false;
-        uint64 at = _unbond(msg.sender, routeId, pHold);
-        emit HoldReleased(msg.sender, routeId, at);
+        emit HoldReleased(msg.sender, routeId, 0);
     }
 
     // ─────────────────────────────────────────────────────────────── domains
@@ -587,7 +852,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 amount = escrow[h];
         if (amount == 0) revert ZeroAmount();
         escrow[h] = 0;
-        unb.safeTransfer(owner, amount);
+        usdc.safeTransfer(owner, amount);
         emit EscrowClaimed(h, owner, amount);
     }
 
@@ -661,6 +926,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     function _claim(Voucher calldata v, Line calldata line, bytes32[] calldata proof) private {
+        _accrue();
         if (!line.passed) revert LineFailed();
         bytes32 leaf = lineLeaf(line);
         if (!MerkleProof.verifyCalldata(proof, v.receiptsRoot, leaf)) revert BadProof();
@@ -690,14 +956,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 site = amount * SITE_PCT / 100;
         escrow[e.domainHash] += site;
         uint256 platformCut = amount * PLATFORM_PCT / 100;
-        if (platformCut != 0) unb.safeTransfer(platform, platformCut);
+        if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
         uint256 paidHolders = _payHolders(line.entryId, line.holders, amount * HOLDERS_PCT / 100);
         uint256 toContributor = amount * CONTRIB_PCT / 100;
-        if (toContributor != 0) unb.safeTransfer(contributor, toContributor);
+        if (toContributor != 0) _earn(contributor, toContributor);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves).
         uint256 burned = amount - site - platformCut - paidHolders - toContributor;
-        if (burned != 0) unb.safeTransfer(BURN, burned);
+        if (burned != 0) usdc.safeTransfer(BURN, burned);
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
     }
@@ -725,8 +991,53 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 each = pool / m;
         if (each == 0) return 0;
         for (uint256 j; j < m; ++j) {
-            unb.safeTransfer(q[j], each);
+            _earn(q[j], each);
         }
         return each * m;
+    }
+
+    // ─────────────────────────────────────────────────────────────── vesting (§33)
+
+    function _vest(address who, uint256 amount) private {
+        _vesting[who].push(Vest(epoch(), amount));
+        emit Vesting(who, epoch(), amount);
+    }
+
+    /// @notice Withdraws every claim that has vested (`VEST_EPOCHS` epochs after it was made). Unvested claims stay,
+    ///         still clawable by a fraud proof.
+    function withdrawVested() external nonReentrant returns (uint256 paid) {
+        Vest[] storage vs = _vesting[msg.sender];
+        uint64 nowEpoch = epoch();
+        uint256 i;
+        while (i < vs.length) {
+            if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) {
+                paid += vs[i].amount;
+                vs[i] = vs[vs.length - 1];
+                vs.pop();
+            } else {
+                ++i;
+            }
+        }
+        if (paid == 0) revert NothingVested();
+        usdc.safeTransfer(msg.sender, paid);
+        emit VestedWithdrawn(msg.sender, paid);
+    }
+
+    /// @notice What `who` can withdraw now: claims that have vested.
+    function vestedOf(address who) external view returns (uint256 total) {
+        Vest[] storage vs = _vesting[who];
+        uint64 nowEpoch = epoch();
+        for (uint256 i; i < vs.length; ++i) {
+            if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) total += vs[i].amount;
+        }
+    }
+
+    /// @notice What `who` has still vesting: not yet withdrawable, and clawable by a fraud proof.
+    function vestingOf(address who) external view returns (uint256 total) {
+        Vest[] storage vs = _vesting[who];
+        uint64 nowEpoch = epoch();
+        for (uint256 i; i < vs.length; ++i) {
+            if (vs[i].epoch + VEST_EPOCHS > nowEpoch) total += vs[i].amount;
+        }
     }
 }
