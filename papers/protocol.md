@@ -283,7 +283,7 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 **R3.27** A payee's share vests 14 epochs before it can be withdrawn. A wallet whose bond is short has part of each claim withheld into its bond under the bond rules. *(contract)* (spec §33.2, §41.1; `Unb.withhold_pays_at_least_half`)
 
-**R3.28** Payees SHOULD claim within 2 epochs of a line being signed: a withdrawal requested by the payer is paid after that delay and only the lines claimed by then are paid ahead of it. *(client)* (whitepaper §10)
+**R3.28** Payees SHOULD claim within 2 epochs of a line being signed: a withdrawal requested by the payer is paid after that delay and only the lines claimed by then are paid ahead of it. Any node MAY submit a payer-signed voucher and its lines on the payer's behalf: the agent's signature authorises the claim, and the lines pay their own payees, never the submitter. *(client)* (whitepaper §10)
 
 ### 3.6 Currency and prices
 
