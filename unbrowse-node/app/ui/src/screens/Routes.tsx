@@ -88,7 +88,7 @@ export function Routes() {
                       <span className="text-text-3">Never</span>
                     )}
                   </TableCell>
-                  <TableCell className="text-end data">{c?.live ? `${unb(c.fee)} UNB` : <span className="text-text-3">Not listed</span>}</TableCell>
+                  <TableCell className="text-end data">{c?.live ? `${unb(c.fee)} USDC` : <span className="text-text-3">Not listed</span>}</TableCell>
                   <TableCell>
                     {broken ? (
                       <Status status="fail">Last call failed</Status>
@@ -253,7 +253,7 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
         </>
       }
     >
-      <Field label="Detail fee per fetch" suffix="UNB" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `You earn ${unb(n * 0.6, { decimals: 3 })} UNB each time an agent's fetch passes. A failed call is never charged.` : "Set a fee above zero."} />
+      <Field label="Detail fee per fetch" suffix="USDC" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `You earn ${unb(n * 0.55, { decimals: 3 })} USDC each time an agent's fetch passes, and the serving share too when your node serves it to another. A failed call is never charged.` : "Set a fee above zero."} />
       {live && (
         <div className="flex items-center justify-between gap-4">
           <div>

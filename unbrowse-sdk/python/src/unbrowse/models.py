@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -90,23 +91,30 @@ class CallResult:
     data: Any
     """The site's answer, cut down if it is large."""
     error: Optional[str]
-    paid_unb: Optional[float]
-    """What this call paid (listed and network routes only; a failed call, or one from a body already fetched, pays
-    nothing)."""
+    paid_usdc: Optional[float]
+    """What this call paid, in USDC (listed and network routes only; a failed call, or one from a body already
+    fetched, pays nothing)."""
     possible_commit: bool
     """The site may now hold something this call wrote. The node never sends a failed write twice."""
     retry: Optional[Retry]
     remote: bool = False
 
+    @property
+    def paid_unb(self) -> Optional[float]:
+        """Deprecated: the same amount as ``paid_usdc``, which it is despite the name."""
+        warnings.warn("CallResult.paid_unb is deprecated: read paid_usdc (the amount is USDC)", DeprecationWarning, stacklevel=2)
+        return self.paid_usdc
+
     @classmethod
     def of(cls, d: Dict[str, Any]) -> "CallResult":
-        paid = d.get("paid_unb")
+        # A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
+        paid = d.get("paid_usdc", d.get("paid_unb"))
         return cls(
             ok=d.get("ok") is True,
             ms=d.get("ms") or 0,
             data=d.get("data"),
             error=d.get("error") if isinstance(d.get("error"), str) else None,
-            paid_unb=float(paid) if isinstance(paid, (int, float)) else None,
+            paid_usdc=float(paid) if isinstance(paid, (int, float)) else None,
             possible_commit=d.get("possible_commit") is True,
             retry=d.get("retry"),
             remote=d.get("remote") is True,
