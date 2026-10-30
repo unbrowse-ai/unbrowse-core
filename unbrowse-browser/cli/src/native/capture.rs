@@ -32,9 +32,26 @@ pub fn ensure(state: &mut DaemonState) {
     }
 }
 
+/// Names in the log every value the node asked it to forget while another command held the
+/// daemon's state ([`super::actions::WhileBusy`]): in what it already holds, and from now on. Runs
+/// before anything else is written.
+pub fn apply_queued(state: &mut DaemonState) {
+    let values = state.while_busy.take_forgets();
+    if values.is_empty() {
+        return;
+    }
+    ensure(state);
+    if let Some(log) = state.capture.as_mut() {
+        for value in values {
+            log.forget(&value);
+        }
+    }
+}
+
 /// Writes finished requests that have settled, or all of them when `all` (the session is
 /// closing). Written requests leave memory unless a HAR recording is also running.
 pub fn flush(state: &mut DaemonState, all: bool) {
+    apply_queued(state);
     let Some(log) = state.capture.as_mut() else { return };
     let due = if all { log.drain_pending() } else { log.settled() };
     for request_id in due {

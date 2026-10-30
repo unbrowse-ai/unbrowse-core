@@ -783,7 +783,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         web: Web::Sent,
         sdk_ts: "restart",
         sdk_py: "restart",
-        run: |_, _| Box::pin(async move { out(serde_json::json!({ "into": update::restart()? })) }),
+        run: |node, _| Box::pin(async move { out(serde_json::json!({ "into": update::restart(node)? })) }),
     },
     OwnerCommand {
         name: "choose_browser",

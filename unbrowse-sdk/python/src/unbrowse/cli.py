@@ -23,8 +23,8 @@ from typing import List, Optional, Tuple
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
-    "agent", "chain", "max-fetch", "network", "passkey", "restart", "session", "share", "start-funds", "telemetry", "terms", "update", "vault",
-    "wallet",
+    "agent", "chain", "max-fetch", "network", "passkey", "reports", "restart", "session", "share", "start-funds", "telemetry", "terms", "update",
+    "vault", "wallet",
 }
 WINDOWS = sys.platform == "win32"
 

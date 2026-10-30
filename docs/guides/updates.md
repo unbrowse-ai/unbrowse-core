@@ -19,10 +19,12 @@ every six hours (`update::run`), and when the owner runs `unbrowse update`:
 2. It works out its channel and the release that channel runs.
 3. It downloads that release's package for this machine, checks its sha512 against the metadata, and unpacks it into
    `~/.unbrowse/versions/<version>`.
-4. It restarts into it once no call is in flight, waiting an hour at most.
+4. It restarts into it once no call is in flight, waiting an hour at most. It leaves the peer network first
+   (`peers::leave`), so its peers hear it go and the new release is admitted afresh.
 
 A node started from an older install runs the newest version unpacked there instead (`update::run_newest`).
-`unbrowse restart` restarts the running node the same way, into that newest version or the same one.
+`unbrowse restart` restarts the running node the same way, leaving the peer network first, into that newest version or
+the same one.
 
 ## The metadata, and what it defeats
 

@@ -7,9 +7,9 @@
 //! - `reach`: which of a node's addresses another machine could dial, and so are published.
 //! - `body`: route bodies by content id: the key their providers are recorded under, and `/unbrowse/body/1`, where a
 //!   caller asks a provider for one, paying for it. Bodies are opaque bytes here.
-//! - `providers`: which of a body's providers a caller still tries, on R7.20's doubling schedule.
+//! - `providers`: which of a body's providers a caller still tries, on R7.20's doubling schedule, kept across restarts.
 //! - `node`: the running swarm and the handle the node uses: provide a site, find a site's listings; provide, find
-//!   and fetch a body.
+//!   and fetch a body; leave the network cleanly (`Net::stop`).
 
 #[macro_use]
 mod antithesis;
@@ -26,8 +26,8 @@ pub use body::{body_key, Bodies, FetchError, NoBodies, BODY_PROTOCOL, MAX_BODY_B
 pub use libp2p::identity::Keypair;
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
-pub use node::{Config, Found, Listing, Listings, Net, Serve, Standing, KAD_PROTOCOL};
+pub use node::{Config, Found, Listing, Listings, Load, Net, Serve, Standing, KAD_PROTOCOL};
 pub use position::{grind, placed, position, target};
-pub use providers::{exclusion, Providers, MAX_EXCLUSION};
+pub use providers::{exclusion, load_kept, save_kept, Providers, KEPT_VERSION, MAX_EXCLUSION, MAX_KEPT, MAX_KEPT_BYTES};
 pub use reach::{dialable, listen_all, published};
 pub use site::{site_key, site_of};

@@ -200,6 +200,11 @@ impl RouteClient {
         self.call_with_ledger(inputs).0
     }
 
+    /// The chain as it stands after a call: a heal that re-walked the root replaces it, even when its retry failed.
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
     /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
