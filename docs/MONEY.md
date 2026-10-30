@@ -123,6 +123,7 @@ bond base price (§3).
 | Claim 40 lines in one batch | `claimBatch` | 2,415,230 (60,381 a line) | 0.060 (0.0015 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) | yes |
 | Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,486,761 | 0.037 | the fees | the same | yes |
 | Claim lines this node served | `claimBatch` | as above | | | Node, once the line's window is half over and its payer hasn't claimed it (`chain::claim_owed`) | yes |
+| Claim lines a payer handed this node as its watchtower | `claimBatch` | as above | | | Node, in the last quarter of the line's window, if it is still unclaimed and the lines pay at least the gas (`watchtower::claim_watched`) | yes |
 
 There is one claim, `claimBatch`: a single line is a batch of one. The single-line `claim` was removed on 31 October
 2026 because its own copy of the claim's code pushed Settlement past EIP-170's size limit; the figures above were
@@ -142,7 +143,9 @@ so waiting can't make its claim cheaper; claiming then leaves a whole epoch befo
 fee of 0.01 USDC a line never pays for its own claim, so a light day's lines go together just after the day ends. The
 owner's "Claim now" sends every line at once. A serving node holds the lines naming it as a backstop: the payer's
 claim pays them, and it claims them itself only once their window is half over (`chain::claim_owed`, `SERVED_WAIT`),
-dropping each one the payer's claim already paid.
+dropping each one the payer's claim already paid. Its watchtowers hold the payer's lines too: the node hands each
+stream to them as it grows, and a tower claims what is still unclaimed in the last quarter of the window
+(`watchtower`, NETWORK.md §14), paying the gas itself, so lines are paid even when the payer's node is gone.
 
 Claims count toward an earner's bond target when they are made (R6.22), and earnings vest for 14 epochs from the
 claim. Waiting moves both: a line is claimed up to one epoch after it is signed (a served line the payer left, up to

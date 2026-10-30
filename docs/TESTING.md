@@ -25,7 +25,7 @@ builds, so wall times run high.
 
 | Suite | Where | Command | Result | In CI |
 |---|---|---|---|---|
-| The node | `unbrowse-node/` | `cargo test --workspace --locked` | 488 passed, 30 ignored; 4 min 10 s once built | `node` job, macOS |
+| The node | `unbrowse-node/` | `cargo test --workspace --locked` | 552 passed, 34 ignored (31 October 2026) | `node` job, macOS |
 | The node's ignored tests | `unbrowse-node/` | one per process (§3) | the ones run passed | no |
 | The browser engine | `unbrowse-browser/core`, `unbrowse-browser/cli` | `cargo test --locked` | not run here | `engine` job |
 | The contracts | `unbrowse-settlement/` | `forge test` | 312 passed in 10 suites; 14 min 15 s | `settlement` job |
@@ -35,7 +35,7 @@ builds, so wall times run high.
 | The web window | `unbrowse-node/app/ui/` | `bun install --frozen-lockfile && bun run build` | builds | `ui` |
 | The native window | `unbrowse-node/window/` | `zig build test && zig build` | not run here: no Zig 0.17.0 | `window`; `elsewhere` builds it |
 | Telemetry worker | `unbrowse-telemetry/` | `node --test test/*.test.mjs` | 9 passed | `telemetry` |
-| Landing worker | the unbrowse-landing repository | `npm test` | 34 passed, the Anvil ones included | not here |
+| Landing worker | the unbrowse-landing repository | `npm test` | 41 passed, the Anvil ones included (31 October 2026, the watchtower's included) | not here |
 | Test bank | `test-banks/popular-sites/` | `python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'` | 16 passed | no |
 | QA by an agent | `.github/qa/checklist.md` | `qa.yml` | needs a Claude secret | pull requests |
 | Antithesis | `antithesis/` | §8 | setup and every command passed once, locally | no |
@@ -82,7 +82,7 @@ guide is [`unbrowse-browser/AGENTS.md`](../unbrowse-browser/AGENTS.md); its test
 
 ## 3. The ignored tests
 
-Thirty tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, or the machine's
+Thirty-four tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, or the machine's
 real keystore. CI runs none of them.
 
 **Run them one per process**, one exact name per `cargo test`:
@@ -124,6 +124,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `the_nodes_own_listed_route_is_free_to_its_own_agents` | `app/src/share.rs` | Anvil | free |
 | `a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read` | `app/src/share.rs` | Anvil and a relay it cuts | free |
 | `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share.rs` | Anvil and DNS for `localtest.me` | 8597 |
+| `a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes` | `app/src/watchtower.rs` | Anvil | 8593 |
 | `owner_key_writes_never_share_a_nonce` | `app/src/rpc.rs` | Anvil | free |
 | `background_pass_completes_after_chain_faults_stop` | `app/src/rpc.rs` | Anvil | free |
 | `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |

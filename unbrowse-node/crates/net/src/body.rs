@@ -156,7 +156,7 @@ pub(crate) fn is_oversized(e: &io::Error) -> bool {
 }
 
 /// Reads to the end of the stream, at most `max` bytes; one past that is an `Oversized` error.
-async fn read_bounded<T: AsyncRead + Unpin + Send>(io: &mut T, max: usize) -> io::Result<Vec<u8>> {
+pub(crate) async fn read_bounded<T: AsyncRead + Unpin + Send>(io: &mut T, max: usize) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     io.take(max as u64 + 1).read_to_end(&mut buf).await?;
     if buf.len() > max {

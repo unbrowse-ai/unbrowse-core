@@ -351,8 +351,9 @@ async fn settled_addresses(net: &Net) -> Vec<String> {
     addrs.iter().map(|a| a.to_string()).collect()
 }
 
-/// Joins the peer network as the owner's identity, serving the bodies it holds (`share::Served`), and announces every
-/// site the node has listed routes for and every body it serves.
+/// Joins the peer network as the owner's identity, serving the bodies it holds (`share::Served`) and watching for its
+/// peers' payers (`watchtower::Watch`), and announces every site the node has listed routes for and every body it
+/// serves.
 pub async fn start(node: Arc<Node>) -> Result<Net, String> {
     start_serving(node.clone(), Arc::new(crate::share::Served(node))).await
 }
@@ -390,7 +391,7 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     cfg.min_peer_version = crate::update::network_minimum();
     let bits = cfg.rules.position_bits;
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
-    let net = Net::start_with_bodies(key, cfg, Arc::new(registry), Arc::new(ServedListings(node.clone())), bodies).await?;
+    let net = Net::start_with(key, cfg, Arc::new(registry), Arc::new(ServedListings(node.clone())), bodies, Arc::new(crate::watchtower::Watch(node.clone()))).await?;
 
     // What was published last stands until the node has seen its addresses again; a devnet's are all known at once.
     let saved: Published = store::read_json(&store::home().join("peer-published.json"));
