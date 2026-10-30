@@ -1,7 +1,8 @@
 //! The money, on a local chain (PRD §3 Figure 3, US-003, US-004, US-009, US-010, US-017, US-026; spec §27).
 //!
-//! The node runs Anvil with its state kept in `~/.unbrowse/devnet`, deploys the test UNB token and the lean
-//! Settlement contract the first time, and signs every write with the owner's root key. A new devnet forks Arc
+//! The node runs Anvil with its state kept in `~/.unbrowse/devnet`, deploys the test USDC and UNB tokens, a stand-in
+//! UNB/USDC pool seeded from the devnet's faucets, and the lean Settlement contract the first time, and signs every
+//! write with the owner's root key. A new devnet forks Arc
 //! testnet (`arc`), so the real USDC and ERC-8004 registries sit at their real addresses; it forks nothing when
 //! `UNBROWSE_DEVNET_FORK=none` or Arc testnet doesn't answer. Stock Anvil can't reproduce Arc's own rules (the base
 //! fee's 20 Gwei floor, the blocklist, its precompiles): its fork lets the base fee fall below the floor, so a devnet
@@ -9,7 +10,9 @@
 //! reports plus a tip, which clears the floor. Agents' payments are real
 //! running vouchers: each paid detail fetch adds a receipt line, the agent's key signs the voucher, and the node
 //! claims the passed lines from the contract, which splits each one 55% contributor, 30% the site's escrow, 5%
-//! platform, 5% the serving holders and 5% burned (spec §47.2). Fees settle in USDC and the bond in UNB (spec §41).
+//! platform, 5% the serving holders and 5% bought and burned (spec §47.2). Fees settle in USDC and the bond in UNB
+//! (spec §41); the two meet only in the pool Settlement names, where the withheld part of a claim buys the bond's UNB
+//! and the burn share buys UNB to burn.
 //! Arc testnet is the same contracts at another RPC URL.
 //!
 //! A node can instead run on a live Arc network (`chain` in Settings, or `UNBROWSE_CHAIN`): then no Anvil is started,
@@ -53,6 +56,11 @@ sol!(
     USDC,
     "contracts/USDC.json"
 );
+sol!(
+    #[sol(rpc)]
+    UnbPool,
+    "contracts/UnbPool.json"
+);
 
 /// The devnet's port; `UNBROWSE_DEVNET_PORT` moves it (tests run their own chain beside the app's).
 fn port() -> u16 {
@@ -64,6 +72,9 @@ const EPOCH: u64 = 86_400;
 pub const BOND_FLOOR: u64 = 50_000;
 pub const BOND_OPEN: u64 = 250_000;
 const UNBOND: u64 = 30;
+/// What a stand-in pool is seeded with when its deployer mints both tokens, in whole tokens of each: one USDC a UNB,
+/// deep enough that a day of a devnet's claims barely moves it (Settlement refuses a swap that would move it 1%).
+const POOL_SEED: u64 = 1_000_000;
 
 /// Where the node keeps what it signed and is owed on the chain it runs on: the devnet's folder, or one for each live
 /// network, so a receipt made on one chain is never claimed on another.
@@ -160,6 +171,22 @@ pub struct NetworkFile {
     /// UNB and Settlement, once someone deployed them; `null` until then.
     #[serde(default)]
     pub deployment: Option<Deployment>,
+    /// Contracts already on the network that `chain deploy` uses instead of deploying a stand-in.
+    #[serde(default)]
+    pub existing: Existing,
+}
+
+/// The network's own USDC, UNB and UNB/USDC pool, when they exist: `chain deploy` builds Settlement on them instead of
+/// deploying the test ones. Each left `null` is deployed as the stand-in. A pool fixes the pair it trades, so a token
+/// left out is read from a named pool, and one named must be the pool's.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Existing {
+    #[serde(default)]
+    pub usdc: Option<Address>,
+    #[serde(default)]
+    pub unb: Option<Address>,
+    #[serde(default)]
+    pub pool: Option<Address>,
 }
 
 /// The owner's own copy of a network's file, read over the one the build ships.
@@ -213,6 +240,10 @@ pub fn to_f(x: U256) -> f64 {
 pub struct Deployment {
     pub usdc: Address,
     pub unb: Address,
+    /// The UNB/USDC pool Settlement was deployed with (R9.27). The platform may name another later
+    /// (`LeanSettlement.setPool`), so the pool it swaps through now is `LeanSettlement.pool()`.
+    #[serde(default)]
+    pub pool: Address,
     pub settlement: Address,
     pub chain_id: u64,
     pub block: u64,
@@ -226,6 +257,7 @@ fn code_hash() -> String {
     let mut all = LeanSettlement::BYTECODE.to_vec();
     all.extend_from_slice(&UNB::BYTECODE);
     all.extend_from_slice(&USDC::BYTECODE);
+    all.extend_from_slice(&UnbPool::BYTECODE);
     format!("{:#x}", keccak256(&all))
 }
 
@@ -469,7 +501,7 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let d = deploy_as(deployer()?, DEPLOY_GAS).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default()).await?;
         store::write_json(&dir().join("deployment.json"), &d)?;
         *self.deployment.lock().unwrap() = Some(d.clone());
         Ok(d)
@@ -511,10 +543,28 @@ impl Chain {
     }
 }
 
-/// Deploys the test USDC, UNB and LeanSettlement signed by `signer`, with the spec's constructor values: the signer
-/// owns both tokens' faucets and is Settlement's admin and platform-share recipient.
-async fn deploy_as(signer: PrivateKeySigner, gas: u64) -> Result<Deployment, String> {
-    let platform = signer.address();
+fn tx_hash<T: std::fmt::Debug>(r: &alloy::rpc::types::TransactionReceipt<T>) -> String {
+    format!("{:#x}", r.transaction_hash)
+}
+
+macro_rules! send {
+    ($call:expr, $what:expr) => {{
+        let pending = $call.send().await.map_err(|e| format!("{}: {}", $what, e))?;
+        let receipt = pending.get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?;
+        if !receipt.status() {
+            return Err(format!("{} was reverted", $what));
+        }
+        tx_hash(&receipt)
+    }};
+}
+
+/// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, on the USDC, UNB and pool `existing`
+/// names, deploying a stand-in for each it doesn't: the test tokens, whose faucets the signer then owns, and a
+/// constant-product pool of the two, seeded from those faucets when both tokens are the signer's own. The signer is
+/// Settlement's admin and platform-share recipient, and so the one who may name another pool later.
+async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing) -> Result<Deployment, String> {
+    let me = signer.address();
+    let platform = me;
     let p = paying(signer, gas).await?;
     let made = |what: &str, r: &alloy::rpc::types::TransactionReceipt| -> Result<Address, String> {
         if !r.status() {
@@ -522,14 +572,42 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64) -> Result<Deployment, Str
         }
         r.contract_address.ok_or_else(|| format!("deploying {what}: no contract address"))
     };
-    // Fees settle in USDC and the bond in UNB (spec §41). Both are the test tokens, on a live network too: the node
-    // counts every amount in 18 decimals, as they do, and a network's own USDC (6 decimals on Arc) needs the node to
-    // count it as it is first.
-    let pending = USDC::deploy_builder(&p).send().await.map_err(|e| format!("deploy USDC: {e}"))?;
-    let usdc = made("USDC", &pending.get_receipt().await.map_err(|e| format!("deploy USDC: {e}"))?)?;
-    let pending = UNB::deploy_builder(&p).send().await.map_err(|e| format!("deploy UNB: {e}"))?;
-    let token = made("UNB", &pending.get_receipt().await.map_err(|e| format!("deploy UNB: {e}"))?)?;
-    let pending = LeanSettlement::deploy_builder(&p, usdc, token, EPOCH, unb(BOND_FLOOR as f64), unb(BOND_OPEN as f64), UNBOND, platform)
+    let want = named(&p, existing).await?;
+    // Fees settle in USDC and the bond in UNB (spec §41). Each is the network's own when its file names it, else the
+    // test token, on a live network too until it names one.
+    let usdc = match want.usdc {
+        Some(a) => a,
+        None => {
+            let pending = USDC::deploy_builder(&p).send().await.map_err(|e| format!("deploy USDC: {e}"))?;
+            made("USDC", &pending.get_receipt().await.map_err(|e| format!("deploy USDC: {e}"))?)?
+        }
+    };
+    let token = match want.unb {
+        Some(a) => a,
+        None => {
+            let pending = UNB::deploy_builder(&p).send().await.map_err(|e| format!("deploy UNB: {e}"))?;
+            made("UNB", &pending.get_receipt().await.map_err(|e| format!("deploy UNB: {e}"))?)?
+        }
+    };
+    let pool = match want.pool {
+        Some(a) => a,
+        None => {
+            let pending = UnbPool::deploy_builder(&p, usdc, token).send().await.map_err(|e| format!("deploy the pool: {e}"))?;
+            let pool = made("the pool", &pending.get_receipt().await.map_err(|e| format!("deploy the pool: {e}"))?)?;
+            // Only tokens the signer mints can seed it here. A stand-in pool beside a network's own token opens empty:
+            // until someone adds liquidity, claims are paid in full and the burn share is burned as USDC.
+            if want.usdc.is_none() && want.unb.is_none() {
+                let seed = unb(POOL_SEED as f64);
+                let _ = send!(USDC::new(usdc, &p).faucet(me, seed), "minting the pool's USDC");
+                let _ = send!(UNB::new(token, &p).faucet(me, seed), "minting the pool's UNB");
+                let _ = send!(USDC::new(usdc, &p).approve(pool, seed), "approving the pool's USDC");
+                let _ = send!(UNB::new(token, &p).approve(pool, seed), "approving the pool's UNB");
+                let _ = send!(UnbPool::new(pool, &p).addLiquidity(seed, seed, U256::ZERO, me), "seeding the pool");
+            }
+            pool
+        }
+    };
+    let pending = LeanSettlement::deploy_builder(&p, usdc, token, EPOCH, unb(BOND_FLOOR as f64), unb(BOND_OPEN as f64), UNBOND, platform, pool)
         .send()
         .await
         .map_err(|e| format!("deploy Settlement: {e}"))?;
@@ -538,11 +616,46 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64) -> Result<Deployment, Str
     // Settlement's logs start in the block that made it.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
     let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
-    Ok(Deployment { usdc, unb: token, settlement, chain_id, block, code: code_hash() })
+    Ok(Deployment { usdc, unb: token, pool, settlement, chain_id, block, code: code_hash() })
 }
 
-/// Deploys the contracts every node on a live network shares, signed by the owner's key: UNB, whose faucet the owner
-/// then holds, and Settlement, with the owner as its admin and platform-share recipient. Only the owner runs this, by
+/// The contracts a network names, checked before anything is sent: each is a contract, a named pool's pair fills in
+/// the tokens left out and must match the ones named, and each named token counts in 18 decimals, as the node counts
+/// every amount (Arc's own USDC has 6; the node must count it as it is before it can be named).
+async fn named(p: &impl Provider, existing: &Existing) -> Result<Existing, String> {
+    let mut want = existing.clone();
+    for (what, a) in [("USDC", want.usdc), ("UNB", want.unb), ("the pool", want.pool)] {
+        if let Some(a) = a {
+            if p.get_code_at(a).await.map_err(|e| e.to_string())?.is_empty() {
+                return Err(format!("the network file names {what} at {a:#x}, but there's no contract there"));
+            }
+        }
+    }
+    if let Some(pool) = want.pool {
+        let pl = UnbPool::new(pool, p);
+        let pair = [("USDC", &mut want.usdc, pl.usdc().call().await), ("UNB", &mut want.unb, pl.unb().call().await)];
+        for (what, mine, theirs) in pair {
+            let theirs = theirs.map_err(|e| format!("reading the pool's {what}: {e}"))?;
+            match mine {
+                Some(a) if *a != theirs => return Err(format!("the network file names {what} {a:#x}, but its pool trades {theirs:#x}")),
+                _ => *mine = Some(theirs),
+            }
+        }
+    }
+    for (what, a) in [("USDC", want.usdc), ("UNB", want.unb)] {
+        if let Some(a) = a {
+            let d = USDC::new(a, p).decimals().call().await.map_err(|e| format!("reading {what}'s decimals: {e}"))?;
+            if d != 18 {
+                return Err(format!("{what} at {a:#x} counts in {d} decimals; the node counts every amount in 18, so it can't use it yet"));
+            }
+        }
+    }
+    Ok(want)
+}
+
+/// Deploys the contracts every node on a live network shares, signed by the owner's key: Settlement, with the owner as
+/// its admin and platform-share recipient, on the USDC, UNB and pool the network's file names under `existing`, and a
+/// stand-in for each it doesn't (test tokens whose faucets the owner then holds, a pool of them). Only the owner runs this, by
 /// hand (`unbrowse-node chain deploy`); never when the network's file already names a Settlement on chain, since a
 /// second one would split the network. Writes the owner's copy of the network's file, and returns where.
 pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync)) -> Result<(PathBuf, NetworkFile), String> {
@@ -555,7 +668,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync)) -> Result<(Pa
             return Err(format!("Settlement is already deployed on {} at {:#x}; a second deployment would split the network", l.net.name, d.settlement));
         }
     }
-    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS).await?;
+    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS, &file.existing).await?;
     file.network = l.net.name.into();
     file.chain_id = l.net.chain_id;
     file.deployment = Some(d);
@@ -567,8 +680,8 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync)) -> Result<(Pa
 /// The gas the dearest of the node's ordinary writes takes, at most (a batch of claims): what a signer must be able to
 /// pay before the node sends one on a live network.
 const WRITE_GAS: u64 = 1_000_000;
-/// The gas deploying UNB and Settlement takes together, with room.
-const DEPLOY_GAS: u64 = 8_000_000;
+/// The gas deploying the tokens, the pool, seeding it and Settlement take together, with room.
+const DEPLOY_GAS: u64 = 14_000_000;
 
 /// A provider that signs as `signer`, paying its own gas.
 pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + Clone, String> {
@@ -609,21 +722,6 @@ fn needs_gas(net: &arc::Network, who: Address, have: U256, need: U256) -> String
         None => format!("send USDC (its gas) to {who:#x} on {}", net.name),
     };
     format!("{who:#x} has {} USDC for gas on {} and a write needs about {}: {get}", to_f(have), net.name, to_f(need).max(0.000001))
-}
-
-fn tx_hash<T: std::fmt::Debug>(r: &alloy::rpc::types::TransactionReceipt<T>) -> String {
-    format!("{:#x}", r.transaction_hash)
-}
-
-macro_rules! send {
-    ($call:expr, $what:expr) => {{
-        let pending = $call.send().await.map_err(|e| format!("{}: {}", $what, e))?;
-        let receipt = pending.get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?;
-        if !receipt.status() {
-            return Err(format!("{} was reverted", $what));
-        }
-        tx_hash(&receipt)
-    }};
 }
 
 /// The most blocks one `eth_getLogs` may span: Arc's RPC refuses a wider range, so a history longer than this is
@@ -1790,7 +1888,13 @@ mod tests {
             let f = read_network_file(net, Path::new("/nonexistent/unbrowse/network.json"), net.file).unwrap();
             assert_eq!((f.network.as_str(), f.chain_id), (net.name, net.chain_id));
             assert!(f.registry_from.is_some(), "{} names where its registrations start", net.name);
+            // No network has its own UNB or pool yet, so `chain deploy` stands up the test ones; each file has the
+            // place to name them, and an old file without it reads as naming none.
+            assert_eq!(f.existing, Existing::default(), "{} names no existing contracts yet", net.name);
+            assert!(net.file.contains("\"existing\""), "{} shows where to name them", net.name);
         }
+        let old: NetworkFile = serde_json::from_str(r#"{"network":"arc-testnet","chain_id":5042002,"deployment":null}"#).unwrap();
+        assert_eq!(old.existing, Existing::default());
     }
 
     /// The owner's copy of a network's file is read over the build's; with neither naming a deployment the node runs
@@ -1805,7 +1909,7 @@ mod tests {
         assert!(f.deployment.is_none(), "absent: no deployment recorded");
         assert_eq!(f.registry_from, Some(7));
 
-        let d = Deployment { usdc: Address::repeat_byte(3), unb: Address::repeat_byte(1), settlement: Address::repeat_byte(2), chain_id: net.chain_id, block: 9, code: code_hash() };
+        let d = Deployment { usdc: Address::repeat_byte(3), unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), chain_id: net.chain_id, block: 9, code: code_hash() };
         let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
         store::write_json(&home, &mine).unwrap();
         let f = read_network_file(net, &home, shipped).unwrap();
@@ -1937,6 +2041,32 @@ mod tests {
         let e = deposit(&chain, &other, 1.0).await.unwrap_err();
         assert!(e.contains(&format!("{them:#x}")) && e.contains("arc-testnet USDC"), "{e}");
         assert_eq!(probe.get_balance(them).await.unwrap(), U256::ZERO, "no cheat paid its gas");
+
+        // The deploy stood up a pool of the test tokens, seeded from their faucets, and Settlement swaps through it.
+        let s = LeanSettlement::new(d.settlement, &probe);
+        assert_eq!(s.pool().call().await.unwrap(), d.pool);
+        let pool = UnbPool::new(d.pool, &probe);
+        assert_eq!((pool.usdc().call().await.unwrap(), pool.unb().call().await.unwrap()), (d.usdc, d.unb));
+        assert_eq!(pool.reserveUsdc().call().await.unwrap(), unb(POOL_SEED as f64));
+
+        // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
+        // Settlement is deployed. One that names a token the pool doesn't trade is refused before anything is sent.
+        let mut named = network_file(net).unwrap();
+        named.deployment = None;
+        named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
+        store::write_json(&path, &named).unwrap();
+        let sent = probe.get_transaction_count(owner).await.unwrap();
+        let e = deploy_shared(&l, &keys).await.unwrap_err();
+        assert!(e.contains("its pool trades"), "{e}");
+        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent, "nothing sent");
+        named.existing = Existing { pool: Some(d.pool), ..Default::default() };
+        store::write_json(&path, &named).unwrap();
+        let (_, on_pool) = deploy_shared(&l, &keys).await.expect("Settlement on the named pool");
+        let d2 = on_pool.deployment.unwrap();
+        assert_eq!((d2.usdc, d2.unb, d2.pool), (d.usdc, d.unb, d.pool), "the pool's own pair");
+        assert_ne!(d2.settlement, d.settlement);
+        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 1, "only Settlement was deployed");
+        assert_eq!(on_pool.existing, named.existing, "the file keeps what it named");
 
         // An RPC that answers as another chain is never taken for the network.
         std::env::set_var("UNBROWSE_RPC", format!("http://127.0.0.1:{other_port}"));
@@ -2177,6 +2307,13 @@ mod tests {
         assert_eq!(w.vested, 0.0, "nothing vested yet");
         assert_eq!(w.earned.lines, 2);
         assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
+        // The burn share bought UNB through the pool the devnet was deployed with: 5% of the 1.0 claimed, in USDC.
+        {
+            let p = ProviderBuilder::new().connect_http(url());
+            assert_eq!(LeanSettlement::new(d.settlement, &p).pool().call().await.unwrap(), d.pool);
+            let reserve = UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap();
+            assert_eq!(to_f(reserve - unb(POOL_SEED as f64)), 0.05, "the burn share bought UNB in the pool");
+        }
 
         // A use of another node's entry, whose body that node served, is paid from this node's deposit, to that node,
         // under this agent's running voucher: the serving node checks the line and claims it.
