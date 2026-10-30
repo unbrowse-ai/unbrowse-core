@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use alloy::network::EthereumWallet;
 use alloy::primitives::{keccak256, Address, Bytes, FixedBytes, U256};
-use alloy::providers::{Provider, ProviderBuilder};
+use alloy::providers::Provider;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
 use alloy::sol;
@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use unbrowse_core::{KeyStore, RootKey};
 
 use crate::arc;
+use crate::rpc::ProviderBuilder;
 use crate::store::{self, Activity};
 
 sol!(
@@ -187,15 +188,33 @@ fn read_network_file(net: &arc::Network, home: &Path, shipped: &str) -> Result<N
     Ok(f)
 }
 
+/// Why Settlement can't be used on a live network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Missing {
+    /// The RPC didn't answer the question: worth asking again soon.
+    Unreachable(String),
+    /// The chain answered: there's no Settlement recorded, no contract where the file says, or one from other code.
+    /// That changes only when someone deploys, so it is asked again rarely.
+    Absent(String),
+}
+
+impl Missing {
+    fn why(&self) -> &str {
+        match self {
+            Missing::Unreachable(w) | Missing::Absent(w) => w,
+        }
+    }
+}
+
 /// Whether a recorded deployment can be used: on the chain, made from this node's contracts.
-async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result<Deployment, String> {
-    let code = p.get_code_at(d.settlement).await.map_err(|e| format!("reading Settlement on {}: {e}", net.name))?;
+async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result<Deployment, Missing> {
+    let code = p.get_code_at(d.settlement).await.map_err(|e| Missing::Unreachable(format!("reading Settlement on {}: {e}", net.name)))?;
     if code.is_empty() {
-        return Err(format!("the {} network file names Settlement at {:#x}, but there's no contract there", net.name, d.settlement));
+        return Err(Missing::Absent(format!("the {} network file names Settlement at {:#x}, but there's no contract there", net.name, d.settlement)));
     }
     // A deployment that records no code was written by hand; one that records other code talks another ABI.
     if !d.code.is_empty() && d.code != code_hash() {
-        return Err(format!("Settlement on {} was deployed from other contracts than this node's; update the node", net.name));
+        return Err(Missing::Absent(format!("Settlement on {} was deployed from other contracts than this node's; update the node", net.name)));
     }
     Ok(d.clone())
 }
@@ -393,22 +412,38 @@ impl Chain {
         set_live(Some(l.clone()));
         *self.live.lock().unwrap() = Some(l.clone());
         *self.registry_from.lock().unwrap() = file.registry_from;
+        Ok(self.settle(&l, &file).await.ok())
+    }
+
+    /// Takes the Settlement `file` records on the live network `l`, if it can be used, or says why not.
+    async fn settle(&self, l: &Live, file: &NetworkFile) -> Result<Deployment, Missing> {
         let p = ProviderBuilder::new().connect_http(l.rpc.clone());
         let found = match &file.deployment {
             Some(d) => usable(&p, l.net, d).await,
-            None => Err(format!("Settlement isn't deployed on {} yet", l.net.name)),
+            None => Err(Missing::Absent(format!("Settlement isn't deployed on {} yet", l.net.name))),
         };
-        match found {
+        match &found {
             Ok(d) => {
                 *self.unavailable.lock().unwrap() = None;
                 *self.deployment.lock().unwrap() = Some(d.clone());
-                Ok(Some(d))
             }
-            Err(why) => {
-                *self.unavailable.lock().unwrap() = Some(why);
-                Ok(None)
-            }
+            Err(why) => *self.unavailable.lock().unwrap() = Some(why.why().to_string()),
         }
+        found
+    }
+
+    /// Looks for Settlement again on a live network where it couldn't be used when the chain started: the network's
+    /// file read afresh, the contract it names checked again. A node that started while its RPC didn't answer takes
+    /// Settlement once it does, with no restart. `Ok` once Settlement is usable, as it always is on the devnet once
+    /// started.
+    pub async fn find_settlement(&self) -> Result<(), Missing> {
+        if self.deployed().is_ok() {
+            return Ok(());
+        }
+        let Some(l) = self.live.lock().unwrap().clone() else { return Err(Missing::Unreachable("the local chain is still starting".into())) };
+        let file = network_file(l.net).map_err(Missing::Absent)?;
+        *self.registry_from.lock().unwrap() = file.registry_from;
+        self.settle(&l, &file).await.map(|_| ())
     }
 
     /// Starts Anvil (or finds it running) and deploys the contracts if this chain has never seen them.
@@ -615,10 +650,10 @@ fn tx_hash<T: std::fmt::Debug>(r: &alloy::rpc::types::TransactionReceipt<T>) -> 
     format!("{:#x}", r.transaction_hash)
 }
 
+/// Sends a write and waits for it to be mined (`rpc::mined!`: one write at a time, each bounded), giving its hash.
 macro_rules! send {
     ($call:expr, $what:expr) => {{
-        let pending = $call.send().await.map_err(|e| format!("{}: {}", $what, e))?;
-        let receipt = pending.get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?;
+        let receipt = crate::rpc::mined!($call, $what);
         if !receipt.status() {
             return Err(format!("{} was reverted", $what));
         }
@@ -1013,6 +1048,23 @@ pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> R
     let p = ProviderBuilder::new().connect_http(url());
     let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
     LeanSettlement::new(d.settlement, &p).holding(holder, id).call().await.map_err(|e| e.to_string())
+}
+
+/// The entries `holder` holds on the chain now: those its `HoldStarted` events name, each still held.
+pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections::HashSet<FixedBytes<32>>, String> {
+    use alloy::sol_types::SolEvent;
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let filter = alloy::rpc::types::Filter::new().address(d.settlement).event_signature(LeanSettlement::HoldStarted::SIGNATURE_HASH).topic1(holder.into_word());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let mut out = std::collections::HashSet::new();
+    for l in logs(&p, filter, d.block, None).await? {
+        let Ok(ev) = LeanSettlement::HoldStarted::decode_log(&l.inner) else { continue };
+        if !out.contains(&ev.routeId) && s.holding(holder, ev.routeId).call().await.map_err(|e| e.to_string())? {
+            out.insert(ev.routeId);
+        }
+    }
+    Ok(out)
 }
 
 /// Holds or releases another contributor's entry by its id (the §6 serving role): registering as a holder of a route

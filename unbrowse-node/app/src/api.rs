@@ -795,8 +795,11 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
 
     let got = match share::fetch(node, a.index, &listed).await {
         Ok(g) => g,
-        Err(share::NoBody(why)) => {
-            share::tried(node, entry, epoch, false);
+        Err(share::NoBody { why, dark }) => {
+            // Only providers that were asked and served nothing set the entry aside; the caller's own failure doesn't.
+            if dark {
+                share::tried(node, entry, epoch, false);
+            }
             let line = chain::add_network_receipt(a.index, epoch, entry, None, listed.fee, false, spent, cap, deposit);
             store::log_activity(&store::Activity {
                 at: store::now(),
@@ -1204,11 +1207,15 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
 
 /// The owner's token, made fresh each start and kept where only this user can read it: the window on this machine
 /// reads it, nothing else is told it.
-pub fn owner_token() -> std::io::Result<String> {
-    use std::io::Write;
+pub fn new_owner_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
-    let token = hex::encode(bytes);
+    Ok(hex::encode(bytes))
+}
+
+/// Writes the owner's token where the window reads it, readable by this user only.
+pub fn write_owner_token(token: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let path = store::home().join("owner.token");
     let _ = std::fs::remove_file(&path);
     let mut open = std::fs::OpenOptions::new();
@@ -1216,8 +1223,7 @@ pub fn owner_token() -> std::io::Result<String> {
     // Windows keeps a file in the user's profile to that user already.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    open.open(&path)?.write_all(token.as_bytes())?;
-    Ok(token)
+    open.open(&path)?.write_all(token.as_bytes())
 }
 
 #[derive(Clone)]
