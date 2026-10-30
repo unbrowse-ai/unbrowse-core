@@ -1,0 +1,192 @@
+---
+sut_path: /private/tmp/claude-501/-Users-lewistham-unbrowse/5b85a6cb-e9d4-4f8a-9232-a6da19ecd1b4/scratchpad/harness
+commit: e96f00c1e97085c40dd1455335a4d75bd7fb5c09
+updated: 2026-10-30
+---
+
+# Local run on the deck (2026-10-30)
+
+No Antithesis account or `snouty`, so `snouty validate` was not run. In its place: the whole topology brought up
+with `podman compose` (Docker Compose v2.39.1 through podman 5.5.2's socket) on the deck (Linux amd64), each test
+command run once with `podman exec`, no faults, and every assertion the SDKs recorded read back from their local
+output (`ANTITHESIS_SDK_LOCAL_OUTPUT`, set by a local-only override, not by `antithesis/config`).
+
+## Build
+
+- `podman compose -f antithesis/config/docker-compose.yaml build`: all four images built, each `amd64`
+  (`podman image inspect … --format {{.Architecture}}`). Sizes: node 391 MB, chain 523 MB, site 129 MB,
+  workload 149 MB.
+- The instrumented release build of `unbrowse-node` (`--features antithesis-coverage`, the sanitizer-coverage
+  rustflags, `codegen-units=1`) took about 25 minutes from cold on the deck's 12 cores. The Dockerfile's own checks
+  passed: `nm` finds `T antithesis_load_libvoidstar`, `readelf -S` finds `__sancov_guards`. `/symbols/unbrowse-node`
+  links the unstripped binary.
+- On the Mac: `cargo test --workspace --locked` (default features) 464 passed, 0 failed, 30 ignored;
+  `cargo check -p unbrowse-node-app --bin unbrowse-node` with and without `--features antithesis`, no new warnings.
+
+## The final run (output as recorded)
+
+```
+== up 2026-10-30T13:40:45Z
+== after 775s:
+unbrowse-site Up 13 minutes (healthy)
+unbrowse-chain Up 13 minutes (healthy)
+unbrowse-node-1 Up 13 minutes (healthy)
+unbrowse-node-3 Up 13 minutes (healthy)
+unbrowse-node-2 Up 13 minutes (healthy)
+unbrowse-workload Up 12 minutes
+== chain log
+  "existing": {
+    "usdc": "0x3600000000000000000000000000000000000000",
+    "unb": null,
+    "pool": null
+  }
+}
+chain: set up; Settlement 0x2279b7a0a67db372996a5fab50d91eaa73d2ebe6
+chain: ready on :8545
+== workload log
+workload setup: every node has published; waiting out refusals made before that
+workload setup: node-1 listed {'route-items': '0x36b7a4ea055e199139372bddbbdc86764055af5c4715dfb29cfb115387ef16cc', 'route-cart': '0x2208eaa909f1a90cf5f59d787ec93facf629935d8b7d421fb175b37fae18413c', 
+workload setup: node-2 agent 0 0x71F217e6501d19FfB83F87435Db4565D773735f6
+workload setup: node-3 agent 0 0xA9ea03025305e09305b78574280A1Af7e83985f4
+workload setup: node-2 finds the listing
+workload setup: node-3 finds the listing
+$ANTITHESIS_OUTPUT_DIR is unset, not emitting setup-complete
+workload setup: setup complete
+== parallel_driver_call.py exit 0 in 3s
+Assertion output will be sent to: "/state/sdk-parallel_driver_call.py.jsonl"
+== parallel_driver_call.py exit 0 in 1s
+Assertion output will be sent to: "/state/sdk-parallel_driver_call.py.jsonl"
+== parallel_driver_call.py exit 0 in 0s
+Assertion output will be sent to: "/state/sdk-parallel_driver_call.py.jsonl"
+== parallel_driver_owner.py exit 0 in 1s
+Assertion output will be sent to: "/state/sdk-parallel_driver_owner.py.jsonl"
+== parallel_driver_owner.py exit 0 in 7s
+Assertion output will be sent to: "/state/sdk-parallel_driver_owner.py.jsonl"
+== anytime_settlement_invariants.py exit 0 in 1s
+Assertion output will be sent to: "/state/sdk-anytime_settlement_invariants.py.jsonl"
+== singleton_driver_epoch.py exit 0 in 1s
+Assertion output will be sent to: "/state/sdk-singleton_driver_epoch.py.jsonl"
+== parallel_driver_call.py exit 0 in 1s
+Assertion output will be sent to: "/state/sdk-parallel_driver_call.py.jsonl"
+== anytime_settlement_invariants.py exit 0 in 0s
+Assertion output will be sent to: "/state/sdk-anytime_settlement_invariants.py.jsonl"
+== eventually_network_recovers.py exit 0 in 687s
+Assertion output will be sent to: "/state/sdk-eventually_network_recovers.py.jsonl"
+== eventually_lines_claimed.py exit 0 in 1s
+Assertion output will be sent to: "/state/sdk-eventually_lines_claimed.py.jsonl"
+== finally_settlement_and_bounds.py exit 0 in 0s
+Assertion output will be sent to: "/state/sdk-finally_settlement_and_bounds.py.jsonl"
+```
+
+Every test command exited 0. `setup-complete.sh` ran from the workload's entrypoint and, outside Antithesis, said it
+had nowhere to write.
+
+What the drivers did in this run: 16 calls (10 write goals, 4 read goals, 2 searches), two paid fetches served by
+node-1 and reruns from the kept copies at no charge, a write route fetched and run for a write goal, a read goal
+refused the read-worded write route (node side), lines claimed on chain with a named server, a delist reaching a
+kept copy, and the chain clock moved one epoch.
+
+## Every assertion the SDKs recorded
+
+`held` means the condition was true every time it was evaluated; `unfired` means a reach claim this short, fault-free
+run didn't reach (most need faults: registry stalls, chain partitions, restarts).
+
+```
+== node side (all three nodes)
+Sometimes                    hit, never true      hits=3    a claim pass completed after the one before it failed
+Sometimes                    hit, never true      hits=3    a background pass completed after the chain held it up for over two minutes
+Reachable                    fired                hits=3    a node's background pass of claims, pricing and holding completed
+Reachable                    fired                hits=1    a fetched route that writes was refused for a read goal, billed and kept unrun
+AlwaysOrUnreachable          held                 hits=2    a network route that writes never runs for a goal that only reads
+Sometimes                    fired                hits=3    a network route that writes was fetched and run for a goal that asks for a change
+Always                       held                 hits=1    a fetched route that writes is kept for a read goal only with a passed line for its fetch
+Reachable                    fired                hits=3    a node's agent API listens on its port
+AlwaysOrUnreachable          held                 hits=1    a kept route that writes runs only on a fresh answer that its entry is live
+Always                       held                 hits=2    a fetched body is kept only with a passed line written for its use
+Reachable                    fired                hits=3    an owner-key write waited for another to be mined
+Always                       held                 hits=2    a stream whose epoch has closed is never held back for its gas
+Reachable                    unfired              hits=0    a claim waited until its lines were worth their gas
+Reachable                    unfired              hits=0    a deposit was refused to keep the gas a full claim batch needs
+Reachable                    unfired              hits=0    a hold whose release failed stayed on record to be released again
+Reachable                    unfired              hits=0    a node's held routes were reconciled with the holds the chain shows
+Reachable                    unfired              hits=0    a hold the chain already had was recorded instead of sent again
+Reachable                    fired                hits=1    a kept copy of a delisted route was dropped instead of run
+Reachable                    unfired              hits=0    a kept route that writes didn't run while the chain couldn't say it is listed
+Unreachable                  held (not reached)   hits=0    a reserved call's passed line was refused for the cap or the deposit after it ran
+Unreachable                  held (not reached)   hits=0    an owner-key write was refused for its nonce
+Always                       held                 hits=2    a passed line never takes the epoch's signed total past the key's cap
+Reachable                    unfired              hits=0    a paid call was refused for the cap before it fetched a body or reached the site
+Sometimes                    fired                hits=4    a paid call took its place under the cap while another call held one
+Reachable                    unfired              hits=0    a peer the registry couldn't be read for was asked again
+Reachable                    unfired              hits=0    a listings answer that took too long was given up and its slot given back
+Always                       held                 hits=1    a listings answer a node sends fits the bound its asker reads
+Reachable                    unfired              hits=0    a peer was left unjudged because its registry read failed or timed out
+AlwaysOrUnreachable          held                 hits=3    a peer Identify found too old never counts
+Always                       held                 hits=3    an admission never lands for a peer already seen too old
+Sometimes                    hit, never true      hits=3    a peer was admitted after a registry read for it had failed
+Always                       held                 hits=1    listings answers in flight never exceed their slots
+== workload side
+Always                       held                 hits=3    Settlement's UNB covers every bond and everything unbonding
+Always                       held                 hits=3    Settlement's USDC equals its deposits, escrow and vesting
+Sometimes                    hit, never true      hits=3    a server's or contributor's earnings were withheld into its bond through the pool
+Sometimes                    fired                hits=3    a passed line was claimed on chain
+Always                       held                 hits=3    an agent key is never paid out more than its node signed for
+Always                       held                 hits=3    the claims of an epoch never pass its agent key's cap
+Always                       held                 hits=3    an owner registers at most one ERC-8004 identity
+Always                       held                 hits=3    a receipt file never holds fewer lines than it once did
+Always                       held                 hits=1    every passed line in its claim window is claimed once faults stop
+Always                       held                 hits=1    after faults stop every caller finds the contributor's listing through the peer network
+AlwaysOrUnreachable          held                 hits=1    a delisted route stops running from kept copies once faults stop
+Always                       held                 hits=1    a node's held routes match the holds the chain shows once faults stop
+Always                       held                 hits=1    no receipt line is claimed more often than it was signed
+AlwaysOrUnreachable          held                 hits=1    the serving share of a claimed line reaches the server it names
+Sometimes                    fired                hits=1    a claimed line named a server other than its payer
+AlwaysOrUnreachable          held                 hits=1    nobody earns from a claim but its contributors and the servers its lines name
+Always                       held                 hits=1    every call acknowledged as paid left a passed line
+Always                       held                 hits=1    no more passed lines exist than calls were tried
+Sometimes                    fired                hits=2    a caller's search finds the contributor's listing
+Sometimes                    hit, never true      hits=2    a paid fetch's server couldn't be named
+AlwaysOrUnreachable          held                 hits=2    a paid fetch names another node that holds the body as its server
+Sometimes                    hit, never true      hits=2    a body was served by a seeder rather than its contributor
+AlwaysOrUnreachable          held                 hits=2    a call pays no more than the highest fee the contributor sets
+Reachable                    fired                hits=2    a caller paid for a body, fetched it and ran it itself
+Reachable                    fired                hits=3    a route that writes ran for a call that asks for a change
+AlwaysOrUnreachable          held                 hits=2    a caller runs a kept body again without paying
+AlwaysOrUnreachable          held                 hits=3    the shop hears a caller only under that caller's own session
+Reachable                    fired                hits=1    the contributor delisted a route other nodes may keep
+Reachable                    fired                hits=1    the chain's clock moved epochs on while the nodes worked
+```
+
+No Always, AlwaysOrUnreachable or Unreachable was violated.
+
+## Findings
+
+1. **A site listed by nodes booting together isn't found for at least ten minutes, and the contributor's restart
+   doesn't help** (`properties/a-site-listed-by-nodes-booting-together-is-found.md`, status C). In the first runs the
+   workload listed node-1's routes about a minute after the nodes answered. Neither caller's search was answered by
+   the peer network for 10+ minutes, and every paid call failed `502 "no node answered with the entry's signed
+   listing"`. Restarting node-1 didn't help; restarting the callers did, within a minute. Suspected: peers judged
+   before their ERC-8004 metadata was published are refused for `refusal_ttl`, and the provider records they send
+   meanwhile are dropped and not resent for a day. The harness's setup now waits for every node's
+   `peer-published.json` and then 630 s before listing, so the drivers start from a formed network.
+2. **Of two listed entries with byte-identical bodies, the second is never served**
+   (`properties/every-listed-entry-is-served-even-when-its-body-is-shared.md`, status C). `share::held` serves a body
+   under the first entry whose content id matches, and `release` refuses the other entry's voucher ("the voucher
+   pays for another entry"). The fixture's read-worded write route now has its own call.
+3. **Two harness problems fixed on the way:** podman's handling of an exec-form healthcheck split the Python `-c`
+   string (now `CMD-SHELL`), and the entrypoints weren't executable.
+
+An earlier guess, that AutoNAT alone never made a node a table server here, was wrong: it was finding 1. In the
+final run node-3, left to AutoNAT, found the listing through the peer network like node-2.
+
+## Reproducing it
+
+On a Linux amd64 machine with podman and Docker Compose v2 (or Docker), from the repo root:
+
+```sh
+podman compose -f antithesis/config/docker-compose.yaml build
+podman compose -f antithesis/config/docker-compose.yaml up -d
+podman logs -f unbrowse-workload            # until "workload setup: setup complete" (about 13 minutes)
+podman exec unbrowse-workload python3 /opt/antithesis/test/v1/unbrowse/parallel_driver_call.py   # and so on
+podman compose -f antithesis/config/docker-compose.yaml down -v
+```
