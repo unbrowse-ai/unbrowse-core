@@ -49,6 +49,25 @@ so one session's commands never invalidate another's refs. While capture is on, 
 own tabs is recorded, not only the active tab's: a session's page keeps loading while another session's command runs.
 `BrowserManager::active_label` and `adopt_blank_active` are the two helpers this adds.
 
+- **A page a session's tab opens is that session's** (`enter_tab`, `session_page`). A popup, a `target=_blank` page
+  (`rel=noopener` too) or a 3-D Secure window is recorded with the page that opened it (`TargetInfo::opener_id`,
+  kept in `DaemonState::opened_from`), and a command naming the tab runs in the newest such page still open, else in the
+  tab itself. Once commands name tabs, a page found by event no longer becomes the active one under another session's
+  command (`BrowserManager::keep_active`). Only the browser's lone first page is taken for a new label, never a page a
+  session opened.
+- **Closing one tab never clears another's refs** (`handle_tab_close`). Refs and the frame are cleared only when the
+  page they were numbered on closes; the tab that becomes active then gets back what its session parked. Parked refs
+  carry the page they were made on and come back only to it.
+
+## The node's housekeeping never waits behind a long command (`native/actions.rs` `WhileBusy`, `native/daemon.rs` `handle_connection`)
+
+The daemon runs one command at a time under its state lock, and an agent's script may hold it for minutes. While it
+does, three requests are answered without it: `capture_forget` is queued and named before anything else is written
+(`capture::apply_queued`, run at the start of every command and every capture flush), so a secret the owner typed
+leaves the walk record before any later line is written; `tab_list` and `cdp_url` are answered as they were after the
+last command (`WhileBusy::publish`). A request carrying `"noLaunch": true` (the node's own, over the socket) is
+refused instead of launching a browser, which would have none of the site's launch settings.
+
 ## Long scripts, and a client that outlasts the daemon's own timeout
 
 - `eval --timeout <ms> <script>` gives a script up to `<ms>` (at most 300000) instead of the DevTools default of 30 s

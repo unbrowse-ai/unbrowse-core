@@ -326,7 +326,7 @@ fn browse_session(a: &Agent, named: &str) -> String {
 /// Asks the owner to approve paying with a card from the vault, and waits for their answer: the window shows them
 /// the card, the site it goes to and, for a page, the page itself live, where they read the amount. Ok once they
 /// approve; the agent hears a refusal or a lapse as the call's error, never the card.
-async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, pay: crate::hands::Pay) -> Result<(), Fail> {
+async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: Option<&str>, pay: crate::hands::Pay) -> Result<(), Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
@@ -348,7 +348,9 @@ async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, pay: crate::hands::Pa
         note: None,
     });
     let events = node.events.clone();
-    let answer = crate::hands::ask(on, &why, &a.name, std::time::Duration::from_secs(crate::hands::ASK_WAIT), Some(pay), |ask| {
+    // The window shows the checkout of the session asking, whichever session acts on the site meanwhile.
+    let tab = session.map(crate::browse::tab_of);
+    let answer = crate::hands::ask(on, tab.as_deref(), &why, &a.name, std::time::Duration::from_secs(crate::hands::ASK_WAIT), Some(pay), |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
     })
@@ -364,8 +366,8 @@ async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, pay: crate::hands::Pa
 }
 
 /// A card goes into a checkout page only once the owner approved paying with it there. One approval covers the
-/// checkout's fields (number, expiry, code, name) on that page's site for `browse::CARD_GRANT_SECS`; a later purchase
-/// asks again.
+/// checkout's fields (number, expiry, code, name) on that page's site, in the asking session's own tab, for
+/// `browse::CARD_GRANT_SECS`; a later purchase, or another session's checkout, asks again.
 async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
     let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
     let (browser, on) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
@@ -378,12 +380,14 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    if crate::browse::card_granted(&on, &card.label) {
+    if crate::browse::card_granted(&on, &card.label, session) {
         return Ok(());
     }
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    ask_to_pay(node, a, &browser, crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
-    crate::browse::grant_card(&on, &card.label);
+    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
+    // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
+    // asks again.
+    crate::browse::grant_card(&on, &card.label, session);
     Ok(())
 }
 
@@ -399,7 +403,7 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
         .collect();
     sent.sort();
     let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent };
-    ask_to_pay(node, a, &route.site, pay).await
+    ask_to_pay(node, a, &route.site, None, pay).await
 }
 
 /// `["ask_owner", what the agent needs]`: the page needs the owner (a sign-in the vault has no login for, a check only a
@@ -438,7 +442,9 @@ async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, ses
         note: None,
     });
     let events = node.events.clone();
-    let answer = crate::hands::ask(&on, &why, &a.name, wait, None, |ask| {
+    // The window shows the asking session's page while the ask waits, whichever session acts on the site meanwhile.
+    let tab = crate::browse::tab_of(session);
+    let answer = crate::hands::ask(&on, Some(&tab), &why, &a.name, wait, None, |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
     })
@@ -1449,7 +1455,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/browse",
         renamed: &[],
-        description: "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; unbrowse_logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
+        description: "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; unbrowse_logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
         schema: || json!({
             "type": "object",
             "properties": {
