@@ -146,11 +146,12 @@ Two of them print what they measure:
   30 October 2026: 301,302 gas for one line (model 312,000), 2,436,882 for 40 (model 2,496,000), and 1,494,169 for
   10 lines paying 11 wallets (model 1,518,000).
 - `a_node_with_no_gas_starts_through_the_sponsor` runs a node with no gas and no USDC through a stand-in sponsor: it
-  signs up, delegates, registers its identity, lists a route and authorises an agent key. With no eligibility deposit
-  it is granted no trial credit (R9.21, R9.23), so a paid fetch is refused before it runs. It prints the gas the
-  sponsor paid. Its figures before 31 October 2026, when the credit still paid fees: the delegation 46,067,
-  `register` 360,151, `listEntry` 202,490, `postRoot` 66,321, `authorizeAgent` 69,789. [MONEY.md](MONEY.md) §5 has
-  the full table from `sponsored-gas.sh`.
+  signs up, delegates, registers its identity, lists a route and authorises an agent key. It is granted the 0.5 USDC
+  fee credit with no deposit (R9.21), but the node writes only paid lines, which the credit can't pay, so with no
+  deposit a paid fetch is refused before it runs. It prints the gas the sponsor paid; on 31 October 2026,
+  `grantCredit` 105,671 (the sponsor's own), the delegation 46,067, `register` 360,151, `setMetadata` 72,371, `setFee`
+  65,029, `listEntry` 180,899, `postRoot` 66,360, `authorizeAgent` 69,838. [MONEY.md](MONEY.md) §5 has the full table
+  from `sponsored-gas.sh`.
 
 ---
 
@@ -198,7 +199,8 @@ bash unbrowse-settlement/script/gas/sponsored-gas.sh                   # forks A
 PORT=8621 bash unbrowse-settlement/script/gas/sponsored-gas.sh         # on another port
 ```
 
-All three exited 0 on 30 October 2026, in about 21, 12 and 22 seconds. Two runs of `sponsored-gas.sh` differed by up
+All three exited 0 on 30 October 2026, in about 21, 12 and 22 seconds; `settlement-gas.sh` again on 31 October, at
+18 and 6 decimals. Two runs of `sponsored-gas.sh` differed by up
 to 36 gas on a few rows, because its fresh keys and signatures change the calldata's bytes.
 
 ---

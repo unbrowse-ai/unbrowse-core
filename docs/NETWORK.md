@@ -270,8 +270,8 @@ fresh nonce. The server's node releases the body (`share::release`) only when:
 - it serves that content id (a version of a route it lists, or, unless in light mode, a body it fetched and keeps);
 - the entry is live on the chain;
 - the voucher is the agent's, for this entry and this body, and pays at least the fee (`check_body_voucher`);
-- the payer authorised the agent and the key is live, and the payer's fee credit plus deposit, less withdrawals asked
-  for, covers it (`chain::check_agent`, `chain::spendable`);
+- the payer authorised the agent and the key is live, and the payer's deposit, less withdrawals asked for, covers it
+  (`chain::check_agent`, `chain::spendable`; the fee credit pays only credit lines);
 - the voucher's epoch is this one or the last;
 - its nonce hasn't paid for a body before (`spend`).
 
