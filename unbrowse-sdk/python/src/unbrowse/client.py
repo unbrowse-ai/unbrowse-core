@@ -4,11 +4,12 @@ import json
 import os
 import socket
 import urllib.error
-import urllib.parse
 import urllib.request
 import warnings
 from typing import Any, Dict, List, Mapping, Optional, Union
 
+from . import _generated as wire
+from ._generated import primitive_request
 from .browser import Browser
 from .models import BrowseReply, CallResult, Card, DoResult, Login, Route, Whoami
 
@@ -146,33 +147,16 @@ class UnbrowseNode:
                 401,
                 "unauthorized",
             )
-        headers = {"authorization": f"Bearer {self._token}"}
-        data = None
-        if body is not None:
-            headers["content-type"] = "application/json"
-            data = json.dumps(body).encode()
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as res:
-                text = res.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            text = e.read().decode("utf-8", "replace")
-            parsed = _json(text)
-            why = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) else (text or e.reason)
-            raise error_for(str(why), e.code, CODES.get(e.code, f"http_{e.code}"), parsed if parsed is not None else text) from None
-        except urllib.error.URLError as e:
-            if isinstance(e.reason, (socket.timeout, TimeoutError)):
-                raise error_for(f"the node didn't answer within {self.timeout} s", 0, "timeout") from None
-            raise error_for(f"couldn't reach the node at {self.base_url}: is the Unbrowse app running? ({e.reason})", 0, "unreachable") from None
-        except (socket.timeout, TimeoutError):
-            raise error_for(f"the node didn't answer within {self.timeout} s", 0, "timeout") from None
-        except ConnectionError as e:
-            raise error_for(f"couldn't reach the node at {self.base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
-        return _json(text)
+        return _send(self.base_url, self._token, method, path, body, timeout or self.timeout)
+
+    def _primitive(self, tool: str, args: Dict[str, Any], timeout: Optional[float] = None) -> Any:
+        """One agent primitive, as its ``/v1`` route takes it (``_generated.PRIMITIVES``), answering the wire record."""
+        method, path, body = primitive_request(tool, args)
+        return self._request(method, path, body, timeout=timeout)
 
     def whoami(self) -> Whoami:
         """Which agent key this client holds, and the node it's live on. A cheap way to check the setup."""
-        r = self._request("GET", "/v1/whoami")
+        r: wire.Whoami = self._primitive("unbrowse_whoami", {})
         return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""))
 
     def search(self, query: str = "") -> List[Route]:
@@ -181,7 +165,7 @@ class UnbrowseNode:
         This node's and other contributors' (``remote=True``, with their fetch fee; ``over_max`` on one the owner's
         per-fetch maximum rules out), ranked together. An empty query lists every local route.
         """
-        r = self._request("GET", "/v1/routes?" + urllib.parse.urlencode({"q": query}, quote_via=urllib.parse.quote))
+        r: wire.SearchResult = self._primitive("unbrowse_search", {"query": query})
         return [Route.of(x) for x in (r or {}).get("routes") or []]
 
     def do(
@@ -209,8 +193,8 @@ class UnbrowseNode:
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _ignored(pays_usd, pays)
-        body: Dict[str, Any] = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
-        return DoResult.of(self._request("POST", "/v1/do", body))
+        args: wire.DoArgs = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
+        return DoResult.of(self._primitive("unbrowse_do", dict(args)))
 
     def call(
         self,
@@ -230,20 +214,19 @@ class UnbrowseNode:
         again.
         """
         _ignored(pays_usd, pays)
-        body: Dict[str, Any] = {"inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
-        r = self._request("POST", f"/v1/routes/{urllib.parse.quote(route_id, safe='')}/call", body)
-        return CallResult.of(r)
+        args: wire.CallArgs = {"route_id": route_id, "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
+        return CallResult.of(self._primitive("unbrowse_call", dict(args)))
 
     def logins(self) -> List[Login]:
         """Logins saved on the node, as references (``vault:<site>:<account>``). Values never leave the node."""
-        r = self._request("GET", "/v1/logins")
+        r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
         return [Login(ref=x.get("ref", ""), site=x.get("site", ""), code=x.get("code")) for x in (r or {}).get("logins") or []]
 
     def cards(self) -> List[Card]:
         """Payment cards saved on the node, each by its label and last four digits, with a reference for every field a
         checkout asks for. Fill one into a page with the browser (``fill(target, card.number)``): the node types it,
         and asks the owner to approve the payment first. Card numbers never leave the node."""
-        r = self._request("GET", "/v1/logins")
+        r: wire.LoginsResult = self._primitive("unbrowse_logins", {})
         return [Card.of(x) for x in (r or {}).get("cards") or []]
 
     def browser(self, goal: str = "", site: str = "") -> Browser:
@@ -255,7 +238,8 @@ class UnbrowseNode:
 
     def browse(self, args: List[str], site: str = "", goal: str = "", timeout: Optional[float] = None) -> BrowseReply:
         """One raw browse command, as ``POST /v1/browse`` takes it. ``browser()`` is the usual way in."""
-        return BrowseReply.of(self._request("POST", "/v1/browse", {"do": list(args), "site": site, "goal": goal}, timeout=timeout))
+        browse: wire.BrowseArgs = {"do": list(args), "site": site, "goal": goal}
+        return BrowseReply.of(self._primitive("unbrowse_browse", dict(browse), timeout=timeout))
 
     def mcp_server(self) -> Dict[str, Any]:
         """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.
@@ -266,6 +250,37 @@ class UnbrowseNode:
         if not self._token:
             raise error_for("no agent token: pass token= or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized")
         return {"type": "http", "url": f"{self.base_url}/mcp", "headers": {"Authorization": f"Bearer {self._token}"}}
+
+
+def _send(base_url: str, token: Optional[str], method: str, path: str, body: Optional[Dict[str, Any]], timeout: Optional[float], raw: bool = False) -> Any:
+    """One request to the node: the answer as JSON, or with ``raw`` the open response itself (a stream, a picture),
+    which the caller closes. Without a token it goes unsigned, for a proxy in front of the node that signs it."""
+    headers = {"authorization": f"Bearer {token}"} if token else {}
+    data = None
+    if body is not None:
+        headers["content-type"] = "application/json"
+        data = json.dumps(body).encode()
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    try:
+        res = urllib.request.urlopen(req, timeout=timeout)
+        if raw:
+            return res
+        with res:
+            text = res.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        text = e.read().decode("utf-8", "replace")
+        parsed = _json(text)
+        why = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), str) else (text or e.reason)
+        raise error_for(str(why), e.code, CODES.get(e.code, f"http_{e.code}"), parsed if parsed is not None else text) from None
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (socket.timeout, TimeoutError)):
+            raise error_for(f"the node didn't answer within {timeout} s", 0, "timeout") from None
+        raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e.reason})", 0, "unreachable") from None
+    except (socket.timeout, TimeoutError):
+        raise error_for(f"the node didn't answer within {timeout} s", 0, "timeout") from None
+    except ConnectionError as e:
+        raise error_for(f"couldn't reach the node at {base_url}: is the Unbrowse app running? ({e})", 0, "unreachable") from None
+    return _json(text)
 
 
 def _json(text: str) -> Any:
