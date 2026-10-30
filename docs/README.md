@@ -33,6 +33,7 @@ code is what runs, and these docs describe the code.
 | | [Decentralised from launch](concepts/decentralised.md) | Admission by identity, changing a network nobody runs, and the chain |
 | | [The papers](concepts/papers.md) | The papers, and where the code differs from each concept |
 | | [Spec status](SPEC-STATUS.md) | All 300 numbered rules of the protocol, and Annex A's parameters, against the code |
+| | [Roadmap](ROADMAP.md) | Ten designs borrowed from systems that work (watchtowers, TUF updates, choking, finality, gossip, GC, reputation, ACME, versioning, rollouts), in build order |
 | **Start** | [Install and run](start/install.md) | Installing on each platform, what the node needs, running and pausing it |
 | | [Your first call](start/your-first-call.md) | An agent key, then `unbrowse do`, from a shell, an agent or code |
 | | [The app](start/the-app.md) | The window's screens, and what asks the owner |
