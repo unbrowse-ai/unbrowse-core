@@ -228,6 +228,7 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `call(id, inputs, pays_usd=None, pays=False)` | `POST /v1/routes/:id/call` |
 | `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal"}`) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
+| `report(kind, summary, expected, got, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcp_server()` | `POST /mcp` |
 
 ## Develop

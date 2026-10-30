@@ -103,6 +103,33 @@
         "whoami"
       ],
       "cli": "whoami"
+    },
+    {
+      "tool": "unbrowse_report",
+      "method": "POST",
+      "path": "/v1/report",
+      "renamed": [],
+      "args": [
+        "error",
+        "expected",
+        "goal",
+        "got",
+        "kind",
+        "route_id",
+        "summary",
+        "tool",
+        "url"
+      ],
+      "required": [
+        "kind",
+        "summary",
+        "expected",
+        "got"
+      ],
+      "sdk": [
+        "report"
+      ],
+      "cli": "report"
     }
   ]
 }

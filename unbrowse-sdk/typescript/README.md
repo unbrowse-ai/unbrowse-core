@@ -294,6 +294,7 @@ bodies use the API's snake case; results come back camel-cased.
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
+| `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcpServer()` | `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 

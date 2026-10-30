@@ -260,6 +260,38 @@ class BrowseReply:
 
 
 @dataclass
+class ReportResult:
+    """What the node did with a report. ``report`` is ``sent`` (to the relay, which files or counts the issue),
+    ``queued`` (offline: the node sends it later), ``already_sent`` (this problem was reported from this node today),
+    ``limited``, ``off`` (the owner turned reports off) or ``refused``."""
+
+    report: str
+    issue: Optional[str] = None
+    """The GitHub issue, once known."""
+    new_issue: bool = False
+    why: Optional[str] = None
+    fingerprint: str = ""
+    """Which problem this is: reports with the same fingerprint share one issue."""
+    scrubbed: Dict[str, int] = field(default_factory=dict)
+    """What scrubbing took out, by kind: ``{"query": 1, "email": 2}``."""
+    contents: Any = None
+    """The report as it was (or would be) filed."""
+
+    @classmethod
+    def of(cls, d: Dict[str, Any]) -> "ReportResult":
+        s = lambda k: d.get(k) if isinstance(d.get(k), str) else None  # noqa: E731
+        return cls(
+            report=str(d.get("report", "")),
+            issue=s("issue"),
+            new_issue=d.get("new_issue") is True,
+            why=s("why"),
+            fingerprint=str(d.get("fingerprint", "")),
+            scrubbed=dict(d.get("scrubbed") or {}),
+            contents=d.get("contents"),
+        )
+
+
+@dataclass
 class Whoami:
     agent: str
     """The agent key's name."""

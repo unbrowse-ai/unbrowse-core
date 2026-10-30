@@ -11,7 +11,9 @@ node, its window, CLI and SDK (the "Software"). The unbrowse.ai website and host
 The node runs on your machine. What it sends us is usage telemetry (which tools ran, whether they worked, how long
 they took), on by default in a release and off with one command. Once you sign in with Privy and link your wallet, the
 node's events also name that wallet: the wallet is your account with us, in place of an API key. Telemetry never
-carries what you browse, call or keep. Everything else that leaves your machine goes to the sites you call, to other nodes you deal with, and
+carries what you browse, call or keep. Bug reports are the one exception, and they are public: when an agent reports a
+problem with Unbrowse, or the node notices one itself, a scrubbed report naming the site's host and the route's path
+becomes a GitHub issue anyone can read. They follow telemetry and turn off with one command. Everything else that leaves your machine goes to the sites you call, to other nodes you deal with, and
 to public blockchains, all because you or your agents asked.
 
 ## What stays on your machine
@@ -39,6 +41,21 @@ We never receive any of these. You can delete them by deleting the node's data f
   goals or inputs, cookies, passwords, passkeys, vault entries, keys, wallet addresses, user or machine names, or your
   IP address. We keep each event and the hour it arrived, and never read or keep your IP address. A build from source
   sends nothing unless you turn it on.
+- **Everyone, as bug reports.** While telemetry and reports are on, an agent can report a problem with Unbrowse (a
+  result for the wrong thing, a block page answered as a success, a call that failed), and the node reports a few
+  problems it notices itself (a crash, an internal error, a route that still failed after its page was walked again).
+  A report goes to `telemetry.unbrowse.ai`, which files it as a **public issue** on
+  [github.com/unbrowse-ai/unbrowse](https://github.com/unbrowse-ai/unbrowse/issues), or counts it on the issue the
+  same problem already has. It holds: the kind of problem, the agent's own words (a one-line summary, what it expected,
+  what it got, its goal, the error), the page's scheme, host and path (never its query), the route's shape (method,
+  host, path template, input names, whether it writes, its step count; never an input's value, a cookie, a header or a
+  body), the agent's last error, and the node's version and operating system. Before it leaves, the node removes
+  query strings, emails, IP addresses, long numbers, tokens, keys, vault references, your home folder, user name,
+  machine name and vault account names, and cuts each field to a fixed length; the relay checks the shape again and
+  scrubs again. The site's host and the path stay, so a report says which site an agent was using. The random install
+  id goes with it so the relay can limit reports per install, and is never published or kept: the relay keeps a
+  day's count under a hash of the id and the day, and for each problem only its issue and how often it was reported.
+  An agent is told never to put personal data in a report, and every reply shows the agent exactly what was filed.
 - **Unbrowse, as your account.** Once you sign in with Privy and link your wallet to the node, the node also sends the
   site three events while telemetry is on: it started, it was linked, it was unlinked. Each is signed by the node's key
   and names the node's address and your wallet, so we know a node really sent it and which wallet owns it. The wallet
@@ -52,7 +69,8 @@ shared. Check what you list before you list it.
 
 ## Your choices
 
-You can turn usage telemetry off with `unbrowse-node telemetry off` or `UNBROWSE_TELEMETRY=0`, turn passkeys off
+You can turn usage telemetry off with `unbrowse-node telemetry off` or `UNBROWSE_TELEMETRY=0` (bug reports stop with
+it), turn bug reports alone off with `unbrowse-node reports off` or `UNBROWSE_REPORTS=0`, turn passkeys off
 with `unbrowse-node passkey off` (or never for one site with `passkey never <site>`), run the node without joining the
 network, turn off learning, keep routes unlisted, delist a route, or stop
 the node. Delisting removes a route from future searches but not from copies other nodes already hold or from the
