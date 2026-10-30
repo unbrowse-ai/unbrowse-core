@@ -39,7 +39,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (live.items.len == 0) look.empty(c, "No agent keys yet. Create one on Wallet; it comes with the setup an agent needs.");
         for (live.items, 0..) |ag, i| {
             if (i > 0) look.rule(c);
-            const it = look.item(c, c.print("agent-{d}", .{ag.index}), ag.name, c.print("Cap {s} UNB an epoch, key expires {s}", .{ fmt.unbd(fa, ag.cap_unb, 0), fmt.date(fa, ag.expires) }));
+            const it = look.item(c, c.print("agent-{d}", .{ag.index}), ag.name, c.print("Cap {s} USDC an epoch, key expires {s}", .{ fmt.usdcd(fa, ag.cap_unb, 2), fmt.date(fa, ag.expires) }));
             it.right();
             it.end();
         }

@@ -74,9 +74,9 @@ fn earned(a: *App, c: *ui.Context) void {
     {
         const r = ui.div(c).row().wFull().gap(16).itemsEnd();
         defer r.end();
-        look.stat(c, "", fmt.unbd(fa, e.entries + e.holding, 3), "UNB", c.print("{s} paid fetches claimed, all time", .{fmt.count(fa, e.lines)}), true);
-        look.stat(c, "As contributor", fmt.unbd(fa, e.entries, 3), "", "", false);
-        look.stat(c, "As holder", fmt.unbd(fa, e.holding, 3), "", "", false);
+        look.stat(c, "", fmt.usdcd(fa, e.entries + e.holding, 3), "USDC", c.print("{s} paid fetches claimed, all time", .{fmt.count(fa, e.lines)}), true);
+        look.stat(c, "As contributor", fmt.usdcd(fa, e.entries, 3), "USDC", "", false);
+        look.stat(c, "As the serving node", fmt.usdcd(fa, e.holding, 3), "USDC", "", false);
     }
     if (a.store.err(.wallet)) |msg| if (w == null and !a.store.keychain) look.small(c, msg);
     if (e.by_day.len > 0) {
@@ -89,7 +89,7 @@ fn earned(a: *App, c: *ui.Context) void {
             labels[i] = fmt.day(fa, d[0] * 86400);
         }
         look.bars(c, vals, labels, 110);
-    } else look.body(c, "Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for earns you 60% of the fee.");
+    } else look.body(c, c.print("Nothing earned yet. Routes your agents learn can be listed on My routes; each passed fetch another agent pays for earns you {d}% of the fee.", .{(if (w) |x| x.split else @import("../types.zig").Split{}).contributor}));
 }
 
 fn learned(a: *App, c: *ui.Context) void {
@@ -156,7 +156,7 @@ fn needs(a: *App, c: *ui.Context) void {
     };
     for (a.store.list(.agents_spend)) |x| if (x.cap > 0 and x.spent / x.cap >= 0.8) {
         sep(c, &first);
-        const it = look.item(c, c.print("cap-{d}", .{x.index}), "An agent key is near its cap", c.print("{s} of {s} UNB this epoch", .{ fmt.unb(fa, x.spent), fmt.unb(fa, x.cap) }));
+        const it = look.item(c, c.print("cap-{d}", .{x.index}), "An agent key is near its cap", c.print("{s} of {s} USDC this epoch", .{ fmt.usdc(fa, x.spent), fmt.usdc(fa, x.cap) }));
         defer it.end();
         it.right();
         if (look.secondary(c, "Open", .{ .size = .xs })) a.go(.wallet);

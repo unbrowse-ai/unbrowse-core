@@ -1,5 +1,7 @@
-//! Figures as the screens show them (lib/money.ts): UNB with thousands
-//! separators, dollars, percentages, "3 min ago", dates and short addresses.
+//! Figures as the screens show them (lib/money.ts): amounts of USDC (fees,
+//! deposits, caps, earnings) and of UNB (the bond) with thousands separators,
+//! dollars, percentages, "3 min ago", dates and short addresses. Each names
+//! its token, so a screen never shows one token's amount as the other's.
 //! Each writes into the frame's memory through `c.print`-like allocation.
 const std = @import("std");
 
@@ -19,6 +21,16 @@ pub fn fixed(a: std.mem.Allocator, n: f64, decimals: u8) []const u8 {
     return out.items;
 }
 
+/// An amount of USDC: fees, deposits, caps, spend and earnings.
+pub fn usdc(a: std.mem.Allocator, n: f64) []const u8 {
+    return fixed(a, n, 2);
+}
+
+pub fn usdcd(a: std.mem.Allocator, n: f64, decimals: u8) []const u8 {
+    return fixed(a, n, decimals);
+}
+
+/// An amount of UNB: the bond, its target and the join price.
 pub fn unb(a: std.mem.Allocator, n: f64) []const u8 {
     return fixed(a, n, 2);
 }
@@ -27,8 +39,8 @@ pub fn unbd(a: std.mem.Allocator, n: f64, decimals: u8) []const u8 {
     return fixed(a, n, decimals);
 }
 
-/// Signed: +1.00 or -1.00.
-pub fn unbSigned(a: std.mem.Allocator, n: f64) []const u8 {
+/// Signed: +1.00 or -1.00, of either token.
+pub fn signed(a: std.mem.Allocator, n: f64) []const u8 {
     const s = fixed(a, @abs(n), 2);
     return std.fmt.allocPrint(a, "{s}{s}", .{ if (n < 0) "-" else "+", s }) catch "";
 }
@@ -150,7 +162,7 @@ test "figures" {
     try std.testing.expectEqualStrings("12,345.68", fixed(a, 12345.678, 2));
     try std.testing.expectEqualStrings("-1,000", fixed(a, -1000, 0));
     try std.testing.expectEqualStrings("999", count(a, 999));
-    try std.testing.expectEqualStrings("+0.50", unbSigned(a, 0.5));
+    try std.testing.expectEqualStrings("+0.50", signed(a, 0.5));
     try std.testing.expectEqualStrings("$25.00", usd(a, 25));
     try std.testing.expectEqualStrings("3 min ago", ago(a, 1000, 1000 + 180));
     try std.testing.expectEqualStrings("0xabcd…7890", short(a, "0xabcdef1234567890"));
