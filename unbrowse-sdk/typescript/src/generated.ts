@@ -367,6 +367,8 @@ export interface AgentPrimitives {
       url?: string;
       /** Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent. */
       inputs?: Record<string, string>;
+      /** The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session. */
+      session?: string;
     };
     result: DoResult;
   };
@@ -378,6 +380,8 @@ export interface AgentPrimitives {
       site?: string;
       /** What you're doing here, e.g. 'post a listing': the node names what it learns from this browsing after it. */
       goal?: string;
+      /** Which of your browsing sessions this is: each session has its own tab in a site's browser, so agents browsing the same site at once each read and drive their own page. Over MCP your client's session is used already; name one to keep several pages apart, or (over HTTP) to keep your page apart from other agents on your key. The SDKs send one per client. */
+      session?: string;
     };
     result: BrowseReply;
   };
@@ -412,8 +416,8 @@ export type PrimitiveSpec = {
 
 export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
-  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["goal", "inputs", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
-  unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
+  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["goal", "inputs", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
+  unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },

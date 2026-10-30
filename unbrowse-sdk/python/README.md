@@ -151,6 +151,10 @@ has `learned`, and the latest `route_for_goal`.
 
 The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.
 
+Each client browses in its own session (`node.session`, drawn fresh unless you pass `session=`): its own tab in a
+site's browser on the node, so two agents on the same site at once each read and drive their own page. Tabs share the
+site's profile, so a login holds across them.
+
 ## Logins
 
 ```python
@@ -259,7 +263,7 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `search(query)` | `GET /v1/routes?q=` |
 | `do(goal, url=None, inputs=None, pays_usd=None, pays=False)` | `POST /v1/do` |
 | `call(id, inputs, pays_usd=None, pays=False)` | `POST /v1/routes/:id/call` |
-| `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal"}`) |
+| `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal", "session"}`) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `mcp_server()` | `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |

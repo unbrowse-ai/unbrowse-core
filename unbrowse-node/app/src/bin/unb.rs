@@ -7,10 +7,12 @@
 //!   unb call <route id> [name=value ...]
 //!
 //! Nothing waits for the owner: the node pays a route's fee itself, up to the owner's per-fetch maximum.
-//!   unb browse <command...> [--site <site>] [--goal <words>]
+//!   unb browse <command...> [--site <site>] [--goal <words>] [--session <name>]
 //!                                           the node's browser by hand, for a page that needs it; a vault login
 //!                                           goes in with `unb browse fill @e3 vault:<site>:<account>`, and
-//!                                           its one-time code with `vault:code:<site>:<account>`
+//!                                           its one-time code with `vault:code:<site>:<account>`. Each session
+//!                                           (`--session`, else `UNB_SESSION`) has its own tab of a site's browser;
+//!                                           commands naming none share the key's own
 //!   unb logins                              the vault's logins, by reference (never a password)
 //!   unb whoami
 //!   unb connect [agent index]               register this node with Claude Code as agent `index` (default 0)
@@ -73,21 +75,22 @@ fn request(args: &[String]) -> Option<Req> {
         Some("whoami") => Req::Get("/v1/whoami".into(), None),
         Some("logins") => Req::Get("/v1/logins".into(), None),
         Some("browse") if args.len() >= 2 => {
-            let (mut steps, mut site, mut goal) = (Vec::new(), String::new(), String::new());
+            let (mut steps, mut site, mut goal, mut session) = (Vec::new(), String::new(), String::new(), env_session());
             let mut rest = args[1..].iter();
             while let Some(a) = rest.next() {
                 match a.as_str() {
                     "--site" => site = rest.next().cloned().unwrap_or_default(),
                     "--goal" => goal = rest.next().cloned().unwrap_or_default(),
+                    "--session" => session = rest.next().cloned().unwrap_or_default(),
                     _ => steps.push(a.clone()),
                 }
             }
-            Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal }))
+            Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal, "session": session }))
         }
         Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
         Some("do") if args.len() >= 2 => {
             let (goal, url, inputs) = parts(&args[1..]);
-            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs }))
+            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "session": env_session() }))
         }
         Some("call") if args.len() >= 2 => {
             let (_, _, inputs) = parts(&args[2..]);
@@ -122,6 +125,12 @@ fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(
 
 /// A command's words: the plain ones (a goal), `--url <page>` and `name=value` inputs. An older script's
 /// `--pays-usd <dollars>` is read past, never taken for goal words: the node no longer asks what a call pays.
+/// The browsing session `UNB_SESSION` names: each has its own tab of a site's browser on the node, so scripts browsing
+/// the same site at once each keep their own page. None names the key's own.
+fn env_session() -> String {
+    std::env::var("UNB_SESSION").unwrap_or_default()
+}
+
 fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>) {
     let (mut words, mut url, mut inputs) = (Vec::new(), None, serde_json::Map::new());
     let mut rest = args.iter();
@@ -218,6 +227,14 @@ mod tests {
                 None => panic!("unb has no command {cli} for {}", p["tool"]),
             }
         }
+    }
+
+    /// A browse names the session it runs in, so two scripts on one key each keep their own page.
+    #[test]
+    fn a_browse_names_its_session() {
+        let args: Vec<String> = ["browse", "get", "url", "--session", "checkout", "--site", "shop.example"].iter().map(|s| s.to_string()).collect();
+        let Some(Req::Post(_, body)) = request(&args) else { panic!("browse posts") };
+        assert_eq!(body, json!({ "do": ["get", "url"], "site": "shop.example", "goal": "", "session": "checkout" }));
     }
 
     #[test]
