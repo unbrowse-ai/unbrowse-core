@@ -252,6 +252,11 @@ holders, buy-and-burn (spec §47.2). The full contracts, and the current economi
 [`unbrowse-settlement`](../unbrowse-settlement) ([MIGRATION.md](../unbrowse-settlement/MIGRATION.md)). On a devnet the
 faucet mints test USDC and UNB.
 
+On a live network every write costs real gas, paid by the node's own key, and the node sends nothing while it holds
+less than about 0.05 USDC of it. [docs/MONEY.md](../docs/MONEY.md) lists every action that needs gas or tokens, what
+each costs (measured), which the node does by itself and which wait for the owner, where a fee goes, and the start
+grant a new owner gets by signing in.
+
 ## The peer network
 
 No node holds the whole map. Once its identity is unlocked, the node joins a Kademlia table (`crates/net`) and
