@@ -6,13 +6,26 @@ import socket
 import sys
 import threading
 import unittest
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from unbrowse import Route, UnbrowseError, UnbrowseNode  # noqa: E402
+from unbrowse import (  # noqa: E402
+    AuthenticationError,
+    BadRequestError,
+    ConflictError,
+    NodeConnectionError,
+    NodeTimeoutError,
+    NodeUnavailableError,
+    NotFoundError,
+    Route,
+    Unbrowse,
+    UnbrowseError,
+    UnbrowseNode,
+)
 
 TOKEN = "agent-token"
 SEEN = []
@@ -32,7 +45,11 @@ def answer(method, path, query, headers, body):
         if q == "nothing here":
             return 200, {"routes": []}
         if q == "flights":
-            return 200, {"routes": [{"id": "0x" + "a" * 64, "site": "example-air.com", "what": "search flights", "contributor": "0xdef", "fee": 0.4, "remote": True}]}
+            over = "it costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch, and the node never pays more"
+            return 200, {"routes": [
+                {"id": "0x" + "a" * 64, "site": "example-air.com", "what": "search flights", "contributor": "0xdef", "fee": 0.4, "remote": True, "over_max": over},
+                {"id": "0x" + "b" * 64, "site": "example-air.com", "what": "search flights", "contributor": "0xfed", "fee": 0.02, "remote": True},
+            ]}
         return 200, {"routes": [HN]}
     if route == "POST /v1/do":
         goal = body.get("goal")
@@ -44,6 +61,12 @@ def answer(method, path, query, headers, body):
         if goal == "search HN comments":
             failed = {"route_id": "old-comments", "error": "the site answered 404"}
             return 200, {"how": "learned", "picked_by": "judge", "route": dict(HN, id="hn-comments", what=goal), "result": call, "route_failed": failed}
+        if goal == "search flights":
+            entry = {"id": "0x" + "b" * 64, "contributor": "0xfed", "fee": 0.02, "listed_as": {"site": "example-air.com", "what": "Search flights"}}
+            return 200, {"how": "network", "entry": entry, "result": dict(call, paid_unb=0.02, network={"entry_id": entry["id"], "cached": False})}
+        if goal == "search hotels":
+            skipped = {"entries": [{"entry_id": "0x" + "c" * 64, "fee_usdc": 0.4}], "max_fetch_usdc": 0.05, "why": "the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch"}
+            return 200, {"how": "browse", "site": "hotels.example", "page": "- searchbox [ref=e1]", "why": "no call on the page answers the goal", "network_skipped": skipped}
         if goal == "search stories":
             return 409, {"error": "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean"}
         if not body.get("url"):
@@ -135,22 +158,50 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(routes[0].inputs[0].name, "q")
         self.assertEqual(routes[0].inputs[0].default, "rust")
 
-    def test_search_returns_network_routes_with_their_fee(self):
-        [r] = self.node().search("flights")
-        self.assertTrue(r.remote)
-        self.assertEqual(r.fee, 0.4)
-        self.assertEqual(r.contributor, "0xdef")
+    def test_search_returns_network_routes_with_their_fee_and_which_are_over_the_owners_maximum(self):
+        over, under = self.node().search("flights")
+        self.assertTrue(over.remote)
+        self.assertEqual(over.fee, 0.4)
+        self.assertEqual(over.contributor, "0xdef")
+        self.assertIn("maximum of 0.05 USDC", over.over_max)
+        self.assertIsNone(under.over_max)
         self.assertEqual(self.node().search("nothing here"), [])
 
-    def test_do_calls_the_route_that_does_the_goal_with_the_url_and_payment_fields_in_snake_case(self):
-        r = self.node().do("search HN stories", url="https://hn.algolia.com/?q=rust", inputs={"q": "tauri", "page": 2}, pays_usd=3)
-        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}, "pays_usd": 3})
+    def test_do_calls_the_route_that_does_the_goal_sending_nothing_about_payment(self):
+        r = self.node().do("search HN stories", url="https://hn.algolia.com/?q=rust", inputs={"q": "tauri", "page": 2})
+        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}})
         self.assertEqual(r.how, "called")
         self.assertEqual(r.route.id, "hn-search")
         self.assertTrue(r.result.ok)
         self.assertEqual(r.result.data, {"hits": [{"title": "tauri"}]})
         self.assertIsNone(r.picked_by)
         self.assertIsNone(r.route_failed)
+        self.assertIsNone(r.network_skipped)
+
+    def test_an_older_callers_payment_words_are_dropped_and_said(self):
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            self.node().do("search HN stories", url="https://hn.algolia.com/?q=rust", pays_usd=3)
+            self.assertNotIn("pays_usd", last()["body"])
+            self.node().call("hn-search", {"q": "tauri"}, pays=True)
+            self.assertEqual(last()["body"], {"inputs": {"q": "tauri"}})
+        self.assertEqual([w.category for w in said], [DeprecationWarning, DeprecationWarning])
+        self.assertIn("per-fetch maximum", str(said[0].message))
+
+    def test_do_answers_with_another_contributors_route_the_node_paid_for_itself(self):
+        r = self.node().do("search flights", url="https://example-air.com/?from=SIN")
+        self.assertEqual(r.how, "network")
+        self.assertEqual((r.entry.id, r.entry.contributor, r.entry.fee, r.entry.listed_what), ("0x" + "b" * 64, "0xfed", 0.02, "Search flights"))
+        self.assertTrue(r.result.ok)
+        self.assertEqual(r.result.paid_unb, 0.02)
+        self.assertIsNone(r.route)
+
+    def test_do_says_which_routes_it_passed_over_for_costing_more_than_the_owners_maximum(self):
+        r = self.node().do("search hotels", url="https://hotels.example/")
+        self.assertEqual(r.how, "browse")
+        self.assertEqual([(e.entry_id, e.fee_usdc) for e in r.network_skipped.entries], [("0x" + "c" * 64, 0.4)])
+        self.assertEqual(r.network_skipped.max_fetch_usdc, 0.05)
+        self.assertIn("over the owner's maximum", r.network_skipped.why)
 
     def test_do_says_when_it_learned_the_route_and_which_route_failed_first(self):
         r = self.node().do("search HN comments", url="https://hn.algolia.com/?q=rust&type=comment")
@@ -174,9 +225,9 @@ class ClientTest(unittest.TestCase):
             self.node().do("search stories")
         self.assertEqual(e.exception.code, "conflict")
 
-    def test_call_sends_inputs_as_strings_and_payment_fields_in_snake_case(self):
-        r = self.node().call("hn-search", {"q": "tauri", "page": 2, "tags": True}, pays_usd=12.5)
-        self.assertEqual(last()["body"], {"inputs": {"q": "tauri", "page": "2", "tags": "true"}, "pays_usd": 12.5})
+    def test_call_sends_inputs_as_strings_and_nothing_about_payment(self):
+        r = self.node().call("hn-search", {"q": "tauri", "page": 2, "tags": True})
+        self.assertEqual(last()["body"], {"inputs": {"q": "tauri", "page": "2", "tags": "true"}})
         self.assertTrue(r.ok)
         self.assertEqual(r.data, {"hits": [{"title": "tauri"}]})
         self.assertEqual(r.retry, "as_is")
@@ -184,8 +235,8 @@ class ClientTest(unittest.TestCase):
         self.assertIsNone(r.paid_unb)
 
     def test_a_call_that_does_not_pass_returns_what_to_do_next(self):
-        r = self.node().call("post-listing", pays=True)
-        self.assertEqual(last()["body"], {"inputs": {}, "pays": True})
+        r = self.node().call("post-listing")
+        self.assertEqual(last()["body"], {"inputs": {}})
         self.assertFalse(r.ok)
         self.assertTrue(r.possible_commit)
         self.assertEqual(r.retry, "check_first")
@@ -204,6 +255,24 @@ class ClientTest(unittest.TestCase):
         with self.assertRaises(UnbrowseError) as e:
             self.node().do("")
         self.assertEqual(e.exception.code, "bad_request")
+
+    def test_each_refusal_is_its_own_unbrowse_error_subclass(self):
+        cases = [
+            (lambda: self.node().call("paused"), NodeUnavailableError, "unavailable"),
+            (lambda: self.node().call("nope"), NotFoundError, "not_found"),
+            (lambda: UnbrowseNode(token="wrong", base_url=self.base).whoami(), AuthenticationError, "unauthorized"),
+            (lambda: self.node().do(""), BadRequestError, "bad_request"),
+            (lambda: self.node().do("search stories"), ConflictError, "conflict"),
+        ]
+        for call, cls, code in cases:
+            with self.assertRaises(cls) as e:
+                call()
+            self.assertIsInstance(e.exception, UnbrowseError)
+            self.assertEqual(e.exception.code, code)
+
+    def test_unbrowse_is_unbrowse_node_under_the_familiar_name(self):
+        self.assertIs(Unbrowse, UnbrowseNode)
+        self.assertIsInstance(Unbrowse(token=TOKEN, base_url=self.base), UnbrowseNode)
 
     def test_no_token_fails_before_reaching_the_node(self):
         before = len(SEEN)
@@ -226,6 +295,8 @@ class ClientTest(unittest.TestCase):
         with self.assertRaises(UnbrowseError) as e:
             UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{port}").whoami()
         self.assertEqual((e.exception.code, e.exception.status), ("unreachable", 0))
+        self.assertIsInstance(e.exception, NodeConnectionError)
+        self.assertNotIsInstance(e.exception, NodeTimeoutError)
 
     def test_a_node_too_slow_to_answer_times_out(self):
         silent = socket.socket()
@@ -235,6 +306,8 @@ class ClientTest(unittest.TestCase):
             with self.assertRaises(UnbrowseError) as e:
                 UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{silent.getsockname()[1]}", timeout=0.2).whoami()
             self.assertEqual(e.exception.code, "timeout")
+            self.assertIsInstance(e.exception, NodeTimeoutError)
+            self.assertIsInstance(e.exception, NodeConnectionError)
         finally:
             silent.close()
 

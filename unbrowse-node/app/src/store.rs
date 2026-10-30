@@ -447,10 +447,40 @@ pub struct Settings {
     /// the node starts; `UNBROWSE_CHAIN` overrides it (`unbrowse-node chain`).
     #[serde(default = "devnet")]
     pub chain: String,
+    /// The most the node pays, in USDC, to fetch one route another contributor lists: an entry whose fee is above it
+    /// is passed over as if it weren't offered, so the node never pays more (R3.3). Agents spend up to it on their
+    /// own, with nothing to approve. 0: the node pays for no fetch and uses only free entries and its own routes. A
+    /// settings file from before this setting reads the default.
+    #[serde(default = "max_fetch")]
+    pub max_fetch_usdc: f64,
 }
 
 fn on() -> bool {
     true
+}
+
+/// What a node pays at most for one fetch until its owner says otherwise.
+pub const MAX_FETCH_USDC: f64 = 0.05;
+
+fn max_fetch() -> f64 {
+    MAX_FETCH_USDC
+}
+
+/// A per-fetch maximum the owner may set: a sum of USDC, zero or more.
+pub fn check_max_fetch(usdc: f64) -> Result<f64, String> {
+    if usdc.is_finite() && usdc >= 0.0 {
+        Ok(usdc)
+    } else {
+        Err("the most the node pays to fetch one route is a sum of USDC, zero or more".into())
+    }
+}
+
+impl Settings {
+    /// The per-fetch maximum the node holds to. One that isn't a sum of money (a file edited by hand) pays nothing:
+    /// a maximum the node can't read is never one it pays past.
+    pub fn max_fetch(&self) -> f64 {
+        check_max_fetch(self.max_fetch_usdc).unwrap_or(0.0)
+    }
 }
 
 fn devnet() -> String {
@@ -477,6 +507,7 @@ impl Default for Settings {
             passkeys: true,
             passkeys_never: Vec::new(),
             chain: devnet(),
+            max_fetch_usdc: MAX_FETCH_USDC,
         }
     }
 }
@@ -564,6 +595,34 @@ pub fn load_settings() -> Settings {
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {
     write_json(&home().join("settings.json"), s)
+}
+
+#[cfg(test)]
+mod max_fetch_tests {
+    use super::*;
+
+    /// A settings file written before the per-fetch maximum reads it as the default, and keeps everything else it says.
+    #[test]
+    fn a_settings_file_from_before_reads_the_default_maximum() {
+        let home = scratch_home("settings-old");
+        let mut old = serde_json::to_value(Settings { paused: true, ..Settings::default() }).unwrap();
+        old.as_object_mut().unwrap().remove("max_fetch_usdc");
+        fs::write(home.join("settings.json"), old.to_string()).unwrap();
+        let s = load_settings();
+        assert!(s.paused, "the rest of the file is read");
+        assert_eq!((s.max_fetch_usdc, s.max_fetch()), (MAX_FETCH_USDC, 0.05));
+    }
+
+    /// The maximum is a sum of USDC, zero or more; one that isn't (edited by hand) pays for nothing.
+    #[test]
+    fn a_maximum_that_isnt_money_pays_nothing() {
+        assert_eq!(check_max_fetch(0.0), Ok(0.0));
+        assert_eq!(check_max_fetch(1.25), Ok(1.25));
+        for bad in [-0.01, f64::NAN, f64::INFINITY] {
+            assert!(check_max_fetch(bad).is_err(), "{bad}");
+            assert_eq!(Settings { max_fetch_usdc: bad, ..Settings::default() }.max_fetch(), 0.0, "{bad}");
+        }
+    }
 }
 
 #[cfg(test)]

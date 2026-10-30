@@ -45,6 +45,22 @@ export function Settings() {
           <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="Takes effect the next time the app starts." />
         </Section>
 
+        <Section title="Paying for routes" description="Agents never wait for you. When another contributor's route does what an agent asks, the node fetches it and pays its fee itself, once; a route that costs more than this is passed over as if it weren't offered.">
+          <Field
+            label="Most the node pays to fetch one route"
+            suffix="USDC"
+            inputMode="decimal"
+            defaultValue={String(s.max_fetch_usdc ?? 0.05)}
+            onBlur={(e) => {
+              const v = e.target.value.trim();
+              const n = Number(v);
+              if (v === "" || !Number.isFinite(n) || n < 0) return setError("The most the node pays to fetch one route is a sum of USDC, zero or more.");
+              if (n !== (s.max_fetch_usdc ?? 0.05)) save({ max_fetch_usdc: n });
+            }}
+            hint="The most your node pays to fetch one route; 0 uses only free and your own routes"
+          />
+        </Section>
+
         <BrowserSection />
 
         <Section title="Mapping" description="Sites your node never learns from: a walk there is refused before the browser opens." last>

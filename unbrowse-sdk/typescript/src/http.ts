@@ -5,7 +5,7 @@ export const DEFAULT_NODE = "http://127.0.0.1:7788";
  *
  * - `bad_request` (400): a call the node couldn't run with these inputs; an owner command that failed
  * - `unauthorized` (401): no token, or a key that is unknown, revoked or expired
- * - `payment_required` (402): a paid route this key isn't authorised for, or past its cap
+ * - `payment_required` (402): a paid route this key isn't authorised for, past its cap, or over the owner's per-fetch maximum
  * - `forbidden` (403): the owner declined (or didn't answer in five minutes), or turned learning off
  * - `not_found` (404): no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given
  * - `conflict` (409): routes on more than one site do the goal: give `url` to say which
@@ -21,8 +21,53 @@ export class UnbrowseError extends Error {
     readonly body?: unknown,
   ) {
     super(message);
-    this.name = "UnbrowseError";
+    // Each subclass is named for itself: `AuthenticationError`, `NotFoundError`, ...
+    this.name = new.target.name;
   }
+}
+
+/*
+ * One class per way a request fails, all `UnbrowseError`s, so a caller catches what it can handle and lets the rest
+ * through: `catch (e) { if (e instanceof AuthenticationError) ... }`. `code` and `status` are the same as before.
+ */
+
+/** 400: a call the node couldn't run with these inputs; an owner command that failed. */
+export class BadRequestError extends UnbrowseError {}
+/** 401: no token, or a key that is unknown, revoked or expired; on `/owner`, not the token the running node holds. */
+export class AuthenticationError extends UnbrowseError {}
+/** 402: a paid route this key isn't authorised for, past its cap, or over the owner's per-fetch maximum. */
+export class PaymentRequiredError extends UnbrowseError {}
+/** 403: the owner declined (or didn't answer in five minutes), or turned learning off. */
+export class PermissionDeniedError extends UnbrowseError {}
+/** 404: no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given. */
+export class NotFoundError extends UnbrowseError {}
+/** 409: routes on more than one site do the goal: give `url` to say which. */
+export class ConflictError extends UnbrowseError {}
+/** 422: the browser or the learner couldn't do it; `message` says why. */
+export class UnprocessableEntityError extends UnbrowseError {}
+/** 503: the node is paused by its owner, or waiting for Keychain access. */
+export class NodeUnavailableError extends UnbrowseError {}
+/** Status 0: the node isn't running, or nothing answers at its address. */
+export class NodeConnectionError extends UnbrowseError {}
+/** Status 0: the node didn't answer in time. Also a `NodeConnectionError`. */
+export class NodeTimeoutError extends NodeConnectionError {}
+
+const CLASSES: Record<string, typeof UnbrowseError> = {
+  bad_request: BadRequestError,
+  unauthorized: AuthenticationError,
+  payment_required: PaymentRequiredError,
+  forbidden: PermissionDeniedError,
+  not_found: NotFoundError,
+  conflict: ConflictError,
+  unprocessable: UnprocessableEntityError,
+  unavailable: NodeUnavailableError,
+  unreachable: NodeConnectionError,
+  timeout: NodeTimeoutError,
+};
+
+/** The error for a failure: the class its `code` names, else a plain `UnbrowseError`. */
+export function errorFor(message: string, status: number, code: string, body?: unknown): UnbrowseError {
+  return new (CLASSES[code] ?? UnbrowseError)(message, status, code, body);
 }
 
 const CODES: Record<number, string> = {
@@ -76,8 +121,8 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
     });
   } catch (e) {
     if (opts.signal?.aborted) throw e;
-    if (timeout?.aborted) throw new UnbrowseError(`the node didn't answer within ${limit} ms`, 0, "timeout");
-    throw new UnbrowseError(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
+    if (timeout?.aborted) throw errorFor(`the node didn't answer within ${limit} ms`, 0, "timeout");
+    throw errorFor(`couldn't reach the node at ${line.baseUrl || "this page's origin"}: is the Unbrowse app running? (${(e as Error).message})`, 0, "unreachable");
   }
   if (res.ok && opts.raw) return res;
   const text = await res.text();
@@ -89,7 +134,7 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   }
   if (!res.ok) {
     const why = typeof parsed?.error === "string" ? parsed.error : text || res.statusText;
-    throw new UnbrowseError(why, res.status, CODES[res.status] ?? `http_${res.status}`, parsed ?? text);
+    throw errorFor(why, res.status, CODES[res.status] ?? `http_${res.status}`, parsed ?? text);
   }
   return parsed;
 }

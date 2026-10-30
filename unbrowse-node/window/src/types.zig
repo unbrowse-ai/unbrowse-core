@@ -27,6 +27,9 @@ pub const Settings = struct {
     passkeys: bool = true,
     /// Sites the node never enrols a passkey on, nor signs in to with one. Kept so a save from the window keeps them.
     passkeys_never: []const []const u8 = &.{},
+    /// The most the node pays, in USDC, to fetch one route another contributor lists: agents spend up to it on their
+    /// own, and a route that costs more is passed over. 0: only free routes and the node's own.
+    max_fetch_usdc: f64 = 0.05,
 };
 
 /// Where the node's updates stand (update.rs).
@@ -92,22 +95,11 @@ pub const Agent = struct {
     address: []const u8 = "",
     cap_unb: f64 = 0,
     expires: f64 = 0,
-    approval_usd: f64 = 0,
     created: f64 = 0,
     revoked: bool = false,
     tx: ?[]const u8 = null,
 };
 pub const AgentSpend = struct { index: u32 = 0, spent: f64 = 0, cap: f64 = 0 };
-pub const Pending = struct {
-    id: []const u8 = "",
-    agent: []const u8 = "",
-    site: []const u8 = "",
-    what: []const u8 = "",
-    amount_usd: ?f64 = null,
-    threshold_usd: f64 = 0,
-    asked_at: f64 = 0,
-    expires_at: f64 = 0,
-};
 pub const NewAgent = struct { agent: Agent = .{}, setup: []const u8 = "" };
 
 /// `code`: the Keychain keeps the login's one-time code key (two-step sign-in).
@@ -236,7 +228,6 @@ pub const Res = enum {
     identity,
     settings,
     chain_status,
-    approvals,
     routes,
     sites,
     activity,
@@ -257,7 +248,6 @@ pub const Res = enum {
             .identity => Identity,
             .settings => Settings,
             .chain_status => ChainStatus,
-            .approvals => []const Pending,
             .routes => []const Route,
             .sites => []const Site,
             .activity => []const Activity,

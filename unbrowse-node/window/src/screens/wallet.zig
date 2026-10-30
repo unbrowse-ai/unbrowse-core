@@ -297,7 +297,6 @@ const key_cols = [_]look.Col{
     .{ .name = "Agent" },
     .{ .name = "Spent this epoch", .w = 112, .end = true },
     .{ .name = "Cap an epoch", .w = 96, .end = true },
-    .{ .name = "Asks you above", .w = 120 },
     .{ .name = "Expires", .w = 96, .end = true },
     .{ .name = "", .w = 64, .end = true },
 };
@@ -341,14 +340,9 @@ fn keys(a: *App, c: *ui.Context) void {
         {
             const cell = look.cellBox(c, key_cols[3]);
             defer cell.end();
-            ui.text(c, if (ag.approval_usd > 0) c.print("${d} a payment", .{ag.approval_usd}) else "Every payment", .{ .size = 12.5, .color = look.x(c).text2 });
-        }
-        {
-            const cell = look.cellBox(c, key_cols[4]);
-            defer cell.end();
             if (ag.revoked) look.chip(c, "Revoked", true) else look.figure(c, fmt.date(fa, ag.expires), false);
         }
-        const cell = look.cellBox(c, key_cols[5]);
+        const cell = look.cellBox(c, key_cols[4]);
         defer cell.end();
         if (!ag.revoked and look.ghost(c, "Revoke", .{})) {
             a.open(.revoke);
@@ -447,16 +441,14 @@ fn newKey(a: *App, c: *ui.Context) void {
         return;
     }
     const d = kit.dialog(c, "newkey", &a.dialog_open, .{ .title = "New agent key", .description = "Derived from your root key; the agent never sees the root key. Its cap and expiry are set on the chain, which enforces them too.", .ok = "", .cancel = "", .width = 480 }) orelse return;
-    if (a.fields[1].len == 0 and a.fields[2].len == 0 and a.fields[3].len == 0) {
+    if (a.fields[1].len == 0 and a.fields[2].len == 0) {
         a.fields[1].set("100");
         a.fields[2].set("30");
-        a.fields[3].set("25");
     }
     const rows = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "Agent name", "Claude Code", "" },
         .{ "Cap an epoch, UNB", "", "Spending past it is refused before signing and again by the contract." },
         .{ "Expires after, days", "", "" },
-        .{ "Ask me for payments above, USD", "", "Bigger payments wait up to five minutes for you in this window; no answer declines them." },
     };
     for (rows, 0..) |r, i| {
         ui.key(c, c.print("kf-{d}", .{i}));
@@ -476,7 +468,6 @@ fn newKey(a: *App, c: *ui.Context) void {
                 .name = name,
                 .cap_unb = a.number(1) orelse 0,
                 .days = @as(u64, @intFromFloat(@max(0, a.number(2) orelse 0))),
-                .approval_usd = a.number(3) orelse 0,
             });
         }
     }
