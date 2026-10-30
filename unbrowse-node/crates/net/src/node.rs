@@ -1,12 +1,20 @@
 //! The running network: one libp2p swarm per node, and a handle the node talks to it through.
 //!
-//! The swarm speaks six protocols on every connection: Kademlia under Unbrowse's own name, so it never joins the
+//! The swarm speaks eight protocols on every connection: Kademlia under Unbrowse's own name, so it never joins the
 //! public IPFS table; Identify, which swaps listen addresses and says whether a peer serves the table; `hello`, where
 //! each side names the identity it runs under; `listings`, where a seeker asks a provider for a site's listings;
-//! `body`, where a caller asks a provider for a route's body by content id, paying for it (see `body`); and `tower`,
-//! where a node hands a peer the lines it would have claimed, for the peer to claim if it doesn't (see `tower`).
+//! `body`, where a caller asks a provider for a route's body by content id, paying for it (see `body`); `tower`,
+//! where a node hands a peer the lines it would have claimed, for the peer to claim if it doesn't (see `tower`);
+//! `leaving`, where a node that stops says so, signed, to the peers that may hold its records; and ping, which tells a
+//! peer that answers from one that has gone.
 //! The routing table takes peers only by hand (`BucketInserts::Manual`) and provider records only through the node
 //! (`StoreInserts::FilterBoth`), so both pass the admission check first.
+//!
+//! A node that goes offline stops being found, the way BitTorrent's peers do (BEP 5): its provider records live an
+//! hour and it announces them again every 20 minutes, so a node that crashed drops out within the hour; one that stops
+//! cleanly withdraws at once (`Net::stop`); lookups try the providers connected now first and dial the rest together
+//! with a short timeout (`counted`), so one that has gone costs a lookup that timeout, not a queue of them; and the
+//! routing table pings a peer silent past `check_after` and drops it if it doesn't answer (`check_table`).
 //!
 //! Three more find out whether others can reach the node and get it reached when they can't (R7.23): AutoNAT asks
 //! connected peers to dial it back, circuit relay v2 lets a node behind a router be reached through a reachable peer,
@@ -29,7 +37,8 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{autonat, dcutr, identify, noise, relay, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
+use libp2p::identity::PublicKey;
+use libp2p::{autonat, dcutr, identify, noise, ping, relay, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -43,13 +52,23 @@ pub const KAD_PROTOCOL: &str = "/unbrowse/kad/1.0.0";
 const IDENTIFY_PROTOCOL: &str = "/unbrowse/id/1.0.0";
 const HELLO_PROTOCOL: &str = "/unbrowse/hello/1";
 const LISTINGS_PROTOCOL: &str = "/unbrowse/listings/1";
+const LEAVING_PROTOCOL: &str = "/unbrowse/leaving/1";
+/// What a leaving notice's signature covers starts with this, so no signature made for anything else reads as one.
+const LEAVING_DOMAIN: &[u8] = b"unbrowse/leaving/1";
+/// How far a leaving notice's time may be from the reader's clock. One older is a goodbye from another time.
+const LEAVING_SKEW: u64 = 300;
+/// Peers a stopping node tells it is leaving, at most.
+const MAX_GOODBYES: usize = 64;
+/// How long a lookup asks the table where a provider it has no address for is.
+const LOCATE_WAIT: Duration = Duration::from_secs(5);
 /// Providers whose listings one lookup fetches, at most.
 const MAX_SOURCES: usize = 8;
 /// Providers one lookup takes from the table and may try to meet, at most: the peers answering a lookup choose who
 /// they name, so how much meeting a lookup does is set here, not by them.
 const MAX_PROVIDERS: usize = 4 * MAX_SOURCES;
-/// Providers met at once.
-const ADMITTING: usize = 4;
+/// Providers met at once: enough that those not connected now are dialled together, so a provider that has gone costs
+/// a lookup one connect timeout, not one each.
+const ADMITTING: usize = 16;
 /// Listings taken from one provider's answer, and from one lookup's answers together, at most.
 const MAX_LISTINGS_PER_SOURCE: usize = 32;
 const MAX_LISTINGS: usize = 64;
@@ -134,8 +153,20 @@ pub struct Config {
     pub alpha: usize,
     /// Distinct identities a site's listings must come from before a lookup counts as checked.
     pub listing_sources: usize,
+    /// How long a provider record lasts, on the peers that hold it, from when it was announced last (R7.18): a node
+    /// that went offline without a word drops out of every lookup within this long.
     pub provider_ttl: Duration,
+    /// How often the node announces again every record it provides. Well inside `provider_ttl`, so a record lapses
+    /// only when its provider has stopped announcing it.
     pub provider_refresh: Duration,
+    /// How long a lookup waits to reach a provider it isn't connected to before it counts it gone.
+    pub connect_timeout: Duration,
+    /// How long a peer in the routing table may be silent before it is pinged; one that doesn't answer within
+    /// `ping_timeout` is dropped from the table and its admission.
+    pub check_after: Duration,
+    pub ping_timeout: Duration,
+    /// How long a stopping node spends telling its peers it is leaving (`Net::stop`), at most.
+    pub goodbye_within: Duration,
     /// How long an admission stands before the registry is read again.
     pub admission_ttl: Duration,
     /// How long a refusal the registry made stands (a peer placed where its identity's node can't sit, an index past
@@ -154,9 +185,11 @@ pub struct Config {
 }
 
 impl Config {
-    /// The protocol's values (spec §53): k = 20, α = 3, two sources, records valid two epochs and refreshed every epoch.
+    /// The protocol's values (spec §53, R7.18): k = 20, α = 3, two sources, records valid an hour and refreshed every
+    /// 20 minutes.
     pub fn new(claim: Claim) -> Config {
         let day = Duration::from_secs(24 * 3600);
+        let minute = Duration::from_secs(60);
         Config {
             listen: vec!["/ip4/0.0.0.0/udp/0/quic-v1".parse().expect("static"), "/ip4/0.0.0.0/tcp/0".parse().expect("static")],
             announce_listen: false,
@@ -168,8 +201,12 @@ impl Config {
             k: 20,
             alpha: 3,
             listing_sources: 2,
-            provider_ttl: 2 * day,
-            provider_refresh: day,
+            provider_ttl: 60 * minute,
+            provider_refresh: 20 * minute,
+            connect_timeout: Duration::from_secs(3),
+            check_after: 5 * minute,
+            ping_timeout: Duration::from_secs(10),
+            goodbye_within: Duration::from_secs(2),
             admission_ttl: day,
             refusal_ttl: Duration::from_secs(600),
             registry_timeout: Duration::from_secs(30),
@@ -212,6 +249,31 @@ struct ListingsAnswer {
     listings: Vec<Listing>,
 }
 
+/// A node saying it is leaving the network, to one peer: its public key, the peer it tells, when, and its signature
+/// over the three (`leaving_bytes`). A peer takes it only from the node it names, addressed to itself, and lately, so
+/// nobody can say another node's goodbye, nor pass on one a node said to someone else.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Leaving {
+    key: Vec<u8>,
+    to: String,
+    at: u64,
+    sig: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Left {}
+
+/// How much of the table's work a node has done since it started: what it announced, and what peers asked of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Load {
+    /// Announcements of a record it provides that went out, its own and the table's periodic ones.
+    pub announced: u64,
+    /// Requests peers made of it: where the closest peers to a key are, who provides a key, and records to hold.
+    pub find_node: u64,
+    pub get_providers: u64,
+    pub add_provider: u64,
+}
+
 #[derive(NetworkBehaviour)]
 struct Behaviour {
     kad: kad::Behaviour<MemoryStore>,
@@ -220,6 +282,8 @@ struct Behaviour {
     listings: request_response::json::Behaviour<ListingsAsk, ListingsAnswer>,
     body: request_response::Behaviour<BodyCodec>,
     tower: request_response::Behaviour<TowerCodec>,
+    leaving: request_response::json::Behaviour<Leaving, Left>,
+    ping: ping::Behaviour,
     autonat: autonat::Behaviour,
     relay: relay::Behaviour,
     relay_client: relay::client::Behaviour,
@@ -280,12 +344,42 @@ enum Cmd {
     Published(oneshot::Sender<Vec<Multiaddr>>),
     Bootstrap,
     Save,
+    /// How live each peer is: connected now, seen within a record's life, or neither.
+    Live(Vec<PeerId>, oneshot::Sender<Vec<(PeerId, Live)>>),
+    /// Reach a peer, at the addresses given and any the table knows.
+    Connect(PeerId, Vec<Multiaddr>, oneshot::Sender<Reached>),
+    /// The providers the table records for a key, as it answers, none met or judged.
+    Recorded(RecordKey, oneshot::Sender<HashSet<PeerId>>),
+    /// Stop providing everything and tell the peers that may hold the records; answered with how many heard.
+    Leave(oneshot::Sender<usize>),
+    /// End the swarm, saving the routing table first or not.
+    Halt(bool, oneshot::Sender<()>),
+    Load(oneshot::Sender<Load>),
+}
+
+/// How live a peer is, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Live {
+    Now,
+    Lately,
+    Unknown,
+}
+
+/// What came of reaching a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reached {
+    Yes,
+    /// Nothing is known of where it is.
+    NoAddress,
+    No,
 }
 
 enum Inner {
     Judged(PeerId, Claim, Result<(), Refusal>),
     /// Time to announce again everything the node provides.
     Reannounce,
+    /// A providers lookup that has found some has waited long enough for the rest.
+    Enough(QueryId),
     /// The registry couldn't be read for this peer's identity, in time or at all.
     Unread(PeerId),
     /// Time to ask a peer whose identity couldn't be read again.
@@ -325,6 +419,8 @@ pub struct Net {
     tx: mpsc::Sender<Cmd>,
     peer_id: PeerId,
     sources: usize,
+    connect_timeout: Duration,
+    goodbye_within: Duration,
 }
 
 impl Net {
@@ -365,6 +461,9 @@ impl Net {
             .set_record_filtering(StoreInserts::FilterBoth)
             .set_provider_record_ttl(Some(cfg.provider_ttl))
             .set_provider_publication_interval(Some(cfg.provider_refresh));
+        // The node's own records never lapse on it: the table announces them again every `provider_refresh`, and each
+        // peer that takes one holds it `provider_ttl` from then (`kad::Behaviour::provider_received`).
+        let signer = key.clone();
         let agent = format!("unbrowse/{}", cfg.version);
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(key)
             .with_tokio()
@@ -396,6 +495,14 @@ impl Net {
                     [(StreamProtocol::new(TOWER_PROTOCOL), ProtocolSupport::Full)],
                     request_response::Config::default().with_request_timeout(TOWER_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
                 ),
+                leaving: request_response::json::Behaviour::with_codec(
+                    request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
+                    [(StreamProtocol::new(LEAVING_PROTOCOL), ProtocolSupport::Full)],
+                    request_response::Config::default().with_request_timeout(cfg.goodbye_within).with_max_concurrent_streams(MAX_ANSWERING),
+                ),
+                // Every connection is pinged as it opens and every `check_after` while it stays open: an answer is
+                // the peer seen, and none is the peer gone. Ping holds no connection open on its own.
+                ping: ping::Behaviour::new(ping::Config::new().with_interval(cfg.check_after).with_timeout(cfg.ping_timeout)),
                 autonat: autonat::Behaviour::new(peer_id, autonat_config(cfg.probe)),
                 relay: relay::Behaviour::new(peer_id, relay_config()),
                 relay_client,
@@ -420,10 +527,10 @@ impl Net {
 
         let (tx, rx) = mpsc::channel(256);
         let (itx, irx) = mpsc::unbounded_channel();
-        let state = State::new(&cfg, kad_proto);
+        let state = State::new(&cfg, kad_proto, signer);
         serve_as(&mut swarm, &state);
         tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, towers, rx, itx, irx));
-        let net = Net { tx, peer_id, sources: cfg.listing_sources };
+        let net = Net { tx, peer_id, sources: cfg.listing_sources, connect_timeout: cfg.connect_timeout, goodbye_within: cfg.goodbye_within };
         tokio::spawn(join(net.clone(), registry, cfg.saved.clone()));
         Ok(net)
     }
@@ -465,34 +572,96 @@ impl Net {
         Ok(found)
     }
 
-    /// The providers from a lookup that count, with the identity each runs under, met a few at a time and no more once
-    /// `identities` distinct identities count. This node is never one of them.
+    /// The providers from a lookup that count, with the identity each runs under, live first: those connected now,
+    /// then those seen within a record's life, then the rest (`Live`). Those not connected must be reached within
+    /// `connect_timeout` to count, and are dialled together, so a provider that has gone costs the lookup that long
+    /// once, however many have gone; an admission made while it was up never stands in for reaching it now. No more
+    /// are met once `identities` distinct identities count. This node is never one of them.
     async fn counted(&self, providers: HashSet<PeerId>, identities: usize) -> Vec<(String, PeerId)> {
-        let mut standings = futures::stream::iter(providers.into_iter().filter(|p| *p != self.peer_id).take(MAX_PROVIDERS))
-            .map(|p| async move { (p, self.admit(p).await) })
-            .buffer_unordered(ADMITTING);
+        let providers: Vec<PeerId> = providers.into_iter().filter(|p| *p != self.peer_id).take(MAX_PROVIDERS).collect();
+        let mut by_life = self.ask(|r| Cmd::Live(providers, r)).await.unwrap_or_default();
+        by_life.sort_by_key(|(_, live)| *live);
+        let mut standings = futures::stream::iter(by_life).map(|(p, live)| async move { (p, live, self.meet(p, live).await) }).buffer_unordered(ADMITTING);
         let mut counted = Vec::new();
         let mut distinct = HashSet::new();
-        while let Some((p, s)) = standings.next().await {
+        while let Some((p, live, s)) = standings.next().await {
             if let Standing::Counts(id) = s {
                 distinct.insert(id.clone());
-                counted.push((id, p));
+                counted.push((live, id, p));
             }
             if distinct.len() >= identities {
                 break;
             }
         }
-        counted
+        counted.sort_by_key(|(live, _, _)| *live);
+        counted.into_iter().map(|(_, id, p)| (id, p)).collect()
+    }
+
+    /// Where a provider stands, reaching it first unless it is connected now.
+    async fn meet(&self, peer: PeerId, live: Live) -> Standing {
+        if live != Live::Now && !self.reach(peer).await {
+            return Standing::Unreachable;
+        }
+        self.admit(peer).await
+    }
+
+    /// Whether `peer` can be reached now: dialled at the addresses known for it within `connect_timeout`, or, with
+    /// none known, at those the table finds for it.
+    async fn reach(&self, peer: PeerId) -> bool {
+        let connect = |addrs: Vec<Multiaddr>| tokio::time::timeout(self.connect_timeout, self.ask(move |r| Cmd::Connect(peer, addrs, r)));
+        match connect(vec![]).await {
+            Ok(Ok(Reached::Yes)) => return true,
+            Ok(Ok(Reached::NoAddress)) => {}
+            _ => return false,
+        }
+        let addrs = tokio::time::timeout(LOCATE_WAIT, self.ask(|r| Cmd::Locate(peer, r))).await.ok().and_then(Result::ok).unwrap_or_default();
+        !addrs.is_empty() && matches!(connect(addrs).await, Ok(Ok(Reached::Yes)))
+    }
+
+    /// The providers the table records for a site, as its peers answer, none met or judged: what a lookup starts from.
+    /// A provider that went offline without a word stays here until its records lapse.
+    pub async fn recorded_site_providers(&self, site: &str) -> HashSet<PeerId> {
+        self.ask(|r| Cmd::Recorded(site::site_key(site), r)).await.unwrap_or_default()
+    }
+
+    /// The same, for a body's providers.
+    pub async fn recorded_body_providers(&self, content_id: &str) -> HashSet<PeerId> {
+        self.ask(|r| Cmd::Recorded(body::body_key(content_id), r)).await.unwrap_or_default()
+    }
+
+    /// Leaves the network cleanly, within `goodbye_within` and a moment: stops providing every record, tells every
+    /// admitted peer it was connected to within a record's life that it is leaving (signed, so the peer drops its
+    /// records and stops counting it at once), saves the routing table and ends the swarm. Every handle on it then
+    /// hears the network has stopped. A node that crashes says nothing; its records lapse within `provider_ttl`.
+    pub async fn stop(&self) {
+        let _ = tokio::time::timeout(self.goodbye_within, self.ask(Cmd::Leave)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.ask(|r| Cmd::Halt(true, r))).await;
+    }
+
+    /// Ends the swarm at once, telling nobody and saving nothing, as a crash or a pulled cable does: what the others
+    /// then see is what they see of a node that went offline without a word.
+    pub async fn vanish(&self) {
+        let _ = self.ask(|r| Cmd::Halt(false, r)).await;
+    }
+
+    /// The table's work this node has done since it started.
+    pub async fn load(&self) -> Load {
+        self.ask(Cmd::Load).await.unwrap_or_default()
+    }
+
+    /// Whether the swarm has ended.
+    pub fn stopped(&self) -> bool {
+        self.tx.is_closed()
     }
 
     /// Announces this node as a provider of the body named `content_id` (R7.18). The record is refreshed every
-    /// `provider_refresh` and lasts `provider_ttl` (an epoch and two, by default) until `stop_providing_body`. Whether
+    /// `provider_refresh` and lasts `provider_ttl` (20 minutes and an hour, by default) until `stop_providing_body`. Whether
     /// the node may seed at all (it paid for the body, it isn't in light mode) is the node's to decide, not the table's.
     pub async fn provide_body(&self, content_id: &str) -> Result<(), String> {
         self.ask(|r| Cmd::Provide(body::body_key(content_id), r)).await?
     }
 
-    /// Stops announcing this node as a provider of a body. Records already on other peers lapse at their expiry.
+    /// Stops announcing this node as a provider of a body. Records already on other peers lapse within `provider_ttl`.
     pub async fn stop_providing_body(&self, content_id: &str) -> Result<(), String> {
         self.tx.send(Cmd::StopProviding(body::body_key(content_id))).await.map_err(|_| "the network has stopped".to_string())
     }
@@ -681,11 +850,15 @@ fn hold(held: &mut HashMap<PeerId, Vec<ProviderRecord>>, peer: PeerId, rec: Prov
 /// First contact (`first_contact`), then a lookup of the node's own ID, which fills its buckets. Repeated, with a
 /// save, every ten minutes; a node whose table has emptied makes first contact again.
 async fn join<R: Registry>(net: Net, registry: Arc<R>, saved: Option<PathBuf>) {
-    loop {
+    // It ends with the swarm: a node that has stopped joins nothing.
+    while !net.stopped() {
         first_contact(&net, registry.as_ref(), saved.as_deref()).await;
         let _ = net.tx.send(Cmd::Bootstrap).await;
         loop {
             tokio::time::sleep(Duration::from_secs(600)).await;
+            if net.stopped() {
+                return;
+            }
             if net.table().await.is_empty() {
                 break;
             }
@@ -701,7 +874,7 @@ async fn join<R: Registry>(net: Net, registry: Arc<R>, saved: Option<PathBuf>) {
 /// once may not fail again.
 async fn first_contact<R: Registry>(net: &Net, registry: &R, saved: Option<&std::path::Path>) {
     let mut wait = JOIN_RETRY;
-    loop {
+    while !net.stopped() {
         for (peer, addrs) in saved.map(load_table).unwrap_or_default() {
             net.dial_peer(peer, addrs).await;
         }
@@ -768,6 +941,8 @@ fn save_table(path: &std::path::Path, table: &[(PeerId, Vec<Multiaddr>)]) {
 }
 
 struct State {
+    /// The node's own key, which signs its leaving notices.
+    key: Keypair,
     claim: Claim,
     rules: Rules,
     admission_ttl: Duration,
@@ -817,11 +992,34 @@ struct State {
     answering_bodies: usize,
     body_rate: PerPeer,
     tower: Desk,
+    provider_ttl: Duration,
+    connect_timeout: Duration,
+    check_after: Duration,
+    /// How long a peer pinged for being silent has to answer: a dial and a ping.
+    check_wait: Duration,
+    /// When each peer was last seen: a connection opened or closed, or a ping answered.
+    last_seen: HashMap<PeerId, Instant>,
+    /// Peers in the routing table pinged for being silent, and since when.
+    probing: HashMap<PeerId, Instant>,
+    /// Lookups waiting to reach a peer.
+    connecting: HashMap<PeerId, Vec<oneshot::Sender<Reached>>>,
+    /// The keys this node holds a provider record of each peer's under, so a peer that leaves takes every one.
+    recorded: HashMap<PeerId, HashSet<RecordKey>>,
+    /// Peers that said they were leaving, and when. One counts again only once it connects anew and is admitted again.
+    left: HashMap<PeerId, Instant>,
+    /// The node is leaving: it announces nothing more.
+    stopping: bool,
+    /// Goodbyes sent and not yet answered, how many were answered, and who waits on them all.
+    goodbyes: HashSet<OutboundRequestId>,
+    heard_goodbye: usize,
+    leave: Option<oneshot::Sender<usize>>,
+    load: Load,
 }
 
 impl State {
-    fn new(cfg: &Config, kad_proto: StreamProtocol) -> State {
+    fn new(cfg: &Config, kad_proto: StreamProtocol, key: Keypair) -> State {
         State {
+            key,
             claim: cfg.claim.clone(),
             rules: cfg.rules,
             admission_ttl: cfg.admission_ttl,
@@ -856,10 +1054,46 @@ impl State {
             answering_bodies: 0,
             body_rate: PerPeer::new(BODY_RATE),
             tower: Desk::new(),
+            provider_ttl: cfg.provider_ttl,
+            connect_timeout: cfg.connect_timeout,
+            check_after: cfg.check_after,
+            check_wait: cfg.connect_timeout + cfg.ping_timeout,
+            last_seen: HashMap::new(),
+            probing: HashMap::new(),
+            connecting: HashMap::new(),
+            recorded: HashMap::new(),
+            left: HashMap::new(),
+            stopping: false,
+            goodbyes: HashSet::new(),
+            heard_goodbye: 0,
+            leave: None,
+            load: Load::default(),
+        }
+    }
+
+    /// How live `peer` is, from the swarm's connections and when it was last seen.
+    fn live(&self, swarm: &Swarm<Behaviour>, peer: &PeerId) -> Live {
+        if swarm.is_connected(peer) {
+            Live::Now
+        } else if self.last_seen.get(peer).is_some_and(|t| t.elapsed() < self.provider_ttl) {
+            Live::Lately
+        } else {
+            Live::Unknown
+        }
+    }
+
+    /// Tells those waiting to reach `peer` how it went.
+    fn reached(&mut self, peer: &PeerId, r: Reached) {
+        for w in self.connecting.remove(peer).unwrap_or_default() {
+            let _ = w.send(r);
         }
     }
 
     fn standing(&self, peer: &PeerId) -> Option<Standing> {
+        // A peer that said it was leaving is gone until it comes back: nothing it was admitted under stands.
+        if self.left.contains_key(peer) {
+            return Some(Standing::Unreachable);
+        }
         if let Some((id, at)) = self.admitted.get(peer) {
             if at.elapsed() < self.admission_ttl {
                 // The version gate: a peer Identify reported older than the network takes is never a source.
@@ -965,25 +1199,42 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
 ) {
     let mut every = tokio::time::interval_at(tokio::time::Instant::now() + REANNOUNCE_EVERY, REANNOUNCE_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The table is checked a few times in each `check_after`, so a peer is pinged soon after it falls silent.
+    let check_every = (st.check_after / 4).max(Duration::from_millis(250));
+    let mut check = tokio::time::interval_at(tokio::time::Instant::now() + check_every, check_every);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = every.tick() => {
                 let size = table_of(&mut swarm).len();
-                if size > 0 && size < st.k {
-                    reannounce(&mut swarm);
+                if size > 0 && size < st.k && !st.stopping {
+                    reannounce(&mut swarm, &mut st);
                 }
             }
+            _ = check.tick() => check_table(&mut swarm, &mut st),
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                command(&mut swarm, &mut st, cmd);
+                if !command(&mut swarm, &mut st, cmd) {
+                    break;
+                }
             }
             Some(inner) = irx.recv() => match inner {
                 Inner::Judged(peer, claim, verdict) => judged(&mut swarm, &mut st, &itx, peer, claim, verdict),
                 Inner::Reannounce => {
                     st.reannouncing = false;
-                    reannounce(&mut swarm);
+                    if !st.stopping {
+                        reannounce(&mut swarm, &mut st);
+                    }
                 }
                 Inner::Unread(peer) => unread(&mut st, &itx, peer),
+                Inner::Enough(id) => {
+                    if let Some((found, reply)) = st.finding.remove(&id) {
+                        let _ = reply.send(found);
+                        if let Some(mut q) = swarm.behaviour_mut().kad.query_mut(&id) {
+                            q.finish();
+                        }
+                    }
+                }
                 Inner::AskAgain(peer) => {
                     if swarm.is_connected(&peer) && st.standing(&peer).is_none() {
                         if st.unread.contains_key(&peer) {
@@ -1031,11 +1282,16 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
     }
 }
 
-fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) {
+/// Carries out a command; false once the swarm is to end.
+fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
     let kad = &mut swarm.behaviour_mut().kad;
     match cmd {
+        Cmd::Provide(_, reply) if st.stopping => {
+            let _ = reply.send(Err("the node is leaving the network".into()));
+        }
         Cmd::Provide(key, reply) => match kad.start_providing(key) {
             Ok(q) => {
+                st.load.announced += 1;
                 st.providing.insert(q, reply);
             }
             Err(e) => {
@@ -1054,7 +1310,7 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) {
         Cmd::Admit(peer, addrs, reply) => {
             if let Some(s) = st.standing(&peer) {
                 let _ = reply.send(s);
-                return;
+                return true;
             }
             st.waiting.entry(peer).or_default().push(reply);
             if swarm.is_connected(&peer) {
@@ -1119,6 +1375,188 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) {
                 save_table(&path, &table_of(swarm));
             }
         }
+        Cmd::Live(peers, reply) => {
+            let _ = reply.send(peers.into_iter().map(|p| (p, st.live(swarm, &p))).collect());
+        }
+        Cmd::Connect(peer, addrs, reply) => {
+            if swarm.is_connected(&peer) {
+                let _ = reply.send(Reached::Yes);
+                return true;
+            }
+            let waiting = st.connecting.entry(peer).or_default();
+            waiting.retain(|w| !w.is_closed());
+            waiting.push(reply);
+            let dial = DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).addresses(addrs).extend_addresses_through_behaviour().build();
+            match swarm.dial(dial) {
+                // Already being dialled: the dial under way answers.
+                Ok(()) | Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {}
+                Err(libp2p::swarm::DialError::NoAddresses) => st.reached(&peer, Reached::NoAddress),
+                Err(_) => st.reached(&peer, Reached::No),
+            }
+        }
+        Cmd::Recorded(key, reply) => {
+            let q = swarm.behaviour_mut().kad.get_providers(key);
+            st.finding.insert(q, (HashSet::new(), reply));
+        }
+        Cmd::Leave(reply) => leave(swarm, st, reply),
+        Cmd::Halt(save, reply) => {
+            if save {
+                if let Some(path) = st.saved.clone() {
+                    save_table(&path, &table_of(swarm));
+                }
+            }
+            let _ = reply.send(());
+            return false;
+        }
+        Cmd::Load(reply) => {
+            let _ = reply.send(st.load);
+        }
+    }
+    true
+}
+
+/// The bytes a leaving notice signs: who leaves, whom it tells, and when, after `LEAVING_DOMAIN`.
+fn leaving_bytes(from: &PeerId, to: &PeerId, at: u64) -> Vec<u8> {
+    [LEAVING_DOMAIN, &from.to_bytes(), &to.to_bytes(), &at.to_be_bytes()].concat()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The notice `key`'s node sends `to` when it leaves, at `at`.
+fn leaving_notice(key: &Keypair, to: &PeerId, at: u64) -> Option<Leaving> {
+    let me = key.public().to_peer_id();
+    let sig = key.sign(&leaving_bytes(&me, to, at)).ok()?;
+    Some(Leaving { key: key.public().encode_protobuf(), to: to.to_string(), at, sig })
+}
+
+/// Whether `notice`, which `from` sent this node `me` at `now`, is `from` saying it is leaving: its key is `from`'s,
+/// it is addressed to `me`, its time is within `LEAVING_SKEW` of `now`, and `from`'s key signed it. Anything else is
+/// a goodbye nobody can vouch for, and changes nothing.
+fn goodbye_from(notice: &Leaving, from: &PeerId, me: &PeerId, now: u64) -> bool {
+    let Ok(key) = PublicKey::try_decode_protobuf(&notice.key) else { return false };
+    key.to_peer_id() == *from
+        && notice.to.parse::<PeerId>().is_ok_and(|to| to == *me)
+        && notice.at.abs_diff(now) <= LEAVING_SKEW
+        && key.verify(&leaving_bytes(from, me, notice.at), &notice.sig)
+}
+
+/// Leaves: withdraws every record this node provides, so the table announces none again, and tells every peer that
+/// counts and was connected within a record's life, connected ones first, that it is leaving. Those are the peers that
+/// may hold its records: a record is announced to peers met then, and lasts `provider_ttl`. `reply` hears how many
+/// answered, once all have or failed; `Net::stop` waits for it no longer than `goodbye_within`.
+fn leave(swarm: &mut Swarm<Behaviour>, st: &mut State, reply: oneshot::Sender<usize>) {
+    st.stopping = true;
+    let kad = &mut swarm.behaviour_mut().kad;
+    let provided: Vec<RecordKey> = kad.store_mut().provided().map(|r| r.key.clone()).collect();
+    for key in provided {
+        kad.stop_providing(&key);
+    }
+    let mut told: Vec<(Live, PeerId)> = st
+        .admitted
+        .keys()
+        .filter(|p| matches!(st.standing(p), Some(Standing::Counts(_))))
+        .map(|p| (st.live(swarm, p), *p))
+        .filter(|(live, _)| *live != Live::Unknown)
+        .collect();
+    told.sort();
+    told.truncate(MAX_GOODBYES);
+    let at = unix_now();
+    for (_, peer) in told {
+        let Some(notice) = leaving_notice(&st.key, &peer, at) else { continue };
+        st.goodbyes.insert(swarm.behaviour_mut().leaving.send_request(&peer, notice));
+    }
+    st.heard_goodbye = 0;
+    if st.goodbyes.is_empty() {
+        let _ = reply.send(0);
+    } else {
+        st.leave = Some(reply);
+    }
+}
+
+/// A goodbye this node sent was answered, or failed.
+fn goodbye_answered(st: &mut State, id: OutboundRequestId, heard: bool) {
+    if st.goodbyes.remove(&id) {
+        st.heard_goodbye += usize::from(heard);
+        if st.goodbyes.is_empty() {
+            if let Some(reply) = st.leave.take() {
+                let _ = reply.send(st.heard_goodbye);
+            }
+        }
+    }
+}
+
+/// `peer` said, and signed, that it is leaving. Every provider record this node holds for it goes, for every key, and
+/// it leaves the routing table and its admission: no lookup finds it here, and none counts it, until it connects anew
+/// and is admitted again.
+fn said_goodbye(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
+    st.left.insert(peer, Instant::now());
+    st.admitted.remove(&peer);
+    st.asking.remove(&peer);
+    st.held.remove(&peer);
+    st.probing.remove(&peer);
+    st.last_seen.remove(&peer);
+    st.routable.remove(&peer);
+    let kad = &mut swarm.behaviour_mut().kad;
+    kad.remove_peer(&peer);
+    for key in st.recorded.remove(&peer).unwrap_or_default() {
+        kad.store_mut().remove_provider(&key, &peer);
+    }
+    st.tell(&peer, Standing::Unreachable);
+    st.reached(&peer, Reached::No);
+    relay_through(swarm, st);
+}
+
+/// Keeps a provider record of a peer that counts, noting its key under the peer.
+fn keep_record(swarm: &mut Swarm<Behaviour>, st: &mut State, rec: ProviderRecord) {
+    let (peer, key) = (rec.provider, rec.key.clone());
+    if swarm.behaviour_mut().kad.store_mut().add_provider(rec).is_ok() {
+        st.recorded.entry(peer).or_default().insert(key);
+    }
+}
+
+/// Pings every peer in the routing table that has been silent `check_after`, dialling it if it isn't connected, and
+/// drops one that hasn't answered within `check_wait` (`evict`). The table itself never drops a peer that stopped
+/// answering: kad keeps a peer's last address and drops a peer only for one waiting to enter a full bucket, which
+/// with peers added by hand never happens. Also forgets, past a record's life, what no record can still need.
+fn check_table(swarm: &mut Swarm<Behaviour>, st: &mut State) {
+    let now = Instant::now();
+    for (peer, _) in table_of(swarm) {
+        if let Some(since) = st.probing.get(&peer) {
+            if now.saturating_duration_since(*since) >= st.check_wait {
+                evict(swarm, st, peer);
+            }
+            continue;
+        }
+        if st.last_seen.get(&peer).is_some_and(|t| now.saturating_duration_since(*t) < st.check_after) {
+            continue;
+        }
+        st.probing.insert(peer, now);
+        // A connected peer's ping comes round on its connection; one not connected is pinged as the dial opens.
+        if !swarm.is_connected(&peer) {
+            let _ = swarm.dial(DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).build());
+        }
+    }
+    let ttl = st.provider_ttl;
+    st.left.retain(|_, at| now.saturating_duration_since(*at) < ttl);
+    let connected: HashSet<PeerId> = swarm.connected_peers().copied().collect();
+    st.last_seen.retain(|p, at| connected.contains(p) || now.saturating_duration_since(*at) < ttl);
+    let kad = &mut swarm.behaviour_mut().kad;
+    st.recorded.retain(|peer, keys| {
+        keys.retain(|k| kad.store_mut().providers(k).iter().any(|r| r.provider == *peer && !r.is_expired(now)));
+        !keys.is_empty()
+    });
+}
+
+/// A peer in the table that didn't answer a ping: out of the table and its admission, its connection, if any, closed.
+/// It is judged again when it is next met.
+fn evict(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
+    st.probing.remove(&peer);
+    st.admitted.remove(&peer);
+    swarm.behaviour_mut().kad.remove_peer(&peer);
+    if swarm.is_connected(&peer) {
+        let _ = swarm.disconnect_peer_id(peer);
     }
 }
 
@@ -1151,7 +1589,7 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSen
             into_table(swarm, st, &peer);
             // What it announced while unjudged, or while not listed yet, is kept now that it counts.
             for rec in st.held.remove(&peer).unwrap_or_default() {
-                let _ = swarm.behaviour_mut().kad.store_mut().add_provider(rec);
+                keep_record(swarm, st, rec);
             }
             st.tell(&peer, Standing::Counts(claim.identity));
             relay_through(swarm, st);
@@ -1195,11 +1633,13 @@ fn later(itx: &mpsc::UnboundedSender<Inner>, wait: Duration, what: Inner) {
 }
 
 /// Announces again every record this node provides, a site's or a body's, to the peers closest to its key now.
-fn reannounce(swarm: &mut Swarm<Behaviour>) {
+fn reannounce(swarm: &mut Swarm<Behaviour>, st: &mut State) {
     let kad = &mut swarm.behaviour_mut().kad;
     let keys: Vec<RecordKey> = kad.store_mut().provided().map(|r| r.key.clone()).collect();
     for key in keys {
-        let _ = kad.start_providing(key);
+        if kad.start_providing(key).is_ok() {
+            st.load.announced += 1;
+        }
     }
 }
 
@@ -1229,7 +1669,14 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 swarm.add_external_address(address);
             }
         }
-        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+        SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => {
+            st.last_seen.insert(peer_id, Instant::now());
+            // A peer that said it was leaving and connects anew, its old connections gone, is back: it is judged
+            // afresh like any peer met.
+            if num_established.get() == 1 {
+                st.left.remove(&peer_id);
+            }
+            st.reached(&peer_id, Reached::Yes);
             if st.standing(&peer_id).is_none() {
                 ask_who(swarm, st, peer_id);
             }
@@ -1237,6 +1684,9 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
         // A peer gone before it was judged takes the records held for it. A relay is one only while connected.
         // Nor is it being asked any more: it is asked again when it is next met.
         SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+            if !st.left.contains_key(&peer_id) {
+                st.last_seen.insert(peer_id, Instant::now());
+            }
             st.hop.remove(&peer_id);
             st.asking.remove(&peer_id);
             if st.standing(&peer_id).is_none() || st.unlisted.contains_key(&peer_id) {
@@ -1246,10 +1696,46 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 st.tell(&peer_id, Standing::Unreachable);
             }
         }
-        SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } => {
-            if !swarm.is_connected(&peer) && !st.asking.contains(&peer) {
-                st.tell(&peer, Standing::Unreachable);
+        SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error, .. } => {
+            if !swarm.is_connected(&peer) {
+                if !st.asking.contains(&peer) {
+                    st.tell(&peer, Standing::Unreachable);
+                }
+                st.reached(&peer, if matches!(error, libp2p::swarm::DialError::NoAddresses) { Reached::NoAddress } else { Reached::No });
+                // A silent peer pinged for it that can't be dialled hasn't answered.
+                if st.probing.contains_key(&peer) {
+                    evict(swarm, st, peer);
+                }
             }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Ping(ping::Event { peer, result, .. })) => match result {
+            Ok(_) => {
+                st.last_seen.insert(peer, Instant::now());
+                st.probing.remove(&peer);
+            }
+            // A release without ping: its connection opening is the only word on it.
+            Err(ping::Failure::Unsupported) => {
+                st.probing.remove(&peer);
+            }
+            // No answer on a connection that is open: a peer the table holds, or one admitted, has gone.
+            Err(_) => {
+                if st.admitted.contains_key(&peer) || st.probing.contains_key(&peer) {
+                    evict(swarm, st, peer);
+                }
+            }
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::Leaving(request_response::Event::Message { peer, message, .. })) => match message {
+            request_response::Message::Request { request, channel, .. } => {
+                let me = *swarm.local_peer_id();
+                if goodbye_from(&request, &peer, &me, unix_now()) {
+                    said_goodbye(swarm, st, peer);
+                }
+                let _ = swarm.behaviour_mut().leaving.send_response(channel, Left {});
+            }
+            request_response::Message::Response { request_id, .. } => goodbye_answered(st, request_id, true),
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::Leaving(request_response::Event::OutboundFailure { request_id, .. })) => {
+            goodbye_answered(st, request_id, false);
         }
         SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
             // A peer older than the network takes is refused: a change older nodes can't mix with reaches the
@@ -1413,19 +1899,18 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 let _ = reply.send(Err(error));
             }
         }
-        SwarmEvent::Behaviour(BehaviourEvent::Kad(e)) => kad_event(swarm, st, e),
+        SwarmEvent::Behaviour(BehaviourEvent::Kad(e)) => kad_event(swarm, st, itx, e),
         _ => {}
     }
 }
 
-fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, e: kad::Event) {
+fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSender<Inner>, e: kad::Event) {
     match e {
         kad::Event::InboundRequest { request: kad::InboundRequest::AddProvider { record: Some(rec) } } => {
+            st.load.add_provider += 1;
             let peer = rec.provider;
             match st.standing(&peer) {
-                Some(Standing::Counts(_)) => {
-                    let _ = swarm.behaviour_mut().kad.store_mut().add_provider(rec);
-                }
+                Some(Standing::Counts(_)) => keep_record(swarm, st, rec),
                 // Not listed yet: held, kept if the registry lists it when it is asked again.
                 Some(Standing::Refused) if st.unlisted.contains_key(&peer) => hold(&mut st.held, peer, rec),
                 Some(_) => {}
@@ -1437,6 +1922,9 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, e: kad::Event) {
                 }
             }
         }
+        kad::Event::InboundRequest { request: kad::InboundRequest::FindNode { .. } } => st.load.find_node += 1,
+        kad::Event::InboundRequest { request: kad::InboundRequest::GetProvider { .. } } => st.load.get_providers += 1,
+        kad::Event::OutboundQueryProgressed { result: QueryResult::RepublishProvider(_), .. } => st.load.announced += 1,
         kad::Event::OutboundQueryProgressed { id, result, step, .. } => match result {
             QueryResult::StartProviding(r) => {
                 if let Some(reply) = st.providing.remove(&id) {
@@ -1448,6 +1936,12 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, e: kad::Event) {
                     Ok(GetProvidersOk::FoundProviders { providers, .. }) => match st.finding.get_mut(&id) {
                         // Enough providers ends the lookup: the answering peers can name more, never make it take them.
                         Some((found, _)) => {
+                            // The table's answer waits on each peer it asks for up to kad's own peer timeout, ten
+                            // seconds, and a peer that has gone never answers. Once some providers are known the rest
+                            // are waited for a connect timeout, no longer: a live peer answers in far less.
+                            if found.is_empty() && !providers.is_empty() {
+                                later(itx, st.connect_timeout, Inner::Enough(id));
+                            }
                             found.extend(providers.into_iter().take(MAX_PROVIDERS.saturating_sub(found.len())));
                             step.last || found.len() >= MAX_PROVIDERS
                         }
@@ -1550,6 +2044,28 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(&format!("unbrowse-peer-table-{}.", std::process::id()))).collect();
         assert!(left.iter().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")), "nothing half-written is left beside it");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A goodbye counts only from the node it names, signed by that node's key, addressed to the reader, and lately:
+    /// one signed by another key, passed on by another peer, addressed elsewhere or from another time changes nothing.
+    #[test]
+    fn only_a_node_can_say_its_own_goodbye() {
+        let (leaver, other) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+        let (from, by, me, elsewhere) = (leaver.public().to_peer_id(), other.public().to_peer_id(), PeerId::random(), PeerId::random());
+        let now = 1_000_000;
+        let good = leaving_notice(&leaver, &me, now).unwrap();
+        assert!(goodbye_from(&good, &from, &me, now));
+        assert!(goodbye_from(&good, &from, &me, now + LEAVING_SKEW), "a clock a little off still reads it");
+        assert!(!goodbye_from(&good, &by, &me, now), "passed on by another peer");
+        assert!(!goodbye_from(&good, &from, &elsewhere, now), "read by a peer it wasn't addressed to");
+        assert!(!goodbye_from(&good, &from, &me, now + LEAVING_SKEW + 1), "from another time");
+        // The leaver's key, signed by another: what a peer forging another's goodbye can make.
+        let forged = Leaving { sig: other.sign(&leaving_bytes(&from, &me, now)).unwrap(), ..good.clone() };
+        assert!(!goodbye_from(&forged, &from, &me, now));
+        // A notice altered after signing: its time moved, or its addressee.
+        assert!(!goodbye_from(&Leaving { at: now + 1, ..good.clone() }, &from, &me, now));
+        assert!(!goodbye_from(&Leaving { to: elsewhere.to_string(), ..good.clone() }, &from, &elsewhere, now));
+        assert!(!goodbye_from(&Leaving { key: vec![1, 2, 3], ..good }, &from, &me, now), "a key that isn't one");
     }
 
     /// A peer is refused when it is older than the network takes, or doesn't say which release it is; with no
