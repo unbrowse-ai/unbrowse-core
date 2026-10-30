@@ -401,10 +401,14 @@ pub struct Settings {
     /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
     #[serde(default)]
     pub private_network: bool,
-    /// The version of TERMS.md and PRIVACY.md the owner accepted (`crate::TERMS_VERSION`). Until it is the current
-    /// one, the node neither advertises itself nor joins the peer network.
+    /// The version of TERMS.md and PRIVACY.md the owner was shown and acknowledged (`crate::TERMS_VERSION`), so the
+    /// window shows a new version once. It no longer decides whether the node joins the network: `peer_network` does.
     #[serde(default)]
     pub terms_accepted: Option<String>,
+    /// Whether the node advertises itself and joins the peer network. On unless the owner turns it off (in the window,
+    /// or `unbrowse-node network off`); a settings file from before this setting reads as on.
+    #[serde(default = "on")]
+    pub peer_network: bool,
     /// Whether the node fetches newer releases and restarts into them (`update.rs`).
     #[serde(default = "on")]
     pub auto_update: bool,
@@ -435,6 +439,7 @@ impl Default for Settings {
             auto_buy_level: 10_000.0,
             private_network: false,
             terms_accepted: None,
+            peer_network: true,
             auto_update: true,
             passkeys: true,
             passkeys_never: Vec::new(),
@@ -653,6 +658,17 @@ mod settings_tests {
         assert!(s.paused && s.hold_routes && !s.map_while_browsing);
         assert_eq!(s.api_port, 7790);
         assert!(!s.private_network);
+    }
+
+    /// Joining the peer network is opt-out: a node is on it unless its owner turned it off, an older settings file
+    /// (from before the setting, or with the terms never acknowledged) included.
+    #[test]
+    fn a_node_joins_the_network_unless_its_owner_opts_out() {
+        assert!(Settings::default().peer_network);
+        let old: Settings = serde_json::from_str(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"auto_buy":true,"auto_buy_level":10000.0,"terms_accepted":null}"#).unwrap();
+        assert!(old.peer_network, "a file from before the setting reads as on");
+        let off: Settings = serde_json::from_str(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"auto_buy":true,"auto_buy_level":10000.0,"peer_network":false}"#).unwrap();
+        assert!(!off.peer_network, "an owner who opted out stays out");
     }
 }
 
