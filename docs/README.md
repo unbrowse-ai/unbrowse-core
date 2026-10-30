@@ -32,6 +32,7 @@ code is what runs, and these docs describe the code.
 | | [Identity and the vault](concepts/identity-and-vault.md) | The wallet, the root key, agent keys, and sign-ins held by reference |
 | | [Decentralised from launch](concepts/decentralised.md) | Admission by identity, changing a network nobody runs, and the chain |
 | | [The papers](concepts/papers.md) | The papers, and where the code differs from each concept |
+| | [Spec status](SPEC-STATUS.md) | All 300 numbered rules of the protocol, and Annex A's parameters, against the code |
 | **Start** | [Install and run](start/install.md) | Installing on each platform, what the node needs, running and pausing it |
 | | [Your first call](start/your-first-call.md) | An agent key, then `unbrowse do`, from a shell, an agent or code |
 | | [The app](start/the-app.md) | The window's screens, and what asks the owner |

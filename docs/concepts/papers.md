@@ -31,5 +31,5 @@ The code is what runs. Where they differ, the concept pages say so, each in its 
 | [Identity and the vault](identity-and-vault.md) | the node's key is the wallet; no owner confirmation for fees; no proof of personhood |
 | [Decentralised from launch](decentralised.md) | an admin binds domains and the platform can replace the pool; the start runs through a sponsor; nothing deployed on Arc yet |
 
-Requirement by requirement, the spec's status against the code is in `docs/SPEC-STATUS.md`, being written alongside
-these pages.
+Requirement by requirement, the spec's status against the code is in [SPEC-STATUS.md](../SPEC-STATUS.md): all 300
+numbered rules and Annex A's parameters, each marked built, partly, differs, not built or n/a, with the code it rests on.
