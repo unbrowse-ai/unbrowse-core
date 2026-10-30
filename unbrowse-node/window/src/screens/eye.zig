@@ -137,7 +137,7 @@ fn calls(a: *App, c: *ui.Context) void {
         defer r.end();
         const words = ui.div(c).column().grow().minW(0).gap(1);
         ui.text(c, c.print("{s} on {s}", .{ call.what.get(), call.site.get() }), .{ .size = 12.5, .weight = .medium });
-        ui.text(c, c.print("{s}{s}", .{ call.agent.get(), if (call.paid) |pd| c.print(", paid {s} UNB", .{fmt.unbd(fa, pd, 3)}) else "" }), .{ .size = 11.5, .color = x.text3 });
+        ui.text(c, c.print("{s}{s}", .{ call.agent.get(), if (call.paid) |pd| c.print(", paid {s} USDC", .{fmt.usdcd(fa, pd, 3)}) else "" }), .{ .size = 11.5, .color = x.text3 });
         words.end();
         if (!call.done) {
             look.status(c, .running, "Calling");

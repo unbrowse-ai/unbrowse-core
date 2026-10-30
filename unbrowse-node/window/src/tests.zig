@@ -637,3 +637,25 @@ test "a node that can't pay its gas offers the sign-up for the funds to start; s
     try t.clickText("Got it");
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"share_notice_seen\":true") != null);
 }
+
+test "the price dialog quotes the split the node states, fees in USDC" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    // A split unlike the contract's, so the text can only have come from the node's answer.
+    a.store.put(.wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"fee\":0.5,\"split\":{\"contributor\":60,\"site\":20,\"platform\":10,\"serving\":5,\"burn\":5}}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
+    defer t.deinit();
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.containsText("0.500 USDC a fetch"));
+    a.open(.pricing);
+    a.fields[0].set("0.5");
+    t.settle(1);
+    try std.testing.expect(t.containsText("60% comes to you, 20% to the site, 5% to the nodes that serve it, 10% to the platform and 5% is burned"));
+    try std.testing.expect(t.containsText("You earn 0.3000 USDC"));
+    try std.testing.expect(!t.containsText("UNB a fetch"));
+}
