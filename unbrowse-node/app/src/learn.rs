@@ -1090,7 +1090,9 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
         Ok(Outcome::Route { route, by, at, carries_page, notes, secrets }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
             // A value the walk shows the site only checks leaves the record, now that it is known to be one.
             for value in &secrets {
-                crate::browse::forget(&site, value);
+                if let Err(why) = crate::browse::forget(&site, value) {
+                    eprintln!("   [learn] {site}: a value the site only checks may still be in its walk record: {why}");
+                }
             }
             let kept = match known(&route) {
                 Some(old) => {
