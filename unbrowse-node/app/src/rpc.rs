@@ -5,10 +5,10 @@
 //! (`mined!`), and the node's writes go out one at a time, each with the nonce the chain gives it then, so two writes
 //! made at once never take the same nonce.
 //!
-//! A write the node's key can't pay for on a live network goes to the sponsor instead, when it is one the sponsor pays
-//! for (`sponsor::relay`): the key signs it, and the sponsor submits it to the key's own address and pays its gas. That
-//! is decided here, as each write is sent, so every write the sponsor pays for is sponsored with nothing asked of the
-//! code that makes it.
+//! On a live network, a new node's first three writes (its identity, its metadata, its first deposit) go to the sponsor
+//! (`sponsor::relay`): the key signs each as one batch, and the sponsor submits it to the key's own address and pays its
+//! gas. Every other write is the node's own. That is decided here, as each write is sent (`mined!`, `batch`), so every
+//! write the sponsor pays for is sponsored with nothing asked of the code that makes it.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -18,6 +18,7 @@ use alloy::network::{Ethereum, EthereumWallet, NetworkWallet};
 use alloy::primitives::Address;
 use alloy::providers::fillers::BlobGasFiller;
 use alloy::providers::{Provider, WalletProvider};
+use alloy::rpc::types::TransactionReceipt;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::transports::http::reqwest;
 
@@ -117,9 +118,10 @@ impl Signing {
 /// Sends a contract write and waits, a bounded time, for it to be mined: its receipt, or the error, prefixed with what
 /// the write was, returned from the enclosing function. No other write the node makes is in flight meanwhile.
 ///
-/// A write the signer can't pay for on a live network, by its own estimate (`chain::short_of`), isn't sent by the
-/// signer: it goes to the sponsor, which pays for it if it is one of the writes it pays for, and its receipt is waited
-/// on the same way (`sponsor::relay`). One it doesn't pay for is refused, saying the node needs its own gas for it.
+/// On a live network a write that is one of a new node's three sponsored writes goes to the sponsor, which pays for it
+/// (`sponsor::offers`, `sponsor::relay`), whether or not the node could pay. Any other write the signer sends itself,
+/// when it can pay for it by its own estimate (`chain::short_of`); one it can't is refused, saying the node needs its
+/// own gas for it and why the sponsor won't pay.
 macro_rules! mined {
     ($call:expr, $what:expr) => {{
         let _writing = $crate::rpc::write_turn().await;
@@ -129,18 +131,72 @@ macro_rules! mined {
                 #[allow(unused_imports)]
                 use alloy::providers::WalletProvider as _;
                 let payer = call.provider.default_signer_address();
-                match $crate::chain::short_of(call, payer).await.map_err(|e| format!("{}: {}", $what, e))? {
-                    None => {
-                        let pending = call.send().await.map_err(|e| $crate::rpc::not_sent(&$what.to_string(), e.to_string()))?;
-                        pending.with_timeout(Some($crate::rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?
-                    }
-                    Some(short) => $crate::sponsor::relay(call, call.provider.wallet().key(), short).await.map_err(|e| format!("{}: {}", $what, e))?,
-                }
+                let key = call.provider.wallet().key().clone();
+                $crate::rpc::send_write(call, payer, &key, &$what.to_string()).await?
             }
         }
     }};
 }
 pub(crate) use mined;
+
+/// What `mined!` does once it is the node's turn to write: the sponsor's, when it pays for this write, else the
+/// signer's own.
+pub async fn send_write<P, D>(call: &alloy::contract::CallBuilder<P, D>, payer: Address, key: &PrivateKeySigner, what: &str) -> Result<TransactionReceipt, String>
+where
+    P: Provider + Clone,
+    D: alloy::contract::CallDecoder + Clone,
+{
+    let declined = match crate::sponsor::offers(call, payer).await {
+        Ok(kind) => {
+            let (to, value, data) = crate::sponsor::target(call)?;
+            match crate::sponsor::relay(&call.provider, key, vec![(to, value, data)], kind).await {
+                Ok(r) => return Ok(r),
+                // Sent and not the write it was signed as: sending it again could make it twice.
+                Err(crate::sponsor::Relayed::Failed(e)) => return Err(format!("{what}: {e}")),
+                Err(crate::sponsor::Relayed::Refused(e)) => e,
+            }
+        }
+        Err(e) => e,
+    };
+    match crate::chain::short_of(call, payer).await.map_err(|e| format!("{what}: {e}"))? {
+        None => {
+            let pending = call.send().await.map_err(|e| not_sent(what, e.to_string()))?;
+            pending.with_timeout(Some(RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| format!("{what}: {e}"))
+        }
+        Some(short) => Err(format!("{what}: {short}; {declined}")),
+    }
+}
+
+/// Sends `calls` (each a contract and its calldata, with no value) as one write when they are one of the three the
+/// sponsor pays for, one relayed batch (a registration with its metadata, the metadata, a deposit with its approval);
+/// else one at a time, each a write of the node's own through `mined!`. Their receipts, or the error, prefixed with
+/// `what`.
+pub async fn batch<P>(p: &P, calls: Vec<(Address, alloy::primitives::Bytes)>, what: &str) -> Result<Vec<TransactionReceipt>, String>
+where
+    P: Provider + WalletProvider<Wallet = NodeWallet> + Clone,
+{
+    if calls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let me = p.default_signer_address();
+    let all: Vec<_> = calls.iter().map(|(to, data)| (*to, alloy::primitives::U256::ZERO, data.clone())).collect();
+    {
+        let _writing = write_turn().await;
+        if let Ok(kind) = crate::sponsor::offer(me, &all).await {
+            match crate::sponsor::relay(p, p.wallet().key(), all, kind).await {
+                Ok(r) => return Ok(vec![r]),
+                Err(crate::sponsor::Relayed::Failed(e)) => return Err(format!("{what}: {e}")),
+                Err(crate::sponsor::Relayed::Refused(_)) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (to, data) in calls {
+        let call = alloy::contract::CallBuilder::new_raw(p, data).to(to);
+        out.push(mined!(call, what));
+    }
+    Ok(out)
+}
 
 /// Waits for the node's turn to write (`WRITING`), as `mined!` does before every write.
 pub async fn write_turn() -> tokio::sync::MutexGuard<'static, ()> {

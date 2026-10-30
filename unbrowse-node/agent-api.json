@@ -660,6 +660,9 @@
         "site": {
           "type": "string"
         },
+        "address": {
+          "type": "string"
+        },
         "sponsor": {
           "anyOf": [
             {
@@ -676,6 +679,7 @@
         "short",
         "funds",
         "site",
+        "address",
         "sponsor"
       ],
       "additionalProperties": false
@@ -1885,6 +1889,9 @@
         },
         "claim_gas_share": {
           "type": "number"
+        },
+        "serve_credit_fetches": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -1908,7 +1915,8 @@
         "max_fetch_usdc",
         "deposit_floor_usdc",
         "gas_reserve_usdc",
-        "claim_gas_share"
+        "claim_gas_share",
+        "serve_credit_fetches"
       ],
       "additionalProperties": false
     },
@@ -2274,37 +2282,81 @@
         "delegated": {
           "type": "boolean"
         },
-        "credit_usdc": {
+        "signed_up": {
           "type": [
-            "number",
-            "null"
-          ]
-        },
-        "budget_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "budget_left_usdc": {
-          "type": [
-            "number",
+            "boolean",
             "null"
           ]
         },
         "writes": {
           "type": "integer"
         },
-        "pays_for": {
-          "type": [
-            "array",
-            "null"
-          ],
+        "writes_used": {
+          "type": "integer"
+        },
+        "writes_left": {
+          "type": "integer"
+        },
+        "left": {
+          "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "identity",
+              "metadata",
+              "deposit"
+            ]
           }
         },
+        "credit_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "credit_offer_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "credit_owed_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "deposit_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "deposited_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fund_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "eligible": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "refused": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credit_refused": {
           "type": [
             "string",
             "null"
@@ -2321,12 +2373,20 @@
         "site",
         "enabled",
         "delegated",
-        "credit_usdc",
-        "budget_usdc",
-        "budget_left_usdc",
+        "signed_up",
         "writes",
-        "pays_for",
+        "writes_used",
+        "writes_left",
+        "left",
+        "credit_usdc",
+        "credit_offer_usdc",
+        "credit_owed_usdc",
+        "deposit_usdc",
+        "deposited_usdc",
+        "fund_usdc",
+        "eligible",
         "refused",
+        "credit_refused",
         "error"
       ],
       "additionalProperties": false
@@ -2707,7 +2767,7 @@
             "additionalProperties": {
               "type": "string"
             },
-            "description": "Values by the route's input names; they win over the url's."
+            "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent."
           }
         },
         "required": [
@@ -3930,6 +3990,9 @@
               },
               "claim_gas_share": {
                 "type": "number"
+              },
+              "serve_credit_fetches": {
+                "type": "boolean"
               }
             },
             "required": [

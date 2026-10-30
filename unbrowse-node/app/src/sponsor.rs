@@ -1,18 +1,23 @@
-//! Sponsored actions: on a live network, the gas of the node's own Unbrowse writes is paid by the site's sponsor, and
-//! its first route fees by a fee credit, so a new owner starts with no USDC of their own and is never handed any to
-//! spend as they like.
+//! Sponsored actions, as the protocol spec has them (R9.17 to R9.23): on a live network, a new identity's first three
+//! writes are gas-sponsored (registering its node, setting its on-chain metadata, its first deposit), and once it has
+//! posted the $5.00 eligibility deposit, its own money and kept as its call deposit, it gets $0.10 of trial credit that
+//! only route fees can spend. After the three, the node pays its own gas. A new owner is never handed USDC.
 //!
 //! The node's key keeps its address. Once the owner signs up (the `/link` page, `sponsor=<chain id>`), the node signs an
 //! EIP-7702 authorization pointing its key at `UnbrowseAccount`, the network's delegate, and the sponsor submits it and
-//! pays for it (`delegate`). From then on, a write the node's key can't pay for is signed as an `Execute` of
-//! `UnbrowseAccount` (the calls, its nonce, a deadline) and handed to the sponsor, which submits it to the key's own
-//! address, where the calls run with the key as their sender (`relay`). The sponsor pays only for the calls its terms
-//! list (`Terms::allowlist`) and within a budget for each owner; anything else still needs the node's own gas, and the
-//! node says so without asking. This happens in the write layer (`rpc::mined!`), so no code that makes a write knows
+//! pays for it (`delegate`). Each of the three writes is then signed as one `Execute` of `UnbrowseAccount` (its calls,
+//! its nonce, a deadline) and handed to the sponsor, which submits it to the key's own address, where the calls run with
+//! the key as their sender (`relay`). A registration may carry its metadata, and a deposit its approval, in the one
+//! batch (`rpc::batch`). The sponsor pays only for the calls its terms list (`Terms::allowlist`), each kind of write
+//! once; the node uses its sponsored writes for those three whether or not it could pay itself, and pays every other
+//! write itself. This happens in the write layer (`rpc::mined!`, `rpc::batch`), so no code that makes a write knows
 //! whether it was sponsored.
 //!
+//! The trial credit is asked for by the node's background pass once its deposit is posted (`credit_tick`); the sponsor
+//! checks the deposit and the identity on the chain, never on the node's word.
+//!
 //! What the node trusts is its own: it signs an authorization only for the delegate the network's file names
-//! (`Deployment::delegate`), and terms that name another delegate, Settlement or registry than the network's are
+//! (`Deployment::delegate`), and terms that name another delegate, Settlement, registry or USDC than the network's are
 //! refused. A relayed write counts as made only once its receipt shows the batch it signed ran at its own address.
 //! The sponsor is the site's (`link::sites`): `{site}/sponsor`.
 
@@ -35,7 +40,7 @@ use crate::rpc::ProviderBuilder;
 use crate::{arc, chain, store};
 
 /// What the node's key signs for a batch the sponsor submits: `UnbrowseAccount`'s EIP-712 `Execute`.
-mod typed {
+pub(crate) mod typed {
     alloy::sol! {
         struct Call { address to; uint256 value; bytes data; }
         struct Execute { Call[] calls; uint256 nonce; uint256 deadline; }
@@ -46,14 +51,58 @@ mod typed {
 /// one it never sent can't be sent much later.
 const DEADLINE: u64 = 10 * 60;
 /// How long the sponsor's terms are kept before they are read again, and how long a sponsor that couldn't be read or
-/// whose terms were refused is left before it is asked again: every write a node short of gas makes asks for them,
-/// and a site that is down shouldn't hold each one up.
+/// whose terms were refused is left before it is asked again: every write of the three kinds asks for them, and a site
+/// that is down shouldn't hold each one up.
 const TERMS_FOR: Duration = Duration::from_secs(5 * 60);
 const NO_TERMS_FOR: Duration = Duration::from_secs(60);
 /// How long one request to the sponsor may take.
 const REQUEST: Duration = Duration::from_secs(30);
+/// How long a refused ask for the trial credit (no deposit yet, the day's credit given out) waits before the next.
+const CREDIT_AGAIN: Duration = Duration::from_secs(10 * 60);
 
-/// A call the sponsor pays for: a contract and one of its functions, by selector.
+/// The three writes a new identity's gas is paid for (R9.20), each one relayed batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Write {
+    /// Registering its node: its ERC-8004 identity.
+    Identity,
+    /// Setting its on-chain metadata: where its node is, and the block that registered it.
+    Metadata,
+    /// Its first deposit, with the approval it draws on.
+    Deposit,
+}
+
+impl Write {
+    pub const ALL: [Write; 3] = [Write::Identity, Write::Metadata, Write::Deposit];
+
+    pub fn what(self) -> &'static str {
+        match self {
+            Write::Identity => "registering its node",
+            Write::Metadata => "setting its on-chain metadata",
+            Write::Deposit => "its first deposit",
+        }
+    }
+
+    fn named(s: &str) -> Option<Write> {
+        Write::ALL.into_iter().find(|w| serde_json::to_value(w).ok().and_then(|v| v.as_str().map(|n| n == s)).unwrap_or(false))
+    }
+}
+
+/// Which of the three writes a batch of calls is, by the functions in it (as the sponsor reads it, `kindOf` in the
+/// site's worker): a registration, with or without metadata beside it; metadata alone; or a deposit, with or without
+/// its approval. `None` for anything else.
+pub fn kind_of(names: &[&str]) -> Option<Write> {
+    let only = |allowed: &[&str]| names.iter().all(|n| allowed.contains(n));
+    if names.contains(&"register") {
+        return only(&["register", "setMetadata", "setAgentURI"]).then_some(Write::Identity);
+    }
+    if names.contains(&"deposit") {
+        return only(&["deposit", "approve"]).then_some(Write::Deposit);
+    }
+    (!names.is_empty() && only(&["setMetadata", "setAgentURI"])).then_some(Write::Metadata)
+}
+
+/// A call the sponsor pays for as part of one of the three writes: a contract and one of its functions, by selector.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Allowed {
     pub to: Address,
@@ -62,8 +111,15 @@ pub struct Allowed {
     pub name: String,
 }
 
-/// The sponsor's terms (`GET {site}/sponsor/v1/terms`): the chain and contracts it pays on, the credit and gas budget
-/// each sign-up gets, and the calls it pays for.
+impl Allowed {
+    /// The function's name, without its argument types.
+    fn function(&self) -> &str {
+        self.name.split('(').next().unwrap_or_default()
+    }
+}
+
+/// The sponsor's terms (`GET {site}/sponsor/v1/terms`): the chain and contracts it pays on, how many writes a signup's
+/// gas is paid for, the trial credit and the deposit that earns it, and the calls those writes may carry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Terms {
     #[serde(deserialize_with = "number")]
@@ -71,10 +127,21 @@ pub struct Terms {
     pub delegate: Address,
     pub settlement: Address,
     pub registry: Address,
+    /// The USDC the deposit is in, whose approval rides with it.
+    #[serde(default)]
+    pub usdc: Option<Address>,
+    #[serde(default = "three")]
+    pub writes: u64,
+    #[serde(deserialize_with = "amount")]
     pub credit_usdc: f64,
-    pub budget_usdc: f64,
+    #[serde(default, deserialize_with = "amount")]
+    pub deposit_usdc: f64,
     pub allowlist: Vec<Allowed>,
     pub enabled: bool,
+}
+
+fn three() -> u64 {
+    Write::ALL.len() as u64
 }
 
 /// A whole number written as a JSON number or as a decimal or 0x string.
@@ -90,6 +157,16 @@ fn number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     }
 }
 
+/// A sum of USDC written as a JSON number or as a decimal string, as the site's worker writes it.
+fn amount<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Number(n) => n.as_f64().ok_or_else(|| serde::de::Error::custom("not a number")),
+        Value::String(s) => s.trim().parse().map_err(serde::de::Error::custom),
+        Value::Null => Ok(0.0),
+        _ => Err(serde::de::Error::custom("not a sum")),
+    }
+}
+
 impl Terms {
     /// The call the sponsor pays for that this one is, if any: to a contract it lists, with one of its selectors.
     pub fn allows(&self, to: Address, data: &[u8]) -> Option<&Allowed> {
@@ -98,8 +175,8 @@ impl Terms {
     }
 
     /// Terms the node can act on, on `net` with the deployment `d`: the sponsor is on, and names the network's own
-    /// chain, delegate, Settlement and registry. The node signs an authorization only for the network's delegate, so
-    /// terms naming any other are refused, never followed.
+    /// chain, delegate, Settlement, registry and USDC. The node signs an authorization only for the network's delegate,
+    /// so terms naming any other are refused, never followed.
     fn check(self, net: &arc::Network, d: &chain::Deployment) -> Result<Terms, String> {
         if !self.enabled {
             return Err("the sponsor is off".into());
@@ -110,7 +187,8 @@ impl Terms {
         if d.delegate.is_zero() {
             return Err(format!("the {} network file names no delegate for sponsored writes; update the node", net.name));
         }
-        for (what, theirs, ours) in [("delegate", self.delegate, d.delegate), ("Settlement", self.settlement, d.settlement), ("registry", self.registry, net.identity)] {
+        let usdc = self.usdc.unwrap_or(d.usdc);
+        for (what, theirs, ours) in [("delegate", self.delegate, d.delegate), ("Settlement", self.settlement, d.settlement), ("registry", self.registry, net.identity), ("USDC", usdc, d.usdc)] {
             if theirs != ours {
                 return Err(format!("the sponsor names {theirs:#x} as {what}, but the {} network's is {ours:#x}", net.name));
             }
@@ -119,8 +197,8 @@ impl Terms {
     }
 }
 
-/// What the node keeps about its sponsor on a live network: the site it signed up through, and the gas the sponsor
-/// has paid for it, read from the receipts of what it sent.
+/// What the node keeps about its sponsor on a live network: the site it signed up through, the writes the sponsor has
+/// paid for it and their gas, read from the receipts of what it sent, and its trial credit's grant.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct State {
     #[serde(default)]
@@ -133,9 +211,18 @@ struct State {
     spent: U256,
     #[serde(default)]
     writes: u64,
+    /// The writes the sponsor relayed for this node, by kind: each is paid once.
+    #[serde(default)]
+    used: Vec<Write>,
     /// Why the sponsor last refused a write, as it said it.
     #[serde(default)]
     refused: Option<String>,
+    /// The trial credit's grant, once the sponsor sent it.
+    #[serde(default)]
+    credit_tx: Option<String>,
+    /// Why the sponsor last refused the trial credit, as it said it.
+    #[serde(default)]
+    credit_refused: Option<String>,
 }
 
 fn state_path(net: &arc::Network) -> std::path::PathBuf {
@@ -209,83 +296,112 @@ pub async fn delegated(p: &impl Provider, who: Address, delegate: Address) -> Re
     Ok(code.as_ref() == delegation_code(delegate).as_slice())
 }
 
-/// The sponsor's own word on what is left of this node's budget, in USDC, and when it said it: from
-/// `GET /terms?node=` or a 402's `left_usdc`.
-static LEFT: Mutex<Option<(Address, Instant, f64)>> = Mutex::new(None);
-/// How long the sponsor's word on the budget is kept before it is asked again.
-const LEFT_FOR: Duration = Duration::from_secs(30);
-
-fn heard_left(me: Address, usdc: f64) {
-    *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some((me, Instant::now(), usdc));
+/// The sponsor's word on this node (`GET /terms?node=`): whether it signed up, the writes it has left, and the trial
+/// credit it still owes it.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Standing {
+    #[serde(default)]
+    signed_up: bool,
+    #[serde(default)]
+    left: Vec<String>,
+    #[serde(default, deserialize_with = "amount")]
+    owed_usdc: f64,
 }
 
-/// The sponsor's budget left for `me`, in wei of the chain's native coin: what the sponsor says (`left_usdc` on
-/// `GET /terms?node=`, kept a few seconds), or, when it doesn't say, what its terms give a sign-up less the gas the
-/// node's own receipts show it paid.
-async fn left(net: &arc::Network, t: &Terms, me: Address) -> U256 {
-    let kept = LEFT.lock().unwrap_or_else(|e| e.into_inner()).filter(|(who, at, _)| *who == me && at.elapsed() < LEFT_FOR).map(|(_, _, l)| l);
-    let said = match kept {
-        Some(l) => Some(l),
-        None => {
-            let url = format!("{}/terms?node={me:#x}", base(net));
-            let got = reqwest::Client::new().get(&url).timeout(Duration::from_secs(5)).send().await.ok();
-            let answer: Option<Value> = match got.filter(|r| r.status().is_success()) {
-                Some(r) => r.json().await.ok(),
-                None => None,
-            };
-            let l = answer.and_then(|a| a["left_usdc"].as_f64());
-            if let Some(l) = l {
-                heard_left(me, l);
-            }
-            l
-        }
-    };
-    match said {
-        Some(l) => chain::gas_units(l),
-        None => chain::gas_units(t.budget_usdc).saturating_sub(load(net).spent),
+impl Standing {
+    fn left(&self) -> Vec<Write> {
+        self.left.iter().filter_map(|k| Write::named(k)).collect()
     }
 }
 
-/// The budget the sponsor has left for `me`, in wei, when it would pay for a call to `to` with `selector` now: the
-/// node is on a live network, delegated, the call is on the sponsor's list, and some budget is left. `None` otherwise,
-/// and whenever the sponsor or the chain doesn't answer.
-pub async fn budget_for(me: Address, to: Address, selector: FixedBytes<4>) -> Option<U256> {
-    let l = chain::live()?;
-    let t = terms().await.ok()?;
-    t.allows(to, selector.as_slice())?;
-    let p = ProviderBuilder::new().connect_http(l.rpc.clone());
-    if !delegated(&p, me, t.delegate).await.ok()? {
+/// The sponsor's word on `me`, and when it said it.
+static STANDING: Mutex<Option<(Address, Instant, Standing)>> = Mutex::new(None);
+/// How long the sponsor's word is kept before it is asked again.
+const STANDING_FOR: Duration = Duration::from_secs(30);
+
+fn forget_standing() {
+    *STANDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// What the sponsor says of `me`, kept a few seconds; `None` when it doesn't answer.
+async fn standing(net: &arc::Network, me: Address) -> Option<Standing> {
+    let kept = STANDING.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|(who, at, _)| *who == me && at.elapsed() < STANDING_FOR).map(|(_, _, s)| s);
+    if kept.is_some() {
+        return kept;
+    }
+    let url = format!("{}/terms?node={me:#x}", base(net));
+    let got = reqwest::Client::new().get(&url).timeout(Duration::from_secs(5)).send().await.ok()?;
+    if !got.status().is_success() {
         return None;
     }
-    Some(left(l.net, &t, me).await).filter(|b| !b.is_zero())
+    let s: Standing = got.json().await.ok()?;
+    *STANDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((me, Instant::now(), s.clone()));
+    Some(s)
 }
 
-/// Whether the sponsor would pay for the write `call`, which `me` can't pay for (`short`, as the owner is told it):
-/// the reason it wouldn't when it wouldn't. Asked before a write is sized (a claim's batch), so nothing is sent.
-pub async fn would_relay<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address, short: String) -> Result<(), String>
+fn used_up(kind: Write, left: &[Write]) -> String {
+    if left.is_empty() {
+        format!("this node's {} sponsored writes are used: it pays its own gas from here", Write::ALL.len())
+    } else {
+        format!("this node's sponsored write for {} is used, so this one is paid by the node itself", kind.what())
+    }
+}
+
+/// Whether the sponsor pays for the batch `calls` that `me` would send now, and as which of the three writes; the
+/// reason it doesn't when it doesn't. Asked of every write as it is sent (`rpc::mined!`, `rpc::batch`), so nothing is
+/// sent here: on the devnet, and for any call that isn't one of the three writes', it answers at once without asking
+/// the sponsor.
+pub async fn offer(me: Address, calls: &[(Address, U256, Bytes)]) -> Result<Write, String> {
+    let l = chain::live().ok_or("sponsored writes are for a live network")?;
+    // Asked of every write: one that can't be part of the three, or a node whose three are made, never waits on the
+    // sponsor's terms.
+    if load(l.net).used.len() >= Write::ALL.len() {
+        return Err(used_up(Write::Identity, &[]));
+    }
+    if let Some((to, _, data)) = calls.iter().find(|(_, _, data)| !may_be_one(data)) {
+        return Err(not_one(*to, data));
+    }
+    let t = terms().await.map_err(|e| format!("the sponsor can't pay it: {e}"))?;
+    let mut names = Vec::new();
+    for (to, value, data) in calls {
+        names.push(allowed(&t, *to, *value, data)?.function().to_string());
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let kind = kind_of(&names).ok_or_else(|| format!("the sponsor pays for one write at a time, and these calls ({}) aren't one", names.join(", ")))?;
+    let st = load(l.net);
+    let mut left: Vec<Write> = Write::ALL.into_iter().filter(|w| !st.used.contains(w)).collect();
+    if !left.contains(&kind) {
+        return Err(used_up(kind, &left));
+    }
+    match standing(l.net, me).await {
+        Some(s) if !s.signed_up => return Err(not_set_up()),
+        Some(s) => {
+            left.retain(|w| s.left().contains(w));
+            if !left.contains(&kind) {
+                return Err(used_up(kind, &left));
+            }
+        }
+        None => {}
+    }
+    let p = ProviderBuilder::new().connect_http(l.rpc.clone());
+    if !delegated(&p, me, t.delegate).await? {
+        return Err(not_set_up());
+    }
+    Ok(kind)
+}
+
+/// The same for one write `call`.
+pub async fn offers<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<Write, String>
 where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
-    let l = chain::live().ok_or_else(|| short.clone())?;
-    let t = terms().await.map_err(|e| format!("{short}; and the sponsor can't pay it: {e}"))?;
     let (to, value, data) = target(call)?;
-    allowed(&t, &short, to, value, &data)?;
-    if !delegated(&call.provider, me, t.delegate).await? {
-        return Err(not_set_up(&short));
-    }
-    let gas = call.clone().from(me).estimate_gas().await.map_err(|e| e.to_string())?;
-    let price = call.provider.get_gas_price().await.map_err(|e| e.to_string())?;
-    let cost = U256::from(gas) * U256::from(price);
-    let left = left(l.net, &t, me).await;
-    if cost > left {
-        return Err(format!("{short}; the sponsor's budget for this node has {} USDC left for gas and the write needs about {}", chain::gas_f(left), chain::gas_f(cost)));
-    }
-    Ok(())
+    offer(me, &[(to, value, data)]).await
 }
 
 /// Where a write goes, what it sends with it, and its calldata.
-fn target<P, D>(call: &alloy::contract::CallBuilder<P, D>) -> Result<(Address, U256, Bytes), String>
+pub(crate) fn target<P, D>(call: &alloy::contract::CallBuilder<P, D>) -> Result<(Address, U256, Bytes), String>
 where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
@@ -295,18 +411,36 @@ where
     Ok((to, req.value.unwrap_or_default(), call.calldata().clone()))
 }
 
-/// The entry of the sponsor's list this call is, or why it isn't one the sponsor pays for.
-fn allowed<'t>(t: &'t Terms, short: &str, to: Address, value: U256, data: &[u8]) -> Result<&'t Allowed, String> {
-    let selector = data.get(..4).map(|s| format!("0x{}", hex::encode(s))).unwrap_or_else(|| "no function".into());
-    let refused = || format!("{short}: the sponsor pays only for the node's own Unbrowse actions, and this write ({selector} on {to:#x}) isn't one of them, so it needs the node's own gas");
-    if !value.is_zero() {
-        return Err(refused());
-    }
-    t.allows(to, data).ok_or_else(refused)
+/// Whether a call could be part of one of the three writes at all, by its function alone: the identity's three and the
+/// deposit with its approval. The sponsor's own list says which contracts; this only spares every other write a wait.
+fn may_be_one(data: &[u8]) -> bool {
+    use alloy::sol_types::SolCall;
+    use crate::erc8004::IdentityRegistry as R;
+    let Some(selector) = data.get(..4) else { return false };
+    [R::registerCall::SELECTOR, R::setMetadataCall::SELECTOR, R::setAgentURICall::SELECTOR, chain::USDC::approveCall::SELECTOR, chain::LeanSettlement::depositCall::SELECTOR]
+        .iter()
+        .any(|s| s.as_slice() == selector)
 }
 
-fn not_set_up(short: &str) -> String {
-    format!("{short}; the sponsor pays for it once this node is set up for sponsored writes (`unbrowse-node start-funds`)")
+fn not_one(to: Address, data: &[u8]) -> String {
+    let selector = data.get(..4).map(|s| format!("0x{}", hex::encode(s))).unwrap_or_else(|| "no function".into());
+    format!(
+        "the sponsor pays only for a new node's first {} writes ({}), and this one ({selector} on {to:#x}) isn't part of one",
+        Write::ALL.len(),
+        Write::ALL.map(Write::what).join(", ")
+    )
+}
+
+/// The entry of the sponsor's list this call is, or why it isn't one the sponsor pays for.
+fn allowed<'t>(t: &'t Terms, to: Address, value: U256, data: &[u8]) -> Result<&'t Allowed, String> {
+    if !value.is_zero() {
+        return Err(not_one(to, data));
+    }
+    t.allows(to, data).ok_or_else(|| not_one(to, data))
+}
+
+fn not_set_up() -> String {
+    "the sponsor pays for a new node's first writes once its owner has signed up and its key is set up for them (`unbrowse-node start-funds`)".into()
 }
 
 /// The EIP-712 digest `key` signs for `calls` run at its own address `me` on `chain_id`, under `nonce`, good until
@@ -316,87 +450,82 @@ pub fn execute_digest(chain_id: u64, me: Address, calls: &[typed::Call], nonce: 
     typed::Execute { calls: calls.to_vec(), nonce, deadline }.eip712_signing_hash(&domain)
 }
 
-/// Sends the write `call`, which the node's key `key` can't pay for (`short`), through the sponsor, and waits a bounded
-/// time for its receipt, as `rpc::mined!` does for a write the node sends itself. Only a call on the sponsor's list,
-/// sending no value, from a key already delegated; anything else is refused here, saying it needs the node's own gas,
-/// and the sponsor is never asked. Its refusals come back with its own numbers: out of budget, not allowed, or a
-/// nonce or deadline it couldn't take (asked once more, at the nonce the chain has then).
-pub async fn relay<P, D>(call: &alloy::contract::CallBuilder<P, D>, key: &PrivateKeySigner, short: String) -> Result<TransactionReceipt, String>
-where
-    P: Provider + Clone,
-    D: alloy::contract::CallDecoder + Clone,
-{
+/// How a relay didn't make the write: the sponsor refused it before sending anything, so the node may send it itself;
+/// or it was sent and its outcome isn't the write the node signed, so it must not be sent again.
+#[derive(Debug)]
+pub enum Relayed {
+    Refused(String),
+    Failed(String),
+}
+
+/// Sends `calls`, one of the three writes (`kind`, from `offer`), through the sponsor as one batch the key `key` signs,
+/// and waits a bounded time for its receipt, as `rpc::mined!` does for a write the node sends itself. Its refusals come
+/// back with the sponsor's own reason; a nonce or deadline it couldn't take is asked once more, at the nonce the chain
+/// has then.
+pub async fn relay(p: &(impl Provider + Clone), key: &PrivateKeySigner, calls: Vec<(Address, U256, Bytes)>, kind: Write) -> Result<TransactionReceipt, Relayed> {
     let me = key.address();
-    let l = chain::live().ok_or_else(|| short.clone())?;
-    let t = terms().await.map_err(|e| format!("{short}; and the sponsor can't pay it: {e}"))?;
-    let (to, value, data) = target(call)?;
-    let what = allowed(&t, &short, to, value, &data)?.name.clone();
-    let p = &call.provider;
-    if !delegated(p, me, t.delegate).await? {
-        return Err(not_set_up(&short));
-    }
-    let calls = vec![typed::Call { to, value, data: data.clone() }];
+    let refused = |e: String| Relayed::Refused(e);
+    let l = chain::live().ok_or_else(|| refused("sponsored writes are for a live network".into()))?;
+    let calls: Vec<typed::Call> = calls.into_iter().map(|(to, value, data)| typed::Call { to, value, data }).collect();
     let account = UnbrowseAccount::new(me, p);
     let url = format!("{}/relay", base(l.net));
     let mut tried = 0;
     let (tx, nonce) = loop {
         tried += 1;
-        let nonce = account.nonce().call().await.map_err(|e| format!("reading the account's nonce: {e}"))?;
-        let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+        let nonce = account.nonce().call().await.map_err(|e| refused(format!("reading the account's nonce: {e}")))?;
+        let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| refused(e.to_string()))?.map(|b| b.header.timestamp).unwrap_or(0);
         let deadline = U256::from(now.max(store::now()) + DEADLINE);
-        let sig = key.sign_hash_sync(&execute_digest(l.net.chain_id, me, &calls, nonce, deadline)).map_err(|e| e.to_string())?;
+        let sig = key.sign_hash_sync(&execute_digest(l.net.chain_id, me, &calls, nonce, deadline)).map_err(|e| refused(e.to_string()))?;
         let body = json!({
             "node": format!("{me:#x}"),
             "calls": calls.iter().map(|c| json!({ "to": format!("{:#x}", c.to), "value": format!("{:#x}", c.value), "data": c.data.to_string() })).collect::<Vec<_>>(),
             "deadline": deadline.to::<u64>(),
             "signature": format!("0x{}", hex::encode(sig.as_bytes())),
         });
-        let got = reqwest::Client::new().post(&url).json(&body).timeout(REQUEST).send().await.map_err(|e| format!("{short}; the sponsor at {url} didn't answer: {e}"))?;
+        let got = reqwest::Client::new().post(&url).json(&body).timeout(REQUEST).send().await.map_err(|e| refused(format!("the sponsor at {url} didn't answer: {e}")))?;
         let status = got.status().as_u16();
         let answer: Value = got.json().await.unwrap_or(Value::Null);
         match status {
             200 => {
-                let tx: B256 = answer["tx"].as_str().and_then(|h| h.parse().ok()).ok_or_else(|| format!("the sponsor's answer names no transaction: {answer}"))?;
+                let tx: B256 = answer["tx"].as_str().and_then(|h| h.parse().ok()).ok_or_else(|| Relayed::Failed(format!("the sponsor's answer names no transaction: {answer}")))?;
                 break (tx, nonce);
             }
             409 if tried < 2 => continue,
             _ => {
                 let why = said(&answer);
                 change(l.net, |s| s.refused = Some(why.clone()));
-                if let Some(left) = answer["left_usdc"].as_f64() {
-                    heard_left(me, left);
-                }
-                let numbers = match (answer["need_usdc"].as_f64(), answer["left_usdc"].as_f64()) {
-                    (Some(need), Some(left)) => format!("it needs about {need} USDC of gas and {left} is left"),
-                    _ => why.clone(),
-                };
-                return Err(match status {
-                    402 => format!("{short}; the sponsor's budget doesn't cover {what}: {numbers}"),
-                    403 => format!("{short}; the sponsor won't pay for {what}: {why}"),
-                    409 => format!("{short}; the sponsor couldn't take the signed {what} (nonce or deadline): {why}"),
-                    s => format!("{short}; the sponsor answered {s} for {what}: {why}"),
-                });
+                forget_standing();
+                return Err(refused(match status {
+                    402 => format!("the sponsor won't pay for {}: {why}", kind.what()),
+                    403 => format!("the sponsor won't pay for {}: {why}", kind.what()),
+                    409 => format!("the sponsor couldn't take the signed write for {} (nonce or deadline): {why}", kind.what()),
+                    s => format!("the sponsor answered {s} for {}: {why}", kind.what()),
+                }));
             }
         }
     };
-    let receipt = PendingTransactionBuilder::new(p.root().clone(), tx).with_timeout(Some(crate::rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| e.to_string())?;
+    let failed = |e: String| Relayed::Failed(e);
+    let receipt = PendingTransactionBuilder::new(p.root().clone(), tx).with_timeout(Some(crate::rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| failed(e.to_string()))?;
     // The sponsor names a transaction; it counts as this write only if it is the batch the key signed, run at the key's
     // own address. A reverted one has no logs: it reverted, and the caller hears so.
     if receipt.to != Some(me) {
-        return Err(format!("the sponsor named a transaction to {:?}, not to this node's address", receipt.to));
+        return Err(failed(format!("the sponsor named a transaction to {:?}, not to this node's address", receipt.to)));
     }
     let ran = receipt.inner.logs().iter().any(|log| log.address() == me && UnbrowseAccount::Executed::decode_log(&log.inner).is_ok_and(|e| e.nonce == nonce));
     if receipt.status() && !ran {
-        return Err("the sponsor's transaction didn't run the batch this node signed".into());
+        return Err(failed("the sponsor's transaction didn't run the batch this node signed".into()));
     }
     let cost = U256::from(receipt.gas_used) * U256::from(receipt.effective_gas_price);
+    // The sponsor counts a mined write, reverted or not: so does the node.
     change(l.net, |s| {
         s.spent = s.spent.saturating_add(cost);
         s.writes += 1;
+        if !s.used.contains(&kind) {
+            s.used.push(kind);
+        }
         s.refused = None;
     });
-    // What the sponsor says is left has changed: asked again next time.
-    *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    forget_standing();
     Ok(receipt)
 }
 
@@ -428,7 +557,7 @@ fn authorization_json(a: &alloy::eips::eip7702::SignedAuthorization) -> Value {
 /// network's delegate at the key's nonce now, has the sponsor submit it, and waits until the chain shows the
 /// delegation. The sign-up happens in the owner's browser just after the link, so a sponsor that doesn't take the
 /// authorization yet is asked again until `bound` runs out. The transaction, or `None` when the key was already set
-/// up.
+/// up. Setting the key up is how the three writes are paid, not one of them.
 pub async fn delegate(keys: &(dyn KeyStore + Sync), bound: Duration) -> Result<Option<String>, String> {
     let l = chain::live().ok_or("sponsored writes are for a live network")?;
     let t = terms().await?;
@@ -471,7 +600,6 @@ pub async fn delegate(keys: &(dyn KeyStore + Sync), bound: Duration) -> Result<O
     let mined = Instant::now();
     while mined.elapsed() < crate::rpc::RECEIPT_TIMEOUT {
         if delegated(&p, me, t.delegate).await? {
-            // The authorization's gas is counted against the same budget, as far as the node can tell.
             let receipt = match tx.as_deref().and_then(|h| h.parse::<B256>().ok()) {
                 Some(h) => p.get_transaction_receipt(h).await.ok().flatten(),
                 None => None,
@@ -481,6 +609,7 @@ pub async fn delegate(keys: &(dyn KeyStore + Sync), bound: Duration) -> Result<O
                 s.delegate_tx = tx.clone();
                 s.spent = s.spent.saturating_add(cost);
             });
+            forget_standing();
             return Ok(tx);
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -488,13 +617,94 @@ pub async fn delegate(keys: &(dyn KeyStore + Sync), bound: Duration) -> Result<O
     Err(format!("the sponsor took the authorization ({}) but the chain doesn't show the delegation yet", tx.unwrap_or_default()))
 }
 
-/// Where the node stands with its sponsor, for `funding`: whether its key is set up, its fee credit, the gas budget
-/// the sponsor gives and what is left of it, and how many writes it paid for. `null` off a live network.
+/// The eligibility deposit the node is to reach at once with its first deposit, while the sponsor still owes it trial
+/// credit (R9.23): a first deposit short of it would earn nothing. `None` off a live network, when the sponsor offers
+/// no credit or has granted it all, or doesn't answer.
+pub async fn eligibility(me: Address) -> Option<f64> {
+    let l = chain::live()?;
+    let t = terms().await.ok()?;
+    if !(t.credit_usdc > 0.0 && t.deposit_usdc > 0.0) {
+        return None;
+    }
+    let s = standing(l.net, me).await?;
+    (s.signed_up && s.owed_usdc > 0.0).then_some(t.deposit_usdc)
+}
+
+/// When the node last asked for its trial credit and was refused.
+static CREDIT_ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Asks the sponsor for the node's trial credit once the node is eligible (R9.21): its owner signed up, the sponsor
+/// still owes it credit, its identity is registered and its own deposit is at least the eligibility deposit. Run by
+/// the background pass; the sponsor checks the chain itself. The grant's transaction when one was sent.
+pub async fn credit_tick(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Option<String> {
+    let l = chain::live()?;
+    if CREDIT_ASKED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < CREDIT_AGAIN) {
+        return None;
+    }
+    let me = chain::owner_address(keys).ok()?;
+    let need = eligibility(me).await?;
+    let deposited = chain::deposit_of(chain, me).await.ok()?;
+    let p = ProviderBuilder::new().connect_http(l.rpc.clone());
+    let registered = crate::erc8004::IdentityRegistry::new(l.net.identity, &p).balanceOf(me).call().await.ok()?;
+    if deposited + 1e-9 < need || registered.is_zero() {
+        return None;
+    }
+    let url = format!("{}/credit", base(l.net));
+    let got = reqwest::Client::new().post(&url).json(&json!({ "node": format!("{me:#x}") })).timeout(Duration::from_secs(90)).send().await.ok()?;
+    let status = got.status().as_u16();
+    let answer: Value = got.json().await.unwrap_or(Value::Null);
+    forget_standing();
+    if status == 200 {
+        let tx = answer["credit_tx"].as_str().map(String::from);
+        change(l.net, |s| {
+            s.credit_tx = tx.clone();
+            s.credit_refused = None;
+        });
+        let granted = answer["granted_usdc"].as_str().and_then(|g| g.parse::<f64>().ok()).or_else(|| answer["granted_usdc"].as_f64()).unwrap_or_default();
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: "Node".into(),
+            site: String::new(),
+            what: "Trial credit granted".into(),
+            kind: "deposit".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: tx.clone(),
+            note: Some(format!("{granted} USDC of trial credit, which only route fees can spend: your {need} USDC deposit earned it and stays yours. A fetch paid from credit pays nobody")),
+        });
+        return tx;
+    }
+    let why = said(&answer);
+    *CREDIT_ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    change(l.net, |s| s.credit_refused = Some(why));
+    None
+}
+
+/// About how much more USDC the owner should send the node's address for it to deposit `short` at once: where the
+/// deposit's USDC is the chain's gas, a deposit leaves the gas the node keeps (`chain::top_up`), so that is sent too.
+async fn to_fund(chain: &chain::Chain, p: &impl Provider, me: Address, short: f64) -> Option<f64> {
+    let d = chain.deployed().ok()?;
+    let held = d.usdc_f(chain::USDC::new(d.usdc, p).balanceOf(me).call().await.ok()?);
+    let keep = match chain.network() {
+        Some(net) if chain::gas_is_usdc(net, &d) => {
+            let price = p.get_gas_price().await.ok()?;
+            store::load_settings().gas_reserve_usdc.max(chain::gas_f(chain::claim_reserve(price)))
+        }
+        _ => 0.0,
+    };
+    Some((short + keep - held).max(0.0))
+}
+
+/// Where the node stands with its sponsor, for `funding`: whether its key is set up, the sponsored writes it has used
+/// and has left, its trial credit (on chain, offered, still owed), and the eligibility deposit against its own deposit.
+/// `null` off a live network.
 pub async fn status(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Value {
     let Some(l) = chain::live() else { return Value::Null };
     let Ok(me) = chain::owner_address(keys) else { return Value::Null };
     let st = load(l.net);
     let credit = chain::credit_of(chain, me).await.ok();
+    let deposited = chain::deposit_of(chain, me).await.ok();
     let (terms, error) = match terms().await {
         Ok(t) => (Some(t), None),
         Err(e) => (None, Some(e)),
@@ -504,20 +714,38 @@ pub async fn status(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Value
         Some(t) => delegated(&p, me, t.delegate).await.unwrap_or(false),
         None => false,
     };
-    let budget_left = match &terms {
-        Some(t) => Some(chain::gas_f(left(l.net, t, me).await)),
+    let said = match &terms {
+        Some(_) => standing(l.net, me).await,
         None => None,
+    };
+    let left: Vec<Write> = match &said {
+        Some(s) => s.left().into_iter().filter(|w| !st.used.contains(w)).collect(),
+        None => Write::ALL.into_iter().filter(|w| !st.used.contains(w)).collect(),
+    };
+    let deposit = terms.as_ref().map(|t| t.deposit_usdc);
+    let fund = match (deposit, deposited) {
+        (Some(d), Some(have)) if have + 1e-9 < d => to_fund(chain, &p, me, d - have).await,
+        (Some(_), Some(_)) => Some(0.0),
+        _ => None,
     };
     json!({
         "site": base(l.net).trim_end_matches("/v1").to_string(),
         "enabled": terms.is_some(),
         "delegated": delegated,
+        "signed_up": said.as_ref().map(|s| s.signed_up),
+        "writes": Write::ALL.len(),
+        "writes_used": Write::ALL.len() - left.len(),
+        "writes_left": left.len(),
+        "left": left,
         "credit_usdc": credit,
-        "budget_usdc": terms.as_ref().map(|t| t.budget_usdc),
-        "budget_left_usdc": budget_left,
-        "writes": st.writes,
-        "pays_for": terms.as_ref().map(|t| t.allowlist.iter().map(|a| a.name.clone()).collect::<Vec<_>>()),
+        "credit_offer_usdc": terms.as_ref().map(|t| t.credit_usdc),
+        "credit_owed_usdc": said.as_ref().map(|s| s.owed_usdc),
+        "deposit_usdc": deposit,
+        "deposited_usdc": deposited,
+        "fund_usdc": fund,
+        "eligible": match (deposit, deposited) { (Some(d), Some(have)) => Some(have + 1e-9 >= d), _ => None },
         "refused": st.refused,
+        "credit_refused": st.credit_refused,
         "error": error,
     })
 }
@@ -525,7 +753,8 @@ pub async fn status(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Value
 #[cfg(test)]
 pub(crate) fn forget_terms() {
     *TERMS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    forget_standing();
+    *CREDIT_ASKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[cfg(test)]
@@ -541,20 +770,25 @@ mod tests {
             delegate,
             settlement,
             registry: arc::ARC_TESTNET.identity,
-            credit_usdc: 0.5,
-            budget_usdc: 0.25,
-            allowlist: vec![Allowed { to: settlement, selector: S::listEntryCall::SELECTOR.into(), name: "listEntry".into() }],
+            usdc: Some(arc::ARC_TESTNET.usdc),
+            writes: 3,
+            credit_usdc: 0.1,
+            deposit_usdc: 5.0,
+            allowlist: vec![
+                Allowed { to: arc::ARC_TESTNET.identity, selector: R::registerCall::SELECTOR.into(), name: "register(string)".into() },
+                Allowed { to: settlement, selector: S::depositCall::SELECTOR.into(), name: "deposit(uint256)".into() },
+            ],
             enabled: true,
         }
     }
 
     /// The node signs an authorization only for the delegate its network's file names: terms naming another delegate,
-    /// another Settlement, another registry or another chain are refused, never followed.
+    /// another Settlement, another registry, another USDC or another chain are refused, never followed.
     #[test]
     fn terms_naming_anything_but_the_networks_own_contracts_are_refused() {
         let net = &arc::ARC_TESTNET;
         let (delegate, settlement) = (Address::repeat_byte(0xde), Address::repeat_byte(0x5e));
-        let d = chain::Deployment { settlement, delegate, chain_id: net.chain_id, ..Default::default() };
+        let d = chain::Deployment { settlement, delegate, usdc: net.usdc, chain_id: net.chain_id, ..Default::default() };
         assert!(terms(delegate, settlement).check(net, &d).is_ok());
         let e = terms(Address::repeat_byte(0xba), settlement).check(net, &d).unwrap_err();
         assert!(e.contains("as delegate"), "{e}");
@@ -562,6 +796,9 @@ mod tests {
         let mut t = terms(delegate, settlement);
         t.registry = Address::repeat_byte(2);
         assert!(t.check(net, &d).unwrap_err().contains("as registry"));
+        let mut t = terms(delegate, settlement);
+        t.usdc = Some(Address::repeat_byte(3));
+        assert!(t.check(net, &d).unwrap_err().contains("as USDC"));
         let mut t = terms(delegate, settlement);
         t.chain_id = 1;
         assert!(t.check(net, &d).unwrap_err().contains("chain 1"));
@@ -578,43 +815,52 @@ mod tests {
     fn a_call_is_sponsored_only_for_a_listed_contract_and_function_with_no_value() {
         let (delegate, settlement) = (Address::repeat_byte(0xde), Address::repeat_byte(0x5e));
         let t = terms(delegate, settlement);
+        let deposit = S::depositCall { amount: U256::from(1) }.abi_encode();
         let list = S::listEntryCall { entryId: FixedBytes::ZERO, domain: "a.example".into(), description: "x".into() }.abi_encode();
-        let withdraw = S::requestWithdrawCall { amount: U256::from(1) }.abi_encode();
-        assert_eq!(allowed(&t, "short", settlement, U256::ZERO, &list).map(|a| a.name.clone()), Ok("listEntry".into()));
-        assert!(allowed(&t, "short", Address::repeat_byte(9), U256::ZERO, &list).unwrap_err().contains("needs the node's own gas"));
-        assert!(allowed(&t, "short", settlement, U256::ZERO, &withdraw).unwrap_err().contains(&format!("0x{}", hex::encode(S::requestWithdrawCall::SELECTOR))));
-        assert!(allowed(&t, "short", settlement, U256::from(1), &list).is_err(), "a call that sends value");
-        assert!(allowed(&t, "short", settlement, U256::ZERO, &[]).is_err(), "no function at all");
+        assert_eq!(allowed(&t, settlement, U256::ZERO, &deposit).map(|a| a.function().to_string()), Ok("deposit".into()));
+        assert!(allowed(&t, Address::repeat_byte(9), U256::ZERO, &deposit).unwrap_err().contains("isn't part of one"));
+        assert!(allowed(&t, settlement, U256::ZERO, &list).unwrap_err().contains(&format!("0x{}", hex::encode(S::listEntryCall::SELECTOR))));
+        assert!(allowed(&t, settlement, U256::from(1), &deposit).is_err(), "a call that sends value");
+        assert!(allowed(&t, settlement, U256::ZERO, &[]).is_err(), "no function at all");
+        // A write that can't be part of the three is told so without the sponsor's terms.
+        assert!(may_be_one(&deposit) && !may_be_one(&list) && !may_be_one(&[]));
     }
 
-    /// Terms the sponsor writes with its chain ID as a string read the same.
+    /// The node reads a batch as the same one of the three writes the sponsor does (`kindOf` in the site's worker).
     #[test]
-    fn terms_read_with_the_chain_id_as_a_number_or_a_string() {
-        let t: Terms = serde_json::from_value(json!({ "chain_id": "5042002", "delegate": format!("{:#x}", Address::ZERO), "settlement": format!("{:#x}", Address::ZERO),
-            "registry": format!("{:#x}", Address::ZERO), "credit_usdc": 0.5, "budget_usdc": 0.25, "enabled": true,
-            "allowlist": [{ "to": format!("{:#x}", Address::ZERO), "selector": "0x12345678", "name": "x" }] })).unwrap();
-        assert_eq!((t.chain_id, t.allowlist[0].selector), (5042002, FixedBytes::from([0x12, 0x34, 0x56, 0x78])));
+    fn a_batch_is_one_of_the_three_writes_by_the_functions_in_it() {
+        assert_eq!(kind_of(&["register"]), Some(Write::Identity));
+        assert_eq!(kind_of(&["register", "setMetadata", "setAgentURI"]), Some(Write::Identity));
+        assert_eq!(kind_of(&["setMetadata", "setMetadata", "setAgentURI"]), Some(Write::Metadata));
+        assert_eq!(kind_of(&["approve", "deposit"]), Some(Write::Deposit));
+        assert_eq!(kind_of(&["approve"]), None, "an approval only rides with its deposit");
+        assert_eq!(kind_of(&["register", "deposit"]), None, "two writes");
+        assert_eq!(kind_of(&[]), None);
+        assert_eq!(Write::named("metadata"), Some(Write::Metadata));
     }
 
-    /// Every call the node makes for itself that the sponsor should pay for: the identity's three writes and the
-    /// Settlement writes the node sends on its own key, and none that moves the owner's money in or out.
-    fn the_allowlist(settlement: Address) -> Vec<(Address, [u8; 4], &'static str)> {
+    /// Terms read as the site's worker writes them: the chain ID and the sums as strings.
+    #[test]
+    fn terms_read_with_numbers_or_strings() {
+        let t: Terms = serde_json::from_value(json!({ "chain_id": "5042002", "delegate": format!("{:#x}", Address::ZERO), "settlement": format!("{:#x}", Address::ZERO),
+            "registry": format!("{:#x}", Address::ZERO), "usdc": format!("{:#x}", Address::ZERO), "writes": 3, "credit_usdc": "0.1", "deposit_usdc": "5", "enabled": true,
+            "allowlist": [{ "to": format!("{:#x}", Address::ZERO), "selector": "0x12345678", "name": "register(string)" }] })).unwrap();
+        assert_eq!((t.chain_id, t.allowlist[0].selector, t.credit_usdc, t.deposit_usdc), (5042002, FixedBytes::from([0x12, 0x34, 0x56, 0x78]), 0.1, 5.0));
+        assert_eq!(t.allowlist[0].function(), "register");
+        let n: Terms = serde_json::from_value(json!({ "chain_id": 1, "delegate": format!("{:#x}", Address::ZERO), "settlement": format!("{:#x}", Address::ZERO),
+            "registry": format!("{:#x}", Address::ZERO), "credit_usdc": 0.1, "enabled": false, "allowlist": [] })).unwrap();
+        assert_eq!((n.writes, n.deposit_usdc, n.usdc), (3, 0.0, None));
+    }
+
+    /// The calls the three writes are made of: the identity's on the registry, and the deposit with its approval.
+    fn the_allowlist(settlement: Address, usdc: Address) -> Vec<(Address, [u8; 4], &'static str)> {
         let reg = arc::ARC_TESTNET.identity;
         vec![
-            (reg, R::registerCall::SELECTOR, "register"),
-            (reg, R::setMetadataCall::SELECTOR, "setMetadata"),
-            (reg, R::setAgentURICall::SELECTOR, "setAgentURI"),
-            (settlement, S::listEntryCall::SELECTOR, "listEntry"),
-            (settlement, S::delistEntryCall::SELECTOR, "delistEntry"),
-            (settlement, S::postRootCall::SELECTOR, "postRoot"),
-            (settlement, S::setFeeCall::SELECTOR, "setFee"),
-            (settlement, S::claimCall::SELECTOR, "claim"),
-            (settlement, S::claimBatchCall::SELECTOR, "claimBatch"),
-            (settlement, S::holdRouteCall::SELECTOR, "holdRoute"),
-            (settlement, S::releaseHoldCall::SELECTOR, "releaseHold"),
-            (settlement, S::withdrawVestedCall::SELECTOR, "withdrawVested"),
-            (settlement, S::authorizeAgentCall::SELECTOR, "authorizeAgent"),
-            (settlement, S::revokeAgentCall::SELECTOR, "revokeAgent"),
+            (reg, R::registerCall::SELECTOR, "register(string)"),
+            (reg, R::setMetadataCall::SELECTOR, "setMetadata(uint256,string,bytes)"),
+            (reg, R::setAgentURICall::SELECTOR, "setAgentURI(uint256,string)"),
+            (usdc, chain::USDC::approveCall::SELECTOR, "approve(address,uint256)"),
+            (settlement, S::depositCall::SELECTOR, "deposit(uint256)"),
         ]
     }
 
@@ -636,10 +882,12 @@ mod tests {
 
     /// A new owner starts with no gas and no USDC: on a live network (Arc testnet's ID, on a local Anvil with the real
     /// contracts and a stand-in registry that mints as Arc's does), the node's sign-in signs the owner up with the
-    /// sponsor, which grants a fee credit; the node has its key delegated, and with no gas of its own registers its
-    /// ERC-8004 identity, lists a route and authorises an agent key, each write paid by the sponsor. The credit pays
-    /// the agent's fetch: the claim draws on it, never on a deposit. A write the sponsor doesn't pay for is refused
-    /// without asking it, and one past the budget is refused with the sponsor's numbers. The node never holds USDC.
+    /// sponsor and has its key delegated. Its first three writes are the sponsor's (R9.20): it registers its ERC-8004
+    /// identity, says where it is (the registering block's pointer, its peer ID and addresses in one batch), and,
+    /// once the owner has sent it USDC of their own, deposits the $5.00 eligibility deposit in one approve-and-deposit
+    /// batch; the node pays no gas for any of them. No credit is granted before that deposit; after it the node asks
+    /// for its $0.10 of trial credit by itself (R9.21, R9.23), and the deposit stays its own. A listing is never
+    /// sponsored, and a fourth write is the node's own: refused for want of gas, the sponsor never asked.
     /// `cargo test -p unbrowse-node-app sponsor -- --ignored --nocapture` (needs Anvil).
     #[tokio::test]
     #[ignore = "needs Anvil"]
@@ -665,8 +913,8 @@ mod tests {
         assert!(!delegate.is_zero(), "the deploy puts the account delegate beside Settlement");
         op.chain.start().await.unwrap();
 
-        // The site's sponsor, its gas and the USDC it funds credits from.
-        let sponsor = testchain::Sponsor::start(anvil.url(), delegate, settlement, 0.5, 0.25, the_allowlist(settlement)).await;
+        // The site's sponsor, its gas and the USDC it grants credit from.
+        let sponsor = testchain::Sponsor::start(anvil.url(), delegate, settlement, net.usdc, 0.1, 5.0, the_allowlist(settlement, net.usdc)).await;
         anvil.fund(sponsor.key.address()).await;
         chain::mint_stand_in(&anvil.url(), &circle, net.usdc, sponsor.key.address(), 100.0).await;
         let _site = testchain::Env::set(&[("UNBROWSE_SITE", sponsor.site.clone())]);
@@ -684,6 +932,7 @@ mod tests {
         // Before it signs up, a write is refused and the sponsor isn't asked: the key isn't set up.
         let e = crate::erc8004::ensure(&node.chain, keys, "sponsored node").await.unwrap_err();
         assert!(e.contains("start-funds"), "{e}");
+        assert_eq!(sponsor.state.lock().unwrap().asked, 0);
 
         // The owner signs in: the page signs them up, the node has its key delegated.
         {
@@ -708,78 +957,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(execute_digest(net.chain_id, me, &calls, U256::from(7), U256::from(99)), theirs);
-        assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.5, "the sign-up's fee credit");
-        assert_eq!(chain::spendable_usdc(&node.chain, me).await.unwrap(), 0.5, "agents can spend the credit");
-        assert_eq!(crate::top_up(&node).await, false, "the credit covers the deposit floor, and there's no USDC to move");
+        assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.0, "no credit at sign-up");
+        let f = crate::link::funding(&node).await.unwrap();
+        assert_eq!((f["sponsor"]["writes_left"].clone(), f["sponsor"]["eligible"].clone()), (json!(3), json!(false)), "{f}");
 
-        // With no gas of its own, the node registers its identity and lists a route, paid by the sponsor.
+        // 1. With no gas of its own, the node registers its identity, paid by the sponsor.
         let r = crate::erc8004::ensure(&node.chain, keys, "sponsored node").await.expect("the identity, sponsored");
         let reg = R::new(net.identity, &read);
-        assert_eq!(reg.ownerOf(r.agent_id.parse().unwrap()).call().await.unwrap(), me, "the identity is the node key's own");
+        let id: U256 = r.agent_id.parse().unwrap();
+        assert_eq!(reg.ownerOf(id).call().await.unwrap(), me, "the identity is the node key's own");
+        // 2. It says where it is: every piece of its metadata in one sponsored batch.
+        let peer = unbrowse_net::PeerId::random();
+        crate::erc8004::publish(keys, &r, "sponsored node", &peer, &["/ip4/127.0.0.1/tcp/4001".into()]).await.expect("its metadata, sponsored");
+        assert_eq!(reg.getMetadata(id, crate::erc8004::REGISTERED_AT.into()).call().await.unwrap().as_ref(), r.block.to_string().as_bytes());
+        assert!(!reg.getMetadata(id, crate::erc8004::PEER_ID.into()).call().await.unwrap().is_empty());
+        let relayed: Vec<String> = sponsor.state.lock().unwrap().spent.iter().map(|(w, _)| w.clone()).filter(|w| !w.starts_with("delegate")).collect();
+        assert_eq!(relayed.len(), 2, "two writes so far, one batch each: {relayed:?}");
+        assert!(relayed[1].matches("setMetadata").count() >= 2 && relayed[1].contains("setAgentURI"), "{relayed:?}");
+
+        // A listing is never one of the three: refused for want of gas, without asking the sponsor.
+        let asked = sponsor.state.lock().unwrap().asked;
         store::save_settings(&store::Settings { share_routes: store::ShareMode::All, ..store::load_settings() }).unwrap();
         store::save_route(&shareable(9)).unwrap();
-        assert_eq!(crate::autolist::tick(&node).await, ["route-items"], "a sponsored node isn't held back for gas");
-        let listed = chain::entry(&node.chain, "route-items").await.unwrap().expect("listed");
-        assert!(listed.live);
-        // An agent key the node authorises, sponsored too.
-        chain::authorize(&node.chain, keys, 0, 1.0, 0).await.expect("authorised, sponsored");
-
-        // A write the sponsor doesn't pay for is refused here, saying it needs the node's own gas; the sponsor is never
-        // asked. Moving money in or out is never sponsored.
-        let asked = sponsor.state.lock().unwrap().asked;
-        let own = chain::as_signer(chain::owner_signer(keys).unwrap()).await.unwrap();
-        let approve: Result<TransactionReceipt, String> = async {
-            Ok(crate::rpc::mined!(chain::USDC::new(net.usdc, &own).approve(settlement, U256::MAX), "approving USDC"))
-        }
-        .await;
-        let e = approve.unwrap_err();
-        assert!(e.contains("isn't one of them, so it needs the node's own gas"), "{e}");
-        let e = chain::deposit(&node.chain, keys, 0.1).await.unwrap_err();
-        assert!(e.contains("for gas"), "{e}");
+        assert!(crate::autolist::tick(&node).await.is_empty(), "a node with no gas lists nothing");
+        let e = chain::list_entry(&node.chain, keys, "route-items", "shop.localtest.me", "Search items").await.unwrap_err();
+        assert!(e.contains("isn't part of one"), "{e}");
         assert_eq!(sponsor.state.lock().unwrap().asked, asked, "the sponsor wasn't asked");
 
-        // The credit pays a fetch: the agent's paid use of another contributor's entry, claimed from the credit.
-        chain::set_fee(&op.chain, op.keys.as_ref(), 0.01, None).await.unwrap();
-        chain::list_entry(&op.chain, op.keys.as_ref(), "route-other", "shop.example", "a route").await.unwrap();
-        let epoch = chain::current_epoch(&node.chain).await.unwrap();
-        let (spent, cap) = chain::agent_spend(&node.chain, keys, 0, epoch).await.unwrap();
-        let can = chain::spendable_usdc(&node.chain, me).await.unwrap();
-        assert!(chain::reserve(0, epoch, 0.6, spent, 10.0, can).is_err(), "nothing past the credit");
-        chain::add_network_receipt(0, epoch, chain::entry_id("route-other"), None, 0.01, true, spent, cap, can).expect("the line, within the credit");
-        let tx = chain::claim(&node.chain, keys, 0, epoch, chain::ClaimWhen::Now).await.expect("the claim, sponsored");
-        assert!(tx.is_some());
-        assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.49, "the fee came out of the credit");
-        let s = S::new(settlement, &read);
-        assert_eq!(s.account(me).call().await.unwrap().balance, U256::ZERO, "no deposit was ever made or drawn");
-        assert_eq!(read.get_balance(me).await.unwrap(), U256::ZERO, "the node paid no gas");
-        assert_eq!(chain::USDC::new(net.usdc, &read).balanceOf(me).call().await.unwrap(), U256::ZERO, "and holds no USDC");
+        // No credit before the eligibility deposit: the node doesn't ask, and the sponsor would refuse.
+        assert_eq!(credit_tick(&node.chain, keys).await, None);
+        assert_eq!(sponsor.state.lock().unwrap().credit_asked, 0);
 
-        // Past its budget, the sponsor refuses with its numbers, and the node says so.
-        // The budget left is the sponsor's own number (`left_usdc` on `/terms?node=`), not the node's count: here
-        // the sponsor has charged 0.01 the node never saw.
-        let theirs = {
-            let mut st = sponsor.state.lock().unwrap();
-            let b = st.budgets.get_mut(&me).unwrap();
-            *b = b.saturating_sub(chain::gas_units(0.01));
-            chain::gas_f(*b)
-        };
-        forget_terms();
+        // 3. The owner sends the node 5.5 USDC of their own. On Arc USDC is the gas too, one balance: here the stand-in
+        // token and Anvil's native coin are apart, so both are set alike. The node's pass deposits the whole $5.00 in
+        // one sponsored approve-and-deposit, and then asks for its trial credit.
+        chain::mint_stand_in(&anvil.url(), &circle, net.usdc, me, 5.5).await;
+        let _: Value = read.raw_request("anvil_setBalance".into(), (me, chain::gas_units(5.5))).await.unwrap();
         let f = crate::link::funding(&node).await.unwrap();
-        let left = f["sponsor"]["budget_left_usdc"].as_f64().unwrap();
-        assert!((left - theirs).abs() < 1e-12, "the sponsor's {theirs}: {f}");
-        assert!(left < 0.24 && left > 0.0, "{f}");
-        sponsor.state.lock().unwrap().budgets.insert(me, U256::from(1u64));
-        forget_terms();
-        let e = chain::set_fee(&node.chain, keys, 0.02, None).await.unwrap_err();
-        assert!(e.contains("budget") && e.contains("for gas"), "{e}");
-        assert!(e.contains("USDC of gas and 0.000000000000000001 is left"), "the 402's own numbers: {e}");
+        assert_eq!(f["sponsor"]["fund_usdc"], json!(0.0), "enough sent: {f}");
+        assert!(crate::top_up(&node).await, "the eligibility deposit, in one");
+        let s = S::new(settlement, &read);
+        assert_eq!(s.account(me).call().await.unwrap().balance, U256::from(5_000_000u64), "exactly the $5.00, the node's own");
+        assert_eq!(read.get_balance(me).await.unwrap(), chain::gas_units(5.5), "the sponsor paid the deposit's gas");
+        assert!(credit_tick(&node.chain, keys).await.is_some(), "the credit, once the deposit is posted");
+        assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.1, "$0.10 of trial credit");
+        assert_eq!(s.account(me).call().await.unwrap().balance, U256::from(5_000_000u64), "the deposit stays as it was");
+        assert_eq!(credit_tick(&node.chain, keys).await, None, "asked once");
+        let f = crate::link::funding(&node).await.unwrap();
+        assert_eq!((f["sponsor"]["writes_left"].clone(), f["sponsor"]["eligible"].clone(), f["sponsor"]["credit_owed_usdc"].clone()), (json!(0), json!(true), json!(0.0)), "{f}");
+
+        // A fourth write is the node's own. With gas it pays it itself, the sponsor not asked; with none it is refused.
+        let asked = sponsor.state.lock().unwrap().asked;
+        chain::set_fee(&node.chain, keys, 0.02, None).await.expect("its own gas");
+        assert!(read.get_balance(me).await.unwrap() < chain::gas_units(5.5), "paid by the node");
+        let _: Value = read.raw_request("anvil_setBalance".into(), (me, U256::ZERO)).await.unwrap();
+        let e = crate::erc8004::publish(keys, &r, "sponsored node", &peer, &["/ip4/127.0.0.1/tcp/4002".into()]).await.unwrap_err();
+        assert!(e.contains("3 sponsored writes are used: it pays its own gas from here"), "{e}");
+        assert_eq!(sponsor.state.lock().unwrap().asked, asked, "the sponsor wasn't asked");
+        assert_eq!(sponsor.state.lock().unwrap().signed[&me].used, Write::ALL.to_vec(), "exactly three, one of each");
 
         let spent = sponsor.state.lock().unwrap().spent.clone();
         println!("what the sponsor paid for (gas used):");
         for (what, gas) in &spent {
             println!("  {what}: {gas}");
         }
-        println!("the node's own view: {}", f["sponsor"]);
         crate::chain::forget_live();
         forget_terms();
         drop(node);

@@ -502,6 +502,16 @@ pub struct Settings {
     /// owner's claim sends them whatever they pay.
     #[serde(default = "claim_gas_share")]
     pub claim_gas_share: f64,
+    /// Whether the node serves a body to a payer whose fee may be paid from trial credit. A line paid from credit pays
+    /// nobody (R9.22): the node serves it unpaid, and MAY decline it. On by default: the network's newcomers can fetch
+    /// what it holds. Off: a payer holding any trial credit is refused, since the node can't tell before the claim
+    /// which of its fees the credit pays.
+    #[serde(default = "yes")]
+    pub serve_credit_fetches: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn claim_gas_share() -> f64 {
@@ -533,8 +543,8 @@ fn gas_reserve() -> f64 {
     GAS_RESERVE_USDC
 }
 
-/// What a node keeps its fee credit and deposit topped up to from its wallet until its owner says otherwise: the
-/// sponsor's sign-up credit meets it, so a new owner's node deposits nothing.
+/// What a node keeps its trial credit and deposit topped up to from its wallet until its owner says otherwise. A new
+/// owner's first deposit is the eligibility deposit for trial credit instead, while the sponsor still owes it (R9.23).
 pub const DEPOSIT_FLOOR_USDC: f64 = 0.5;
 
 fn deposit_floor() -> f64 {
@@ -649,6 +659,7 @@ impl Default for Settings {
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
+            serve_credit_fetches: true,
         }
     }
 }

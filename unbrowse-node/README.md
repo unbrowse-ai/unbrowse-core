@@ -258,8 +258,9 @@ The node runs Anvil in `~/.unbrowse/devnet` and deploys the contracts there itse
 contracts its network file names (`app/networks/<name>.json`). It pays another contributor's fee for a route by itself,
 up to the owner's per-fetch maximum (`max_fetch_usdc`, 0.05 USDC), lists the routes its agents keep using
 (`app/src/autolist.rs`), and finds other nodes' routes through a Kademlia table keyed by site (`crates/net`,
-`app/src/peers.rs`). On a live chain a new owner's node starts through the sponsor, which pays the gas of its own
-Unbrowse writes and grants a fee credit for its first fees (`app/src/sponsor.rs`).
+`app/src/peers.rs`). On a live chain a new owner's node starts through the sponsor, which pays the gas of its first
+three writes (its identity, its metadata, its first deposit) and grants $0.10 of trial credit once the owner has funded
+its own $5.00 deposit (`app/src/sponsor.rs`).
 
 ```bash
 unbrowse-node wallet                     # the node's address, the linked owner wallet, the network and its gas

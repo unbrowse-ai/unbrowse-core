@@ -638,20 +638,21 @@ test "a node that can't pay its gas offers the sign-up for sponsored actions; sh
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"share_notice_seen\":true") != null);
 }
 
-test "a node set up for sponsored actions shows its credit and budget, and offers no sign-up" {
+test "a node set up for sponsored actions shows its writes left and its deposit to make, and offers no sign-up" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\",\"sponsor\":{\"enabled\":true,\"delegated\":true,\"credit_usdc\":0.49,\"budget_usdc\":0.25,\"budget_left_usdc\":0.2}}");
+    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\",\"sponsor\":{\"enabled\":true,\"delegated\":true,\"writes\":3,\"writes_left\":1,\"credit_usdc\":0,\"credit_offer_usdc\":0.1,\"deposit_usdc\":5,\"eligible\":false}}");
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null,\"funds\":null}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
     t.settle(1);
     try std.testing.expect(t.hasText("Sponsored start"));
-    try std.testing.expect(t.hasText("Fee credit 0.4900 USDC, gas budget left 0.2000 of 0.25 USDC"));
+    try std.testing.expect(t.hasText("1 of 3 sponsored writes left"));
+    try std.testing.expect(t.hasText("Send 5.00 USDC of your own to this node for its deposit, kept as your call deposit; then it gets 0.10 USDC of trial credit"));
     try std.testing.expect(!t.hasText("Get started: sign up for sponsored actions"));
 }
 
