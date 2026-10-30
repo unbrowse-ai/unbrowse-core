@@ -572,6 +572,83 @@ contract LeanSettlementTest is Test {
         assertEq(usdc.balanceOf(holder1), 0.25 ether);
     }
 
+    /// Claims `perEpoch` one-line claims of 1 USDC on ENTRY_A in each of `epochs` epochs, from the test agent, and
+    /// returns what each epoch's claims credited the contributor (withholding into its bond may take part of it).
+    function _manyClaims(uint256 epochs, uint256 perEpoch) internal returns (uint256[] memory made) {
+        _authorize(payer, agent, 1_000_000 ether, 0);
+        _deposit(payer, epochs * perEpoch * 1 ether);
+        made = new uint256[](epochs);
+        for (uint256 k; k < epochs; ++k) {
+            uint256 before = earned(contributor);
+            for (uint256 i; i < perEpoch; ++i) {
+                _claimOneLine(ENTRY_A, i, 1 ether, (i + 1) * 1 ether);
+            }
+            made[k] = earned(contributor) - before;
+            if (k + 1 < epochs) _warpEpochs(1);
+        }
+    }
+
+    function _sum(uint256[] memory xs, uint256 from, uint256 to) internal pure returns (uint256 t) {
+        for (uint256 i = from; i < to; ++i) {
+            t += xs[i];
+        }
+    }
+
+    /// An earner can always withdraw what vested, in one transaction, however busy it was: thousands of claimed lines,
+    /// in one epoch or spread over more epochs than the vesting window, cost the withdrawal and both views a bounded
+    /// walk (one bucket per vest epoch), far under a block.
+    function test_vestingStaysWithdrawable_thousandsOfLines() public {
+        _manyClaims(1, 3000);
+        _warpEpochs(s.VEST_EPOCHS());
+        uint256 want = 3000 * 0.55 ether;
+        assertEq(s.vestedOf(contributor), want);
+        vm.cool(address(s));
+        vm.prank(contributor);
+        uint256 g = gasleft();
+        uint256 paid = s.withdrawVested{gas: 1_000_000}();
+        uint256 used = g - gasleft();
+        emit log_named_uint("withdrawVested gas, 3000 lines in one epoch", used);
+        assertEq(paid, want);
+        assertLt(used, 300_000, "the walk is bounded by the vesting window, never by the lines");
+    }
+
+    function test_vestingStaysWithdrawable_spreadOverMoreEpochsThanTheWindow() public {
+        uint256 epochs = 2 * s.VEST_EPOCHS() + 3; // every slot reused at least once
+        uint256[] memory made = _manyClaims(epochs, 100);
+        uint256 cut = epochs - s.VEST_EPOCHS();
+        // Claims of the last VEST_EPOCHS epochs still vest; every older one has.
+        assertEq(s.vestingOf(contributor), _sum(made, cut, epochs), "the window's claims still vest");
+        assertEq(s.vestedOf(contributor), _sum(made, 0, cut), "older ones have vested");
+        vm.cool(address(s));
+        vm.prank(contributor);
+        uint256 g = gasleft();
+        uint256 paid = s.withdrawVested{gas: 1_000_000}();
+        uint256 used = g - gasleft();
+        emit log_named_uint("withdrawVested gas, 3100 lines over 31 epochs", used);
+        assertEq(paid, _sum(made, 0, cut));
+        assertLt(used, 300_000);
+        assertEq(s.vestedOf(contributor), 0);
+        assertEq(s.vestingOf(contributor), _sum(made, cut, epochs), "a withdrawal never takes what still vests");
+        // Each later epoch releases exactly the bucket that came of age.
+        _warpEpochs(1);
+        assertEq(s.vestedOf(contributor), made[cut]);
+        vm.prank(contributor);
+        assertEq(s.withdrawVested(), made[cut]);
+        vm.prank(contributor);
+        vm.expectRevert(LeanSettlement.NothingVested.selector);
+        s.withdrawVested();
+    }
+
+    /// The views the node reads before withdrawing fit an eth_call however many lines were claimed.
+    function test_vestingStaysWithdrawable_viewsAreBounded() public {
+        _manyClaims(3, 1000);
+        vm.cool(address(s));
+        uint256 g = gasleft();
+        s.vestedOf(contributor);
+        s.vestingOf(contributor);
+        assertLt(g - gasleft(), 200_000);
+    }
+
     function test_claim_noHolders_theirShareBurns() public {
         Signed memory x = _signed();
         _claim(x, 2);
@@ -582,35 +659,79 @@ contract LeanSettlementTest is Test {
         assertEq(usdc.balanceOf(BURN), 7 ether * 10 / 100);
     }
 
-    function test_claim_onlyPledgedHoldersShare() public {
-        // holder2 stops holding: holder1 takes the whole 5%.
+    /// One line naming `servers`, of 10 USDC on ENTRY_A, claimed by the test agent.
+    function _claimServedBy(address[] memory servers) internal {
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, 10 ether, true, servers);
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = _voucher(e0, 10 ether, Merkle.root(leaves));
+        s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
+    }
+
+    /// The serving share pays the node the line names as its server (R4.3, R7.6), and a seeder needs no record to
+    /// serve (R7.3): a server that never called holdRoute earns the 5%, and only the burn's own 5% burns.
+    function test_servingSharePaysTheNodeThatServed() public {
+        address[] memory hs = new address[](1);
+        hs[0] = holder3; // served the body, holds nothing on chain
+        uint256 burnBefore = usdc.balanceOf(BURN);
+        _claimServedBy(hs);
+        assertEq(earned(holder3), 0.5 ether, "the named server earns the whole serving share");
+        assertEq(usdc.balanceOf(BURN) - burnBefore, 0.5 ether, "only the burn share burns");
+        assertEq(earned(contributor), 5.5 ether);
+    }
+
+    /// A hold record decides no payout: a node that released its hold is still paid for a line naming it.
+    function test_servingShare_aReleasedHoldStillPaysTheNamedServer() public {
         vm.prank(holder2);
         s.releaseHold(ENTRY_A);
         Signed memory x = _signed();
         _claim(x, 0);
-        assertEq(earned(holder1), 0.5 ether);
-        assertEq(earned(holder2), 0);
+        assertEq(earned(holder1), 0.25 ether);
+        assertEq(earned(holder2), 0.25 ether);
         assertEq(earned(contributor), 5.5 ether);
     }
 
-    function test_claim_listedNonHoldersAndDuplicatesIgnored() public {
+    /// A server named twice counts once; the distinct servers split the share equally.
+    function test_servingShare_aServerNamedTwiceCountsOnce() public {
         address[] memory hs = new address[](4);
         hs[0] = holder1;
         hs[1] = holder1; // duplicate
-        hs[2] = holder3; // pledged, but does not hold ENTRY_A
+        hs[2] = holder3; // holds nothing, still a server the line names
         hs[3] = holder2;
+        _claimServedBy(hs);
+        uint256 each = uint256(0.5 ether) / 3;
+        assertEq(earned(holder1), each);
+        assertEq(earned(holder2), each);
+        assertEq(earned(holder3), each);
+    }
+
+    /// The payer chooses the line, so naming itself never wins it the serving share back: its own wallet, the agent
+    /// key that signed, another of its agent keys and the zero address are paid nothing, and that share burns.
+    function test_servingShare_aPayerNamingItselfRecoversNothing() public {
+        _authorize(payer, other, 1 ether, 0);
+        address[] memory hs = new address[](4);
+        hs[0] = payer;
+        hs[1] = agent;
+        hs[2] = other;
+        hs[3] = address(0);
+        uint256 burnBefore = usdc.balanceOf(BURN);
+        _claimServedBy(hs);
+        assertEq(earned(payer) + earned(agent) + earned(other) + earned(address(0)), 0, "no self-named server earns");
+        assertEq(usdc.balanceOf(BURN) - burnBefore, 1 ether, "the serving share burns with the burn share");
+        // Beside an honest server, only the honest one is paid, the whole share.
+        address[] memory mixed = new address[](2);
+        mixed[0] = payer;
+        mixed[1] = holder3;
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, 10 ether, true, hs);
+        ls[0] = LeanSettlement.Line(1, ENTRY_A, 10 ether, true, mixed);
         bytes32[] memory leaves = _tree(ls);
-        LeanSettlement.Voucher memory v = _voucher(e0, 10 ether, Merkle.root(leaves));
+        LeanSettlement.Voucher memory v = _voucher(e0, 20 ether, Merkle.root(leaves));
         s.claim(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
-        assertEq(earned(holder1), 0.25 ether);
-        assertEq(earned(holder2), 0.25 ether);
-        assertEq(earned(holder3), 0);
+        assertEq(earned(holder3), 0.5 ether);
+        assertEq(earned(payer), 0);
     }
 
     function test_claim_roundingDustToBurn() public {
-        _hold(holder3, ENTRY_A);
         address[] memory hs = new address[](3);
         hs[0] = holder1;
         hs[1] = holder2;
