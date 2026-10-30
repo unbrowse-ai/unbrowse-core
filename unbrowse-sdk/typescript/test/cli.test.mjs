@@ -31,6 +31,10 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
   assert.deepEqual(route(["passkey", "list"]), { program: "unbrowse-node", args: ["passkey", "list"] });
   assert.deepEqual(route(["session", "import", "github.com"]), { program: "unbrowse-node", args: ["session", "import", "github.com"] });
   assert.deepEqual(route(["telemetry", "off"]), { program: "unbrowse-node", args: ["telemetry", "off"] });
+  // The commands the node tells its owner to run.
+  assert.deepEqual(route(["update"]), { program: "unbrowse-node", args: ["update"] });
+  assert.deepEqual(route(["update", "channel", "canary"]), { program: "unbrowse-node", args: ["update", "channel", "canary"] });
+  assert.deepEqual(route(["restart"]), { program: "unbrowse-node", args: ["restart"] });
   // The most the node pays to fetch one route is the owner's setting, shown or set on the node.
   assert.deepEqual(route(["max-fetch"]), { program: "unbrowse-node", args: ["max-fetch"] });
   assert.deepEqual(route(["max-fetch", "0.1"]), { program: "unbrowse-node", args: ["max-fetch", "0.1"] });

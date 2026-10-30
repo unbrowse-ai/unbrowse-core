@@ -498,6 +498,10 @@ class Pricing(TypedDict):
     lines: int
 
 
+class RestartResult(TypedDict):
+    into: str
+
+
 class Restored(TypedDict):
     address: str
     previous: Optional[str]
@@ -576,6 +580,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     peer_network: bool
     light: bool
     auto_update: bool
+    update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
     chain: str
@@ -618,6 +623,7 @@ class _SettingsRequired(TypedDict):
     peer_network: bool
     light: bool
     auto_update: bool
+    update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
     chain: str
@@ -746,6 +752,8 @@ class UpdateStatus(TypedDict):
     checking: bool
     ready: Optional[str]
     error: Optional[str]
+    channel: Optional[str]
+    halted: Optional[str]
 
 
 class VaultImport(TypedDict):
@@ -915,6 +923,7 @@ OWNER_WEB: Dict[str, str] = {
     "post_bond": "sent",
     "request_unbond": "sent",
     "request_withdraw": "sent",
+    "restart": "sent",
     "routes": "sent",
     "routes_on_chain": "sent",
     "save_settings": "sent",
@@ -926,6 +935,7 @@ OWNER_WEB: Dict[str, str] = {
     "sites": "sent",
     "unbond": "sent",
     "unlink": "sent",
+    "update_now": "sent",
     "update_status": "sent",
     "vault_add": "sent",
     "vault_code": "sent",
@@ -1116,6 +1126,10 @@ class OwnerCommands:
         """Asks to take USDC out of the deposit, which withdraw completes two epochs later."""
         return self.command("request_withdraw", {"amount": amount})
 
+    def restart(self) -> RestartResult:
+        """Restarts the node once no call is under way: into the newest release unpacked here, else the same one."""
+        return self.command("restart")
+
     def routes(self) -> List[KeptRoute]:
         """Every route the node keeps, with its steps, its record of calls and its listing."""
         return self.command("routes")
@@ -1159,6 +1173,10 @@ class OwnerCommands:
     def unlink(self) -> Dict[str, Any]:
         """Forgets the owner's signature, leaving the wallet itself untouched."""
         return self.command("unlink")
+
+    def update_now(self) -> UpdateStatus:
+        """Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way."""
+        return self.command("update_now")
 
     def update_status(self) -> UpdateStatus:
         """The node's own updates: the version running, the newest out, and one waiting to restart into."""

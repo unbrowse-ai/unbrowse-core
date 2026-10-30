@@ -6,6 +6,7 @@ the next beside itself.
   unbrowse app                    open the window (it starts the node when none is running)
   unbrowse start                  run the node without the window
   unbrowse agent|vault|wallet|share|start-funds|max-fetch ...  the node's own commands
+  unbrowse update [channel ...] | unbrowse restart  check for a newer release now, or restart the running node
   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
   unbrowse where                  where the programs are
   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
@@ -21,7 +22,10 @@ from typing import List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
-NODE_COMMANDS = {"agent", "chain", "max-fetch", "network", "passkey", "session", "share", "start-funds", "telemetry", "terms", "vault", "wallet"}
+NODE_COMMANDS = {
+    "agent", "chain", "max-fetch", "network", "passkey", "restart", "session", "share", "start-funds", "telemetry", "terms", "update", "vault",
+    "wallet",
+}
 WINDOWS = sys.platform == "win32"
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
