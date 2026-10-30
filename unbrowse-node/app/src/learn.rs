@@ -216,14 +216,22 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     let capture_dir = std::env::temp_dir().join("unbrowse-node-walks");
     let _ = std::fs::create_dir_all(&capture_dir);
     let session = format!("learn_{id}");
+    // The site's profile opens in one browser at a time: a walk works in a browser already running in it, in a tab of
+    // its own, else waits for another walk launched in it to end before launching its own.
+    let profile = store::home().join("profiles").join(&host);
+    let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::browser_in(&host, &profile));
+    let _profile = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile));
+    if _profile.is_some() {
+        cdp_endpoint = crate::browse::browser_in(&host, &profile);
+    }
     let mut mint = BrowserMint {
         browser: "in-process".into(),
         session: session.clone(),
         capture_dir: capture_dir.clone(),
-        profile: Some(store::home().join("profiles").join(&host).to_string_lossy().into_owned()),
+        profile: Some(profile.to_string_lossy().into_owned()),
         _host: host.clone(),
         user_agent: None,
-        cdp_endpoint: std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::cdp_of(&host)),
+        cdp_endpoint,
         frames: None,
     };
     let log = capture_dir.join(format!("{session}.jsonl"));

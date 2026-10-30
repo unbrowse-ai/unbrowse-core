@@ -39,7 +39,9 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
      `page` is a snapshot of it. Go to step 2.
 2. **Drive the page when it needs hands.** `unbrowse_browse` (`click`, `fill`, `press`, `snapshot -i`), never another
    browser. The node learns from every step: the call your steps send becomes a route, named in the reply's
-   `learned`. From then on, `unbrowse_do` with the same goal calls it.
+   `learned`. From then on, `unbrowse_do` with the same goal calls it. Your MCP session has its own tab in each
+   site's browser, so other agents on the same site never move your page; pass `session` to keep two pages of your
+   own apart. A script (`eval`) has 30 s; `["eval", "--timeout", "120000", "<js>"]` gives it longer.
 3. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
    `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
    hold the id; `unbrowse_search` lists what the node knows, and other nodes' routes for a site you name in the query.

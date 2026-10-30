@@ -28,6 +28,7 @@
       "args": [
         "goal",
         "inputs",
+        "session",
         "url"
       ],
       "required": [
@@ -46,6 +47,7 @@
       "args": [
         "do",
         "goal",
+        "session",
         "site"
       ],
       "required": [

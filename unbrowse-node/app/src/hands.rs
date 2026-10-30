@@ -322,6 +322,8 @@ pub fn frame(walk: &str) -> Option<Vec<u8>> {
 #[derive(Clone)]
 struct Watch {
     site: String,
+    /// The page shown: the tab of the session that acted on the site last or asked for the owner.
+    target: String,
     client: Arc<CdpClient>,
     session: String,
     /// The page's viewport in CSS pixels, from its latest picture.
@@ -333,14 +335,21 @@ struct Watch {
 
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 
-/// The page target to show: the one the node's browsing has attached to, else the first page.
-pub fn pick_page(targets: &Value) -> Option<String> {
+/// The page target to show: `front` (the tab of the session that acted on the site last, or asked for the owner),
+/// else the one the node's browsing has attached to, else the first page.
+pub fn pick_page(targets: &Value, front: Option<&str>) -> Option<String> {
     let pages: Vec<&Value> = targets
         .pointer("/targetInfos")
         .and_then(|t| t.as_array())
         .map(|t| t.iter().filter(|t| t["type"] == "page" && !t["url"].as_str().unwrap_or_default().starts_with("devtools://")).collect())
         .unwrap_or_default();
-    pages.iter().find(|t| t["attached"] == true).or(pages.first()).and_then(|t| t["targetId"].as_str()).map(String::from)
+    pages
+        .iter()
+        .find(|t| front.is_some() && t["targetId"].as_str() == front)
+        .or(pages.iter().find(|t| t["attached"] == true))
+        .or(pages.first())
+        .and_then(|t| t["targetId"].as_str())
+        .map(String::from)
 }
 
 fn current(site: &str) -> Option<Watch> {
@@ -349,19 +358,23 @@ fn current(site: &str) -> Option<Watch> {
 
 /// Shows `site`'s page to the owner: a live picture, a few a second, until `stop` or another site is watched.
 pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
-    if let Some(w) = current(site) {
+    let s = site.to_string();
+    let (ws, front) = tokio::task::spawn_blocking(move || {
+        let front = crate::browse::front_tab(&s).and_then(|tab| crate::browse::target_of(&s, &tab));
+        (crate::browse::cdp_of(&s), front)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    // The picture already shows this site's page: kept, unless another session's tab has come to the front.
+    if let Some(w) = current(site).filter(|w| front.as_ref().is_none_or(|f| *f == w.target)) {
         *w.touched.lock().unwrap() = Instant::now();
         return Ok(state(site, &w));
     }
     stop();
-    let s = site.to_string();
-    let ws = tokio::task::spawn_blocking(move || crate::browse::cdp_of(&s))
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site (unbrowse_browse open <url>)"))?;
+    let ws = ws.ok_or_else(|| format!("{site}'s browser isn't open: it opens when an agent browses the site (unbrowse_browse open <url>)"))?;
     let client = Arc::new(CdpClient::connect(&ws).await?);
     let targets = client.send_command("Target.getTargets", Some(json!({})), None).await?;
-    let target = pick_page(&targets).ok_or("no page is open in that browser")?;
+    let target = pick_page(&targets, front.as_deref()).ok_or("no page is open in that browser")?;
     let attached = client.send_command("Target.attachToTarget", Some(json!({ "targetId": target, "flatten": true })), None).await?;
     let session = attached["sessionId"].as_str().ok_or("the browser didn't let the window attach")?.to_string();
     let _ = client.send_command("Page.enable", None, Some(&session)).await;
@@ -387,6 +400,7 @@ pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
     let (stop_tx, stop_rx) = oneshot::channel();
     let w = Watch {
         site: site.to_string(),
+        target: target.clone(),
         client,
         session,
         viewport: Arc::new(Mutex::new(viewport)),
@@ -668,7 +682,7 @@ pub async fn list() -> Value {
             .map(|site| {
                 let url = match &w2 {
                     Some((s, u)) if *s == site && !u.is_empty() => u.clone(),
-                    _ => crate::browse::page_url(&site).unwrap_or_default(),
+                    _ => crate::browse::page_url(&site, crate::browse::front_tab(&site).as_deref()).unwrap_or_default(),
                 };
                 json!({ "site": site, "url": url, "held": held(&site), "walk": walk_of(&site) })
             })
@@ -838,10 +852,14 @@ mod tests {
             { "targetId": "t1", "type": "page", "url": "https://a.example/other", "attached": false },
             { "targetId": "t2", "type": "page", "url": "https://a.example/login", "attached": true },
         ]});
-        assert_eq!(pick_page(&targets).as_deref(), Some("t2"));
+        assert_eq!(pick_page(&targets, None).as_deref(), Some("t2"));
+        // The tab of the session that asked for the owner is the one shown, whichever the node attached to.
+        assert_eq!(pick_page(&targets, Some("t1")).as_deref(), Some("t1"));
+        assert_eq!(pick_page(&targets, Some("sw")).as_deref(), Some("t2"), "only a page is shown");
+        assert_eq!(pick_page(&targets, Some("gone")).as_deref(), Some("t2"));
         let none_attached = json!({ "targetInfos": [{ "targetId": "t1", "type": "page", "url": "https://a.example/", "attached": false }] });
-        assert_eq!(pick_page(&none_attached).as_deref(), Some("t1"));
-        assert_eq!(pick_page(&json!({ "targetInfos": [] })), None);
+        assert_eq!(pick_page(&none_attached, None).as_deref(), Some("t1"));
+        assert_eq!(pick_page(&json!({ "targetInfos": [] }), None), None);
     }
 
     #[test]
