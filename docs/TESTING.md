@@ -25,7 +25,7 @@ builds, so wall times run high.
 
 | Suite | Where | Command | Result | In CI |
 |---|---|---|---|---|
-| The node | `unbrowse-node/` | `cargo test --workspace --locked` | 563 passed, 34 ignored on 31 October; 1 min 51 s once built | `node` job, macOS |
+| The node | `unbrowse-node/` | `cargo test --workspace --locked` | 564 passed, 36 ignored on 31 October; 1 min 51 s once built | `node` job, macOS |
 | The node's ignored tests | `unbrowse-node/` | one per process (§3) | the ones run passed | no |
 | The browser engine | `unbrowse-browser/core`, `unbrowse-browser/cli` | `cargo test --locked` | not run here | `engine` job |
 | The contracts | `unbrowse-settlement/` | `forge test` | 312 passed in 10 suites; 14 min 15 s | `settlement` job |
@@ -60,7 +60,7 @@ cargo test -p unbrowse-node-app <filter> # one crate, a name filter
 | `crates/core` | `unbrowse-core` | 21 | `keychain.rs` (1, ignored) | 20 passed, 1 ignored |
 | `crates/learn` | `unbrowse-learn` | 162 | `learn_shop.rs` (3), `replay_shop.rs` (4) | 161 passed, 1 ignored; the shop tests 3 and 4 |
 | `crates/net` | `unbrowse-net` | 26 | `bodies.rs` (3), `liveness.rs` (6), `network.rs` (2) | all passed |
-| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 330 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 298 passed and 29 ignored in `unbrowse-node`, 3 in `unb`, and the 8 CLI tests (31 October, with the body store's 3) |
+| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 333 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 299 passed and 31 ignored in `unbrowse-node`, 3 in `unb`, and the 8 CLI tests (31 October, with the body store's 3) |
 
 `learn_shop` and `replay_shop` drive the real browser. They find it at `UNBROWSE_BROWSER`, else
 `unbrowse-browser/cli/target/debug/agent-browser` (`crates/learn/tests/common/agent.rs`), and fail without it rather
