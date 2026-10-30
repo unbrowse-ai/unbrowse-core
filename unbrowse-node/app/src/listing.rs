@@ -254,6 +254,13 @@ pub fn load_book(chain: &chain::Chain) -> Book {
     chain.deployed().map(|d| store::read_json(&book_path(&d))).unwrap_or_default()
 }
 
+/// Writes `book` as this node's for the chain's deployment, as `publish` leaves it: a test that needs listings of the
+/// node's own without posting them.
+#[cfg(test)]
+pub(crate) fn keep_book(chain: &chain::Chain, book: &Book) {
+    store::write_json(&book_path(&chain.deployed().unwrap()), book).unwrap();
+}
+
 impl Book {
     /// The version a listing of `content_id` for `route_id` takes, and the one it supersedes: the next after this
     /// node's latest for the route, or `None` when the latest already lists that very body.

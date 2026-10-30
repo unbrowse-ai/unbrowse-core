@@ -180,6 +180,12 @@ Already done in the same spirit:
   - Pinned bodies survive.
   - A restart keeps the accounting right.
 - **Spec:** an informative note under R7.18.
+- **Status: built** (branch `bounded-store`). `share::trim`, `share::body_store`, `store::over_bound`,
+  `store::body_bound`, `recipe::kept_bodies` and `recipe::used_body`; `share::provide` and `provide_all` announce only
+  bodies on disk and not set aside. Pinned: every body the node lists, and a body a route made from it was called or
+  fetched within 7 days (`PINNED_FOR`). Tests in `app/src/share.rs`:
+  `a_full_store_lets_go_of_the_least_recently_used_unpinned_body_and_stops_providing_it`,
+  `a_restart_keeps_the_store_accounting_right` and `a_node_announces_only_bodies_it_would_serve`.
 
 ## 7. Reputation from paid, passed uses
 
