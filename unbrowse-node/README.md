@@ -281,10 +281,20 @@ faucet mints test USDC and UNB. On Arc, Settlement is built on the network's own
 decimals, and the node counts each token in its own (the deployment records USDC's; UNB and the gas are 18).
 `unbrowse-node chain deploy --pool <usdc> <unb>` seeds the stand-in pool beside it from the deployer's own USDC.
 
-On a live network every write costs real gas, paid by the node's own key, and the node sends nothing while it holds
-less than about 0.05 USDC of it. [docs/MONEY.md](../docs/MONEY.md) lists every action that needs gas or tokens, what
-each costs (measured), which the node does by itself and which wait for the owner, where a fee goes, and the start
-grant a new owner gets by signing in.
+On a live network every write costs real gas, paid by the node's own key unless the sponsor pays it (below), and a
+write the node can't pay for is never sent from its key. [docs/MONEY.md](../docs/MONEY.md) lists every action that
+needs gas or tokens, what each costs (measured), which the node does by itself and which wait for the owner, where a
+fee goes, and the sponsored start a new owner gets by signing in.
+
+The node's own address, the key that signs its writes and pays their gas, is what to send gas to:
+
+```bash
+unbrowse-node wallet                     # the address, the linked owner wallet, the network and the gas held there
+unbrowse-node wallet address --copy      # the address alone, to pipe, and on the clipboard
+```
+
+Both read the root key store, so they work with no node running, and print nothing secret. The window shows the same
+address with a copy button in the sidebar, the Wallet's Identity panel and the sponsored start.
 
 ### Sharing the routes it learns
 
