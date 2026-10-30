@@ -8,8 +8,9 @@
 //! is cheaper than Arc, never dearer. The node never sets fees by hand; its estimates are twice the base fee Arc
 //! reports plus a tip, which clears the floor. Agents' payments are real
 //! running vouchers: each paid detail fetch adds a receipt line, the agent's key signs the voucher, and the node
-//! claims the passed lines from the contract, which splits each one 60% contributor, 30% the site's escrow, 10%
-//! holders. Arc testnet is the same contracts at another RPC URL.
+//! claims the passed lines from the contract, which splits each one 55% contributor, 30% the site's escrow, 5%
+//! platform, 5% the serving holders and 5% burned (spec §47.2). Fees settle in USDC and the bond in UNB (spec §41).
+//! Arc testnet is the same contracts at another RPC URL.
 //!
 //! A node can instead run on a live Arc network (`chain` in Settings, or `UNBROWSE_CHAIN`): then no Anvil is started,
 //! every call goes to the network's RPC, and the contracts are the ones every node on that network shares, read from
@@ -47,17 +48,22 @@ sol!(
     UNB,
     "contracts/UNB.json"
 );
+sol!(
+    #[sol(rpc)]
+    USDC,
+    "contracts/USDC.json"
+);
 
 /// The devnet's port; `UNBROWSE_DEVNET_PORT` moves it (tests run their own chain beside the app's).
 fn port() -> u16 {
     std::env::var("UNBROWSE_DEVNET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8546)
 }
-/// Spec values (§26): a 24-hour epoch, a listing pledge worth $1 and a holding pledge worth $0.10 at the assumed
-/// price of $0.001 a UNB, released two epochs after the entry leaves.
+/// Spec values (§26, protocol/params.toml [bond], [claims]): a 24-hour epoch, one entry bond per wallet with a
+/// 50,000 UNB floor and a 250,000 UNB opening price, unbonding over 30 epochs (it must outlast the 14-epoch vesting).
 const EPOCH: u64 = 86_400;
-pub const P_LIST: u64 = 1_000;
-pub const P_HOLD: u64 = 100;
-const UNBOND: u64 = 2;
+pub const BOND_FLOOR: u64 = 50_000;
+pub const BOND_OPEN: u64 = 250_000;
+const UNBOND: u64 = 30;
 
 /// Where the node keeps what it signed and is owed on the chain it runs on: the devnet's folder, or one for each live
 /// network, so a receipt made on one chain is never claimed on another.
@@ -205,6 +211,7 @@ pub fn to_f(x: U256) -> f64 {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Deployment {
+    pub usdc: Address,
     pub unb: Address,
     pub settlement: Address,
     pub chain_id: u64,
@@ -216,9 +223,10 @@ pub struct Deployment {
 
 /// What the node's contracts are, by their creation code.
 fn code_hash() -> String {
-    let mut both = LeanSettlement::BYTECODE.to_vec();
-    both.extend_from_slice(&UNB::BYTECODE);
-    format!("{:#x}", keccak256(&both))
+    let mut all = LeanSettlement::BYTECODE.to_vec();
+    all.extend_from_slice(&UNB::BYTECODE);
+    all.extend_from_slice(&USDC::BYTECODE);
+    format!("{:#x}", keccak256(&all))
 }
 
 pub struct Chain {
@@ -503,8 +511,8 @@ impl Chain {
     }
 }
 
-/// Deploys UNB and LeanSettlement signed by `signer`, with the spec's constructor values: the signer owns UNB's faucet
-/// and is Settlement's admin and platform-share recipient.
+/// Deploys the test USDC, UNB and LeanSettlement signed by `signer`, with the spec's constructor values: the signer
+/// owns both tokens' faucets and is Settlement's admin and platform-share recipient.
 async fn deploy_as(signer: PrivateKeySigner, gas: u64) -> Result<Deployment, String> {
     let platform = signer.address();
     let p = paying(signer, gas).await?;
@@ -514,9 +522,14 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64) -> Result<Deployment, Str
         }
         r.contract_address.ok_or_else(|| format!("deploying {what}: no contract address"))
     };
+    // Fees settle in USDC and the bond in UNB (spec §41). Both are the test tokens, on a live network too: the node
+    // counts every amount in 18 decimals, as they do, and a network's own USDC (6 decimals on Arc) needs the node to
+    // count it as it is first.
+    let pending = USDC::deploy_builder(&p).send().await.map_err(|e| format!("deploy USDC: {e}"))?;
+    let usdc = made("USDC", &pending.get_receipt().await.map_err(|e| format!("deploy USDC: {e}"))?)?;
     let pending = UNB::deploy_builder(&p).send().await.map_err(|e| format!("deploy UNB: {e}"))?;
     let token = made("UNB", &pending.get_receipt().await.map_err(|e| format!("deploy UNB: {e}"))?)?;
-    let pending = LeanSettlement::deploy_builder(&p, token, EPOCH, unb(P_LIST as f64), unb(P_HOLD as f64), UNBOND, platform)
+    let pending = LeanSettlement::deploy_builder(&p, usdc, token, EPOCH, unb(BOND_FLOOR as f64), unb(BOND_OPEN as f64), UNBOND, platform)
         .send()
         .await
         .map_err(|e| format!("deploy Settlement: {e}"))?;
@@ -525,7 +538,7 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64) -> Result<Deployment, Str
     // Settlement's logs start in the block that made it.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
     let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
-    Ok(Deployment { unb: token, settlement, chain_id, block, code: code_hash() })
+    Ok(Deployment { usdc, unb: token, settlement, chain_id, block, code: code_hash() })
 }
 
 /// Deploys the contracts every node on a live network shares, signed by the owner's key: UNB, whose faucet the owner
@@ -701,21 +714,28 @@ pub struct WalletView {
     pub block: u64,
     pub epoch: u64,
     pub epoch_ends_in: u64,
+    pub usdc: String,
     pub unb: String,
     pub settlement: String,
     /// UNB in the owner's wallet.
     pub held: f64,
+    pub unb_held: f64,
     pub deposit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
-    pub pledged: f64,
-    pub locked: f64,
-    pub free: f64,
-    pub unpledging: f64,
-    pub unpledge_epoch: u64,
-    pub p_list: f64,
-    pub p_hold: f64,
+    /// The wallet's one entry bond (§33.2), all in UNB: what it has posted and withheld, its target, its base (join)
+    /// price, and any stake on its way out. The network join price is what a new wallet would pay to join now.
+    pub bond_filled: f64,
+    pub bond_target: f64,
+    pub bond_base: f64,
+    pub bond_unbonding: f64,
+    pub bond_unbond_epoch: u64,
+    pub bond_join_epoch: u64,
+    pub join_price: f64,
     pub earned: Earned,
+    /// Earnings still vesting (locked until §33's vesting window passes) and those vested and withdrawable now, in USDC.
+    pub vesting: f64,
+    pub vested: f64,
     /// The node's detail fee, for every route it lists, and how it moves.
     pub fee: f64,
     pub pricing: store::Pricing,
@@ -736,13 +756,15 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    let t = UNB::new(d.unb, &p);
     let epoch: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
     let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
-    let pl = s.pledges(me).call().await.map_err(|e| e.to_string())?;
-    let unp = s.unpledging(me).call().await.map_err(|e| e.to_string())?;
-    let held = t.balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let bond = s.bondOf(me).call().await.map_err(|e| e.to_string())?;
+    let join_price = s.joinPriceNow().call().await.map_err(|e| e.to_string())?;
+    let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let unb_held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let vesting = s.vestingOf(me).call().await.map_err(|e| e.to_string())?;
+    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
     let block = p.get_block_number().await.map_err(|e| e.to_string())?;
     Ok(WalletView {
         address: format!("{me:#x}"),
@@ -750,20 +772,24 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         block,
         epoch,
         epoch_ends_in: (epoch + 1) * EPOCH - now.min((epoch + 1) * EPOCH),
+        usdc: format!("{:#x}", d.usdc),
         unb: format!("{:#x}", d.unb),
         settlement: format!("{:#x}", d.settlement),
         held: to_f(held),
+        unb_held: to_f(unb_held),
         deposit: to_f(acct.balance),
         pending_withdrawal: to_f(acct.pending),
         withdraw_epoch: acct.availableAt,
-        pledged: to_f(pl.total),
-        locked: to_f(pl.locked),
-        free: to_f(pl.free),
-        unpledging: to_f(unp.amount),
-        unpledge_epoch: unp.availableAt,
-        p_list: P_LIST as f64,
-        p_hold: P_HOLD as f64,
+        bond_filled: to_f(bond.filled),
+        bond_target: to_f(bond.target),
+        bond_base: to_f(bond.base),
+        bond_unbonding: to_f(bond.unbonding),
+        bond_unbond_epoch: bond.unbondAt,
+        bond_join_epoch: bond.joinedEpoch,
+        join_price: to_f(join_price),
         earned: earned(&p, &d, me).await.unwrap_or_default(),
+        vesting: to_f(vesting),
+        vested: to_f(vested),
         fee: to_f(s.feeOf(me).call().await.map_err(|e| e.to_string())?),
         pricing: store::load_pricing(),
     })
@@ -785,14 +811,14 @@ async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned
             None => 0,
         };
         if e.contributor == me {
-            // The contributor's 60%; holder shares the contributor didn't hold also fall to it (see _payHolders).
-            out.entries += amount * 0.6;
+            // The contributor's 55% (§47.2); any serving-holders' share no one held falls to the burn, not here.
+            out.entries += amount * 0.55;
             out.lines += 1;
-            *days.entry(block_ts / EPOCH).or_default() += amount * 0.6;
+            *days.entry(block_ts / EPOCH).or_default() += amount * 0.55;
         }
         if s.holding(me, ev.entryId).call().await.unwrap_or(false) {
-            out.holding += amount * 0.1;
-            *days.entry(block_ts / EPOCH).or_default() += amount * 0.1;
+            out.holding += amount * 0.05;
+            *days.entry(block_ts / EPOCH).or_default() += amount * 0.05;
         }
     }
     out.by_day = days.into_iter().collect();
@@ -804,30 +830,41 @@ async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned
 pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
-    let (minter, what, note) = match chain.network() {
-        None => (deployer()?, "Test UNB from the devnet faucet".to_string(), "Devnet only: on Arc the node buys UNB through the pool".to_string()),
+    match chain.network() {
+        // The devnet's deployer owns both test tokens and mints them.
+        None => {
+            let p = as_signer(deployer()?).await?;
+            let _ = send!(USDC::new(d.usdc, &p).faucet(me, unb(amount)), "the USDC faucet");
+            let tx = send!(UNB::new(d.unb, &p).faucet(me, unb(amount)), "the UNB faucet");
+            log("Test USDC and UNB from the devnet faucet", "deposit", Some(amount), &tx, Some("Devnet only: on Arc you fund USDC and buy UNB through the pool".into()));
+            Ok(tx)
+        }
+        // On a live network only a token this node's owner deployed mints: the test UNB, and a test USDC where the
+        // network had no USDC of its own. The network's own USDC is funded from its faucet, never minted here.
         Some(net) => {
             let read = ProviderBuilder::new().connect_http(url());
             let owner = UNB::new(d.unb, &read).owner().call().await.map_err(|e| e.to_string())?;
             if owner != me {
                 return Err(format!("test UNB on {} is minted only by whoever deployed it there ({owner:#x}); this node's owner didn't", net.name));
             }
-            (owner_signer(keys)?, format!("Test UNB from the {} faucet", net.name), "Minted by UNB's owner, who deployed it".to_string())
+            let p = as_signer(owner_signer(keys)?).await?;
+            if d.usdc != net.usdc && USDC::new(d.usdc, &read).owner().call().await.ok() == Some(me) {
+                let _ = send!(USDC::new(d.usdc, &p).faucet(me, unb(amount)), "the USDC faucet");
+            }
+            let tx = send!(UNB::new(d.unb, &p).faucet(me, unb(amount)), "the UNB faucet");
+            log(&format!("Test UNB from the {} faucet", net.name), "deposit", Some(amount), &tx, Some("Minted by UNB's owner, who deployed it".into()));
+            Ok(tx)
         }
-    };
-    let p = as_signer(minter).await?;
-    let t = UNB::new(d.unb, &p);
-    let tx = send!(t.faucet(me, unb(amount)), "the faucet");
-    log(&what, "deposit", Some(amount), &tx, Some(note));
-    Ok(tx)
+    }
 }
 
-/// Approves the Settlement contract to pull `amount` from the owner's wallet, if it can't already.
-async fn approve(p: &impl Provider, d: &Deployment, me: Address, amount: U256) -> Result<(), String> {
-    let t = UNB::new(d.unb, p);
-    let allowed = t.allowance(me, d.settlement).call().await.map_err(|e| e.to_string())?;
+/// Approves the Settlement to pull `amount` of `token` (USDC for deposits, UNB for the bond) from the owner, if it
+/// can't already. USDC and UNB share the ERC-20 allowance ABI.
+async fn approve(p: &impl Provider, settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
+    let t = UNB::new(token, p);
+    let allowed = t.allowance(me, settlement).call().await.map_err(|e| e.to_string())?;
     if allowed < amount {
-        let _ = send!(t.approve(d.settlement, U256::MAX), "approving UNB");
+        let _ = send!(t.approve(settlement, U256::MAX), "approving the token");
     }
     Ok(())
 }
@@ -837,9 +874,9 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let signer = owner_signer(keys)?;
     let me = signer.address();
     let p = as_signer(signer).await?;
-    approve(&p, &d, me, unb(amount)).await?;
+    approve(&p, d.settlement, d.usdc, me, unb(amount)).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).deposit(unb(amount)), "the deposit");
-    log("Moved UNB into your agents' deposit", "deposit", Some(amount), &tx, None);
+    log("Moved USDC into your agents' deposit", "deposit", Some(amount), &tx, None);
     Ok(tx)
 }
 
@@ -859,30 +896,30 @@ pub async fn withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Str
     Ok(tx)
 }
 
-pub async fn pledge(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
+pub async fn post_bond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let signer = owner_signer(keys)?;
     let me = signer.address();
     let p = as_signer(signer).await?;
-    approve(&p, &d, me, unb(amount)).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).pledge(unb(amount)), "the pledge");
-    log("Pledged UNB", "pledge", Some(-amount), &tx, Some("Lets the node list entries and hold routes; never raises what it earns".into()));
+    approve(&p, d.settlement, d.unb, me, unb(amount)).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).postBond(unb(amount)), "posting the bond");
+    log("Posted UNB to the bond", "bond", Some(-amount), &tx, Some("One bond backs every entry; a full bond stops claims being withheld, and it never raises what you earn".into()));
     Ok(tx)
 }
 
-pub async fn request_unpledge(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
+pub async fn request_unbond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).requestUnpledge(unb(amount)), "the unpledge request");
-    log("Asked to unpledge UNB", "pledge", None, &tx, None);
+    let tx = send!(LeanSettlement::new(d.settlement, &p).requestUnbond(unb(amount)), "the unbond request");
+    log("Asked to unbond UNB", "bond", None, &tx, Some("Only bond above the target can leave; it returns after the unbonding delay".into()));
     Ok(tx)
 }
 
-pub async fn unpledge(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
+pub async fn unbond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).unpledge(), "the unpledge");
-    log("Unpledged UNB", "pledge", None, &tx, None);
+    let tx = send!(LeanSettlement::new(d.settlement, &p).unbond(), "the unbond");
+    log("Unbonded UNB", "bond", None, &tx, None);
     Ok(tx)
 }
 
@@ -897,7 +934,7 @@ pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &
     let s = LeanSettlement::new(d.settlement, &p);
     let id = entry_id(route_id);
     let tx = send!(s.listEntry(id, domain.to_ascii_lowercase(), what.to_string()), "listing the entry");
-    log(&format!("Listed {what}"), "list", Some(-(P_LIST as f64)), &tx, Some(format!("{P_LIST} UNB listing pledge locked")));
+    log(&format!("Listed {what}"), "list", None, &tx, Some("Lists at the node's fee; the first listing joins the network and fixes the bond's base price (no bond up front)".into()));
     Ok(tx)
 }
 
@@ -956,7 +993,7 @@ pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id:
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).delistEntry(entry_id(route_id)), "delisting the entry");
-    log(&format!("Delisted {what}"), "list", None, &tx, Some(format!("The {P_LIST} UNB pledge unbonds for {UNBOND} epochs")));
+    log(&format!("Delisted {what}"), "list", None, &tx, Some("One bond stands behind all your entries, so delisting unbonds nothing".into()));
     Ok(tx)
 }
 
@@ -966,7 +1003,26 @@ pub async fn hold(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, o
     let s = LeanSettlement::new(d.settlement, &p);
     let id = entry_id(route_id);
     let tx = if on { send!(s.holdRoute(id), "holding the route") } else { send!(s.releaseHold(id), "releasing the route") };
-    log(if on { "Started holding a route" } else { "Stopped holding a route" }, "pledge", None, &tx, Some(format!("{P_HOLD} UNB holding pledge")));
+    log(if on { "Started holding a route" } else { "Stopped holding a route" }, "bond", None, &tx, Some("Holding locks nothing: one bond per wallet backs serving too".into()));
+    Ok(tx)
+}
+
+/// Whether `holder` is registered on-chain as a holder of the entry `entry_id_hex`.
+pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
+    LeanSettlement::new(d.settlement, &p).holding(holder, id).call().await.map_err(|e| e.to_string())
+}
+
+/// Holds or releases another contributor's entry by its id (the §6 serving role): registering as a holder of a route
+/// this node did not contribute, so a line it serves names it among the holders and it earns the serving share.
+pub async fn hold_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry_id_hex: &str, on: bool) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
+    let tx = if on { send!(s.holdRoute(id), "holding a route") } else { send!(s.releaseHold(id), "releasing a route") };
     Ok(tx)
 }
 
@@ -1380,7 +1436,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         ms: None,
         unb: Some(total),
         tx: Some(tx.clone()),
-        note: Some("Split on chain: 60% contributor, 30% the site's escrow, 10% holders".into()),
+        note: Some("Split on chain (USDC): 55% contributor, 30% the site escrow, 5% platform, 5% serving holders, 5% burned".into()),
     });
     Ok(Some(tx))
 }
@@ -1534,10 +1590,37 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
             ms: None,
             unb: Some(total),
             tx: Some(tx.clone()),
-            note: Some("Paid from the callers' deposits: 60% contributor, 30% the site's escrow, 10% holders".into()),
+            note: Some("Paid from the callers' deposits in USDC: 55% contributor, 30% the site escrow, 5% platform, 5% serving holders, 5% burned".into()),
         });
     }
     Ok(tx)
+}
+
+/// Withdraws every earning that has vested (§33: earnings vest before they can be drawn), paying it out in USDC.
+/// Earnings still vesting stay in the contract, where a fraud proof can still claw them back.
+pub async fn withdraw_vested(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
+    if vested.is_zero() {
+        return Ok(None);
+    }
+    let tx = send!(s.withdrawVested(), "withdrawing vested earnings");
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: "Settlement".into(),
+        what: "Withdrew vested earnings".into(),
+        kind: "claim".into(),
+        result: "done".into(),
+        ms: None,
+        unb: Some(to_f(vested)),
+        tx: Some(tx.clone()),
+        note: Some("Paid in USDC from earnings that cleared the §33 vesting window".into()),
+    });
+    Ok(Some(tx))
 }
 
 /// What a payer can still be drawn on for: its deposit less any withdrawal it has asked for.
@@ -1722,7 +1805,7 @@ mod tests {
         assert!(f.deployment.is_none(), "absent: no deployment recorded");
         assert_eq!(f.registry_from, Some(7));
 
-        let d = Deployment { unb: Address::repeat_byte(1), settlement: Address::repeat_byte(2), chain_id: net.chain_id, block: 9, code: code_hash() };
+        let d = Deployment { usdc: Address::repeat_byte(3), unb: Address::repeat_byte(1), settlement: Address::repeat_byte(2), chain_id: net.chain_id, block: 9, code: code_hash() };
         let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
         store::write_json(&home, &mine).unwrap();
         let f = read_network_file(net, &home, shipped).unwrap();
@@ -1837,13 +1920,13 @@ mod tests {
         drop(chain);
         let chain = Chain::default();
         assert_eq!(chain.start().await.unwrap().map(|d| d.settlement), Some(d.settlement));
-        faucet(&chain, &keys, 5_000.0).await.unwrap();
+        faucet(&chain, &keys, 300_000.0).await.unwrap();
         deposit(&chain, &keys, 1_000.0).await.unwrap();
-        pledge(&chain, &keys, 2_000.0).await.unwrap();
+        post_bond(&chain, &keys, BOND_OPEN as f64).await.unwrap();
         set_fee(&chain, &keys, 0.5, None).await.unwrap();
         list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
         let w = wallet(&chain, &keys).await.unwrap();
-        assert_eq!((w.chain_id, w.deposit, w.locked), (net.chain_id, 1_000.0, P_LIST as f64));
+        assert_eq!((w.chain_id, w.deposit, w.bond_filled), (net.chain_id, 1_000.0, BOND_OPEN as f64));
         assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
 
         // Another owner: UNB's faucet isn't theirs, and with no gas a write is refused and nothing pays it.
@@ -2040,17 +2123,21 @@ mod tests {
         let d = chain.start().await.expect("chain").expect("the devnet's contracts");
         println!("deployed UNB {:#x} Settlement {:#x}", d.unb, d.settlement);
 
-        faucet(&chain, &keys, 50_000.0).await.unwrap();
+        // Enough UNB to fill the entry bond so claims aren't withheld; USDC for the deposit.
+        faucet(&chain, &keys, 300_000.0).await.unwrap();
         deposit(&chain, &keys, 20_000.0).await.unwrap();
-        pledge(&chain, &keys, 2_000.0).await.unwrap();
         set_fee(&chain, &keys, 0.5, None).await.unwrap();
         list_entry(&chain, &keys, "route-a", "hn.algolia.com", "Search stories").await.unwrap();
         assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5, "the entry is priced at the node's fee");
+        // Listing joined the node at the opening price; fill the bond to its target so earnings vest in full.
+        let target = wallet(&chain, &keys).await.unwrap().bond_target;
+        assert_eq!(target, BOND_OPEN as f64, "the node joins at the opening price on a fresh devnet");
+        post_bond(&chain, &keys, target).await.unwrap();
         hold(&chain, &keys, "route-a", true).await.unwrap();
         let w = wallet(&chain, &keys).await.unwrap();
-        println!("held {} deposit {} pledged {} locked {} free {}", w.held, w.deposit, w.pledged, w.locked, w.free);
+        println!("held {} deposit {} bond_filled {} target {}", w.held, w.deposit, w.bond_filled, w.bond_target);
         assert_eq!(w.deposit, 20_000.0);
-        assert_eq!(w.locked, 1_100.0);
+        assert_eq!(w.bond_filled, BOND_OPEN as f64, "bond filled to target");
 
         authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
         let epoch = current_epoch(&chain).await.unwrap();
@@ -2080,10 +2167,14 @@ mod tests {
 
         let w = wallet(&chain, &keys).await.unwrap();
         println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
-        // Two passed lines of 0.5: 1.0 left the deposit; 0.55 back as contributor, 0.05 as the holder, 0.3 in escrow,
-        // 0.05 to the platform and 0.05 burned (§47.2).
+        // Two passed lines of 0.5: 1.0 left the deposit. The node is this route's contributor and holder, so it earns
+        // 0.55 + 0.05 = 0.6 USDC — but earnings vest (§33), so they sit in the contract, not the wallet. 0.3 went to the
+        // site escrow, 0.05 to the platform, 0.05 burned. The bond is full, so nothing is withheld; its UNB is apart
+        // from the USDC balance, which is just faucet − deposit.
         assert!((w.deposit - 19_999.0).abs() < 1e-9);
-        assert!((w.held - (50_000.0 - 20_000.0 - 2_000.0 + 0.6)).abs() < 1e-9, "held {}", w.held);
+        assert!((w.held - (300_000.0 - 20_000.0)).abs() < 1e-9, "held {} (earnings vest; the bond is UNB)", w.held);
+        assert!((w.vesting - 0.6).abs() < 1e-9, "contributor + holder shares vesting: {}", w.vesting);
+        assert_eq!(w.vested, 0.0, "nothing vested yet");
         assert_eq!(w.earned.lines, 2);
         assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
 
@@ -2092,10 +2183,10 @@ mod tests {
         let server = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&server).unwrap();
         let s_addr = owner_address(&server).unwrap();
-        faucet(&chain, &server, 5_000.0).await.unwrap();
-        pledge(&chain, &server, 2_000.0).await.unwrap();
+        faucet(&chain, &server, 300_000.0).await.unwrap();
         set_fee(&chain, &server, 0.25, None).await.unwrap();
         list_entry(&chain, &server, "route-r", "news.example", "Search news").await.unwrap();
+        post_bond(&chain, &server, wallet(&chain, &server).await.unwrap().bond_target).await.unwrap();
         hold(&chain, &server, "route-r", true).await.unwrap();
         let s_held = wallet(&chain, &server).await.unwrap().held;
         let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;
@@ -2120,9 +2211,24 @@ mod tests {
         assert!(claim_owed(&chain, &server).await.unwrap().is_none(), "a line is kept once and claimed once");
 
         let s_after = wallet(&chain, &server).await.unwrap();
-        // 0.25 from the payer: 55% to the contributor and 5% to the holder, both the serving node; 30% to escrow.
-        assert!((s_after.held - (s_held + 0.15)).abs() < 1e-9, "server held {} then {}", s_held, s_after.held);
+        // 0.25 from the payer: 55% contributor + 5% holder = 0.15 USDC, both the serving node, vest (§33) rather than
+        // land in the wallet; 30% escrow, 5% platform, 5% burned.
+        assert!((s_after.held - s_held).abs() < 1e-9, "earnings vest, not in the wallet: {} then {}", s_held, s_after.held);
+        assert!((s_after.vesting - 0.15).abs() < 1e-9, "server's contributor + holder shares vesting: {}", s_after.vesting);
         assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
+
+        // Vesting (§33): nothing to draw yet; after the vesting window the serving node withdraws its earnings in USDC.
+        assert!(withdraw_vested(&chain, &server).await.unwrap().is_none(), "nothing vested yet");
+        for _ in 0..14 {
+            advance_day(&chain).await.unwrap();
+        }
+        let before = wallet(&chain, &server).await.unwrap();
+        assert!((before.vested - 0.15).abs() < 1e-9, "all vested after the window: {}", before.vested);
+        assert_eq!(before.vesting, 0.0, "none left vesting");
+        withdraw_vested(&chain, &server).await.unwrap().expect("vested earnings to withdraw");
+        let drawn = wallet(&chain, &server).await.unwrap();
+        assert!((drawn.held - (s_held + 0.15)).abs() < 1e-9, "vested earnings paid out: {} then {}", s_held, drawn.held);
+        assert_eq!(drawn.vested, 0.0, "nothing left to withdraw");
         assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
         assert!(receipts(0, epoch)[line.index as usize].claimed, "and marks it claimed");
 
