@@ -1202,13 +1202,19 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
 
 // ---- the owner's window ----
 
-/// The owner's token, made fresh each start and kept where only this user can read it: the window on this machine
-/// reads it, nothing else is told it.
+/// The owner's token, made fresh each start. It is written down only by the node that holds the port (`serve`, once
+/// its listener is bound): a node that can't bind -- a supervisor restarting it while another node still serves --
+/// must not replace the token the window is using, or every owner call fails until the two stop fighting.
 pub fn owner_token() -> std::io::Result<String> {
-    use std::io::Write;
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
-    let token = hex::encode(bytes);
+    Ok(hex::encode(bytes))
+}
+
+/// Keeps the owner's token where only this user can read it: the window on this machine reads it, nothing else is
+/// told it.
+fn write_owner_token(token: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let path = store::home().join("owner.token");
     let _ = std::fs::remove_file(&path);
     let mut open = std::fs::OpenOptions::new();
@@ -1216,8 +1222,7 @@ pub fn owner_token() -> std::io::Result<String> {
     // Windows keeps a file in the user's profile to that user already.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    open.open(&path)?.write_all(token.as_bytes())?;
-    Ok(token)
+    open.open(&path)?.write_all(token.as_bytes())
 }
 
 #[derive(Clone)]
@@ -1287,6 +1292,7 @@ async fn owner_events(State(door): State<Door>, headers: HeaderMap) -> axum::res
 }
 
 pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
+    let token = owner.clone();
     let door = Door { node: node.clone(), owner: Arc::new(owner) };
     let owner = Router::new()
         .route("/owner/events", get(owner_events))
@@ -1318,6 +1324,8 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
             Err(e) => return Err(format!("port {port}: {e}")),
         }
     };
+    // Only now, holding the port, is this the node the window should talk to.
+    write_owner_token(&token).map_err(|e| format!("writing the owner's token: {e}"))?;
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
 
@@ -1350,6 +1358,46 @@ async fn counted(req: axum::extract::Request, next: axum::middleware::Next) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that can't take the port -- a supervisor restarting it while another node still serves -- leaves the
+    /// running node's owner token alone, so the window keeps talking to the node that answers.
+    #[tokio::test]
+    async fn a_node_that_cannot_bind_leaves_the_owners_token() {
+        let home = store::scratch_home("owner-token-bind");
+        std::fs::write(home.join("owner.token"), "the-running-nodes-token").unwrap();
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let node = Arc::new(Node {
+            keys: Box::new(unbrowse_core::MemoryStore::default()),
+            identity: std::sync::RwLock::new(None),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: port, dev: true },
+            approvals: crate::agents::Approvals::default(),
+            walks: crate::learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let token = || std::fs::read_to_string(home.join("owner.token")).unwrap();
+        // Making a token writes nothing: only the node that holds the port does.
+        let second = owner_token().unwrap();
+        assert_eq!(token(), "the-running-nodes-token");
+        assert!(serve(node.clone(), port, second).await.is_err(), "the port is held");
+        assert_eq!(token(), "the-running-nodes-token");
+        // Once the port is free, the node that takes it writes its own token.
+        drop(held);
+        let mine = owner_token().unwrap();
+        let running = tokio::spawn(serve(node, port, mine.clone()));
+        for _ in 0..50 {
+            if token() == mine {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        running.abort();
+        assert_eq!(token(), mine);
+    }
 
     /// Only the owner's window drives a site's browser by hand: an agent's token, or none, gets nothing from the
     /// hands commands or the page's pictures, and no agent tool reaches them.
