@@ -13,6 +13,12 @@ export type UnbrowseNodeOptions = {
   /** Per-request timeout. Defaults to 330 s. */
   timeoutMs?: number;
   fetch?: typeof globalThis.fetch;
+  /**
+   * The browsing session this client's pages belong to: each session has its own tab in a site's browser on the node,
+   * so agents browsing the same site at once each read and drive their own page, even on one key. Defaults to one
+   * drawn fresh for this client; pass the same name to pick up a page another client of yours opened.
+   */
+  session?: string;
 };
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
@@ -69,10 +75,13 @@ function toLearned(r: any): LearnedRoute {
  */
 export class UnbrowseNode {
   readonly baseUrl: string;
+  /** The browsing session this client's pages belong to (`session` in the options). */
+  readonly session: string;
   private line: Line;
 
   constructor(opts: UnbrowseNodeOptions = {}) {
     this.baseUrl = trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE);
+    this.session = opts.session ?? globalThis.crypto.randomUUID();
     this.line = {
       baseUrl: this.baseUrl,
       token: opts.token ?? env("UNBROWSE_AGENT_TOKEN"),
@@ -118,7 +127,7 @@ export class UnbrowseNode {
    * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
-    const body: Record<string, unknown> = { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}) };
+    const body: Record<string, unknown> = { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session };
     const r = await this.request("POST", "/v1/do", body, opts.signal);
     const routeFailed = r.route_failed ? { routeId: String(r.route_failed.route_id), error: str(r.route_failed.error) } : null;
     const networkSkipped = toSkipped(r.network_skipped);
@@ -167,8 +176,9 @@ export class UnbrowseNode {
   }
 
   /** @internal One raw browse command, as `POST /v1/browse` takes it. */
-  async browse(args: string[], opts: { site?: string; goal?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<BrowseReply> {
-    const r = await this.request("POST", "/v1/browse", { do: args, site: opts.site ?? "", goal: opts.goal ?? "" }, opts.signal, opts.timeoutMs);
+  async browse(args: string[], opts: { site?: string; goal?: string; session?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<BrowseReply> {
+    const body = { do: args, site: opts.site ?? "", goal: opts.goal ?? "", session: opts.session ?? this.session };
+    const r = await this.request("POST", "/v1/browse", body, opts.signal, opts.timeoutMs);
     return {
       site: r.site ?? "",
       output: r.output ?? "",
