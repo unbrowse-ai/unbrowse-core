@@ -112,9 +112,12 @@ class _CallResultRequired(TypedDict):
     paid_unb: Optional[float]
     possible_commit: bool
     retry: Optional[Retry]
+    truncated: Optional[Truncated]
 
 
 class CallResult(_CallResultRequired, total=False):
+    ignored_inputs: List[str]
+    inputs: List[str]
     network: CallResultNetwork
 
 
@@ -146,6 +149,13 @@ class ChainStatus(TypedDict):
     rpc: str
     network: str
     deployment: Optional[Deployment]
+
+
+class Cut(TypedDict):
+    at: str
+    kept: int
+    total: int
+    unit: Literal["items", "chars"]
 
 
 class Deployment(TypedDict):
@@ -713,6 +723,14 @@ class SponsorStatus(TypedDict):
     pays_for: Optional[List[str]]
     refused: Optional[str]
     error: Optional[str]
+
+
+class Truncated(TypedDict):
+    kept_bytes: int
+    total_bytes: int
+    cuts: List[Cut]
+    whole: Optional[str]
+    note: str
 
 
 class UpdateStatus(TypedDict):
