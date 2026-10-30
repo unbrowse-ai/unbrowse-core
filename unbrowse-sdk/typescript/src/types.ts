@@ -176,4 +176,24 @@ export type Login = {
   /** `vault:<site>:<account>` */
   ref: string;
   site: string;
+  /** `vault:code:<site>:<account>`, when the vault makes this login's two-step codes. */
+  code?: string;
+};
+
+/** A payment card in the node's vault: what tells it apart, and a reference for each field a checkout asks for. */
+export type Card = {
+  label: string;
+  last4: string;
+  /** `vault:card:<label>:number` */
+  number: string;
+  /** MM/YY */
+  expiry: string;
+  /** MM */
+  month: string;
+  /** YYYY */
+  year: string;
+  /** YY */
+  yy: string;
+  cvv: string;
+  name: string;
 };
