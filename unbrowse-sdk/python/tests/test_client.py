@@ -17,6 +17,7 @@ from unbrowse import (  # noqa: E402
     AuthenticationError,
     BadRequestError,
     ConflictError,
+    Cut,
     NodeConnectionError,
     NodeTimeoutError,
     NodeUnavailableError,
@@ -29,6 +30,7 @@ from unbrowse import (  # noqa: E402
 
 TOKEN = "agent-token"
 SEEN = []
+LAST_SITE = {}
 
 HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
 SEND = {"route_id": "send-message", "what": "send a message", "inputs": ["text"], "write": True}
@@ -74,6 +76,9 @@ def answer(method, path, query, headers, body):
         return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
     if route == "POST /v1/routes/hn-search/call":
         return 200, {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"]["q"]}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
+    if route == "POST /v1/routes/list-rows/call":
+        truncated = {"kept_bytes": 65400, "total_bytes": 2900000, "cuts": [{"at": "/items", "kept": 70, "total": 3000, "unit": "items"}], "whole": "/home/me/.unbrowse/answers/1-list-rows.json", "note": "The answer is 2832 KB, over the 64 KB a reply carries"}
+        return 200, {"ok": True, "ms": 90, "data": {"items": []}, "error": None, "paid_usdc": None, "possible_commit": False, "retry": "as_is", "truncated": truncated}
     if route == "POST /v1/routes/post-listing/call":
         return 200, {"ok": False, "ms": 900, "data": None, "error": "the site answered 502", "paid_unb": None, "possible_commit": True, "retry": "check_first"}
     if route == "POST /v1/routes/paused/call":
@@ -83,7 +88,9 @@ def answer(method, path, query, headers, body):
         return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242")]}
     if route == "POST /v1/browse":
         verb, *rest = body["do"]
-        site = urlparse(rest[0]).hostname if verb == "open" else (body["site"] or "last.example")
+        # Like the node, a command naming no site acts on the site its own session browsed last.
+        site = urlparse(rest[0]).hostname if verb == "open" else (body["site"] or LAST_SITE.get(body.get("session")) or "last.example")
+        LAST_SITE[body.get("session")] = site
         reply = {"site": site, "output": f"{verb} done"}
         if verb == "click":
             reply["learned"] = [SEND]
@@ -169,8 +176,9 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.node().search("nothing here"), [])
 
     def test_do_calls_the_route_that_does_the_goal_sending_nothing_about_payment(self):
-        r = self.node().do("search HN stories", url="https://hn.algolia.com/?q=rust", inputs={"q": "tauri", "page": 2})
-        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}})
+        node = self.node()
+        r = node.do("search HN stories", url="https://hn.algolia.com/?q=rust", inputs={"q": "tauri", "page": 2})
+        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}, "session": node.session})
         self.assertEqual(r.how, "called")
         self.assertEqual(r.route.id, "hn-search")
         self.assertTrue(r.result.ok)
@@ -236,6 +244,14 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.retry, "as_is")
         self.assertFalse(r.possible_commit)
         self.assertIsNone(r.paid_usdc)
+        self.assertIsNone(r.truncated)
+
+    def test_a_call_whose_answer_was_cut_down_says_where_how_much_and_where_the_whole_is(self):
+        r = self.node().call("list-rows")
+        self.assertIsNotNone(r.truncated)
+        self.assertEqual((r.truncated.kept_bytes, r.truncated.total_bytes), (65400, 2900000))
+        self.assertEqual(r.truncated.cuts[0], Cut(at="/items", kept=70, total=3000, unit="items"))
+        self.assertEqual(r.truncated.whole, "/home/me/.unbrowse/answers/1-list-rows.json")
 
     def test_a_call_that_does_not_pass_returns_what_to_do_next(self):
         r = self.node().call("post-listing")
@@ -354,13 +370,13 @@ class ClientTest(unittest.TestCase):
     def test_a_browser_keeps_to_its_site_and_goal_and_gathers_what_it_learned(self):
         b = self.node().browser(goal="send a message")
         opened = b.open("https://chat.example.com/inbox")
-        self.assertEqual(last()["body"], {"do": ["open", "https://chat.example.com/inbox"], "site": "", "goal": "send a message"})
+        self.assertEqual(last()["body"], {"do": ["open", "https://chat.example.com/inbox"], "site": "", "goal": "send a message", "session": b.session})
         self.assertEqual(b.site, "chat.example.com")
         self.assertEqual(opened.route_for_goal.route_id, "send-message")
         self.assertEqual(b.route_for_goal.route_id, "send-message")
 
         b.snapshot(interactive=True, depth=3, selector="#main")
-        self.assertEqual(last()["body"], {"do": ["snapshot", "-i", "-d", "3", "-s", "#main"], "site": "chat.example.com", "goal": "send a message"})
+        self.assertEqual(last()["body"], {"do": ["snapshot", "-i", "-d", "3", "-s", "#main"], "site": "chat.example.com", "goal": "send a message", "session": b.session})
 
         b.fill("@e4", "hello there")
         clicked = b.click("@e5")
@@ -385,7 +401,7 @@ class ClientTest(unittest.TestCase):
     def test_a_browser_asks_the_owner_for_what_only_they_can_do_and_hears_how_it_went(self):
         b = self.node().browser(site="chat.example.com")
         r = b.ask_owner("sign in to the chat", timeout_s=600)
-        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": ""})
+        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": "", "session": b.session})
         self.assertEqual((r.owner, r.url), ("done", "https://chat.example.com/inbox"))
         b.ask_owner("pass the check")
         self.assertEqual(last()["body"]["do"], ["ask_owner", "pass the check"])
@@ -396,6 +412,27 @@ class ClientTest(unittest.TestCase):
             b.open("https://shop.example.com/")
         self.assertEqual(last()["body"]["do"], ["close"])
         self.assertEqual(last()["body"]["site"], "shop.example.com")
+
+    def test_each_client_browses_in_its_own_session_so_two_agents_on_one_site_each_drive_their_own_page(self):
+        a, b = self.node(), self.node()
+        self.assertTrue(a.session and b.session and a.session != b.session, "a session drawn fresh per client")
+        a.browser().open("https://shop.example/a")
+        b.browser().open("https://news.example/b")
+        self.assertEqual(a.browse(["get", "url"]).site, "shop.example", "a's next command acts on a's page")
+        self.assertEqual(last()["body"]["session"], a.session)
+        a.do("search HN stories")
+        self.assertEqual(last()["body"]["session"], a.session, "a page do opens is the client's session's too")
+        named = UnbrowseNode(token=TOKEN, base_url=self.base, session="checkout")
+        self.assertEqual(named.session, "checkout")
+        named.browser(session="other").snapshot()
+        self.assertEqual(last()["body"]["session"], "other", "a browser can name its own")
+
+    def test_eval_gives_a_long_script_its_time(self):
+        b = self.node().browser(site="shop.example")
+        b.eval("document.title")
+        self.assertEqual(last()["body"]["do"], ["eval", "document.title"])
+        b.eval("await slow()", timeout_ms=120000)
+        self.assertEqual(last()["body"]["do"], ["eval", "--timeout", "120000", "await slow()"])
 
     def test_the_mcp_server_config_points_at_mcp_with_the_token(self):
         self.assertEqual(self.node().mcp_server(), {"type": "http", "url": f"{self.base}/mcp", "headers": {"Authorization": f"Bearer {TOKEN}"}})

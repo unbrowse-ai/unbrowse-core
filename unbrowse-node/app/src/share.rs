@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, FixedBytes};
+use unbrowse_learn::egress::Egress;
 use unbrowse_learn::Class;
 use unbrowse_net::{Bodies, FetchError, PeerId, Providers, Registry, Standing};
 
@@ -36,6 +37,10 @@ pub struct Share {
     /// When the chain last showed each entry whose body this node keeps as live: a read route runs from its kept body
     /// for `LIVE_FOR` after that without asking the chain again.
     live: Mutex<HashMap<FixedBytes<32>, Instant>>,
+    /// The bodies, by content identifier, that go where a route this node didn't learn itself may not (R2.28), and
+    /// why: an entry that lists one is skipped, never paid for. Its providers served it, so it isn't dark; it is the
+    /// body that is bad, and a version never changes (R2.6).
+    refused: Mutex<HashMap<String, String>>,
 }
 
 impl Share {
@@ -84,6 +89,16 @@ impl Share {
     /// Whether the chain showed `entry` live within `LIVE_FOR` of `now`.
     pub(crate) fn live_lately(&self, entry: FixedBytes<32>, now: Instant) -> bool {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).is_some_and(|at| now.saturating_duration_since(*at) < LIVE_FOR)
+    }
+
+    /// Why the body `content_id` names is set aside, if it is.
+    pub fn refused(&self, content_id: &str) -> Option<String> {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(content_id).cloned()
+    }
+
+    /// Sets aside the body `content_id` names: it goes where a route this node didn't learn itself may not.
+    pub fn set_aside(&self, content_id: &str, why: &str) {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).insert(content_id.to_string(), why.to_string());
     }
 
     fn forget_live(&self, entry: FixedBytes<32>) {
@@ -401,11 +416,14 @@ pub struct Got {
 
 /// Why no body came back. `dark` says whether that is the entry's providers serving nothing (R7.11, R7.20): some
 /// were asked and none served the listed body. A failure of the caller's own (its chain, its keys, its disk, no
-/// provider found to ask) says nothing about the entry and doesn't set it aside.
+/// provider found to ask) says nothing about the entry and doesn't set it aside. `refused` says the listed body was
+/// served and is one this node won't run (`recipe::goes_where_it_may`): its body is set aside, not dark, and the try
+/// is never made, so it makes no line (R2.28).
 #[derive(Debug)]
 pub struct NoBody {
     pub why: String,
     pub dark: bool,
+    pub refused: bool,
 }
 
 /// Fetches the body `v` lists (R3.9–R3.11, R7.9): from the contributor's own nodes, read from its identity's metadata
@@ -416,7 +434,7 @@ pub struct NoBody {
 /// (`keep`), so a crash, a refusal or a failed run between the two never leaves a body kept that no line paid for.
 pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got, NoBody> {
     // The caller's own failure, before any provider is asked or after one served the listed body.
-    let fail = |e: String| NoBody { why: e, dark: false };
+    let fail = |e: String| NoBody { why: e, dark: false, refused: false };
     let l = &v.proven.listing;
     // The identifier comes from the contributor's signed word, never from whoever serves the body.
     let content_id = l.content_id.as_str();
@@ -471,6 +489,12 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
             }
         };
         node.share.providers().served(content_id, peer);
+        // The listed body, served as listed: if it goes where a route this node didn't learn itself may not, every
+        // provider serves the same, so it is set aside and no other is asked.
+        if let Err(why) = recipe::goes_where_it_may(&recipe, body_rule(content_id)) {
+            node.share.set_aside(content_id, &why);
+            return Err(NoBody { why, dark: false, refused: true });
+        }
         let route = recipe::into_route(recipe, l).map_err(fail)?;
         let server = if contributors.contains(&peer) {
             Some(v.contributor)
@@ -483,7 +507,7 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
         return Ok(Got { route, server, body });
     }
     // Every provider asked answered nothing, refused, or served another body: the entry served nothing.
-    Err(NoBody { why: why.join("; "), dark: true })
+    Err(NoBody { why: why.join("; "), dark: true, refused: false })
 }
 
 /// Keeps a fetched body whose use has a passed line: the body and its route on disk, reused with no new payment while
@@ -507,11 +531,53 @@ pub fn tried(node: &Node, entry: FixedBytes<32>, epoch: u64, served: bool) {
 
 // ---- running another contributor's body ----
 
+/// Whose rule a route's calls run under (R2.28). A route this node learned itself is its own walk of the site: it
+/// runs under the owner's rule, Reach private networks included, which an owner sets for their intranet. A route made
+/// from another contributor's body is someone else's code: every request it makes, every redirect hop and every setup
+/// step goes over HTTPS to a public internet address, checked against the address resolved for the connection, and
+/// the owner's setting never applies to it.
+pub fn egress(route: &store::Route) -> Egress {
+    match &route.fetched {
+        Some(f) => body_rule(&f.content_id),
+        None => Egress::Own,
+    }
+}
+
+/// The rule a body fetched from another node runs under: someone else's.
+fn body_rule(content_id: &str) -> Egress {
+    match run_as_own_in_this_test(content_id) {
+        true => Egress::Own,
+        false => Egress::Foreign,
+    }
+}
+
+/// Bodies a test runs as if this node had learned them, by content identifier. A test's site is plain HTTP on this
+/// machine, which no route of someone else's may reach; a test that carries a body between nodes on one machine
+/// names it here. It is compiled into test builds only, so no setting, file or environment variable can reach it.
+#[cfg(test)]
+static OWN_IN_THIS_TEST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn run_as_own_in_tests(content_id: &str) {
+    OWN_IN_THIS_TEST.lock().unwrap_or_else(|e| e.into_inner()).push(content_id.to_string());
+}
+
+#[cfg(test)]
+fn run_as_own_in_this_test(content_id: &str) -> bool {
+    OWN_IN_THIS_TEST.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == content_id)
+}
+
+#[cfg(not(test))]
+fn run_as_own_in_this_test(_: &str) -> bool {
+    false
+}
+
 /// Whether a route made from another contributor's body may run here (R2.7, R2.27–R2.28): it sends this node's session
 /// values, and the secrets the vault fills in, only to hosts on the site the body lists, by registrable domain. A body
 /// can't send the caller's session for its site to a host that isn't the site's, and a host it builds at call time,
 /// which can't be checked before the call, never carries one. A step with no session value goes where the call takes
-/// it: the agent named the entry. Anything refused here is never sent, so it makes no line. A route this node learned
+/// it, the agent having named the entry, but never off HTTPS or the public internet (`egress`), which the transport
+/// holds every request of the route to. Anything refused here is never sent, so it makes no line. A route this node learned
 /// itself is the node's own walk of the site, and passes.
 pub fn bound(route: &store::Route) -> Result<(), String> {
     if route.fetched.is_none() {
@@ -641,6 +707,37 @@ mod tests {
         assert!(bound(&own).is_ok(), "a route this node learned is its own walk of the site");
     }
 
+    /// A route made from another contributor's body runs under someone else's rule, HTTPS and the public internet
+    /// only, whatever the owner's setting; a route this node learned itself runs under the owner's.
+    #[test]
+    fn someone_elses_route_runs_under_someone_elses_rule() {
+        let fetched = fetched_route(serde_json::json!([step("https://shop.example.com/api/items", sid())]));
+        assert_eq!(egress(&fetched), Egress::Foreign);
+        let mut own = fetched.clone();
+        own.fetched = None;
+        assert_eq!(egress(&own), Egress::Own);
+    }
+
+    /// A served body that names plain HTTP or a private address is refused when it is checked, before it is kept:
+    /// a call of it would be refused anyway. One to a public HTTPS host passes.
+    #[test]
+    fn a_body_that_goes_inside_or_over_plain_http_is_refused_before_it_is_kept() {
+        let body = |url: &str| {
+            let r = fetched_route(serde_json::json!([step(url, serde_json::json!([]))]));
+            recipe::of_route(&store::Route { fetched: None, ..r }).unwrap()
+        };
+        for bad in ["http://shop.example.com/api/items", "https://127.0.0.1/api", "https://10.0.0.5/api", "https://192.168.1.1/api", "https://169.254.169.254/latest", "https://[::1]/api", "https://[::ffff:10.0.0.5]/api", "https://localhost/api"] {
+            let e = recipe::goes_where_it_may(&body(bad), Egress::Foreign).unwrap_err();
+            assert!(e.contains("HTTPS only") || e.contains("public"), "{bad}: {e}");
+        }
+        assert!(recipe::goes_where_it_may(&body("https://shop.example.com/api/items"), Egress::Foreign).is_ok());
+        // An entry whose body is set aside is skipped by content identifier; its providers aren't dark for it.
+        let share = Share::default();
+        share.set_aside("sha256:ab", "it goes over plain HTTP");
+        assert!(share.refused("sha256:ab").is_some() && share.refused("sha256:cd").is_none());
+        assert_eq!(share.off_until(FixedBytes::repeat_byte(1), 1), None);
+    }
+
     /// The chain's word that an entry is live stands for `LIVE_FOR` from when it was read, and no longer: a delist
     /// reaches a node that keeps the body within that bound, however often the route is called.
     #[test]
@@ -676,6 +773,8 @@ mod tests {
         assert_eq!(store::changes_state(r.graph.steps.last().unwrap()), write);
         let body = recipe::canonical(&recipe::of_route(&r).unwrap());
         let content_id = recipe::save_body(&body).unwrap();
+        // The shop is plain HTTP on this machine, where no route of someone else's goes: the test runs it as its own.
+        run_as_own_in_tests(&content_id);
         r.fetched = Some(store::Fetched {
             entry_id: format!("{:#x}", chain::entry_id(route_id)),
             route_id: route_id.into(),
@@ -1085,6 +1184,47 @@ mod tests {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
+    /// A route this node learned itself is free to its own agents, listed or not (R3.12, R3.34): the node lists it,
+    /// its agent key can pay and its deposit could cover a line, and still a call of it writes no line, signs no
+    /// voucher, holds nothing under the cap and pays nothing. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn the_nodes_own_listed_route_is_free_to_its_own_agents() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("own-free");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let shop = shop();
+        let (n, agent) = listed("own", &["route-items"]).await;
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 100.0).await.unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, 0).await.unwrap();
+        // The node's own route, learned here, at the shop; its entry is the one `listed` put on the chain.
+        let mut own = kept(shop.port, "route-items", false);
+        store::delete_route(&own.id).unwrap();
+        own.id = "route-items".into();
+        own.fetched = None;
+        own.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id("route-items")), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&own).unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let (by, e) = chain::entry_by_hash(&n.chain, chain::entry_id("route-items")).await.unwrap().expect("listed");
+        assert!(by == me && e.live && e.fee > 0.0, "the node lists the route, at a fee");
+
+        let epoch = chain::current_epoch(&n.chain).await.unwrap();
+        for _ in 0..2 {
+            let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
+            let r = crate::api::do_call(&n, &agent, "route-items".into(), inputs).await.expect("the own route runs");
+            assert_eq!((r["ok"].clone(), r["paid_usdc"].clone()), (serde_json::json!(true), serde_json::Value::Null), "{r}");
+        }
+        assert_eq!(shop.seen.lock().unwrap().len(), 2);
+        assert!(chain::receipts(agent.index, epoch).unwrap().is_empty(), "no line");
+        assert!(chain::running_voucher(&n.chain, keys, agent.index, epoch).await.unwrap().is_none(), "no voucher");
+        assert_eq!(chain::agent_spend(&n.chain, keys, agent.index, epoch).await.unwrap().0, 0.0, "nothing spent");
+        assert_eq!(store::load_route("route-items").unwrap().stats.calls, 2, "the runs count toward its use");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A route travels as its body and runs on the caller, end to end on a local chain. Node a lists a route to a
     /// shop; b's agent asks for the search, and b finds a's signed listing, pays for the body, fetches it from a,
     /// checks it and runs it itself under its own session: the shop hears from b, and a gets the passed line naming it
@@ -1131,6 +1271,10 @@ mod tests {
         route.stats.passed_at(store::now());
         let body = recipe::canonical(&recipe::of_route(&route).unwrap());
         let cid = recipe::content_id(&body);
+        // The shop is plain HTTP on this machine, which a route made from another node's body never reaches: the
+        // callers run this one body as if they had learned it (`run_as_own_in_tests`, compiled into tests only). Every
+        // other body, the changed one e serves among them, is held to HTTPS and the public internet as ever.
+        run_as_own_in_tests(&cid);
         a.on(move |n| async move {
             let keys = n.keys.as_ref();
             // Enough for the opening bond (in UNB) and the faucet's USDC besides.

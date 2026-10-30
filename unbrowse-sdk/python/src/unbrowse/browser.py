@@ -19,8 +19,10 @@ class Browser:
     A check only a person can pass goes to the owner with ``ask_owner``.
     """
 
-    def __init__(self, node: "UnbrowseNode", goal: str = "", site: str = ""):
+    def __init__(self, node: "UnbrowseNode", goal: str = "", site: str = "", session: Optional[str] = None):
         self._node = node
+        self.session = session or node.session
+        """The browsing session this browser drives: its own tab in the site's browser."""
         self.goal = goal
         """What you're doing, e.g. "post a listing": the node names what it learns from this browsing after it."""
         self.site = site
@@ -43,7 +45,7 @@ class Browser:
         return self._run(list(args))
 
     def _run(self, args: List[str], timeout: Optional[float] = None) -> BrowseReply:
-        reply = self._node.browse(args, site=self.site, goal=self.goal, timeout=timeout)
+        reply = self._node.browse(args, site=self.site, goal=self.goal, timeout=timeout, session=self.session)
         if reply.site:
             self.site = reply.site
         for r in reply.learned:
@@ -208,9 +210,12 @@ class Browser:
     def reload(self) -> BrowseReply:
         return self.run("reload")
 
-    def eval(self, js: str) -> BrowseReply:
-        """Run JavaScript in the page; the reply's ``output`` is its result."""
-        return self.run("eval", js)
+    def eval(self, js: str, timeout_ms: Optional[int] = None) -> BrowseReply:
+        """Run JavaScript in the page; the reply's ``output`` is its result. A script has 30 s; ``timeout_ms`` gives it
+        longer, up to 300000."""
+        if timeout_ms is None:
+            return self.run("eval", js)
+        return self._run(["eval", "--timeout", str(timeout_ms), js], timeout=timeout_ms / 1000 + 60)
 
     def screenshot(self, path: Optional[str] = None, full: bool = False, annotate: bool = False) -> BrowseReply:
         """A screenshot, saved on the node's machine; the reply's ``output`` says where."""

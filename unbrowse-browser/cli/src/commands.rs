@@ -959,6 +959,21 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
 
         // === Eval ===
         "eval" => {
+            // Unbrowse fork: `eval --timeout <ms> …` lets a script take longer than a page command's
+            // default; the daemon gives up on it after that, and the CLI waits that long plus margin.
+            let (eval_timeout, rest): (Option<u64>, Vec<&str>) = if rest.first() == Some(&"--timeout") {
+                let ms = rest
+                    .get(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|ms| *ms > 0)
+                    .ok_or(ParseError::InvalidValue {
+                        message: "--timeout takes milliseconds".to_string(),
+                        usage: "eval --timeout <ms> <script>",
+                    })?;
+                (Some(ms), rest[2..].to_vec())
+            } else {
+                (None, rest.to_vec())
+            };
             // Check for flags: -b/--base64 or --stdin
             let (is_base64, is_stdin, script_parts): (bool, bool, &[&str]) =
                 if rest.first() == Some(&"-b") || rest.first() == Some(&"--base64") {
@@ -996,7 +1011,11 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                     raw_script
                 }
             };
-            Ok(json!({ "id": id, "action": "evaluate", "script": script }))
+            let mut cmd = json!({ "id": id, "action": "evaluate", "script": script });
+            if let Some(ms) = eval_timeout {
+                cmd["timeout"] = json!(ms);
+            }
+            Ok(cmd)
         }
 
         // === Close ===
@@ -5460,6 +5479,16 @@ mod tests {
         let cmd = parse_command(&args("eval document.title"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "evaluate");
         assert_eq!(cmd["script"], "document.title");
+    }
+
+    /// Unbrowse fork: `eval --timeout <ms>` gives the script that long; without it, no timeout field.
+    #[test]
+    fn eval_takes_a_timeout_for_a_long_script() {
+        let cmd = parse_command(&args("eval --timeout 120000 document.title"), &default_flags()).unwrap();
+        assert_eq!(cmd["script"], "document.title");
+        assert_eq!(cmd["timeout"], 120000);
+        assert!(parse_command(&args("eval document.title"), &default_flags()).unwrap().get("timeout").is_none());
+        assert!(parse_command(&args("eval --timeout soon document.title"), &default_flags()).is_err());
     }
 
     #[test]
