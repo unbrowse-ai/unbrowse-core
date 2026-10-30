@@ -2694,12 +2694,18 @@ mod tests {
             let f = read_network_file(net, Path::new("/nonexistent/unbrowse/network.json"), net.file).unwrap();
             assert_eq!((f.network.as_str(), f.chain_id), (net.name, net.chain_id));
             assert!(f.registry_from.is_some(), "{} names where its registrations start", net.name);
-            // Each network names its own USDC, the one its gas is, so Settlement's fees are in it; no network has its
-            // own UNB or pool yet, so `chain deploy` stands up the test UNB and a pool beside the USDC. An old file
-            // without the place to name them reads as naming none.
-            assert_eq!(f.existing, Existing { usdc: Some(net.usdc), ..Default::default() }, "{} names its own USDC", net.name);
+            // Each network names its own USDC, the one its gas is, so Settlement's fees are in it. No network has its
+            // own pool yet, so `chain deploy` stands one up beside the USDC; a network with no UNB of its own gets the
+            // test UNB. An old file without the place to name them reads as naming none.
+            assert_eq!(f.existing.usdc, Some(net.usdc), "{} names its own USDC", net.name);
+            assert_eq!(f.existing.pool, None, "{} names no pool yet", net.name);
             assert!(net.file.contains("\"existing\""), "{} shows where to name them", net.name);
         }
+        // Mainnet's UNB is the one Unbrowse issued there: deploying builds Settlement and the pool on it, not on a test UNB.
+        let main = read_network_file(&arc::ARC_MAINNET, Path::new("/nonexistent/unbrowse/network.json"), arc::ARC_MAINNET.file).unwrap();
+        assert_eq!(main.existing.unb, Some("0x12329F0D6E930CB6266B91E4A94a9b990E00AE2C".parse::<Address>().unwrap()));
+        let test = read_network_file(&arc::ARC_TESTNET, Path::new("/nonexistent/unbrowse/network.json"), arc::ARC_TESTNET.file).unwrap();
+        assert_eq!(test.existing.unb, None, "testnet keeps the test UNB");
         let old: NetworkFile = serde_json::from_str(r#"{"network":"arc-testnet","chain_id":5042002,"deployment":null}"#).unwrap();
         assert_eq!(old.existing, Existing::default());
     }

@@ -469,11 +469,14 @@ exactly. A voucher's total is the sum of its lines' units, and a receipt file an
 were recorded makes the same lines it always did.
 
 Both `arc-testnet.json` and `arc-mainnet.json` name Arc's USDC, `0x3600…0000`, under `existing.usdc`
-(`unbrowse-node/app/networks/`; mainnet's address and decimals were read from its RPC). So `unbrowse-node chain
-deploy` builds Settlement on it, with the test UNB and a stand-in pool beside it. How much goes into the pool is set
-at deploy: `--pool <usdc> <unb>` seeds it with that much of each, the USDC from the deployer's own balance and the
-UNB minted. A deploy beside Arc's USDC with no seed, or a seed the deployer doesn't hold, is refused before anything
-is sent. A UNB that isn't 18 decimals is refused.
+(`unbrowse-node/app/networks/`; mainnet's address and decimals were read from its RPC). `arc-mainnet.json` also
+names Unbrowse's own UNB under `existing.unb`: "Unbrowse" (UNB), 18 decimals, a fixed supply of 1,000,000,000, at
+`0x12329F0D6E930CB6266B91E4A94a9b990E00AE2C`, with no owner who can mint. So `unbrowse-node chain deploy` on mainnet
+builds Settlement and a stand-in pool on that USDC and that UNB. On arc-testnet, which names no UNB, it deploys the
+test UNB. How much goes into the pool is set at deploy: `--pool <usdc> <unb>` seeds it with that much of each. A token
+the network names comes from the deployer's own balance (on mainnet, both the USDC and the UNB); only a test token is
+minted. A deploy beside a named token with no seed, or a seed the deployer doesn't hold, is refused before anything
+is sent. A UNB that isn't 18 decimals is refused. Mainnet is not deployed yet.
 
 What that means:
 
