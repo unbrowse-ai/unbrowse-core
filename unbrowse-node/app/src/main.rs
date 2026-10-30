@@ -1405,7 +1405,7 @@ fn main() {
         let owner_token = match api::owner_token() {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("writing the owner's token: {e}");
+                eprintln!("making the owner's token: {e}");
                 std::process::exit(1);
             }
         };
