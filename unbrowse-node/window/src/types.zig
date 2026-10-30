@@ -147,7 +147,13 @@ pub const Wallet = struct {
     /// The node's detail fee, for every route it lists.
     fee: f64 = 0,
     pricing: Pricing = .{},
+    /// How each fee is split, as the node states it (`chain::SPLIT`).
+    split: Split = .{},
 };
+/// How the contract splits each fee, in percent. The node sends it with the wallet; these defaults are the contract's
+/// (`CONTRIB_PCT`, `SITE_PCT`, `PLATFORM_PCT`, `HOLDERS_PCT` in LeanSettlement.sol, the burn the rest), shown only
+/// until the node's answer arrives.
+pub const Split = struct { contributor: f64 = 55, site: f64 = 30, platform: f64 = 5, serving: f64 = 5, burn: f64 = 5 };
 /// How the node's fee moves: by hand, or with demand once an epoch between a floor and a ceiling.
 pub const Pricing = struct { auto: bool = false, floor: f64 = 0.01, ceiling: f64 = 1, epoch: f64 = 0, block: f64 = 0, lines: f64 = 0 };
 pub const BoardRow = struct { contributor: []const u8 = "", entries: f64 = 0, lines: f64 = 0, earned: f64 = 0, sites: f64 = 0 };

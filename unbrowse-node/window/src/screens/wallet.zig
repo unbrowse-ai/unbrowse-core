@@ -1,5 +1,5 @@
 //! Wallet (Wallet.tsx): the deposit agents pay from, what routes earned,
-//! pledges, agent keys (each with a cap and an expiry, its setup shown
+//! the bond, agent keys (each with a cap and an expiry, its setup shown
 //! once), withdrawals and the node's identity on the chain.
 const std = @import("std");
 const nanoui = @import("nanoui");
@@ -28,7 +28,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     {
         const h = look.header(c, "Wallet", description);
         defer h.end();
-        if (look.secondary(c, "Get test USDC + UNB", .{ .size = .md })) openMove(a, .faucet, w);
+        if (look.secondary(c, "Get test USDC and UNB", .{ .size = .md })) openMove(a, .faucet, w);
         if (look.primary(c, "Add to deposit", .{ .size = .md })) openMove(a, .deposit, w);
     }
     if (a.store.err(.wallet)) |e| if (!a.store.keychain) look.failText(c, e);
@@ -39,11 +39,11 @@ pub fn view(a: *App, c: *ui.Context) void {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
         defer r.end();
         card(c);
-        look.stat(c, "Deposit for your agents", fmt.unb(fa, w.deposit), "USDC", if (w.pending_withdrawal > 0) c.print("{s} leaving{s}", .{ fmt.unb(fa, w.pending_withdrawal), if (withdraw_ready) ", ready now" else c.print(" from epoch {d}", .{w.withdraw_epoch}) }) else "Agents pay detail fees from here", true);
+        look.stat(c, "Deposit for your agents", fmt.usdc(fa, w.deposit), "USDC", if (w.pending_withdrawal > 0) c.print("{s} USDC leaving{s}", .{ fmt.usdc(fa, w.pending_withdrawal), if (withdraw_ready) ", ready now" else c.print(" from epoch {d}", .{w.withdraw_epoch}) }) else "Agents pay detail fees from here", true);
         c.end();
         card(c);
-        look.stat(c, "In your wallet", fmt.unb(fa, w.held), "USDC", c.print("Vested earnings withdraw to here; {s} UNB held for the bond", .{fmt.unbd(fa, w.unb_held, 2)}), false);
-        look.stat(c, "Earned, all time", fmt.unb(fa, w.earned.entries + w.earned.holding), "USDC", c.print("{s} paid fetches claimed", .{fmt.count(fa, w.earned.lines)}), false);
+        look.stat(c, "In your wallet", fmt.usdc(fa, w.held), "USDC", c.print("Vested earnings withdraw to here; {s} UNB held for the bond", .{fmt.unbd(fa, w.unb_held, 2)}), false);
+        look.stat(c, "Earned, all time", fmt.usdc(fa, w.earned.entries + w.earned.holding), "USDC", c.print("{s} paid fetches claimed", .{fmt.count(fa, w.earned.lines)}), false);
         look.stat(c, "Epoch", c.print("{d}", .{w.epoch}), "", c.print("Ends in {s}", .{fmt.duration(fa, w.epoch_ends_in)}), false);
         c.end();
     }
@@ -68,15 +68,15 @@ pub fn view(a: *App, c: *ui.Context) void {
                     labels[i] = fmt.day(fa, d[0] * 86400);
                 }
                 look.bars(c, vals, labels, 110);
-            } else look.body(c, "Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you 55% of its fee.");
-            kvRow(c, "As contributor (55% of each fee)", fmt.unbd(fa, w.earned.entries, 3));
-            kvRow(c, "As holder (your share of 5%)", fmt.unbd(fa, w.earned.holding, 3));
-            kvRow(c, "Vesting (locked)", c.print("{s} USDC", .{fmt.unbd(fa, w.vesting, 3)}));
-            kvRow(c, "Vested (ready to withdraw)", c.print("{s} USDC", .{fmt.unbd(fa, w.vested, 3)}));
+            } else look.body(c, c.print("Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you {d}% of its fee.", .{w.split.contributor}));
+            kvRow(c, c.print("As contributor ({d}% of each fee)", .{w.split.contributor}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.entries, 3)}));
+            kvRow(c, c.print("As the serving node (your share of {d}%)", .{w.split.serving}), c.print("{s} USDC", .{fmt.usdcd(fa, w.earned.holding, 3)}));
+            kvRow(c, "Vesting (locked)", c.print("{s} USDC", .{fmt.usdcd(fa, w.vesting, 3)}));
+            kvRow(c, "Vested (ready to withdraw)", c.print("{s} USDC", .{fmt.usdcd(fa, w.vested, 3)}));
             look.small(c, "Earnings vest before they can leave the contract, so a fraud proof can still claw back a recent payout.");
             const r2 = ui.div(c).row().wFull().gap(12).itemsCenter();
             defer r2.end();
-            look.small(c, "The node claims passed receipts every minute.");
+            look.small(c, "The node claims once it's worth the gas.");
             if (look.secondary(c, "Claim now", .{ .loading = a.store.isBusy("claim") })) a.store.act(.generic, "claim", "claim_now", "{}");
             if (look.primary(c, "Withdraw vested", .{ .disabled = w.vested <= 0, .loading = a.store.isBusy("vested") })) a.store.act(.generic, "vested", "withdraw_vested", "{}");
         }
@@ -216,7 +216,7 @@ fn restoreKey(a: *App, c: *ui.Context) void {
 /// The node's price: one fee for every route it lists, set by hand or moved with demand once an epoch.
 fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
     const fa = c.alloc();
-    const p = look.panel(c, "Your price", if (w.pricing.auto) c.print("Follows demand and the market between {s} and {s} UNB", .{ fmt.unbd(fa, w.pricing.floor, 4), fmt.unbd(fa, w.pricing.ceiling, 4) }) else "Set by you");
+    const p = look.panel(c, "Your price", if (w.pricing.auto) c.print("Follows demand and the market between {s} and {s} USDC", .{ fmt.usdcd(fa, w.pricing.floor, 4), fmt.usdcd(fa, w.pricing.ceiling, 4) }) else "Set by you");
     defer p.end();
     look.panelBody(c);
     const b = look.pad(c);
@@ -224,7 +224,7 @@ fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
     const r = ui.div(c).row().wFull().gap(16).itemsCenter();
     defer r.end();
     const col = ui.div(c).column().grow().gap(2);
-    look.label(c, if (w.fee > 0) c.print("{s} UNB a fetch, for every route you list", .{fmt.unbd(fa, w.fee, 3)}) else "No fee yet: set one to list routes");
+    look.label(c, if (w.fee > 0) c.print("{s} USDC a fetch, for every route you list", .{fmt.usdcd(fa, w.fee, 3)}) else "No fee yet: set one to list routes");
     look.small(c, if (w.pricing.auto) c.print("Each new epoch the fee moves up a tenth if more paid fetches came than the epoch before, down a tenth if fewer or none. Last epoch: {d} paid fetches.", .{w.pricing.lines}) else "One write on the chain reprices every listed route at once.");
     col.end();
     if (look.secondary(c, if (w.fee > 0) "Change price" else "Set price", .{})) {
@@ -239,12 +239,13 @@ fn price(a: *App, c: *ui.Context, w: types.Wallet) void {
 
 fn pricingDialog(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
-    const d = kit.dialog(c, "pricing", &a.dialog_open, .{ .title = "Your price", .description = "Agents pay this fee per detail fetch that passes, on every route your node lists. 60% comes to you, 30% to the site, 10% to the nodes holding it.", .ok = "", .cancel = "", .width = 500 }) orelse return;
+    const split = (a.store.get(.wallet) orelse types.Wallet{}).split;
+    const d = kit.dialog(c, "pricing", &a.dialog_open, .{ .title = "Your price", .description = c.print("Agents pay this fee per detail fetch that passes, on every route your node lists. {d}% comes to you, {d}% to the site, {d}% to the nodes that serve it, {d}% to the platform and {d}% is burned.", .{ split.contributor, split.site, split.serving, split.platform, split.burn }), .ok = "", .cancel = "", .width = 500 }) orelse return;
     const fee = a.number(0) orelse 0;
     const floor = a.number(1) orelse 0;
     const ceiling = a.number(2) orelse 0;
     {
-        const f = look.field(c, "Detail fee per fetch, UNB", .{ .hint = if (fee > 0) c.print("You earn {s} UNB each time an agent's fetch passes.", .{fmt.unbd(fa, fee * 0.6, 3)}) else "Set a fee above zero." });
+        const f = look.field(c, "Detail fee per fetch, USDC", .{ .hint = if (fee > 0) c.print("You earn {s} USDC each time an agent's fetch passes. A failed call is never charged.", .{fmt.usdcd(fa, fee * split.contributor / 100, 4)}) else "Set a fee above zero." });
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill });
         f.end();
     }
@@ -261,7 +262,7 @@ fn pricingDialog(a: *App, c: *ui.Context) void {
     if (a.auto_fee) {
         const r = ui.div(c).row().wFull().gap(12);
         defer r.end();
-        inline for (.{ .{ 1, "Floor, UNB" }, .{ 2, "Ceiling, UNB" } }) |fl| {
+        inline for (.{ .{ 1, "Floor, USDC" }, .{ 2, "Ceiling, USDC" } }) |fl| {
             const col = ui.div(c).column().grow().minW(0);
             defer col.end();
             const f = look.field(c, fl[1], .{});
@@ -330,12 +331,12 @@ fn keys(a: *App, c: *ui.Context) void {
         {
             const cell = look.cellBox(c, key_cols[1]);
             defer cell.end();
-            if (spent) |s| look.figure(c, c.print("{s} UNB", .{fmt.unb(fa, s)}), false) else look.figure(c, "None", true);
+            if (spent) |s| look.figure(c, c.print("{s} USDC", .{fmt.usdc(fa, s)}), false) else look.figure(c, "None", true);
         }
         {
             const cell = look.cellBox(c, key_cols[2]);
             defer cell.end();
-            look.figure(c, c.print("{s} UNB", .{fmt.unbd(fa, ag.cap_unb, 0)}), false);
+            look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, ag.cap_unb, 2)}), false);
         }
         {
             const cell = look.cellBox(c, key_cols[3]);
@@ -352,15 +353,16 @@ fn keys(a: *App, c: *ui.Context) void {
     }
 }
 
-const MoveText = struct { title: []const u8, description: []const u8, cmd: []const u8, button: []const u8 };
+/// Each move, the token it moves and the command that makes it.
+const MoveText = struct { title: []const u8, description: []const u8, cmd: []const u8, button: []const u8, unit: []const u8 };
 
 fn moveText(m: Move) MoveText {
     return switch (m) {
-        .faucet => .{ .title = "Get test UNB", .description = "The local chain's faucet mints test UNB into your wallet. On Arc, the node buys UNB through the pool from your dollar balance instead.", .cmd = "faucet", .button = "Mint test UNB" },
-        .deposit => .{ .title = "Add to your agents' deposit", .description = "Moves UNB from your wallet into the Settlement contract, where your agents' payments are drawn.", .cmd = "deposit", .button = "Add to deposit" },
-        .withdraw => .{ .title = "Ask to withdraw", .description = "The amount leaves the deposit two epochs from now. Until then it still backs what your agents signed.", .cmd = "request_withdraw", .button = "Ask to withdraw" },
-        .bond => .{ .title = "Post UNB to the bond", .description = "One bond per wallet stands behind every entry you list and route you serve. It is refundable and earns nothing by itself; a full bond stops claims being withheld into it.", .cmd = "post_bond", .button = "Post bond" },
-        .unbond => .{ .title = "Unbond UNB", .description = "Only bond above the target can leave; it comes back after the unbonding period.", .cmd = "request_unbond", .button = "Unbond" },
+        .faucet => .{ .title = "Get test USDC and UNB", .description = "The local chain's faucets mint this much test USDC and test UNB into your wallet. On a live network, USDC comes from its faucet and UNB through the pool.", .cmd = "faucet", .button = "Mint test tokens", .unit = "of each" },
+        .deposit => .{ .title = "Add to your agents' deposit", .description = "Moves USDC from your wallet into the Settlement contract, where your agents' payments are drawn.", .cmd = "deposit", .button = "Add to deposit", .unit = "USDC" },
+        .withdraw => .{ .title = "Ask to withdraw", .description = "The amount leaves the deposit two epochs from now. Until then it still backs what your agents signed.", .cmd = "request_withdraw", .button = "Ask to withdraw", .unit = "USDC" },
+        .bond => .{ .title = "Post UNB to the bond", .description = "One bond per wallet stands behind every entry you list and route you serve. It is refundable and earns nothing by itself; a full bond stops claims being withheld into it.", .cmd = "post_bond", .button = "Post bond", .unit = "UNB" },
+        .unbond => .{ .title = "Unbond UNB", .description = "Only bond above the target can leave; it comes back after the unbonding period.", .cmd = "request_unbond", .button = "Unbond", .unit = "UNB" },
     };
 }
 
@@ -406,7 +408,7 @@ fn moveDialog(a: *App, c: *ui.Context) void {
     const n = a.number(0) orelse 0;
     const too_much = if (max) |mx| n > mx else false;
     {
-        const f = look.field(c, "Amount, UNB", .{ .hint = if (max) |mx| c.print("{s} UNB available.", .{fmt.unb(fa, mx)}) else "" });
+        const f = look.field(c, c.print("Amount, {s}", .{m.unit}), .{ .hint = if (max) |mx| c.print("{s} {s} available.", .{ fmt.fixed(fa, mx, 2), m.unit }) else "" });
         _ = ui.textField(c, &a.fields[0], .{ .width = .fill });
         f.end();
     }
@@ -447,7 +449,7 @@ fn newKey(a: *App, c: *ui.Context) void {
     }
     const rows = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "Agent name", "Claude Code", "" },
-        .{ "Cap an epoch, UNB", "", "Spending past it is refused before signing and again by the contract." },
+        .{ "Cap an epoch, USDC", "", "Spending past it is refused before signing and again by the contract." },
         .{ "Expires after, days", "", "" },
     };
     for (rows, 0..) |r, i| {
