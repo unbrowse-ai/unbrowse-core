@@ -35,6 +35,8 @@ Already done in the same spirit:
 
 ## 1. Watchtowers for unclaimed lines
 
+**Status: built** (branch `watchtower`). Tests: `watchtower::tests::a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes`, `crates/net/tests/towers.rs`, and the landing `test/tower.test.mjs`.
+
 - **From:** Lightning watchtowers. These act for a party who is offline, using material that party handed over in
   advance.
 - **Problem:**
