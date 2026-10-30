@@ -1074,8 +1074,8 @@ fn start_funds_cli(args: &[String]) -> i32 {
 ///
 ///   unbrowse-node chain                 the chain, its RPC, and whether its Settlement is deployed
 ///   unbrowse-node chain <name>          devnet (the node's own Anvil), arc-testnet or arc-mainnet, from the next start
-///   unbrowse-node chain deploy          deploys UNB and Settlement to the live chain, signed by the owner's key, and
-///                                       writes ~/.unbrowse/networks/<name>.json
+///   unbrowse-node chain deploy          deploys UNB, Settlement and the account delegate to the live chain, signed by
+///                                       the owner's key, and writes ~/.unbrowse/networks/<name>.json
 ///   unbrowse-node chain deploy --pool <usdc> <unb>
 ///                                       the same, seeding the stand-in pool with that much of each from the owner's
 ///                                       own (minted where the owner deployed the token): needed beside a network's
@@ -1125,7 +1125,10 @@ fn chain_show() -> Result<(), String> {
             let home = chain::home_network_file(l.net);
             let from = if home.exists() { home.display().to_string() } else { format!("the built-in networks/{}.json", l.net.name) };
             match chain::network_file(l.net)?.deployment {
-                Some(d) => println!("Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, from block {} ({from})", d.settlement, d.usdc, d.unb, d.pool, d.block),
+                Some(d) => println!(
+                    "Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, account delegate {:#x}, from block {} ({from})",
+                    d.settlement, d.usdc, d.unb, d.pool, d.delegate, d.block
+                ),
                 None => println!("Settlement isn't deployed on {} yet ({from}); the owner deploys it with `unbrowse-node chain deploy`", l.net.name),
             }
         }
@@ -1146,8 +1149,13 @@ fn chain_deploy(seed: Option<chain::PoolSeed>) -> Result<(), String> {
     let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref(), seed))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
     println!(
-        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, in block {}",
-        l.net.name, d.settlement, d.usdc, d.usdc_decimals, d.unb, d.pool, d.block
+        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, account delegate {:#x}, in block {}",
+        l.net.name, d.settlement, d.usdc, d.usdc_decimals, d.unb, d.pool, d.delegate, d.block
+    );
+    // The sponsor (the site's worker) pays for writes to these three only, so it is told them as they are.
+    println!(
+        "for the sponsor (the site's wrangler vars): SPONSOR_CHAIN_ID={} SPONSOR_SETTLEMENT={:#x} SPONSOR_DELEGATE={:#x} SPONSOR_REGISTRY={:#x}",
+        l.net.chain_id, d.settlement, d.delegate, l.net.identity
     );
     println!("wrote {}: this node uses it from its next start", path.display());
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
