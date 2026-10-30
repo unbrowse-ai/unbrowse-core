@@ -128,14 +128,13 @@ fn learned(a: *App, c: *ui.Context) void {
 
 fn needs(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
-    const waiting = a.store.list(.approvals);
     const rs = a.store.list(.routes);
     var failing: usize = 0;
     for (rs) |r| failing += @intFromBool(r.broken());
     var near: usize = 0;
     for (a.store.list(.agents_spend)) |x| near += @intFromBool(x.cap > 0 and x.spent / x.cap >= 0.8);
     const chain_err = a.chainError();
-    const total = waiting.len + failing + near + @intFromBool(chain_err != null);
+    const total = failing + near + @intFromBool(chain_err != null);
     const p = look.panel(c, "Needs a look", c.print("{d}", .{total}));
     defer p.end();
     look.panelBody(c);
@@ -146,13 +145,6 @@ fn needs(a: *App, c: *ui.Context) void {
             flag.* = false;
         }
     }.f;
-    for (waiting) |w| {
-        sep(c, &first);
-        const it = look.item(c, w.id, c.print("{s} wants to pay {s}", .{ w.agent, if (w.amount_usd) |amt| fmt.usd(fa, amt) else "an unknown amount" }), w.site);
-        defer it.end();
-        it.right();
-        if (look.primary(c, "Review", .{ .size = .xs })) a.ask();
-    }
     for (rs) |r| if (r.broken()) {
         sep(c, &first);
         const it = look.item(c, r.id, c.print("{s} failed its last call", .{r.what}), r.stats.last_error orelse "");

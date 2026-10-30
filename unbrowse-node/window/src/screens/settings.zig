@@ -40,6 +40,8 @@ pub fn view(a: *App, c: *ui.Context) void {
         f.end();
     }
     look.rule(c);
+    paying(a, c, s.max_fetch_usdc);
+    look.rule(c);
     browser(a, c);
     look.rule(c);
     const sec = section(c, "Mapping", "Sites your node never learns from: a walk there is refused before the browser opens.");
@@ -72,6 +74,31 @@ pub fn view(a: *App, c: *ui.Context) void {
         setExcluded(a, s.excluded, host, null);
         a.exclude.clear();
     }
+}
+
+/// The most the node pays to fetch one route another contributor lists. Agents spend up to it on their own: nothing
+/// waits on the owner, and a route that costs more is passed over.
+fn paying(a: *App, c: *ui.Context, max: f64) void {
+    const sec = section(c, "Paying for routes", "Agents never wait for you. When another contributor's route does what an agent asks, the node fetches it and pays its fee itself, once; a route that costs more than this is passed over as if it weren't offered.");
+    defer sec.end();
+    if (!a.max_fetch_seeded) {
+        a.max_fetch_field.set(c.print("{d}", .{max}));
+        a.max_fetch_seeded = true;
+    }
+    const f = kit.field(c, "Most the node pays to fetch one route, USDC", .{ .hint = "The most your node pays to fetch one route; 0 uses only free and your own routes" });
+    defer f.end();
+    const r = ui.div(c).row().gap(8).itemsCenter();
+    defer r.end();
+    const res = ui.textField(c, &a.max_fetch_field, .{ .width = .{ .px = 120 } });
+    const n = maxFetch(a.max_fetch_field.text());
+    const ok = if (n) |v| v != max else false;
+    if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("max_fetch_usdc", .{ .float = n.? });
+}
+
+/// A per-fetch maximum the owner typed: a sum of USDC, zero or more; anything else is none.
+pub fn maxFetch(text: []const u8) ?f64 {
+    const v = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " \t")) catch return null;
+    return if (std.math.isFinite(v) and v >= 0) v else null;
 }
 
 /// The browser the node walks and browses in: the Chromium browsers on this Mac, and Chrome for Testing to download.

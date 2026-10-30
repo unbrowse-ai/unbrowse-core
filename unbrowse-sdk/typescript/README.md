@@ -58,11 +58,12 @@ if (r.how === "browse") {
 await node.do("search Hacker News stories", { inputs: { q: "tauri" } });
 ```
 
-`do(goal, { url?, inputs?, paysUsd?, pays? })` takes the fastest way there is:
+`do(goal, { url?, inputs? })` takes the fastest way there is:
 
 | `how` | What the node did |
 |---|---|
 | `called` | A route already does this goal. It called it; `result` is the call's (tens to hundreds of milliseconds). |
+| `network` | Another contributor's route for the page's site does it. The node fetched it, paid its fee itself (up to the owner's per-fetch maximum) and ran it here; `entry` says whose. |
 | `learned` | No route did. Its browser walked `url` once, kept the call that answers the goal as a route, and called it. `pickedBy` says how it chose. |
 | `browse` | Loading the page doesn't answer the goal; it needs clicks or typing. The page is open in the node's browser: `site`, a snapshot in `page`, and `why`. |
 
@@ -96,17 +97,19 @@ if (!r.ok && r.retry === "as_is") await node.call("post-listing", { title: "Desk
 
 ### Payments
 
-| Option | When |
-|---|---|
-| `paysUsd: 12.5` | The call spends money on the site. Above the key's threshold it waits for the owner's approval (up to five minutes; no answer declines). |
-| `pays: true` | It spends money and you can't say how much; or it's a network route and you accept its UNB fee. |
+Nothing waits for the owner, and there is nothing to pass. Another contributor's route (`remote: true`) costs its fetch
+fee in USDC, which the node pays by itself, once, up to the owner's per-fetch maximum; later calls run the kept copy
+free. A route whose fee is over the maximum is skipped by `do` (`networkSkipped` on the answer says which and why),
+marked `overMax` in `search`, and refused by `call` (`payment_required`, naming both numbers).
 
 ```ts
-await node.call(route.id, { seats: "2" }, { paysUsd: 48 });
-await node.call(networkRoute.id, { q: "SIN to NRT" }, { pays: true }); // remote: true routes need this
+const r = await node.do("search flights", { url: "https://example-air.com/?from=SIN" });
+if (r.how === "network") console.log(r.entry.fee, r.result.paidUnb); // paid by the node, once
+if (r.how !== "network" && r.networkSkipped) console.log(r.networkSkipped.why);
 ```
 
-A listed or network route charges its fee in UNB only when the call passes (`paidUnb` on the result).
+A listed or network route charges its fee only when the call passes (`paidUnb` on the result). `paysUsd` and `pays`
+from older code are still accepted by the types and ignored.
 
 ## Drive the browser by hand
 
@@ -195,7 +198,8 @@ passing through a terminal.
 ## The owner
 
 `UnbrowseOwner` is the node as its owner sees it: everything the Unbrowse window does, over `POST /owner/{command}`.
-Routes, agent keys and their approvals, the vault, settings, the wallet and the chain, and the node's live events.
+Routes, agent keys, the vault, settings (the per-fetch maximum among them), the wallet and the chain, and the node's
+live events.
 
 ```ts
 import { UnbrowseOwner } from "unbrowse";
@@ -203,14 +207,13 @@ import { ownerToken } from "unbrowse/local"; // Node.js only
 
 const owner = new UnbrowseOwner({ token: ownerToken() });
 
-const { agent, setup } = await owner.createAgent({ name: "claude", capUnb: 5, days: 30, approvalUsd: 20 });
+const { agent, setup } = await owner.createAgent({ name: "claude", capUnb: 5, days: 30 });
 // setup carries the agent's token and is shown once: hand it to the agent.
+await owner.setMaxFetch(0.1); // the most the node pays to fetch one route, in USDC; agents spend up to it on their own
 
 const events = owner.events();
 events.on("open", () => refresh());             // (re)connected: refetch, events sent while down are gone
-events.on("approval", (p) => ask(p));           // a payment waiting for the owner
 events.on("call", (c) => console.log(c.phase, c.route));
-await owner.decide(pendingId, true);
 ```
 
 The owner's token can do anything on the node, the vault included. The node writes a fresh one to
@@ -223,10 +226,10 @@ Records come back in the node's own snake case (`cap_unb`, `map_while_browsing`)
 
 | Area | Methods |
 |---|---|
-| Node | `identity()`, `nodeInfo()`, `settings()`, `saveSettings(s)`, `activity(limit?)` |
+| Node | `identity()`, `nodeInfo()`, `settings()`, `saveSettings(s)`, `setMaxFetch(usdc)`: the most the node pays to fetch one route (0: only free routes and its own), `activity(limit?)` |
 | Browser | `browsers()`: the one in use and the Chromium browsers on this Mac; `chooseBrowser(path \| null)`; `downloadBrowser()`: Chrome for Testing, ending with a `browser` event |
 | Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)` |
-| Agents | `agents()`, `createAgent({ name, capUnb, days, approvalUsd })`, `revokeAgent(index)`, `approvals()`, `decide(id, approve)`, `agentsSpend()` |
+| Agents | `agents()`, `createAgent({ name, capUnb, days })`, `revokeAgent(index)`, `agentsSpend()` |
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
 | Chain and wallet | `chainStatus()`, `wallet()`, `deposit(n)`, `requestWithdraw(n)`, `withdraw()`, `pledge(n)`, `requestUnpledge(n)`, `unpledge()`, `claimNow()`, `board()` |
 | The network | `listRoute(id)`, `delistRoute(id)`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`, `routesOnChain()` |
@@ -234,7 +237,7 @@ Records come back in the node's own snake case (`cap_unb`, `map_while_browsing`)
 | Anything | `command(name, args)`: any owner command by the node's name for it |
 | Live | `events({ onError? })`: one connection, back by itself after a restart; `frame(walk?)`: a walk's latest picture as a JPEG `Blob` |
 
-Events: `activity` (something changed: refetch), `approval`, `chain`, `identity`, `eye` (what the node's browser sees
+Events: `activity` (something changed: refetch), `chain`, `identity`, `eye` (what the node's browser sees
 while learning), `call` (a call leaving and answering), `frame` (a new picture of a walk), and the stream's own
 `open`. A listener that throws is reported and the stream carries on.
 
@@ -267,8 +270,8 @@ bodies use the API's snake case; results come back camel-cased.
 |---|---|
 | `whoami()` | `GET /v1/whoami` |
 | `search(query)` | `GET /v1/routes?q=` |
-| `do(goal, { url?, inputs?, paysUsd?, pays? })` | `POST /v1/do` (`goal`, `url`, `inputs`, `pays_usd`, `pays`) |
-| `call(id, inputs, { paysUsd?, pays? })` | `POST /v1/routes/:id/call` (`pays_usd`, `pays`) |
+| `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
+| `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
 | `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
 | `logins()` | `GET /v1/logins` |
 | `mcpServer()` | `POST /mcp` |
