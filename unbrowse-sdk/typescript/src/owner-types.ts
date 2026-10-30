@@ -9,17 +9,36 @@ export type OwnerLink = {
   owner: string | null;
   waiting: boolean;
   error: string | null;
-  /** The chain the sign-in asked the start grant for, when the node couldn't pay its gas. */
-  grant?: number | null;
-  /** Where those start funds stand: waited for after the link, arrived, or not in time. */
+  /** The chain the sign-in signed the owner up with the sponsor on, when the node couldn't pay its gas. */
+  sponsor?: number | null;
+  /** Where the sponsored start stands: the key being set up after the link, set up, or not in time (`error` says why). */
   funds?: "waiting" | "arrived" | "timed_out" | null;
 };
-/** A sign-in started: the page the node opened in the owner's browser, whether it could open it, and the grant asked. */
-export type LinkStart = { url: string; opened: boolean; grant?: number | null };
+/** A sign-in started: the page the node opened in the owner's browser, whether it could open it, and the sponsor asked. */
+export type LinkStart = { url: string; opened: boolean; sponsor?: number | null };
 /** What the node's key lacks for gas on a live chain, and what the owner is told. */
 export type GasShort = { have: number; need: number; why: string; chain_id: number };
-/** Whether the node needs the funds to start: `short` is null on the devnet and whenever its key can pay. */
-export type Funding = { live: string | null; short: GasShort | null; funds: OwnerLink["funds"]; site: string };
+/**
+ * Where the node stands with the site's sponsor on a live chain: whether its key is set up for sponsored writes, its fee
+ * credit (route fees only), the gas budget the sponsor gives and has left for it, and the calls it pays for.
+ */
+export type SponsorStatus = {
+  site: string;
+  enabled: boolean;
+  delegated: boolean;
+  credit_usdc: number | null;
+  budget_usdc: number | null;
+  budget_left_usdc: number | null;
+  writes: number;
+  pays_for: string[] | null;
+  refused: string | null;
+  error: string | null;
+};
+/**
+ * Whether the node needs the sponsored start: `short` is null on the devnet and whenever its own key can pay, and
+ * `sponsor` (null on the devnet) says where it stands with the sponsor.
+ */
+export type Funding = { live: string | null; short: GasShort | null; funds: OwnerLink["funds"]; site: string; sponsor: SponsorStatus | null };
 /** Which routes the node lists by itself: those agents keep using, every one, or none. */
 export type ShareMode = "used" | "all" | "off";
 /** What keeps the node from listing anything now. */
@@ -71,8 +90,9 @@ export type Settings = {
    */
   max_fetch_usdc?: number;
   /**
-   * On a live chain, the deposit the node keeps topped up from Settlement's USDC in its wallet (the start grant arrives
-   * there). 0: the node never deposits by itself. The node reads 0.5 when it isn't set.
+   * On a live chain, what agents pay from that the node keeps topped up, its fee credit and deposit together, from
+   * Settlement's USDC the owner holds in its wallet. 0: the node never deposits by itself. The node reads 0.5 when it
+   * isn't set.
    */
   deposit_floor_usdc?: number;
   /**
@@ -211,6 +231,8 @@ export type Wallet = {
   unb_held: number;
   /** The agents' deposit in Settlement, in USDC, and a withdrawal on its way out. */
   deposit: number;
+  /** The fee credit left: route fees only, spent before the deposit, never withdrawn. */
+  credit: number;
   pending_withdrawal: number;
   withdraw_epoch: number;
   /** The wallet's one entry bond, in UNB: posted and withheld, its target, its base price, and any leaving. */

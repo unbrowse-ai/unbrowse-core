@@ -20,7 +20,9 @@ pub fn view(a: *App, c: *ui.Context) void {
         const h = look.header(c, "Wallet", description);
         h.end();
         look.body(c, if (a.chainError()) |e| c.print("The local chain didn't start: {s}", .{e}) else "Starting the local chain…");
-        // The key doesn't wait on the chain: it can be written down or brought back with the chain down.
+        // The key doesn't wait on the chain: its address can be copied to fund it, and it can be written down or
+        // brought back, with the chain down.
+        identity(a, c, "", "");
         recovery(a, c);
         return;
     }
@@ -124,27 +126,62 @@ pub fn view(a: *App, c: *ui.Context) void {
         {
             const col = ui.div(c).column().grow().minW(0);
             defer col.end();
-            const p = look.panel(c, "Identity", c.print("Chain {d}, block {s}", .{ w.chain_id, fmt.count(fa, w.block) }));
-            defer p.end();
-            look.panelBody(c);
-            {
-                const it = look.item(c, "wallet", "Your wallet", "");
-                defer it.end();
-                look.mono(c, w.address, null);
-                it.right();
-                if (w.address.len > 0 and look.ghost(c, "Copy", .{})) {
-                    c.clipboard.write(c.clipboard.ctx, w.address);
-                    a.toaster.push(.{ .status = .success, .title = "Copied the wallet address", .duration = 2 });
-                }
-            }
-            look.rule(c);
-            const it = look.item(c, "settlement", "Settlement contract", "");
-            defer it.end();
-            look.mono(c, w.settlement, null);
-            it.right();
+            identity(a, c, if (w.chain_id > 0) c.print("Chain {d}, block {s}", .{ w.chain_id, fmt.count(fa, w.block) }) else "", w.settlement);
         }
     }
     recovery(a, c);
+}
+
+/// The node's own address (the key that signs its writes and pays their gas) and the owner's wallet linked to it,
+/// read from `identity` and `link_status` rather than the chain's wallet reply, so both show while Settlement isn't
+/// deployed: when the owner needs the address to fund it. Settlement's address, once there is one.
+fn identity(a: *App, c: *ui.Context, meta: []const u8, settlement: []const u8) void {
+    const p = look.panel(c, "Identity", meta);
+    defer p.end();
+    look.panelBody(c);
+    {
+        const it = look.item(c, "node-address", "This node's address", "Signs the node's writes and pays their gas: send gas here.");
+        defer it.end();
+        const me = if (a.store.get(.identity)) |i| i.address else "";
+        look.mono(c, if (me.len > 0) me else "Reading the key", null);
+        it.right();
+        copyButton(a, c, "Copy", me, "Copied the node's address");
+    }
+    look.rule(c);
+    {
+        const owner = if (a.store.get(.link_status)) |l| l.owner orelse "" else "";
+        const it = look.item(c, "owner-wallet", "Your wallet", if (owner.len > 0) "" else "Not linked: sign in with Privy");
+        defer it.end();
+        if (owner.len > 0) look.mono(c, owner, null);
+        it.right();
+        copyButton(a, c, "Copy", owner, "Copied your wallet's address");
+    }
+    if (settlement.len > 0) {
+        look.rule(c);
+        const it = look.item(c, "settlement", "Settlement contract", "");
+        defer it.end();
+        look.mono(c, settlement, null);
+        it.right();
+    }
+}
+
+/// A copy button labelled `label` for `value`, when there is one: it goes to the clipboard and a toast says so.
+pub fn copyButton(a: *App, c: *ui.Context, label: []const u8, value: []const u8, said: []const u8) void {
+    if (value.len > 0 and look.ghost(c, label, .{})) {
+        c.clipboard.write(c.clipboard.ctx, value);
+        a.toaster.push(.{ .status = .success, .title = said, .duration = 2 });
+    }
+}
+
+/// The node's address, shortened, with its Copy button: for the sidebar, so it is a click away from any screen.
+pub fn shortAddress(a: *App, c: *ui.Context) void {
+    const me = if (a.store.get(.identity)) |i| i.address else "";
+    if (me.len == 0) return;
+    ui.key(c, "sidebar-address");
+    const r = ui.div(c).row().gap(4).itemsCenter();
+    defer r.end();
+    look.mono(c, fmt.short(c.alloc(), me), null);
+    copyButton(a, c, "Copy address", me, "Copied the node's address");
 }
 
 /// The root key as 24 words: shown only while asked for, never kept anywhere but on screen, wiped on hide.
