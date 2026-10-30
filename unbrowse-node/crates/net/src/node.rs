@@ -785,6 +785,8 @@ impl State {
     fn standing(&self, peer: &PeerId) -> Option<Standing> {
         if let Some((id, at)) = self.admitted.get(peer) {
             if at.elapsed() < self.admission_ttl {
+                // The version gate: a peer Identify reported older than the network takes is never a source.
+                sut_always_or_unreachable!(!self.too_old.contains(peer), "a peer Identify found too old never counts", &serde_json::json!({ "peer": peer.to_string() }));
                 return Some(Standing::Counts(id.clone()));
             }
         }
@@ -894,6 +896,7 @@ async fn run<R: Registry, L: Listings, B: Bodies>(
                 Inner::Unread(peer) => unread(&mut st, &itx, peer),
                 Inner::AskAgain(peer) => {
                     if swarm.is_connected(&peer) && st.standing(&peer).is_none() {
+                        sut_reachable!("a peer the registry couldn't be read for was asked again", &serde_json::json!({ "peer": peer.to_string() }));
                         ask_who(&mut swarm, &mut st, peer);
                     }
                 }
@@ -901,8 +904,19 @@ async fn run<R: Registry, L: Listings, B: Bodies>(
                     st.answering = st.answering.saturating_sub(1);
                     // None: the answer couldn't be made in time. The channel goes unanswered, so the asker hears no
                     // answer at all rather than an empty one, which would count this node as a source with nothing.
-                    if let Some(ls) = ls {
-                        let _ = swarm.behaviour_mut().listings.send_response(channel, ListingsAnswer { listings: fit(ls) });
+                    match ls {
+                        Some(ls) => {
+                            let answer = ListingsAnswer { listings: fit(ls) };
+                            sut_always!(
+                                answer.listings.len() <= MAX_LISTINGS_PER_SOURCE && serde_json::to_vec(&answer).map_or(0, |v| v.len() as u64) <= MAX_ANSWER_BYTES,
+                                "a listings answer a node sends fits the bound its asker reads",
+                                &serde_json::json!({ "listings": answer.listings.len() })
+                            );
+                            let _ = swarm.behaviour_mut().listings.send_response(channel, answer);
+                        }
+                        None => {
+                            sut_reachable!("a listings answer that took too long was given up and its slot given back");
+                        }
                     }
                 }
                 Inner::Body(channel, answer) => {
@@ -1011,11 +1025,15 @@ fn table_of(swarm: &mut Swarm<Behaviour>) -> Vec<(PeerId, Vec<Multiaddr>)> {
 
 fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, claim: Claim, verdict: Result<(), Refusal>) {
     st.asking.remove(&peer);
-    st.unread.remove(&peer);
+    #[allow(unused_variables)]
+    let retried = st.unread.remove(&peer).is_some();
     // A verdict read before Identify said the peer is too old lands after it: the version wins.
     let verdict = if st.too_old.contains(&peer) { verdict.and(Err(Refusal::TooOld)) } else { verdict };
     match verdict {
         Ok(()) => {
+            sut_always!(!st.too_old.contains(&peer), "an admission never lands for a peer already seen too old", &serde_json::json!({ "peer": peer.to_string() }));
+            // Admission recovers after a registry stall: a peer whose read failed is judged once the registry answers.
+            sut_sometimes!(retried, "a peer was admitted after a registry read for it had failed", &serde_json::json!({ "peer": peer.to_string() }));
             st.admitted.insert(peer, (claim.identity.clone(), Instant::now()));
             st.refused.remove(&peer);
             into_table(swarm, st, &peer);
@@ -1165,6 +1183,7 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                             let _ = itx.send(Inner::Judged(peer, claim, verdict));
                         }
                         Ok(Err(_)) | Err(_) => {
+                            sut_reachable!("a peer was left unjudged because its registry read failed or timed out", &serde_json::json!({ "peer": peer.to_string() }));
                             let _ = itx.send(Inner::Unread(peer));
                         }
                     }
@@ -1183,6 +1202,7 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 if st.answering >= MAX_ANSWERING {
                     return;
                 }
+                sut_always_less_than_or_equal_to!(st.answering, MAX_ANSWERING, "listings answers in flight never exceed their slots");
                 // An answer that takes longer than a body's is given up, as the body's is: the slot goes back either way.
                 st.answering += 1;
                 let (listings, slot) = (listings.clone(), Answering { itx: itx.clone(), channel: Some(channel) });

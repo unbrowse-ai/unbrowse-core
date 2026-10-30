@@ -1281,6 +1281,7 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
             return Err(needs_gas(net, me, have, keep));
         }
         if have.saturating_sub(gas_units(amount)) < keep {
+            sut_reachable!("a deposit was refused to keep the gas a full claim batch needs");
             let most = d.usdc_f(d.usdc_units(gas_f(have.saturating_sub(keep))));
             return Err(format!(
                 "{me:#x} has {} USDC on {}, which is its gas too, and keeps {} of it for gas: it can deposit at most {most}",
@@ -1694,8 +1695,14 @@ pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposi
     let _one = ledger();
     let all = receipts(agent, epoch)?;
     let mut places = held();
-    within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + amount)?;
+    let in_flight = places.get(&(agent, epoch)).copied().unwrap_or(0.0);
+    if let Err(e) = within_cap(&all, spent, cap, in_flight + amount) {
+        sut_reachable!("a paid call was refused for the cap before it fetched a body or reached the site", &serde_json::json!({ "agent": agent, "epoch": epoch, "cap": cap, "in_flight": in_flight }));
+        return Err(e);
+    }
     covered_by(&dir().join("receipts"), epoch, amount, deposit, &places)?;
+    // Calls running at once each hold a place: the reservation is what keeps them from both taking the last room.
+    sut_sometimes!(in_flight > 0.0, "a paid call took its place under the cap while another call held one", &serde_json::json!({ "agent": agent, "epoch": epoch }));
     *places.entry((agent, epoch)).or_default() += amount;
     Ok(Reserved { agent, epoch, amount, spent, cap, deposit, open: true })
 }
@@ -1707,7 +1714,15 @@ impl Reserved {
         self.open = false;
         let _one = ledger();
         self.give_back();
-        write_line(self.agent, self.epoch, route_id, entry, holders, self.amount, passed, self.spent, self.cap, self.deposit)
+        let written = write_line(self.agent, self.epoch, route_id, entry, holders, self.amount, passed, self.spent, self.cap, self.deposit);
+        // The place was taken under the same lock before the call reached the site, so the cap and the deposit can't
+        // refuse its passed line now: only a receipt file that can't be read or written can.
+        if let Err(e) = &written {
+            if passed && (e.contains("cap") || e.contains("deposit")) {
+                sut_unreachable!("a reserved call's passed line was refused for the cap or the deposit after it ran", &serde_json::json!({ "agent": self.agent, "epoch": self.epoch, "error": e }));
+            }
+        }
+        written
     }
 
     /// Writes the line of a use of another contributor's `entry`, naming the node that served its body (or none).
@@ -1846,6 +1861,16 @@ fn write_line(
         holders,
     };
     all.push(r.clone());
+    // A passed line is written only within the cap as it stands now (a failed one adds nothing, and an owner may
+    // have lowered the cap under lines signed before).
+    if passed {
+        sut_always_less_than_or_equal_to!(
+            all.iter().filter(|r| r.passed).map(|r| r.amount).sum::<f64>(),
+            cap + 1e-9,
+            "a passed line never takes the epoch's signed total past the key's cap",
+            &serde_json::json!({ "agent": agent, "epoch": epoch })
+        );
+    }
     store::write_json(&receipts_path(agent, epoch), &all)?;
     Ok(r)
 }
@@ -2092,7 +2117,12 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
         let price = read.get_gas_price().await.map_err(|e| e.to_string())?;
         let owed: Vec<_> = open.iter().map(|r| line_of(r, d.usdc_decimals)).collect();
-        if !claim_due(open.len(), earners(&owed), open.iter().map(|r| r.amount).sum(), price, share, epoch < now) {
+        let due = claim_due(open.len(), earners(&owed), open.iter().map(|r| r.amount).sum(), price, share, epoch < now);
+        // Passed lines are claimed within their window: waiting for gas never holds back a stream whose epoch is over,
+        // which has one epoch of its window left.
+        sut_always!(due || epoch >= now, "a stream whose epoch has closed is never held back for its gas", &serde_json::json!({ "agent": agent, "epoch": epoch, "now": now, "lines": open.len() }));
+        if !due {
+            sut_reachable!("a claim waited until its lines were worth their gas", &serde_json::json!({ "agent": agent, "epoch": epoch, "lines": open.len() }));
             return Ok(None);
         }
     }

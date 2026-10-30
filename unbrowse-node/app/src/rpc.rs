@@ -79,7 +79,7 @@ impl Signing {
 /// A write the signer can't pay for on a live network, by its own estimate, isn't sent (`chain::can_pay`).
 macro_rules! mined {
     ($call:expr, $what:expr) => {{
-        let _writing = $crate::rpc::WRITING.lock().await;
+        let _writing = $crate::rpc::write_turn().await;
         // A match keeps the call's temporaries (the contract it was made from) alive while it is checked and sent.
         match &$call {
             call => {
@@ -89,13 +89,34 @@ macro_rules! mined {
                     call.provider.default_signer_address()
                 };
                 $crate::chain::can_pay(call, payer).await.map_err(|e| format!("{}: {}", $what, e))?;
-                let pending = call.send().await.map_err(|e| format!("{}: {}", $what, e))?;
+                let pending = call.send().await.map_err(|e| $crate::rpc::not_sent(&$what.to_string(), e.to_string()))?;
                 pending.with_timeout(Some($crate::rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?
             }
         }
     }};
 }
 pub(crate) use mined;
+
+/// Waits for the node's turn to write (`WRITING`), as `mined!` does before every write.
+pub async fn write_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    match WRITING.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            // Another write is in flight: this one waits its turn, the case the lock exists for.
+            sut_reachable!("an owner-key write waited for another to be mined");
+            WRITING.lock().await
+        }
+    }
+}
+
+/// The error of a write the chain didn't take, prefixed with what the write was.
+pub fn not_sent(what: &str, said: String) -> String {
+    // With one write in flight at a time and the nonce read as each is sent, the chain never refuses one for its nonce.
+    if ["nonce too low", "replacement transaction underpriced", "already known", "already imported"].iter().any(|w| said.contains(w)) {
+        sut_unreachable!("an owner-key write was refused for its nonce", &serde_json::json!({ "what": what, "error": said }));
+    }
+    format!("{what}: {said}")
+}
 
 #[cfg(test)]
 mod tests {
