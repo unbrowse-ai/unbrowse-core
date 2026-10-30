@@ -536,12 +536,13 @@ mod tests {
     }
 
     /// The devnet the first node made, shared: the others find its Anvil and its contracts and keep the rest of their
-    /// chain folder (receipts, what they owe and are owed) apart.
+    /// chain folder (receipts, what they owe and are owed) apart. The files are copied, not linked: the first node has
+    /// written them by now and never changes them, and a copy works on every system the tests build on.
     fn share_devnet(first: &Path, other: &Path) {
         let dir = other.join("devnet");
         std::fs::create_dir_all(&dir).unwrap();
         for f in ["mark.key", "deployment.json", "deployer.key", "network.json"] {
-            std::os::unix::fs::symlink(first.join("devnet").join(f), dir.join(f)).unwrap();
+            std::fs::copy(first.join("devnet").join(f), dir.join(f)).unwrap();
         }
     }
 
