@@ -224,7 +224,8 @@ pub fn call(route: &mut Route, values: &HashMap<String, String>, who: &str) -> S
                 return SocketCall { answer: Err(first.why), possible_commit };
             };
             let site = unbrowse_learn::identity::site_of(&route.site);
-            let healed = crate::browse::act(&["open".to_string(), route.root.clone()], Some(&site), who)
+            // The node's own tab of the site's browser: never the page an agent is driving there.
+            let healed = crate::browse::act(&["open".to_string(), route.root.clone()], Some(&site), who, "node:heal")
                 .and_then(|_| {
                     std::thread::sleep(Duration::from_secs(6));
                     freshest(&site, &origin).ok_or_else(|| format!("the page opened no socket to {}", origin.ascii_serialization()))

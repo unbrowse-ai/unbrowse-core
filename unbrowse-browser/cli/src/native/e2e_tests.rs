@@ -2842,6 +2842,44 @@ async fn e2e_tab_new_with_label_can_be_switched_and_closed() {
     assert_success(&resp);
 }
 
+/// Unbrowse fork: commands that name their tab (`tab`, from AGENT_BROWSER_TAB) each act on their own
+/// page, made the first time it is named (the browser's blank first page is taken, not left over), and a
+/// tab's snapshot refs survive another tab's commands in between: two sessions sharing one browser never
+/// read or click each other's page.
+#[tokio::test]
+#[ignore]
+async fn e2e_commands_naming_their_tab_each_act_on_their_own_page() {
+    let mut state = DaemonState::new();
+    let page = |title: &str| {
+        format!("data:text/html,<title>{title}</title><button onclick=\"document.title='{title} clicked'\">{title}</button>")
+    };
+    let resp = execute_command(&json!({ "id": "1", "action": "navigate", "url": page("A"), "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(state.browser.as_ref().unwrap().page_count(), 1, "the first tab named takes the blank page");
+    let resp = execute_command(&json!({ "id": "2", "action": "navigate", "url": page("B"), "tab": "ub" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(state.browser.as_ref().unwrap().page_count(), 2);
+
+    let title = |r: &Value| get_data(r)["title"].as_str().unwrap_or_default().to_string();
+    let resp = execute_command(&json!({ "id": "3", "action": "title", "tab": "ua" }), &mut state).await;
+    assert_eq!(title(&resp), "A", "ua reads its own page, though ub opened last");
+
+    let resp = execute_command(&json!({ "id": "4", "action": "snapshot", "interactive": true, "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "5", "action": "snapshot", "interactive": true, "tab": "ub" }), &mut state).await;
+    assert_success(&resp);
+    // ua's @e1 is still ua's button, after ub's snapshot numbered its own.
+    let resp = execute_command(&json!({ "id": "6", "action": "click", "selector": "@e1", "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "7", "action": "title", "tab": "ua" }), &mut state).await;
+    assert_eq!(title(&resp), "A clicked");
+    let resp = execute_command(&json!({ "id": "8", "action": "title", "tab": "ub" }), &mut state).await;
+    assert_eq!(title(&resp), "B", "ub's page was never clicked");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 /// Duplicate labels must be rejected so agents can treat a label as a unique
 /// handle. The first tab keeps the label; the second tab's creation errors.
 #[tokio::test]

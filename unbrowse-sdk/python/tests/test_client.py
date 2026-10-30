@@ -30,6 +30,7 @@ from unbrowse import (  # noqa: E402
 
 TOKEN = "agent-token"
 SEEN = []
+LAST_SITE = {}
 
 HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
 SEND = {"route_id": "send-message", "what": "send a message", "inputs": ["text"], "write": True}
@@ -87,7 +88,9 @@ def answer(method, path, query, headers, body):
         return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242")]}
     if route == "POST /v1/browse":
         verb, *rest = body["do"]
-        site = urlparse(rest[0]).hostname if verb == "open" else (body["site"] or "last.example")
+        # Like the node, a command naming no site acts on the site its own session browsed last.
+        site = urlparse(rest[0]).hostname if verb == "open" else (body["site"] or LAST_SITE.get(body.get("session")) or "last.example")
+        LAST_SITE[body.get("session")] = site
         reply = {"site": site, "output": f"{verb} done"}
         if verb == "click":
             reply["learned"] = [SEND]
@@ -173,8 +176,9 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.node().search("nothing here"), [])
 
     def test_do_calls_the_route_that_does_the_goal_sending_nothing_about_payment(self):
-        r = self.node().do("search HN stories", url="https://hn.algolia.com/?q=rust", inputs={"q": "tauri", "page": 2})
-        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}})
+        node = self.node()
+        r = node.do("search HN stories", url="https://hn.algolia.com/?q=rust", inputs={"q": "tauri", "page": 2})
+        self.assertEqual(last()["body"], {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust", "inputs": {"q": "tauri", "page": "2"}, "session": node.session})
         self.assertEqual(r.how, "called")
         self.assertEqual(r.route.id, "hn-search")
         self.assertTrue(r.result.ok)
@@ -366,13 +370,13 @@ class ClientTest(unittest.TestCase):
     def test_a_browser_keeps_to_its_site_and_goal_and_gathers_what_it_learned(self):
         b = self.node().browser(goal="send a message")
         opened = b.open("https://chat.example.com/inbox")
-        self.assertEqual(last()["body"], {"do": ["open", "https://chat.example.com/inbox"], "site": "", "goal": "send a message"})
+        self.assertEqual(last()["body"], {"do": ["open", "https://chat.example.com/inbox"], "site": "", "goal": "send a message", "session": b.session})
         self.assertEqual(b.site, "chat.example.com")
         self.assertEqual(opened.route_for_goal.route_id, "send-message")
         self.assertEqual(b.route_for_goal.route_id, "send-message")
 
         b.snapshot(interactive=True, depth=3, selector="#main")
-        self.assertEqual(last()["body"], {"do": ["snapshot", "-i", "-d", "3", "-s", "#main"], "site": "chat.example.com", "goal": "send a message"})
+        self.assertEqual(last()["body"], {"do": ["snapshot", "-i", "-d", "3", "-s", "#main"], "site": "chat.example.com", "goal": "send a message", "session": b.session})
 
         b.fill("@e4", "hello there")
         clicked = b.click("@e5")
@@ -397,7 +401,7 @@ class ClientTest(unittest.TestCase):
     def test_a_browser_asks_the_owner_for_what_only_they_can_do_and_hears_how_it_went(self):
         b = self.node().browser(site="chat.example.com")
         r = b.ask_owner("sign in to the chat", timeout_s=600)
-        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": ""})
+        self.assertEqual(last()["body"], {"do": ["ask_owner", "sign in to the chat", "--timeout", "600"], "site": "chat.example.com", "goal": "", "session": b.session})
         self.assertEqual((r.owner, r.url), ("done", "https://chat.example.com/inbox"))
         b.ask_owner("pass the check")
         self.assertEqual(last()["body"]["do"], ["ask_owner", "pass the check"])
@@ -408,6 +412,27 @@ class ClientTest(unittest.TestCase):
             b.open("https://shop.example.com/")
         self.assertEqual(last()["body"]["do"], ["close"])
         self.assertEqual(last()["body"]["site"], "shop.example.com")
+
+    def test_each_client_browses_in_its_own_session_so_two_agents_on_one_site_each_drive_their_own_page(self):
+        a, b = self.node(), self.node()
+        self.assertTrue(a.session and b.session and a.session != b.session, "a session drawn fresh per client")
+        a.browser().open("https://shop.example/a")
+        b.browser().open("https://news.example/b")
+        self.assertEqual(a.browse(["get", "url"]).site, "shop.example", "a's next command acts on a's page")
+        self.assertEqual(last()["body"]["session"], a.session)
+        a.do("search HN stories")
+        self.assertEqual(last()["body"]["session"], a.session, "a page do opens is the client's session's too")
+        named = UnbrowseNode(token=TOKEN, base_url=self.base, session="checkout")
+        self.assertEqual(named.session, "checkout")
+        named.browser(session="other").snapshot()
+        self.assertEqual(last()["body"]["session"], "other", "a browser can name its own")
+
+    def test_eval_gives_a_long_script_its_time(self):
+        b = self.node().browser(site="shop.example")
+        b.eval("document.title")
+        self.assertEqual(last()["body"]["do"], ["eval", "document.title"])
+        b.eval("await slow()", timeout_ms=120000)
+        self.assertEqual(last()["body"]["do"], ["eval", "--timeout", "120000", "await slow()"])
 
     def test_the_mcp_server_config_points_at_mcp_with_the_token(self):
         self.assertEqual(self.node().mcp_server(), {"type": "http", "url": f"{self.base}/mcp", "headers": {"Authorization": f"Bearer {TOKEN}"}})
