@@ -1,4 +1,4 @@
-import { DEFAULT_NODE, UnbrowseError, env, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
 import type {
   Activity,
   Agent,
@@ -100,13 +100,13 @@ export class EventStream {
     while (!this.closed) {
       try {
         const res: Response = await send(this.line, "GET", "/owner/events", { raw: true, accept: "text/event-stream", signal: this.stop.signal, timeoutMs: 0 });
-        if (!res.body) throw new UnbrowseError("the node's event stream had no body", 0, "unreachable");
+        if (!res.body) throw errorFor("the node's event stream had no body", 0, "unreachable");
         wait = 500;
         this.emit("open", null);
         await this.read(res.body);
       } catch (e) {
         if (this.closed) return;
-        this.onError?.(e instanceof UnbrowseError ? e : new UnbrowseError(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
+        this.onError?.(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
       }
       if (this.closed) return;
       await new Promise((r) => setTimeout(r, wait));
