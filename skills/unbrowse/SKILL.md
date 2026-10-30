@@ -54,8 +54,8 @@ once, up to the owner's per-fetch maximum; a route over it is skipped (`network_
 
 ## Logins
 
-Passwords stay in the owner's vault on the node. You get references, never passwords: `GET /v1/logins`,
-`unb logins`, or `logins()` in the SDKs. To sign in, fill the password field with the reference and the node types
+Passwords stay in the owner's vault on the node. You get references, never passwords: `unbrowse_logins` (MCP),
+`GET /v1/logins`, `unb logins`, or `logins()` in the SDKs. To sign in, fill the password field with the reference and the node types
 the password itself:
 
 ```
@@ -87,8 +87,8 @@ unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step s
 
 ## Cards
 
-The owner's payment cards stay in the vault too. `GET /v1/logins` (`unb logins`) lists each by its label and last
-four digits, with a reference for every field a checkout asks for:
+The owner's payment cards stay in the vault too. `unbrowse_logins` (`GET /v1/logins`, `unb logins`) lists each by its
+label and last four digits, with a reference for every field a checkout asks for:
 
 ```
 unbrowse_browse  do: ["fill", "@e12", "vault:card:visa:number"]
