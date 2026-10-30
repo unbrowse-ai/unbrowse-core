@@ -40,7 +40,7 @@ import { useLive, useNode } from "../node";
 import { AgentsEye } from "../parts/AgentsEye";
 import { City } from "../parts/City";
 import { Mark } from "../parts/Uni";
-import { ago, count, unb, usd } from "../lib/money";
+import { ago, count, unb } from "../lib/money";
 
 export function Overview({ go }: { go: (a: AreaId) => void }) {
   const node = useNode();
@@ -71,7 +71,6 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
     }),
     earned: Math.round(v * 1000) / 1000,
   }));
-  const waiting = node.approvals.data ?? [];
 
   return (
     <>
@@ -265,32 +264,13 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
           <PanelHeader>
             <PanelTitle>Needs a look</PanelTitle>
             <PanelMeta>
-              {waiting.length +
-                failing.length +
+              {failing.length +
                 nearCap.length +
                 (node.chain.data?.error ? 1 : 0)}
             </PanelMeta>
           </PanelHeader>
           <PanelBody>
             <ItemGroup>
-              {waiting.map((p) => (
-                <Item key={p.id}>
-                  <ItemContent>
-                    <ItemTitle>
-                      {p.agent} wants to pay{" "}
-                      {p.amount_usd != null
-                        ? usd(p.amount_usd)
-                        : "an unknown amount"}
-                    </ItemTitle>
-                    <ItemDescription>{p.site}</ItemDescription>
-                  </ItemContent>
-                  <ItemActions>
-                    <Button size="sm" onClick={() => go("access")}>
-                      Review
-                    </Button>
-                  </ItemActions>
-                </Item>
-              ))}
               {failing.map((r) => (
                 <Item key={r.id}>
                   <ItemContent>
@@ -337,7 +317,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                   </ItemContent>
                 </Item>
               )}
-              {waiting.length + failing.length + nearCap.length === 0 &&
+              {failing.length + nearCap.length === 0 &&
                 !node.chain.data?.error && (
                   <p className="p-4 type-body text-text-2">
                     Nothing needs you right now.
