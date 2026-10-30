@@ -9,9 +9,10 @@ import {USDC} from "../../src/lean/USDC.sol";
 import {Merkle} from "../utils/Merkle.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 
-/// Drives Settlement and its pool the ways the network does: payers deposit and withdraw, two sponsors grant trial
-/// credit to payers that hold the eligibility deposit, agents' lines are claimed (paid lines from the deposit, with
-/// withholding into bonds that start empty, and credit lines from the credit, paying nobody), wallets top up, unbond,
+/// Drives Settlement and its pool the ways the network does: payers deposit and withdraw, two sponsors and a payer of
+/// its own grant fee credit, to payers with a deposit and to a new one with none, agents' lines are claimed (paid lines
+/// from the deposit, with withholding into bonds that start empty, and credit lines from the credit, paying nobody and
+/// sending its USDC to the platform), wallets top up, unbond,
 /// leave and list again, earnings vest and are withdrawn, quiet epochs pass, and third parties trade and provide
 /// liquidity in the pool between all of it.
 contract SettlementHandler is Test {
@@ -31,8 +32,8 @@ contract SettlementHandler is Test {
     address public lp = makeAddr("inv-lp");
     address public sponsor = makeAddr("inv-sponsor");
     address public sponsor2 = makeAddr("inv-sponsor2");
-    /// Payers new to the network, each with only the eligibility deposit and an agent key, there to be granted credit and
-    /// spend it. The first is the main payer, which has credit too.
+    /// Payers there to be granted credit and spend it: the main payer, a newcomer with a 5 USDC deposit and an agent
+    /// key, and a newcomer with only an agent key and no deposit, as the sponsor finds a new node.
     address[3] public newcomers;
     uint256[3] public newcomerPks = [uint256(0xC1), 0xC2, 0xC3];
     /// Every wallet that can hold a bond or earn: three contributors (two start empty), two holders, and a seeder that
@@ -51,10 +52,12 @@ contract SettlementHandler is Test {
     /// The most gas a withdrawal of vested earnings took, and whether one ever took a claim still vesting.
     uint256 public maxWithdrawGas;
     bool public tookVesting;
-    /// The trial credit granted in all, what credit lines spent of it, and how many claims did. A paid line that drew on
-    /// credit, a credit line that paid anyone or drew on a deposit, or a withdrawal that moved credit, is a breach.
+    /// The fee credit granted in all, what credit lines spent of it, what of it reached the platform, and how many
+    /// claims did. A paid line that drew on credit, a credit line that paid anyone but the platform its USDC or drew on
+    /// a deposit, or a withdrawal that moved credit, is a breach.
     uint256 public creditGranted;
     uint256 public creditSpent;
+    uint256 public creditToPlatform;
     uint256 public creditClaims;
     bool public creditMisspent;
     bool public creditPaidSomeone;
@@ -120,12 +123,13 @@ contract SettlementHandler is Test {
         vm.prank(payer);
         s.authorizeAgent(agent, type(uint128).max, 0);
         for (uint256 i = 1; i < 3; ++i) {
-            usdc.faucet(newcomers[i], 5 * ONE);
             vm.startPrank(newcomers[i]);
-            s.deposit(5 * ONE);
             s.authorizeAgent(vm.addr(newcomerPks[i]), type(uint128).max, 0);
             vm.stopPrank();
         }
+        usdc.faucet(newcomers[1], 5 * ONE);
+        vm.prank(newcomers[1]);
+        s.deposit(5 * ONE);
     }
 
     // ─────────────────────────────────────────── actions
@@ -157,15 +161,15 @@ contract SettlementHandler is Test {
         if (s.creditOf(p) != credit) withdrawalTookCredit = true;
     }
 
-    /// A sponsor grants a payer trial credit, as the platform does for a new owner: as much of the room the cap leaves
-    /// as the fuzzer asks, when the payer still holds its eligibility deposit.
-    function grantCredit(uint256 who, bool second, uint256 amount) external {
+    /// A sponsor grants a payer fee credit, as Unbrowse's does at sign-up, or a payer grants itself some: as much of
+    /// the room the cap leaves as the fuzzer asks, deposit or none.
+    function grantCredit(uint256 who, uint256 by, uint256 amount) external {
         address p = newcomers[who % 3];
         uint256 room = s.creditRoomOf(p);
         if (room == 0) return;
-        uint256 least = s.creditCap() / 10;
-        amount = room <= least ? room : bound(amount, least, room);
-        address from = second ? sponsor2 : sponsor;
+        amount = bound(amount, 1, room);
+        by %= 3;
+        address from = by == 0 ? sponsor : by == 1 ? sponsor2 : p;
         usdc.faucet(from, amount);
         vm.prank(from);
         s.grantCredit(p, amount);
@@ -173,7 +177,7 @@ contract SettlementHandler is Test {
     }
 
     /// A newcomer's agent signs `n` credit lines on random entries, named as served by random servers, and they are
-    /// claimed: the credit pays them, nobody is paid, and the sponsors get their USDC back.
+    /// claimed: the credit pays them, nobody is paid, its USDC goes to the platform, and no granter gets any back.
     function creditClaim(uint256 who, uint256 seed, uint256 n) external {
         uint256 i = who % 3;
         address p = newcomers[i];
@@ -198,18 +202,24 @@ contract SettlementHandler is Test {
         uint256 owed = _earnedAndEscrowed();
         uint256 platformHad = usdc.balanceOf(s.platform());
         uint256 poolHad = pool.reserveUsdc();
-        uint256 sponsorsHad = usdc.balanceOf(sponsor) + usdc.balanceOf(sponsor2);
+        uint256 grantersHad = _granters(p);
         _claimAs(p, pk, e, ls, total);
         claims += 1;
         creditClaims += 1;
         creditSpent += total;
+        uint256 toPlatform = usdc.balanceOf(s.platform()) - platformHad;
+        creditToPlatform += toPlatform;
         (uint256 after_,,) = s.account(p);
         if (s.creditOf(p) != credit - total || after_ != balance) creditMisspent = true;
         if (
-            _earnedAndEscrowed() != owed || usdc.balanceOf(s.platform()) != platformHad
-                || pool.reserveUsdc() != poolHad
-                || usdc.balanceOf(sponsor) + usdc.balanceOf(sponsor2) != sponsorsHad + total
+            _earnedAndEscrowed() != owed || toPlatform != total || pool.reserveUsdc() != poolHad
+                || _granters(p) != grantersHad
         ) creditPaidSomeone = true;
+    }
+
+    /// The USDC the sponsors and payer `p`, which may have granted itself credit, hold outside Settlement.
+    function _granters(address p) private view returns (uint256) {
+        return usdc.balanceOf(sponsor) + usdc.balanceOf(sponsor2) + usdc.balanceOf(p);
     }
 
     function _earnedAndEscrowed() private view returns (uint256 sum) {
@@ -418,7 +428,8 @@ contract SettlementHandler is Test {
         }
     }
 
-    function creditReturned() external view returns (uint256) {
+    /// The USDC the sponsors hold: none ever comes back to them, since each faucets exactly what it grants.
+    function sponsorsHold() external view returns (uint256) {
         return usdc.balanceOf(sponsor) + usdc.balanceOf(sponsor2);
     }
 
@@ -485,19 +496,21 @@ contract SettlementInvariants is Test {
         assertGe(unb.balanceOf(address(s)), h.bonded());
     }
 
-    /// settlement-usdc-equals-its-liabilities: the contract's USDC is exactly its deposits, trial credit, escrow and vesting. A
+    /// settlement-usdc-equals-its-liabilities: the contract's USDC is exactly its deposits, fee credit, escrow and vesting. A
     /// withheld share leaves for the pool as it buys the bond, and the burn share leaves as it buys UNB to burn, so
     /// nothing is left over. (Only a transfer nobody asked for, which no call makes, could leave it above.)
     function invariant_settlementUsdcEqualsItsLiabilities() public view {
         assertEq(usdc.balanceOf(address(s)), h.owedUsdc());
     }
 
-    /// credit-pays-nobody (R3.35, R9.22): every unit of trial credit granted is still a payer's credit or was spent on a
-    /// credit line, and every unit spent went back to the sponsor that granted it; a credit line paid no contributor,
-    /// site, server, platform or burn, and touched no deposit; a paid line touched no credit; no withdrawal moved any.
-    function invariant_creditPaysNobodyAndGoesBackToItsGranter() public view {
+    /// credit-pays-nobody (R3.35, R9.22): every unit of fee credit granted is still a payer's credit or was spent on a
+    /// credit line, and every unit spent went to the platform, none back to whoever granted it, the payer itself
+    /// included; a credit line paid no contributor, site, server or burn, and touched no deposit; a paid line touched no
+    /// credit; no withdrawal moved any.
+    function invariant_creditPaysNobodyAndGoesToThePlatform() public view {
         assertEq(h.creditGranted(), h.creditLeft() + h.creditSpent());
-        assertEq(h.creditReturned(), h.creditSpent());
+        assertEq(h.creditToPlatform(), h.creditSpent());
+        assertEq(h.sponsorsHold(), 0);
         assertFalse(h.creditMisspent());
         assertFalse(h.creditPaidSomeone());
         assertFalse(h.withdrawalTookCredit());

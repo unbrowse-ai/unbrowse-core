@@ -200,9 +200,9 @@ pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
 }
 
 /// A stand-in for the site's sponsor (`worker/sponsor.js`), on this machine: the routes and answers the node reads
-/// (`sponsor`), each acting on the test's Anvil for real with a sponsor key of its own. Sign-up grants trial credit
-/// through Settlement (`grantCredit`, from USDC the key holds) when the node holds the eligibility deposit, as much of
-/// `credit_usdc` as the cap leaves room for, and none otherwise (R9.21, R9.23); `delegate` sends the type-4 transaction carrying the
+/// (`sponsor`), each acting on the test's Anvil for real with a sponsor key of its own. Sign-up grants fee credit
+/// through Settlement (`grantCredit`, from USDC the key holds), as much of `credit_usdc` as the cap leaves room for, with
+/// no deposit asked (R9.21); `delegate` sends the type-4 transaction carrying the
 /// node's authorization; `relay` checks the call against its list, simulates it, checks the budget at the gas price
 /// now, submits `execute` to the node's address and charges what the receipt says it cost. It also serves the sign-in
 /// page and the link relay, and signs the owner up a moment after the link is collected, as the page does.

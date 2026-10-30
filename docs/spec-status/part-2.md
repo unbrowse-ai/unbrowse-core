@@ -26,10 +26,10 @@ testnet or mainnet yet: both network files have `"deployment": null` (`unbrowse-
 | §6 The entry bond, capacity and forfeit | 8 | 8 | 3 | 3 | 1 | 0 | 23 |
 | §7 Serving | 9 | 9 | 1 | 1 | 7 | 0 | 27 |
 | §8 Bounties | 0 | 0 | 0 | 21 | 4 | 0 | 25 |
-| §9 Supply, allocation and distribution | 0 | 3 | 5 | 13 | 10 | 2 | 33 |
+| §9 Supply, allocation and distribution | 1 | 3 | 4 | 13 | 10 | 2 | 33 |
 | §10 What no version may change | 8 | 1 | 2 | 3 | 2 | 1 | 17 |
 | §11 Launch | 0 | 0 | 0 | 1 | 13 | 0 | 14 |
-| **All** | **25** | **21** | **11** | **42** | **37** | **3** | **139** |
+| **All** | **26** | **21** | **10** | **42** | **37** | **3** | **139** |
 
 Of the 37 n/a, 12 are rules the spec marks removed (R7.2, R7.7, R7.8, R7.10, R7.14, R9.6, R9.7, R9.10, R9.11,
 R9.12a, R9.13, R11.2). The other 25 are launch, governance, disclosure or owner decisions.
@@ -47,9 +47,10 @@ parameters, the code has already settled 5 (`supply.decimals`, `liveness.reports
 2. **The contracts have two privileged roles** (R10.3). The deployer is `admin`, the only address that can bind a
    domain to an owner, so it decides who receives each site's 30% escrow. It is also `platform`, which can name
    another pool at any time; every withholding and burn swap goes through that pool.
-3. **The sponsored start pays contributors real USDC** (R9.17, R9.21, R9.22). The spec's trial credit "pays nobody"
-   and needs a $5 deposit. The built credit is 0.5 USDC from the sponsor's wallet, needs no deposit, and splits like
-   any fee. Its size and the 0.25 USDC gas budget are the sponsor's off-chain terms, which it can change at any time.
+3. **The sponsored start's credit is never spent** (R9.17, R9.21, R9.22). The built credit is 0.5 USDC from the
+   sponsor's wallet with no deposit asked, and a line paid from it pays nobody, its USDC going to the platform, as the
+   spec says. But the node writes no credit lines, so a new node can't pay a fee until it deposits. The credit's size
+   and the 0.25 USDC gas budget are the sponsor's off-chain terms, which it can change at any time.
 4. **There is no refund right** (R10.4, R7.6). Failed lines can't be claimed by anyone, so a failure costs every payer
    nothing and burns nothing, where the spec charges payers without the right in full and burns the serving share.
 5. **There is no fraud proof** (R6.15, R6.16), so nothing is ever forfeited and frauds never raise the join price
@@ -200,9 +201,9 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | R9.18 | Onboarding over the network's life at most 20,000,000 UNB | contract | **not built** | No cap on chain |
 | R9.19 | Within a budget, identities are granted in order and the rest wait | contract | **unknown** | The rationing would be the worker's daily cap (`docs/ONBOARDING.md` §3), whose code is in unbrowse-landing. Decided by reading `worker/sponsor.js` there |
 | R9.20 | A new identity's first 3 writes gas-sponsored through a paymaster; later writes through a relayer | client | **differs** | EIP-7702 delegation to `UnbrowseAccount`; the sponsor pays any allowlisted write (`Terms::allows`) until the 0.25 USDC budget is spent, not three writes; then the node pays its own gas (`sponsor::would_relay`, `rpc::mined!`) |
-| R9.21 | Trial credit $0.10 (5× with proof of personhood) for an identity with the eligibility deposit; non-transferable; pays only calls | contract | **differs** | 0.5 USDC per Privy signup, no deposit, no proof of personhood. As the spec says, the credit pays only fees and nothing withdraws it (`_claim` spends credit first; `test_credit_aWithdrawalNeverTouchesCredit`) |
-| R9.22 | A call paid from trial credit pays nobody | contract | **differs** | A fee paid from credit splits like any other: contributor, escrow, platform, server, burn (`_claim`; `test_credit_aClaimDrawsOnCreditBeforeTheDeposit`) |
-| R9.23 | The eligibility deposit is $5.00 | contract | **not built** | No deposit is asked before credit |
+| R9.21 | Trial credit $0.10 (5× with proof of personhood) for an identity with the eligibility deposit; non-transferable; pays only calls | contract | **differs** | 0.5 USDC per Privy signup, no deposit, no proof of personhood. As the spec says, the credit pays only fees and nothing withdraws it (`test_credit_aWithdrawalNeverTouchesCredit`). Only a line marked `credit` spends it, and the node marks none |
+| R9.22 | A call paid from trial credit pays nobody | contract | **built** | A credit line pays no share and its USDC goes to the platform, never back to the granter (`_spendCredit`; `test_credit_aCreditLinePaysNobodyAndItsUsdcGoesToThePlatform`, `test_credit_aSelfGranterGainsNothing`). The node's earnings, paid demand and board leave credit lines out (`chain::claimed_lines`) |
+| R9.23 | The eligibility deposit is $5.00 | contract | **not built** | No deposit is asked before credit; spec §70 removes the rule |
 | R9.24 | The reserve MAY lend bonds only to named partners | contract | **not built** | |
 | R9.25 | Anyone MAY recall a partner bond idle 14 epochs | contract | **not built** | |
 | R9.26 | Partner bonds at most 30% of the reserve's allocation | contract | **not built** | |

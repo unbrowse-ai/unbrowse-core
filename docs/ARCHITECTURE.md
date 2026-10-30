@@ -357,9 +357,9 @@ name:
 ### The sponsor and `UnbrowseAccount`
 
 A new owner starts with no gas and no USDC, and is never sent USDC to spend as they like. Instead the site's sponsor
-(`{site}/sponsor`) grants the node **trial credit** in Settlement once it holds the 5.00 USDC eligibility deposit,
-at most 0.10 USDC, that only credit lines can spend, which pay nobody (`grantCredit`, `creditOf`, never withdrawn),
-and pays the gas of the node's own Unbrowse writes within a
+(`{site}/sponsor`) grants the node a **fee credit** of 0.50 USDC in Settlement, with no deposit asked, that only
+credit lines can spend; a credit line pays nobody and its USDC goes to the platform (`grantCredit`, `creditOf`, never
+withdrawn). The sponsor also pays the gas of the node's own Unbrowse writes within a
 **budget** per signup. The owner signs up by signing in with Privy at `{site}/link`. The node's key then delegates to
 `UnbrowseAccount` under EIP-7702: it keeps its address, its identity and its Settlement roles, and a batch it signs
 (`Execute(calls, nonce, deadline)`) runs at its own address when the sponsor submits it. There is no ERC-4337, bundler
@@ -400,8 +400,8 @@ sequenceDiagram
     Owner->>SC: authorizeAgent(key, cap per epoch, expiry)
     Note over Agent: each paid fetch adds a receipt line,<br/>the agent key signs a running voucher
     Owner->>SC: claim / claimBatch(voucher, signature, lines, proofs)
-    SC->>SC: draw each fee from the fee credit first, then the deposit
-    SC->>SC: split each fee 55 / 30 / 5 / 5 / 5
+    SC->>SC: a credit line draws on the fee credit and sends it all to the platform
+    SC->>SC: a paid line draws on the deposit and splits 55 / 30 / 5 / 5 / 5
     SC->>Pool: buy UNB for short bonds and for the burn
     Note over SC: earnings vest 14 epochs, then withdrawVested
 ```
