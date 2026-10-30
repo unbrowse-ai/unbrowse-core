@@ -11,6 +11,8 @@
 //! - `node`: the running swarm and the handle the node uses: provide a site, find a site's listings; provide, find
 //!   and fetch a body.
 
+#[macro_use]
+mod antithesis;
 pub mod admission;
 pub mod body;
 pub mod node;
