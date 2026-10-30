@@ -18,9 +18,9 @@ pub const Verdict = union(enum) {
 /// answers (exporting a site's cookies, say) never leaves the app from here.
 const sent = [_][]const u8{
     "activity",         "advance_day",      "agent_create",   "agent_revoke",
-    "agents_list",      "agents_spend",     "approvals",      "board",
-    "browsers",         "call_route",       "chain_status",   "choose_browser",
-    "claim_now",        "decide",           "delete_route",   "delist_route",
+    "agents_list",      "agents_spend",     "board",          "browsers",
+    "call_route",       "chain_status",     "choose_browser", "claim_now",
+    "delete_route",     "delist_route",
     "deposit",          "download_browser", "faucet",         "forget_session",
     "hold_route",       "identity",         "list_route",     "node_info",
     "pledge",           "request_unpledge", "request_withdraw", "routes",

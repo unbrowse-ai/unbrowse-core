@@ -458,7 +458,6 @@ mod tests {
                 keys: Box::new(keys),
                 identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
                 info: crate::NodeInfo { name: name.into(), version: "test".into(), api_port, dev: true },
-                approvals: crate::agents::Approvals::default(),
                 walks: crate::learn::Walks::default(),
                 chain: chain::Chain::default(),
                 chain_error: std::sync::Mutex::new(None),
@@ -501,7 +500,7 @@ mod tests {
                 let keys = n.keys.as_ref();
                 chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
                 chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
-                let (a, _) = crate::agents::create(n.keys.as_ref(), "agent", 100.0, 30, 25.0, n.info.api_port).unwrap();
+                let (a, _) = crate::agents::create(n.keys.as_ref(), "agent", 100.0, 30, n.info.api_port).unwrap();
                 chain::authorize(&n.chain, keys, a.index, 100.0, store::now() + 30 * 86_400).await.unwrap();
                 a
             })
@@ -518,16 +517,26 @@ mod tests {
             let (agent, entry) = (agent.clone(), entry.to_string());
             self.on(move |n| async move {
                 let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
-                crate::api::do_call(&n, &agent, entry, inputs, Some(0.0), true).await
+                crate::api::do_call(&n, &agent, entry, inputs).await
             })
         }
 
-        /// What an agent's unbrowse_do does for the shop's search, naming its page and saying the call may pay.
+        /// What an agent's unbrowse_do does for the shop's search, naming its page. It says nothing about paying: the
+        /// node pays a route's fee itself, up to its owner's maximum.
         fn does(&self, agent: &crate::agents::Agent, port: u16) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
             let agent = agent.clone();
             let body: crate::api::DoBody =
-                serde_json::from_value(serde_json::json!({ "goal": "search items", "url": format!("http://shop.localtest.me:{port}/?q=desk+lamps"), "pays_usd": 0.0 })).unwrap();
+                serde_json::from_value(serde_json::json!({ "goal": "search items", "url": format!("http://shop.localtest.me:{port}/?q=desk+lamps") })).unwrap();
             self.on(move |n| async move { crate::api::do_goal(&n, &agent, body).await })
+        }
+
+        /// The owner's settings for this node, changed by `f`.
+        fn settings(&self, f: impl FnOnce(&mut store::Settings) + Send + 'static) {
+            self.on(|_| async move {
+                let mut s = store::load_settings();
+                f(&mut s);
+                store::save_settings(&s).unwrap();
+            });
         }
 
         fn receipts(&self, epoch: u64) -> Vec<chain::Receipt> {
@@ -645,10 +654,11 @@ mod tests {
             share_devnet(&a.home, &p.home);
             p.on(|n| async move { n.chain.start().await.expect("the same chain") });
         }
-        d.on(|_| async {
-            let s = store::Settings { light: true, ..store::load_settings() };
-            store::save_settings(&s).unwrap();
-        });
+        d.settings(|s| s.light = true);
+        // The callers' owners let the node pay up to a's fee for one fetch; b's owner starts below it.
+        for p in [&c, &d] {
+            p.settings(|s| s.max_fetch_usdc = 0.5);
+        }
 
         // a lists the shop's search, and opens its door for the receipts its callers send.
         let route = search_route(shop.port);
@@ -705,7 +715,26 @@ mod tests {
         let epoch = b.on(|n| async move { chain::current_epoch(&n.chain).await.unwrap() });
         let (a_addr, b_addr) = (a.me(), b.me());
 
-        // b's agent asks for the shop's search: b pays for the body, fetches it from a, checks it and runs it itself.
+        // b's owner keeps the default maximum, under a's fee: the entry is passed over, never paid for. With learning
+        // off, the goal says that is why nothing answered, and naming the entry is refused, both numbers said.
+        b.settings(|s| s.map_while_browsing = false);
+        let (status, why) = b.does(&agent_b, shop.port).expect_err("over b's maximum");
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        assert!(why.contains("0.5 USDC") && why.contains("maximum of 0.05 USDC"), "{why}");
+        let (status, why) = b.calls(&agent_b, &entry).expect_err("over b's maximum");
+        assert_eq!(status, axum::http::StatusCode::PAYMENT_REQUIRED);
+        assert!(why.contains("0.5 USDC") && why.contains("maximum of 0.05 USDC"), "{why}");
+        // At 0 the node pays for no fetch at all.
+        b.settings(|s| s.max_fetch_usdc = 0.0);
+        assert_eq!(b.calls(&agent_b, &entry).expect_err("b pays nothing").0, axum::http::StatusCode::PAYMENT_REQUIRED);
+        assert!(b.receipts(epoch).is_empty() && shop.seen.lock().unwrap().is_empty(), "nothing was paid and nothing reached the shop");
+
+        // b's owner raises the maximum to a's fee: at it the node pays, with nothing asked of the owner. b's agent asks
+        // for the shop's search: b pays for the body, fetches it from a, checks it and runs it itself.
+        b.settings(|s| {
+            s.max_fetch_usdc = 0.5;
+            s.map_while_browsing = true;
+        });
         let done = b.does(&agent_b, shop.port).expect("b's goal");
         println!("b: {done}");
         assert_eq!(done["how"], "network", "{done}");
@@ -734,7 +763,9 @@ mod tests {
         assert_eq!(owed.len(), 1, "a received the line");
         assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::entry_id("route-items"), vec![a_addr], true, b_addr));
 
-        // Again, as the same goal and as a call naming the entry: from b's copy, paying nothing.
+        // Again, as the same goal and as a call naming the entry: from b's copy, paying nothing. The body is paid for
+        // already, so it runs even once b's owner lets the node pay for no fetch.
+        b.settings(|s| s.max_fetch_usdc = 0.0);
         let done = b.does(&agent_b, shop.port).expect("b's second goal");
         assert_eq!(done["how"], "called", "the copy is b's own route now: {done}");
         assert_eq!((done["result"]["network"]["cached"].clone(), done["result"]["paid_unb"].clone()), (serde_json::json!(true), serde_json::Value::Null));

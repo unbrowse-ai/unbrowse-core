@@ -6,6 +6,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from typing import Any, Dict, List, Mapping, Optional, Union
 
 from .browser import Browser
@@ -34,8 +35,9 @@ class UnbrowseError(Exception):
 
     - ``bad_request`` (400): a call the node couldn't run with these inputs
     - ``unauthorized`` (401): no token, or a key that is unknown, revoked or expired
-    - ``payment_required`` (402): a paid route this key isn't authorised for, or past its cap
-    - ``forbidden`` (403): the owner declined (or didn't answer in five minutes), or turned learning off
+    - ``payment_required`` (402): a paid route this key isn't authorised for, past its cap, or costing more to fetch
+      than the owner's per-fetch maximum (the message names both)
+    - ``forbidden`` (403): the owner turned learning off, or excluded the site
     - ``not_found`` (404): no such route; or nothing does the goal yet and no ``url`` was given
     - ``conflict`` (409): routes on more than one site do the goal: give ``url`` to say which
     - ``unprocessable`` (422): the browser or the learner couldn't do it; the message says why
@@ -112,8 +114,8 @@ class UnbrowseNode:
     def search(self, query: str = "") -> List[Route]:
         """Routes for what you want, by plain words or the site's name.
 
-        This node's routes first; when it has none, routes other nodes serve (``remote=True``, cost UNB). An empty
-        query lists every local route.
+        This node's and other contributors' (``remote=True``, with their fetch fee; ``over_max`` on one the owner's
+        per-fetch maximum rules out), ranked together. An empty query lists every local route.
         """
         r = self._request("GET", "/v1/routes?" + urllib.parse.urlencode({"q": query}, quote_via=urllib.parse.quote))
         return [Route.of(x) for x in (r or {}).get("routes") or []]
@@ -134,14 +136,16 @@ class UnbrowseNode:
         you'd search for in the url's query (``https://hn.algolia.com/?q=rust``): it becomes the route's input.
         ``inputs`` go by the route's input names and win over the url's.
 
-        When the page needs clicks or typing, ``how`` is ``"browse"`` and the page is open in the node's browser for
-        you to drive. A write that fails is answered as it failed, never retried another way: read ``result.retry``.
+        Before the browser, another contributor's route for the page's site may do it (``how == "network"``): the node
+        pays its fee itself, with nothing to approve, up to the owner's per-fetch maximum, and ``network_skipped``
+        names any it passed over for costing more. When the page needs clicks or typing, ``how`` is ``"browse"`` and
+        the page is open in the node's browser for you to drive. A write that fails is answered as it failed, never
+        retried another way: read ``result.retry``.
+
+        ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
+        _ignored(pays_usd, pays)
         body: Dict[str, Any] = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
-        if pays_usd is not None:
-            body["pays_usd"] = pays_usd
-        if pays:
-            body["pays"] = True
         return DoResult.of(self._request("POST", "/v1/do", body))
 
     def call(
@@ -154,18 +158,15 @@ class UnbrowseNode:
     ) -> CallResult:
         """Call a route and get the site's answer.
 
-        Inputs go by the names in the route's ``inputs``; values are sent as strings. ``pays_usd`` is what the call
-        spends on the site, in dollars: above the key's threshold it waits for the owner's approval. ``pays=True``
-        says it spends money and you can't say how much, or accepts a network route's UNB fee.
+        Inputs go by the names in the route's ``inputs``; values are sent as strings. Nothing waits for the owner: a
+        network route's fee is paid by the node itself, once, and one costing more than the owner's per-fetch maximum
+        is refused (``payment_required``). ``pays_usd`` and ``pays`` are accepted from older code and ignored.
 
         A call that doesn't pass returns ``ok=False`` rather than raising: read ``retry`` before running a write
         again.
         """
+        _ignored(pays_usd, pays)
         body: Dict[str, Any] = {"inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
-        if pays_usd is not None:
-            body["pays_usd"] = pays_usd
-        if pays:
-            body["pays"] = True
         r = self._request("POST", f"/v1/routes/{urllib.parse.quote(route_id, safe='')}/call", body)
         return CallResult.of(r)
 
@@ -208,3 +209,13 @@ def _str(v: Value) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     return str(v)
+
+
+def _ignored(pays_usd: Optional[float], pays: bool) -> None:
+    # Code written for nodes that asked what a call pays still runs: the words are dropped, never sent, and said once.
+    if pays_usd is not None or pays:
+        warnings.warn(
+            "pays_usd and pays are no longer used: the node pays a route's fee itself, up to its owner's per-fetch maximum",
+            DeprecationWarning,
+            stacklevel=3,
+        )

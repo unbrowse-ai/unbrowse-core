@@ -1,16 +1,15 @@
-import { Button } from "@/components/quartz/ui/button";
 import { CopyButton } from "@/components/quartz/ui/copy-button";
-import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
+import { Item, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
 import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import type { Agent } from "../core";
 import { useLive, useNode } from "../node";
-import { date, usd } from "../lib/money";
+import { date, unb } from "../lib/money";
 
-export function Access({ onReview }: { onReview: () => void }) {
+export function Access() {
   const node = useNode();
   const agents = useLive<Agent[]>("agents_list");
-  const waiting = node.approvals.data ?? [];
+  const maxFetch = node.settings.data?.max_fetch_usdc ?? 0.05;
   const port = node.info.api_port;
   const example = `# Claude Code, with the token from the agent's key:
 claude mcp add --transport http unbrowse http://127.0.0.1:${port}/mcp --header "Authorization: Bearer $UNBROWSE_AGENT_TOKEN"
@@ -27,38 +26,12 @@ unb search hn stories`;
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Agent access</PageHeaderTitle>
-            <PageHeaderDescription>Agents reach this node on this machine with their own key. A payment over a key's threshold stops here for you first.</PageHeaderDescription>
+            <PageHeaderDescription>
+              Agents reach this node on this machine with their own key, and never wait for you: the node pays another contributor's route fee itself, up to {maxFetch > 0 ? `${maxFetch} USDC a fetch` : "nothing (free routes only)"} (Settings), and each key stays within its cap.
+            </PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
-
-      <Panel>
-        <PanelHeader>
-          <PanelTitle>Waiting on you</PanelTitle>
-          <PanelMeta>{waiting.length}</PanelMeta>
-        </PanelHeader>
-        <PanelBody>
-          {waiting.length ? (
-            <ItemGroup>
-              {waiting.map((p) => (
-                <Item key={p.id}>
-                  <ItemContent>
-                    <ItemTitle>
-                      {p.agent} wants to pay {p.amount_usd != null ? usd(p.amount_usd) : "an unknown amount"} on {p.site}
-                    </ItemTitle>
-                    <ItemDescription>{p.what}</ItemDescription>
-                  </ItemContent>
-                  <ItemActions>
-                    <Button size="sm" onClick={onReview}>Review</Button>
-                  </ItemActions>
-                </Item>
-              ))}
-            </ItemGroup>
-          ) : (
-            <p className="p-4 type-body text-text-2">Nothing waiting. When an agent's call pays more than its key's threshold, or can't say how much, it waits here for up to five minutes.</p>
-          )}
-        </PanelBody>
-      </Panel>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Panel>
@@ -74,7 +47,7 @@ unb search hn stories`;
                     <ItemContent>
                       <ItemTitle>{a.name}</ItemTitle>
                       <ItemDescription>
-                        Asks above {a.approval_usd > 0 ? usd(a.approval_usd) : "every payment"}, key expires {date(a.expires)}
+                        Cap {unb(a.cap_unb, { decimals: 0 })} UNB an epoch, key expires {date(a.expires)}
                       </ItemDescription>
                     </ItemContent>
                   </Item>

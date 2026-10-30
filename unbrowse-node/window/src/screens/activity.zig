@@ -15,6 +15,7 @@ fn in(v: View, kind: []const u8) bool {
     const eq = std.mem.eql;
     return switch (v) {
         .all => true,
+        // "approval" lines are from before the node paid route fees by itself; they stay readable in the log.
         .calls => eq(u8, kind, "call") or eq(u8, kind, "approval"),
         .money => for ([_][]const u8{ "deposit", "withdraw", "pledge", "claim", "list" }) |k| {
             if (eq(u8, kind, k)) break true;

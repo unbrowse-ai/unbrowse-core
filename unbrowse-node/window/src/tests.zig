@@ -28,7 +28,6 @@ const canned = .{
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
     .{ .sites, "[{\"host\":\"crates.io\",\"walked\":1},{\"host\":\"unbrowse.ai\",\"walked\":null}]" },
     .{ .wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"earned\":{\"entries\":1.5,\"holding\":0.25,\"lines\":12,\"by_day\":[[20745,0.5],[20746,1.25]]}}" },
-    .{ .approvals, "[]" },
 };
 
 fn load(a: *App) void {
@@ -104,59 +103,56 @@ test "the agent's eye follows a walk and the calls" {
     snap(&t, "test-eye");
 }
 
-test "an approval comes up at once, and Approve decides it" {
+test "nothing waits on the owner: an older node's approval event brings no sheet" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.now = 1000;
     var arena = scratch();
     defer arena.deinit();
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
     defer t.deinit();
-    t.settle(1);
-    try std.testing.expect(!t.containsText("wants to pay"));
-    // The event alone brings the sheet, before any refetch.
     a.event("approval", "{\"id\":\"p1\",\"agent\":\"Claude Code\",\"site\":\"www.booking.com\",\"what\":\"book a room\",\"amount_usd\":42.5,\"threshold_usd\":25,\"asked_at\":990,\"expires_at\":2000000000}", arena.allocator());
     t.settle(1);
-    try std.testing.expect(a.approval_open);
-    try std.testing.expect(t.hasText("Claude Code wants to pay $42.50"));
-    try std.testing.expect(t.hasText("$42.50, over the key's $25.00 threshold"));
-    try std.testing.expect(t.hasText("Review approval"));
-    try std.testing.expect(t.hasText("Waiting on you"));
-    snap(&t, "test-approval");
-    try t.clickText("Approve");
-    try std.testing.expectEqualStrings("decide {\"id\":\"p1\",\"approve\":true}", a.store.lastLog());
-    // The node answers; the list it sends next is empty, and the sheet goes.
-    a.done(.{ .tag = .decide, .label = "approve", .ok = true, .text = "null", .arena = arena.allocator() });
-    a.store.put(.approvals, "[]");
+    try std.testing.expect(!t.containsText("wants to pay"));
+    try std.testing.expect(!t.containsText("Review approval"));
+    try std.testing.expect(t.hasText("Online"));
+    a.go(.access);
     t.settle(1);
-    try std.testing.expect(!a.approval_open);
-    try std.testing.expect(!t.containsText("wants to pay $42.50"));
+    try std.testing.expect(t.containsText("never wait for you"));
+    try std.testing.expect(t.containsText("up to 0.05 USDC a fetch"));
+    try std.testing.expect(!t.containsText("Waiting on you"));
 }
 
-test "Decline answers no, and an error stays in the sheet" {
+test "the per-fetch maximum shows in Settings and saves into the node's own settings" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    var arena = scratch();
-    defer arena.deinit();
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 780 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
-    a.event("approval", "{\"id\":\"p2\",\"agent\":\"Scraper\",\"site\":\"x.com\",\"what\":\"post\",\"amount_usd\":null,\"threshold_usd\":0,\"asked_at\":1,\"expires_at\":2000000000}", arena.allocator());
+    a.go(.settings);
     t.settle(1);
-    try std.testing.expect(t.hasText("Scraper wants to make a payment"));
-    try t.clickText("Decline");
-    try std.testing.expectEqualStrings("decide {\"id\":\"p2\",\"approve\":false}", a.store.lastLog());
-    a.done(.{ .tag = .decide, .label = "decline", .ok = false, .text = "Waiting for Keychain access: allow Unbrowse in the macOS dialog.", .arena = arena.allocator() });
+    // An older node's settings leave it out: the window reads the node's default.
+    try std.testing.expectEqual(@as(f64, 0.05), a.store.get(.settings).?.max_fetch_usdc);
+    try std.testing.expect(t.hasText("The most your node pays to fetch one route; 0 uses only free and your own routes"));
+    try std.testing.expectEqualStrings("0.05", a.max_fetch_field.text());
+    snap(&t, "test-max-fetch");
+    a.max_fetch_field.set("0.2");
     t.settle(1);
-    try std.testing.expect(a.approval_open);
-    try std.testing.expect(t.hasText("Waiting for Keychain access: allow Unbrowse in the macOS dialog."));
+    try t.clickText("Save maximum");
+    const log = a.store.lastLog();
+    try std.testing.expect(std.mem.startsWith(u8, log, "save_settings {\"settings\":{"));
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"max_fetch_usdc\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"api_port\":7788") != null);
+    // A value that isn't a sum of USDC, zero or more, is never sent.
+    try std.testing.expectEqual(@as(?f64, 0), @import("screens/settings.zig").maxFetch("0"));
+    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").maxFetch("-1"));
+    try std.testing.expectEqual(@as(?f64, null), @import("screens/settings.zig").maxFetch("lots"));
 }
 
 test "a new agent key's setup is shown once and wiped on close" {
@@ -177,7 +173,7 @@ test "a new agent key's setup is shown once and wiped on close" {
     try t.clickText("Claude Code"); // the name field's placeholder
     t.typeText("Claude Code");
     try t.clickText("Create key");
-    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "agent_create {\"name\":\"Claude Code\",\"cap_unb\":100,\"days\":30,\"approval_usd\":25}"));
+    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "agent_create {\"name\":\"Claude Code\",\"cap_unb\":100,\"days\":30}"));
     a.done(.{ .tag = .agent_create, .label = "create", .ok = true, .text = "{\"agent\":{\"index\":0,\"name\":\"Claude Code\"},\"setup\":\"UNBROWSE_AGENT_TOKEN=secret-setup\"}", .arena = arena.allocator() });
     t.settle(1);
     try std.testing.expect(t.hasText("Claude Code's key is ready"));
@@ -530,7 +526,8 @@ test "every screen renders" {
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    // An agent with a key that has called a route: Uni stands in the city, a chalk arc to the door it used.
+    // An agent with a key that has called a route: Uni stands in the city, a chalk arc to the door it used. The record
+    // is an older node's, with the threshold keys no longer carry: it still reads.
     a.store.put(.agents_list, "[{\"index\":1,\"name\":\"Claude Code\",\"address\":\"0xa1c7\",\"cap_unb\":10,\"expires\":4102444800,\"approval_usd\":5,\"created\":1,\"revoked\":false}]");
     a.store.put(.activity, "[{\"at\":1,\"who\":\"Claude Code\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"kind\":\"call\",\"result\":\"passed\",\"ms\":420}]");
     var t: ui.Tester = undefined;
