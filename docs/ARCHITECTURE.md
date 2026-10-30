@@ -407,7 +407,8 @@ sequenceDiagram
     Owner->>SC: claim / claimBatch(voucher, signature, lines, proofs)
     SC->>SC: a credit line draws on the fee credit and sends it all to the platform
     SC->>SC: a paid line draws on the deposit and splits 55 / 30 / 5 / 5 / 5
-    SC->>Pool: buy UNB for short bonds and for the burn
+    SC->>Pool: buy UNB for short bonds (the burn share waits in the buffer)
+    Anyone->>SC: burnBatch(), once an epoch: buy UNB with the buffer and burn it
     Note over SC: earnings vest 14 epochs, then withdrawVested
 ```
 
@@ -429,7 +430,7 @@ pie showData
 | 30% | the website, per domain | escrow; released by `releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`), then paid to it directly |
 | 5% | platform | sent at once |
 | 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
-| 5% | bought-and-burned | the remainder, so the five always sum to the fee; buys UNB through the pool and burns it |
+| 5% | bought-and-burned | the remainder, so the five always sum to the fee; waits in the burn buffer until `burnBatch`, once an epoch, buys UNB through the pool and burns it |
 
 **What the contract enforces:** credits move only against a voucher the payer's agent signed, capped by the key's cap
 per epoch and the payer's deposit; a voucher for epoch `e` is claimable in `e` and `e + 1`; a withdrawal waits two
