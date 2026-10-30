@@ -53,6 +53,27 @@ unb connect                             # register agent 0 with Claude Code
 Installed from npm or PyPI, the same commands are `unbrowse vault …`, `unbrowse session …`, `unbrowse passkey …` and
 `unbrowse agent …`.
 
+### What a build starts a fresh install with
+
+Three values are fixed when the node is built (`app/src/build_config.rs`, read with `option_env!`). A plain
+`cargo build` sets none of them and behaves as before. The release workflow (`.github/workflows/release.yml`) passes
+each from the repository variable of the same name, so going live is setting the variables and cutting a release.
+
+| Flag | What it sets | Unset |
+|---|---|---|
+| `UNBROWSE_DEFAULT_CHAIN` | the chain a fresh install runs on, by its network file's name: `devnet`, `arc-testnet`, `arc-mainnet` | `devnet` |
+| `UNBROWSE_SITE` | the website tried first for the owner's sign-in, its relay, the start grant and the linked owner's events (`https://…`, no path) | the public sites, `https://unbrowse.ai` then `https://unbrowse.si` |
+| `UNBROWSE_SHARE_DEFAULT` | which routes a fresh install lists by itself: `used`, `all` or `off` | `used` |
+
+They are defaults only. A settings file the owner already has keeps what it says: a node that has run before stays on
+its chain (`unbrowse-node chain <name>` moves it). `UNBROWSE_CHAIN` and `UNBROWSE_SITE` set at run time still win. A
+value the node wouldn't take (a chain it doesn't know, a mode that isn't one, a site that isn't an `https` origin)
+fails the build. An empty value counts as unset, since an unset repository variable reaches the build empty.
+
+```bash
+UNBROWSE_DEFAULT_CHAIN=arc-testnet UNBROWSE_SHARE_DEFAULT=used cargo build --release --bin unbrowse-node
+```
+
 ## Imports, from the window or a shell
 
 Everything the window's Vault imports, a shell imports too, with no window open and no node running: on a server,
@@ -252,6 +273,56 @@ holders, buy-and-burn (spec §47.2). The full contracts, and the current economi
 [`unbrowse-settlement`](../unbrowse-settlement) ([MIGRATION.md](../unbrowse-settlement/MIGRATION.md)). On a devnet the
 faucet mints test USDC and UNB.
 
+### Sharing the routes it learns
+
+The node lists the routes it learns on the network by itself (`app/src/autolist.rs`), so other nodes can fetch them
+and pay their fee. Listing costs gas, so `share_routes` decides which routes get listed:
+
+- **`used`** (the default) lists a route once the node's agents keep using it: it has passed on 3 different days, or
+  5 times. The most used go first.
+- **`all`** lists every route once it has run successfully once.
+- **`off`** lists nothing by itself.
+
+In every mode a route is listed only after it has run successfully through this node, so a broken recording is never
+published. The node also needs Settlement deployed on its chain, an unlocked key and the peer network on. It never
+lists a route that reaches an excluded site, one the owner kept off, one learned from the owner's own browsing,
+another contributor's body, or one whose body would carry a session value (`recipe::of_route` refuses those). It lists
+at most 2 routes a pass (once a minute), and at most `list_per_day` a day: 5 in `used` mode and 20 in `all` mode
+unless the owner sets a number. When the key can't pay gas, the node says so once and waits. Turning sharing off
+delists nothing.
+
+```bash
+unbrowse-node share                      # the mode, today's listings, and why each route waits if it does
+unbrowse-node share used|all|off
+unbrowse-node share route <id> off       # keep one route off the network, delisting it if listed (`on` shares it)
+unbrowse-node share per-day 3
+unbrowse-node share delist               # delist every route, each kept off until shared again
+```
+
+The window shows the same in Settings ("Share routes I learn") and on Routes, where each route says whether it is
+shared, why it waits if it isn't (below the threshold, today's cap reached, no gas), and has a toggle. The first run
+with sharing on says so once, on the node's log and in the window.
+
+### Funds to start
+
+On a live chain a new node's key has no gas to register its identity or list a route. The owner signs in with Privy on
+the website (`app/src/link.rs`), the same sign-in that links their wallet to the node. When the key can't pay gas, the
+page the node opens carries `&grant=<chain id>` in its fragment. After the link is signed, the page asks the site's
+faucet for the start grant for this node's key. The node never sees the Privy tokens. It waits up to 10 minutes for the
+gas, then carries on with what was waiting on it: registering the identity, joining the network, listing.
+
+The grant's deposit share then becomes the deposit agents pay their first fetches from. While the deposit is below
+`deposit_floor_usdc` (0.5 USDC), the node moves Settlement's USDC from its wallet into the deposit, once a pass, on a
+live chain only (`chain::top_up`). Where the deployment's USDC is the chain's own gas token, it always leaves
+`gas_reserve_usdc` (0.25 USDC) in the wallet for gas. On the devnet nothing changes.
+
+```bash
+unbrowse-node start-funds                # prints the sign-up page, opens it, and waits for the funds
+```
+
+The window offers the same where the node needs it: "Get started: sign up to receive the funds to start", on the
+welcome screen and the overview.
+
 ## The peer network
 
 No node holds the whole map. Once its identity is unlocked, the node joins a Kademlia table (`crates/net`) and
@@ -286,6 +357,12 @@ choice, kept in `~/.unbrowse/telemetry.json` with the random install id; `UNBROW
 `UNBROWSE_TELEMETRY_URL` sends elsewhere. An event is which tool ran, how it ended, how long it took, the version, the
 OS and the install id: the full list, and what is never sent, is in the [README](../README.md#usage-telemetry). The
 code is `app/src/telemetry.rs`; the worker that takes the events is [`unbrowse-telemetry`](../unbrowse-telemetry).
+
+A node whose owner has linked their wallet (signed in with Privy) also tells the site three events while telemetry is
+on: `node_started`, `owner_linked` and `owner_unlinked`. Each is signed by the node's key and carries the owner's link,
+so the site counts only events a node really sent, under the wallet that owns it (`link::tell`). These name the node's
+address and the owner's wallet, which the owner gave the site by signing in. They never name a site, route or input.
+A node with no linked owner sends none.
 
 ## Tests
 

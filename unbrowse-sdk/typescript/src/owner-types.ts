@@ -4,6 +4,41 @@
 import type { Retry } from "./types.js";
 
 export type Identity = { address: string; created: boolean };
+/** The owner's wallet, linked to this node by signing in with Privy on the website, and a sign-in being waited on. */
+export type OwnerLink = {
+  owner: string | null;
+  waiting: boolean;
+  error: string | null;
+  /** The chain the sign-in asked the start grant for, when the node couldn't pay its gas. */
+  grant?: number | null;
+  /** Where those start funds stand: waited for after the link, arrived, or not in time. */
+  funds?: "waiting" | "arrived" | "timed_out" | null;
+};
+/** A sign-in started: the page the node opened in the owner's browser, whether it could open it, and the grant asked. */
+export type LinkStart = { url: string; opened: boolean; grant?: number | null };
+/** What the node's key lacks for gas on a live chain, and what the owner is told. */
+export type GasShort = { have: number; need: number; why: string; chain_id: number };
+/** Whether the node needs the funds to start: `short` is null on the devnet and whenever its key can pay. */
+export type Funding = { live: string | null; short: GasShort | null; funds: OwnerLink["funds"]; site: string };
+/** Which routes the node lists by itself: those agents keep using, every one, or none. */
+export type ShareMode = "used" | "all" | "off";
+/** What keeps the node from listing anything now. */
+export type ShareBlocked =
+  | { kind: "locked" }
+  | { kind: "network_off" }
+  | { kind: "no_settlement"; error: string }
+  | { kind: "no_gas"; have: number; need: number; message: string };
+/** Where one route stands for sharing, and why it waits if it does. */
+export type ShareStanding =
+  | { why: "listed" | "off" | "opted_out" | "not_run_yet" | "queued" }
+  | { why: "excluded"; host: string }
+  | { why: "not_shareable"; reason: string }
+  | { why: "below_threshold"; days: number; runs: number; days_needed: number; runs_needed: number }
+  | { why: "cap_reached"; per_day: number }
+  | { why: "blocked"; reason: ShareBlocked }
+  | { why: "failed"; error: string };
+export type ShareRoute = { id: string; site: string; what: string; share: boolean | null; passed: number; days: number } & ShareStanding;
+export type ShareStatus = { mode: ShareMode; per_day: number; listed_today: number; blocked: ShareBlocked | null; routes: ShareRoute[] };
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean };
 /** A site the node has walked. */
 export type Site = { host: string; walked: number | null };
@@ -18,8 +53,12 @@ export type Settings = {
   api_port: number;
   storage_gb: number;
   excluded: string[];
-  auto_buy: boolean;
-  auto_buy_level: number;
+  /** Which routes the node lists by itself. A node built with no default reads `used`. */
+  share_routes?: ShareMode;
+  /** Whether the owner has seen, once, that the node shares what it learns and how to stop it. */
+  share_notice_seen?: boolean;
+  /** The most routes the node lists by itself in a day; unset is the mode's own (5 for `used`, 20 for `all`). */
+  list_per_day?: number | null;
   /** Whether calls may follow a public name to an address inside this network (an intranet). Off by default. */
   private_network?: boolean;
   /** The version of TERMS.md and PRIVACY.md the owner accepted; the node joins the peer network only on the current one. */
@@ -31,6 +70,13 @@ export type Settings = {
    * reads 0.05 when it isn't set.
    */
   max_fetch_usdc?: number;
+  /**
+   * On a live chain, the deposit the node keeps topped up from Settlement's USDC in its wallet (the start grant arrives
+   * there). 0: the node never deposits by itself. The node reads 0.5 when it isn't set.
+   */
+  deposit_floor_usdc?: number;
+  /** Where the deposit's USDC is also the chain's gas, what a top-up always leaves in the wallet for gas. 0.25 when unset. */
+  gas_reserve_usdc?: number;
 };
 
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
@@ -48,8 +94,10 @@ export type KeptRoute = {
   write: boolean;
   provisional: boolean;
   learned_at: number;
-  stats: { calls: number; passed: number; last_ms: number | null; last_at: number | null; last_error: string | null };
+  stats: { calls: number; passed: number; last_ms: number | null; last_at: number | null; last_error: string | null; pass_days?: number; last_pass_day?: number };
   listing: { entry_id: string; fee_unb: number; tx: string; listed_at: number; live: boolean } | null;
+  /** The owner's say on sharing this route: unset follows `share_routes`, false keeps it off, true shares it. */
+  share?: boolean | null;
 };
 export type RouteChain = { id: string; listed: boolean; live: boolean; fee: number; held: boolean };
 
