@@ -307,6 +307,28 @@
             }
           ]
         },
+        "truncated": {
+          "anyOf": [
+            {
+              "$ref": "#/types/Truncated"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ignored_inputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "network": {
           "type": "object",
           "properties": {
@@ -358,7 +380,8 @@
         "paid_usdc",
         "paid_unb",
         "possible_commit",
-        "retry"
+        "retry",
+        "truncated"
       ],
       "additionalProperties": false
     },
@@ -443,6 +466,35 @@
         "rpc",
         "network",
         "deployment"
+      ],
+      "additionalProperties": false
+    },
+    "Cut": {
+      "title": "Cut",
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "kept": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "unit": {
+          "type": "string",
+          "enum": [
+            "items",
+            "chars"
+          ]
+        }
+      },
+      "required": [
+        "at",
+        "kept",
+        "total",
+        "unit"
       ],
       "additionalProperties": false
     },
@@ -2336,6 +2388,41 @@
         "pays_for",
         "refused",
         "error"
+      ],
+      "additionalProperties": false
+    },
+    "Truncated": {
+      "title": "Truncated",
+      "type": "object",
+      "properties": {
+        "kept_bytes": {
+          "type": "integer"
+        },
+        "total_bytes": {
+          "type": "integer"
+        },
+        "cuts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/Cut"
+          }
+        },
+        "whole": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kept_bytes",
+        "total_bytes",
+        "cuts",
+        "whole",
+        "note"
       ],
       "additionalProperties": false
     },

@@ -2,7 +2,7 @@ import { Browser, type BrowserOptions } from "./browser.js";
 import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
-import type { BrowseReply, CallOptions, CallResult, Card, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Route, RouteFailure, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, Card, Cut, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -57,6 +57,14 @@ function toSkipped(s: W.NetworkSkipped | undefined): NetworkSkipped | null {
   return { entries: s.entries.map((e) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), why: str(s.why) ?? "" };
 }
 
+function toTruncated(t: W.Truncated | null | undefined): Truncated | null {
+  if (!t || typeof t !== "object") return null;
+  const cuts: Cut[] = Array.isArray(t.cuts)
+    ? t.cuts.map((c: W.Cut) => ({ at: String(c.at ?? ""), kept: Number(c.kept ?? 0), total: Number(c.total ?? 0), unit: c.unit === "chars" ? "chars" : "items" }))
+    : [];
+  return { keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "" };
+}
+
 function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
   if (!f) return null;
   // A network entry that failed is named by its entry; the public shape has one id for either.
@@ -70,6 +78,7 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
     ok: r.ok === true,
     ms: r.ms ?? 0,
     data: (r.data ?? null) as T | null,
+    truncated: toTruncated(r.truncated),
     error: str(r.error),
     paidUsdc: paid,
     paidUnb: paid,

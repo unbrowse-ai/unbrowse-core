@@ -69,7 +69,7 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | Command | What it does and prints |
 |---|---|
 | `max-fetch` | The most the node pays to fetch one route another contributor lists (`max_fetch_usdc`, 0.05 USDC by default) |
-| `max-fetch <usdc>` | Sets it, zero or more; at once. 0 uses only free routes and the node's own |
+| `max-fetch <usdc>` | Sets it, zero or more; at once. 0 uses only free routes and the node's own, which are always free to its own agents |
 
 ### network
 
@@ -196,6 +196,17 @@ exits 1 when the reply has an `error`.
 | `unb connect [agent index]` | Derives agent `index`'s token (default 0) from the root key, checks the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it, so the token never passes through a terminal |
 
 An older script's `--pays-usd` is read past: the node pays a route's fee itself, up to the owner's per-fetch maximum.
+
+`unb browse` takes the page-driving commands only (`app/src/browse.rs` `COMMANDS`): `open`, `goto`, `snapshot`,
+`click`, `dblclick`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `hover`, `focus`, `scroll`,
+`scrollintoview`, `upload`, `get`, `is`, `find`, `wait`, `back`, `forward`, `reload`, `eval`, `screenshot`, `close`,
+and `ask_owner <what you need> [--timeout <seconds>]`; none picks another browser, profile or session. A vault value
+goes in by reference: `fill <ref> vault:<site>:<account>`, `vault:code:<site>:<account>` for its one-time code,
+`vault:new:<site>:<account>` for a fresh derived password, `vault:card:<label>:<field>` for a card.
+
+The same surface is a library: `Unbrowse` (also `UnbrowseNode`) in the `unbrowse` package for TypeScript and Python
+has `do`, `call`, `search`, `browser()`, `logins`, `cards` and `whoami`, reads the same two variables, and is tested
+against the same `agent-api.json` ([unbrowse-sdk/README.md](../unbrowse-sdk/README.md)).
 
 ---
 

@@ -1,0 +1,330 @@
+//! Whether what a site sent back is an answer. A refusal, an error the site said in its own words, a challenge, a
+//! detour to a sign-in, or nothing at all is never a route's answer: a route is never learned from one, and a call
+//! that gets one back is a failed call, said as the site said it. Each rule is a property of the response and the
+//! walk that recorded it; none names a site.
+
+use serde_json::Value;
+
+use crate::graph::Step;
+use crate::trace::Exchange;
+
+/// What the site said, in its own words, cut short: the message of an error it answered with, a page's title, or the
+/// start of its body.
+pub fn site_said(body: &str) -> String {
+    let body = body.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if let Some(m) = message_in(&v) {
+            return cut(&m, 300);
+        }
+        return cut(&v.to_string(), 300);
+    }
+    if crate::page::is_html(body) {
+        let page = crate::page::read(body, &url::Url::parse("https://page.invalid/").expect("a static address"));
+        let title = page["title"].as_str().unwrap_or_default();
+        let text = page["text"].as_str().unwrap_or_default();
+        let said = match (title.is_empty(), text.is_empty()) {
+            (false, false) if !text.starts_with(title) => format!("{title}: {text}"),
+            (false, _) if text.is_empty() => title.to_string(),
+            _ => text.to_string(),
+        };
+        return cut(&said, 300);
+    }
+    cut(body, 300)
+}
+
+fn cut(s: &str, n: usize) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= n {
+        return s;
+    }
+    format!("{}…", s.chars().take(n).collect::<String>())
+}
+
+/// The first message an error answer carries: a string under a key that names one (`message`, `error_message`,
+/// `detail`, `reason`), else the error member itself when it is a string.
+fn message_in(v: &Value) -> Option<String> {
+    fn says(k: &str) -> bool {
+        let k = k.to_ascii_lowercase();
+        ["message", "msg", "detail", "description", "reason"].iter().any(|w| k.contains(w))
+    }
+    match v {
+        Value::Object(o) => {
+            if let Some(m) = o.iter().find(|(k, v)| says(k) && v.as_str().is_some_and(|s| !s.trim().is_empty())).and_then(|(_, v)| v.as_str()) {
+                return Some(m.to_string());
+            }
+            if let Some(m) = o.iter().find(|(k, v)| error_key(k) && v.as_str().is_some_and(|s| !s.trim().is_empty())).and_then(|(_, v)| v.as_str()) {
+                return Some(m.to_string());
+            }
+            o.values().filter(|v| v.is_object() || v.is_array()).find_map(message_in)
+        }
+        Value::Array(a) => a.iter().find_map(message_in),
+        _ => None,
+    }
+}
+
+/// A member whose name says it holds the request's error: `error`, `errors`, `error_code`, `errorMessage`.
+fn error_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    k == "err" || k.starts_with("error")
+}
+
+/// Whether a member holds something: not null, false, zero, or empty.
+fn holds(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Bool(true) => true,
+    }
+}
+
+/// Whether a member says the request failed: an error member that holds something, an outcome member of the
+/// request (`response`, `result`, `outcome`) whose word is a failure, a `status` of `error`, or `success`/`ok` set
+/// false. A record's own `status: failed` (a job that failed) is the record, not the request failing.
+fn says_failed(k: &str, v: &Value) -> bool {
+    if error_key(k) {
+        return holds(v);
+    }
+    let k = k.to_ascii_lowercase();
+    match v {
+        Value::String(s) => {
+            let s = s.to_ascii_lowercase();
+            (matches!(k.as_str(), "response" | "result" | "outcome") && matches!(s.as_str(), "error" | "fail" | "failed" | "failure"))
+                || (k == "status" && s == "error")
+        }
+        Value::Bool(false) => matches!(k.as_str(), "success" | "ok" | "succeeded"),
+        _ => false,
+    }
+}
+
+/// Whether a member only says how the request went: its message, a code, a type, a flag.
+fn about_the_request(k: &str, v: &Value) -> bool {
+    let k = k.to_ascii_lowercase();
+    !holds(v) || ["message", "msg", "detail", "description", "reason", "code", "status", "type", "warning", "documentation", "doc_url", "url"].iter().any(|w| k.contains(w))
+}
+
+/// The answer, when it is the site saying the request failed rather than answering it: at its top, a member says it
+/// failed, nothing else in it holds data (no other member is a list or an object with anything in it), and little else
+/// is said beside how the request went. An answer with data beside an error (a partial result), or a record that
+/// happens to have an error field among its own, is still an answer. Returns what the site said.
+pub fn said_failure(body: &Value) -> Option<String> {
+    let o = body.as_object()?;
+    let failed: Vec<(&String, &Value)> = o.iter().filter(|(k, v)| says_failed(k, v)).collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let others = || o.iter().filter(|(k, _)| !failed.iter().any(|(f, _)| f == k));
+    let data = others().any(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|m| !m.is_empty()));
+    let said_besides = others().filter(|(k, v)| !about_the_request(k, v)).count();
+    if data || said_besides > 2 {
+        return None;
+    }
+    Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or_else(|| cut(&body.to_string(), 300)))
+}
+
+/// The body as JSON, when the body itself is JSON (not a page's embedded state).
+fn own_json(body: &str) -> Option<Value> {
+    serde_json::from_str(body.trim()).ok()
+}
+
+/// Why a recorded exchange can't be a route's answer, read from the exchange alone: the site refused it (4xx, 5xx),
+/// its answer says it failed, it is the site's challenge, or a read got no answer back (a `HEAD`, a redirect, an
+/// empty body, or `202 Accepted`: the request taken, its answer not given). `write` is whether the call changes
+/// state: a write may answer with nothing, with a redirect, or with 202.
+pub fn not_an_answer(e: &Exchange, write: bool) -> Option<String> {
+    let body = e.response_body.as_deref().unwrap_or_default();
+    if e.status >= 400 {
+        let said = site_said(body);
+        return Some(if said.is_empty() { format!("the site answered {}", e.status) } else { format!("the site answered {}: {said}", e.status) });
+    }
+    if !write {
+        if e.method.eq_ignore_ascii_case("HEAD") {
+            return Some("it is a HEAD request, which carries no answer".into());
+        }
+        if (300..400).contains(&e.status) {
+            return Some(format!("the site answered {}, a redirect, not the data", e.status));
+        }
+        if e.status == 202 {
+            return Some("the site answered 202: it took the request but held the answer back".into());
+        }
+        if body.trim().is_empty() {
+            return Some(format!("the site answered {} with nothing", e.status));
+        }
+    }
+    if let Some(v) = own_json(body) {
+        if crate::verify::challenge_response(&e.url, &v) {
+            return Some("it is the site's challenge, not its data".into());
+        }
+        if let Some(said) = said_failure(&v) {
+            return Some(format!("the site's answer says it failed: {said}"));
+        }
+    }
+    None
+}
+
+/// The page's own address as a page that sends the reader back to it would carry it: host and path, as read.
+fn address(u: &url::Url) -> String {
+    let path = percent_encoding::percent_decode_str(u.path()).decode_utf8_lossy().into_owned();
+    format!("{}{}", u.host_str().unwrap_or_default(), path.trim_end_matches('/')).to_lowercase()
+}
+
+/// Whether `landed` is a page the site sent the reader to instead of `asked`: another page, whose address carries the
+/// asked page's own address to come back to (a sign-in, a consent wall, a check), the way `?dest=` or `?next=` does.
+pub fn detour(asked: &url::Url, landed: &url::Url) -> bool {
+    let (a, l) = (address(asked), address(landed));
+    a != l && landed.query().is_some_and(|q| crate::trace::carries_text(q, &a))
+}
+
+/// A body that isn't JSON or a page, as an answer: text the site serves as data (a feed, XML, plain text, Markdown, a
+/// script-safe JSON with a prefix), with its type. None for a body that isn't text.
+pub fn text_answer(content_type: &str, body: &str) -> Option<Value> {
+    if body.trim().is_empty() {
+        return None;
+    }
+    let ct = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let (kind, sub) = ct.split_once('/').unwrap_or((ct.as_str(), ""));
+    let text = match kind {
+        "text" => sub != "html",
+        "application" => sub.ends_with("xml") || sub.ends_with("json") || matches!(sub, "javascript" | "x-ndjson" | "csv" | "yaml" | "x-yaml" | "toml"),
+        "" => !body.chars().any(|c| c.is_control() && !c.is_whitespace()),
+        _ => false,
+    };
+    text.then(|| serde_json::json!({ "content_type": if ct.is_empty() { "text/plain".to_string() } else { ct.clone() }, "text": body }))
+}
+
+/// Why the target's answer to a replayed read isn't the answer, read against what the walk recorded for it: a
+/// refusal or an error the site said in its own words, a challenge, a 2xx of another kind than the walk saw (the
+/// site took the request and held the answer back), nothing where the walk saw an answer, or a detour to another
+/// page that names the asked one. A write is judged by its ledger, not here.
+pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> Option<String> {
+    if crate::ledger::writes(step) {
+        return None;
+    }
+    if (200..300).contains(&step.status) && (200..300).contains(&got.status) && got.status != step.status {
+        return Some(format!("the site answered {} where the walk saw {}: it took the request but held the answer back", got.status, step.status));
+    }
+    if let Some(why) = not_an_answer(got, false) {
+        // A read whose recorded answer was empty (204) answers empty again.
+        let empty_as_recorded = got.status == step.status && got.response_body.as_deref().is_none_or(|b| b.trim().is_empty()) && step.status == 204;
+        if !empty_as_recorded {
+            return Some(why);
+        }
+    }
+    if detour(asked, &got.url) {
+        return Some(format!("the site sent it to another page ({}) that names this one to come back to: a sign-in or a wall", got.url.path()));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ex(method: &str, url: &str, status: u16, body: &str) -> Exchange {
+        Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status,
+            response_headers: vec![],
+            response_body: (!body.is_empty()).then(|| body.to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        }
+    }
+
+    /// The error answers of two APIs, each served with 200: the site said it failed, and said why.
+    #[test]
+    fn an_answer_that_says_it_failed_is_no_answer() {
+        let limited = json!({ "error": { "status": { "error_code": 10012, "error_message": "Public API users are limited to querying historical data within the past 365 days" } } });
+        assert!(said_failure(&limited).is_some_and(|m| m.contains("365 days")), "{:?}", said_failure(&limited));
+        let keyless = json!({ "Response": "Error", "Message": "You need a valid auth key or api key to access this endpoint", "HasWarning": false, "Type": 1, "RateLimit": {}, "Data": {} });
+        assert!(said_failure(&keyless).is_some_and(|m| m.contains("valid auth key")));
+        let graphql = json!({ "data": null, "errors": [{ "message": "Cannot query field" }] });
+        assert_eq!(said_failure(&graphql).as_deref(), Some("Cannot query field"));
+        // Data beside an error is a partial answer, and an error member that holds nothing is no error.
+        assert!(said_failure(&json!({ "data": { "items": [1] }, "errors": [{ "message": "one field failed" }] })).is_none());
+        assert!(said_failure(&json!({ "error": null, "results": [] })).is_none());
+        assert!(said_failure(&json!({ "status": "ok", "count": 0 })).is_none());
+        assert!(said_failure(&json!([{ "error": "a row about errors" }])).is_none());
+        // A record whose own status is a failure, or that keeps an error field among its own, is the record.
+        assert!(said_failure(&json!({ "id": 7, "status": "failed", "name": "nightly build" })).is_none());
+        assert!(said_failure(&json!({ "id": 7, "error": "compile failed", "name": "nightly", "started": "2026-10-01", "ended": "2026-10-01" })).is_none());
+    }
+
+    /// A refusal, a HEAD, a redirect, an empty body, a challenge and an error said in the site's words are never an
+    /// answer a read is learned from; a write may answer with nothing.
+    #[test]
+    fn a_route_is_never_learned_from_a_response_that_is_no_answer() {
+        let refused = not_an_answer(&ex("GET", "https://api.example.com/repos/a/b", 403, r#"{"message":"API rate limit exceeded for 10.0.0.1."}"#), false);
+        assert!(refused.as_deref().is_some_and(|m| m.contains("403") && m.contains("API rate limit exceeded")), "{refused:?}");
+        let missing = not_an_answer(&ex("GET", "https://www.example.com/address/f0123", 404, "<html><head><title>Page not found</title></head><body>Not here</body></html>"), false);
+        assert!(missing.as_deref().is_some_and(|m| m.contains("404") && m.contains("Page not found")), "{missing:?}");
+        assert!(not_an_answer(&ex("HEAD", "https://www.example.com/pricing", 200, ""), false).is_some());
+        assert!(not_an_answer(&ex("GET", "https://www.example.com/pricing", 200, ""), false).is_some());
+        assert!(not_an_answer(&ex("GET", "https://www.example.com/old", 301, ""), false).is_some());
+        // A bot check served with 202, and an answer still being computed: the request taken, the answer held back.
+        assert!(not_an_answer(&ex("GET", "https://html.duckduckgo.com/html/?q=rust", 202, "<html><body>Unfortunately, bots use DuckDuckGo too.</body></html>"), false).is_some());
+        assert!(not_an_answer(&ex("GET", "https://api.github.com/repos/a/b/stats/contributors", 202, "{}"), false).is_some());
+        assert!(not_an_answer(&ex("GET", "https://api.example.com/v3/coins/x/history", 200, r#"{"error":{"status":{"error_code":10012,"error_message":"limited to the past 365 days"}}}"#), false).is_some());
+        assert!(not_an_answer(&ex("POST", "https://www.example.com/__challenge/verify", 200, r#"{"token":"abc"}"#), false).is_some());
+        // An answer, and a write that answers with nothing.
+        assert!(not_an_answer(&ex("GET", "https://api.example.com/items?q=a", 200, r#"{"items":[{"id":1}]}"#), false).is_none());
+        assert!(not_an_answer(&ex("POST", "https://www.example.com/api/messages", 204, ""), true).is_none());
+    }
+
+    /// A page the site sent the reader to that names the asked page to come back to is a detour, whatever it is
+    /// called; the same page reached by a canonical redirect is not.
+    #[test]
+    fn a_page_that_names_the_asked_one_to_come_back_to_is_a_detour() {
+        let asked = url::Url::parse("https://old.reddit.com/search?q=browserbase&sort=top").unwrap();
+        let login = url::Url::parse("https://old.reddit.com/login/?reason=lor2&dest=https%3A%2F%2Fold.reddit.com%2Fsearch%3Fq%3Dbrowserbase").unwrap();
+        assert!(detour(&asked, &login));
+        let canonical = url::Url::parse("https://old.reddit.com/search/?q=browserbase&sort=top").unwrap();
+        assert!(!detour(&asked, &canonical));
+        let elsewhere = url::Url::parse("https://www.example.com/items?page=2").unwrap();
+        assert!(!detour(&url::Url::parse("https://www.example.com/items").unwrap(), &elsewhere));
+    }
+
+    /// A feed, a sitemap, Markdown and plain text are answers as text; a picture is not.
+    #[test]
+    fn a_plain_data_body_is_an_answer_as_text() {
+        let rss = text_answer("application/rss+xml; charset=utf-8", "<?xml version=\"1.0\"?><rss><channel><item><title>A</title></item></channel></rss>").unwrap();
+        assert_eq!(rss["content_type"], "application/rss+xml");
+        assert!(rss["text"].as_str().unwrap().contains("<item>"));
+        assert!(text_answer("text/markdown", "# Docs\n\n- [Intro](/intro)").is_some());
+        assert!(text_answer("text/plain", "# llms.txt\n> what the site is").is_some());
+        assert!(text_answer("application/xml", "<urlset><url><loc>https://example.com/</loc></url></urlset>").is_some());
+        assert!(text_answer("image/png", "\u{89}PNG").is_none());
+        assert!(text_answer("text/plain", "  ").is_none());
+    }
+
+    fn step(method: &str, status: u16) -> Step {
+        serde_json::from_value(json!({ "exchange": 0, "method": method, "status": status, "url": "https://html.example.com/html/?q={q}", "fields": [], "needs_browser": false })).unwrap()
+    }
+
+    /// A read whose replay comes back as a challenge served with another 2xx than the walk saw, as an error said in
+    /// the site's words with 200, or as nothing, is a failed call; the same answer the walk saw is not.
+    #[test]
+    fn a_replayed_read_that_gets_no_answer_back_fails() {
+        let asked = url::Url::parse("https://html.example.com/html/?q=rust").unwrap();
+        let challenge = ex("GET", asked.as_str(), 202, "<html><body>Unfortunately, bots use this site too. Select all squares containing a duck</body></html>");
+        let why = replayed_not_an_answer(&step("GET", 200), &asked, &challenge);
+        assert!(why.as_deref().is_some_and(|w| w.contains("202") && w.contains("200")), "{why:?}");
+        let error = ex("GET", asked.as_str(), 200, r#"{"Response":"Error","Message":"API key required","Data":{}}"#);
+        assert!(replayed_not_an_answer(&step("GET", 200), &asked, &error).is_some_and(|w| w.contains("API key required")));
+        assert!(replayed_not_an_answer(&step("GET", 200), &asked, &ex("GET", asked.as_str(), 200, "")).is_some());
+        let mut detoured = ex("GET", asked.as_str(), 200, "<html><body>Sign in</body></html>");
+        detoured.url = url::Url::parse("https://html.example.com/login?next=%2F%2Fhtml.example.com%2Fhtml%2F").unwrap();
+        assert!(replayed_not_an_answer(&step("GET", 200), &asked, &detoured).is_some());
+        // The answer the walk saw, and a write, which its ledger judges.
+        assert!(replayed_not_an_answer(&step("GET", 200), &asked, &ex("GET", asked.as_str(), 200, r#"{"results":[1]}"#)).is_none());
+        assert!(replayed_not_an_answer(&step("DELETE", 200), &asked, &ex("DELETE", asked.as_str(), 202, "")).is_none());
+    }
+}
