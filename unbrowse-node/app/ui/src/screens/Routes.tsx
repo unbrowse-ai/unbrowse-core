@@ -1,15 +1,14 @@
 import { useState } from "react";
-import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
 import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { CallResult, Route, RouteChain, ShareRoute, ShareStatus } from "../core";
+import type { CallResult, Route, RouteChain, ShareRoute, ShareStatus, Wallet as WalletData } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
-import { ago, count, pct, unb } from "../lib/money";
+import { ago, count, pct, amount } from "../lib/money";
 
 export function Routes() {
   const routes = useLive<Route[]>("routes");
@@ -91,14 +90,14 @@ export function Routes() {
                       <span className="text-text-3">Never</span>
                     )}
                   </TableCell>
-                  <TableCell className="text-end data">{c?.live ? `${unb(c.fee)} USDC` : <span className="text-text-3">Not listed</span>}</TableCell>
+                  <TableCell className="text-end data">{c?.live ? `${amount(c.fee)} USDC` : <span className="text-text-3">Not listed</span>}</TableCell>
                   <TableCell>
                     {broken ? (
                       <Status status="fail">Last call failed</Status>
                     ) : c?.live ? (
                       <Status status="ok">{c.held ? "Listed, held here" : "Listed"}</Status>
                     ) : c?.listed ? (
-                      <Status status="idle">Delisted, unbonding</Status>
+                      <Status status="idle">Delisted</Status>
                     ) : (
                       <Status status="idle">Yours only</Status>
                     )}
@@ -109,7 +108,7 @@ export function Routes() {
                   <TableCell className="text-end">
                     <div className="flex justify-end gap-1.5">
                       <Button size="xs" variant="secondary" onClick={() => setRunning(r)}>Try it</Button>
-                      <Button size="xs" variant="secondary" onClick={() => setListing(r)} disabled={!node.chain.data?.up}>{c?.live ? "Price" : "List"}</Button>
+                      <Button size="xs" variant="secondary" onClick={() => setListing(r)} disabled={!node.chain.data?.up}>{c?.live ? "Listing" : "List"}</Button>
                       <Button size="xs" variant="ghost" onClick={() => setRemoving(r)}>Delete</Button>
                     </div>
                   </TableCell>
@@ -127,7 +126,7 @@ export function Routes() {
         open={removing != null}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={`Delete ${removing?.what}?`}
-        description="The route is removed from this node. If it is listed, delist it first so its pledge starts unbonding."
+        description="The route is removed from this node. If it is listed, delist it first so other nodes stop fetching it."
         footer={
           <>
             <Button variant="secondary" onClick={() => setRemoving(null)}>Keep it</Button>
@@ -268,21 +267,25 @@ function RunDialog({ route, onClose }: { route: Route; onClose: () => void }) {
   );
 }
 
-/** US-008, US-026: list the route for other agents with a fee, which locks a listing pledge; or reprice, delist, hold. */
+/**
+ * US-008, US-026: list the route for other agents at the node's fee, or delist or hold it. The fee is the node's own,
+ * one for every route it lists: it is set on Wallet (`set_pricing`), not per route.
+ */
 function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain | undefined; onClose: () => void }) {
-  const [fee, setFee] = useState(String(chain?.live ? chain.fee : 0.1));
+  const wallet = useLive<WalletData>("wallet");
   const act = useAction();
-  const n = Number(fee);
   const live = !!chain?.live;
+  const fee = wallet.data?.fee ?? 0;
+  const auto = wallet.data?.pricing.auto ?? false;
   return (
     <Dialog
       open
       onOpenChange={(o) => !o && onClose()}
-      title={live ? `Price ${route.what}` : `List ${route.what}`}
+      title={live ? route.what : `List ${route.what}`}
       description={
         live
-          ? "Agents pay this fee per detail fetch that passes. 60% comes to you, 30% to the site, 10% to the nodes holding it."
-          : "Listing lets other agents find and pay for this route. It locks a refundable listing pledge of 1,000 UNB from your pledged UNB; it never buys ranking."
+          ? "Agents pay your node's fee per detail fetch that passes. 55% comes to you, 30% to the site, 5% to the nodes that serve it."
+          : "Listing lets other agents find this route, fetch its body and pay your node's fee for it. It posts no bond up front: your one entry bond fills from claims. It never buys ranking."
       }
       footer={
         <>
@@ -291,26 +294,36 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
               Delist
             </Button>
           )}
-          <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button
-            disabled={!(n > 0)}
-            pending={act.busy === "save"}
-            onClick={async () => {
-              const ok = await act.run("save", live ? "set_route_fee" : "list_route", { id: route.id, fee: n });
-              if (ok) onClose();
-            }}
-          >
-            {live ? "Publish new fee" : "List it"}
-          </Button>
+          <Button variant="secondary" onClick={onClose}>{live ? "Close" : "Cancel"}</Button>
+          {!live && (
+            <Button
+              pending={act.busy === "save"}
+              onClick={async () => {
+                if (await act.run("save", "list_route", { id: route.id })) onClose();
+              }}
+            >
+              List it
+            </Button>
+          )}
         </>
       }
     >
-      <Field label="Detail fee per fetch" suffix="USDC" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `You earn ${unb(n * 0.55, { decimals: 3 })} USDC each time an agent's fetch passes, and the serving share too when your node serves it to another. A failed call is never charged.` : "Set a fee above zero."} />
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <span className="type-label font-medium text-text-1 data">{fee > 0 ? `${amount(fee, { decimals: 3 })} USDC a fetch, your node's fee` : "Your node has no fee yet"}</span>
+          <span className="type-body-sm text-text-2">
+            {fee > 0
+              ? `Every route you list is priced the same${auto ? ", following demand" : ""}. You earn ${amount(fee * 0.55, { decimals: 4 })} USDC each time an agent's fetch passes; a failed call is never charged.`
+              : "Listing sets the suggested starting fee, 0.01 USDC; change it on Wallet, where it prices every route you list."}
+          </span>
+        </div>
+        <Button size="sm" variant="secondary" onClick={() => { onClose(); window.location.hash = "wallet"; }}>Change on Wallet</Button>
+      </div>
       {live && (
         <div className="flex items-center justify-between gap-4">
           <div>
             <div className="type-label font-medium text-text-1">Hold this route for the network</div>
-            <div className="type-body-sm text-text-2">Locks a 100 UNB holding pledge; the holders share 10% of every fetch.</div>
+            <div className="type-body-sm text-text-2">Your node keeps the body and serves it, earning the 5% serving share; your one bond backs it, and holding locks nothing.</div>
           </div>
           <Button size="sm" variant="secondary" pending={act.busy === "hold"} onClick={async () => { await act.run("hold", "hold_route", { id: route.id, on: !chain?.held }); onClose(); }}>
             {chain?.held ? "Stop holding" : "Hold it"}
@@ -318,7 +331,6 @@ function ListDialog({ route, chain, onClose }: { route: Route; chain: RouteChain
         </div>
       )}
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
-      <Badge>Local devnet</Badge>
     </Dialog>
   );
 }

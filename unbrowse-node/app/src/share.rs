@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, FixedBytes};
 use unbrowse_learn::Class;
@@ -32,6 +33,9 @@ pub struct Share {
     dark: Mutex<Dark>,
     /// The signed listings this node read and checked, by entry: what a call that names an entry fetches its body by.
     listings: Mutex<HashMap<FixedBytes<32>, listing::Proven>>,
+    /// When the chain last showed each entry whose body this node keeps as live: a read route runs from its kept body
+    /// for `LIVE_FOR` after that without asking the chain again.
+    live: Mutex<HashMap<FixedBytes<32>, Instant>>,
 }
 
 impl Share {
@@ -70,6 +74,98 @@ impl Share {
 
     fn providers(&self) -> std::sync::MutexGuard<'_, Providers> {
         self.providers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The chain showed `entry` live at `at`.
+    pub(crate) fn saw_live(&self, entry: FixedBytes<32>, at: Instant) {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).insert(entry, at);
+    }
+
+    /// Whether the chain showed `entry` live within `LIVE_FOR` of `now`.
+    fn live_lately(&self, entry: FixedBytes<32>, now: Instant) -> bool {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).is_some_and(|at| now.saturating_duration_since(*at) < LIVE_FOR)
+    }
+
+    fn forget_live(&self, entry: FixedBytes<32>) {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&entry);
+    }
+
+    /// Moves every answer the chain gave back by `by`, as if that long had passed since.
+    #[cfg(test)]
+    fn age_live(&self, by: Duration) {
+        for at in self.live.lock().unwrap().values_mut() {
+            *at = at.checked_sub(by).unwrap_or(*at);
+        }
+    }
+}
+
+/// How long an entry the chain showed live is taken to still be live, for a read route run from its kept body: a delist
+/// reaches a node that keeps the body within this long, and a route called often reads the chain once in it.
+pub const LIVE_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// Why a route made from another contributor's body didn't run from the copy this node keeps.
+#[derive(Debug, PartialEq)]
+pub enum NotRun {
+    /// The contributor delisted the entry: the kept body is dropped, and the route is neither offered nor run again.
+    Delisted,
+    /// The route writes and the chain couldn't be read, so whether the entry is still live is unknown.
+    Unchecked(String),
+}
+
+impl NotRun {
+    pub fn why(&self) -> String {
+        match self {
+            NotRun::Delisted => "its contributor delisted this route, so the copy this node kept was dropped and nothing ran: use another route for the site, or learn one with unbrowse_do".into(),
+            NotRun::Unchecked(e) => format!("this route changes things on the site, and the chain couldn't be read to check its contributor still lists it, so nothing ran ({e}): try again once the chain answers"),
+        }
+    }
+}
+
+/// Whether a route made from another contributor's body may run from the copy this node keeps: its entry must still be
+/// live. Delisting is the contributor's way to withdraw a route, so it has to reach every node that kept the body, not
+/// only those that fetch it afresh. A read route asks the chain at most once in `LIVE_FOR`, and keeps running while
+/// the chain can't be read: what it does is only read. A route that writes asks every time, and never runs on an
+/// answer it couldn't get. A delisted entry's body and route are dropped here. A route this node learned itself passes.
+pub async fn still_listed(node: &Node, route: &store::Route) -> Result<(), NotRun> {
+    let Some(f) = &route.fetched else { return Ok(()) };
+    let Ok(entry) = f.entry_id.parse::<FixedBytes<32>>() else {
+        drop_cached(node, route).await;
+        return Err(NotRun::Delisted);
+    };
+    if !route.write && node.share.live_lately(entry, Instant::now()) {
+        return Ok(());
+    }
+    match chain::entry_by_hash(&node.chain, entry).await {
+        Ok(Some((_, e))) if e.live => {
+            node.share.saw_live(entry, Instant::now());
+            Ok(())
+        }
+        Ok(_) => {
+            node.share.forget_live(entry);
+            drop_cached(node, route).await;
+            // The bytes go too, unless they are a body this node lists itself.
+            if !listing::load_book(&node.chain).listings.iter().any(|k| k.listing.content_id == f.content_id) {
+                recipe::drop_body(&f.content_id);
+            }
+            Err(NotRun::Delisted)
+        }
+        Err(e) if route.write => Err(NotRun::Unchecked(e)),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Asks the chain about every kept body whose entry it hasn't shown live within `LIVE_FOR`, so a delisted route stops
+/// being offered within that bound even when no agent calls it. A chain that can't be read leaves them as they are.
+pub async fn check_kept(node: &Node) {
+    let now = Instant::now();
+    for r in store::load_routes() {
+        let Some(entry) = r.fetched.as_ref().and_then(|f| f.entry_id.parse::<FixedBytes<32>>().ok()) else { continue };
+        if node.share.live_lately(entry, now) {
+            continue;
+        }
+        // Only the read's outcome matters here: a write route's unknown is the same as a read's.
+        let read = store::Route { write: false, ..r };
+        let _ = still_listed(node, &read).await;
     }
 }
 
@@ -484,6 +580,155 @@ mod tests {
         let mut own = elsewhere.clone();
         own.fetched = None;
         assert!(bound(&own).is_ok(), "a route this node learned is its own walk of the site");
+    }
+
+    /// The chain's word that an entry is live stands for `LIVE_FOR` from when it was read, and no longer: a delist
+    /// reaches a node that keeps the body within that bound, however often the route is called.
+    #[test]
+    fn an_entry_shown_live_stands_only_within_the_bound() {
+        let (e, other) = (FixedBytes::repeat_byte(1), FixedBytes::repeat_byte(2));
+        let share = Share::default();
+        let at = Instant::now();
+        assert!(!share.live_lately(e, at), "never read: the chain is asked");
+        share.saw_live(e, at);
+        assert!(share.live_lately(e, at));
+        assert!(share.live_lately(e, at + LIVE_FOR - Duration::from_secs(1)));
+        assert!(!share.live_lately(e, at + LIVE_FOR), "the bound has passed: the chain is asked again");
+        assert!(!share.live_lately(other, at), "one entry's answer is its own");
+        share.forget_live(e);
+        assert!(!share.live_lately(e, at));
+    }
+
+    // ---- a kept body whose entry is delisted ----
+
+    /// A copy this node keeps of another contributor's route at the shop on this machine: its search, or, as `write`,
+    /// a POST that orders (a write, by what the call does). Its body is kept too, as `keep` keeps it.
+    fn kept(port: u16, route_id: &str, write: bool) -> store::Route {
+        let (method, path) = if write { ("POST", "/api/orders") } else { ("GET", "/api/items") };
+        let mut r: store::Route = serde_json::from_value(serde_json::json!({
+            "id": format!("{route_id}-kept"), "site": "127.0.0.1", "what": "Search items", "method": method, "path": path,
+            "root": format!("http://127.0.0.1:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
+            "steps": 1, "browser_assisted": false, "write": write, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": method, "status": 200, "url": format!("http://127.0.0.1:{port}{path}?q={{q}}"),
+                "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
+        }))
+        .unwrap();
+        assert_eq!(store::changes_state(r.graph.steps.last().unwrap()), write);
+        let body = recipe::canonical(&recipe::of_route(&r).unwrap());
+        let content_id = recipe::save_body(&body).unwrap();
+        r.fetched = Some(store::Fetched {
+            entry_id: format!("{:#x}", chain::entry_id(route_id)),
+            route_id: route_id.into(),
+            agent_id: "7".into(),
+            content_id,
+            listed_as: "search items".into(),
+            fetched_at: 1,
+        });
+        store::save_route(&r).unwrap();
+        r
+    }
+
+    /// A node on a devnet of its own with entries listed for `route_ids`, as their contributor would list them, and an
+    /// agent key. Calls from a kept copy are never billed, so the key needs no cap on the chain.
+    async fn listed(name: &str, route_ids: &[&str]) -> (Arc<Node>, crate::agents::Agent) {
+        let n = crate::testchain::node(name);
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        for id in route_ids {
+            chain::list_entry(&n.chain, keys, id, "shop.example", "Search items").await.unwrap();
+        }
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        (n, agent)
+    }
+
+    async fn call_kept(n: &Arc<Node>, agent: &crate::agents::Agent, route_id: &str) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
+        let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
+        crate::api::do_call(n, agent, format!("{:#x}", chain::entry_id(route_id)), inputs).await
+    }
+
+    /// A contributor's delist reaches a node that kept the body and runs it from there: the chain's word that the
+    /// entry is live stands for `LIVE_FOR`, and the first call after that asks again, hears it is delisted, sends the
+    /// site nothing, and drops the copy and its body, so the route is neither run nor offered again. A route that
+    /// writes asks every time, so the delist stops it at once. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_delisted_entrys_kept_body_stops_running_within_the_bound() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("kept-delisted");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let shop = shop();
+        let (n, agent) = listed("kept", &["route-items", "route-orders"]).await;
+        let read = kept(shop.port, "route-items", false);
+        let write = kept(shop.port, "route-orders", true);
+        let seen = || shop.seen.lock().unwrap().len();
+
+        for id in ["route-items", "route-orders"] {
+            let r = call_kept(&n, &agent, id).await.expect("runs from the kept copy");
+            assert_eq!((r["ok"].clone(), r["network"]["cached"].clone()), (serde_json::json!(true), serde_json::json!(true)), "{r}");
+        }
+        assert_eq!(seen(), 2);
+        let keys = n.keys.as_ref();
+        chain::delist_entry(&n.chain, keys, "route-items", "Search items").await.unwrap();
+        chain::delist_entry(&n.chain, keys, "route-orders", "Search items").await.unwrap();
+
+        // Within the bound the read still runs on the chain's last word; the write asks again and stops.
+        call_kept(&n, &agent, "route-items").await.expect("within the bound");
+        assert_eq!(seen(), 3);
+        let (status, why) = call_kept(&n, &agent, "route-orders").await.expect_err("a write asks the chain every time");
+        assert_eq!(status, axum::http::StatusCode::GONE, "{why}");
+        assert!(why.contains("delisted"), "{why}");
+        assert_eq!(seen(), 3, "the site heard nothing");
+        assert!(store::load_route(&write.id).is_none() && cached(&format!("{:#x}", chain::entry_id("route-orders"))).is_none());
+
+        // Once the bound has passed, the read's next call asks too.
+        n.share.age_live(LIVE_FOR);
+        let (status, why) = call_kept(&n, &agent, "route-items").await.expect_err("delisted");
+        assert_eq!(status, axum::http::StatusCode::GONE, "{why}");
+        assert_eq!(seen(), 3, "the site heard nothing");
+        assert!(store::load_route(&read.id).is_none(), "the copy is dropped, so it isn't offered");
+        assert!(recipe::load_body(&read.fetched.as_ref().unwrap().content_id).is_none(), "and its body");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// While the chain can't be read, a kept route that only reads keeps running from its copy, even past the bound,
+    /// and one that writes never runs: whether its contributor still lists it is unknown. Its copy is kept for when
+    /// the chain answers again. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("kept-unread");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let shop = shop();
+        let (n, agent) = listed("kept", &["route-items", "route-orders"]).await;
+        let cut = crate::testchain::Cut::to(chain::url().port().unwrap());
+        let _through = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", cut.port.to_string())]);
+        kept(shop.port, "route-items", false);
+        let write = kept(shop.port, "route-orders", true);
+        let seen = || shop.seen.lock().unwrap().len();
+        call_kept(&n, &agent, "route-items").await.expect("the read runs");
+        call_kept(&n, &agent, "route-orders").await.expect("the write runs, checked");
+        assert_eq!(seen(), 2);
+
+        cut.set(false);
+        let (status, why) = call_kept(&n, &agent, "route-orders").await.expect_err("unchecked");
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{why}");
+        assert!(why.contains("chain couldn't be read"), "{why}");
+        assert_eq!(seen(), 2, "the site heard nothing");
+        assert!(store::load_route(&write.id).is_some(), "the copy is kept: nothing says it was delisted");
+        n.share.age_live(LIVE_FOR);
+        let r = call_kept(&n, &agent, "route-items").await.expect("a read keeps running from its copy");
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(seen(), 3);
+
+        cut.set(true);
+        call_kept(&n, &agent, "route-orders").await.expect("checked again");
+        assert_eq!(seen(), 4);
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     // ---- nodes on one local chain ----
@@ -903,6 +1148,24 @@ mod tests {
         // The entry served nothing this epoch, so c skips it now.
         let again = c.calls(&agent_c, &entry).expect_err("off the ranking");
         assert_eq!(again.0, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", again.1);
+
+        // a's owner delists the route. d kept a copy, and the chain showed the entry live when d fetched it: within
+        // LIVE_FOR, d still runs it from there. Once that has passed, d's next call asks the chain, hears it is
+        // delisted, sends the shop nothing and drops the copy.
+        let a_node = a.node.clone();
+        d.on(move |_| async move { chain::delist_entry(&a_node.chain, a_node.keys.as_ref(), "route-items", "Search items").await.unwrap() });
+        let r = d.calls(&agent_d, &entry).expect("within the bound");
+        assert_eq!((r["ok"].clone(), r["network"]["cached"].clone()), (serde_json::json!(true), serde_json::json!(true)), "{r}");
+        assert_eq!(shop.seen.lock().unwrap().len(), 5);
+        d.on(|n| async move { n.share.age_live(LIVE_FOR) });
+        let (status, why) = d.calls(&agent_d, &entry).expect_err("delisted");
+        assert_eq!(status, axum::http::StatusCode::GONE, "{why}");
+        assert_eq!(shop.seen.lock().unwrap().len(), 5, "nothing reached the shop");
+        let gone = {
+            let entry = entry.clone();
+            d.on(move |_| async move { cached(&entry).is_none() })
+        };
+        assert!(gone, "d dropped its copy");
 
         drop((c, d, e));
         drop(b);
