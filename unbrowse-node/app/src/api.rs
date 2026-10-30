@@ -1216,9 +1216,13 @@ async fn call(State(node): State<Arc<Node>>, Path(id): Path<String>, headers: He
 }
 
 async fn logins(State(node): State<Arc<Node>>, headers: HeaderMap) -> Reply {
-    reply(agent(&node, &headers).map(|_| {
-        // References only: a login's password and its one-time code are typed by the node, never told.
-        json!({ "logins": vault::list().into_iter().map(|l| {
+    reply(agent(&node, &headers).map(|_| logins_view()))
+}
+
+/// The vault as an agent may see it, for `GET /v1/logins` and the `unbrowse_logins` tool alike: references only. A
+/// login's password and its one-time code are typed by the node, never told, and so is a card.
+fn logins_view() -> Value {
+    json!({ "logins": vault::list().into_iter().map(|l| {
             let mut v = json!({ "ref": format!("vault:{}:{}", l.site, l.account), "site": l.site });
             if l.code {
                 v["code"] = json!(format!("vault:code:{}:{}", l.site, l.account));
@@ -1232,7 +1236,6 @@ async fn logins(State(node): State<Arc<Node>>, headers: HeaderMap) -> Reply {
             json!({ "label": c.label, "last4": c.last4, "number": field("number"), "expiry": field("expiry"), "month": field("month"),
                 "year": field("year"), "yy": field("yy"), "cvv": field("cvv"), "name": field("name") })
         }).collect::<Vec<_>>() })
-    }))
 }
 
 // ---- MCP (Streamable HTTP, answered as plain JSON) ----
@@ -1259,7 +1262,7 @@ fn tools() -> Value {
         },
         {
             "name": "unbrowse_browse",
-            "description": "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; GET /v1/logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js>, screenshot, ask_owner <what you need>, close.",
+            "description": "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; unbrowse_logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js>, screenshot, ask_owner <what you need>, close.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1271,8 +1274,13 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "unbrowse_logins",
+            "description": "The owner's logins and payment cards in the node's vault, as references only: never a password, a code or a card number. Fill a reference into a page with unbrowse_browse (fill <ref> vault:…) and the node types the secret itself. Each login has ref (vault:<site>:<account>), and code (vault:code:<site>:<account>) when the vault makes its two-step codes. Each card has its label, its last four digits and a reference for each field a checkout asks for: number, expiry (MM/YY), month, year (YYYY), yy, cvv, name. Filling a card asks the owner first, in their window. A login or card that isn't listed is one the owner hasn't added: ask them.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "unbrowse_call",
-            "description": "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner. A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again.",
+            "description": "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1337,6 +1345,7 @@ async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(msg): Json<
                         .unwrap_or_default();
                     do_browse(&node, &a, steps, s("site"), s("goal")).await
                 }
+                "unbrowse_logins" => Ok(logins_view()),
                 "unbrowse_call" if s("route_id").is_empty() => {
                     return err(-32602, "unbrowse_call needs route_id: the id unbrowse_search or unbrowse_do returned".into())
                 }
@@ -1987,5 +1996,47 @@ mod tests {
         assert_eq!((r["ok"].clone(), r["data"]["items"][0]["name"].clone()), (json!(true), json!("desk lamp")), "{r}");
         assert_eq!((r["network"]["cached"].clone(), r["paid_unb"].clone()), (json!(true), Value::Null), "the copy pays nothing");
         assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
+    }
+
+    /// An agent on MCP finds the vault's references the way one on HTTP does: one view, references only.
+    #[test]
+    fn an_mcp_agent_lists_the_vaults_references_as_http_does() {
+        let home = store::scratch_home("mcp-logins");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        std::fs::write(home.join("vault.json"), r#"[{"site":"github.com","account":"me","kind":"stored","counter":0,"created":1,"code":true}]"#).unwrap();
+        std::fs::write(home.join("cards.json"), r#"[{"label":"visa","last4":"4242","created":1}]"#).unwrap();
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+        let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let call = |headers: HeaderMap, msg: Value| {
+            let node = node.clone();
+            rt.block_on(async move { mcp(State(node), headers, Json(msg)).await.1 .0 })
+        };
+        let listed = call(headers.clone(), json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        assert!(listed["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "unbrowse_logins"), "{listed}");
+        let r = call(headers.clone(), json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "unbrowse_logins", "arguments": {} } }));
+        assert_eq!(r["result"]["isError"], json!(false), "{r}");
+        let seen: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(seen, rt.block_on(async { logins_view() }), "the same view GET /v1/logins gives");
+        assert_eq!(seen["logins"][0], json!({ "ref": "vault:github.com:me", "site": "github.com", "code": "vault:code:github.com:me" }));
+        assert_eq!((seen["cards"][0]["last4"].clone(), seen["cards"][0]["number"].clone(), seen["cards"][0]["cvv"].clone()), (json!("4242"), json!("vault:card:visa:number"), json!("vault:card:visa:cvv")));
+        // An agent with no key gets nothing.
+        let refused = call(HeaderMap::new(), json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "unbrowse_logins", "arguments": {} } }));
+        assert!(refused.get("error").is_some() && !refused.to_string().contains("vault:"), "{refused}");
     }
 }
