@@ -574,31 +574,33 @@ async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f6
     Ok(p)
 }
 
-/// Once an epoch, an auto-priced node moves its fee with the paid fetches its routes drew since the last look.
+/// Once an epoch, an auto-priced node moves its fee with the paid fetches its routes drew since the last look. The
+/// epoch is recorded before the fee is sent: a `setFee` that lands but answers an error, or a restart before the record,
+/// then never moves the fee a second time in the epoch from the fee it already moved (one step at most an epoch). A
+/// send that truly failed leaves the fee where it was until the next epoch's look.
 async fn reprice(node: &Node) -> Result<(), String> {
     let mut p = store::load_pricing();
     if !p.auto {
         return Ok(());
     }
     let epoch = chain::current_epoch(&node.chain).await?;
-    if epoch <= p.epoch {
+    if !p.due(epoch) {
         return Ok(());
     }
     let (lines, block) = chain::paid_since(&node.chain, node.key()?, p.block).await?;
     let listed = store::load_routes().iter().any(|r| r.listing.as_ref().is_some_and(|l| l.live));
     let fee = chain::fee_of(&node.chain, node.key()?).await?;
     let market = peers::market_fee(node).await;
-    let next = p.next_fee(fee, lines, market);
-    if listed && fee > 0.0 && (next - fee).abs() > 1e-9 {
-        let others = market.map(|m| format!("; others charge {m} for the same sites")).unwrap_or_default();
-        let why = format!("{lines} paid fetch{} last epoch, {} the one before{others}", if lines == 1 { "" } else { "es" }, p.lines);
+    let before = p.lines;
+    let send = p.look(epoch, block, lines, fee, market, listed);
+    store::save_pricing(&p)?;
+    if let Some(next) = send {
+        let others = market.map(|m| format!("; others charge {m} USDC for the same sites")).unwrap_or_default();
+        let why = format!("{lines} paid fetch{} last epoch, {before} the one before{others}", if lines == 1 { "" } else { "es" });
         chain::set_fee(&node.chain, node.key()?, next, Some(why)).await?;
         let _ = node.events.emit("activity", ());
     }
-    p.epoch = epoch;
-    p.block = block;
-    p.lines = lines;
-    store::save_pricing(&p)
+    Ok(())
 }
 
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
@@ -651,8 +653,9 @@ struct AgentSpend {
 
 async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
     let mut out = Vec::new();
+    let epoch = chain::current_epoch(&node.chain).await?;
     for a in agents::list() {
-        if let Ok((spent, cap)) = chain::agent_spend(&node.chain, node.key()?, a.index).await {
+        if let Ok((spent, cap)) = chain::agent_spend(&node.chain, node.key()?, a.index, epoch).await {
             out.push(AgentSpend { index: a.index, spent, cap });
         }
     }
