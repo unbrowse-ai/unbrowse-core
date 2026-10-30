@@ -3,7 +3,8 @@
 and stays up so test commands can run here.
 
   node-1  the contributor: posts its opening bond, sets its fee, lists the shop's three routes (a search; one that
-          writes; one that writes though its listing reads like a search).
+          writes; and the same call as the one that writes, listed again in a search's words, so two entries list
+          byte-identical bodies under one content id).
   node-2  a caller, and the seeder: deposits and makes an agent key with a cap.
   node-3  a caller: the same. The owner driver turns light mode on and off for it.
 
@@ -11,7 +12,6 @@ Setup runs before any fault, so it may wait as long as the nodes need. Each step
 restarted workload container picks up where it stopped and only signals again.
 """
 
-import os
 import re
 import subprocess
 import sys
@@ -25,8 +25,6 @@ FEE = 0.5
 BOND_OPEN = 250_000
 DEPOSIT = 100.0
 CAP = 5.0
-# How long a node keeps a refusal (crates/net/src/node.rs `Config::refusal_ttl`), and a margin.
-REFUSAL_TTL = 600 + 30
 
 
 def say(*a):
@@ -56,16 +54,9 @@ def main():
             do()
             N.remember(f"setup:{step}", True)
 
-    # Nodes that boot together meet before each has published its ERC-8004 metadata, and a peer read as unregistered
-    # is refused for REFUSAL_TTL; a site record it sends meanwhile is dropped, and isn't sent again for a day. So the
-    # routes are listed only once every node has published and any such refusal has run out (scratchbook/local-run.md,
-    # finding 1). The drivers then start from a formed network; restarts under faults reopen the window.
-    if not N.recall("setup:joined"):
-        N.wait(lambda: all(os.path.exists(f"/nodes/{n}/peer-published.json") for n in N.NODES), 600) or sys.exit("a node never joined the peer network")
-        say("every node has published; waiting out refusals made before that")
-        time.sleep(REFUSAL_TTL)
-        N.remember("setup:joined", True)
-
+    # The routes are listed as soon as the nodes answer, while they may still be meeting each other before their
+    # ERC-8004 metadata lands: a peer the registry doesn't list yet is asked again within seconds, so the callers
+    # finding the listing below is a-site-listed-by-nodes-booting-together-is-found, not a wait.
     if not N.recall("roles"):
         once("bond", lambda: must("node-1", "post_bond", {"amount": BOND_OPEN}))
         once("fee", lambda: must("node-1", "set_pricing", {"fee": FEE, "auto": False, "floor": 0.1, "ceiling": 1.0}))
