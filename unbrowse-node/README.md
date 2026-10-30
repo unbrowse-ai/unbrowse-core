@@ -256,7 +256,9 @@ anything else driving that browser over DevTools can sign in with the loaded pas
 
 The node runs Anvil in `~/.unbrowse/devnet` and deploys the contracts there itself, or runs on a live Arc network whose
 contracts its network file names (`app/networks/<name>.json`). It pays another contributor's fee for a route by itself,
-up to the owner's per-fetch maximum (`max_fetch_usdc`, 0.05 USDC), lists the routes its agents keep using
+up to the owner's per-fetch maximum (`max_fetch_usdc`, 0.05 USDC). A route made from another contributor's body only
+ever goes over HTTPS to public internet addresses ([SHARING.md](../docs/SHARING.md)). It lists the routes its agents
+keep using
 (`app/src/autolist.rs`), and finds other nodes' routes through a Kademlia table keyed by site (`crates/net`,
 `app/src/peers.rs`). On a live chain a new owner's node starts through the sponsor, which pays the gas of its own
 Unbrowse writes and grants a fee credit for its first fees (`app/src/sponsor.rs`).

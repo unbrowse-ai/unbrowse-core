@@ -41,6 +41,9 @@ pub enum ReplayError {
     Transport(String),
     #[error("bad URL template {0}")]
     BadUrl(String),
+    /// The call's rule (`egress::Egress`) refused a request before anything was sent: it says which rule.
+    #[error("the call wasn't made: {0}")]
+    Refused(String),
 }
 
 impl ReplayError {
@@ -85,6 +88,12 @@ pub trait Fetch {
         self.fetch(req)
     }
 
+    /// Whether the runner may make this request at all, asked before it counts as sent: a request the call's rule
+    /// refuses is never made, so it never reached the site. Plain HTTP checks it again as it sends, hop by hop.
+    fn allows(&self, _req: &Request) -> Result<(), ReplayError> {
+        Ok(())
+    }
+
     /// The session values this step exists to carry, if the runner can serve
     /// them from its store. A step answered here never touches the network and
     /// never needs a replayable body: a challenge-platform request whose only
@@ -113,12 +122,19 @@ pub trait Fetch {
 /// The default runner: plain HTTP, redirects not followed.
 pub struct HttpFetch {
     client: reqwest::blocking::Client,
+    egress: crate::egress::Egress,
 }
 
 impl HttpFetch {
     pub fn new() -> Result<Self, ReplayError> {
+        Self::held_to(crate::egress::Egress::Own)
+    }
+
+    /// Plain HTTP for a call under `egress`, its answers and requests checked as the Chrome-shaped transport's are.
+    pub fn held_to(egress: crate::egress::Egress) -> Result<Self, ReplayError> {
         Ok(Self {
-            client: crate::tls::blocking()
+            egress,
+            client: crate::tls::blocking_for(egress)
                 // The client identifies itself (Phase 1 spec §12): sites such as
                 // Wikimedia answer 403 to callers with no user-agent at all.
                 .user_agent(concat!("unbrowse-node/", env!("CARGO_PKG_VERSION")))
@@ -135,7 +151,12 @@ impl Default for HttpFetch {
 }
 
 impl Fetch for HttpFetch {
+    fn allows(&self, req: &Request) -> Result<(), ReplayError> {
+        self.egress.request(&req.url).map_err(ReplayError::Refused)
+    }
+
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        self.allows(req)?;
         let mut r = self.client.request(req.method.parse().unwrap_or(reqwest::Method::GET), req.url.as_str());
         for (name, value) in &req.headers {
             r = r.header(name.as_str(), value.as_str());
@@ -143,7 +164,10 @@ impl Fetch for HttpFetch {
         if let Some(body) = &req.body {
             r = r.body(body.clone());
         }
-        let res = r.send()?;
+        let res = r.send().map_err(|e| match crate::egress::refusal_in(&e) {
+            Some(why) => ReplayError::Refused(why),
+            None => ReplayError::Http(e),
+        })?;
         let status = res.status().as_u16();
         let response_headers: Vec<(String, String)> =
             res.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string())).collect();
@@ -298,6 +322,8 @@ pub fn replay_ledgered(
         script_shape(step, &url, &mut headers);
         let body = request_body(n, step, &values)?;
         let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+        // A request the call's rule refuses is never made: it fails the call before it counts as sent.
+        fetch.allows(&req)?;
         // From here the request may reach the site, whatever the transport answers or fails with.
         ledger.sending(n);
         let ex = fetch.fetch(&req)?;

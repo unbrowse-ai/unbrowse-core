@@ -28,11 +28,16 @@ pub fn os_verified() -> rustls::ClientConfig {
 /// the owner's network (`egress`). The client connects to the addresses its own resolver checked, so it never hands a
 /// name to a proxy from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) to resolve where no check runs.
 pub fn blocking() -> reqwest::blocking::ClientBuilder {
+    blocking_for(crate::egress::Egress::Own)
+}
+
+/// The same, for a call under `egress`: its resolver and its redirects held to that rule.
+pub fn blocking_for(egress: crate::egress::Egress) -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .use_preconfigured_tls(os_verified())
         .no_proxy()
-        .dns_resolver(Arc::new(crate::egress::Resolver))
-        .redirect(crate::egress::reqwest_redirects())
+        .dns_resolver(Arc::new(crate::egress::Resolver(egress)))
+        .redirect(crate::egress::reqwest_redirects_for(egress))
 }
 
 /// The same, async.
@@ -40,7 +45,7 @@ pub fn client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .use_preconfigured_tls(os_verified())
         .no_proxy()
-        .dns_resolver(Arc::new(crate::egress::Resolver))
+        .dns_resolver(Arc::new(crate::egress::Resolver::default()))
         .redirect(crate::egress::reqwest_redirects())
 }
 

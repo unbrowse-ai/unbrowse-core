@@ -399,6 +399,17 @@ pub fn verify_body(bytes: &[u8], content_id_wanted: &str) -> Result<Recipe, Stri
     Ok(recipe)
 }
 
+/// Whether a body goes only where its calls may, under the rule a caller runs it by (R2.28): a body fetched from
+/// another node is someone else's code (`Egress::Foreign`), and each of its steps must name HTTPS and a host on the
+/// public internet, as far as its template says before any value is filled in. A body that names plain HTTP or a
+/// private address is refused when it is checked, before it is kept or run: a call of it would be refused anyway.
+pub fn goes_where_it_may(r: &Recipe, egress: unbrowse_learn::egress::Egress) -> Result<(), String> {
+    for (n, s) in r.steps.iter().enumerate() {
+        egress.template(&s.url).map_err(|e| format!("step {} of the body: {e}", n + 1))?;
+    }
+    egress.template(&r.endpoint).map_err(|e| format!("the body's endpoint: {e}"))
+}
+
 /// A fetched body as a route this node can run: never the owner's own, no listing of this node's, no jar of its own
 /// (the caller's own session for the site fills every session value at call time, R2.13), and a record of the entry,
 /// the contributor and the body it came from. What it does is said from its own call; the contributor's description
