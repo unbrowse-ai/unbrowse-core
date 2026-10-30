@@ -81,6 +81,10 @@ pub struct Step {
     /// the write was a sign-in rather than the route's own state change.
     #[serde(default)]
     pub sets_cookie: bool,
+    /// The page sent this call by itself as it loaded, before anything was done on it, and it answered with data:
+    /// every visit to the page sends it again. Set by the learner from the walk; never on a step another node sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_load: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -237,6 +241,7 @@ fn build_with(
                 response_shape: ex.json_body().map(|v| shape(&v)),
                 needs_browser: fields.iter().any(|f| f.class == Class::Computed),
                 sets_cookie: !ex.set_cookies().is_empty(),
+                on_load: false,
                 fields,
             }
         })

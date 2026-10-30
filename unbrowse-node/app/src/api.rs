@@ -511,7 +511,22 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         return Err((StatusCode::FORBIDDEN, why));
     }
-    let learned = learn_page(node, &a.name, &url, &goal).await;
+    // A url that answers with data itself is its own route, learned with no browser; a refusal is said as the site
+    // said it, and one the browser can't change ends here.
+    let (plain, refusal) = match learn_plain(&a.name, &url, &goal).await {
+        learn::Plain::Route(route) => (Some(Ok((route, "the page itself, a plain request"))), None),
+        learn::Plain::Refused(why) => return Err((StatusCode::BAD_GATEWAY, why)),
+        learn::Plain::Page(refusal) => (None, refusal),
+    };
+    let learned = match plain {
+        Some(learned) => learned,
+        None => learn_page(node, &a.name, &url, &goal).await,
+    };
+    // A walk that failed says what the site said to a plain request for the page, when it refused it.
+    let learned = learned.map_err(|why| match &refusal {
+        Some(said) => format!("{why}; {said}"),
+        None => why,
+    });
     // A read-only goal that could only learn a write (e.g. a background admin POST) is not answered by it: the write
     // is dropped and the page handed to the browser, not reported as a route (#25).
     let learned = match learned {
@@ -773,6 +788,12 @@ fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<String, String> 
 fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
     let has_query_value = url::Url::parse(url).ok().is_some_and(|u| u.query_pairs().any(|(_, v)| !v.is_empty()));
     !has_query_value || !route.inputs.is_empty()
+}
+
+/// What a plain request for `url` says (`learn::learn_plain`): a route when the page answers with data itself.
+async fn learn_plain(who: &str, url: &str, goal: &str) -> learn::Plain {
+    let (who, url, goal) = (who.to_string(), url.to_string(), goal.to_string());
+    tokio::task::spawn_blocking(move || learn::learn_plain(&url, &goal, &who)).await.unwrap_or(learn::Plain::Page(None))
 }
 
 /// Learns the call on `url` that answers `goal`: the node's browser walks the page once, and the call is kept.
@@ -1074,7 +1095,7 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
     }
     node.events.tell("call", &started.end(&r, paid));
     let _ = node.events.emit("activity", ());
-    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry });
+    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated });
     if let Some(f) = &route.fetched {
         out["network"] = json!({
             "entry_id": f.entry_id,

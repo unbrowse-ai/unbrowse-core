@@ -35,6 +35,11 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
    `no_answer`, with the page's `url`; it is not an error and not a hang. Then `["snapshot", "-i"]` works again.
 8. **an unknown goal without a page.** `unbrowse_do` with goal `qa check a goal no route has` and no url: a clear
    error that says what's missing, not a crash or a hang.
+9. **a url that is data is its own route, and a refusal says what the site said.** `unbrowse_do` with goal
+   `read the robots file` and url `https://www.python.org/robots.txt`: `how` is `learned` with no browser opened, and
+   `result.data.text` holds the file's text. Then `unbrowse_do` with goal `qa read a missing data file` and url
+   `https://api.github.com/repos/unbrowse-ai/qa-no-such-repo`: an error that carries the site's status and its own
+   words (`404`, `Not Found`), not `ok: true` and not a bare "mint unresolved".
 
 ## Report
 
