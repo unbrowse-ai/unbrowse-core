@@ -402,7 +402,7 @@ systemctl --user status unbrowse-node
 |---|---|---|---|
 | Deployer (Settlement's `platform`) | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It receives the 5% platform share and has no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
 | Sponsor | `SPONSOR_KEY`, the worker's secret | native USDC and Settlement's USDC (one balance on Arc): at least a day's cap to be safe, 100 USDC by default | delegations, relays, and each signup's credit |
-| Each node's key | the node's root key | nothing at first: the sponsor pays its own writes and its credit pays its first fees. Later, USDC for gas once its budget is spent, and any deposit | its writes, deposits and fees |
+| Each node's key | the node's root key | nothing at first: the sponsor pays its own writes and grants its fee credit (which pays only credit lines, not yet written by the node). Later, USDC for gas once its budget is spent, and any deposit | its writes, deposits and fees |
 | Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
 | Owner wallet | Privy's, the owner's | nothing | it signs the link only |
 | Release key | `UNBROWSE_RELEASE_KEY` | not a wallet | signs the update manifest |
