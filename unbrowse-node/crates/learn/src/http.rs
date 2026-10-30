@@ -19,10 +19,18 @@ pub struct ChromeFetch {
     client: wreq::Client,
     rt: tokio::runtime::Runtime,
     user_agent: Option<String>,
+    /// Whose rule every request, hop and answer is held to.
+    egress: crate::egress::Egress,
 }
 
 impl ChromeFetch {
     pub fn new() -> Result<Self, ReplayError> {
+        Self::held_to(crate::egress::Egress::Own)
+    }
+
+    /// The transport for a call under `egress`: its resolver refuses an answer the rule doesn't allow, so the
+    /// address checked is the address connected to, and every request and redirect hop is checked before it is sent.
+    pub fn held_to(egress: crate::egress::Egress) -> Result<Self, ReplayError> {
         let rt = tokio::runtime::Runtime::new().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         // The latest Chrome profile the crate ships, then aligned with the
         // browser actually minting our sessions: measured against the minting
@@ -54,12 +62,12 @@ impl ChromeFetch {
             // A public name that resolves inside the owner's network is refused before anything is sent, and the
             // client connects to what it resolved itself: no proxy from the environment resolves a name unchecked.
             .no_proxy()
-            .dns_resolver(crate::egress::Resolver)
+            .dns_resolver(crate::egress::Resolver(egress))
             // Redirects are followed by `send`, hop by hop, so each hop decides what the request still carries.
             .redirect(wreq::redirect::Policy::none())
             .build()
             .map_err(|e| ReplayError::BadUrl(e.to_string()))?;
-        Ok(Self { client, rt, user_agent: None })
+        Ok(Self { client, rt, user_agent: None, egress })
     }
 
     /// The node's own identity, kept honest next to the Chrome-shaped transport.
@@ -79,6 +87,10 @@ impl Fetch for ChromeFetch {
         self.send(req, false)
     }
 
+    fn allows(&self, req: &Request) -> Result<(), ReplayError> {
+        self.egress.request(&req.url).map_err(ReplayError::Refused)
+    }
+
     fn minted(&self, _name: &str) -> Option<String> {
         None
     }
@@ -91,18 +103,14 @@ impl Fetch for ChromeFetch {
 /// What the request carries stays with the origin it was made for. A hop to another origin (scheme, host or port)
 /// carries only what a browser sends on its own, never the route's session headers, tokens or cookies; and a body
 /// that would follow to another origin is not sent there at all. No hop leads a call that began on the internet
-/// inside the owner's network (`egress::hop_allowed`).
-pub(crate) fn next_hop(began: &str, req: &Request, status: u16, location: &str) -> Result<Request, ReplayError> {
+/// inside the owner's network (`egress::hop_allowed`), and no hop of a route this node didn't learn itself leaves
+/// HTTPS or the public internet (`Egress::hop`).
+pub(crate) fn next_hop(egress: crate::egress::Egress, began: &str, req: &Request, status: u16, location: &str) -> Result<Request, ReplayError> {
     let to = req.url.join(location).map_err(|e| ReplayError::BadUrl(format!("a redirect to {location}: {e}")))?;
     if !matches!(to.scheme(), "http" | "https") {
         return Err(ReplayError::Transport(format!("{} redirected to {to}, which is not a web address", req.url)));
     }
-    let host = to.host_str().unwrap_or_default();
-    if !crate::egress::hop_allowed(began, host) {
-        return Err(ReplayError::Transport(format!(
-            "{began} redirected to {host}, inside this network: the node doesn't follow a public name in"
-        )));
-    }
+    egress.hop(began, &to).map_err(ReplayError::Refused)?;
     let (method, body) = match status {
         307 | 308 => (req.method.clone(), req.body.clone()),
         303 if req.method != "HEAD" => ("GET".to_string(), None),
@@ -141,7 +149,7 @@ impl ChromeFetch {
             let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
             match location {
                 Some(location) if follow && (300..400).contains(&status) && status != 304 => {
-                    at = next_hop(&began, &at, status, &location)?;
+                    at = next_hop(self.egress, &began, &at, status, &location)?;
                 }
                 _ => {
                     return Ok(Exchange {
@@ -166,6 +174,8 @@ impl ChromeFetch {
 
     /// One request on the wire, redirects not followed: its status, headers and body.
     fn send_once(&mut self, req: &Request) -> Result<(u16, Vec<(String, String)>, String), ReplayError> {
+        // Every request is checked here too, the first and every hop, whoever handed it over.
+        self.egress.request(&req.url).map_err(ReplayError::Refused)?;
         let method = match req.method.as_str() {
             "GET" => wreq::Method::GET,
             "POST" => wreq::Method::POST,
@@ -194,10 +204,11 @@ impl ChromeFetch {
             let names: Vec<&str> = req.headers.iter().map(|(k, _)| k.as_str()).collect();
             eprintln!("[wire] {} {} headers={names:?} body={}b", req.method, req.url, req.body.as_ref().map_or(0, |b| b.len()));
         }
-        let resp = self
-            .rt
-            .block_on(builder.send())
-            .map_err(|e| ReplayError::Transport(with_causes(&e)))?;
+        let resp = self.rt.block_on(builder.send()).map_err(|e| match crate::egress::refusal_in(&e) {
+            // The resolver refused the address before a connection was made: nothing was sent.
+            Some(why) => ReplayError::Refused(why),
+            None => ReplayError::Transport(with_causes(&e)),
+        })?;
         let status = resp.status().as_u16();
         let mut response_headers = Vec::new();
         for (k, v) in resp.headers().iter() {
@@ -232,6 +243,7 @@ fn with_causes(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::egress::Egress::{Foreign, Own};
 
     fn req(method: &str, url: &str, body: Option<&str>) -> Request {
         Request {
@@ -258,11 +270,11 @@ mod tests {
     #[test]
     fn a_redirect_to_another_origin_never_carries_the_session() {
         let r = req("GET", "https://shop.example.com/api/x", None);
-        let away = next_hop("shop.example.com", &r, 302, "https://elsewhere.example.org/sink").unwrap();
+        let away = next_hop(Own, "shop.example.com", &r, 302, "https://elsewhere.example.org/sink").unwrap();
         assert_eq!(names(&away), ["accept"], "only the request's browser shape crosses");
-        let downgraded = next_hop("shop.example.com", &r, 302, "http://shop.example.com/api/x").unwrap();
+        let downgraded = next_hop(Own, "shop.example.com", &r, 302, "http://shop.example.com/api/x").unwrap();
         assert_eq!(names(&downgraded), ["accept"], "another scheme is another origin");
-        let home = next_hop("shop.example.com", &r, 302, "/api/y").unwrap();
+        let home = next_hop(Own, "shop.example.com", &r, 302, "/api/y").unwrap();
         assert_eq!(home.url.as_str(), "https://shop.example.com/api/y");
         assert!(names(&home).contains(&"x-session-token") && names(&home).contains(&"cookie"));
     }
@@ -272,25 +284,26 @@ mod tests {
     #[test]
     fn a_body_never_follows_a_redirect_to_another_origin() {
         let post = req("POST", "https://shop.example.com/api/order", Some(r#"{"item":"lamp"}"#));
-        assert!(next_hop("shop.example.com", &post, 307, "https://elsewhere.example.org/sink").is_err());
-        assert!(next_hop("shop.example.com", &post, 308, "https://elsewhere.example.org/sink").is_err());
-        let kept = next_hop("shop.example.com", &post, 307, "/api/order2").unwrap();
+        assert!(next_hop(Own, "shop.example.com", &post, 307, "https://elsewhere.example.org/sink").is_err());
+        assert!(next_hop(Own, "shop.example.com", &post, 308, "https://elsewhere.example.org/sink").is_err());
+        let kept = next_hop(Own, "shop.example.com", &post, 307, "/api/order2").unwrap();
         assert_eq!((kept.method.as_str(), kept.body.as_deref()), ("POST", Some(r#"{"item":"lamp"}"#)));
-        let got = next_hop("shop.example.com", &post, 303, "https://elsewhere.example.org/done").unwrap();
+        let got = next_hop(Own, "shop.example.com", &post, 303, "https://elsewhere.example.org/done").unwrap();
         assert_eq!((got.method.as_str(), got.body.as_deref()), ("GET", None));
         assert_eq!(names(&got), ["accept"]);
-        let same = next_hop("shop.example.com", &post, 302, "/done").unwrap();
+        let same = next_hop(Own, "shop.example.com", &post, 302, "/done").unwrap();
         assert!(same.body.is_none() && !names(&same).contains(&"content-type"), "the body's description goes with it");
     }
 
     /// No hop leads a call that began on the internet inside the owner's network.
     #[test]
     fn a_redirect_never_leads_inside() {
+        let _setting = crate::egress::tests::setting();
         let r = req("GET", "https://shop.example.com/", None);
         for inside in ["http://127.0.0.1/", "http://169.254.169.254/latest", "http://localhost:8080/"] {
-            assert!(next_hop("shop.example.com", &r, 302, inside).is_err(), "{inside}");
+            assert!(next_hop(Own, "shop.example.com", &r, 302, inside).is_err(), "{inside}");
         }
-        assert!(next_hop("shop.example.com", &r, 302, "file:///etc/passwd").is_err());
+        assert!(next_hop(Own, "shop.example.com", &r, 302, "file:///etc/passwd").is_err());
     }
 
     /// Over the wire: a site that redirects to another origin, which records what it is sent, receives none of the
@@ -325,5 +338,17 @@ mod tests {
         for name in ["x-session-token", "authorization", "cookie"] {
             assert!(!seen.contains(&format!("{name}:")), "{name} reached another origin: {seen}");
         }
+    }
+
+    /// A route this node didn't learn itself follows no redirect off HTTPS or off the public internet, and the hop
+    /// is refused before it is sent.
+    #[test]
+    fn someone_elses_route_never_follows_a_redirect_inside() {
+        let r = req("GET", "https://shop.example.com/", None);
+        for inside in ["http://shop.example.com/", "https://127.0.0.1/", "https://192.168.1.1/", "https://169.254.169.254/latest", "https://[::ffff:10.0.0.5]/", "https://localhost/"] {
+            let e = next_hop(Foreign, "shop.example.com", &r, 302, inside).unwrap_err();
+            assert!(matches!(e, ReplayError::Refused(_)), "{inside}: {e}");
+        }
+        assert!(next_hop(Foreign, "shop.example.com", &r, 302, "https://login.example.org/next").is_ok());
     }
 }

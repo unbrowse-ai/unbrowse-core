@@ -27,6 +27,10 @@ pub struct CallResult {
     /// `never` (the write landed).
     #[serde(default)]
     pub retry: Option<unbrowse_learn::Retry>,
+    /// The rule the call ran under refused one of its requests before it was sent, and why (R2.28): the call was never
+    /// made, so it makes no line. Said to the caller in `error`; this is the node's own mark of it.
+    #[serde(skip)]
+    pub refused: Option<String>,
     /// When the answer was over the reply's size and was cut down: where, how much, and where the whole of it is.
     /// None when `data` is the whole answer.
     #[serde(default)]
@@ -143,6 +147,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
         return Err(format!("{host} is excluded in Settings: the node doesn't call it or walk it"));
     }
+    // Whose rule every request of the call is held to: a route made from another contributor's body is someone else's.
+    let egress = crate::share::egress(&route);
+    if route.socket.is_some() && egress != unbrowse_learn::egress::Egress::Own {
+        return Err("a route this node didn't learn itself never opens a socket: a body carries none".into());
+    }
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(filled.values.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(missing) = route.inputs.iter().find(|i| !values.contains_key(&i.name)) {
@@ -155,6 +164,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     }
     let t0 = Instant::now();
     // A failure comes back twice: as the caller is told it, and whole, for the owner's log.
+    let mut refused = None;
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who);
         let socket_url = route.socket.as_ref().map(|s| s.url.clone()).unwrap_or_default();
@@ -173,7 +183,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
     } else {
         let target = route.graph.steps.last().map(|s| (s.method.clone(), fragment(&s.url))).unwrap_or_default();
-        let client = RouteClient::new(route.graph.clone()).with_chrome_transport();
+        let client = RouteClient::new(route.graph.clone()).with_chrome_transport().with_egress(egress);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let mut client = client
@@ -185,6 +195,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             client = client.with_frames(sink);
         }
         let (answer, ledger) = client.call_with_ledger(&values);
+        if let Err(unbrowse_learn::ReplayError::Refused(why)) = &answer {
+            refused = Some(why.clone());
+        }
         let steps = route.graph.steps.len();
         (answer.map_err(|e| (told(&e, steps), e.to_string())), ledger)
     };
@@ -226,7 +239,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused })
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -282,6 +295,7 @@ fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
         E::NotAnAnswer { why, .. } => why.clone(),
         E::Http(_) | E::Transport(_) => "a request did not complete".into(),
         E::BadUrl(_) => "a request of the route couldn't be made".into(),
+        E::Refused(why) => format!("the call wasn't made: {why}"),
     }
 }
 
@@ -483,7 +497,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
