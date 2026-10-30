@@ -14,6 +14,8 @@ import type {
   NodeInfo,
   OwnerCallResult,
   OwnerEvents,
+  PasskeyArmed,
+  Passkeys,
   Browsers,
   Hands,
   HandsInput,
@@ -25,6 +27,7 @@ import type {
   ShareStatus,
   Site,
   Restored,
+  UpdateStatus,
   VaultImport,
   VaultLogin,
   Wallet,
@@ -260,6 +263,11 @@ export class UnbrowseOwner {
     return this.command("download_browser");
   }
 
+  /** The node's own updates: the version running, the newest out, one waiting to restart into. */
+  updateStatus(): Promise<UpdateStatus> {
+    return this.command("update_status");
+  }
+
   /** What happened on the node, newest first. */
   activity(limit?: number): Promise<Activity[]> {
     return this.command("activity", limit === undefined ? {} : { limit });
@@ -293,6 +301,11 @@ export class UnbrowseOwner {
     return this.command("forget_session", { host });
   }
 
+  /** Take a site's cookies from the browser the node uses into the node's session for it. How many it kept. */
+  importSession(host: string): Promise<{ cookies: number }> {
+    return this.command("import_session", { host });
+  }
+
   // ---- agents ----
 
   agents(): Promise<Agent[]> {
@@ -301,10 +314,19 @@ export class UnbrowseOwner {
 
   /**
    * Make an agent key. `setup` carries its token and is shown once: hand it to the agent, then let it go. What the key
-   * may spend is its cap; what the node pays for one fetch is the owner's maximum (`setMaxFetch`).
+   * may spend an epoch is its cap, in USDC; what the node pays for one fetch is the owner's maximum (`setMaxFetch`).
    */
-  createAgent(key: { name: string; capUnb: number; days: number; /** @deprecated Ignored and not sent: no call waits for the owner. */ approvalUsd?: number }): Promise<NewAgent> {
-    return this.command("agent_create", { name: key.name, cap_unb: key.capUnb, days: key.days });
+  createAgent(key: {
+    name: string;
+    /** The most the key spends an epoch, in USDC. */
+    capUsdc?: number;
+    /** @deprecated The same cap, named before fees were USDC: use `capUsdc`. */
+    capUnb?: number;
+    days: number;
+    /** @deprecated Ignored and not sent: no call waits for the owner. */ approvalUsd?: number;
+  }): Promise<NewAgent> {
+    // The node's own name for the cap is `cap_unb`; the amount is USDC.
+    return this.command("agent_create", { name: key.name, cap_unb: key.capUsdc ?? key.capUnb, days: key.days });
   }
 
   revokeAgent(index: number): Promise<Agent> {
@@ -378,33 +400,47 @@ export class UnbrowseOwner {
     return this.command("wallet");
   }
 
-  /** Devnet only: mint UNB to the owner. Returns the transaction. */
+  /**
+   * Mint test tokens to the owner: `amount` of test USDC and of test UNB on the devnet; on a live network only the
+   * tokens this node's owner deployed. Returns the transaction.
+   */
   faucet(amount: number): Promise<string> {
     return this.command("faucet", { amount });
   }
 
+  /** Move `amount` USDC from the wallet into the agents' deposit in Settlement. Returns the transaction. */
   deposit(amount: number): Promise<string> {
     return this.command("deposit", { amount });
   }
 
+  /** Ask to take `amount` USDC out of the deposit: `withdraw()` completes it two epochs later. */
   requestWithdraw(amount: number): Promise<string> {
     return this.command("request_withdraw", { amount });
   }
 
+  /** Complete a withdrawal whose two epochs have passed. */
   withdraw(): Promise<string> {
     return this.command("withdraw");
   }
 
-  pledge(amount: number): Promise<string> {
-    return this.command("pledge", { amount });
+  /** Withdraw every vested earning to the wallet, in USDC. The transaction, or `""` when nothing had vested. */
+  withdrawVested(): Promise<string> {
+    return this.command("withdraw_vested");
   }
 
-  requestUnpledge(amount: number): Promise<string> {
-    return this.command("request_unpledge", { amount });
+  /** Post `amount` UNB from the wallet to the wallet's one entry bond. Optional: claims fill it by themselves. */
+  postBond(amount: number): Promise<string> {
+    return this.command("post_bond", { amount });
   }
 
-  unpledge(): Promise<string> {
-    return this.command("unpledge");
+  /** Ask to take `amount` UNB of bond above its target out: `unbond()` completes it after the unbonding period. */
+  requestUnbond(amount: number): Promise<string> {
+    return this.command("request_unbond", { amount });
+  }
+
+  /** Complete an unbonding whose period has passed: the UNB comes back to the wallet. */
+  unbond(): Promise<string> {
+    return this.command("unbond");
   }
 
   /** Devnet only: move the chain's clock one epoch forward. */
@@ -445,7 +481,7 @@ export class UnbrowseOwner {
     return this.command("hold_route", { id, on });
   }
 
-  /** The node's one fee for all its routes, and whether demand may move it between `floor` and `ceiling`. */
+  /** The node's one fee for all its routes, in USDC, and whether demand may move it between `floor` and `ceiling`. */
   setPricing(pricing: { fee: number; auto: boolean; floor: number; ceiling: number }): Promise<Pricing> {
     return this.command("set_pricing", pricing);
   }
@@ -461,6 +497,37 @@ export class UnbrowseOwner {
 
   board(): Promise<BoardRow[]> {
     return this.command("board");
+  }
+
+  // ---- passkeys ----
+
+  /** The passkeys the node keeps, whether it makes them, and the sites it never does. */
+  passkeys(): Promise<Passkeys> {
+    return this.command("passkeys");
+  }
+
+  /** Keep passkeys off one site (`never`, the default), or allow them there again. The site, as the node keeps it. */
+  passkeyNever(site: string, never = true): Promise<string> {
+    return this.command("passkey_never", { site, never });
+  }
+
+  /** Delete a kept passkey by its `id`. */
+  passkeyRemove(id: string): Promise<string> {
+    return this.command("passkey_remove", { id });
+  }
+
+  /**
+   * Keep the next passkey `site` makes, for `minutes`: in the node's own browser for the site, or in another one the
+   * node reaches over DevTools at `cdp`. The browser must be signed in to the site; its own "add a passkey" flow does
+   * the rest.
+   */
+  passkeyEnrol(site: string, opts: { cdp?: string; minutes?: number } = {}): Promise<PasskeyArmed> {
+    return this.command("passkey_enrol", { site, cdp: opts.cdp ?? null, minutes: opts.minutes ?? null });
+  }
+
+  /** Hold the site's passkeys in a browser the node doesn't run, at DevTools address `cdp`. How many it holds. */
+  passkeyUse(site: string, cdp: string): Promise<{ held: number }> {
+    return this.command("passkey_use", { site, cdp });
   }
 
   // ---- the owner's hands on a site's browser ----
