@@ -1,5 +1,11 @@
 # Economy migration to §41 + §47 (USDC rail, per-wallet bond, holder serving)
 
+> A record of how the lean contracts reached today's economics, kept as written at each step. All three increments
+> are done. What the contracts do now is in [README.md](README.md); where the money goes is in
+> [docs/MONEY.md](../docs/MONEY.md). Since this was written: the per-route pledges below are gone (increment 2), the
+> buy-and-burn swap runs inside `LeanSettlement` through the pool, the devnet's test USDC counts in 18 decimals (6 on
+> Arc and with `UNBROWSE_DEVNET_USDC_DECIMALS=6`), and a fee credit and the `UnbrowseAccount` delegate were added.
+
 Target: `unbrowse-papers` **staging**, authoritative where it and prose differ being `formal/UnbEconomy.lean` (machine-checked). Built as separate, forge-tested, node-wired increments — not one commit. Bounties (§42) are out of scope by the owner's instruction.
 
 ## The authority, and one resolved conflict
@@ -8,7 +14,7 @@ Target: `unbrowse-papers` **staging**, authoritative where it and prose differ b
 - **Currency (§41.1):** prices in dollars, **paid in USDC**; deposits, agent caps, vouchers, receipt lines and claims in USDC; the Settlement holds USDC. **UNB is only** the entry bond, forfeits (burned), the buy-and-burn, and ownership. Holding UNB pays nothing; `payout_ignores_stake`.
 - **Bond (§33.2, §38.3, proofs §4):** one per wallet (one ERC-8004 identity), in UNB, network-priced by `bondNext`; capacity `k0 + clean·γ`, stake-independent; vesting 14 epochs; unbonding 30 epochs; forfeit = bond + unvested, burned; **zero-stake start** — while under price, half of each claim is withheld into the bond.
 
-## Increment 1 — the USDC rail (§41.1)  ← in progress
+## Increment 1 — the USDC rail (§41.1) ← done
 
 The split stays 55/30/5/5/5; only the **currency** of the fee side moves to USDC. The bond side stays UNB.
 
@@ -60,4 +66,4 @@ by position (a node near a site's key serving it) is a follow-up (§26, §53). B
 not a true `storage_gb` count (§7 leaves the accounting to the owner, R7.3).
 
 ## Out of scope
-Bounties (§42). Buy-and-burn swap mechanics (treasury, above the contract). The §41.4 open items (D-fee3, D-own, bond re-pricing after a crash).
+Bounties (§42). The §41.4 open items (D-fee3, D-own, bond re-pricing after a crash).
