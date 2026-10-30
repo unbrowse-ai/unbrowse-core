@@ -55,7 +55,7 @@ The repo has no Antithesis SDK, so every assertion named here is missing (see `e
 | `passed-lines-are-claimed-within-their-window` | Liveness | `Always` at window close: covered lines spent | P1 | **S**: no RPC timeouts; own-route lines filed under epoch 0 (`api.rs:839`) |
 | `receipt-ledger-never-shrinks` | Safety | `Always` file length ≥ high-water mark; dense indexes | P1 | **C**: an unreadable file reads as empty and is overwritten from index 0, past the cap (`store.rs:60-62`) |
 | `body-voucher-releases-one-body` | Safety | `Always` a replayed voucher is refused | P2 | **R**: `SPENT` lives only in memory and names no server (low value) |
-| `the-per-fetch-maximum-bounds-the-same-currency-the-fee-is-in` | Safety | `Always` committed USDC ≤ `max_fetch_usdc` | P0 (live) | **S**: the fee is labelled UNB and compared raw to a USDC maximum; a fixed 12-decimal shift is wrong for 6-decimal USDC |
+| `the-per-fetch-maximum-bounds-the-same-currency-the-fee-is-in` | Safety | `Always` committed USDC ≤ `max_fetch_usdc` | P1 (live) | **S**, narrowed: the owner confirmed the fee is USDC, so the comparison's unit is right. What remains: a fixed 18-decimal scale that is wrong against Arc's 6-decimal USDC, plus places that still call the fee UNB (`chain.rs:946`, `Verified.fee`, the listing's `Price`, `paid_unb`) |
 | `a-server-never-releases-a-body-for-less-than-its-current-fee` | Safety | `Always` voucher ≥ the fee read in the same serve | P2 | **H/S**: a reprice can race the read and the pay |
 | `auto-pricing-moves-the-fee-once-per-epoch` | Safety | `Always` ≤1 `FeeSet` per contributor per epoch | P2 | **R**: the epoch is saved only after `setFee`; a landed-but-errored write compounds the move (`main.rs:604-610`) |
 
@@ -104,11 +104,11 @@ The repo has no Antithesis SDK, so every assertion named here is missing (see `e
 
 These are short versions; full context is in each evidence file.
 
-1. **Booking withheld USDC as UNB at par:** is it a devnet stand-in? `chain deploy` puts the same bytecode on live networks. What pool or actor swaps withheld USDC (economy.md:89, R6.8)?
+1. **Booking withheld USDC as UNB at par.** *Answered by the owner on 2026-10-30:* route fees are dynamically priced in USDC, and the bond is UNB. So crediting withheld USDC to a UNB bond 1:1 is a defect wherever this bytecode runs, arc-testnet included, not a devnet simplification. Still open: no pool exists in the repo (the contract's comment at `LeanSettlement.sol:676-677` puts the swap "above this contract"). Which pool should the withheld USDC swap through (R6.8, economy.md:31)?
 2. **Serving share:** is a hold record required to earn the 5%, or does R7.3 hold ("a seeder needs no record to serve")? If the hold check is dropped, the payer picks who is paid.
 3. **The reads-only 409 after a fetch:** should it bill the use or drop the body?
 4. **Delisting:** should it reach bodies other nodes have cached, at least write routes?
-5. **Fee unit:** is `feeOf` USDC or UNB? On live Arc, how should a 6-decimal USDC be scaled?
+5. ~~Fee unit~~ **Answered:** the fee is USDC and is priced dynamically. Still open: how the 18-decimal node scales against a 6-decimal USDC on Arc.
 6. **Opted-out nodes:** should a node with `peer_network` off still claim its own-entry lines?
 7. **Registry cost:** what does an ERC-8004 identity cost, and is `checked` meant to carry weight on a devnet with no registry?
 8. **Superseded listing versions:** are they equal choices (R2.6), or does the newest win (R2.18)?
