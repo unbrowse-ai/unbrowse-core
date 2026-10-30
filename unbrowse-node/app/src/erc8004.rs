@@ -28,6 +28,7 @@ sol! {
         function setMetadata(uint256 agentId, string metadataKey, bytes metadataValue) external;
         function getMetadata(uint256 agentId, string metadataKey) external view returns (bytes);
         function tokenURI(uint256 tokenId) external view returns (string);
+        function ownerOf(uint256 tokenId) external view returns (address);
         event Registered(uint256 indexed agentId, string agentURI, address indexed owner);
         event MetadataSet(uint256 indexed agentId, string indexed indexedMetadataKey, string metadataKey, bytes metadataValue);
     }
@@ -158,6 +159,14 @@ pub async fn publish(keys: &(dyn KeyStore + Sync), r: &Registration, name: &str,
         tx.send().await.map_err(|e| e.to_string())?.get_receipt().await.map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// The wallet that holds an identity now: the registry is an ERC-721, so an identity's owner is its token's. A listing
+/// is signed by this wallet's key (R2.15).
+pub async fn owner_of(registry: Address, agent_id: &str) -> Result<Address, String> {
+    let id: U256 = agent_id.parse().map_err(|_| format!("{agent_id} isn't an agentId"))?;
+    let p = provider();
+    IdentityRegistry::new(registry, &p).ownerOf(id).call().await.map_err(|e| format!("reading who holds identity {agent_id}: {e}"))
 }
 
 /// The registry as the peer network reads it: an identity is its ERC-8004 metadata, and its anchor the hash of the

@@ -1,15 +1,15 @@
-//! Network route discovery and remote calls (Phase 3).
+//! Network route discovery, paying for a route's body, and receipts.
 //!
 //! Alongside its own routes, a search asks the peer network for the site the agent named (`peers`),
 //! and otherwise queries the chain for entries other nodes listed, ranked by how well they match
 //! the agent's words and by price, cheapest first: the role an index node plays.
-//! A call to a network route goes through the holder node's HTTP API, paid by a signed voucher the
-//! serving node verifies before running the route.
+//! A network route runs on the caller's own node: it fetches the route's body from a node that holds it, paying with a
+//! body voucher the serving node checks against the chain before it releases the body (`share`), and the use's receipt
+//! line goes to the contributor.
 //!
 //! Node ads live in a shared folder on devnet, standing in for each identity's ERC-8004 metadata
 //! (`unbrowse.peerId`, `unbrowse.addrs`); on Arc they move on chain (`setMetadata`).
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -168,49 +168,62 @@ pub async fn search_network(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     Ok(rank::ranked(query, routes, doc_of))
 }
 
-// ---- voucher signing and verification ----
+// ---- paying for a body ----
 
 alloy::sol! {
-    /// One remote call an agent pays for, as EIP-712 typed data under Settlement's domain (`chain::domain`). It is
-    /// its own type, so its signature can never be redeemed as a running voucher, nor a running voucher's passed off
-    /// as one of these.
-    struct RemoteCall {
+    /// One body fetch an agent pays for, as EIP-712 typed data under Settlement's domain (`chain::domain`). It names
+    /// the entry and the content identifier of the body it buys, so one payment releases that body of that entry and
+    /// no other. It is its own type, so its signature can never be redeemed as a running voucher, nor pass for a
+    /// listing's.
+    struct BodyFetch {
         address payer;
         address agent;
         bytes32 entryId;
+        string contentId;
         uint256 amount;
         uint64 epoch;
         bytes32 nonce;
     }
 }
 
-/// A signed authorization for one remote call: the calling node's agent proves it authorized the
-/// payment for one entry at one fee.  The serving node verifies the signature and the agent's
-/// authorization on chain before running the route.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Voucher {
+/// What a caller presents to a body's server (R3.10, R7.5): its agent's signed word that it pays the entry's detail
+/// fee for one body. The fee itself moves later, as the receipt line of the use (`chain::add_network_receipt`); this
+/// is what the server checks against the chain before it releases the body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BodyVoucher {
     pub payer: Address,
     pub agent: Address,
     pub entry_id: FixedBytes<32>,
+    pub content_id: String,
     /// UNB in its smallest unit, as the contract counts it.
     pub amount: U256,
     pub epoch: u64,
-    /// Unique per voucher, so the serving node can refuse one it has already run a call for.
+    /// Unique per voucher, so a server refuses one it has already released a body for.
     pub nonce: FixedBytes<32>,
     pub signature: String,
 }
 
-impl Voucher {
+impl BodyVoucher {
     fn signing_hash(&self, domain: &Eip712Domain) -> FixedBytes<32> {
-        RemoteCall {
+        BodyFetch {
             payer: self.payer,
             agent: self.agent,
             entryId: self.entry_id,
+            contentId: self.content_id.clone(),
             amount: self.amount,
             epoch: self.epoch,
             nonce: self.nonce,
         }
         .eip712_signing_hash(domain)
+    }
+
+    /// The bytes it travels as, in a body ask's payment.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<BodyVoucher, String> {
+        serde_json::from_slice(bytes).map_err(|_| "the payment isn't a body voucher".to_string())
     }
 }
 
@@ -223,21 +236,24 @@ fn fresh_nonce() -> FixedBytes<32> {
     keccak256([&nanos.to_be_bytes()[..], &std::process::id().to_be_bytes(), &n.to_be_bytes()].concat())
 }
 
-/// Signs a voucher for a remote call using the agent's key, under `domain`.
-pub fn sign_voucher(
+/// Signs, with the agent's key and under `domain`, a voucher paying `amount` for the body `content_id` of `entry_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_body_voucher(
     keys: &(dyn KeyStore + Sync),
     agent_index: u32,
     domain: &Eip712Domain,
     payer: Address,
     entry_id: FixedBytes<32>,
+    content_id: &str,
     amount: U256,
     epoch: u64,
-) -> Result<Voucher, String> {
+) -> Result<BodyVoucher, String> {
     let agent_key = chain::agent_signer(keys, agent_index)?;
-    let mut v = Voucher {
+    let mut v = BodyVoucher {
         payer,
         agent: agent_key.address(),
         entry_id,
+        content_id: content_id.to_string(),
         amount,
         epoch,
         nonce: fresh_nonce(),
@@ -260,73 +276,75 @@ fn recover_signer(hash: &FixedBytes<32>, sig_hex: &str) -> Result<Address, Strin
     sig.recover_address_from_prehash(hash).map_err(|e| format!("signature recovery: {e}"))
 }
 
-/// Verifies a voucher's signature under `domain` and returns the recovered agent address. A voucher signed for
-/// another chain or another Settlement deployment recovers a different key, so it is refused.
-pub fn verify_voucher(v: &Voucher, domain: &Eip712Domain) -> Result<Address, String> {
-    let recovered = recover_signer(&v.signing_hash(domain), &v.signature)?;
-    if recovered != v.agent {
-        return Err("voucher signature doesn't match the claimed agent".into());
+/// What a body voucher says, checked without the chain: its agent signed it under `domain` (so not for another chain
+/// or deployment), and it pays at least `fee` for `content_id` of `entry_id`. Anything else is a payment for something
+/// other than the body asked for, and buys nothing.
+pub fn check_body_voucher(v: &BodyVoucher, domain: &Eip712Domain, entry_id: FixedBytes<32>, content_id: &str, fee: f64) -> Result<Address, String> {
+    if recover_signer(&v.signing_hash(domain), &v.signature)? != v.agent {
+        return Err("the voucher isn't signed by the agent it names".into());
     }
-    Ok(recovered)
-}
-
-/// The vouchers this node has run a call for, by agent and nonce, with the epoch each was for. Kept while the epoch
-/// is still accepted, so a voucher pays for one call, not for every call it is resent with.
-static SPENT: Mutex<Vec<(Address, FixedBytes<32>, u64)>> = Mutex::new(Vec::new());
-
-/// Marks a voucher spent, unless it already was. Entries for epochs no longer accepted are dropped.
-fn spend(v: &Voucher, epoch: u64) -> Result<(), String> {
-    let mut spent = SPENT.lock().unwrap();
-    spent.retain(|(_, _, e)| e + 1 >= epoch);
-    if spent.iter().any(|(a, n, _)| *a == v.agent && *n == v.nonce) {
-        return Err("this voucher has already paid for a call".into());
-    }
-    spent.push((v.agent, v.nonce, v.epoch));
-    Ok(())
-}
-
-/// Verifies the voucher's signature, that it pays for `entry_id` at its fee, the agent's authorization on chain and
-/// that the payer's deposit covers the fee, then marks it spent.
-pub async fn verify_voucher_on_chain(chain: &chain::Chain, v: &Voucher, entry_id: FixedBytes<32>, entry_fee: f64) -> Result<(), String> {
-    let d = chain.deployed()?;
-    verify_voucher(v, &chain::domain(&d))?;
-
     if v.entry_id != entry_id {
         return Err("the voucher pays for another entry".into());
     }
-    if v.amount < chain::unb(entry_fee) {
-        return Err(format!("voucher amount {} doesn't cover the fee {}", chain::to_f(v.amount), entry_fee));
+    if v.content_id != content_id {
+        return Err("the voucher pays for another body".into());
     }
+    if v.amount < chain::unb(fee) {
+        return Err(format!("the voucher pays {} UNB, under the fee of {fee}", chain::to_f(v.amount)));
+    }
+    Ok(v.agent)
+}
 
+/// The vouchers this process has released a body for, by agent and nonce, with the epoch each was for. Kept while the
+/// epoch is still accepted, so a voucher pays for one body, not for every ask it is resent with.
+static SPENT: Mutex<Vec<(Address, FixedBytes<32>, u64)>> = Mutex::new(Vec::new());
+
+/// Marks a voucher spent, unless it already was. Entries for epochs no longer accepted are dropped.
+fn spend(agent: Address, nonce: FixedBytes<32>, voucher_epoch: u64, epoch: u64) -> Result<(), String> {
+    let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    spent.retain(|(_, _, e)| e + 1 >= epoch);
+    if spent.iter().any(|(a, n, _)| *a == agent && *n == nonce) {
+        return Err("this voucher has already paid for a body".into());
+    }
+    spent.push((agent, nonce, voucher_epoch));
+    Ok(())
+}
+
+/// Checks a body voucher as a server must before it releases the body (R3.11, R7.5): what it says (`check_body_voucher`),
+/// that the payer authorised the agent and the key is neither revoked nor expired, that the payer's deposit, less any
+/// withdrawal it asked for, covers the fee, that its epoch is this one or the last, and that it hasn't paid for a body
+/// already. Then it is spent.
+pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: f64) -> Result<(), String> {
+    let d = chain.deployed()?;
+    check_body_voucher(v, &chain::domain(&d), entry_id, content_id, fee)?;
     chain::check_agent(chain, v.payer, v.agent).await?;
     if chain::spendable(chain, v.payer).await? < v.amount {
         return Err("the payer's deposit doesn't cover the fee".into());
     }
-
-    let epoch = chain::current_epoch(chain).await.unwrap_or(0);
+    let epoch = chain::current_epoch(chain).await?;
     if !claimable(v.epoch, epoch) {
-        return Err("voucher epoch is too old".into());
+        return Err("the voucher's epoch is over".into());
     }
-
-    spend(v, epoch)
+    spend(v.agent, v.nonce, v.epoch, epoch)
 }
 
-/// The calls this node ran for a payer's agent and that passed, by entry, with the epoch each voucher was for. A
-/// line the agent sends is kept only against one of these, so the lines a node keeps to claim never outnumber the
-/// calls it served, and each comes from a voucher already checked against the payer's deposit.
-static SERVED: Mutex<Vec<(Address, Address, FixedBytes<32>, u64)>> = Mutex::new(Vec::new());
+/// The bodies this process released and that a line may yet pay for, by the serving node, the payer, its agent and
+/// the entry, with the epoch each voucher was for. A line a payer's agent sends is kept only against one of these, so
+/// the lines a node keeps to claim never outnumber the bodies it served, and each comes from a voucher already
+/// checked against the payer's deposit.
+static SERVED: Mutex<Vec<(Address, Address, Address, FixedBytes<32>, u64)>> = Mutex::new(Vec::new());
 
-/// Notes a passed call this node served under `v`. Notes for epochs no longer claimable are dropped.
-pub fn served(v: &Voucher, epoch: u64) {
+/// Notes that `server` released a body under `v`. Notes for epochs no longer claimable are dropped.
+pub fn served(server: Address, v: &BodyVoucher, epoch: u64) {
     let mut all = SERVED.lock().unwrap_or_else(|e| e.into_inner());
-    all.retain(|(_, _, _, e)| e + 1 >= epoch);
-    all.push((v.payer, v.agent, v.entry_id, v.epoch));
+    all.retain(|(_, _, _, _, e)| e + 1 >= epoch);
+    all.push((server, v.payer, v.agent, v.entry_id, v.epoch));
 }
 
-/// Takes one served call's note for a line paying `entry` from `payer`'s `agent`, if one is waiting.
-fn take_served(payer: Address, agent: Address, entry: FixedBytes<32>) -> bool {
+/// Takes one of `server`'s served notes for a line paying `entry` from `payer`'s `agent`, if one is waiting.
+fn take_served(server: Address, payer: Address, agent: Address, entry: FixedBytes<32>) -> bool {
     let mut all = SERVED.lock().unwrap_or_else(|e| e.into_inner());
-    match all.iter().position(|(p, a, e, _)| *p == payer && *a == agent && *e == entry) {
+    match all.iter().position(|(s, p, a, e, _)| *s == server && *p == payer && *a == agent && *e == entry) {
         Some(i) => {
             all.remove(i);
             true
@@ -340,7 +358,7 @@ fn take_served(payer: Address, agent: Address, entry: FixedBytes<32>) -> bool {
 /// Checks a line a payer's agent sent for a call this node served, and keeps it to claim: the running voucher's
 /// signature under Settlement's domain, that its epoch can still be claimed, the agent's authorization, the line's
 /// proof, that it passed, that the voucher's total covers it, that it pays one of this node's live entries and at
-/// least that entry's fee, and that it pays for a call this node served and has no line for yet.
+/// least that entry's fee, and that it pays for a body this node served and has no line for yet.
 pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), paid: &chain::PaidLine) -> Result<(), String> {
     let d = chain.deployed()?;
     let (v, l) = (paid.voucher(), paid.line());
@@ -371,7 +389,7 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
         }
         _ => return Err("the line pays no live entry of this node".into()),
     }
-    chain::owe(paid.clone(), || take_served(v.payer, v.agent, l.entryId))
+    chain::owe(paid.clone(), || take_served(me, v.payer, v.agent, l.entryId))
 }
 
 /// Whether a voucher for epoch `voucher` can be claimed in epoch `now`: in its own epoch or the one after.
@@ -379,10 +397,11 @@ fn claimable(voucher: u64, now: u64) -> bool {
     voucher == now || voucher.checked_add(1) == Some(now)
 }
 
-/// Sends the node that served a call the line paying for it, under the agent's latest running voucher.
-pub async fn send_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), agent_index: u32, epoch: u64, line: u64, server: &str) -> Result<(), String> {
-    let endpoint = find_endpoint(server).ok_or_else(|| format!("can't reach the node at {server}"))?;
-    proven(&endpoint, server.parse().map_err(|_| format!("bad address {server}"))?).await?;
+/// Sends the contributor of a used entry the line paying for the use, under the agent's latest running voucher, so it
+/// can claim it (the agent's own claims carry it too).
+pub async fn send_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), agent_index: u32, epoch: u64, line: u64, contributor: &str) -> Result<(), String> {
+    let endpoint = find_endpoint(contributor).ok_or_else(|| format!("can't reach the node at {contributor}"))?;
+    proven(&endpoint, contributor.parse().map_err(|_| format!("bad address {contributor}"))?).await?;
     let run = chain::running_voucher(chain, keys, agent_index, epoch).await?.ok_or("no receipt lines to send")?;
     let paid = chain::PaidLine::of(&run, line as usize).ok_or("no such receipt line")?;
     let client = reqwest::Client::new();
@@ -394,80 +413,9 @@ pub async fn send_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), ag
         .await
         .map_err(|e| format!("sending the receipt: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("the serving node refused the receipt: {}", resp.text().await.unwrap_or_default()));
+        return Err(format!("the contributor's node refused the receipt: {}", resp.text().await.unwrap_or_default()));
     }
     Ok(())
-}
-
-// ---- remote call (calling side) ----
-
-/// Why a remote call has no answer.
-#[derive(Debug)]
-pub enum RemoteFailure {
-    /// Nothing ran: the serving node couldn't be reached or proven, or it refused the call before running it.
-    Refused(String),
-    /// The call went to the serving node and no answer came back from it (it timed out, failed on its side, or
-    /// answered with something that isn't an answer): the route may have run, and a write it sent may have landed.
-    Unknown(String),
-}
-
-/// What a reply that isn't a success says about the call: the serving node refuses a call it won't run with a
-/// status under 500, or 503 while its owner has paused it; anything else may have come after the route ran.
-fn failed_reply(status: u16, msg: String) -> RemoteFailure {
-    if status < 500 || status == 503 {
-        RemoteFailure::Refused(msg)
-    } else {
-        RemoteFailure::Unknown(msg)
-    }
-}
-
-/// Calls a route on a remote node, paid by the agent's voucher.
-pub async fn call_remote(
-    chain: &chain::Chain,
-    keys: &(dyn KeyStore + Sync),
-    agent_index: u32,
-    entry_id_hex: &str,
-    contributor: &str,
-    inputs: HashMap<String, String>,
-) -> Result<serde_json::Value, RemoteFailure> {
-    use RemoteFailure::*;
-    let endpoint = find_endpoint(contributor).ok_or_else(|| Refused(format!("can't reach the node at {contributor}")))?;
-    let owner: Address = contributor.parse().map_err(|_| Refused(format!("bad address {contributor}")))?;
-    // The inputs and a voucher go only to the contributor's own node.
-    proven(&endpoint, owner).await.map_err(Refused)?;
-
-    let epoch = chain::current_epoch(chain).await.unwrap_or(0);
-    let me = chain::owner_address(keys).map_err(Refused)?;
-
-    let entry_id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| Refused(format!("bad entry id: {e}")))?;
-    let (_, ev) = chain::entry_by_hash(chain, entry_id).await.map_err(Refused)?.ok_or(Refused("the entry isn't on the chain".into()))?;
-
-    let domain = chain::domain(&chain.deployed().map_err(Refused)?);
-    let voucher = sign_voucher(keys, agent_index, &domain, me, entry_id, chain::unb(ev.fee), epoch).map_err(Refused)?;
-
-    let body = serde_json::json!({ "inputs": inputs, "voucher": voucher });
-
-    let client = unbrowse_learn::tls::client().build().map_err(|e| Refused(e.to_string()))?;
-    let resp = client
-        .post(format!("{endpoint}/v1/remote/call/{entry_id_hex}"))
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        // A request that never connected sent nothing; any other failure may have come after the call arrived.
-        .map_err(|e| if e.is_connect() { Refused(format!("remote call: {e}")) } else { Unknown(format!("remote call: {e}")) })?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        let msg = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-            .unwrap_or(text);
-        return Err(failed_reply(status.as_u16(), msg));
-    }
-
-    resp.json().await.map_err(|e| Unknown(format!("bad response from remote node: {e}")))
 }
 
 #[cfg(test)]
@@ -478,62 +426,92 @@ mod tests {
         chain::domain(&chain::Deployment { settlement, chain_id, ..Default::default() })
     }
 
-    fn signed(d: &Eip712Domain) -> Voucher {
+    const BODY: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn signed(d: &Eip712Domain) -> BodyVoucher {
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
         let payer = chain::owner_address(&keys).unwrap();
-        sign_voucher(&keys, 0, d, payer, FixedBytes::repeat_byte(7), chain::unb(0.5), 3).unwrap()
+        sign_body_voucher(&keys, 0, d, payer, FixedBytes::repeat_byte(7), BODY, chain::unb(0.5), 3).unwrap()
     }
 
     #[test]
-    fn a_voucher_verifies_under_the_domain_it_was_signed_for() {
+    fn a_body_voucher_pays_for_the_body_and_entry_it_names() {
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
-        assert_eq!(verify_voucher(&v, &d).unwrap(), v.agent);
+        assert_eq!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, 0.5).unwrap(), v.agent);
+        assert_eq!(BodyVoucher::from_bytes(&v.to_bytes()).unwrap(), v, "it travels as its bytes");
+    }
+
+    /// One payment can't fetch another body: a voucher shown for another entry, or for another body of the same
+    /// entry, is refused, whatever it pays.
+    #[test]
+    fn a_body_voucher_never_pays_for_another_entry_or_body() {
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(8), BODY, 0.5).unwrap_err().contains("another entry"));
+        let other = format!("sha256:{}", "22".repeat(32));
+        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), &other, 0.5).unwrap_err().contains("another body"));
     }
 
     #[test]
-    fn a_voucher_signed_for_another_chain_is_refused() {
+    fn a_body_voucher_under_the_fee_is_refused() {
+        let d = domain(5042, Address::repeat_byte(1));
+        let v = signed(&d);
+        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, 0.6).unwrap_err().contains("under the fee"));
+        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, 0.4).is_ok(), "more than the fee pays it");
+    }
+
+    /// Changing what a voucher says after it was signed (to point it at another body, or raise or lower it) breaks
+    /// its signature, so it can't be made to pay for something else either.
+    #[test]
+    fn a_body_voucher_whose_terms_were_changed_is_refused() {
+        let d = domain(5042, Address::repeat_byte(1));
+        let changes: Vec<Box<dyn Fn(&mut BodyVoucher)>> = vec![
+            Box::new(|v| v.entry_id = FixedBytes::repeat_byte(8)),
+            Box::new(|v| v.content_id = format!("sha256:{}", "22".repeat(32))),
+            Box::new(|v| v.amount = chain::unb(5.0)),
+            Box::new(|v| v.epoch = 4),
+            Box::new(|v| v.payer = Address::repeat_byte(9)),
+        ];
+        for change in changes {
+            let mut v = signed(&d);
+            change(&mut v);
+            let (entry, body, fee) = (v.entry_id, v.content_id.clone(), 0.1);
+            assert!(check_body_voucher(&v, &d, entry, &body, fee).unwrap_err().contains("isn't signed"));
+        }
+    }
+
+    #[test]
+    fn a_body_voucher_signed_for_another_chain_or_settlement_is_refused() {
         let v = signed(&domain(5042002, Address::repeat_byte(1)));
-        assert!(verify_voucher(&v, &domain(5042, Address::repeat_byte(1))).is_err());
-    }
-
-    #[test]
-    fn a_voucher_signed_for_another_settlement_is_refused() {
+        assert!(check_body_voucher(&v, &domain(5042, Address::repeat_byte(1)), v.entry_id, BODY, 0.5).is_err(), "another chain");
         let v = signed(&domain(5042, Address::repeat_byte(1)));
-        assert!(verify_voucher(&v, &domain(5042, Address::repeat_byte(2))).is_err());
+        assert!(check_body_voucher(&v, &domain(5042, Address::repeat_byte(2)), v.entry_id, BODY, 0.5).is_err(), "another deployment");
     }
 
     #[test]
-    fn a_voucher_whose_terms_were_changed_is_refused() {
-        let d = domain(5042, Address::repeat_byte(1));
-        let mut v = signed(&d);
-        v.amount = chain::unb(5.0);
-        assert!(verify_voucher(&v, &d).is_err(), "a raised amount");
-        let mut v = signed(&d);
-        v.entry_id = FixedBytes::repeat_byte(8);
-        assert!(verify_voucher(&v, &d).is_err(), "another entry");
-    }
-
-    #[test]
-    fn a_voucher_pays_for_one_call() {
+    fn a_body_voucher_pays_for_one_body() {
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
-        spend(&v, 3).unwrap();
-        assert!(spend(&v, 3).is_err(), "resent");
-        assert!(spend(&signed(&d), 3).is_ok(), "a fresh voucher from the same agent");
+        spend(v.agent, v.nonce, v.epoch, 3).unwrap();
+        assert!(spend(v.agent, v.nonce, v.epoch, 3).unwrap_err().contains("already paid"), "replayed");
+        let fresh = signed(&d);
+        assert!(spend(fresh.agent, fresh.nonce, fresh.epoch, 3).is_ok(), "a fresh voucher from the same agent");
     }
 
     #[test]
-    fn a_line_is_kept_only_for_a_call_this_node_served() {
+    fn a_line_is_kept_only_for_a_body_this_node_served() {
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
-        assert!(!take_served(v.payer, v.agent, v.entry_id), "nothing served yet");
-        served(&v, 3);
-        assert!(!take_served(v.payer, v.agent, FixedBytes::repeat_byte(9)), "another entry");
-        assert!(!take_served(Address::repeat_byte(5), v.agent, v.entry_id), "another payer");
-        assert!(take_served(v.payer, v.agent, v.entry_id));
-        assert!(!take_served(v.payer, v.agent, v.entry_id), "one line per served call");
+        let (me, other) = (Address::repeat_byte(0x0a), Address::repeat_byte(0x0b));
+        assert!(!take_served(me, v.payer, v.agent, v.entry_id), "nothing served yet");
+        served(me, &v, 3);
+        assert!(!take_served(me, v.payer, v.agent, FixedBytes::repeat_byte(9)), "another entry");
+        assert!(!take_served(me, Address::repeat_byte(5), v.agent, v.entry_id), "another payer");
+        assert!(!take_served(other, v.payer, v.agent, v.entry_id), "another node served it");
+        assert!(take_served(me, v.payer, v.agent, v.entry_id));
+        assert!(!take_served(me, v.payer, v.agent, v.entry_id), "one line per served body");
     }
 
     #[test]
@@ -542,15 +520,6 @@ mod tests {
         assert!(!claimable(5, 7), "too old");
         assert!(!claimable(9, 5), "not yet");
         assert!(!claimable(u64::MAX, 5));
-    }
-
-    #[test]
-    fn a_remote_call_that_may_have_run_is_never_reported_as_refused() {
-        assert!(matches!(failed_reply(402, "voucher".into()), RemoteFailure::Refused(_)));
-        assert!(matches!(failed_reply(404, "no entry".into()), RemoteFailure::Refused(_)));
-        assert!(matches!(failed_reply(503, "paused".into()), RemoteFailure::Refused(_)));
-        assert!(matches!(failed_reply(500, "panicked".into()), RemoteFailure::Unknown(_)));
-        assert!(matches!(failed_reply(502, "gateway".into()), RemoteFailure::Unknown(_)));
     }
 
     #[test]

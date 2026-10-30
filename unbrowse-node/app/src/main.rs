@@ -9,11 +9,14 @@ mod frames;
 mod hands;
 mod import;
 mod learn;
+mod listing;
 mod network;
 mod passkey;
 mod peers;
 mod rank;
+mod recipe;
 mod run;
+mod share;
 mod socket;
 mod store;
 mod telemetry;
@@ -64,6 +67,8 @@ pub struct Node {
     events: api::Events,
     /// The peer network, once the node has joined it.
     net: std::sync::OnceLock<unbrowse_net::Net>,
+    /// Other nodes' bodies: which providers and entries this node sets aside, and the listings it checked.
+    share: share::Share,
 }
 
 type St<'a> = &'a Arc<Node>;
@@ -514,15 +519,33 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     if route.yours {
         return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
     }
-    if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
-        let why = "the suggested starting fee; it moves with demand and the market".to_string();
-        chain::set_fee(&node.chain, node.key()?, STARTING_FEE, Some(why)).await?;
+    if route.fetched.is_some() {
+        return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
     }
-    let tx = chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?;
+    // The body others will fetch, with nothing of the owner's in it; a route that can't be shared is refused here,
+    // before anything is written to the chain.
+    let body = recipe::of_route(&route)?;
+    let me = chain::owner_address(node.key()?)?;
+    let entry = chain::entry_by_hash(&node.chain, chain::entry_id(&id)).await?;
+    // A route listed and still live is listed again only as a new version of its body (R2.6): the entry stands.
+    let tx = match entry {
+        Some((by, e)) if e.live && by == me => route.listing.as_ref().map(|l| l.tx.clone()).unwrap_or_default(),
+        _ => {
+            if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
+                let why = "the suggested starting fee; it moves with demand and the market".to_string();
+                chain::set_fee(&node.chain, node.key()?, STARTING_FEE, Some(why)).await?;
+            }
+            chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?
+        }
+    };
+    // Signed, and under a posted root, before the network hears of it (R2.19).
+    let listed = listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body).await?;
     // Set on the record as it is now: a call that ran meanwhile keeps its stats.
     let listing = store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true };
     let route = store::update_route(&id, |r| r.listing = Some(listing))?.ok_or("the route was deleted while it was listed; delist the entry")?;
     peers::provide(node, &route.site).await;
+    // Its body is served from here: callers fetch it, pay for it and run it themselves (R7.1).
+    share::provide(node, &listed.listing.content_id, true).await;
     let _ = node.events.emit("activity", ());
     Ok(route)
 }
@@ -758,26 +781,48 @@ fn terms_cli(args: &[String]) -> i32 {
     }
 }
 
-/// `unbrowse-node network [on|off]`: whether the node joins the peer network, or turning that on or off. Turning it
-/// off takes effect when the node next starts; turning it on, as soon as the running node sees it.
+/// `unbrowse-node network [on|off|light|full]`: whether the node joins the peer network, or turning that on or off, or
+/// light mode on (`light`) or off (`full`). Turning it off, and either mode, take effect when the node next starts;
+/// turning it on, as soon as the running node sees it.
 fn network_cli(args: &[String]) -> i32 {
-    let set = match args.first().map(String::as_str) {
+    let mut s = store::load_settings();
+    let said = match args.first().map(String::as_str) {
         None => {
-            println!("{}", if network_on() { "on: the node joins the peer network" } else { "off: the node stays off the peer network" });
+            let how = if !network_on() {
+                "off: the node stays off the peer network"
+            } else if s.light {
+                "on, light: the node asks the peer network, answers no lookups and seeds no body it fetched"
+            } else {
+                "on: the node joins the peer network and seeds the route bodies it fetched"
+            };
+            println!("{how}");
             return 0;
         }
-        Some("on") => true,
-        Some("off") => false,
+        Some("on") => {
+            s.peer_network = true;
+            "on: the node joins the peer network"
+        }
+        Some("off") => {
+            s.peer_network = false;
+            "off: the node stays off the peer network from its next start (`unbrowse restart` now)"
+        }
+        // Light mode: the node still finds and fetches other nodes' routes, and serves its own listed routes' bodies.
+        Some("light") => {
+            s.light = true;
+            "light: from its next start the node only asks the peer network and seeds no body it fetched (`unbrowse restart` now)"
+        }
+        Some("full") => {
+            s.light = false;
+            "full: from its next start the node answers lookups and seeds the route bodies it fetched (`unbrowse restart` now)"
+        }
         _ => {
-            eprintln!("usage: unbrowse-node network [on|off]");
+            eprintln!("usage: unbrowse-node network [on|off|light|full]");
             return 2;
         }
     };
-    let mut s = store::load_settings();
-    s.peer_network = set;
     match store::save_settings(&s) {
         Ok(()) => {
-            println!("{}", if set { "on: the node joins the peer network" } else { "off: the node stays off the peer network from its next start (`unbrowse restart` now)" });
+            println!("{said}");
             0
         }
         Err(e) => {
@@ -1329,6 +1374,7 @@ fn main() {
             chain_error: std::sync::Mutex::new(None),
             events: api::Events::default(),
             net: std::sync::OnceLock::new(),
+            share: share::Share::default(),
         });
         // The browser walks and browsing launch: the one found, or Chrome for Testing downloaded when there's none.
         browsers::apply();
