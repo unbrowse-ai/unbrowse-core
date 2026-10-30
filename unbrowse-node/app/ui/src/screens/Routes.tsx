@@ -181,7 +181,7 @@ function shareWords(r: ShareRoute): ["ok" | "idle" | "warn" | "running" | "waiti
     case "cap_reached":
       return ["waiting", "Waiting", `Today's ${r.per_day} listings are made; it goes tomorrow`];
     case "blocked":
-      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Your node needs gas to list: get the funds to start on Welcome" : r.reason.kind === "network_off" ? "The node is off the peer network" : r.reason.kind === "locked" ? "The node's key isn't unlocked yet" : "Settlement isn't usable on this chain yet"];
+      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Your node needs gas to list: sign up for sponsored actions on Welcome" : r.reason.kind === "network_off" ? "The node is off the peer network" : r.reason.kind === "locked" ? "The node's key isn't unlocked yet" : "Settlement isn't usable on this chain yet"];
     case "failed":
       return ["warn", "Waiting", `The last try failed, tried again later: ${r.error}`];
     case "off":

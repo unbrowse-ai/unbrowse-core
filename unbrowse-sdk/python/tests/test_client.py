@@ -79,7 +79,8 @@ def answer(method, path, query, headers, body):
     if route == "POST /v1/routes/paused/call":
         return 503, {"error": "the node is paused by its owner"}
     if route == "GET /v1/logins":
-        return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}]}
+        card = {f: f"vault:card:visa:{f}" for f in ("number", "expiry", "month", "year", "yy", "cvv", "name")}
+        return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242")]}
     if route == "POST /v1/browse":
         verb, *rest = body["do"]
         site = urlparse(rest[0]).hostname if verb == "open" else (body["site"] or "last.example")
@@ -316,6 +317,39 @@ class ClientTest(unittest.TestCase):
     def test_logins_are_references_only(self):
         [login] = self.node().logins()
         self.assertEqual((login.ref, login.site), ("vault:example.com:me", "example.com"))
+
+    def test_cards_come_from_the_vault_as_references_never_numbers(self):
+        [card] = self.node().cards()
+        self.assertEqual(last()["url"], "/v1/logins")
+        self.assertEqual((card.label, card.last4, card.number, card.cvv), ("visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"))
+
+    def test_every_primitive_the_node_has_is_reachable_from_the_sdk(self):
+        """The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and
+        reach its route: a primitive added to the node fails this until the SDK has it, and says how to call it here."""
+        manifest = json.loads((Path(__file__).resolve().parents[3] / "unbrowse-node" / "agent-api.json").read_text())
+        node = self.node()
+        calls = {
+            "search": lambda: node.search("x"),
+            "do": lambda: node.do("search HN stories", url="https://hn.algolia.com/?q=x"),
+            "browse": lambda: node.browse(["snapshot"]),
+            "browser": lambda: node.browser().snapshot(),
+            "logins": node.logins,
+            "cards": node.cards,
+            "call": lambda: node.call("hn-search", {"q": "x"}),
+            "whoami": node.whoami,
+        }
+        for p in manifest["primitives"]:
+            for m in p["sdk"]:
+                self.assertTrue(callable(getattr(node, m, None)), f"the SDK has no {m}() for {p['tool']}")
+                self.assertIn(m, calls, f"add how to call {m}() to this test ({p['tool']})")
+                before = len(SEEN)
+                try:
+                    calls[m]()
+                except Exception:
+                    pass
+                want = p["path"].replace("{id}", "hn-search")
+                reached = [(r["method"], urlparse(r["url"]).path) for r in SEEN[before:]]
+                self.assertIn((p["method"], want), reached, f"{m}() reaches {p['method']} {want}")
 
     def test_a_browser_keeps_to_its_site_and_goal_and_gathers_what_it_learned(self):
         b = self.node().browser(goal="send a message")

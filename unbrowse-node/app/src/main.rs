@@ -24,6 +24,7 @@ mod rpc;
 mod run;
 mod share;
 mod socket;
+mod sponsor;
 mod store;
 mod telemetry;
 #[cfg(test)]
@@ -423,12 +424,27 @@ fn log_key_event(what: &str) {
     });
 }
 
-/// `unbrowse-node wallet restore`: the root key from its 24 words, read from stdin, for a machine where no one opens
-/// the window. Run it with the node stopped: a running node keeps the key it started with until it restarts.
+const WALLET_USAGE: &str = "usage: unbrowse-node wallet [--copy]           this node's address, its owner, network and gas
+       unbrowse-node wallet address [--copy]   the address alone, to pipe
+       unbrowse-node wallet restore            the 24 words on stdin (the recovery phrase is shown in the window, never here)";
+
+/// `unbrowse-node wallet`: this node's own address, the key that signs its writes and pays their gas, read from the
+/// root key store with no node running, and never anything secret. `wallet address` prints the address alone, so it
+/// pipes; plain `wallet` adds the linked owner wallet, the network and the gas the address holds there (read with a
+/// short bound, best effort), and where to get gas when it's short. `--copy` puts the address on the clipboard.
+/// `wallet restore`: the root key from its 24 words, read from stdin, for a machine where no one opens the window.
+/// Run it with the node stopped: a running node keeps the key it started with until it restarts.
 fn wallet_cli(args: &[String]) -> i32 {
-    if args != ["restore"] {
-        eprintln!("usage: unbrowse-node wallet restore    (the 24 words on stdin; the recovery phrase is shown in the window, never here)");
-        return 2;
+    let (copy, rest): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--copy");
+    let copy = !copy.is_empty();
+    match rest.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
+        [] => return wallet_show(false, copy),
+        ["address"] => return wallet_show(true, copy),
+        ["restore"] if !copy => {}
+        _ => {
+            eprintln!("{WALLET_USAGE}");
+            return 2;
+        }
     }
     let mut words = zeroize::Zeroizing::new(String::new());
     if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut words) {
@@ -449,6 +465,122 @@ fn wallet_cli(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// The address of the root key in `keys`, if it has one: read, never made, so a look at the address never creates a
+/// key. Nothing of the key leaves this function but its address.
+fn root_address(keys: &dyn KeyStore) -> Result<Option<String>, String> {
+    if keys.get().map_err(|e| e.to_string())?.is_none() {
+        return Ok(None);
+    }
+    let id = load_or_create(keys).map_err(|e| e.to_string())?;
+    Ok(Some(id.address.to_checksum()))
+}
+
+/// `wallet` and `wallet address` (`wallet_cli`).
+fn wallet_show(bare: bool, copy: bool) -> i32 {
+    let me = match root_store().and_then(|k| root_address(k.as_ref())) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            eprintln!("this node has no key yet: start it once (`unbrowse-node` or the app) and it makes one");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("couldn't read this node's key: {e}");
+            return 1;
+        }
+    };
+    if bare {
+        println!("{me}");
+    } else {
+        for line in wallet_lines(&me) {
+            println!("{line}");
+        }
+    }
+    if copy {
+        match copy_to_clipboard(&me) {
+            Ok(tool) => eprintln!("copied {me} to the clipboard ({tool})"),
+            Err(why) => eprintln!("{why}; copy the address above by hand"),
+        }
+    }
+    0
+}
+
+/// What plain `wallet` says, after the address: the linked owner, the network, and the address's gas there.
+fn wallet_lines(me: &str) -> Vec<String> {
+    let mut out = vec![format!("this node's address: {me}"), "  it signs the node's writes and pays their gas: send gas here".into()];
+    out.push(match link::load(me) {
+        Some(l) => format!("owner wallet (linked): {}", l.owner),
+        None => "owner wallet: not linked (`unbrowse-node start-funds`, or Sign in with Privy in the window)".into(),
+    });
+    let mode = match chain::chosen() {
+        Ok(m) => m,
+        Err(e) => {
+            out.push(format!("network: {e}"));
+            return out;
+        }
+    };
+    let (name, rpc) = match &mode {
+        chain::Mode::Devnet => ("devnet".to_string(), chain::url()),
+        chain::Mode::Live(l) => (l.net.name.to_string(), l.rpc.clone()),
+    };
+    out.push(format!("network: {name}"));
+    let who: alloy::primitives::Address = match me.parse() {
+        Ok(a) => a,
+        Err(_) => return out,
+    };
+    let read = async {
+        use alloy::providers::Provider;
+        let p = rpc::ProviderBuilder::new().connect_http(rpc.clone());
+        let have = p.get_balance(who).await.map_err(|e| e.to_string())?;
+        let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+        Ok::<_, String>((have, price))
+    };
+    let got = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+        .and_then(|rt| rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), read).await.map_err(|_| "no answer in 5 seconds".to_string()).and_then(|r| r) }));
+    match (got, &mode) {
+        (Ok((have, price)), mode) => {
+            out.push(format!("gas: {} USDC", chain::gas_f(have)));
+            let need = alloy::primitives::U256::from(price) * alloy::primitives::U256::from(chain::WRITE_GAS) * alloy::primitives::U256::from(2u64);
+            match mode {
+                chain::Mode::Live(l) if have < need => out.push(format!("  short of gas: {}; or `unbrowse-node start-funds` for sponsored actions", chain::needs_gas(l.net, who, have, need))),
+                chain::Mode::Devnet => out.push("  the devnet tops up its own gas".into()),
+                _ => {}
+            }
+        }
+        (Err(e), _) => out.push(format!("gas: couldn't read it from {rpc} ({e})")),
+    }
+    out
+}
+
+/// Puts `text` on the clipboard with the system's own tool: pbcopy on macOS, wl-copy or xclip on Linux, clip on
+/// Windows. Which tool did it, or why none could.
+fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    let tools: &[(&'static str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(windows) {
+        &[("clip", &[])]
+    } else {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
+    };
+    copy_with(tools, text)
+}
+
+fn copy_with(tools: &[(&'static str, &[&str])], text: &str) -> Result<&'static str, String> {
+    use std::io::Write;
+    for (tool, args) in tools {
+        let Ok(mut child) = std::process::Command::new(tool).args(*args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else {
+            continue;
+        };
+        let wrote = child.stdin.take().map(|mut i| i.write_all(text.as_bytes()));
+        if matches!(wrote, Some(Ok(()))) && child.wait().is_ok_and(|s| s.success()) {
+            return Ok(tool);
+        }
+    }
+    Err(format!("no clipboard tool found (tried {})", tools.iter().map(|(t, _)| *t).collect::<Vec<_>>().join(", ")))
 }
 
 // ---- the chain ----
@@ -1013,9 +1145,10 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `unbrowse-node start-funds`: on a live chain where the node's key can't pay its gas, the sign-in that brings the
-/// funds to start. It prints the page to open (and opens it), waits for the owner to sign in and link this node, then
-/// for the gas the site's faucet sends; the node carries on by itself once it arrives.
+/// `unbrowse-node start-funds`: on a live chain where the node's key can't pay its gas, the sign-in that starts its
+/// sponsored actions. It says where the node stands (its fee credit, the sponsor's gas budget left, whether its key is
+/// set up), and when it isn't set up yet, prints the page to open (and opens it), waits for the owner to sign in and
+/// link this node, then for its key to be set up for sponsored writes; the node carries on by itself from there.
 fn start_funds_cli(args: &[String]) -> i32 {
     if !args.is_empty() {
         eprintln!("usage: unbrowse-node start-funds");
@@ -1024,16 +1157,31 @@ fn start_funds_cli(args: &[String]) -> i32 {
     let done = (|| -> Result<(), String> {
         let f = owner_call("funding", serde_json::json!({}))?;
         let Some(net) = f["live"].as_str() else {
-            println!("the node runs on its devnet, which pays its own gas: there are no funds to start with to get");
+            println!("the node runs on its devnet, which pays its own gas: there's no sponsor to sign up with");
             return Ok(());
         };
+        let s = &f["sponsor"];
+        let usdc = |v: &serde_json::Value| v.as_f64().map(|x| format!("{x} USDC")).unwrap_or_else(|| "unknown".into());
+        if s["delegated"] == true {
+            println!(
+                "sponsored actions are on for this node on {net}: fee credit {}, gas budget left {} of {}",
+                usdc(&s["credit_usdc"]),
+                usdc(&s["budget_left_usdc"]),
+                usdc(&s["budget_usdc"])
+            );
+            println!("the sponsor pays the gas of the node's own Unbrowse actions; anything else needs the node's own gas");
+            return Ok(());
+        }
         if f["short"].is_null() {
             println!("this node's key can already pay its gas on {net}: nothing to get");
             return Ok(());
         }
         println!("{}", f["short"]["why"].as_str().unwrap_or_default());
+        if let Some(e) = s["error"].as_str() {
+            println!("the sponsor: {e}");
+        }
         let started = owner_call("link_start", serde_json::json!({}))?;
-        println!("sign up to receive the funds to start: open {}", started["url"].as_str().unwrap_or_default());
+        println!("sign up to start sponsored actions (the network pays the gas of your node's own actions, and a fee credit its first route fees): open {}", started["url"].as_str().unwrap_or_default());
         if started["opened"] == true {
             println!("(opened in your browser)");
         }
@@ -1046,19 +1194,19 @@ fn start_funds_cli(args: &[String]) -> i32 {
                 return Err(e.to_string());
             }
             if !said_linked && st["owner"].is_string() && st["funds"].is_string() {
-                println!("linked to {}; waiting for the funds…", st["owner"].as_str().unwrap_or_default());
+                println!("linked to {}; setting the node up for sponsored writes…", st["owner"].as_str().unwrap_or_default());
                 said_linked = true;
             }
             match st["funds"].as_str() {
                 Some("arrived") => {
-                    println!("the funds arrived: the node registers its identity, joins the network and lists its routes by itself now");
+                    println!("sponsored actions are on: the node registers its identity, joins the network and lists its routes by itself now");
                     return Ok(());
                 }
-                Some("timed_out") => return Err("the funds didn't arrive in 10 minutes: the sign-in page said why (each owner and node is granted once)".into()),
+                Some("timed_out") => return Err("the node wasn't set up for sponsored writes in 10 minutes: the sign-in page said why (each owner and node signs up once)".into()),
                 _ => {}
             }
             if st["waiting"] == false && st["funds"].is_null() {
-                return Err("the sign-in ended without asking for the funds; run `unbrowse-node start-funds` again".into());
+                return Err("the sign-in ended without signing up with the sponsor; run `unbrowse-node start-funds` again".into());
             }
         }
         Err("nothing happened in 30 minutes; run `unbrowse-node start-funds` again".into())
@@ -1745,8 +1893,8 @@ async fn claim_loop(n: &Arc<Node>) {
     }
 }
 
-/// Moves Settlement's USDC the wallet holds into the deposit, up to the owner's floor, at most once a pass: how the
-/// start grant becomes what agents pay with. Whether it deposited.
+/// Moves Settlement's USDC the wallet holds into the deposit while the fee credit and the deposit together are below
+/// the owner's floor, at most once a pass, for an owner who holds USDC of their own. Whether it deposited.
 pub async fn top_up(n: &Node) -> bool {
     let Ok(keys) = n.key() else { return false };
     let s = store::load_settings();

@@ -34,34 +34,9 @@ fn main() -> ExitCode {
     };
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
-    let req = match args.first().map(String::as_str) {
-        Some("whoami") => Req::Get("/v1/whoami".into(), None),
-        Some("logins") => Req::Get("/v1/logins".into(), None),
-        Some("browse") if args.len() >= 2 => {
-            let (mut steps, mut site, mut goal) = (Vec::new(), String::new(), String::new());
-            let mut rest = args[1..].iter();
-            while let Some(a) = rest.next() {
-                match a.as_str() {
-                    "--site" => site = rest.next().cloned().unwrap_or_default(),
-                    "--goal" => goal = rest.next().cloned().unwrap_or_default(),
-                    _ => steps.push(a.clone()),
-                }
-            }
-            Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal }))
-        }
-        Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
-        Some("do") if args.len() >= 2 => {
-            let (goal, url, inputs) = parts(&args[1..]);
-            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs }))
-        }
-        Some("call") if args.len() >= 2 => {
-            let (_, _, inputs) = parts(&args[2..]);
-            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs }))
-        }
-        _ => {
-            eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami");
-            return ExitCode::from(2);
-        }
+    let Some(req) = request(&args) else {
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami");
+        return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
     if let Err(e) = proven(&http, &base, &token) {
@@ -89,6 +64,37 @@ fn main() -> ExitCode {
 enum Req {
     Get(String, Option<String>),
     Post(String, Value),
+}
+
+/// The request a command makes, or none for a command unb doesn't know. Each of the node's primitives
+/// (`agent-api.json`) has its command here: `every_primitive_has_its_command`.
+fn request(args: &[String]) -> Option<Req> {
+    Some(match args.first().map(String::as_str) {
+        Some("whoami") => Req::Get("/v1/whoami".into(), None),
+        Some("logins") => Req::Get("/v1/logins".into(), None),
+        Some("browse") if args.len() >= 2 => {
+            let (mut steps, mut site, mut goal) = (Vec::new(), String::new(), String::new());
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--site" => site = rest.next().cloned().unwrap_or_default(),
+                    "--goal" => goal = rest.next().cloned().unwrap_or_default(),
+                    _ => steps.push(a.clone()),
+                }
+            }
+            Req::Post("/v1/browse".into(), json!({ "do": steps, "site": site, "goal": goal }))
+        }
+        Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
+        Some("do") if args.len() >= 2 => {
+            let (goal, url, inputs) = parts(&args[1..]);
+            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs }))
+        }
+        Some("call") if args.len() >= 2 => {
+            let (_, _, inputs) = parts(&args[2..]);
+            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs }))
+        }
+        _ => return None,
+    })
 }
 
 /// Asks what listens at `base` to answer a fresh challenge with `token` (`unbrowse_core::node_proof`) before the token
@@ -190,5 +196,33 @@ fn connect(base: &str, index: u32) -> ExitCode {
             eprintln!("couldn't run claude: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every primitive the node has (`agent-api.json`, written from its PRIMITIVES) has a command here that sends the
+    /// primitive's method to its route: a primitive added to the node fails this until unb has it.
+    #[test]
+    fn every_primitive_has_its_command() {
+        let manifest: Value = serde_json::from_str(include_str!("../../../agent-api.json")).unwrap();
+        for p in manifest["primitives"].as_array().unwrap() {
+            let (cli, method, path) = (p["cli"].as_str().unwrap(), p["method"].as_str().unwrap(), p["path"].as_str().unwrap());
+            let args: Vec<String> = [cli, "x", "y=1"].iter().map(|s| s.to_string()).collect();
+            let want = path.replace("{id}", "x");
+            match request(&args) {
+                Some(Req::Get(got, _)) => assert_eq!(("GET", got.as_str()), (method, want.as_str()), "unb {cli}"),
+                Some(Req::Post(got, _)) => assert_eq!(("POST", got.as_str()), (method, want.as_str()), "unb {cli}"),
+                None => panic!("unb has no command {cli} for {}", p["tool"]),
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_unb_doesnt_know_makes_no_request() {
+        assert!(request(&["fetch".to_string()]).is_none());
+        assert!(request(&[]).is_none());
     }
 }
