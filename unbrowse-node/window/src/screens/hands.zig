@@ -25,6 +25,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     pick(a, browsers);
     const site = a.hands_site.get();
     for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) askCard(a, c, k);
+    if (a.pageless(site)) return;
     if (a.hands_offer.len > 0) offer(a, c);
     if (browsers.len > 1) tabs(a, c, browsers);
     const b: ?types.HandsBrowser = for (browsers) |b| {
@@ -58,12 +59,32 @@ fn askCard(a: *App, c: *ui.Context, k: types.HandsAsk) void {
     c.frameIn(1);
     const card = ui.div(c).column().wFull().p(16).gap(10).rounded(12).bg(x.run.alpha(0.08)).border(x.run.alpha(0.35));
     defer card.end();
+    if (k.pay) |p| return payCard(a, c, k, p, left);
     ui.text(c, c.print("{s} asks you to {s}", .{ k.agent, k.why }), .{ .size = 14, .weight = .semibold, .wrap = true });
     look.small(c, c.print("Do it on the page below, then give it back. The agent waits {d}:{d:0>2} more; what you type stays on this machine and is never shown to it.", .{ @as(u64, @intFromFloat(@divFloor(left, 60))), @as(u64, @intFromFloat(@mod(left, 60))) }));
     const r = ui.div(c).row().gap(8);
     defer r.end();
     if (look.primary(c, "Done, give it back", .{ .size = .md })) a.giveBack(k.site, true);
     if (look.secondary(c, "Can't do it", .{ .size = .md })) a.giveBack(k.site, false);
+}
+
+/// A payment with a card from the vault, waiting on the owner. The node can't read what a checkout costs, so the
+/// card says where to read it: on the page below, or, for a route call, in the values the call sends.
+fn payCard(a: *App, c: *ui.Context, k: types.HandsAsk, p: types.HandsPay, left: f64) void {
+    const m: u64 = @intFromFloat(@divFloor(left, 60));
+    const s: u64 = @intFromFloat(@mod(left, 60));
+    ui.text(c, c.print("{s} wants to pay with {s} on {s}", .{ k.agent, p.card, p.merchant }), .{ .size = 14, .weight = .semibold, .wrap = true });
+    if (p.route) |r| {
+        look.small(c, c.print("The call: {s}", .{r}));
+        for (p.inputs) |i| look.small(c, i);
+        look.small(c, c.print("The node can't read what this call costs: approve only if these values are what you mean to buy. This approval is for this one call. The agent waits {d}:{d:0>2} more and never sees the card.", .{ m, s }));
+    } else {
+        look.small(c, c.print("Check the amount on the page below before you approve. Approving lets the node fill this card on {s} for the next 10 minutes. The agent waits {d}:{d:0>2} more and never sees the card.", .{ p.merchant, m, s }));
+    }
+    const r = ui.div(c).row().gap(8);
+    defer r.end();
+    if (look.primary(c, "Approve payment", .{ .size = .md })) a.giveBack(k.site, true);
+    if (look.secondary(c, "Decline", .{ .size = .md })) a.giveBack(k.site, false);
 }
 
 fn offer(a: *App, c: *ui.Context) void {
