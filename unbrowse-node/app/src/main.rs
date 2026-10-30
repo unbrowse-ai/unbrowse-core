@@ -1911,7 +1911,7 @@ fn main() {
             chain_error: std::sync::Mutex::new(None),
             events: api::Events::default(),
             net: std::sync::OnceLock::new(),
-            share: share::Share::default(),
+            share: share::Share::kept(&store::home()),
         });
         // The browser walks and browsing launch: the one found, or Chrome for Testing downloaded when there's none.
         browsers::apply();
@@ -1948,11 +1948,53 @@ fn main() {
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
         telemetry::start(&node.info.version, DEV);
-        if let Err(e) = api::serve(node, port, owner_token).await {
-            eprintln!("agent API: {e}");
-            std::process::exit(1);
+        // A stop the owner or the system asks for (SIGTERM from a service stop or a logout, SIGINT from the terminal,
+        // SIGHUP when it closes) is a clean one: the node tells its peers it is leaving before it goes, so it drops
+        // out of every lookup at once rather than when its records lapse. A crash says nothing; the records' short
+        // life covers it.
+        tokio::select! {
+            served = api::serve(node.clone(), port, owner_token) => {
+                if let Err(e) = served {
+                    eprintln!("agent API: {e}");
+                    peers::leave(&node).await;
+                    std::process::exit(1);
+                }
+            }
+            why = stop_asked() => {
+                eprintln!("unbrowse-node: {why}: leaving the peer network and stopping");
+                peers::leave(&node).await;
+                std::process::exit(0);
+            }
         }
     });
+}
+
+/// Resolves when the owner or the system asks the node to stop, naming how.
+async fn stop_asked() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = term.recv() => "asked to stop (SIGTERM)",
+            _ = int.recv() => "interrupted (SIGINT)",
+            _ = hup.recv() => "its terminal closed (SIGHUP)",
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let (Ok(mut c), Ok(mut close), Ok(mut shutdown)) = (windows::ctrl_c(), windows::ctrl_close(), windows::ctrl_shutdown()) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = c.recv() => "interrupted (Ctrl-C)",
+            _ = close.recv() => "its console closed",
+            _ = shutdown.recv() => "the system is shutting down",
+        }
+    }
 }
 
 #[cfg(test)]

@@ -10,14 +10,16 @@ finds the rest through a Kademlia table keyed by site, and each route's body by 
 | `position` | Where a node sits in the table. A node's position must start with bits drawn from its identity and the hash of the block that registered it, so it can't grind keys to sit next to one site's key |
 | `admission` | Which peers count: the registry lists the peer ID under the identity it names, and the peer sits where that identity's node must |
 | `body` | Route bodies as opaque bytes: the key a body's providers are recorded under, `/unbrowse/body/<content id>`, and `/unbrowse/body/1`, where a caller asks a provider for one and pays for it |
-| `providers` | Which of a body's providers a caller still tries: one that failed is set aside for that body on the doubling schedule, `min(2^(k-1), 32)` epochs on its `k`-th failure |
+| `providers` | Which of a body's providers a caller still tries: one that failed is set aside for that body on the doubling schedule, `min(2^(k-1), 32)` epochs on its `k`-th failure; kept on disk across restarts (`Providers::open`, `load_kept`, `save_kept`) |
 | `tower` | `/unbrowse/tower/1`: a node hands a peer one stream's signed running voucher and lines, as opaque bytes, for the peer to claim if the node doesn't; the peer's node keeps them through the `Towers` trait (`Net::start_with`) or says why not (`HandError::Refused`). 256 KiB a hand-over, 8 checked at once, each peer a burst of 16 then one every 5 s |
-| `node` | The running swarm, and the handle the node uses: `provide` a site, `find` a site's listings; `provide_body`, `find_body_providers`, `fetch_body`; `hand_over` |
+| `node` | The running swarm, and the handle the node uses: `provide` a site, `find` a site's listings; `provide_body`, `find_body_providers`, `fetch_body`; `hand_over`; `stop`, a clean goodbye; the table's own liveness check |
 
 ## How a lookup runs
 
 1. The seeker hashes the site's name and asks the table for the site's providers (`GET_PROVIDERS`).
-2. It keeps the providers that count, at most one per identity: several nodes of one owner are one source.
+2. It keeps the providers that count, at most one per identity: several nodes of one owner are one source. It meets
+   those connected now first, then those seen within a record's life, then the rest, and counts one not connected
+   only if it is reached within `connect_timeout`, so a provider that has gone never holds a lookup up long.
 3. It asks each for the site's listings over `/unbrowse/listings/1` and drops any listing for another site.
 4. `Found::checked` says whether `listing_sources` distinct identities answered, enough to catch one leaving listings out.
 
@@ -30,7 +32,9 @@ checks what it is served against the content id in the signed listing, so a prov
 change it (R7.19).
 
 1. A node that holds a body announces it (`provide_body`): a provider record under the body's key, refreshed every
-   epoch and valid for two, the same as a site's. `stop_providing_body` stops the refresh; records on other peers lapse.
+   20 minutes and valid for an hour, the same as a site's. `stop_providing_body` stops the refresh; records on other
+   peers lapse within the hour. A node that stops cleanly (`Net::stop`) withdraws them all at once with a signed
+   leaving notice to its peers.
 2. A caller looks up the body's providers (`find_body_providers`): those that count, at most 20, each identity's first
    node before any identity's second, so one owner running many nodes can't fill the list.
 3. It asks one over `/unbrowse/body/1` with its payment (`fetch_body`). The provider's node answers through the

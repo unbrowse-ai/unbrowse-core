@@ -2880,6 +2880,119 @@ async fn e2e_commands_naming_their_tab_each_act_on_their_own_page() {
     assert_success(&resp);
 }
 
+/// Unbrowse fork: closing one session's tab never clears the refs another session's tab numbered,
+/// and once the active tab closes, the tab that takes its place gets back the refs its session parked.
+#[tokio::test]
+#[ignore]
+async fn e2e_closing_a_tab_keeps_the_other_sessions_refs() {
+    let mut state = DaemonState::new();
+    let page = |title: &str| {
+        format!("data:text/html,<title>{title}</title><button onclick=\"document.title='{title} clicked'\">{title}</button>")
+    };
+    let title = |r: &Value| get_data(r)["title"].as_str().unwrap_or_default().to_string();
+    for (id, tab, t) in [("1", "ua", "A"), ("2", "ub", "B"), ("3", "uc", "C")] {
+        let resp = execute_command(&json!({ "id": id, "action": "navigate", "url": page(t), "tab": tab }), &mut state).await;
+        assert_success(&resp);
+    }
+    for (id, tab) in [("4", "ua"), ("5", "uc"), ("6", "ub")] {
+        let resp = execute_command(&json!({ "id": id, "action": "snapshot", "interactive": true, "tab": tab }), &mut state).await;
+        assert_success(&resp);
+    }
+    // ub is active; another session closes its own tab, uc.
+    let resp = execute_command(&json!({ "id": "7", "action": "tab_close", "tabId": "uc" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "8", "action": "click", "selector": "@e1", "tab": "ub" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "9", "action": "title", "tab": "ub" }), &mut state).await;
+    assert_eq!(title(&resp), "B clicked", "ub's @e1 survived uc's close");
+
+    // The active tab, ub, closes: ua comes to the front with the refs it numbered.
+    let resp = execute_command(&json!({ "id": "10", "action": "tab_close", "tabId": "ub" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "11", "action": "click", "selector": "@e1", "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "12", "action": "title", "tab": "ua" }), &mut state).await;
+    assert_eq!(title(&resp), "A clicked", "ua's @e1 came back with it");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// Unbrowse fork: a page a session's tab opens (a popup, a `target=_blank` page, a 3-D Secure window)
+/// is that session's: its next command acts there, another session's commands stay on their own page,
+/// and once the popup closes the session is back on its tab.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_popup_belongs_to_the_session_whose_tab_opened_it() {
+    let mut state = DaemonState::new();
+    let opener = "data:text/html,<title>A</title><button onclick=\"var w=window.open('about:blank');w.document.title='Popup'\">Pay</button>";
+    let title = |r: &Value| get_data(r)["title"].as_str().unwrap_or_default().to_string();
+    let resp = execute_command(&json!({ "id": "1", "action": "navigate", "url": opener, "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "2", "action": "navigate", "url": "data:text/html,<title>B</title>", "tab": "ub" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "3", "action": "snapshot", "interactive": true, "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "4", "action": "click", "selector": "@e1", "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+
+    // The popup's own events arrive shortly after the click.
+    let mut popup = None;
+    for _ in 0..50 {
+        let resp = execute_command(&json!({ "id": "5", "action": "tab_list" }), &mut state).await;
+        popup = get_data(&resp)["tabs"].as_array().and_then(|t| t.iter().find(|t| t["label"].is_null()).cloned());
+        if popup.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let popup = popup.expect("the click opened a popup");
+
+    let resp = execute_command(&json!({ "id": "6", "action": "title", "tab": "ub" }), &mut state).await;
+    assert_eq!(title(&resp), "B", "another session stays on its own page");
+    let resp = execute_command(&json!({ "id": "7", "action": "title", "tab": "ua" }), &mut state).await;
+    assert_eq!(title(&resp), "Popup", "the session that opened it acts in its popup");
+    let resp = execute_command(&json!({ "id": "8", "action": "title", "tab": "ub" }), &mut state).await;
+    assert_eq!(title(&resp), "B");
+
+    let resp = execute_command(&json!({ "id": "9", "action": "tab_close", "tabId": popup["tabId"] }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "10", "action": "title", "tab": "ua" }), &mut state).await;
+    assert_eq!(title(&resp), "A", "the popup closed: back on its own tab");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// Unbrowse fork: a page a session's link opens in a new tab with `rel=noopener` is the session's too.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_noopener_page_belongs_to_the_session_whose_link_opened_it() {
+    let mut state = DaemonState::new();
+    let opener = "data:text/html,<title>A</title><a href=\"about:blank%23opened\" target=\"_blank\" rel=\"noopener\">Open</a>";
+    let resp = execute_command(&json!({ "id": "1", "action": "navigate", "url": opener, "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "2", "action": "navigate", "url": "data:text/html,<title>B</title>", "tab": "ub" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "3", "action": "snapshot", "interactive": true, "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "4", "action": "click", "selector": "@e1", "tab": "ua" }), &mut state).await;
+    assert_success(&resp);
+    for _ in 0..50 {
+        let resp = execute_command(&json!({ "id": "5", "action": "tab_list" }), &mut state).await;
+        if get_data(&resp)["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["label"].is_null())) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let resp = execute_command(&json!({ "id": "6", "action": "url", "tab": "ua" }), &mut state).await;
+    assert!(get_data(&resp)["url"].as_str().unwrap_or_default().ends_with("#opened"), "{resp}");
+    let resp = execute_command(&json!({ "id": "7", "action": "title", "tab": "ub" }), &mut state).await;
+    assert_eq!(get_data(&resp)["title"], "B");
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 /// Duplicate labels must be rejected so agents can treat a label as a unique
 /// handle. The first tab keeps the label; the second tab's creation errors.
 #[tokio::test]
