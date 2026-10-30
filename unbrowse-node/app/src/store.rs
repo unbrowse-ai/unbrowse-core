@@ -172,7 +172,25 @@ pub struct Route {
     /// what to send. Its `graph` is then empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<SocketRoute>,
+    /// For a route made from another contributor's listed body (`recipe::into_route`): where it came from. Such a route
+    /// runs under this node's own session and is never this node's to list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<Fetched>,
     pub graph: Graph,
+}
+
+/// The listing a fetched route's body came from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Fetched {
+    /// The entry on the Settlement contract (hex), and the route it lists.
+    pub entry_id: String,
+    pub route_id: String,
+    /// The contributor's identity: its ERC-8004 `agentId`, or its wallet on a devnet with no registry.
+    pub agent_id: String,
+    pub content_id: String,
+    /// What the contributor says the route does: their words, kept as data (R2.25).
+    pub listed_as: String,
+    pub fetched_at: u64,
 }
 
 /// A frame sent over a page's socket, as a route: the socket's address and the headers the page chose to open it
@@ -233,6 +251,7 @@ impl Route {
             listing: None,
             yours: false,
             socket: None,
+            fetched: None,
             graph,
         })
     }
@@ -409,6 +428,11 @@ pub struct Settings {
     /// or `unbrowse-node network off`); a settings file from before this setting reads as on.
     #[serde(default = "on")]
     pub peer_network: bool,
+    /// Light mode (R7.18, R7.23): on the peer network the node only asks. It answers no lookups, and it seeds no body
+    /// it fetched; the bodies of the routes it lists itself it still serves, as their contributor. Off unless the
+    /// owner turns it on (`unbrowse-node network light`).
+    #[serde(default)]
+    pub light: bool,
     /// Whether the node fetches newer releases and restarts into them (`update.rs`).
     #[serde(default = "on")]
     pub auto_update: bool,
@@ -448,6 +472,7 @@ impl Default for Settings {
             private_network: false,
             terms_accepted: None,
             peer_network: true,
+            light: false,
             auto_update: true,
             passkeys: true,
             passkeys_never: Vec::new(),

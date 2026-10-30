@@ -981,13 +981,40 @@ pub async fn holding(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str
 pub struct EntryView {
     pub live: bool,
     pub fee: f64,
+    /// The hash of the entry's domain in its canonical form (`domain_hash`).
+    #[serde(skip)]
+    pub domain_hash: FixedBytes<32>,
+}
+
+/// The hash the contract keys an entry's domain by: its `canonicalDomain` (ASCII lowercase, no trailing dot), hashed.
+pub fn domain_hash(domain: &str) -> FixedBytes<32> {
+    let d = domain.strip_suffix('.').unwrap_or(domain);
+    keccak256(d.to_ascii_lowercase().as_bytes())
 }
 
 pub async fn entry(chain: &Chain, route_id: &str) -> Result<Option<EntryView>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let e = LeanSettlement::new(d.settlement, &p).entry(entry_id(route_id)).call().await.map_err(|e| e.to_string())?;
-    Ok((e.contributor != Address::ZERO).then(|| EntryView { live: e.live, fee: to_f(e.fee) }))
+    Ok((e.contributor != Address::ZERO).then(|| EntryView { live: e.live, fee: to_f(e.fee), domain_hash: e.domainHash }))
+}
+
+/// Posts a listing root (R2.17, R2.19): anyone may, with no bond. Returns the transaction and the block the root is
+/// first recorded in, which a root posted before keeps.
+pub async fn post_root(chain: &Chain, keys: &(dyn KeyStore + Sync), root: FixedBytes<32>) -> Result<(String, u64), String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let tx = send!(s.postRoot(root), "posting the listing root");
+    let block = s.rootBlock(root).call().await.map_err(|e| e.to_string())?;
+    Ok((tx, block))
+}
+
+/// The block a listing root was first posted in; zero when it never was.
+pub async fn root_block(chain: &Chain, root: FixedBytes<32>) -> Result<u64, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).rootBlock(root).call().await.map_err(|e| e.to_string())
 }
 
 pub async fn authorize(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32, cap: f64, expiry: u64) -> Result<String, String> {
@@ -1089,11 +1116,12 @@ pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: 
     push_receipt(agent, epoch, route_id, None, None, amount, passed, spent, cap, deposit)
 }
 
-/// Adds a receipt line for a call another node served: it pays that node's `entry`, and names the node as the
-/// line's holder.
+/// Adds a receipt line for a use of another contributor's `entry`, whose body this node fetched and ran itself: it
+/// names the node that served the body as the line's holder, so the holders' share pays it (R7.6). A try no node
+/// served a body for names no holder: it is a failed use of the entry, the request unanswered (R7.11).
 #[allow(clippy::too_many_arguments)]
-pub fn add_remote_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Address, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
-    push_receipt(agent, epoch, &format!("remote:{entry:#x}"), Some(entry), Some(vec![server]), amount, passed, spent, cap, deposit)
+pub fn add_network_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Option<Address>, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
+    push_receipt(agent, epoch, &format!("remote:{entry:#x}"), Some(entry), Some(server.into_iter().collect()), amount, passed, spent, cap, deposit)
 }
 
 /// What this node's agents have signed for and not yet seen claimed, in every voucher epoch still claimable at
@@ -1211,7 +1239,7 @@ pub fn voucher_digest(d: &Deployment, v: &LeanSettlement::Voucher) -> FixedBytes
 
 /// Sorted-pair Merkle tree over already-hashed leaves (OpenZeppelin's MerkleProof convention). Returns the root
 /// and each leaf's proof.
-fn merkle(leaves: &[FixedBytes<32>]) -> (FixedBytes<32>, Vec<Vec<FixedBytes<32>>>) {
+pub(crate) fn merkle(leaves: &[FixedBytes<32>]) -> (FixedBytes<32>, Vec<Vec<FixedBytes<32>>>) {
     let pair = |a: FixedBytes<32>, b: FixedBytes<32>| if a <= b { keccak256([a.as_slice(), b.as_slice()].concat()) } else { keccak256([b.as_slice(), a.as_slice()].concat()) };
     let mut proofs: Vec<Vec<FixedBytes<32>>> = vec![Vec::new(); leaves.len()];
     let mut level: Vec<(FixedBytes<32>, Vec<usize>)> = leaves.iter().enumerate().map(|(i, l)| (*l, vec![i])).collect();
@@ -1610,7 +1638,7 @@ pub async fn entry_by_hash(chain: &Chain, id: FixedBytes<32>) -> Result<Option<(
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let e = LeanSettlement::new(d.settlement, &p).entry(id).call().await.map_err(|e| e.to_string())?;
-    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: to_f(e.fee) })))
+    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: to_f(e.fee), domain_hash: e.domainHash })))
 }
 
 /// The EIP-712 domain the Settlement contract signs under: its name and version, this chain and its own address. A
@@ -1624,16 +1652,24 @@ pub fn domain(d: &Deployment) -> alloy::sol_types::Eip712Domain {
     }
 }
 
-/// Checks that `agent` is authorized by `payer` on the chain and hasn't been revoked.
+/// Checks that `agent` is authorized by `payer` on the chain, hasn't been revoked and hasn't expired: as the contract
+/// judges a voucher of this epoch, a key whose expiry falls at or before the epoch's start has expired.
 pub async fn check_agent(chain: &Chain, payer: Address, agent: Address) -> Result<(), String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    let a = LeanSettlement::new(d.settlement, &p).agentOf(payer, agent).call().await.map_err(|e| format!("checking agent: {e}"))?;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let a = s.agentOf(payer, agent).call().await.map_err(|e| format!("checking agent: {e}"))?;
     if a.capPerEpoch == U256::ZERO {
         return Err("the agent isn't authorized by the payer".into());
     }
     if a.revoked {
         return Err("the agent has been revoked".into());
+    }
+    if a.expiry != 0 {
+        let (epoch, length) = (s.epoch().call().await.map_err(|e| e.to_string())?, s.epochLength().call().await.map_err(|e| e.to_string())?);
+        if a.expiry <= epoch.saturating_mul(length) {
+            return Err("the agent's key has expired".into());
+        }
     }
     Ok(())
 }
@@ -2044,14 +2080,15 @@ mod tests {
 
         let w = wallet(&chain, &keys).await.unwrap();
         println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
-        // Two passed lines of 0.5: 1.0 left the deposit; 0.6 back as contributor, 0.1 as the holder, 0.3 in escrow.
+        // Two passed lines of 0.5: 1.0 left the deposit; 0.55 back as contributor, 0.05 as the holder, 0.3 in escrow,
+        // 0.05 to the platform and 0.05 burned (§47.2).
         assert!((w.deposit - 19_999.0).abs() < 1e-9);
-        assert!((w.held - (50_000.0 - 20_000.0 - 2_000.0 + 0.7)).abs() < 1e-9, "held {}", w.held);
+        assert!((w.held - (50_000.0 - 20_000.0 - 2_000.0 + 0.6)).abs() < 1e-9, "held {}", w.held);
         assert_eq!(w.earned.lines, 2);
         assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
 
-        // A call another node served is paid from this node's deposit, to that node, under this agent's running
-        // voucher: the serving node checks the line and claims it.
+        // A use of another node's entry, whose body that node served, is paid from this node's deposit, to that node,
+        // under this agent's running voucher: the serving node checks the line and claims it.
         let server = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&server).unwrap();
         let s_addr = owner_address(&server).unwrap();
@@ -2063,7 +2100,7 @@ mod tests {
         let s_held = wallet(&chain, &server).await.unwrap().held;
         let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;
 
-        let line = add_remote_receipt(0, epoch, entry_id("route-r"), s_addr, 0.25, true, 0.0, 100.0, 20_000.0).unwrap();
+        let line = add_network_receipt(0, epoch, entry_id("route-r"), Some(s_addr), 0.25, true, 0.0, 100.0, 20_000.0).unwrap();
         let run = running_voucher(&chain, &keys, 0, epoch).await.unwrap().unwrap();
         let paid = PaidLine::of(&run, line.index as usize).unwrap();
         let mut raised = paid.clone();
@@ -2071,17 +2108,20 @@ mod tests {
         assert!(crate::network::accept_receipt(&chain, &server, &raised).await.is_err(), "a line whose amount was changed");
         let others = PaidLine::of(&run, 0).unwrap();
         assert!(crate::network::accept_receipt(&chain, &server, &others).await.is_err(), "a line for another node's entry");
-        assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "a line for a call the node never served");
-        let call = crate::network::sign_voucher(&keys, 0, &domain(&d), owner_address(&keys).unwrap(), entry_id("route-r"), unb(0.25), epoch).unwrap();
-        crate::network::served(&call, epoch);
+        assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "a line for a body the node never served");
+        let body = format!("sha256:{}", "ab".repeat(32));
+        let fetch = crate::network::sign_body_voucher(&keys, 0, &domain(&d), owner_address(&keys).unwrap(), entry_id("route-r"), &body, unb(0.25), epoch).unwrap();
+        crate::network::served(owner_address(&keys).unwrap(), &fetch, epoch);
+        assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "another node served that body");
+        crate::network::served(s_addr, &fetch, epoch);
         crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
         crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
         claim_owed(&chain, &server).await.unwrap().expect("the served call is claimed");
         assert!(claim_owed(&chain, &server).await.unwrap().is_none(), "a line is kept once and claimed once");
 
         let s_after = wallet(&chain, &server).await.unwrap();
-        // 0.25 from the payer: 60% to the contributor and 10% to the holder, both the serving node; 30% to escrow.
-        assert!((s_after.held - (s_held + 0.175)).abs() < 1e-9, "server held {} then {}", s_held, s_after.held);
+        // 0.25 from the payer: 55% to the contributor and 5% to the holder, both the serving node; 30% to escrow.
+        assert!((s_after.held - (s_held + 0.15)).abs() < 1e-9, "server held {} then {}", s_held, s_after.held);
         assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
         assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
         assert!(receipts(0, epoch)[line.index as usize].claimed, "and marks it claimed");
