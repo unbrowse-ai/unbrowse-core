@@ -711,3 +711,51 @@ test "the price dialog quotes the split the node states, fees in USDC" {
     try std.testing.expect(t.containsText("You earn 0.3000 USDC"));
     try std.testing.expect(!t.containsText("UNB a fetch"));
 }
+
+test "a payment ask shows the card and the site it goes to, and Approve answers it" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    const ask = "{\"id\":\"ask-2\",\"site\":\"shop.example\",\"why\":\"approve paying with visa (card ending 4242) on shop.example\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290,\"pay\":{\"card\":\"visa (card ending 4242)\",\"merchant\":\"shop.example\"}}";
+    a.store.put(.hands, "{\"browsers\":[{\"site\":\"shop.example\",\"url\":\"https://shop.example/checkout\",\"held\":false,\"walk\":\"hands:shop.example\"}],\"asks\":[" ++ ask ++ "],\"watching\":null}");
+    a.event("hands", "{\"kind\":\"ask\",\"site\":\"shop.example\",\"ask\":" ++ ask ++ "}", s);
+    t.settle(1);
+    try t.clickText("Claude Code needs you on shop.example");
+    t.settle(1);
+    try std.testing.expectEqualStrings("hands_watch {\"site\":\"shop.example\"}", a.store.lastLog());
+    try std.testing.expect(t.hasText("Claude Code wants to pay with visa (card ending 4242) on shop.example"));
+    try std.testing.expect(t.containsText("Check the amount on the page below"));
+    try t.clickText("Approve payment");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":true}", a.store.lastLog());
+}
+
+test "a route call's payment has no page: the ask shows what the call sends, and no picture is asked for" {
+    var t: ui.Tester = undefined;
+    const a = try liveApp(1180, 860, &t);
+    defer freeApp(a);
+    defer t.deinit();
+    var arena = scratch();
+    defer arena.deinit();
+    const s = arena.allocator();
+    a.now = 1000;
+    const ask = "{\"id\":\"ask-3\",\"site\":\"shop.example\",\"why\":\"approve paying with visa (card ending 4242) on shop.example\",\"agent\":\"Claude Code\",\"asked_at\":990,\"expires_at\":1290,\"pay\":{\"card\":\"visa (card ending 4242)\",\"merchant\":\"shop.example\",\"route\":\"buy tickets\",\"inputs\":[\"qty: 2\"]}}";
+    a.store.put(.hands, "{\"browsers\":[],\"asks\":[" ++ ask ++ "],\"watching\":null}");
+    a.event("hands", "{\"kind\":\"ask\",\"site\":\"shop.example\",\"ask\":" ++ ask ++ "}", s);
+    t.settle(1);
+    try t.clickText("Claude Code needs you on shop.example");
+    t.settle(1);
+    try std.testing.expect(a.screen == .hands);
+    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "hands_watch") == null);
+    try std.testing.expect(t.hasText("The call: buy tickets"));
+    try std.testing.expect(t.hasText("qty: 2"));
+    try std.testing.expect(!t.hasText("Waiting for the page's picture."));
+    try t.clickText("Decline");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings("hands_give_back {\"site\":\"shop.example\",\"done\":false}", a.store.lastLog());
+}

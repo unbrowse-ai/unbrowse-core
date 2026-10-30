@@ -25,20 +25,14 @@ use alloy::providers::{PendingTransactionBuilder, Provider};
 use alloy::rpc::types::TransactionReceipt;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
-use alloy::sol;
 use alloy::sol_types::{SolEvent, SolStruct};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use unbrowse_core::KeyStore;
 
+use crate::chain::UnbrowseAccount;
 use crate::rpc::ProviderBuilder;
 use crate::{arc, chain, store};
-
-sol!(
-    #[sol(rpc)]
-    UnbrowseAccount,
-    "contracts/UnbrowseAccount.json"
-);
 
 /// What the node's key signs for a batch the sponsor submits: `UnbrowseAccount`'s EIP-712 `Execute`.
 mod typed {
@@ -666,12 +660,9 @@ mod tests {
         anvil.fund(op_addr).await;
         chain::mint_stand_in(&anvil.url(), &circle, net.usdc, op_addr, 2_000.0).await;
         let Ok(chain::Mode::Live(l)) = chain::chosen() else { panic!("arc-testnet") };
-        let (path, mut file) = chain::deploy_shared(&l, op.keys.as_ref(), Some(chain::PoolSeed { usdc: 1_000.0, unb: 1_000.0 })).await.expect("deployed");
-        let op_p = chain::as_signer(chain::owner_signer(op.keys.as_ref()).unwrap()).await.unwrap();
-        let delegate = UnbrowseAccount::deploy(&op_p).await.unwrap().address().to_owned();
-        let settlement = file.deployment.as_ref().unwrap().settlement;
-        file.deployment.as_mut().unwrap().delegate = delegate;
-        store::write_json(&path, &file).unwrap();
+        let (_, file) = chain::deploy_shared(&l, op.keys.as_ref(), Some(chain::PoolSeed { usdc: 1_000.0, unb: 1_000.0 })).await.expect("deployed");
+        let (settlement, delegate) = file.deployment.as_ref().map(|d| (d.settlement, d.delegate)).unwrap();
+        assert!(!delegate.is_zero(), "the deploy puts the account delegate beside Settlement");
         op.chain.start().await.unwrap();
 
         // The site's sponsor, its gas and the USDC it funds credits from.
@@ -709,6 +700,14 @@ mod tests {
         let st = crate::link::status(&node).unwrap();
         assert_eq!(st["funds"], "arrived", "{st}");
         assert!(delegated(&read, me, delegate).await.unwrap());
+        // What the node signs is what the account checks.
+        let calls = vec![typed::Call { to: settlement, value: U256::ZERO, data: Bytes::from_static(&[1, 2, 3, 4]) }];
+        let theirs = UnbrowseAccount::new(me, &read)
+            .executeDigest(calls.iter().map(|c| UnbrowseAccount::Call { to: c.to, value: c.value, data: c.data.clone() }).collect(), U256::from(7), U256::from(99))
+            .call()
+            .await
+            .unwrap();
+        assert_eq!(execute_digest(net.chain_id, me, &calls, U256::from(7), U256::from(99)), theirs);
         assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.5, "the sign-up's fee credit");
         assert_eq!(chain::spendable_usdc(&node.chain, me).await.unwrap(), 0.5, "agents can spend the credit");
         assert_eq!(crate::top_up(&node).await, false, "the credit covers the deposit floor, and there's no USDC to move");
@@ -756,13 +755,19 @@ mod tests {
         assert_eq!(chain::USDC::new(net.usdc, &read).balanceOf(me).call().await.unwrap(), U256::ZERO, "and holds no USDC");
 
         // Past its budget, the sponsor refuses with its numbers, and the node says so.
-        // The budget left is the sponsor's own number (`left_usdc` on `/terms?node=`), not the node's count.
+        // The budget left is the sponsor's own number (`left_usdc` on `/terms?node=`), not the node's count: here
+        // the sponsor has charged 0.01 the node never saw.
+        let theirs = {
+            let mut st = sponsor.state.lock().unwrap();
+            let b = st.budgets.get_mut(&me).unwrap();
+            *b = b.saturating_sub(chain::gas_units(0.01));
+            chain::gas_f(*b)
+        };
         forget_terms();
         let f = crate::link::funding(&node).await.unwrap();
         let left = f["sponsor"]["budget_left_usdc"].as_f64().unwrap();
-        let theirs = chain::gas_f(sponsor.state.lock().unwrap().budgets[&me]);
-        assert_eq!(left, theirs, "{f}");
-        assert!(left < 0.25 && left > 0.0, "{f}");
+        assert!((left - theirs).abs() < 1e-12, "the sponsor's {theirs}: {f}");
+        assert!(left < 0.24 && left > 0.0, "{f}");
         sponsor.state.lock().unwrap().budgets.insert(me, U256::from(1u64));
         forget_terms();
         let e = chain::set_fee(&node.chain, keys, 0.02, None).await.unwrap_err();
