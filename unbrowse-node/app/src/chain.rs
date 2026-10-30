@@ -1651,12 +1651,14 @@ pub struct Receipt {
     pub passed: bool,
     pub claimed: bool,
     pub at: u64,
-    /// The entry the line pays when it isn't one of this node's own routes (a call served by another node): its
-    /// on-chain id.
+    /// The entry the line pays, by its on-chain id: another contributor's, whose body this node fetched. A line kept
+    /// from before every line named its entry (when the node's agents still paid its own routes' fee) has none, and
+    /// pays the entry its `route_id` names.
     #[serde(default)]
     pub entry: Option<FixedBytes<32>>,
-    /// The holders the line names. Fixed the first time a voucher covers the line, so every later voucher hashes
-    /// it the same way and it can't be claimed once under each.
+    /// The holders the line names: the node that served the body, or none. Written with the line and never changed,
+    /// so every voucher hashes it the same way and it can't be claimed once under each. A line kept from before names
+    /// none.
     #[serde(default)]
     pub holders: Option<Vec<Address>>,
 }
@@ -1739,13 +1741,14 @@ pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposi
 }
 
 impl Reserved {
-    /// Writes the call's line, in the place it took: passed, at the amount reserved, or failed, at none. The place is
-    /// given back either way.
-    pub fn line(mut self, route_id: &str, entry: Option<FixedBytes<32>>, holders: Option<Vec<Address>>, passed: bool) -> Result<Receipt, String> {
+    /// Writes the line of a use of another contributor's `entry`, naming the node that served its body (or none), in
+    /// the place the call took: passed, at the amount reserved, or failed, at none. The place is given back either way.
+    /// It is the only line a node writes: a route it learned itself is free to its own agents.
+    pub fn network_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
         self.open = false;
         let _one = ledger();
         self.give_back();
-        let written = write_line(self.agent, self.epoch, route_id, entry, holders, self.amount, passed, self.spent, self.cap, self.deposit);
+        let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, self.spent, self.cap, self.deposit);
         // The place was taken under the same lock before the call reached the site, so the cap and the deposit can't
         // refuse its passed line now: only a receipt file that can't be read or written can.
         if let Err(e) = &written {
@@ -1754,11 +1757,6 @@ impl Reserved {
             }
         }
         written
-    }
-
-    /// Writes the line of a use of another contributor's `entry`, naming the node that served its body (or none).
-    pub fn network_line(self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
-        self.line(&format!("remote:{entry:#x}"), Some(entry), Some(server.into_iter().collect()), passed)
     }
 
     /// Called with `LEDGER` held.
@@ -1782,17 +1780,14 @@ impl Drop for Reserved {
     }
 }
 
-/// Adds a receipt line for one paid detail fetch. The cap and the deposit are enforced here, before anything is signed
-/// (FR-2): `deposit` is what the payer can be drawn on for (`spendable`). A call that reaches a site reserves its
-/// place first (`reserve`) and writes its line through it; this is the two at once.
+/// Adds a receipt line for one paid detail fetch of the entry `route_id` names, its body served by no node the line
+/// names. The cap and the deposit are enforced here, before anything is signed (FR-2): `deposit` is what the payer
+/// can be drawn on for (`spendable`). A call that fetches a body reserves its place first (`reserve`) and writes its
+/// line through it; this is the two at once.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
-    if !passed {
-        let _one = ledger();
-        return write_line(agent, epoch, route_id, None, None, 0.0, false, spent, cap, deposit);
-    }
-    reserve(agent, epoch, amount, spent, cap, deposit)?.line(route_id, None, None, true)
+    add_network_receipt(agent, epoch, entry_id(route_id), None, amount, passed, spent, cap, deposit)
 }
 
 /// Adds a receipt line for a use of another contributor's `entry`, whose body this node fetched and ran itself: it
@@ -1803,7 +1798,7 @@ pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: 
 pub fn add_network_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Option<Address>, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
     if !passed {
         let _one = ledger();
-        return write_line(agent, epoch, &format!("remote:{entry:#x}"), Some(entry), Some(server.into_iter().collect()), 0.0, false, spent, cap, deposit);
+        return write_line(agent, epoch, entry, server.into_iter().collect(), 0.0, false, spent, cap, deposit);
     }
     reserve(agent, epoch, amount, spent, cap, deposit)?.network_line(entry, server, true)
 }
@@ -1864,9 +1859,8 @@ fn within_cap(all: &[Receipt], spent: f64, cap: f64, extra: f64) -> Result<(), S
 fn write_line(
     agent: u32,
     epoch: u64,
-    route_id: &str,
-    entry: Option<FixedBytes<32>>,
-    holders: Option<Vec<Address>>,
+    entry: FixedBytes<32>,
+    holders: Vec<Address>,
     amount: f64,
     passed: bool,
     spent: f64,
@@ -1883,13 +1877,13 @@ fn write_line(
     }
     let r = Receipt {
         index: all.len() as u64,
-        route_id: route_id.to_string(),
+        route_id: format!("remote:{entry:#x}"),
         amount: if passed { amount } else { 0.0 },
         passed,
         claimed: false,
         at: store::now(),
-        entry,
-        holders,
+        entry: Some(entry),
+        holders: Some(holders),
     };
     all.push(r.clone());
     // A passed line is written only within the cap as it stands now (a failed one adds nothing, and an owner may
@@ -1994,30 +1988,16 @@ pub struct Running {
     pub proofs: Vec<Vec<FixedBytes<32>>>,
 }
 
-/// Signs the agent's running voucher for `epoch`. A line of one of this node's own entries, which no voucher has
-/// covered yet, gets its holders now and they are written back so they never change: none, since the payer served
-/// that use itself and a server that is the payer is paid nothing (the serving share burns).
+/// Signs the agent's running voucher for `epoch`, over the lines written so far: one written since waits for the
+/// next voucher. Every line names its holders as it is written; one kept from before names none, as it always did.
 pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<Running>, String> {
     let d = chain.deployed()?;
-    let seen = receipts(agent, epoch)?;
-    if seen.is_empty() {
+    let receipts = receipts(agent, epoch)?;
+    if receipts.is_empty() {
         return Ok(None);
     }
     let me = owner_signer(keys)?.address();
     let agent_key = agent_signer(keys, agent)?;
-    // The voucher covers the lines read above. One written since waits for the next voucher; one another voucher
-    // fixed meanwhile keeps the holders it was fixed with.
-    let receipts = if seen.iter().all(|r| r.holders.is_some()) {
-        seen
-    } else {
-        let n = seen.len();
-        edit_receipts(agent, epoch, |all| {
-            for r in all.iter_mut().take(n).filter(|r| r.holders.is_none()) {
-                r.holders = Some(vec![]);
-            }
-            Ok(all.iter().take(n).cloned().collect::<Vec<_>>())
-        })?
-    };
     let lines: Vec<_> = receipts.iter().map(|r| line_of(r, d.usdc_decimals)).collect();
     let (root, proofs) = merkle(&lines.iter().map(line_leaf).collect::<Vec<_>>());
     // The total of the lines' own units, so the voucher always covers every line it signs.
@@ -3367,7 +3347,7 @@ mod tests {
                 let home = home.clone();
                 std::thread::spawn(move || {
                     store::use_home(&home);
-                    reserve(agent, epoch, 0.3, 0.0, 1.0, 100.0).ok().map(|p| p.line("route-a", None, None, true).unwrap())
+                    reserve(agent, epoch, 0.3, 0.0, 1.0, 100.0).ok().map(|p| p.network_line(entry_id("route-a"), None, true).unwrap())
                 })
             })
             .collect();
@@ -3379,7 +3359,7 @@ mod tests {
         indexes.sort();
         assert_eq!(indexes, [0, 1, 2], "indexes stay dense and unique");
         // A failed use writes its line at nothing and gives its place back.
-        let failed = reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).unwrap().line("route-a", None, None, false).unwrap();
+        let failed = reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).unwrap().network_line(entry_id("route-a"), None, false).unwrap();
         assert!(!failed.passed && failed.amount == 0.0);
         assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_ok(), "0.9 signed, 0.1 still fits");
     }
@@ -3391,7 +3371,7 @@ mod tests {
         let _home = store::scratch_home("line-epoch");
         let (agent, epoch) = (903, 70_000);
         let place = reserve(agent, epoch, 0.5, 0.0, 10.0, 100.0).unwrap();
-        place.line("route-a", None, None, true).unwrap();
+        place.network_line(entry_id("route-a"), None, true).unwrap();
         assert_eq!(receipts(agent, epoch).unwrap().len(), 1);
         assert!(!receipts_path(agent, 0).exists(), "nothing under epoch 0");
     }
@@ -3619,9 +3599,13 @@ mod tests {
                 assert_eq!(line_leaf(&l), s.lineLeaf(l.clone()).call().await.unwrap(), "line leaf with {} holder(s)", l.holders.len());
             }
         }
+        // Lines paying route-a's entry, its body served by no node they name. The node never writes these for its own
+        // agents' calls of its own route (those are free); the contract pays any line whose entry the payer lists as it
+        // pays another's, which is what the split below checks.
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
         add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0, 20_000.0).unwrap();
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
+        assert!(receipts(0, epoch).unwrap().iter().all(|r| r.entry == Some(entry_id("route-a")) && r.holders == Some(vec![])), "each line names its entry and its holders as it is written");
         assert!(add_receipt(0, epoch, "route-a", 200.0, true, 0.0, 100.0, 20_000.0).is_err(), "the cap is enforced before signing");
         assert!(add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1.0).is_err(), "so is the deposit: 1 USDC is already signed for");
         let tx = claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("something to claim");
@@ -3631,19 +3615,18 @@ mod tests {
         let w = wallet(&chain, &keys).await.unwrap();
         println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
         // Two passed lines of 0.5: 1.0 left the deposit. The node is this route's contributor, so it earns 0.55 USDC —
-        // but earnings vest (§33), so they sit in the contract, not the wallet. It served its own agent's calls itself,
-        // and a payer is never paid the serving share, so the lines name no server and that 0.05 burns with the burn's
-        // 0.05; 0.3 went to the site escrow, 0.05 to the platform. The bond is full, so nothing is withheld; its UNB is
+        // but earnings vest (§33), so they sit in the contract, not the wallet. The lines name no server, so the
+        // serving share's 0.05 burns with the burn's 0.05; 0.3 went to the site escrow, 0.05 to the platform. The bond is full, so nothing is withheld; its UNB is
         // apart from the USDC balance, which is just faucet − deposit.
         assert!((w.deposit - 19_999.0).abs() < 1e-9);
         assert!((w.held - (300_000.0 - 20_000.0)).abs() < 1e-9, "held {} (earnings vest; the bond is UNB)", w.held);
         assert!((w.vesting - 0.55).abs() < 1e-9, "the contributor's share vesting, never the payer's own serving share: {}", w.vesting);
         assert_eq!(w.vested, 0.0, "nothing vested yet");
         assert_eq!(w.earned.lines, 2);
-        assert!(w.earned.holding.abs() < 1e-9, "no serving share for serving itself: {}", w.earned.holding);
+        assert!(w.earned.holding.abs() < 1e-9, "no serving share for lines that name no server: {}", w.earned.holding);
         assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
         // The burn share bought UNB through the pool the devnet was deployed with: 5% of the 1.0 claimed, and the 5%
-        // serving share no one else served (the payer served itself), so 0.1 USDC.
+        // serving share no server was named for, so 0.1 USDC.
         {
             let p = ProviderBuilder::new().connect_http(url());
             assert_eq!(LeanSettlement::new(d.settlement, &p).pool().call().await.unwrap(), d.pool);

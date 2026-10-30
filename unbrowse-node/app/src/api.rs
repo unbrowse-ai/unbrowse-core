@@ -492,6 +492,8 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             Ok(r) => failed = Some(json!({ "route_id": route.id, "error": r["error"] })),
             // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.
             Err((StatusCode::GONE, e)) if route.fetched.is_some() => failed = Some(json!({ "route_id": route.id, "error": e })),
+            // So does a kept copy whose call its rule refused: it was set aside, and nothing was sent.
+            Err((StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => failed = Some(json!({ "route_id": route.id, "error": e })),
             Err(e) => return Err(e),
         }
     }
@@ -634,7 +636,9 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
         .filter(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said)
         .filter(|v| {
             let entry = chain::entry_id(&v.proven.listing.route_id);
-            !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}"))) && node.share.off_until(entry, epoch).is_none()
+            !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}")))
+                && node.share.off_until(entry, epoch).is_none()
+                && node.share.refused(&v.proven.listing.content_id).is_none()
         })
         .collect();
     candidates.sort_by(|x, y| x.fee.total_cmp(&y.fee));
@@ -1049,6 +1053,10 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("no node served this entry's body lately, so it is off the ranking until epoch {back}: use another route for the site, or learn one with unbrowse_do")));
     }
     let listed = share::listing_of(node, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    // A body this node already found goes where a route it didn't learn itself may not is never paid for again.
+    if let Some(why) = node.share.refused(&listed.proven.listing.content_id) {
+        return Err((StatusCode::FORBIDDEN, format!("this entry's body is set aside, so nothing was paid and nothing reached the site: {why}")));
+    }
     // The last word before paying: the fee as the chain has it now, the one the voucher would be signed for, is never
     // paid past the owner's per-fetch maximum (R3.3).
     if let Some(why) = over_max(listed.fee, store::load_settings().max_fetch()) {
@@ -1070,7 +1078,25 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
 
     let got = match share::fetch(node, a.index, &listed).await {
         Ok(g) => g,
-        Err(share::NoBody { why, dark }) => {
+        // The listed body was served and goes where a route this node didn't learn itself may not: the call is never
+        // made, so it makes no line, and the body is set aside (R2.28). The place under the cap is given back.
+        Err(share::NoBody { why, refused: true, .. }) => {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: a.name.clone(),
+                site: listed.proven.listing.site.clone(),
+                what: format!("Set aside the body of entry {:.10}…", entry_hex.trim_start_matches("0x")),
+                kind: "network".into(),
+                result: "refused".into(),
+                ms: None,
+                unb: Some(0.0),
+                tx: None,
+                note: Some(why.clone()),
+            });
+            let _ = node.events.emit("activity", ());
+            return Err((StatusCode::FORBIDDEN, format!("this route's body is another contributor's and goes where the node never runs one, so nothing was paid and nothing reached the site: {why}")));
+        }
+        Err(share::NoBody { why, dark, .. }) => {
             // Only providers that were asked and served nothing set the entry aside; the caller's own failure doesn't.
             if dark {
                 share::tried(node, entry, epoch, false);
@@ -1149,11 +1175,13 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
 
 /// Runs a route on this node, under the owner's session and the checks every call gets: the owner's exclusions, the
 /// egress rule, the vault's binding of each login to its own site, and, for a route made from another contributor's
-/// body, `share::bound`. A listed entry of this node's own is a paid detail fetch (FR-6): its fee goes on the agent's
-/// running voucher, within the key's cap, and only if the call passes. `paying` is the use of another contributor's
-/// entry whose body was just fetched for this call: its line, passed or failed, names the node that served it, and a
-/// passed one goes to the contributor. A fetched route run again from the cache pays nothing; one that fails is let
-/// go, so the next call fetches the entry afresh.
+/// body, `share::bound` and the rule someone else's route runs under (`share::egress`: HTTPS and the public internet
+/// only, on every request). A route this node learned itself is free to the node's own agents, listed or not: no
+/// voucher, no line, nothing held under the cap (R3.12, R3.34). Only a body fetched from another node is paid, once,
+/// on the fetch: `paying` is that use, whose body was just fetched for this call. Its line, passed or failed, names the
+/// node that served it, and a passed one goes to the contributor. A fetched route run again from the cache pays
+/// nothing; one that fails is let go, so the next call fetches the entry afresh. A call the rule refused was never
+/// made: it makes no line, and its body is set aside.
 async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>) -> Result<Value, Fail> {
     let id = route.id.clone();
     let (inputs, ignored) = bind_inputs(&route, inputs);
@@ -1168,24 +1196,6 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
             "a kept route that writes runs only on a fresh answer that its entry is live",
             &serde_json::json!({ "route": route.id, "write": route.write })
         );
-    }
-    // Route ids are content addressed, so anyone can list one: the entry bills only when the owner listed it.
-    let me = chain::owner_address(node.keys.as_ref()).ok();
-    let entry = match &route.fetched {
-        Some(_) => None,
-        None => chain::entry_by_hash(&node.chain, chain::entry_id(&id)).await.ok().flatten().filter(|(contributor, e)| e.live && Some(*contributor) == me).map(|(_, e)| e),
-    };
-    // The fee's place under the cap and the deposit is taken before the site is called, for the epoch the line is
-    // filed under: a call that can't be covered, or whose epoch the chain can't say, never reaches the site.
-    let mut held = None;
-    if let (Some(e), Some(me)) = (&entry, me) {
-        let epoch = chain::current_epoch(&node.chain).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("the chain didn't say the epoch, so the call wasn't made: {e}")))?;
-        let (spent, cap) = match chain::agent_spend(&node.chain, node.keys.as_ref(), a.index, epoch).await {
-            Ok((s, c)) if c > 0.0 => (s, c),
-            _ => return Err((StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into())),
-        };
-        let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-        held = Some(chain::reserve(a.index, epoch, e.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?);
     }
     let mut paying = paying;
     // A host the check refuses is never sent anything, so the try makes no line (R2.28).
@@ -1215,11 +1225,17 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
             return Err(e);
         }
     };
-    let mut paid = None;
-    if let Some(held) = held {
-        let line = held.line(&id, None, None, r.ok).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
-        paid = Some(line.amount);
+    // A request the rule refused was never sent, so the call was never made: no line, passed or failed, and the body
+    // is set aside so the entry is skipped (R2.28). The place the fetch took under the cap is given back.
+    if let (Some(why), Some(f)) = (&r.refused, &route.fetched) {
+        node.share.set_aside(&f.content_id, why);
+        if paying.is_none() {
+            share::drop_cached(node, &route).await;
+        }
+        node.events.tell("call", &started.end(&r, None));
+        return Err((StatusCode::FORBIDDEN, format!("this route is another contributor's, and the call wasn't made: {why}. It is set aside: use another route for the site, or learn one with unbrowse_do")));
     }
+    let mut paid = None;
     let mut note = None;
     if let Some(u) = paying.as_mut() {
         // The caller judged the call itself, from what it received: the line passes only on that. Only then is the
@@ -2427,6 +2443,8 @@ mod tests {
         }))
         .unwrap();
         cached.fetched = Some(store::Fetched { entry_id: entry.clone(), route_id: "route-items".into(), agent_id: "7".into(), content_id: format!("sha256:{}", "cd".repeat(32)), listed_as: "search items".into(), fetched_at: 1 });
+        // The site is plain HTTP on this machine, where no route of someone else's goes: the test runs it as its own.
+        crate::share::run_as_own_in_tests(&format!("sha256:{}", "cd".repeat(32)));
         store::save_route(&cached).unwrap();
         store::save_settings(&store::Settings { max_fetch_usdc: 0.0, ..store::Settings::default() }).unwrap();
 
@@ -2462,6 +2480,66 @@ mod tests {
         crate::apischema::check(&(call.returns)(), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("the call answered {r}: {e}"));
         assert_eq!((r["ok"].clone(), r["data"]["items"][0]["name"].clone()), (json!(true), json!("desk lamp")), "{r}");
         assert_eq!((r["network"]["cached"].clone(), r["paid_unb"].clone()), (json!(true), Value::Null), "the copy pays nothing");
+        assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
+    }
+
+    /// A kept copy of another contributor's route whose steps go over plain HTTP, or to an address inside the owner's
+    /// network, is refused before anything is sent, even with Reach private networks on: the site on this machine
+    /// hears nothing, no line is written, the copy is let go and its body set aside, and the agent hears which rule.
+    #[test]
+    fn someone_elses_route_never_reaches_this_network() {
+        let home = store::scratch_home("foreign-inside");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        site.set_nonblocking(true).unwrap();
+        let port = site.local_addr().unwrap().port();
+        store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (agent, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        for (n, (url, rule)) in [
+            (format!("http://127.0.0.1:{port}/api/items?q={{q}}"), "HTTPS only"),
+            (format!("https://127.0.0.1:{port}/api/items?q={{q}}"), "public"),
+            ("https://169.254.169.254/latest/meta-data?q={q}".to_string(), "public"),
+            (format!("https://[::ffff:127.0.0.1]:{port}/api/items?q={{q}}"), "public"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = format!("0x{}", format!("{:02x}", n + 1).repeat(32));
+            let content_id = format!("sha256:{}", format!("{:02x}", n + 0x10).repeat(32));
+            let mut kept: store::Route = serde_json::from_value(json!({
+                "id": format!("fetched-{n}"), "site": "shop.example.com", "what": "Search items", "method": "GET", "path": "/api/items",
+                "root": "https://shop.example.com/?q=lamps", "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
+                "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+                "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url,
+                    "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
+                    "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
+            }))
+            .unwrap();
+            kept.fetched = Some(store::Fetched { entry_id: entry.clone(), route_id: format!("route-{n}"), agent_id: "7".into(), content_id: content_id.clone(), listed_as: "search items".into(), fetched_at: 1 });
+            store::save_route(&kept).unwrap();
+            let (at, agent) = (node.clone(), agent.clone());
+            let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
+            let (status, why) = rt.block_on(async move { do_call(&at, &agent, entry, inputs).await }).expect_err("refused");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+            assert!(why.contains(rule) && why.contains("wasn't made"), "{url}: {why}");
+            assert!(store::load_route(&format!("fetched-{n}")).is_none(), "the copy is let go");
+            assert!(node.share.refused(&content_id).is_some(), "and its body set aside");
+        }
+        assert!(site.accept().is_err(), "nothing reached this machine");
         assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
     }
 
