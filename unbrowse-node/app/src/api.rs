@@ -1021,16 +1021,15 @@ struct Use {
     body: Vec<u8>,
 }
 
-/// Writes the passed line of a use that was served, and sends it to the contributor's node to keep and claim. A
-/// receipt that doesn't arrive is said in the note: this node's own claim pays it.
+/// Writes the line of a use that was served, passed or failed, and sends it to the contributor's node to keep and
+/// claim: a failed line pays past the payer's free-failure cap (R4.22). A receipt that doesn't arrive is said in the
+/// note: this node's own claim pays it.
 async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<(chain::Receipt, Option<String>), Fail> {
     let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
     let line = held.network_line(u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
     let mut note = None;
-    if passed {
-        if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await {
-            note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
-        }
+    if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await {
+        note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
     }
     Ok((line, note))
 }
@@ -1039,7 +1038,8 @@ async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<
 /// a voucher within the agent key's cap, checked against the content identifier its signed listing names, kept, and
 /// run here as a route of this node's, under this node's own session (`run_route`). The site never hears from the
 /// node that served the body, and nothing the call sends or gets back passes through it. A try no node serves a body
-/// for is a failed use of the entry: its line pays nothing and the entry is set aside (R7.11). `page` is the page the
+/// for is a failed use of the entry: its line pays nothing while the payer is within its free-failure cap (R4.20) and
+/// the entry is set aside (R7.11). `page` is the page the
 /// agent named, whose query fills the route's inputs; `reads_only` keeps a route that writes from answering.
 async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, reads_only: bool) -> Result<Value, Fail> {
     let entry: alloy::primitives::FixedBytes<32> = entry_hex.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad entry id".into()))?;
@@ -1255,7 +1255,9 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
         // body kept: it is one its use paid for. A body whose use failed was never kept, so the next call fetches it
         // afresh.
         let (line, said) = bill(node, a, u, r.ok).await?;
-        paid = Some(line.amount);
+        // A failed line carries its fee but is free while the payer is within its free-failure cap, which only the
+        // claim settles (R4.20): the call says it paid nothing.
+        paid = Some(if line.passed { line.amount } else { 0.0 });
         note = said;
         if r.ok {
             sut_always!(

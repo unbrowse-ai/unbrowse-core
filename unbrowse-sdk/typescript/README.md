@@ -108,7 +108,7 @@ if (r.how === "network") console.log(r.entry.fee, r.result.paidUsdc); // paid by
 if (r.how !== "network" && r.networkSkipped) console.log(r.networkSkipped.why);
 ```
 
-A listed or network route charges its fee only when the call passes (`paidUsdc` on the result, in USDC; `paidUnb` is the same amount under its old, deprecated name). `paysUsd` and `pays`
+A listed or network route charges its fee when the call passes (`paidUsdc` on the result, in USDC). A failed call reports nothing paid: it is free while the payer's failed calls stay within the free-failure cap (25% of its calls over 30 days, at least 5), and past it the node's claim charges it as a passed one. `paidUnb` is the same amount as `paidUsdc` under its old, deprecated name. `paysUsd` and `pays`
 from older code are still accepted by the types and ignored.
 
 ## Drive the browser by hand

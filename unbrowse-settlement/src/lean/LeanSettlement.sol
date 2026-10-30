@@ -11,6 +11,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Bond} from "./Bond.sol";
 import {IUnbPool} from "./IUnbPool.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
+import {FailureCap} from "./FailureCap.sol";
 
 /// @dev A token that can burn its holder's own balance. UNB is burned this way when it can be; one without `burn` is
 ///      sent to the burn address instead.
@@ -41,6 +42,14 @@ interface IBurnable {
 ///      only once it holds the $5.00 eligibility deposit. A line marked as paid from credit draws on that credit alone
 ///      and pays nobody (R3.35): its USDC goes back to whoever granted it. Credit never leaves any other way.
 ///
+///      A failed line pays nobody and costs its payer nothing while the payer is within the free-failure cap: its
+///      failed lines over the last 30 voucher epochs at most ρ·max(n, N), ρ = 25% and N = 20 (R4.20 to R4.25). Past
+///      it, a failed line pays as a passed one, under the same split. The cap is judged by `failures`, a `FailureCap`
+///      this contract makes in its constructor, from the counts the claimed vouchers carry (R3.13, R4.21). A free
+///      failure is never charged: no claim takes a failed line within the cap, so its amount, though in `cumulative`,
+///      never leaves the deposit or the credit and never counts against the key's cap. A failed credit line is judged
+///      the same way: free within the cap, and past it it draws on the credit and pays nobody, as a passed one does.
+///
 ///      Next, not built here: relayed writes paid in UNB (§24.3), the ERC-8004 identity and Reputation registries
 ///      (§25.4), and proof of personhood (R1.34, OPEN). Two §6 pieces wait on that infrastructure, by design, not
 ///      oversight:
@@ -57,14 +66,18 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── types
 
-    /// @notice A running voucher, signed by the agent key. `cumulative` only grows within an
-    ///         epoch and `receiptsRoot` covers every receipt line so far, so the latest voucher
-    ///         proves every line before it.
+    /// @notice A running voucher, signed by the agent key (R3.13). `cumulative` only grows within an epoch and
+    ///         `receiptsRoot` covers every receipt line so far, so the latest voucher proves every line before it.
+    ///         `cumulative` totals every line's amount, failed lines included, since a failed line past the free-failure
+    ///         cap is charged like a passed one (R4.22). `lines` counts every line so far and `passedLines` the passed
+    ///         ones: the counts the cap is judged by (R4.21).
     struct Voucher {
         address payer;
         address agent;
         uint64 epoch;
         uint256 cumulative;
+        uint64 lines;
+        uint64 passedLines;
         bytes32 receiptsRoot;
     }
 
@@ -167,8 +180,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── constants
 
-    bytes32 public constant VOUCHER_TYPEHASH =
-        keccak256("Voucher(address payer,address agent,uint64 epoch,uint256 cumulative,bytes32 receiptsRoot)");
+    bytes32 public constant VOUCHER_TYPEHASH = keccak256(
+        "Voucher(address payer,address agent,uint64 epoch,uint256 cumulative,uint64 lines,uint64 passedLines,bytes32 receiptsRoot)"
+    );
 
     /// @notice A payer's withdrawal waits this many epochs, so it cannot leave ahead of what
     ///         its agents signed (§27.1 step 5).
@@ -217,13 +231,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         long since decayed to the floor, so it snaps there (§6 informative: quiet sits at the floor).
     uint64 private constant MAX_CATCHUP = 120;
 
-    // Domain proofs (R4.14). A site names its wallet in a TXT record at `_unbrowse.<domain>`, one of whose strings is
-    // `wallet=0x` and the wallet's 40 hex digits.
-    bytes4 private constant VERIFY_RRSET = bytes4(keccak256("verifyRRSet((bytes,bytes)[])"));
-    bytes private constant RECORD_LABEL = "\x09_unbrowse";
-    bytes9 private constant WALLET_KEY = "wallet=0x";
-    uint256 private constant TXT_IN = 0x00100001; // a record's type, TXT (16), and class, IN (1)
-
     // ─────────────────────────────────────────────────────────────── state
 
     /// @notice The fee currency: USDC (spec §41). Deposits, claims and the split settle in it.
@@ -249,6 +256,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice How many epochs after a domain's wallet is proven its escrow is released to it and its later shares are
     ///         paid to it directly (R4.14, `escrow.wait`, OPEN in the spec; the node deploys with 14).
     uint64 public immutable escrowWait;
+    /// @notice The free-failure cap claims are judged by (R4.20 to R4.25), made by this contract's constructor, so its
+    ///         code is part of this contract's. Its `failFree` and `chargeableFailures` say whether a payer's failed line
+    ///         is free; only this contract writes to it, in claims.
+    FailureCap public immutable failures;
     /// @notice The most trial credit one payer may be granted over its life (R9.21, `onboarding.credit`): $0.10, in
     ///         this deployment's USDC.
     uint256 public immutable creditCap;
@@ -406,6 +417,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error AgentExpired();
     error OutsideClaimWindow();
     error BadProof();
+    /// @notice A failed line within its payer's free-failure cap: it pays nobody (R4.20).
     error LineFailed();
     error LineSpent();
     error OverCumulative();
@@ -451,6 +463,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         pool = pool_;
         dnssec = address(new FixedDNSSEC(anchors_));
         escrowWait = escrowWait_;
+        failures = new FailureCap();
         // $0.10 and $5.00 in the USDC's own units (Annex A `onboarding.credit`, `onboarding.eligibility_deposit`).
         uint256 dollar = 10 ** IERC20Metadata(address(usdc_)).decimals();
         creditCap = dollar / 10;
@@ -1249,88 +1262,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return (st.wallet, st.since + escrowWait, st.inception);
     }
 
-    /// @dev Checks a DNSSEC proof with the verifier and reads the wallet the proven record names for `name` (canonical,
-    ///      without the trailing dot), with the inception of the record's signature. The verifier's own reason is
-    ///      passed on when it refuses.
-    function _proven(bytes memory name, bytes calldata proof) private view returns (address wallet, uint32 inception) {
-        (bool ok, bytes memory ret) = dnssec.staticcall(bytes.concat(VERIFY_RRSET, proof));
-        bytes memory rrs;
-        assembly ("memory-safe") {
-            if iszero(ok) { revert(add(ret, 32), mload(ret)) }
-            // `(bytes rrs, uint32 inception)`, as the verifier encodes it.
-            rrs := add(add(ret, 32), mload(add(ret, 32)))
-            inception := mload(add(ret, 64))
-        }
-        bytes32 owner = keccak256(_recordName(name));
-        uint256 ownerLen = name.length + 12;
-        // Every record in the proven set must be a TXT record of class IN at the domain's own `_unbrowse` name: the
-        // verifier has already checked they share one name and one type, signed by the zone above it.
-        uint256 o;
-        uint256 n = rrs.length;
-        while (o < n) {
-            if (o + ownerLen + 10 > n || _hash(rrs, o, ownerLen) != owner) revert NotTheDomainsRecord();
-            o += ownerLen;
-            // type, class, TTL and RDATA length, then the record's character strings, each a length byte and its bytes.
-            if (_word(rrs, o) >> 224 != TXT_IN) revert NotTheDomainsRecord();
-            uint256 end = o + 10 + (_word(rrs, o + 8) >> 240);
-            if (end > n) revert NotTheDomainsRecord();
-            for (o += 10; o < end;) {
-                uint256 len = _word(rrs, o) >> 248;
-                ++o;
-                if (o + len > end) revert NotTheDomainsRecord();
-                if (len == 49 && bytes9(bytes32(_word(rrs, o))) == WALLET_KEY) {
-                    address w = _hexAddress(rrs, o + 9);
-                    if (wallet != address(0) && w != wallet) revert TwoWalletsInRecord();
-                    wallet = w;
-                }
-                o += len;
-            }
-        }
-        if (wallet == address(0)) revert NoWalletInRecord();
-    }
-
-    /// @dev The DNS wire form of `_unbrowse.<name>.`: each label after its length, ending in the root's empty label.
-    function _recordName(bytes memory name) private pure returns (bytes memory w) {
-        uint256 n = name.length;
-        w = bytes.concat(RECORD_LABEL, new bytes(1), name, new bytes(1));
-        uint256 at = 10; // where the current label's length goes
-        for (uint256 i; i <= n; ++i) {
-            if (i == n || name[i] == ".") {
-                if (11 + i - at > 64) revert BadDomain();
-                w[at] = bytes1(uint8(10 + i - at));
-                at = 11 + i;
-            }
-        }
-    }
-
-    /// @dev The 32 bytes of `b` from `at` (past its end, whatever memory follows; callers check lengths first).
-    function _word(bytes memory b, uint256 at) private pure returns (uint256 v) {
-        assembly ("memory-safe") {
-            v := mload(add(add(b, 32), at))
-        }
-    }
-
-    function _hash(bytes memory b, uint256 at, uint256 len) private pure returns (bytes32 h) {
-        assembly ("memory-safe") {
-            h := keccak256(add(add(b, 32), at), len)
-        }
-    }
-
-    /// @dev 40 hex digits, either case, as an address; anything else is no wallet.
-    function _hexAddress(bytes memory b, uint256 at) private pure returns (address) {
-        uint256 v;
-        for (uint256 i; i < 40; ++i) {
-            uint256 c = _word(b, at + i) >> 248;
-            unchecked {
-                uint256 d = c - 48; // a digit, or else past 9 (wrapping below '0')
-                if (d > 9) {
-                    d = (c | 32) - 87; // a letter of either case, a to f as 10 to 15
-                    if (d < 10 || d > 15) revert NoWalletInRecord();
-                }
-                v = v << 4 | d;
-            }
-        }
-        return address(uint160(v));
+    /// @dev Checks a DNSSEC proof and reads the wallet the proven record names for `name`, with the inception of the
+    ///      record's signature: the verifier does both (`FixedDNSSEC.walletOf`), and its reason is passed on when it
+    ///      refuses.
+    function _proven(bytes memory name, bytes calldata proof) private view returns (address, uint32) {
+        return FixedDNSSEC(dnssec).walletOf(name, proof);
     }
 
     // ─────────────────────────────────────────────────────────────── claims
@@ -1338,7 +1274,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice The EIP-712 digest the agent signs, for off-chain code to check its hashing.
     function voucherDigest(Voucher calldata v) public view returns (bytes32) {
         return _hashTypedDataV4(
-            keccak256(abi.encode(VOUCHER_TYPEHASH, v.payer, v.agent, v.epoch, v.cumulative, v.receiptsRoot))
+            keccak256(
+                abi.encode(
+                    VOUCHER_TYPEHASH, v.payer, v.agent, v.epoch, v.cumulative, v.lines, v.passedLines, v.receiptsRoot
+                )
+            )
         );
     }
 
@@ -1360,7 +1300,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         );
     }
 
-    /// @notice Claims passed receipt lines, one or many in one transaction, so a claim's write cost stays below what it
+    /// @notice Claims receipt lines, one or many in one transaction: passed ones, and failed ones past their payer's
+    ///         free-failure cap, which pay as passed lines (R4.22; `failures.chargeableFailures` says how many), so a claim's write cost stays below what it
     ///         pays (§27.8). All or nothing. A voucher repeated on consecutive items is checked once. Anyone may submit;
     ///         payees are paid wherever the lines say, never to the submitter.
     /// @dev The one way to claim: a single line is a batch of one. A second entry point for one line would carry its own
@@ -1409,13 +1350,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     function _claim(Voucher calldata v, Line calldata line, bytes32[] calldata proof, Owed memory o) private {
         _accrue();
-        if (!line.passed) revert LineFailed();
         bytes32 leaf = lineLeaf(line);
         if (!MerkleProof.verifyCalldata(proof, v.receiptsRoot, leaf)) revert BadProof();
 
         bytes32 key = keccak256(abi.encode(v.payer, v.agent, v.epoch, leaf));
         if (spentLine[key]) revert LineSpent();
         spentLine[key] = true;
+        // Counts the voucher's lines, and lets a failed line through only past its payer's cap (R4.20, R4.22): within
+        // it this reverts LineFailed, so a free failure takes nothing from the deposit, the credit or the key's cap.
+        failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed);
 
         uint256 amount = line.amount;
         uint256 claimed = _claimed[v.payer][v.agent][v.epoch] + amount;

@@ -115,18 +115,29 @@ bond base price (§3).
 | Withdraw | `withdraw` | 47,131 | 0.0012 | the amount comes back | Owner, 2 epochs later | no |
 | Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Owner, when making a key (window, or `unbrowse-node agent new`) | yes |
 | Revoke an agent key | `revokeAgent` | 31,466 | 0.0008 | | Owner (`agent_revoke`) | yes |
-| Claim one line, the first ever for its contributor and server | `claimBatch` of one | 733,963 | 0.018 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once | yes |
-| Claim one line, later | `claimBatch` of one | 299,127 (a contributor short of its bond, one server) | 0.0075 | the fee | the same | yes |
-| Claim one credit line | `claimBatch` of one | 122,556 (31 October 2026) | 0.0031 | the fee, from the trial credit, back to its granter; pays nobody | the same | yes |
-| Claim 10 lines in one batch | `claimBatch` | 780,960 (78,096 a line) | 0.020 (0.0020 a line) | the fees | the same | yes |
-| Claim 20 lines in one batch | `claimBatch` | 1,320,635 (66,032 a line) | 0.033 (0.0017 a line) | the fees | the same | yes |
-| Claim 40 lines in one batch | `claimBatch` | 2,415,230 (60,381 a line) | 0.060 (0.0015 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) | yes |
-| Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,486,761 | 0.037 | the fees | the same | yes |
+| Claim one line, the first ever for its contributor and server | `claimBatch` of one | 790,603 | 0.020 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once | yes |
+| Claim one line, later | `claimBatch` of one | 321,456 (a contributor short of its bond, one server) | 0.0080 | the fee | the same | yes |
+| Claim one credit line | `claimBatch` of one | 138,968 | 0.0035 | the fee, from the trial credit, back to its granter; pays nobody | the same | yes |
+| Claim 10 lines in one batch | `claimBatch` | 831,280 (83,128 a line) | 0.021 (0.0021 a line) | the fees | the same | yes |
+| Claim 20 lines in one batch | `claimBatch` | 1,409,205 (70,460 a line) | 0.035 (0.0018 a line) | the fees | the same | yes |
+| Claim 40 lines in one batch | `claimBatch` | 2,580,442 (64,511 a line) | 0.065 (0.0016 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) | yes |
+| Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,554,156 | 0.039 | the fees | the same | yes |
 | Claim lines this node served | `claimBatch` | as above | | | Node, once the line's window is half over and its payer hasn't claimed it (`chain::claim_owed`) | yes |
 
 There is one claim, `claimBatch`: a single line is a batch of one. The single-line `claim` was removed on 31 October
-2026 because its own copy of the claim's code pushed Settlement past EIP-170's size limit; the figures above were
-measured with it and differ from a batch of one by a few hundred gas.
+2026 because its own copy of the claim's code pushed Settlement past EIP-170's size limit. The claim figures above
+were measured on 31 October 2026 with the free-failure cap (below), which adds a call to `FailureCap.count` to every
+line: about 22,000 gas to a claim of one line and 4,000 to each line after.
+
+**Failed lines.** A line whose call failed is written at its fee, as a passed one is, and the voucher's total covers
+it. While the payer is within the free-failure cap (R4.20 to R4.25), the payer's failed lines over the last 30
+voucher epochs at most 25% of its lines there and never fewer than 5, a failed line pays nobody: the contract refuses
+to claim it (`LineFailed`), so it never leaves the deposit or the credit. Past the cap a failed line pays as a passed
+one, under the same split. Settlement judges this with `FailureCap`, a helper its constructor makes (`failures()`),
+from the counts each voucher carries: `lines`, every line so far, and `passedLines`, the passed ones. The node reads
+`chargeableFailures` there before a claim and sends only as many failed lines as are past the cap, oldest first
+(`chain::claim`); a serving node does the same for the failed lines it holds (`chain::claim_owed`). A failed line
+keeps the room its call took under the key's cap and the deposit, so one past the cap can always be paid.
 
 The fee itself never leaves the node as a transaction: an agent's paid fetch adds a line to its running voucher, and
 the claim moves the fee from the deposit. A claim is expensive because it buys UNB through the pool: once for the
@@ -134,7 +145,7 @@ bond of each earner still short of its target, and once for the burn share (§3)
 it carries, so a line in a batch costs a fifth of a claim of one. The payer's node sends the claims for its own agents'
 lines, so **the payer pays the claim's gas**.
 
-**When the node claims.** The claim model is `chain::CLAIM_GAS`: 100,000 gas a claim, 56,000 a line and 78,000 for each
+**When the node claims.** The claim model is `chain::CLAIM_GAS`: 110,000 gas a claim, 58,000 a line and 79,000 for each
 wallet it pays (measured, §8). Each minute the node claims an agent's lines for an epoch once their gas, at the chain's
 gas price, is at most a tenth of what they pay (`claim_gas_share` in Settings, 0.1), once they fill a batch of 40, and
 whatever they pay on the first pass after their epoch ends (`chain::claim_due`). A finished epoch takes no more lines,
@@ -170,7 +181,7 @@ to about 2.8 million gas after a long quiet spell.
 
 | Action | Call | Gas (measured) | ≈ USDC | When |
 |---|---|---:|---:|---|
-| Deploy a network's contracts | on Arc testnet: test UNB, the pool, mint UNB, approve both, seed the pool from the deployer's USDC, Settlement on Arc's USDC (its constructor makes the DNSSEC verifier), and the account delegate `UnbrowseAccount` (`chain::deploy_as`). On Arc mainnet the test UNB's deploy and mint drop out: the seed's UNB comes from the deployer's own | 8,070,671 before the verifier; Settlement alone is now 7,922,753 | 0.202 before; about 0.33 now | Operator, once per network, by hand (`unbrowse-node chain deploy --pool <usdc> <unb>`, [OPERATIONS.md](OPERATIONS.md)) |
+| Deploy a network's contracts | on Arc testnet: test UNB, the pool, mint UNB, approve both, seed the pool from the deployer's USDC, Settlement on Arc's USDC (its constructor makes the DNSSEC verifier and the free-failure cap), and the account delegate `UnbrowseAccount` (`chain::deploy_as`). On Arc mainnet the test UNB's deploy and mint drop out: the seed's UNB comes from the deployer's own | 11,535,552; Settlement alone is 8,624,605 (31 October 2026) | 0.29 | Operator, once per network, by hand (`unbrowse-node chain deploy --pool <usdc> <unb>`, [OPERATIONS.md](OPERATIONS.md)) |
 | Deploy a devnet's contracts | test USDC too, both tokens minted for the seed | 8,727,294 | 0.218 | The devnet, by itself, when it starts |
 | Deploy a replacement stand-in pool | `new UnbPool` | 1,241,575 | 0.031 | Operator |
 | Add liquidity (first) | `addLiquidity` | 200,046 | 0.0050 | Anyone; the deploy seeds the pool with what `--pool <usdc> <unb>` names, the USDC from the deployer's own (never assumed beside Arc's USDC), and a devnet with 1,000,000 of each |
@@ -315,12 +326,12 @@ The day at the cap is measured. The typical day is an assumption about how many 
 
 | | Claims | Gas | ≈ USDC | Share of what they pay |
 |---|---|---:|---:|---:|
-| Before: each line claimed within a minute | 20 claims of one line | 5,982,540 | 0.150 | 75% |
-| Now: one claim after the day ends | 1 claim of 20 lines | 1,320,635 | 0.033 | 17% |
-| Now, the lines paying 20 different contributors | 1 claim of 20 lines | about 2,858,000 | 0.071 | 36% |
+| Before: each line claimed within a minute | 20 claims of one line | 6,429,120 | 0.161 | 80% |
+| Now: one claim after the day ends | 1 claim of 20 lines | 1,409,205 | 0.035 | 18% |
+| Now, the lines paying 20 different contributors | 1 claim of 20 lines | about 2,929,000 | 0.073 | 37% |
 
 The first two rows are measured, one contributor short of its bond and one server; the third is the claim model's.
-The gas per line falls from 299,127 to 66,032.
+The gas per line falls from 321,456 to 70,460.
 
 ---
 
@@ -417,7 +428,7 @@ checked against Arc testnet's real registry on a fork (§8).
 | | `releaseHold(bytes32)` | `0x9335c28f` |
 | | `authorizeAgent(address,uint256,uint64)` | `0x7e066725` |
 | | `revokeAgent(address)` | `0x7da6ac0d` |
-| | `claimBatch(Voucher[],bytes[],Line[],bytes32[][])`, `Line` with its `credit` flag | `0x7a16be0a` |
+| | `claimBatch(Voucher[],bytes[],Line[],bytes32[][])`, `Voucher` with its `lines` and `passedLines` counts, `Line` with its `credit` flag | `0x2f2f0edd` |
 | | `withdrawVested()` | `0x0ea0783c` |
 
 Never `deposit`, `requestWithdraw`, `withdraw`, `postBond`, `requestUnbond`, `unbond`, `claimEscrow`, `grantCredit`, the
@@ -554,6 +565,13 @@ Found while measuring.
   so an owner who lists routes and pays for them from another of their nodes' credit turns credit into earnings. One
   signup per Privy user, node and owner wallet caps that at one credit per account, and the earnings vest for 14
   epochs, where a fraud proof can still reach them; nothing stronger is built.
+- **A voucher's counts are the payer's own word.** The free-failure cap is judged by the `lines` and `passedLines`
+  the payer's agent key signs, and the contract can't check them against the lines under the voucher's root. An agent
+  that signs a high `passedLines` hides its failures and makes every one free. The spec leaves this to the off-chain
+  estimates (Dawid–Skene and the τ gate); the Lean proofs don't cover the counts.
+- **A free failure holds room it never spends.** A failed line keeps its fee's room under the key's cap for the epoch
+  and the deposit until it is settled, so one past the cap can always be paid. A free one is never claimed, so it
+  holds that room until its window closes: an agent whose calls fail often reaches its cap sooner.
 - **The budget is charged after the fact.** A relay is let through when its estimate at the current price fits what is
   left, and charged what its receipt says, so the last relay can take the budget a little below zero. A relay that
   reverts on chain (its state changed after the simulation) is charged too.
@@ -595,6 +613,8 @@ Found while measuring.
 - **The fee credit's own cost:** it adds about 44 gas to every Settlement call (one more function to dispatch past) and
   2,175 to each claim (reading the payer's credit), and Settlement's deploy grew by 95,573 gas; the delegate's deploy
   is 662,757 (`settlement-gas.sh`). §2's other figures were measured before the credit and are low by that much.
+- **The free-failure cap's own cost:** the claim rows of §2 and §4 and the deploy were measured with it on 31 October
+  2026, by `claim_gas` and `settlement-gas.sh`; the other rows were measured before it.
 - **The forge gas report:** `forge test --match-path 'test/lean/*' --gas-report` in `unbrowse-settlement`: 263 tests
   with the delegate's, the fee credit's and the 6-decimal runs, all passing. It gave each function's range (before the
   credit): `listEntry` 26,570–180,219, `claim` up to 2,373,765, `claimBatch` up

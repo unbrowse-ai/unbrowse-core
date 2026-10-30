@@ -69,8 +69,9 @@ identity, and they share its record, bond and earnings (R1.12, R7.22). See [Iden
   (R1.16, R4.5). Settlement keys everything by the node's own address, the root key's: deposit, bond, earnings and
   listings all sit at that address ([MONEY.md §1](../MONEY.md#1-three-balances)).
 - The spec's server is paid on a passed line only, and on a failed one its share is burned (R4.3, R4.22). In the code a
-  failed line pays nothing at all, so nothing is burned for it either: `_claim` reverts a line not marked passed
-  (`LineFailed`). See [Payments and UNB](payments-and-unb.md).
+  failed line within the payer's free-failure cap pays nothing at all, so nothing is burned for it either (`_claim`
+  reverts it `LineFailed`), and one past the cap pays every share as a passed line does. See
+  [Payments and UNB](payments-and-unb.md).
 - One identity, many nodes: each node runs as index 0 of its identity (`peers::INDEX`), so a second node of the same
   owner is a second identity today ([NETWORK.md §13](../NETWORK.md#13-not-built-yet)). Admission already allows up to
   16 per identity (`crates/net/src/admission.rs`).

@@ -74,6 +74,14 @@ sol! {
         function anchors() external view returns (bytes);
     }
 }
+sol! {
+    /// What the node reads of Settlement's free-failure cap (`FailureCap`, made by Settlement's own constructor at
+    /// `failures()`, so its code is part of Settlement's): how many of a payer's failed lines a claim may charge now.
+    #[sol(rpc)]
+    interface FailureCap {
+        function chargeableFailures(address payer, address agent, uint64 epoch, uint64 lines, uint64 passedLines) external view returns (uint256);
+    }
+}
 
 /// The devnet's port; `UNBROWSE_DEVNET_PORT` moves it (tests run their own chain beside the app's).
 fn port() -> u16 {
@@ -1804,18 +1812,20 @@ pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposi
 
 impl Reserved {
     /// Writes the line of a use of another contributor's `entry`, naming the node that served its body (or none), in
-    /// the place the call took: passed, at the amount reserved, or failed, at none. The place is given back either way.
-    /// It is the only line a node writes: a route it learned itself is free to its own agents.
+    /// the place the call took, at the amount reserved, passed or failed: a failed line is free while its payer is
+    /// within the free-failure cap and charged in full past it (R4.20, R4.22), so it keeps the room the call took. The
+    /// place is given back either way. It is the only line a node writes: a route it learned itself is free to its own
+    /// agents.
     pub fn network_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
         self.open = false;
         let _one = ledger();
         self.give_back();
         let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, self.spent, self.cap, self.deposit);
         // The place was taken under the same lock before the call reached the site, so the cap and the deposit can't
-        // refuse its passed line now: only a receipt file that can't be read or written can.
+        // refuse its line now: only a receipt file that can't be read or written can.
         if let Err(e) = &written {
-            if passed && (e.contains("cap") || e.contains("deposit")) {
-                sut_unreachable!("a reserved call's passed line was refused for the cap or the deposit after it ran", &serde_json::json!({ "agent": self.agent, "epoch": self.epoch, "error": e }));
+            if e.contains("cap") || e.contains("deposit") {
+                sut_unreachable!("a reserved call's line was refused for the cap or the deposit after it ran", &serde_json::json!({ "agent": self.agent, "epoch": self.epoch, "passed": passed, "error": e }));
             }
         }
         written
@@ -1858,11 +1868,7 @@ pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn add_network_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Option<Address>, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
-    if !passed {
-        let _one = ledger();
-        return write_line(agent, epoch, entry, server.into_iter().collect(), 0.0, false, spent, cap, deposit);
-    }
-    reserve(agent, epoch, amount, spent, cap, deposit)?.network_line(entry, server, true)
+    reserve(agent, epoch, amount, spent, cap, deposit)?.network_line(entry, server, passed)
 }
 
 /// The voucher epoch a receipt file holds, from its name (`<agent>-<epoch>.json`).
@@ -1871,8 +1877,9 @@ fn file_epoch(name: &str) -> Option<u64> {
 }
 
 /// What this node's agents have signed for and not yet seen claimed, in every voucher epoch still claimable at
-/// `epoch`, from the receipts kept in `folder`: all of it can still be drawn from the payer's deposit. A file that
-/// doesn't read is an error: what it holds may be drawn too.
+/// `epoch`, from the receipts kept in `folder`: all of it can still be drawn from the payer's deposit. A failed line
+/// counts too: past the free-failure cap it is charged as a passed one (R4.22), and which failures are free is only
+/// settled when they are claimed. A file that doesn't read is an error: what it holds may be drawn too.
 fn unclaimed(folder: &std::path::Path, epoch: u64) -> Result<f64, String> {
     let files = match std::fs::read_dir(folder) {
         Ok(f) => f,
@@ -1886,12 +1893,12 @@ fn unclaimed(folder: &std::path::Path, epoch: u64) -> Result<f64, String> {
             continue;
         }
         let lines: Vec<Receipt> = store::read_json_strict(&f.path())?;
-        owed += lines.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum::<f64>();
+        owed += lines.iter().filter(|r| !r.claimed).map(|r| r.amount).sum::<f64>();
     }
     Ok(owed)
 }
 
-/// Whether the payer's deposit still covers one more passed line of `amount`, on top of every line its agents signed
+/// Whether the payer's deposit still covers one more line of `amount`, on top of every line its agents signed
 /// that can still be claimed (in `folder`) and every place a call in flight holds. A line past the deposit would make
 /// the claim carrying it revert.
 fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, places: &std::collections::BTreeMap<(u32, u64), f64>) -> Result<(), String> {
@@ -1903,20 +1910,21 @@ fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, p
     Ok(())
 }
 
-/// Whether `extra` more fits under the key's cap for the epoch `all` holds the lines of: every passed line signed for
-/// it counts, claimed or not, or the contract's `spent` plus the unclaimed ones if that is more (lines paid that this
-/// file doesn't hold). A line past the cap is one the contract will never pay.
+/// Whether `extra` more fits under the key's cap for the epoch `all` holds the lines of: every line signed for it
+/// counts, passed or failed, claimed or not, or the contract's `spent` plus the unclaimed ones if that is more (lines
+/// paid that this file doesn't hold). A failed line counts because past the free-failure cap it is charged like a
+/// passed one; a free one only holds room it never spends. A line past the cap is one the contract will never pay.
 fn within_cap(all: &[Receipt], spent: f64, cap: f64, extra: f64) -> Result<(), String> {
-    let signed: f64 = all.iter().filter(|r| r.passed).map(|r| r.amount).sum();
-    let pending: f64 = all.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum();
+    let signed: f64 = all.iter().map(|r| r.amount).sum();
+    let pending: f64 = all.iter().filter(|r| !r.claimed).map(|r| r.amount).sum();
     if signed.max(spent + pending) + extra > cap + 1e-9 {
         return Err(format!("this would pass the key's cap of {cap} USDC for today"));
     }
     Ok(())
 }
 
-/// Writes one line, with `LEDGER` held: a passed one only within the cap and the deposit, counting every other
-/// call's place.
+/// Writes one line, with `LEDGER` held, at its real amount whether it passed or failed, and only within the cap and
+/// the deposit, counting every other call's place: a failed line past the free-failure cap is charged in full.
 #[allow(clippy::too_many_arguments)]
 fn write_line(
     agent: u32,
@@ -1932,15 +1940,13 @@ fn write_line(
     let mut all = receipts(agent, epoch)?;
     {
         let places = held();
-        if passed {
-            within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + amount)?;
-            covered_by(&dir().join("receipts"), epoch, amount, deposit, &places)?;
-        }
+        within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + amount)?;
+        covered_by(&dir().join("receipts"), epoch, amount, deposit, &places)?;
     }
     let r = Receipt {
         index: all.len() as u64,
         route_id: format!("remote:{entry:#x}"),
-        amount: if passed { amount } else { 0.0 },
+        amount,
         passed,
         claimed: false,
         at: store::now(),
@@ -1949,16 +1955,14 @@ fn write_line(
         credit: false,
     };
     all.push(r.clone());
-    // A passed line is written only within the cap as it stands now (a failed one adds nothing, and an owner may
-    // have lowered the cap under lines signed before).
-    if passed {
-        sut_always_less_than_or_equal_to!(
-            all.iter().filter(|r| r.passed).map(|r| r.amount).sum::<f64>(),
-            cap + 1e-9,
-            "a passed line never takes the epoch's signed total past the key's cap",
-            &serde_json::json!({ "agent": agent, "epoch": epoch })
-        );
-    }
+    // A line is written only within the cap as it stands now (an owner may have lowered the cap under lines signed
+    // before; a line kept from before failed lines carried their amount adds nothing).
+    sut_always_less_than_or_equal_to!(
+        all.iter().map(|r| r.amount).sum::<f64>(),
+        cap + 1e-9,
+        "a line never takes the epoch's signed total past the key's cap",
+        &serde_json::json!({ "agent": agent, "epoch": epoch, "passed": passed })
+    );
     store::write_json(&receipts_path(agent, epoch), &all)?;
     Ok(r)
 }
@@ -2009,15 +2013,23 @@ pub fn proves(root: FixedBytes<32>, leaf: FixedBytes<32>, proof: &[FixedBytes<32
 mod typed {
     alloy::sol! {
         /// The running voucher as EIP-712 types it; the same struct as the contract's `Voucher`.
-        struct Voucher { address payer; address agent; uint64 epoch; uint256 cumulative; bytes32 receiptsRoot; }
+        struct Voucher { address payer; address agent; uint64 epoch; uint256 cumulative; uint64 lines; uint64 passedLines; bytes32 receiptsRoot; }
     }
 }
 
 /// The EIP-712 digest the agent key signs for a running voucher: the contract's `voucherDigest`, computed here.
 pub fn voucher_digest(d: &Deployment, v: &LeanSettlement::Voucher) -> FixedBytes<32> {
     use alloy::sol_types::SolStruct;
-    typed::Voucher { payer: v.payer, agent: v.agent, epoch: v.epoch, cumulative: v.cumulative, receiptsRoot: v.receiptsRoot }
-        .eip712_signing_hash(&domain(d))
+    typed::Voucher {
+        payer: v.payer,
+        agent: v.agent,
+        epoch: v.epoch,
+        cumulative: v.cumulative,
+        lines: v.lines,
+        passedLines: v.passedLines,
+        receiptsRoot: v.receiptsRoot,
+    }
+    .eip712_signing_hash(&domain(d))
 }
 
 /// Sorted-pair Merkle tree over already-hashed leaves (OpenZeppelin's MerkleProof convention). Returns the root
@@ -2059,6 +2071,16 @@ pub struct Running {
     pub proofs: Vec<Vec<FixedBytes<32>>>,
 }
 
+/// The running voucher over `lines`, unsigned. Its total is every line's own units, failed lines included, so it
+/// covers each line it signs, and a failed line past the free-failure cap can be charged (R4.22); a free failure is
+/// never charged, because the contract takes a failed line only past the cap. It counts every line and the passed
+/// ones (R3.13), the counts the contract judges the cap by (R4.21).
+pub fn voucher_over(payer: Address, agent: Address, epoch: u64, lines: &[LeanSettlement::Line], root: FixedBytes<32>) -> LeanSettlement::Voucher {
+    let cumulative = lines.iter().fold(U256::ZERO, |t, l| t.saturating_add(l.amount));
+    let passed = lines.iter().filter(|l| l.passed).count();
+    LeanSettlement::Voucher { payer, agent, epoch, cumulative, lines: lines.len() as u64, passedLines: passed as u64, receiptsRoot: root }
+}
+
 /// Signs the agent's running voucher for `epoch`, over the lines written so far: one written since waits for the
 /// next voucher. Every line names its holders as it is written; one kept from before names none, as it always did.
 pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<Running>, String> {
@@ -2071,9 +2093,7 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
     let agent_key = agent_signer(keys, agent)?;
     let lines: Vec<_> = receipts.iter().map(|r| line_of(r, d.usdc_decimals)).collect();
     let (root, proofs) = merkle(&lines.iter().map(line_leaf).collect::<Vec<_>>());
-    // The total of the lines' own units, so the voucher always covers every line it signs.
-    let cumulative = lines.iter().filter(|l| l.passed).fold(U256::ZERO, |t, l| t.saturating_add(l.amount));
-    let voucher = LeanSettlement::Voucher { payer: me, agent: agent_key.address(), epoch, cumulative, receiptsRoot: root };
+    let voucher = voucher_over(me, agent_key.address(), epoch, &lines, root);
     let sig = agent_key.sign_hash_sync(&voucher_digest(&d, &voucher)).map_err(|e| e.to_string())?;
     Ok(Some(Running { voucher, sig: Bytes::from(sig.as_bytes().to_vec()), lines, proofs }))
 }
@@ -2101,13 +2121,14 @@ impl ClaimGas {
 
 /// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
-/// it). One contributor whose bond is short and one server: about 299,100 gas for 1 line, 781,000 for 10 and
-/// 2,415,200 for 40 (54,260 a line past the first). Ten contributors, each short of its bond, and one server: about
-/// 1,486,800 for 10 lines, some 78,000 for each wallet past the first two. The forge gas report's 64-line batch agrees: 67,903 a line inside
+/// it). One contributor whose bond is short and one server: about 321,500 gas for 1 line, 831,300 for 10 and
+/// 2,580,400 for 40 (57,900 a line past the first), each line counted by the free-failure cap (`FailureCap.count`).
+/// Ten contributors, each short of its bond, and one server: about 1,554,200 for 10 lines, some 79,000 for each wallet
+/// past the first two (31 October 2026). The forge gas report's 64-line batch agrees: 67,903 a line inside
 /// the call, with a server each (`test_claimBatch_64LinesWithAServerFitWellUnderABlock`). An earner's very first claim
 /// writes its storage fresh and costs about 170,000 more, once ever; the model leaves that out, and the write's own
 /// estimate, checked as it is sent, shrinks a batch that can't pay for it (`claim`).
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 100_000, line: 56_000, earner: 78_000 };
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 110_000, line: 58_000, earner: 79_000 };
 
 /// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
 /// is counted as a wallet of its own though two may share a contributor, so this is never below the true number.
@@ -2180,12 +2201,37 @@ async fn claim_size(p: &impl Provider, me: Address, d: &Deployment, lines: &[Lea
     }
 }
 
+/// The unsettled lines a claim sends: every passed one, and the first `charge` failed ones, the failures past the
+/// payer's free-failure cap. Which failures are charged is the payer's to pick: the contract charges only how many are
+/// past the cap, whichever they are, so the oldest go.
+fn chargeable(unsettled: &[Receipt], charge: usize) -> Vec<Receipt> {
+    let mut failed = 0;
+    unsettled
+        .iter()
+        .filter(|r| {
+            r.passed || {
+                failed += 1;
+                failed <= charge
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// How many of `v`'s payer's failed lines a claim under `v` may charge now (`FailureCap.chargeableFailures`, at
+/// Settlement's `failures()`), counting `v`'s own counts as the claim would.
+async fn chargeable_failures(p: &impl Provider, settlement: Address, v: &LeanSettlement::Voucher) -> Result<U256, String> {
+    let cap = LeanSettlement::new(settlement, p).failures().call().await.map_err(|e| e.to_string())?;
+    FailureCap::new(cap, p).chargeableFailures(v.payer, v.agent, v.epoch, v.lines, v.passedLines).call().await.map_err(|e| e.to_string())
+}
+
 /// The lines this node already said the chain won't pay, so each is told once (`claim`).
 static UNPAYABLE: Mutex<std::collections::BTreeSet<(u32, u64, u64)>> = Mutex::new(std::collections::BTreeSet::new());
 
 /// Signs this epoch's running voucher for an agent and claims every passed line not yet spent, including lines for
-/// calls other nodes served: anyone may submit a line, and it pays whom it names. A line its payee already claimed is
-/// marked claimed and skipped. Each line is tried alone, and in order the lines must fit together what the deposit,
+/// calls other nodes served: anyone may submit a line, and it pays whom it names. Failed lines go too, but only as
+/// many as the contract says are past the payer's free-failure cap (`chargeableFailures`, R4.22), oldest first: the
+/// rest are free and are never sent. A line its payee already claimed is marked claimed and skipped. Each line is tried alone, and in order the lines must fit together what the deposit,
 /// the key's cap for the epoch and the voucher still allow, since a batch is all or nothing: one the chain refuses
 /// is left out and told, and one the deposit no longer covers is left for a later try, so neither keeps the others
 /// from being paid. The rest go in batches of at most `CLAIM_BATCH`, or fewer when the node's gas pays for fewer
@@ -2197,7 +2243,21 @@ static UNPAYABLE: Mutex<std::collections::BTreeSet<(u32, u64, u64)>> = Mutex::ne
 pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64, when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
     let d = chain.deployed()?;
-    let open: Vec<Receipt> = receipts(agent, epoch)?.into_iter().filter(|r| r.passed && !r.claimed).collect();
+    let unsettled: Vec<Receipt> = receipts(agent, epoch)?.into_iter().filter(|r| !r.claimed).collect();
+    if unsettled.is_empty() {
+        return Ok(None);
+    }
+    let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
+    let v = &run.voucher;
+    // How many failed lines the chain would charge now, counting this voucher's counts: none while the payer is within
+    // its cap, so a stream of free failures sends nothing.
+    let charge = if unsettled.iter().any(|r| !r.passed) {
+        let read = ProviderBuilder::new().connect_http(url());
+        usize::try_from(chargeable_failures(&read, d.settlement, v).await?).unwrap_or(usize::MAX)
+    } else {
+        0
+    };
+    let open: Vec<Receipt> = chargeable(&unsettled, charge);
     if open.is_empty() {
         return Ok(None);
     }
@@ -2215,14 +2275,15 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             return Ok(None);
         }
     }
-    let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
     let lines: Vec<Receipt> = receipts(agent, epoch)?.into_iter().take(run.lines.len()).collect();
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let s = LeanSettlement::new(d.settlement, &p);
-    let v = &run.voucher;
     let (mut todo, mut spent, mut refused) = (Vec::new(), Vec::new(), Vec::new());
-    let open: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
+    let picked: std::collections::BTreeSet<u64> = open.iter().map(|r| r.index).collect();
+    // Passed lines first, then the failed ones past the cap: a batch takes the voucher's counts on its first line.
+    let mut open: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].claimed && picked.contains(&lines[i].index)).collect();
+    open.sort_by_key(|&i| !lines[i].passed);
     let paid = s.claimedOf(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?;
     let cap = s.termsFor(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?.capPerEpoch;
     // A paid line draws on the payer's whole deposit, a credit line on its trial credit alone.
@@ -2245,9 +2306,10 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             under_cap -= l.amount;
             under_voucher -= l.amount;
             todo.push(i);
-        } else {
+        } else if l.passed {
             refused.push(i);
         }
+        // A failed line the chain no longer charges (another claim took the payer's excess first) is free: left alone.
     }
     // Only the lines this pass settled change, in the file as it stands now.
     let mark = |settled: &[usize]| {
@@ -2364,6 +2426,12 @@ pub struct PaidLine {
     pub agent: Address,
     pub epoch: u64,
     pub cumulative: U256,
+    /// The voucher's counts (R3.13): every line so far, and the passed ones. A line kept from before vouchers counted
+    /// them has none, and its old signature no longer checks.
+    #[serde(default)]
+    pub lines: u64,
+    #[serde(default)]
+    pub passed_lines: u64,
     pub receipts_root: FixedBytes<32>,
     pub signature: Bytes,
     pub index: U256,
@@ -2386,6 +2454,8 @@ impl PaidLine {
             agent: v.agent,
             epoch: v.epoch,
             cumulative: v.cumulative,
+            lines: v.lines,
+            passed_lines: v.passedLines,
             receipts_root: v.receiptsRoot,
             signature: run.sig.clone(),
             index: l.index,
@@ -2399,7 +2469,15 @@ impl PaidLine {
     }
 
     pub fn voucher(&self) -> LeanSettlement::Voucher {
-        LeanSettlement::Voucher { payer: self.payer, agent: self.agent, epoch: self.epoch, cumulative: self.cumulative, receiptsRoot: self.receipts_root }
+        LeanSettlement::Voucher {
+            payer: self.payer,
+            agent: self.agent,
+            epoch: self.epoch,
+            cumulative: self.cumulative,
+            lines: self.lines,
+            passedLines: self.passed_lines,
+            receiptsRoot: self.receipts_root,
+        }
     }
 
     pub fn line(&self) -> LeanSettlement::Line {
@@ -2452,7 +2530,9 @@ fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
 /// line already spent (its payer claimed it) or outside its claim window is dropped. One whose voucher is no longer
 /// enough (later lines were claimed under a newer voucher) is kept until its window closes, since the payer's own
 /// claim with the newer voucher pays it. Lines that pass alone but not together (between them they pass their
-/// voucher or the payer's deposit) are claimed one by one, so none holds up the others.
+/// voucher or the payer's deposit) are claimed one by one, so none holds up the others. A failed line is tried only
+/// while the contract says its payer has failures past the free-failure cap to charge (`chargeableFailures`), and no
+/// more of one payer's than that: a free failure is kept, unclaimable, until its window closes.
 ///
 /// The payer's own claim pays these lines, and its node sends it once its stream is over (`claim`), so the serving
 /// node's claim is the line's backstop: unless the owner asks for it now, it waits until the line's window is half
@@ -2476,11 +2556,24 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
         }
     }
     let (mut todo, mut gone) = (Vec::new(), Vec::new());
+    // Failed lines each payer may still be charged for, read the first time one of its failed lines comes up.
+    let mut charge: std::collections::BTreeMap<Address, U256> = std::collections::BTreeMap::new();
     for o in all {
         let (v, l) = (o.voucher(), o.line());
         if now > o.epoch.saturating_add(1) || o.epoch > now || s.spentLine(spent_key(&v, line_leaf(&l))).call().await.map_err(|e| e.to_string())? {
             gone.push(owed_key(&o));
             continue;
+        }
+        if !l.passed {
+            let left = match charge.get(&o.payer) {
+                Some(n) => *n,
+                None => chargeable_failures(&p, d.settlement, &v).await?,
+            };
+            if left.is_zero() {
+                charge.insert(o.payer, left);
+                continue;
+            }
+            charge.insert(o.payer, left - U256::from(1u64));
         }
         if one_line!(s, v, o.signature, l, o.proof).call().await.is_ok() {
             todo.push(o);
@@ -3356,8 +3449,8 @@ mod tests {
         assert_eq!(log_windows(u64::MAX - 3, u64::MAX), vec![(u64::MAX - 3, u64::MAX)], "the last block ends the read");
     }
 
-    /// Every agent's passed, unclaimed lines in epochs still claimable count against the deposit; failed, claimed
-    /// and lapsed lines don't.
+    /// Every agent's unclaimed lines in epochs still claimable count against the deposit, a failed one too (past the
+    /// free-failure cap it is charged); claimed and lapsed lines don't.
     #[test]
     fn a_line_is_never_signed_past_the_payers_deposit() {
         let folder = std::env::temp_dir().join(format!("unbrowse-covers-test-{}", std::process::id()));
@@ -3373,7 +3466,7 @@ mod tests {
             credit: false,
         };
         store::write_json(&folder.join("0-9.json"), &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
-        store::write_json(&folder.join("1-10.json"), &vec![line(3.0, true, false)]).unwrap();
+        store::write_json(&folder.join("1-10.json"), &vec![line(2.0, true, false), line(1.0, false, false)]).unwrap();
         store::write_json(&folder.join("1-8.json"), &vec![line(100.0, true, false)]).unwrap(); // its window has closed
         let none = std::collections::BTreeMap::new();
         assert_eq!(unclaimed(&folder, 10), Ok(7.0));
@@ -3435,10 +3528,69 @@ mod tests {
         let mut indexes: Vec<u64> = lines.iter().map(|r| r.index).collect();
         indexes.sort();
         assert_eq!(indexes, [0, 1, 2], "indexes stay dense and unique");
-        // A failed use writes its line at nothing and gives its place back.
+        // A failed use writes its line at its fee and keeps the room: past the free-failure cap it is charged.
         let failed = reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).unwrap().network_line(entry_id("route-a"), None, false).unwrap();
-        assert!(!failed.passed && failed.amount == 0.0);
-        assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_ok(), "0.9 signed, 0.1 still fits");
+        assert!(!failed.passed && (failed.amount - 0.1).abs() < 1e-12);
+        assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_err(), "0.9 passed and 0.1 failed: the cap is full");
+    }
+
+    /// A voucher counts every line and the passed ones (R3.13), and its total covers every line, failed ones too, so
+    /// a failure past the free-failure cap can be charged (R4.22).
+    #[test]
+    fn a_voucher_counts_its_lines_and_covers_its_failures() {
+        let l = |index: u64, amount: u64, passed: bool| LeanSettlement::Line { index: U256::from(index), entryId: entry_id("route-a"), amount: U256::from(amount), passed, holders: vec![], credit: false };
+        let lines = [l(0, 10, true), l(1, 5, false), l(2, 7, true), l(3, 3, false)];
+        let v = voucher_over(Address::repeat_byte(1), Address::repeat_byte(2), 9, &lines, FixedBytes::repeat_byte(3));
+        assert_eq!((v.lines, v.passedLines), (4, 2));
+        assert_eq!(v.cumulative, U256::from(25u64), "the total is every line's, failed ones included");
+        let none = voucher_over(Address::ZERO, Address::ZERO, 9, &[], FixedBytes::ZERO);
+        assert_eq!((none.lines, none.passedLines, none.cumulative), (0, 0, U256::ZERO));
+    }
+
+    /// The node signs the digest the contract checks: the EIP-712 hash of the voucher type with its counts, computed
+    /// here by hand from the contract's type string.
+    #[test]
+    fn the_voucher_digest_is_the_contracts() {
+        use alloy::sol_types::SolValue;
+        let d = Deployment { settlement: Address::repeat_byte(9), chain_id: 5042, ..Default::default() };
+        let v = LeanSettlement::Voucher {
+            payer: Address::repeat_byte(1),
+            agent: Address::repeat_byte(2),
+            epoch: 20_717,
+            cumulative: U256::from(22u64),
+            lines: 3,
+            passedLines: 2,
+            receiptsRoot: FixedBytes::repeat_byte(4),
+        };
+        let typehash = keccak256(b"Voucher(address payer,address agent,uint64 epoch,uint256 cumulative,uint64 lines,uint64 passedLines,bytes32 receiptsRoot)");
+        let strukt = keccak256((typehash, v.payer, v.agent, v.epoch, v.cumulative, v.lines, v.passedLines, v.receiptsRoot).abi_encode_params());
+        let dom = keccak256(
+            (
+                keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256(b"Unbrowse Settlement"),
+                keccak256(b"1"),
+                U256::from(d.chain_id),
+                d.settlement,
+            )
+                .abi_encode_params(),
+        );
+        assert_eq!(voucher_digest(&d, &v), keccak256([&b"\x19\x01"[..], dom.as_slice(), strukt.as_slice()].concat()));
+        let mut fewer = v.clone();
+        fewer.passedLines = 3;
+        assert_ne!(voucher_digest(&d, &fewer), voucher_digest(&d, &v), "the counts are signed");
+    }
+
+    /// A claim sends every passed line and only as many failed ones as the chain says are past the payer's cap,
+    /// oldest first; the rest are free and never sent.
+    #[test]
+    fn a_claim_sends_only_the_failures_past_the_cap() {
+        let r = |index: u64, passed: bool| Receipt { index, ..line(0.1, passed, false) };
+        let all = [r(0, true), r(1, false), r(2, true), r(3, false), r(4, false)];
+        let picked = |n: usize| chargeable(&all, n).iter().map(|r| r.index).collect::<Vec<_>>();
+        assert_eq!(picked(0), [0, 2], "within the cap no failure goes");
+        assert_eq!(picked(1), [0, 1, 2]);
+        assert_eq!(picked(2), [0, 1, 2, 3]);
+        assert_eq!(picked(9), [0, 1, 2, 3, 4]);
     }
 
     /// A line is filed under the voucher epoch its place was taken in, the one its cap was read for, never under an
@@ -3669,7 +3821,7 @@ mod tests {
             let s = LeanSettlement::new(d.settlement, &p);
             let me = owner_address(&keys).unwrap();
             let agent = agent_signer(&keys, 0).unwrap().address();
-            let v = LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: d.fee_units(1.5), receiptsRoot: keccak256(b"receipts") };
+            let v = LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: d.fee_units(1.5), lines: 3, passedLines: 2, receiptsRoot: keccak256(b"receipts") };
             assert_eq!(voucher_digest(&d, &v), s.voucherDigest(v.clone()).call().await.unwrap(), "voucher digest");
             for holders in [vec![], vec![me], vec![me, agent]] {
                 let l = LeanSettlement::Line { index: U256::from(3), entryId: entry_id("route-a"), amount: d.fee_units(0.5), passed: true, holders, credit: false };
@@ -3826,6 +3978,42 @@ mod tests {
             authorize(&chain, &keys, a, 100.0, 0).await.unwrap();
         }
         (home, env, chain, keys)
+    }
+
+    /// The node claims a failed line only past its payer's free-failure cap, read from the chain's `FailureCap`
+    /// (R4.20 to R4.22): a fresh payer fails free 5 times, and the 6th is charged as a passed line. The free ones are
+    /// never sent and stay unclaimed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn only_failures_past_the_cap_are_claimed_on_a_local_chain() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let (home, _env, chain, keys) = payer_on_a_devnet("free-failures", 0.01, 1).await;
+        let d = chain.deployed().unwrap();
+        let p = ProviderBuilder::new().connect_http(url());
+        let s = LeanSettlement::new(d.settlement, &p);
+        let me = owner_address(&keys).unwrap();
+        let a = agent_signer(&keys, 0).unwrap().address();
+        let epoch = current_epoch(&chain).await.unwrap();
+        let claimed_on_chain = || async { d.usdc_f(s.claimedOf(me, a, epoch).call().await.unwrap()) };
+        let settled = || receipts(0, epoch).unwrap().iter().filter(|r| r.claimed).map(|r| r.index).collect::<Vec<_>>();
+        for passed in [true, false, false, false, false, false, false, true] {
+            add_receipt(0, epoch, "route-a", 0.01, passed, 0.0, 100.0, 1_000.0).unwrap();
+        }
+        // 8 lines, 6 failed: max(8, 20) · 25% = 5 are free, so one failed line is charged, the oldest.
+        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+        assert!((claimed_on_chain().await - 0.03).abs() < 1e-9, "two passed lines and one failed past the cap");
+        assert_eq!(settled(), [0, 1, 7]);
+        assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "the free failures are never sent");
+        // A 7th failure is past the cap too.
+        add_receipt(0, epoch, "route-a", 0.01, false, 0.0, 100.0, 1_000.0).unwrap();
+        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+        assert!((claimed_on_chain().await - 0.04).abs() < 1e-9);
+        assert_eq!(settled(), [0, 1, 2, 7]);
+        let cap = s.failures().call().await.unwrap();
+        let counts = FailureCap::new(cap, &p).chargeableFailures(me, a, epoch, 9, 2).call().await.unwrap();
+        assert!(counts.is_zero(), "nothing more to charge");
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The claim loop's pass over one agent, as `claim_all` makes it: the last epoch's lines and this one's, each

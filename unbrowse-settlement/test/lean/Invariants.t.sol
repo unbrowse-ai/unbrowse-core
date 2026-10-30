@@ -67,6 +67,19 @@ contract SettlementHandler is Test {
     mapping(address => uint64) public leftUntil;
     mapping(address => bool) public hasLeft;
     bool public leftPaidWrong;
+    /// The free-failure cap, modelled here apart from the contract: by payer and voucher epoch, the lines and failed
+    /// lines its agent signed so far, and for the main payer, by voucher epoch, those a successful claim put on chain
+    /// and the failed lines charged. A batch the model says may charge its failed lines that the contract refuses, or a
+    /// failed line past the model's excess that the contract charges, is a breach.
+    mapping(address => mapping(uint64 => uint256)) private _signedLines;
+    mapping(address => mapping(uint64 => uint256)) private _signedFailed;
+    mapping(uint64 => uint256) private _recordedLines;
+    mapping(uint64 => uint256) private _recordedFailed;
+    mapping(uint64 => uint256) private _charged;
+    uint256 public failedCharged;
+    uint256 public freeRefused;
+    bool public capMismatch;
+    bool public freeFailureCharged;
 
     constructor(LeanSettlement s_, UNB unb_, USDC usdc_, UnbPool pool_) {
         (s, unb, usdc, pool) = (s_, unb_, usdc_, pool_);
@@ -221,37 +234,126 @@ contract SettlementHandler is Test {
         }
     }
 
-    /// Signs one running voucher over `ls` for payer `p`'s key `pk` and claims every line in one batch.
-    function _claimAs(address p, uint256 pk, uint64 e, LeanSettlement.Line[] memory ls, uint256 total) private {
-        uint256 k = ls.length;
-        bytes32[] memory leaves = new bytes32[](k);
-        for (uint256 i; i < k; ++i) {
-            leaves[i] = s.lineLeaf(ls[i]);
-        }
-        address a = vm.addr(pk);
-        LeanSettlement.Voucher memory v =
-            LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + total, Merkle.root(leaves));
+    /// Signs one running voucher over `ls` for payer `p`'s key `pk`, covering `total` more than was claimed, and
+    /// counting every line its key signed this epoch and the passed ones, as the node's does.
+    function _voucherOver(address p, uint256 pk, uint64 e, LeanSettlement.Line[] memory ls, uint256 total)
+        private
+        returns (LeanSettlement.Voucher memory v, bytes memory sig, bytes32[] memory leaves)
+    {
+        leaves = _countLines(p, e, ls);
+        v = _countedVoucher(p, vm.addr(pk), e, total, Merkle.root(leaves));
         (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
-        bytes memory sig = abi.encodePacked(sr, ss, sv);
-        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](k);
-        bytes[] memory sigs = new bytes[](k);
-        bytes32[][] memory proofs = new bytes32[][](k);
-        for (uint256 i; i < k; ++i) {
-            (vs[i], sigs[i], proofs[i]) = (v, sig, Merkle.proof(leaves, i));
-        }
-        s.claimBatch(vs, sigs, ls, proofs);
+        sig = abi.encodePacked(sr, ss, sv);
     }
 
-    /// Claims `n` lines in one batch under a fresh running voucher: each on a random entry, of a random amount, served
-    /// by a random set of servers: the holders, the seeder that holds nothing, and the payer or its agent naming
-    /// themselves. Lines the deposit can't cover are left out. These are paid lines: the payer's credit is never touched.
+    /// The leaves of `ls`, adding each line to what payer `p` signed in `e`.
+    function _countLines(address p, uint64 e, LeanSettlement.Line[] memory ls)
+        private
+        returns (bytes32[] memory leaves)
+    {
+        leaves = new bytes32[](ls.length);
+        for (uint256 i; i < ls.length; ++i) {
+            leaves[i] = s.lineLeaf(ls[i]);
+            _signedLines[p][e] += 1;
+            if (!ls[i].passed) _signedFailed[p][e] += 1;
+        }
+    }
+
+    /// Payer `p`'s voucher from key `a` for `e`, covering `total` more than was claimed, with the counts signed so far.
+    function _countedVoucher(address p, address a, uint64 e, uint256 total, bytes32 root)
+        private
+        view
+        returns (LeanSettlement.Voucher memory)
+    {
+        uint256 lines = _signedLines[p][e];
+        return LeanSettlement.Voucher(
+            p, a, e, s.claimedOf(p, a, e) + total, uint64(lines), uint64(lines - _signedFailed[p][e]), root
+        );
+    }
+
+    /// Claims the lines of `ls` that `take` marks, in one batch under one voucher.
+    function _batch(
+        LeanSettlement.Voucher memory v,
+        bytes memory sig,
+        LeanSettlement.Line[] memory ls,
+        bytes32[] memory leaves,
+        bool[] memory take,
+        uint256 c
+    ) private {
+        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](c);
+        bytes[] memory sigs = new bytes[](c);
+        LeanSettlement.Line[] memory cl = new LeanSettlement.Line[](c);
+        bytes32[][] memory proofs = new bytes32[][](c);
+        uint256 j;
+        for (uint256 i; i < ls.length; ++i) {
+            if (!take[i]) continue;
+            (vs[j], sigs[j], cl[j], proofs[j]) = (v, sig, ls[i], Merkle.proof(leaves, i));
+            j += 1;
+        }
+        s.claimBatch(vs, sigs, cl, proofs);
+    }
+
+    /// Signs one running voucher over `ls` for payer `p`'s key `pk` and claims every line in one batch.
+    function _claimAs(address p, uint256 pk, uint64 e, LeanSettlement.Line[] memory ls, uint256 total) private {
+        (LeanSettlement.Voucher memory v, bytes memory sig, bytes32[] memory leaves) = _voucherOver(p, pk, e, ls, total);
+        bool[] memory take = new bool[](ls.length);
+        for (uint256 i; i < ls.length; ++i) {
+            take[i] = true;
+        }
+        _batch(v, sig, ls, leaves, take, ls.length);
+        if (p == payer) (_recordedLines[e], _recordedFailed[e]) = (_signedLines[p][e], _signedFailed[p][e]);
+    }
+
+    /// The model's count of the main payer's failed lines that may be charged under a voucher for `e` carrying the
+    /// signed counts: over the 30 epochs ending with `e`, what claims recorded, `e`'s own raised to what was signed,
+    /// less those charged.
+    function _modelExcess(uint64 e) private view returns (uint256) {
+        (uint256 lines, uint256 failed, uint256 charged) = (_signedLines[payer][e], _signedFailed[payer][e], 0);
+        for (uint64 ep = e - 29; ep <= e; ++ep) {
+            if (ep != e) (lines, failed) = (lines + _recordedLines[ep], failed + _recordedFailed[ep]);
+            charged += _charged[ep];
+        }
+        uint256 free = 2500 * (lines > 20 ? lines : 20) / 10_000;
+        return failed > free + charged ? failed - free - charged : 0;
+    }
+
+    /// Signs `n` lines under a fresh running voucher and claims them in one batch: each on a random entry, of a random
+    /// amount, served by a random set of servers: the holders, the seeder that holds nothing, and the payer or its
+    /// agent naming themselves. About a third fail. The batch carries every passed line and as many failed ones as the
+    /// model says are past the free-failure cap; then one more failed line, which must be refused. Lines the deposit
+    /// can't cover are left out. These are paid lines: the payer's credit is never touched.
     function claim(uint256 seed, uint256 n) external {
         n = bound(n, 1, 8);
         uint64 e = s.epoch();
         (uint256 balance,,) = s.account(payer);
         uint256 credit = s.creditOf(payer);
-        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](n);
-        uint256 total;
+        (LeanSettlement.Line[] memory ls, uint256 total) = _paidLines(seed, n, e, balance);
+        if (ls.length == 0) return;
+        Signed memory x;
+        x.ls = ls;
+        (x.v, x.sig, x.leaves) = _voucherOver(payer, AGENT_PK, e, ls, total);
+        uint256 before = _contributorsFilled();
+        (bool claimed, uint256 paid) = _claimPastTheCap(e, x);
+        if (!claimed) return;
+        claims += 1;
+        (uint256 after_,,) = s.account(payer);
+        if (s.creditOf(payer) != credit || after_ != balance - paid) creditMisspent = true;
+        if (_contributorsFilled() > before) withheldClaims += 1;
+    }
+
+    struct Signed {
+        LeanSettlement.Voucher v;
+        bytes sig;
+        LeanSettlement.Line[] ls;
+        bytes32[] leaves;
+    }
+
+    /// Up to `n` paid lines the deposit `balance` covers, about a third of them failed.
+    function _paidLines(uint256 seed, uint256 n, uint64 e, uint256 balance)
+        private
+        returns (LeanSettlement.Line[] memory ls, uint256 total)
+    {
+        ls = new LeanSettlement.Line[](n);
         uint256 k;
         for (uint256 i; i < n; ++i) {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
@@ -264,19 +366,72 @@ contract SettlementHandler is Test {
                 if (pick >= 3) selfNamed += 1;
                 if (pick == 2) seeded += 1;
             }
-            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, entries[r % 3], amount, true, hs, false);
+            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, entries[r % 3], amount, (r >> 64) % 3 != 0, hs, false);
             total += amount;
         }
-        if (k == 0) return;
         assembly ("memory-safe") {
             mstore(ls, k)
         }
-        uint256 before = _contributorsFilled();
-        _claimAs(payer, AGENT_PK, e, ls, total);
-        claims += 1;
-        (uint256 after_,,) = s.account(payer);
-        if (s.creditOf(payer) != credit || after_ != balance - total) creditMisspent = true;
-        if (_contributorsFilled() > before) withheldClaims += 1;
+    }
+
+    /// Claims every passed line of `x` and the first failed ones the model says are past the cap, then tries one more
+    /// failed line, which must be refused. Says whether a batch was claimed, and what it paid.
+    function _claimPastTheCap(uint64 e, Signed memory x) private returns (bool claimed, uint256 paid) {
+        uint256 k = x.ls.length;
+        uint256 m = _modelExcess(e);
+        bool[] memory take = new bool[](k);
+        uint256 spare = type(uint256).max; // a failed line left out, if any
+        (uint256 c, uint256 taken) = (0, 0);
+        for (uint256 i; i < k; ++i) {
+            if (!x.ls[i].passed) {
+                if (taken == m) {
+                    if (spare == type(uint256).max) spare = i;
+                    continue;
+                }
+                taken += 1;
+            }
+            (take[i], c, paid) = (true, c + 1, paid + x.ls[i].amount);
+        }
+        if (c != 0) {
+            try this.claimFor(x.v, x.sig, x.ls, x.leaves, take, c) {}
+            catch (bytes memory why) {
+                if (bytes4(why) != LeanSettlement.LineFailed.selector) _bubble(why);
+                capMismatch = true;
+                return (false, 0);
+            }
+            (_recordedLines[e], _recordedFailed[e]) = (_signedLines[payer][e], _signedFailed[payer][e]);
+            _charged[e] += taken;
+            failedCharged += taken;
+            claimed = true;
+        }
+        if (spare == type(uint256).max) return (claimed, paid);
+        bool[] memory one = new bool[](k);
+        one[spare] = true;
+        try this.claimFor(x.v, x.sig, x.ls, x.leaves, one, 1) {
+            freeFailureCharged = true;
+        } catch (bytes memory why) {
+            if (bytes4(why) != LeanSettlement.LineFailed.selector) capMismatch = true;
+            freeRefused += 1;
+        }
+    }
+
+    /// `_batch` as an external call of the handler's own, so a refusal can be caught.
+    function claimFor(
+        LeanSettlement.Voucher memory v,
+        bytes memory sig,
+        LeanSettlement.Line[] memory ls,
+        bytes32[] memory leaves,
+        bool[] memory take,
+        uint256 c
+    ) external {
+        require(msg.sender == address(this));
+        _batch(v, sig, ls, leaves, take, c);
+    }
+
+    function _bubble(bytes memory why) private pure {
+        assembly ("memory-safe") {
+            revert(add(why, 32), mload(why))
+        }
     }
 
     function _contributorsFilled() private view returns (uint256 sum) {
@@ -534,6 +689,13 @@ contract SettlementInvariants is Test {
         assertFalse(h.tookVesting());
     }
 
+    /// free-failures-are-never-charged: a failed line is charged only past ρ·max(n, N) over the window, and every one
+    /// past it can be.
+    function invariant_freeFailuresAreNeverCharged() public view {
+        assertFalse(h.freeFailureCharged());
+        assertFalse(h.capMismatch());
+    }
+
     function afterInvariant() external view {
         // The run did what it is for: claims were made, and some of them swapped withheld USDC into a bond.
         assertGt(h.claims(), 0);
@@ -544,6 +706,9 @@ contract SettlementInvariants is Test {
         // And credit lines were claimed, and wallets left.
         assertGt(h.creditClaims(), 0);
         assertGt(h.leavings(), 0);
+        // And failed lines were charged past the cap, and refused within it.
+        assertGt(h.failedCharged(), 0);
+        assertGt(h.freeRefused(), 0);
     }
 }
 

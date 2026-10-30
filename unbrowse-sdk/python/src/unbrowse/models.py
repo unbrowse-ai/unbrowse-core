@@ -143,8 +143,8 @@ class CallResult:
     """The site's answer: whole, unless ``truncated`` says what was cut."""
     error: Optional[str]
     paid_usdc: Optional[float]
-    """What this call paid, in USDC (listed and network routes only; a failed call, or one from a body already
-    fetched, pays nothing)."""
+    """What this call paid, in USDC (listed and network routes only; a call from a body already fetched pays nothing,
+    and a failed one says nothing paid: it is free within the payer's free-failure cap, and charged at claim past it)."""
     possible_commit: bool
     """The site may now hold something this call wrote. The node never sends a failed write twice."""
     retry: Optional[Retry]

@@ -119,12 +119,12 @@ both "releaseHold" $SET "releaseHold(bytes32)" $(entry r9)
 
 # A claim of one credit line the node's agent signed on the other contributor's (DIRECT's) entry: it pays nobody, and
 # its USDC goes back to the sponsor that granted the credit (R3.35).
-LINE_T="(uint256,bytes32,uint256,bool,address[],bool)"; V_T="(address,address,uint64,uint256,bytes32)"
+LINE_T="(uint256,bytes32,uint256,bool,address[],bool)"; V_T="(address,address,uint64,uint256,uint64,uint64,bytes32)"
 EP=$(cast call --rpc-url $RPC $SET "epoch()(uint64)" | cut -d' ' -f1)
 claim_data() { # index entry cumulative
   local line="($1,$2,10000,true,[],true)" leaf v dig sig
   leaf=$(cast call --rpc-url $RPC $SET "lineLeaf($LINE_T)(bytes32)" "$line")
-  v="($NODE,$AGENT,$EP,$3,$leaf)"
+  v="($NODE,$AGENT,$EP,$3,$(($1 + 1)),$(($1 + 1)),$leaf)" # every line so far passed
   dig=$(cast call --rpc-url $RPC $SET "voucherDigest($V_T)(bytes32)" "$v")
   sig=$(cast wallet sign --no-hash --private-key $KA $dig)
   cast calldata "claimBatch($V_T[],bytes[],$LINE_T[],bytes32[][])" "[$v]" "[$sig]" "[$line]" "[[]]"

@@ -358,7 +358,7 @@ fn take_served(server: Address, payer: Address, agent: Address, entry: FixedByte
 
 /// Checks a line a payer's agent sent for a call this node served, and keeps it to claim: the running voucher's
 /// signature under Settlement's domain, that its epoch can still be claimed, the agent's authorization, the line's
-/// proof, that it passed, that the voucher's total covers it, that it pays one of this node's live entries and at
+/// proof, that the voucher's total covers it, that it pays one of this node's live entries and at
 /// least that entry's fee, and that it pays for a body this node served and has no line for yet.
 pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), paid: &chain::PaidLine) -> Result<(), String> {
     let d = chain.deployed()?;
@@ -378,9 +378,8 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     if !chain::proves(v.receiptsRoot, chain::line_leaf(&l), &paid.proof) {
         return Err("the line isn't in the voucher".into());
     }
-    if !l.passed {
-        return Err("only a passed line pays".into());
-    }
+    // A failed line is kept too: past its payer's free-failure cap it pays as a passed one (R4.22), and the claim
+    // loop tries it only then (`chain::claim_owed`).
     let me = chain::owner_address(keys)?;
     match chain::entry_by_hash(chain, l.entryId).await? {
         Some((contributor, e)) if contributor == me && e.live => {

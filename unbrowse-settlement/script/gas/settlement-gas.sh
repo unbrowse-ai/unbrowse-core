@@ -93,13 +93,13 @@ EXP=$(( $(cast block --rpc-url $RPC latest --field timestamp) + 30*86400 ))
 send "authorizeAgent (new key, cap 100, 30 days)" $K4 $SET "authorizeAgent(address,uint256,uint64)" $PAGENT 100$EU $EXP
 
 LINE_T="(uint256,bytes32,uint256,bool,address[],bool)"
-V_T="(address,address,uint64,uint256,bytes32)"
+V_T="(address,address,uint64,uint256,uint64,uint64,bytes32)"
 claim_one() { # label index entry amount holders cumulative [credit]
   local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6 credit=${7:-false}
   local ep; ep=$(cast call --rpc-url $RPC $SET "epoch()(uint64)" | cut -d" " -f1)
   local line="($idx,$ent,$amt,true,$holders,$credit)"
   local leaf; leaf=$(cast call --rpc-url $RPC $SET "lineLeaf($LINE_T)(bytes32)" "$line")
-  local v="($PAYER,$PAGENT,$ep,$cum,$leaf)"
+  local v="($PAYER,$PAGENT,$ep,$cum,$((idx + 1)),$((idx + 1)),$leaf)" # every line so far passed
   local dig; dig=$(cast call --rpc-url $RPC $SET "voucherDigest($V_T)(bytes32)" "$v")
   local sig; sig=$(cast wallet sign --no-hash --private-key $K5 $dig)
   # One line is a batch of one: claimBatch is the only claim.

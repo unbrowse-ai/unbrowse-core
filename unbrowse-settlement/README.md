@@ -33,7 +33,8 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | Contract | File | What it is | Deployed by `chain deploy` |
 |---|---|---|---|
 | `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, trial credit, agent keys, listings, roots, holds, claims, the split, bonds and leaving, vesting, escrow and domain proofs | always |
-| `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the domain proofs | by Settlement's own constructor |
+| `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the domain proofs and reads the wallet a proven record names (`walletOf`) | by Settlement's own constructor |
+| `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap: counts each claimed voucher's lines and says which failed lines are free (R4.20 to R4.25) | by Settlement's own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, target, withholding and vesting arithmetic | inlined into `LeanSettlement` |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the four calls Settlement makes of a UNB/USDC pool | (an interface) |
 | `UnbPool` | [`src/lean/Pool.sol`](src/lean/Pool.sol) | a stand-in constant-product pool with a 4% fee | unless the network file names a pool |
@@ -52,7 +53,8 @@ flowchart LR
     sponsor["Sponsor"] -->|"execute, signed by the key"| acct["UnbrowseAccount code<br/>running at the node's address"]
     acct -->|"the same calls, as the node"| S
     sponsor -->|"grantCredit (to a payer with its deposit)"| S
-    S -->|"verifyRRSet (domain proofs)"| dnssec["FixedDNSSEC<br/>(made by Settlement)"]
+    S -->|"walletOf (domain proofs)"| dnssec["FixedDNSSEC<br/>(made by Settlement)"]
+    S -->|"count (each claimed line)"| fc["FailureCap<br/>(made by Settlement)"]
     S -->|"poolBuy: USDC in, UNB out"| pool["UNB/USDC pool<br/>(IUnbPool)"]
     S -->|"holds"| usdc["USDC<br/>(fees, credit, escrow, vesting)"]
     S -->|"holds"| unb["UNB<br/>(bonds)"]
@@ -64,18 +66,19 @@ flowchart LR
 
 ## 2. LeanSettlement
 
-One contract for the whole economy (spec §27). There are no epochs to post and no Merkle roots of payouts: each payee
-claims a passed receipt line with its proof and the agent's voucher signature, and is paid from the payer at once. The
+One contract for the whole economy (spec §27), with two helpers its constructor makes. There are no epochs to post and
+no Merkle roots of payouts: each payee claims a receipt line with its proof and the agent's voucher signature, and is paid from the payer at once. The
 epoch (24 hours on every deployment the node makes) is only a clock.
 
 ### Construction
 
 `constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, anchors, escrowWait)`. Every
-address and value is fixed for the deployment's life: there is no owner, no admin and no function only one party may
-call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
+address and value is fixed for the deployment's life: there is no owner, no admin and no function only one outside
+party may call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
 an opening price below the floor, and an unbonding period that doesn't outlast vesting (`unbondEpochs <= VEST_EPOCHS`).
 A non-zero pool must trade this contract's own USDC and UNB; zero means no swaps. It makes its DNSSEC verifier
-(`new FixedDNSSEC(anchors)`), so the verifier's code is part of Settlement's own creation code, and reads the USDC's
+(`new FixedDNSSEC(anchors)`) and its free-failure cap (`new FailureCap()`), so both helpers' code is part of
+Settlement's own creation code. They are apart only so Settlement stays within EIP-170's 24,576 bytes. It reads the USDC's
 decimals once to fix the trial-credit cap ($0.10) and the eligibility deposit ($5.00) in its units.
 
 The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`, `ROOT_ANCHORS`,
@@ -108,6 +111,9 @@ The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_
 | `MAX_CATCHUP` | 120 epochs | past this many unclosed epochs the price snaps to the floor |
 | `Bond.WITHHOLD_BPS` | 5,000 | at most half a claim is withheld into a short bond |
 | `BURN` | `0x…dEaD` | where burned value goes when it can't be destroyed |
+| `FailureCap.FAIL_RATE_BPS` | 2,500 (25%) | ρ: the share of its lines a payer may fail for free (`refund.max_fail_rate`) |
+| `FailureCap.FAIL_MIN_LINES` | 20 | N: the floor on the lines the cap is a share of, so a fresh payer fails free 5 times (`refund.min_lines`) |
+| `FailureCap.FAIL_WINDOW` | 30 epochs | the voucher epochs a payer's lines are counted over, the voucher's own included (`refund.window`) |
 
 Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library hard-codes the same 10) and
 `WITHHELD_BPS` (the library's `WITHHOLD_BPS` is used). `SHARE_MULTIPLE_BPS` is 10,000, a share multiple of one.
@@ -119,6 +125,7 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `usdc`, `unb` (immutable) | the fee token and the bond token, fixed for the deployment's life |
 | `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`, `pool`, `escrowWait` (immutable) | the constructor's values; `pool` zero means none |
 | `dnssec` (immutable) | the verifier the constructor made |
+| `failures` (immutable) | the free-failure cap the constructor made; it holds each stream's highest counts and each payer's lines, failed lines and charged failed lines per epoch |
 | `creditCap`, `eligibilityDeposit` (immutable) | $0.10 and $5.00 in the USDC's units |
 | `_accounts[payer]` | `balance` (pending withdrawals included), `pending`, `availableAt` |
 | `_credit[payer]`, `_granted[payer]` | the payer's trial credit unspent, and all it was ever granted |
@@ -186,15 +193,28 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `voucherDigest(voucher)` | view | the EIP-712 digest the agent key signs, domain `{name: "Unbrowse Settlement", version: "1"}` |
 | `lineLeaf(line)` | pure | a line's Merkle leaf, OpenZeppelin's double hash of `(index, entryId, amount, passed, keccak256(holders), credit)` |
 
-A line is `Line { index, entryId, amount, passed, holders, credit }`. `credit` marks a line paid from the payer's trial
-credit (R3.14): it draws on the credit alone and pays nobody. There is no single-line `claim`: a second entry point
-carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is 24,339).
+A voucher is `Voucher { payer, agent, epoch, cumulative, lines, passedLines, receiptsRoot }` (R3.13). `cumulative`
+totals every line's amount, failed lines included, `lines` counts every line so far and `passedLines` the passed
+ones. A line is `Line { index, entryId, amount, passed, holders, credit }`. `credit` marks a line paid from the payer's
+trial credit (R3.14): it draws on the credit alone and pays nobody. There is no single-line `claim`: a second entry
+point carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is
+24,025).
 
 A claim is checked in this order (`_verify`, `_claim`). The signature must recover to `voucher.agent`. The key must be
 authorised, not revoked for that epoch, and not expired at the epoch's start. The current epoch must be inside the
-voucher's window. The line must have passed, prove into `voucher.receiptsRoot`, and not have been claimed. The stream's
-total must stay within `voucher.cumulative` and within the cap. The entry must exist. Then a credit line is paid from
-the credit and any other line from the deposit.
+voucher's window. The line must prove into `voucher.receiptsRoot` and not have been claimed. Then `failures.count`
+adds the voucher's counts and judges the line: a failed line within its payer's free-failure cap reverts `LineFailed`,
+so it costs nothing, and one past the cap goes on as a passed line does. The stream's total must stay within
+`voucher.cumulative` and within the cap. The entry must exist. Then a credit line is paid from the credit and any
+other line from the deposit, under the same split whether it passed or failed.
+
+**The free-failure cap.** A failed line is free while its payer's failed lines over the last `FAIL_WINDOW` voucher
+epochs stay within ρ·max(n, N): the k-th is free while k·10,000 ≤ 2,500·max(n, N) (`UnbLaunch.failFree`). `n` and `f`
+sum every agent key's streams of the payer, from the highest counts a claimed voucher of each stream carried; an older
+voucher never lowers them. Only as many failed lines as are past the cap are charged, whichever are claimed first.
+Counts saturate rather than revert, so no count a payer signs can make a passed line unclaimable. A failed credit line
+is judged the same way. The counts are what the agent key signed, and nothing on chain checks them against the lines
+under the root: an agent that overstates `passedLines` makes its failures free (§12).
 
 An entry is live while it is listed and its contributor hasn't left since (`_isLive`). After its contributor leaves,
 only that contributor may list it again.
@@ -221,15 +241,20 @@ only that contributor may list it again.
 | `releaseEscrow(domain)` | anyone | pays the domain's accrued escrow to its proven wallet, `escrowWait` epochs after that wallet was proven |
 | `siteOf(domain)` | view | the proven wallet, the epoch its escrow is released from, the proof's inception |
 | `poolBuy(usdcMax, unbCap)` | this contract only | one swap, called through `try` so a failure is an answer, not a revert |
+| `failures.count(payer, agent, epoch, lines, passedLines, passed)` | Settlement only | counts a claimed line's voucher and charges or refuses (`LineFailed`) a failed line |
+| `failures.failFree(payer, epoch)` | view | whether one more failed line of the payer would be free by the counts claimed so far (R4.21) |
+| `failures.chargeableFailures(payer, agent, epoch, lines, passedLines)` | view | how many of the payer's failed lines a claim under a voucher with these counts may charge now; the node reads it before it sends a failed line |
+| `failures.countsOf(payer, epoch)` | view | the payer's lines, failed lines and charged failed lines over the window ending with `epoch` |
 | `epoch()` | view | `block.timestamp / epochLength` |
 
 The other public getters are `usdc`, `unb`, `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`,
-`pool`, `dnssec`, `escrowWait`, `creditCap`, `eligibilityDeposit`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
+`pool`, `dnssec`, `failures`, `escrowWait`, `creditCap`, `eligibilityDeposit`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
 constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW` and `VEST_EPOCHS`.
 
 No address can move another's balance. There is no owner, no admin, no pause and no upgrade, and no function checks
-who its caller is beyond acting on the caller's own record: `poolBuy` alone refuses every caller but the contract
-itself, so a failed swap unwinds whole. The platform's one part is receiving its share.
+who its caller is beyond acting on the caller's own record: `poolBuy` refuses every caller but the contract itself, so
+a failed swap unwinds whole, and `FailureCap.count` every caller but Settlement, which calls it inside each claim after
+the voucher, the key and the line's proof are checked. The platform's one part is receiving its share.
 
 ### The split
 
@@ -333,7 +358,9 @@ one escrow (R4.13). A site claims it with `claimEscrow(domain, proof)` (R4.14):
 - **The verifier.** `FixedDNSSEC`, ENS's `DNSSECImpl` at commit `c76c5ad` (vendored unchanged in
   [`lib/ens-contracts`](lib/ens-contracts), MIT; see its `UPSTREAM`), made by Settlement's constructor with RSA/SHA-256
   (algorithm 8), ECDSA P-256/SHA-256 (13) and the SHA-256 DS digest (2), and no owner. SHA-1 is left out (RFC 8624
-  retires it). Algorithm 13 uses the P-256 precompile at `0x100` (EIP-7951), as ENS's does; on a chain without it, a
+  retires it). Its `walletOf(name, proof)` checks the proof and reads the record's wallet, so Settlement's `claimEscrow`
+reverts with the same errors it always did (`NotTheDomainsRecord`, `NoWalletInRecord`, `TwoWalletsInRecord`,
+`BadDomain`). Algorithm 13 uses the P-256 precompile at `0x100` (EIP-7951), as ENS's does; on a chain without it, a
   zone signed only with algorithm 13 can't prove a domain. The anchors are the IANA root's; a node refuses a live
   network's Settlement whose verifier has others (`chain::usable`).
 - **The wait.** `escrowWait` epochs after a wallet is first proven (14 on the node's deployments; `escrow.wait` is OPEN),
@@ -525,9 +552,11 @@ liquidity in between. The pool is a few thousand USDC deep, so some swaps are re
 | `invariant_settlementLeavesThePoolNoAllowance` | Settlement's allowance to the pool is zero between calls |
 | `invariant_aPayerNeverEarnsTheServingShare` | a payer naming itself or its agent as server earns nothing |
 | `invariant_vestingStaysWithdrawable` | `withdrawVested` takes under 300,000 gas whatever the history, and never pays a claim still vesting |
+| `invariant_freeFailuresAreNeverCharged` | a failed line within its payer's free-failure cap is never charged, and `chargeableFailures` agrees with the handler's own model of the cap |
 
 `afterInvariant` checks the run did its job: claims were made, some withheld into a bond, some named the seeder and
-some named the payer, some were credit lines, and wallets left. The fuzz settings are in [`foundry.toml`](foundry.toml) (`[fuzz]
+some named the payer, some were credit lines, failed lines past the cap were charged and ones within it refused, and
+wallets left. The fuzz settings are in [`foundry.toml`](foundry.toml) (`[fuzz]
 runs = 512`); forge's invariant defaults apply otherwise.
 
 The same properties are checked against a running network in the Antithesis harness
@@ -586,8 +615,9 @@ figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) 
 
 The node doesn't compile Solidity. It embeds the forge artifacts of the five deployable contracts, copied into
 [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `UNB.json`, `USDC.json`,
-`UnbPool.json` and `UnbrowseAccount.json`. `FixedDNSSEC` needs no artifact of its own: Settlement's creation code makes
-it, and the node reads its `anchors()` through a one-function interface. `chain.rs` turns each into typed bindings with alloy's `sol!` macro, ABI and
+`UnbPool.json` and `UnbrowseAccount.json`. `FixedDNSSEC` and `FailureCap` need no artifact of their own: Settlement's
+creation code makes them, and the node reads `FixedDNSSEC`'s `anchors()` and `FailureCap`'s `chargeableFailures` (at
+Settlement's `failures()`) through one-function interfaces. `chain.rs` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
 
 After changing a contract, rebuild and copy the artifacts:
@@ -609,7 +639,7 @@ worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landin
 1. the test USDC, unless the network file names one;
 2. the test UNB, unless it names one;
 3. a stand-in `UnbPool`, unless it names a pool, then mints what it can, approves and seeds it (`addLiquidity`);
-4. `LeanSettlement`, whose constructor makes `FixedDNSSEC` on `ROOT_ANCHORS`;
+4. `LeanSettlement`, whose constructor makes `FixedDNSSEC` on `ROOT_ANCHORS` and `FailureCap`;
 5. `UnbrowseAccount`.
 
 A deployment records a hash of the contracts' code (`Deployment.code`, `chain::code_hash`). When the embedded
@@ -640,6 +670,9 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
 - The real UNB/USDC pool. `UnbPool` stands in; a deployment's pool is fixed, so the real one comes with a new deployment.
 - Capacity limits per wallet (`Bond.capacity` is proved and not enforced).
 - Relayed writes paid in UNB (spec §24.3). The sponsor pays relayed gas in native USDC instead.
+- A check of a voucher's counts. The free-failure cap trusts the `lines` and `passedLines` the agent key signs: an agent
+  that overstates `passedLines` makes every failure free. The spec leaves this to off-chain estimates (Dawid–Skene and
+  the τ gate), and the Lean proofs don't cover the counts.
 
 ## Licence
 

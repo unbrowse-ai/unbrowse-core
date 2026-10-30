@@ -100,7 +100,7 @@ elif r.network_skipped:
     print(r.network_skipped.why)
 ```
 
-A listed or network route charges its fee only when the call passes (`paid_usdc` on the result, in USDC; `paid_unb` is the same amount under its old name). `pays_usd=` and
+A listed or network route charges its fee when the call passes (`paid_usdc` on the result, in USDC). A failed call reports nothing paid: it is free while the payer's failed calls stay within the free-failure cap (25% of its calls over 30 days, at least 5), and past it the node's claim charges it as a passed one. `paid_unb` is the same amount as `paid_usdc` under its old name. `pays_usd=` and
 `pays=` from older code are still accepted, ignored and warned about (`DeprecationWarning`). The owner's per-fetch
 maximum is set on the node (`unbrowse max-fetch 0.1`, or the window's Settings); this package has no owner client.
 

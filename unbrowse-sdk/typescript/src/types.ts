@@ -72,7 +72,7 @@ export type CallResult<T = Json> = {
   /** Set when the answer was too big for a reply and was cut down; null when `data` is the whole answer. */
   truncated: Truncated | null;
   error: string | null;
-  /** What this call paid, in USDC (listed and network routes only; a failed call, or one from a body already fetched, pays nothing). */
+  /** What this call paid, in USDC (listed and network routes only; a call from a body already fetched pays nothing, and a failed one says nothing paid: it is free within the payer's free-failure cap, and charged at claim past it). */
   paidUsdc: number | null;
   /** @deprecated The same amount as `paidUsdc`: it is USDC, despite the name. */
   paidUnb: number | null;
