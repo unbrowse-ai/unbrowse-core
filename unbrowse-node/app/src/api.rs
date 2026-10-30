@@ -812,8 +812,11 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
 
     let got = match share::fetch(node, a.index, &listed).await {
         Ok(g) => g,
-        Err(share::NoBody(why)) => {
-            share::tried(node, entry, epoch, false);
+        Err(share::NoBody { why, dark }) => {
+            // Only providers that were asked and served nothing set the entry aside; the caller's own failure doesn't.
+            if dark {
+                share::tried(node, entry, epoch, false);
+            }
             let line = held.network_line(entry, None, false);
             store::log_activity(&store::Activity {
                 at: store::now(),
@@ -1364,8 +1367,22 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
             Err(e) => return Err(format!("port {port}: {e}")),
         }
     };
-    // Only now, holding the port, is this the node the window should talk to.
-    write_owner_token(&token).map_err(|e| format!("writing the owner's token: {e}"))?;
+    // Only now, holding the port, is this the node the window should talk to. A write that fails (a full disk) doesn't
+    // stop the node: agents reach it meanwhile, and the write is tried again until the owner's window can read it.
+    if let Err(e) = write_owner_token(&token) {
+        eprintln!("writing the owner's token, tried again shortly: {e}");
+        std::thread::spawn(move || {
+            let mut wait = std::time::Duration::from_secs(1);
+            loop {
+                std::thread::sleep(wait);
+                match write_owner_token(&token) {
+                    Ok(()) => break,
+                    Err(e) => eprintln!("writing the owner's token: {e}"),
+                }
+                wait = (wait * 2).min(std::time::Duration::from_secs(60));
+            }
+        });
+    }
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
 
