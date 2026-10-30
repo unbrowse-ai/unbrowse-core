@@ -41,7 +41,7 @@ pub struct Price {
 
 impl Default for Price {
     fn default() -> Self {
-        Self { kind: "detail_fee".into(), currency: "UNB".into() }
+        Self { kind: "detail_fee".into(), currency: "USDC".into() }
     }
 }
 
@@ -166,7 +166,7 @@ pub struct Verified {
     pub proven: Proven,
     /// The contributor's wallet: the key that signed, the identity's owner and the entry's contributor.
     pub contributor: Address,
-    /// The contributor's detail fee now, in UNB.
+    /// The contributor's detail fee now, in USDC.
     pub fee: f64,
     /// The block its root was first posted in: what orders copies of one body (R2.18, not built yet).
     #[allow(dead_code)]
@@ -381,7 +381,7 @@ mod tests {
             Box::new(|l| l.supersedes = Some("sha256:00".into())),
             Box::new(|l| l.terms.description.push('!')),
             Box::new(|l| l.terms.response = None),
-            Box::new(|l| l.terms.price.currency = "USDC".into()),
+            Box::new(|l| l.terms.price.currency = "UNB".into()),
         ];
         for change in changes {
             let mut l = signed.clone();

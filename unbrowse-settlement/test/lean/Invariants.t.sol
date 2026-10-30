@@ -24,8 +24,9 @@ contract SettlementHandler is Test {
     address public payer = makeAddr("inv-payer");
     address public trader = makeAddr("inv-trader");
     address public lp = makeAddr("inv-lp");
-    /// Every wallet that can hold a bond or earn: three contributors (two start empty) and two holders.
-    address[5] public wallets;
+    /// Every wallet that can hold a bond or earn: three contributors (two start empty), two holders, and a seeder that
+    /// serves bodies but never holds a route on chain (R7.3).
+    address[6] public wallets;
     bytes32[3] public entries;
     string[3] public domains = ["a.example", "b.example", "c.example"];
 
@@ -33,12 +34,18 @@ contract SettlementHandler is Test {
     mapping(uint64 => uint256) private _nextIndex;
     uint256 public claims;
     uint256 public withheldClaims;
+    /// Lines whose named servers included the payer or its agent key, and lines a seeder with no hold record served.
+    uint256 public selfNamed;
+    uint256 public seeded;
+    /// The most gas a withdrawal of vested earnings took, and whether one ever took a claim still vesting.
+    uint256 public maxWithdrawGas;
+    bool public tookVesting;
 
     constructor(LeanSettlement s_, UNB unb_, USDC usdc_, UnbPool pool_) {
         (s, unb, usdc, pool) = (s_, unb_, usdc_, pool_);
         agent = vm.addr(AGENT_PK);
-        string[5] memory names = ["inv-c0", "inv-c1", "inv-c2", "inv-h0", "inv-h1"];
-        for (uint256 i; i < 5; ++i) {
+        string[6] memory names = ["inv-c0", "inv-c1", "inv-c2", "inv-h0", "inv-h1", "inv-seeder"];
+        for (uint256 i; i < 6; ++i) {
             wallets[i] = makeAddr(names[i]);
             _approveAll(wallets[i]);
         }
@@ -104,7 +111,8 @@ contract SettlementHandler is Test {
     }
 
     /// Claims `n` lines in one batch under a fresh running voucher: each on a random entry, of a random amount, served
-    /// by a random set of the holders. Lines the deposit can't cover are left out.
+    /// by a random set of servers: the holders, the seeder that holds nothing, and the payer or its agent naming
+    /// themselves. Lines the deposit can't cover are left out.
     function claim(uint256 seed, uint256 n) external {
         n = bound(n, 1, 8);
         uint64 e = s.epoch();
@@ -118,7 +126,10 @@ contract SettlementHandler is Test {
             if (total + amount > balance) break;
             address[] memory hs = new address[]((r >> 8) % 3);
             for (uint256 h; h < hs.length; ++h) {
-                hs[h] = wallets[3 + ((r >> (16 + h)) & 1)];
+                uint256 pick = (r >> (16 + 3 * h)) % 5;
+                hs[h] = pick < 3 ? wallets[3 + pick] : pick == 3 ? payer : agent;
+                if (pick >= 3) selfNamed += 1;
+                if (pick == 2) seeded += 1;
             }
             ls[k++] = LeanSettlement.Line(_nextIndex[e]++, entries[r % 3], amount, true, hs);
             total += amount;
@@ -155,7 +166,7 @@ contract SettlementHandler is Test {
     }
 
     function topUp(uint256 who, uint256 amount) external {
-        address w = wallets[who % 5];
+        address w = wallets[who % 6];
         amount = bound(amount, 1, 20 ether);
         unb.faucet(w, amount);
         vm.prank(w);
@@ -163,7 +174,7 @@ contract SettlementHandler is Test {
     }
 
     function requestUnbond(uint256 who, uint256 amount) external {
-        address w = wallets[who % 5];
+        address w = wallets[who % 6];
         (uint256 f,, uint256 t,,,) = s.bondOf(w);
         if (f <= t) return;
         vm.prank(w);
@@ -171,7 +182,7 @@ contract SettlementHandler is Test {
     }
 
     function unbond(uint256 who) external {
-        address w = wallets[who % 5];
+        address w = wallets[who % 6];
         (,,,, uint256 unbonding, uint64 at) = s.bondOf(w);
         if (unbonding == 0 || s.epoch() < at) return;
         vm.prank(w);
@@ -179,10 +190,15 @@ contract SettlementHandler is Test {
     }
 
     function withdrawVested(uint256 who) external {
-        address w = wallets[who % 5];
+        address w = wallets[who % 6];
         if (s.vestedOf(w) == 0) return;
+        uint256 vesting = s.vestingOf(w);
         vm.prank(w);
+        uint256 g = gasleft();
         s.withdrawVested();
+        g -= gasleft();
+        if (g > maxWithdrawGas) maxWithdrawGas = g;
+        if (s.vestingOf(w) != vesting || s.vestedOf(w) != 0) tookVesting = true;
     }
 
     /// Epochs pass with nobody claiming: prices fall, φ ages, vesting and unbonding mature.
@@ -223,7 +239,7 @@ contract SettlementHandler is Test {
     // ─────────────────────────────────────────── what the contract owes
 
     function bonded() external view returns (uint256 sum) {
-        for (uint256 i; i < 5; ++i) {
+        for (uint256 i; i < 6; ++i) {
             (uint256 f,,,, uint256 unbonding,) = s.bondOf(wallets[i]);
             sum += f + unbonding;
         }
@@ -234,9 +250,14 @@ contract SettlementHandler is Test {
         for (uint256 i; i < 3; ++i) {
             sum += s.escrow(keccak256(bytes(domains[i])));
         }
-        for (uint256 i; i < 5; ++i) {
+        for (uint256 i; i < 6; ++i) {
             sum += s.vestingOf(wallets[i]) + s.vestedOf(wallets[i]);
         }
+    }
+
+    /// What the payer and its agent key were credited: nothing, however often a line named them as its server.
+    function selfEarned() external view returns (uint256) {
+        return s.vestingOf(payer) + s.vestedOf(payer) + s.vestingOf(agent) + s.vestedOf(agent);
     }
 }
 
@@ -304,9 +325,26 @@ contract SettlementInvariants is Test {
         assertEq(usdc.allowance(address(s), address(pool)), 0);
     }
 
+    /// serving-share-pays-the-node-that-served: a payer never earns the serving share back by naming itself or its
+    /// agent key. (Every other server's share is in `owedUsdc` through its vesting, so the USDC invariant above also
+    /// shows a named seeder with no hold record is paid exactly what the split gives it.)
+    function invariant_aPayerNeverEarnsTheServingShare() public view {
+        assertEq(h.selfEarned(), 0);
+    }
+
+    /// vesting-stays-withdrawable: a withdrawal of vested earnings walks one bucket per vest epoch, whatever the
+    /// history, and never takes a claim still vesting.
+    function invariant_vestingStaysWithdrawable() public view {
+        assertLt(h.maxWithdrawGas(), 300_000);
+        assertFalse(h.tookVesting());
+    }
+
     function afterInvariant() external view {
         // The run did what it is for: claims were made, and some of them swapped withheld USDC into a bond.
         assertGt(h.claims(), 0);
         assertGt(h.withheldClaims(), 0);
+        // And lines named the seeder that holds nothing, and the payer or its agent naming themselves.
+        assertGt(h.seeded(), 0);
+        assertGt(h.selfNamed(), 0);
     }
 }

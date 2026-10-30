@@ -55,7 +55,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bytes32 receiptsRoot;
     }
 
-    /// @notice One receipt line. `holders` are the nodes that served the use (§27.8 servedBy).
+    /// @notice One receipt line. `holders` are the nodes that served the use (R3.14 `server`, §27.8 servedBy).
     struct Line {
         uint256 index;
         bytes32 entryId;
@@ -79,7 +79,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 revokedAt;
     }
 
-    /// @notice An earner's claim, vesting `VEST_EPOCHS` after `epoch`.
+    /// @notice An earner's claims made in one epoch, vesting `VEST_EPOCHS` after `epoch`.
     struct Vest {
         uint64 epoch;
         uint256 amount;
@@ -242,11 +242,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     mapping(address => uint256[VEST_EPOCHS]) private _phiRing; // its clean fees by epoch, over the window
     mapping(address => bool) private _inSet; // whether it is currently counted in the aggregates
     mapping(address => uint256) private _countedWeight; // the fillWeight currently added for it
-    /// @notice An earner's claims waiting to vest: each (epoch made, amount). Withdrawn with `withdrawVested`.
-    mapping(address => Vest[]) private _vesting;
+    /// @notice An earner's claims waiting to vest, one bucket per epoch they were made in, in a ring of VEST_EPOCHS
+    ///         slots: the slot of epoch e is e % VEST_EPOCHS. A slot is reused only VEST_EPOCHS or more epochs after its
+    ///         bucket was made, when that bucket has vested, so the ring always holds every claim still vesting, by
+    ///         epoch, for a fraud proof to forfeit (R6.16), and withdrawing or reading it walks VEST_EPOCHS slots however
+    ///         many claims the earner had.
+    mapping(address => Vest[VEST_EPOCHS]) private _vesting;
+    /// @notice Vested claims folded out of the ring when their slot was reused, waiting for `withdrawVested`.
+    mapping(address => uint256) private _matured;
 
     mapping(bytes32 => Entry) private _entries;
-    /// @notice Each node's detail fee in UNB: one price for every entry it contributes.
+    /// @notice Each node's detail fee in USDC: one price for every entry it contributes.
     mapping(address => uint256) public feeOf;
     mapping(address => mapping(bytes32 => bool)) public holding;
 
@@ -951,8 +957,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── holding
 
-    /// @notice Starts serving a route. Only a holder of a route shares its serving 5% (R4.3). Holding locks nothing:
-    ///         one bond per wallet stands behind all of it (R6.3).
+    /// @notice Records that the caller serves a route. The serving 5% pays the node a line names as its server,
+    ///         record or not (R4.3, R7.3: a seeder needs no record to serve), so holding decides no payout; it is a
+    ///         public note of what a node serves. Holding locks nothing: one bond per wallet stands behind all of it.
     function holdRoute(bytes32 routeId) external {
         if (holding[msg.sender][routeId]) revert AlreadyHolding();
         holding[msg.sender][routeId] = true;
@@ -1148,7 +1155,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         escrow[e.domainHash] += site;
         uint256 platformCut = amount * PLATFORM_PCT / 100;
         if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
-        uint256 paidHolders = _payHolders(line.entryId, line.holders, amount * HOLDERS_PCT / 100, o);
+        uint256 paidHolders = _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, o);
         uint256 toContributor = amount * CONTRIB_PCT / 100;
         if (toContributor != 0) _earn(contributor, toContributor, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
@@ -1159,9 +1166,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
     }
 
-    /// @dev Splits `share` equally among the distinct listed holders that hold the route now.
-    ///      Returns what was paid; the remainder stays with the caller's contributor share.
-    function _payHolders(bytes32 routeId, address[] calldata holders, uint256 share, Owed memory o)
+    /// @dev Splits the serving share `share` equally among the distinct servers the line names (R4.3, R7.6). A seeder
+    ///      needs no hold record to be paid (R7.3). The payer chooses the line, so a server that is the payer's own
+    ///      wallet or one of its agent keys is paid nothing: naming itself never wins a payer back the share. Each
+    ///      server's part is added to the call's ledger `o`, withheld and vested once with the rest (`_settle`).
+    ///      Returns what was paid; the caller burns the rest with the burn share.
+    function _payHolders(Voucher calldata v, address[] calldata holders, uint256 share, Owed memory o)
         private
         returns (uint256 paid)
     {
@@ -1171,7 +1181,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 m;
         for (uint256 i; i < n; ++i) {
             address h = holders[i];
-            if (!holding[h][routeId]) continue;
+            if (h == address(0) || h == v.payer || h == v.agent || _agents[v.payer][h].capPerEpoch != 0) continue;
             bool dup;
             for (uint256 j; j < m; ++j) {
                 if (q[j] == h) {
@@ -1192,24 +1202,33 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── vesting (§33)
 
+    /// @dev Adds a claim to this epoch's bucket. A slot still holding an older epoch's bucket holds one that has
+    ///      vested (it is a multiple of VEST_EPOCHS epochs old), which moves to `_matured` before the slot is reused.
     function _vest(address who, uint256 amount) private {
-        _vesting[who].push(Vest(epoch(), amount));
-        emit Vesting(who, epoch(), amount);
+        uint64 e = epoch();
+        Vest storage b = _vesting[who][e % VEST_EPOCHS];
+        if (b.epoch != e) {
+            if (b.amount != 0) _matured[who] += b.amount;
+            b.epoch = e;
+            b.amount = amount;
+        } else {
+            b.amount += amount;
+        }
+        emit Vesting(who, e, amount);
     }
 
     /// @notice Withdraws every claim that has vested (`VEST_EPOCHS` epochs after it was made). Unvested claims stay,
-    ///         still clawable by a fraud proof.
+    ///         still clawable by a fraud proof. Walks VEST_EPOCHS buckets, however many claims the earner had.
     function withdrawVested() external nonReentrant returns (uint256 paid) {
-        Vest[] storage vs = _vesting[msg.sender];
+        Vest[VEST_EPOCHS] storage vs = _vesting[msg.sender];
         uint64 nowEpoch = epoch();
-        uint256 i;
-        while (i < vs.length) {
-            if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) {
-                paid += vs[i].amount;
-                vs[i] = vs[vs.length - 1];
-                vs.pop();
-            } else {
-                ++i;
+        paid = _matured[msg.sender];
+        _matured[msg.sender] = 0;
+        for (uint256 i; i < VEST_EPOCHS; ++i) {
+            Vest storage b = vs[i];
+            if (b.amount != 0 && b.epoch + VEST_EPOCHS <= nowEpoch) {
+                paid += b.amount;
+                b.amount = 0;
             }
         }
         if (paid == 0) revert NothingVested();
@@ -1219,18 +1238,19 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice What `who` can withdraw now: claims that have vested.
     function vestedOf(address who) external view returns (uint256 total) {
-        Vest[] storage vs = _vesting[who];
+        Vest[VEST_EPOCHS] storage vs = _vesting[who];
         uint64 nowEpoch = epoch();
-        for (uint256 i; i < vs.length; ++i) {
+        total = _matured[who];
+        for (uint256 i; i < VEST_EPOCHS; ++i) {
             if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) total += vs[i].amount;
         }
     }
 
     /// @notice What `who` has still vesting: not yet withdrawable, and clawable by a fraud proof.
     function vestingOf(address who) external view returns (uint256 total) {
-        Vest[] storage vs = _vesting[who];
+        Vest[VEST_EPOCHS] storage vs = _vesting[who];
         uint64 nowEpoch = epoch();
-        for (uint256 i; i < vs.length; ++i) {
+        for (uint256 i; i < VEST_EPOCHS; ++i) {
             if (vs[i].epoch + VEST_EPOCHS > nowEpoch) total += vs[i].amount;
         }
     }
