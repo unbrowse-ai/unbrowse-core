@@ -304,17 +304,24 @@ At 25 gwei that is 0.140 USDC. On top of it the node must keep the 0.05 USDC res
   days of `used` sharing.
 - **`deposit_usdc` = 0.50.** That is 50 fetches at the suggested fee (`STARTING_FEE`, 0.01 USDC), or 10 at the
   default most the node pays for one (`max_fetch_usdc`, 0.05). Each body is paid for once and then reused for free, so
-  it covers the agent's first sites. On live deploys today the deposit token is the operator's test USDC (§6), so
-  this costs the faucet no real money; the faucet wallet needs a stock of it from whoever deployed it.
+  it covers the agent's first sites.
 
-Both are configuration. Raise `gas_usdc` with the gas price: the cost scales with it, and so does the reserve.
+**One currency.** On Arc, gas and Settlement's USDC are one balance, and Settlement moves onto Arc's own USDC (§6,
+landing with `real-usdc`). So the faucet sends the grant as one native amount, 0.75 USDC, with no separate token
+(`FAUCET_TOKEN` left empty). The node moves its deposit share into Settlement by itself (`chain::top_up`, up to
+`deposit_floor_usdc`, 0.5) and always keeps `gas_reserve_usdc` (0.25) in the wallet for gas. Only on a chain whose
+Settlement USDC is a separate token does the faucet send the deposit in that token. There is no UNB in the grant: no
+start-up action needs UNB, and the bond fills from withheld claims.
+
+Both amounts are configuration. Raise `gas_usdc` with the gas price: the cost scales with it, and so does the reserve.
 
 **Topping up afterwards.**
 
 - **Gas:** send native USDC to the node's address. On Arc testnet it comes free from Circle's faucet,
   https://faucet.circle.com (`arc::ARC_TESTNET.faucet`). When gas runs short the node says how much it has, about how
   much a write needs, and where to get more.
-- **Deposit:** move Settlement USDC from the node's wallet into the deposit (window Wallet, "Add to deposit").
+- **Deposit:** the node tops its deposit up from its wallet by itself while it is below `deposit_floor_usdc`; the
+  owner can also move more in (window Wallet, "Add to deposit").
   Earnings come back to the wallet through `withdrawVested` and can be deposited again. On a live network only the
   token's deployer can mint test USDC (`chain::faucet`); everyone else gets it from the operator, or from earnings.
 - **Not paid for by the grant:** the bond. It fills from withheld claims by itself, and listing needs none up front.
@@ -322,6 +329,10 @@ Both are configuration. Raise `gas_usdc` with the gas price: the cost scales wit
 ---
 
 ## 6. Decimals
+
+> Landing with `real-usdc`: the node counts each token in its own decimals (USDC 6, gas 18, UNB 18) and
+> `arc-testnet.json` names Arc's USDC, `0x3600…0000`, so fees, deposits and gas are the same money. Until it merges,
+> what follows holds.
 
 The node counts every token amount in 18 decimals: `chain::unb` turns a number into units as `x × 10¹⁸` (rounded to
 a millionth), and `chain::to_f` turns them back. Arc's USDC is 18 decimals as the native gas coin, but its ERC-20
