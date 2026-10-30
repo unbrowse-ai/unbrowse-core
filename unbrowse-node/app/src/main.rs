@@ -13,6 +13,7 @@ mod commands;
 mod erc8004;
 mod frames;
 mod hands;
+mod health;
 mod import;
 mod learn;
 mod listing;
@@ -938,6 +939,116 @@ fn terms_cli(args: &[String]) -> i32 {
     }
 }
 
+/// `unbrowse-node update [channel [stable|canary|auto]]`: checks for a newer release now and, when there is one for the
+/// node's channel, the running node restarts into it once no call is under way. With no node running, the release is
+/// fetched and checked here, and the node runs it when it next starts. `channel` says or sets the channel the node
+/// updates on; `auto` lets a hash of its identity place it (`update::choose`).
+fn update_cli(args: &[String]) -> i32 {
+    match args {
+        [] => {}
+        [c] if c == "channel" => {
+            match store::load_settings().update_channel {
+                Some(c) => println!("{c}: the owner picked it"),
+                None => println!("auto: the node's identity places it on stable or, for a share of releases, canary"),
+            }
+            return 0;
+        }
+        [c, which] if c == "channel" && (which == "auto" || update::Channel::parse(which).is_some()) => {
+            let mut s = store::load_settings();
+            s.update_channel = update::Channel::parse(which).map(|c| c.name().to_string());
+            return match store::save_settings(&s) {
+                Ok(()) => {
+                    println!("{which}: the node's next check updates on it (`unbrowse update` checks now)");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("saving the setting: {e}");
+                    1
+                }
+            };
+        }
+        _ => {
+            eprintln!("usage: unbrowse-node update [channel [stable|canary|auto]]");
+            return 2;
+        }
+    }
+    let said = |s: &update::Status| {
+        if let Some(why) = &s.halted {
+            println!("the rollout is halted ({why}): the node stays at {}", s.running);
+        } else if let Some(v) = &s.ready {
+            println!("{v} is ready: the node restarts into it once no call is under way");
+        } else {
+            println!("up to date: {} on {}", s.running, s.channel.as_deref().unwrap_or("stable"));
+        }
+    };
+    match owner_call_within("update_now", serde_json::json!({}), std::time::Duration::from_secs(600)) {
+        Ok(v) => match serde_json::from_value::<serde_json::Value>(v) {
+            Ok(v) => {
+                let s = update::Status {
+                    running: v["running"].as_str().unwrap_or_default().into(),
+                    ready: v["ready"].as_str().map(String::from),
+                    channel: v["channel"].as_str().map(String::from),
+                    halted: v["halted"].as_str().map(String::from),
+                    ..Default::default()
+                };
+                said(&s);
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        // No node to ask: check here, and the node runs what this fetched when it starts.
+        Err(e) if e.starts_with("start the node first") || e.starts_with("the node isn't answering") => {
+            if !update::released() {
+                eprintln!("this node was built from source, so it doesn't update itself");
+                return 1;
+            }
+            match update::check_now(None) {
+                Ok(_) => {
+                    said(&update::status());
+                    if update::status().ready.is_some() {
+                        println!("the node isn't running: it runs the new release when it starts (`unbrowse start`)");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("update: {e}");
+                    1
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `unbrowse-node restart`: the running node restarts once no call is under way, into the newest release unpacked
+/// here, else the same one, so a setting read at start (the chain, the peer network) takes effect.
+fn restart_cli(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: unbrowse-node restart");
+        return 2;
+    }
+    match owner_call("restart", serde_json::json!({})) {
+        Ok(v) => {
+            println!("restarting into {} once no call is under way", v["into"].as_str().unwrap_or(update::RUNNING));
+            0
+        }
+        Err(e) if e.starts_with("start the node first") || e.starts_with("the node isn't answering") => {
+            eprintln!("the node isn't running: `unbrowse start` starts it");
+            1
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 /// `unbrowse-node network [on|off|light|full]`: whether the node joins the peer network, or turning that on or off, or
 /// light mode on (`light`) or off (`full`). Turning it off, and either mode, take effect when the node next starts;
 /// turning it on, as soon as the running node sees it.
@@ -1610,13 +1721,18 @@ fn passkey_cli(args: &[String]) -> i32 {
 
 /// One owner command on the running node, as the window sends it.
 fn owner_call(cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    owner_call_within(cmd, body, std::time::Duration::from_secs(60))
+}
+
+/// The same, waiting up to `wait` for the answer.
+fn owner_call_within(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
     let token = std::fs::read_to_string(store::home().join("owner.token")).map_err(|_| "start the node first (`unbrowse-node` or the app)".to_string())?;
     let url = format!("http://127.0.0.1:{}/owner/{cmd}", store::load_settings().api_port);
     let r = reqwest::blocking::Client::new()
         .post(url)
         .bearer_auth(token.trim())
         .json(&body)
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(wait)
         .send()
         .map_err(|_| "the node isn't answering: start it first (`unbrowse-node` or the app)".to_string())?;
     let ok = r.status().is_success();
@@ -1704,6 +1820,7 @@ async fn start_chain(n: &Arc<Node>) {
 async fn join_peers(n: Arc<Node>, port: u16) {
     let mut said_off = false;
     let mut said_old = false;
+    let mut said_waiting: Option<String> = None;
     let mut wait = BOOT_RETRY;
     loop {
         if !n.unlocked() || !network_on() {
@@ -1720,6 +1837,15 @@ async fn join_peers(n: Arc<Node>, port: u16) {
                 said_old = true;
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            continue;
+        }
+        // Not before it is ready: a node that couldn't be paid or couldn't sign announces and serves nothing.
+        if let Err(why) = health::to_join(&n) {
+            if said_waiting.as_deref() != Some(why.as_str()) {
+                eprintln!("peers: not joining yet, {why}");
+                said_waiting = Some(why);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             continue;
         }
         let Ok(addr) = chain::owner_address(n.keys.as_ref()) else {
@@ -1874,6 +2000,12 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("telemetry") {
         std::process::exit(telemetry::cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("update") {
+        std::process::exit(update_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("restart") {
+        std::process::exit(restart_cli(&args[2..]));
     }
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
