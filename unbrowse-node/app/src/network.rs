@@ -276,11 +276,12 @@ fn recover_signer(hash: &FixedBytes<32>, sig_hex: &str) -> Result<Address, Strin
     sig.recover_address_from_prehash(hash).map_err(|e| format!("signature recovery: {e}"))
 }
 
-/// What a body voucher says, checked without the chain: its agent signed it under `domain` (so not for another chain
-/// or deployment), and it pays at least `fee` for `content_id` of `entry_id`. Anything else is a payment for something
-/// other than the body asked for, and buys nothing.
-pub fn check_body_voucher(v: &BodyVoucher, domain: &Eip712Domain, entry_id: FixedBytes<32>, content_id: &str, fee: f64) -> Result<Address, String> {
-    if recover_signer(&v.signing_hash(domain), &v.signature)? != v.agent {
+/// What a body voucher says, checked without the chain: its agent signed it under the deployment `d`'s domain (so not
+/// for another chain or deployment), and it pays at least `fee` (in units of `d`'s USDC, as the chain holds it) for
+/// `content_id` of `entry_id`. Anything else is a payment for something other than the body asked for, and buys
+/// nothing.
+pub fn check_body_voucher(v: &BodyVoucher, d: &chain::Deployment, entry_id: FixedBytes<32>, content_id: &str, fee: U256) -> Result<Address, String> {
+    if recover_signer(&v.signing_hash(&chain::domain(d)), &v.signature)? != v.agent {
         return Err("the voucher isn't signed by the agent it names".into());
     }
     if v.entry_id != entry_id {
@@ -289,8 +290,8 @@ pub fn check_body_voucher(v: &BodyVoucher, domain: &Eip712Domain, entry_id: Fixe
     if v.content_id != content_id {
         return Err("the voucher pays for another body".into());
     }
-    if v.amount < chain::unb(fee) {
-        return Err(format!("the voucher pays {} USDC, under the fee of {fee}", chain::to_f(v.amount)));
+    if v.amount < fee {
+        return Err(format!("the voucher pays {} USDC, under the fee of {}", d.usdc_f(v.amount), d.usdc_f(fee)));
     }
     Ok(v.agent)
 }
@@ -314,9 +315,9 @@ fn spend(agent: Address, nonce: FixedBytes<32>, voucher_epoch: u64, epoch: u64) 
 /// that the payer authorised the agent and the key is neither revoked nor expired, that the payer's deposit, less any
 /// withdrawal it asked for, covers the fee, that its epoch is this one or the last, and that it hasn't paid for a body
 /// already. Then it is spent.
-pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: f64) -> Result<(), String> {
+pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256) -> Result<(), String> {
     let d = chain.deployed()?;
-    check_body_voucher(v, &chain::domain(&d), entry_id, content_id, fee)?;
+    check_body_voucher(v, &d, entry_id, content_id, fee)?;
     chain::check_agent(chain, v.payer, v.agent).await?;
     if chain::spendable(chain, v.payer).await? < v.amount {
         return Err("the payer's deposit doesn't cover the fee".into());
@@ -383,8 +384,8 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     let me = chain::owner_address(keys)?;
     match chain::entry_by_hash(chain, l.entryId).await? {
         Some((contributor, e)) if contributor == me && e.live => {
-            if l.amount < chain::unb(e.fee) {
-                return Err(format!("the line pays {} USDC, under the fee of {}", chain::to_f(l.amount), e.fee));
+            if l.amount < e.fee_units {
+                return Err(format!("the line pays {} USDC, under the fee of {}", d.usdc_f(l.amount), e.fee));
             }
         }
         _ => return Err("the line pays no live entry of this node".into()),
@@ -422,24 +423,30 @@ pub async fn send_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), ag
 mod tests {
     use super::*;
 
-    fn domain(chain_id: u64, settlement: Address) -> Eip712Domain {
-        chain::domain(&chain::Deployment { settlement, chain_id, ..Default::default() })
+    /// A deployment on `chain_id` at `settlement`, its USDC of 18 decimals.
+    fn domain(chain_id: u64, settlement: Address) -> chain::Deployment {
+        chain::Deployment { settlement, chain_id, ..Default::default() }
     }
 
     const BODY: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
-    fn signed(d: &Eip712Domain) -> BodyVoucher {
+    fn signed(d: &chain::Deployment) -> BodyVoucher {
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
         let payer = chain::owner_address(&keys).unwrap();
-        sign_body_voucher(&keys, 0, d, payer, FixedBytes::repeat_byte(7), BODY, chain::unb(0.5), 3).unwrap()
+        sign_body_voucher(&keys, 0, &chain::domain(d), payer, FixedBytes::repeat_byte(7), BODY, d.fee_units(0.5), 3).unwrap()
+    }
+
+    /// The fee `x` whole USDC as the chain holds it on `d`.
+    fn fee(d: &chain::Deployment, x: f64) -> U256 {
+        d.fee_units(x)
     }
 
     #[test]
     fn a_body_voucher_pays_for_the_body_and_entry_it_names() {
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
-        assert_eq!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, 0.5).unwrap(), v.agent);
+        assert_eq!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, fee(&d, 0.5)).unwrap(), v.agent);
         assert_eq!(BodyVoucher::from_bytes(&v.to_bytes()).unwrap(), v, "it travels as its bytes");
     }
 
@@ -449,17 +456,29 @@ mod tests {
     fn a_body_voucher_never_pays_for_another_entry_or_body() {
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
-        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(8), BODY, 0.5).unwrap_err().contains("another entry"));
+        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(8), BODY, fee(&d, 0.5)).unwrap_err().contains("another entry"));
         let other = format!("sha256:{}", "22".repeat(32));
-        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), &other, 0.5).unwrap_err().contains("another body"));
+        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), &other, fee(&d, 0.5)).unwrap_err().contains("another body"));
     }
 
     #[test]
     fn a_body_voucher_under_the_fee_is_refused() {
         let d = domain(5042, Address::repeat_byte(1));
         let v = signed(&d);
-        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, 0.6).unwrap_err().contains("under the fee"));
-        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, 0.4).is_ok(), "more than the fee pays it");
+        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, fee(&d, 0.6)).unwrap_err().contains("under the fee of 0.6"));
+        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, fee(&d, 0.4)).is_ok(), "more than the fee pays it");
+    }
+
+    /// On a deployment whose USDC counts in 6 decimals, a voucher is signed for the fee's units in 6, and a voucher
+    /// one unit under the fee is refused.
+    #[test]
+    fn a_body_voucher_is_in_units_of_the_deployments_usdc() {
+        let d = chain::Deployment { usdc_decimals: 6, ..domain(5042, Address::repeat_byte(1)) };
+        let v = signed(&d);
+        assert_eq!(v.amount, U256::from(500_000u64));
+        assert!(check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, U256::from(500_000u64)).is_ok());
+        let e = check_body_voucher(&v, &d, FixedBytes::repeat_byte(7), BODY, U256::from(500_001u64)).unwrap_err();
+        assert!(e.contains("pays 0.5 USDC, under the fee of 0.500001"), "{e}");
     }
 
     /// Changing what a voucher says after it was signed (to point it at another body, or raise or lower it) breaks
@@ -470,14 +489,14 @@ mod tests {
         let changes: Vec<Box<dyn Fn(&mut BodyVoucher)>> = vec![
             Box::new(|v| v.entry_id = FixedBytes::repeat_byte(8)),
             Box::new(|v| v.content_id = format!("sha256:{}", "22".repeat(32))),
-            Box::new(|v| v.amount = chain::unb(5.0)),
+            Box::new(|v| v.amount = chain::usdc_fee_units(5.0, 18)),
             Box::new(|v| v.epoch = 4),
             Box::new(|v| v.payer = Address::repeat_byte(9)),
         ];
         for change in changes {
             let mut v = signed(&d);
             change(&mut v);
-            let (entry, body, fee) = (v.entry_id, v.content_id.clone(), 0.1);
+            let (entry, body, fee) = (v.entry_id, v.content_id.clone(), fee(&d, 0.1));
             assert!(check_body_voucher(&v, &d, entry, &body, fee).unwrap_err().contains("isn't signed"));
         }
     }
@@ -485,9 +504,9 @@ mod tests {
     #[test]
     fn a_body_voucher_signed_for_another_chain_or_settlement_is_refused() {
         let v = signed(&domain(5042002, Address::repeat_byte(1)));
-        assert!(check_body_voucher(&v, &domain(5042, Address::repeat_byte(1)), v.entry_id, BODY, 0.5).is_err(), "another chain");
+        assert!(check_body_voucher(&v, &domain(5042, Address::repeat_byte(1)), v.entry_id, BODY, U256::ZERO).is_err(), "another chain");
         let v = signed(&domain(5042, Address::repeat_byte(1)));
-        assert!(check_body_voucher(&v, &domain(5042, Address::repeat_byte(2)), v.entry_id, BODY, 0.5).is_err(), "another deployment");
+        assert!(check_body_voucher(&v, &domain(5042, Address::repeat_byte(2)), v.entry_id, BODY, U256::ZERO).is_err(), "another deployment");
     }
 
     #[test]

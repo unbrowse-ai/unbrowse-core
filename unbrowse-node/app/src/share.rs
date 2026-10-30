@@ -149,7 +149,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     if !e.live {
         return Err("the entry is delisted".into());
     }
-    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee).await?;
+    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units).await?;
     let me = chain::owner_address(node.keys.as_ref())?;
     network::served(me, &v, chain::current_epoch(&node.chain).await.unwrap_or(v.epoch));
     store::log_activity(&store::Activity {
@@ -268,7 +268,8 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
     let content_id = l.content_id.as_str();
     let entry = chain::entry_id(&l.route_id);
     let net = node.net.get().ok_or_else(|| fail("the node isn't on the peer network".into()))?;
-    let domain = chain::domain(&node.chain.deployed().map_err(fail)?);
+    let d = node.chain.deployed().map_err(fail)?;
+    let domain = chain::domain(&d);
     let me = chain::owner_address(node.keys.as_ref()).map_err(fail)?;
     let epoch = chain::current_epoch(&node.chain).await.map_err(fail)?;
 
@@ -290,7 +291,7 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
 
     let mut why = Vec::new();
     for peer in asked {
-        let voucher = network::sign_body_voucher(node.keys.as_ref(), agent, &domain, me, entry, content_id, chain::unb(v.fee), epoch).map_err(fail)?;
+        let voucher = network::sign_body_voucher(node.keys.as_ref(), agent, &domain, me, entry, content_id, d.fee_units(v.fee), epoch).map_err(fail)?;
         let body = match net.fetch_body(peer, content_id, &voucher.to_bytes()).await {
             Ok(body) => body,
             // It answered, and wouldn't serve: what it said is the reason, and it isn't set aside for answering.

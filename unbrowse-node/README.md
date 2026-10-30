@@ -250,7 +250,10 @@ free routes and its own. A body it has paid for is reused with no new payment. F
 entry bond in UNB (spec §41); each detail fee splits 55/30/5/5/5 — contributor, website escrow, platform, serving
 holders, buy-and-burn (spec §47.2). The full contracts, and the current economics, are in
 [`unbrowse-settlement`](../unbrowse-settlement) ([MIGRATION.md](../unbrowse-settlement/MIGRATION.md)). On a devnet the
-faucet mints test USDC and UNB.
+faucet mints test USDC and UNB. On Arc, Settlement is built on the network's own USDC (`existing.usdc` in
+`app/networks/<name>.json`): the ERC-20 face of the gas, so one balance pays the gas and the deposit. It counts in 6
+decimals, and the node counts each token in its own (the deployment records USDC's; UNB and the gas are 18).
+`unbrowse-node chain deploy --pool <usdc> <unb>` seeds the stand-in pool beside it from the deployer's own USDC.
 
 ## The peer network
 
