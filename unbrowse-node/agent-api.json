@@ -465,6 +465,12 @@
         "settlement": {
           "type": "string"
         },
+        "dnssec": {
+          "type": "string"
+        },
+        "escrow_wait": {
+          "type": "integer"
+        },
         "delegate": {
           "type": "string"
         },
@@ -484,6 +490,8 @@
         "unb",
         "pool",
         "settlement",
+        "dnssec",
+        "escrow_wait",
         "delegate",
         "chain_id",
         "block",
@@ -2526,6 +2534,9 @@
         "bond_join_epoch": {
           "type": "integer"
         },
+        "bond_left": {
+          "type": "boolean"
+        },
         "join_price": {
           "type": "number"
         },
@@ -2596,6 +2607,7 @@
         "bond_unbonding",
         "bond_unbond_epoch",
         "bond_join_epoch",
+        "bond_left",
         "join_price",
         "earned",
         "vesting",
@@ -2707,7 +2719,7 @@
             "additionalProperties": {
               "type": "string"
             },
-            "description": "Values by the route's input names; they win over the url's."
+            "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent."
           }
         },
         "required": [
