@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { UnbrowseOwner, UnbrowseError } from "../dist/index.js";
 import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
 
+// The node's key waits on the Keychain until a test says it is unlocked.
+let keyLocked = true;
 const TOKEN = "owner-token";
 const seen = [];
 const streams = [];
@@ -49,7 +51,8 @@ const COMMANDS = {
   passkey_enrol: (a) => ({ site: a.site, until: 600_000, how: "add a passkey on the site's security page" }),
   update_status: () => ({ running: "13.1.0", enabled: true, latest: "13.2.0", min_version: null, outdated: false, checking: false, ready: null, error: null }),
   identity: () => {
-    throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
+    if (keyLocked) throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
+    return { address: "0x1234567890AbcdEF1234567890aBcdef12345678", created: false };
   },
   wallet: () => {
     throw [400, "the chain isn't up"];
@@ -104,6 +107,16 @@ function reply(res, status, json) {
 }
 
 const owner = (token = TOKEN) => new UnbrowseOwner({ token, baseUrl: base });
+
+test("the node's address reads from its identity, with nothing of the chain's wallet", async () => {
+  keyLocked = false;
+  try {
+    assert.equal(await owner().address(), "0x1234567890AbcdEF1234567890aBcdef12345678");
+    assert.equal(last().url, "/owner/identity");
+  } finally {
+    keyLocked = true;
+  }
+});
 const last = () => seen[seen.length - 1];
 const until = async (check, ms = 3000) => {
   const end = Date.now() + ms;
