@@ -215,10 +215,41 @@ pub async fn delegated(p: &impl Provider, who: Address, delegate: Address) -> Re
     Ok(code.as_ref() == delegation_code(delegate).as_slice())
 }
 
-/// The sponsor's budget left for this node, in wei of the chain's native coin: what its terms give a sign-up, less the
-/// gas it paid for the node.
-fn left(net: &arc::Network, t: &Terms) -> U256 {
-    chain::gas_units(t.budget_usdc).saturating_sub(load(net).spent)
+/// The sponsor's own word on what is left of this node's budget, in USDC, and when it said it: from
+/// `GET /terms?node=` or a 402's `left_usdc`.
+static LEFT: Mutex<Option<(Address, Instant, f64)>> = Mutex::new(None);
+/// How long the sponsor's word on the budget is kept before it is asked again.
+const LEFT_FOR: Duration = Duration::from_secs(30);
+
+fn heard_left(me: Address, usdc: f64) {
+    *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some((me, Instant::now(), usdc));
+}
+
+/// The sponsor's budget left for `me`, in wei of the chain's native coin: what the sponsor says (`left_usdc` on
+/// `GET /terms?node=`, kept a few seconds), or, when it doesn't say, what its terms give a sign-up less the gas the
+/// node's own receipts show it paid.
+async fn left(net: &arc::Network, t: &Terms, me: Address) -> U256 {
+    let kept = LEFT.lock().unwrap_or_else(|e| e.into_inner()).filter(|(who, at, _)| *who == me && at.elapsed() < LEFT_FOR).map(|(_, _, l)| l);
+    let said = match kept {
+        Some(l) => Some(l),
+        None => {
+            let url = format!("{}/terms?node={me:#x}", base(net));
+            let got = reqwest::Client::new().get(&url).timeout(Duration::from_secs(5)).send().await.ok();
+            let answer: Option<Value> = match got.filter(|r| r.status().is_success()) {
+                Some(r) => r.json().await.ok(),
+                None => None,
+            };
+            let l = answer.and_then(|a| a["left_usdc"].as_f64());
+            if let Some(l) = l {
+                heard_left(me, l);
+            }
+            l
+        }
+    };
+    match said {
+        Some(l) => chain::gas_units(l),
+        None => chain::gas_units(t.budget_usdc).saturating_sub(load(net).spent),
+    }
 }
 
 /// The budget the sponsor has left for `me`, in wei, when it would pay for a call to `to` with `selector` now: the
@@ -232,7 +263,7 @@ pub async fn budget_for(me: Address, to: Address, selector: FixedBytes<4>) -> Op
     if !delegated(&p, me, t.delegate).await.ok()? {
         return None;
     }
-    Some(left(l.net, &t)).filter(|b| !b.is_zero())
+    Some(left(l.net, &t, me).await).filter(|b| !b.is_zero())
 }
 
 /// Whether the sponsor would pay for the write `call`, which `me` can't pay for (`short`, as the owner is told it):
@@ -252,7 +283,7 @@ where
     let gas = call.clone().from(me).estimate_gas().await.map_err(|e| e.to_string())?;
     let price = call.provider.get_gas_price().await.map_err(|e| e.to_string())?;
     let cost = U256::from(gas) * U256::from(price);
-    let left = left(l.net, &t);
+    let left = left(l.net, &t, me).await;
     if cost > left {
         return Err(format!("{short}; the sponsor's budget for this node has {} USDC left for gas and the write needs about {}", chain::gas_f(left), chain::gas_f(cost)));
     }
@@ -338,8 +369,15 @@ where
             _ => {
                 let why = said(&answer);
                 change(l.net, |s| s.refused = Some(why.clone()));
+                if let Some(left) = answer["left_usdc"].as_f64() {
+                    heard_left(me, left);
+                }
+                let numbers = match (answer["need_usdc"].as_f64(), answer["left_usdc"].as_f64()) {
+                    (Some(need), Some(left)) => format!("it needs about {need} USDC of gas and {left} is left"),
+                    _ => why.clone(),
+                };
                 return Err(match status {
-                    402 => format!("{short}; the sponsor's budget doesn't cover {what}: {why}"),
+                    402 => format!("{short}; the sponsor's budget doesn't cover {what}: {numbers}"),
                     403 => format!("{short}; the sponsor won't pay for {what}: {why}"),
                     409 => format!("{short}; the sponsor couldn't take the signed {what} (nonce or deadline): {why}"),
                     s => format!("{short}; the sponsor answered {s} for {what}: {why}"),
@@ -363,6 +401,8 @@ where
         s.writes += 1;
         s.refused = None;
     });
+    // What the sponsor says is left has changed: asked again next time.
+    *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(receipt)
 }
 
@@ -470,13 +510,17 @@ pub async fn status(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Value
         Some(t) => delegated(&p, me, t.delegate).await.unwrap_or(false),
         None => false,
     };
+    let budget_left = match &terms {
+        Some(t) => Some(chain::gas_f(left(l.net, t, me).await)),
+        None => None,
+    };
     json!({
         "site": base(l.net).trim_end_matches("/v1").to_string(),
         "enabled": terms.is_some(),
         "delegated": delegated,
         "credit_usdc": credit,
         "budget_usdc": terms.as_ref().map(|t| t.budget_usdc),
-        "budget_left_usdc": terms.as_ref().map(|t| chain::gas_f(left(l.net, t))),
+        "budget_left_usdc": budget_left,
         "writes": st.writes,
         "pays_for": terms.as_ref().map(|t| t.allowlist.iter().map(|a| a.name.clone()).collect::<Vec<_>>()),
         "refused": st.refused,
@@ -487,6 +531,7 @@ pub async fn status(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Value
 #[cfg(test)]
 pub(crate) fn forget_terms() {
     *TERMS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[cfg(test)]
@@ -711,12 +756,18 @@ mod tests {
         assert_eq!(chain::USDC::new(net.usdc, &read).balanceOf(me).call().await.unwrap(), U256::ZERO, "and holds no USDC");
 
         // Past its budget, the sponsor refuses with its numbers, and the node says so.
+        // The budget left is the sponsor's own number (`left_usdc` on `/terms?node=`), not the node's count.
+        forget_terms();
         let f = crate::link::funding(&node).await.unwrap();
         let left = f["sponsor"]["budget_left_usdc"].as_f64().unwrap();
+        let theirs = chain::gas_f(sponsor.state.lock().unwrap().budgets[&me]);
+        assert_eq!(left, theirs, "{f}");
         assert!(left < 0.25 && left > 0.0, "{f}");
-        sponsor.state.lock().unwrap().budgets.insert(me, U256::ZERO);
+        sponsor.state.lock().unwrap().budgets.insert(me, U256::from(1u64));
+        forget_terms();
         let e = chain::set_fee(&node.chain, keys, 0.02, None).await.unwrap_err();
         assert!(e.contains("budget") && e.contains("for gas"), "{e}");
+        assert!(e.contains("USDC of gas and 0.000000000000000001 is left"), "the 402's own numbers: {e}");
 
         let spent = sponsor.state.lock().unwrap().spent.clone();
         println!("what the sponsor paid for (gas used):");

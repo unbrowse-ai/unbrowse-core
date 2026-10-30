@@ -204,9 +204,15 @@ export class UnbrowseOwner {
 
   // ---- the node ----
 
-  /** The owner's address. A node still waiting for Keychain access answers `unavailable`. */
+  /** This node's own address, the key that signs its writes and pays their gas, and whether this run made it. It
+   *  answers whether or not Settlement is deployed. A node still waiting for Keychain access answers `unavailable`. */
   identity(): Promise<Identity> {
     return this.command("identity");
+  }
+
+  /** This node's own address alone: where to send it gas (`identity`). */
+  async address(): Promise<string> {
+    return (await this.identity()).address;
   }
 
   /** The owner's wallet this node is linked to, if any, and whether a sign-in is under way. */
