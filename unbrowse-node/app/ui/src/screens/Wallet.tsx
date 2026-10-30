@@ -7,6 +7,7 @@ import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle }
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Progress } from "@/components/quartz/ui/progress";
+import { Switch } from "@/components/quartz/ui/switch";
 import { Stat, StatDescription, StatGroup, StatLabel, StatUnit, StatValue } from "@/components/quartz/ui/stat";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
 import type { Agent, AgentSpend, Restored, Wallet as WalletData } from "../core";
@@ -14,9 +15,9 @@ import { call } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
-import { count, date, duration, short, unb } from "../lib/money";
+import { amount, count, date, duration, short } from "../lib/money";
 
-type Move = "faucet" | "deposit" | "withdraw" | "pledge" | "unpledge" | null;
+type Move = "faucet" | "deposit" | "withdraw" | "bond" | "unbond" | null;
 
 export function Wallet() {
   const node = useNode();
@@ -25,6 +26,7 @@ export function Wallet() {
   const spend = useLive<AgentSpend[]>("agents_spend", undefined, 10000);
   const act = useAction();
   const [move, setMove] = useState<Move>(null);
+  const [pricing, setPricing] = useState(false);
   const [newKey, setNewKey] = useState(false);
   const [revoking, setRevoking] = useState<Agent | null>(null);
   const d = w.data;
@@ -40,7 +42,8 @@ export function Wallet() {
   }
 
   const withdrawReady = d && d.pending_withdrawal > 0 && d.epoch >= d.withdraw_epoch;
-  const unpledgeReady = d && d.unpledging > 0 && d.epoch >= d.unpledge_epoch;
+  const unbondReady = d && d.bond_unbonding > 0 && d.epoch >= d.bond_unbond_epoch;
+  const above = d ? Math.max(0, d.bond_filled - d.bond_target) : 0;
   const days = (d?.earned.by_day ?? []).map(([day, v]) => ({ day: new Date(day * 86400 * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short" }), earned: Math.round(v * 1000) / 1000 }));
 
   return (
@@ -48,7 +51,7 @@ export function Wallet() {
       <Header
         actions={
           <>
-            <Button variant="secondary" onClick={() => setMove("faucet")}>Get test UNB</Button>
+            <Button variant="secondary" onClick={() => setMove("faucet")}>Get test USDC and UNB</Button>
             <Button onClick={() => setMove("deposit")}>Add to deposit</Button>
           </>
         }
@@ -60,11 +63,11 @@ export function Wallet() {
           <Stat size="lg" kind="run">
             <StatLabel>Deposit for your agents</StatLabel>
             <StatValue>
-              {unb(d?.deposit ?? 0)}
-              <StatUnit>UNB</StatUnit>
+              {amount(d?.deposit ?? 0)}
+              <StatUnit>USDC</StatUnit>
             </StatValue>
             <StatDescription>
-              {d?.pending_withdrawal ? `${unb(d.pending_withdrawal)} leaving${withdrawReady ? ", ready now" : ` from epoch ${d.withdraw_epoch}`}` : "Agents pay detail fees from here"}
+              {d?.pending_withdrawal ? `${amount(d.pending_withdrawal)} USDC leaving${withdrawReady ? ", ready now" : ` from epoch ${d.withdraw_epoch}`}` : "Agents pay detail fees from here"}
             </StatDescription>
           </Stat>
         </StatGroup>
@@ -72,16 +75,16 @@ export function Wallet() {
           <Stat>
             <StatLabel>In your wallet</StatLabel>
             <StatValue>
-              {unb(d?.held ?? 0)}
-              <StatUnit>UNB</StatUnit>
+              {amount(d?.held ?? 0)}
+              <StatUnit>USDC</StatUnit>
             </StatValue>
-            <StatDescription>Earnings land here when claimed</StatDescription>
+            <StatDescription>Vested earnings withdraw to here; {amount(d?.unb_held ?? 0)} UNB held for the bond</StatDescription>
           </Stat>
           <Stat>
             <StatLabel>Earned, all time</StatLabel>
             <StatValue>
-              {unb((d?.earned.entries ?? 0) + (d?.earned.holding ?? 0))}
-              <StatUnit>UNB</StatUnit>
+              {amount((d?.earned.entries ?? 0) + (d?.earned.holding ?? 0))}
+              <StatUnit>USDC</StatUnit>
             </StatValue>
             <StatDescription>{count(d?.earned.lines ?? 0)} paid fetches claimed</StatDescription>
           </Stat>
@@ -101,47 +104,75 @@ export function Wallet() {
           </PanelHeader>
           <PanelBody className="gap-3 p-4">
             {days.length ? (
-              <Chart type="bar" frame="none" label="UNB earned per day from claimed receipts" data={days} xKey="day" config={{ earned: { label: "Earned (UNB)", kind: "run" } }} height={140} />
+              <Chart type="bar" frame="none" label="USDC earned per day from claimed receipts" data={days} xKey="day" config={{ earned: { label: "Earned (USDC)", kind: "run" } }} height={140} />
             ) : (
-              <p className="type-body text-text-2">Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you 60% of its fee.</p>
+              <p className="type-body text-text-2">Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you 55% of its fee.</p>
             )}
             <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1.5 type-label">
-              <dt className="text-text-2">As contributor (60% of each fee)</dt>
-              <dd className="text-end text-text-1 data">{unb(d?.earned.entries ?? 0, { decimals: 3 })}</dd>
-              <dt className="text-text-2">As holder (your share of 10%)</dt>
-              <dd className="text-end text-text-1 data">{unb(d?.earned.holding ?? 0, { decimals: 3 })}</dd>
+              <dt className="text-text-2">As contributor (55% of each fee)</dt>
+              <dd className="text-end text-text-1 data">{amount(d?.earned.entries ?? 0, { decimals: 3 })} USDC</dd>
+              <dt className="text-text-2">As the serving node (your share of 5%)</dt>
+              <dd className="text-end text-text-1 data">{amount(d?.earned.holding ?? 0, { decimals: 3 })} USDC</dd>
+              <dt className="text-text-2">Vesting</dt>
+              <dd className="text-end text-text-1 data">{amount(d?.vesting ?? 0, { decimals: 3 })} USDC</dd>
+              <dt className="text-text-2">Vested, ready to withdraw</dt>
+              <dd className="text-end text-text-1 data">{amount(d?.vested ?? 0, { decimals: 3 })} USDC</dd>
             </dl>
-            <div className="flex items-center justify-between gap-3">
+            <p className="type-body-sm text-text-2">Earnings vest for 14 epochs before they leave the contract, so a fraud proof can still claw back a recent payout.</p>
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="type-body-sm text-text-2">The node claims passed receipts every minute.</span>
-              <Button size="sm" variant="secondary" pending={act.busy === "claim"} onClick={() => act.run("claim", "claim_now")}>Claim now</Button>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="secondary" pending={act.busy === "claim"} onClick={() => act.run("claim", "claim_now")}>Claim now</Button>
+                <Button size="sm" disabled={!(d && d.vested > 0)} pending={act.busy === "vested"} onClick={() => act.run("vested", "withdraw_vested")}>Withdraw vested</Button>
+              </div>
             </div>
           </PanelBody>
         </Panel>
 
         <Panel>
           <PanelHeader>
-            <PanelTitle>Pledges</PanelTitle>
-            <PanelMeta>{unb(d?.p_list ?? 1000, { decimals: 0 })} a listing, {unb(d?.p_hold ?? 100, { decimals: 0 })} a held route</PanelMeta>
+            <PanelTitle>Entry bond</PanelTitle>
+            <PanelMeta>Join price now {amount(d?.join_price ?? 0, { decimals: 0 })} UNB</PanelMeta>
           </PanelHeader>
           <PanelBody className="gap-3 p-4">
-            <Progress mode="meter" value={d?.locked ?? 0} max={Math.max(d?.pledged ?? 0, 1)} warnAt={0.9} aria-label="Pledged UNB in use" />
+            <Progress mode="meter" value={d?.bond_filled ?? 0} max={Math.max(d?.bond_target ?? 0, 1)} warnAt={null} failAt={null} aria-label="UNB bonded against the bond's target" />
             <p className="type-body text-text-1 data">
-              {unb(d?.locked ?? 0, { decimals: 0 })} of {unb(d?.pledged ?? 0, { decimals: 0 })} UNB in use. Room for {Math.floor((d?.free ?? 0) / (d?.p_list ?? 1000))} more listings or {Math.floor((d?.free ?? 0) / (d?.p_hold ?? 100))} held routes.
+              {amount(d?.bond_filled ?? 0, { decimals: 0 })} of {amount(d?.bond_target ?? 0, { decimals: 0 })} UNB bonded. Until the bond reaches its target, up to half of each claim is withheld into it.
             </p>
-            {d && d.unpledging > 0 && (
+            {d && d.bond_unbonding > 0 && (
               <p className="type-body-sm text-text-2">
-                {unb(d.unpledging)} UNB unpledging{unpledgeReady ? ", ready now." : `, free from epoch ${d.unpledge_epoch}.`}
+                {amount(d.bond_unbonding)} UNB unbonding{unbondReady ? ", ready now." : `, free from epoch ${d.bond_unbond_epoch}.`}
               </p>
             )}
-            <p className="type-body-sm text-text-2">Pledges let your node list and hold. They never raise what it earns or where it ranks; calling routes needs none.</p>
+            <p className="type-body-sm text-text-2">One bond per wallet stands behind every entry you list and every route you serve. It never raises what you earn or where you rank; calling routes needs none.</p>
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="secondary" onClick={() => setMove("pledge")}>Pledge</Button>
-              <Button size="sm" variant="secondary" onClick={() => setMove("unpledge")} disabled={!d?.free}>Unpledge</Button>
-              {unpledgeReady && <Button size="sm" pending={act.busy === "unpledged"} onClick={() => act.run("unpledged", "unpledge")}>Release unpledged UNB</Button>}
+              <Button size="sm" variant="secondary" onClick={() => setMove("bond")}>Post bond</Button>
+              <Button size="sm" variant="secondary" onClick={() => setMove("unbond")} disabled={!(above > 0)}>Unbond</Button>
+              {unbondReady && <Button size="sm" pending={act.busy === "unbonded"} onClick={() => act.run("unbonded", "unbond")}>Withdraw unbonded UNB</Button>}
             </div>
           </PanelBody>
         </Panel>
       </div>
+
+      <Panel>
+        <PanelHeader>
+          <PanelTitle>Your price</PanelTitle>
+          <PanelMeta>{d?.pricing.auto ? `Follows demand between ${amount(d.pricing.floor, { decimals: 4 })} and ${amount(d.pricing.ceiling, { decimals: 4 })} USDC` : "Set by you"}</PanelMeta>
+        </PanelHeader>
+        <PanelBody className="p-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="type-label font-medium text-text-1 data">{d && d.fee > 0 ? `${amount(d.fee, { decimals: 3 })} USDC a fetch, for every route you list` : "No fee yet: set one to list routes"}</span>
+              <span className="type-body-sm text-text-2">
+                {d?.pricing.auto
+                  ? `Each new epoch the fee moves up a tenth if more paid fetches came than the epoch before, down if fewer or none. Last epoch: ${count(d.pricing.lines)} paid fetches.`
+                  : "One write on the chain reprices every listed route at once."}
+              </span>
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => setPricing(true)} disabled={!d}>{d && d.fee > 0 ? "Change price" : "Set price"}</Button>
+          </div>
+        </PanelBody>
+      </Panel>
 
       <Table
         title="Agent keys"
@@ -169,8 +200,8 @@ export function Wallet() {
                     <div className="type-label text-text-1">{a.name}</div>
                     <div className="type-code-sm text-text-3">{short(a.address)}</div>
                   </TableCell>
-                  <TableCell className="text-end data">{s ? `${unb(s.spent)} UNB` : <span className="text-text-3">None</span>}</TableCell>
-                  <TableCell className="text-end data">{unb(a.cap_unb, { decimals: 0 })} UNB</TableCell>
+                  <TableCell className="text-end data">{s ? `${amount(s.spent)} USDC` : <span className="text-text-3">None</span>}</TableCell>
+                  <TableCell className="text-end data">{amount(a.cap_unb, { decimals: 0 })} USDC</TableCell>
                   <TableCell className="text-end data">{a.revoked ? <Badge status="warn">Revoked</Badge> : date(a.expires)}</TableCell>
                   <TableCell className="text-end">{!a.revoked && <Button size="xs" variant="ghost" onClick={() => setRevoking(a)}>Revoke</Button>}</TableCell>
                 </TableRow>
@@ -222,6 +253,7 @@ export function Wallet() {
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
 
       {move && <MoveDialog move={move} wallet={d} onClose={() => setMove(null)} />}
+      {pricing && d && <PricingDialog wallet={d} onClose={() => setPricing(false)} />}
       {newKey && <NewKeyDialog onClose={() => { setNewKey(false); agents.reload(); spend.reload(); }} />}
       <Dialog
         open={revoking != null}
@@ -247,7 +279,7 @@ function Header({ actions }: { actions?: React.ReactNode }) {
       <PageHeaderRow>
         <PageHeaderContent>
           <PageHeaderTitle className="max-sm:type-heading">Wallet</PageHeaderTitle>
-          <PageHeaderDescription>Your agents pay detail fees in USDC from the deposit; what your routes earn is claimed into your wallet. The bond is UNB. Test tokens on the local chain.</PageHeaderDescription>
+          <PageHeaderDescription>Your agents pay detail fees in USDC from the deposit; what your routes earn is claimed, vests, and withdraws to your wallet in USDC. The bond is UNB.</PageHeaderDescription>
         </PageHeaderContent>
         {actions && <PageHeaderActions>{actions}</PageHeaderActions>}
       </PageHeaderRow>
@@ -255,20 +287,38 @@ function Header({ actions }: { actions?: React.ReactNode }) {
   );
 }
 
-const MOVES: Record<Exclude<Move, null>, { title: string; description: string; cmd: string; button: string }> = {
-  faucet: { title: "Get test UNB", description: "The local chain's faucet mints test UNB into your wallet. On Arc, the node buys UNB through the pool from your dollar balance instead.", cmd: "faucet", button: "Mint test UNB" },
-  deposit: { title: "Add to your agents' deposit", description: "Moves UNB from your wallet into the Settlement contract, where your agents' payments are drawn.", cmd: "deposit", button: "Add to deposit" },
-  withdraw: { title: "Ask to withdraw", description: "The amount leaves the deposit two epochs from now. Until then it still backs what your agents signed.", cmd: "request_withdraw", button: "Ask to withdraw" },
-  pledge: { title: "Pledge UNB", description: "Pledged UNB backs listings (1,000 each) and held routes (100 each). It is refundable and earns nothing by itself.", cmd: "pledge", button: "Pledge" },
-  unpledge: { title: "Unpledge UNB", description: "Only free pledged UNB can leave; it comes back after the unbonding period.", cmd: "request_unpledge", button: "Unpledge" },
+/** Each move, the currency it moves and the command that makes it. */
+const MOVES: Record<Exclude<Move, null>, { title: string; description: string; cmd: string; button: string; unit: "USDC" | "UNB" }> = {
+  faucet: { title: "Get test USDC and UNB", description: "The local chain's faucets mint this much test USDC and test UNB into your wallet. On a live network, USDC comes from its faucet and UNB through the pool.", cmd: "faucet", button: "Mint test tokens", unit: "USDC" },
+  deposit: { title: "Add to your agents' deposit", description: "Moves USDC from your wallet into the Settlement contract, where your agents' payments are drawn.", cmd: "deposit", button: "Add to deposit", unit: "USDC" },
+  withdraw: { title: "Ask to withdraw", description: "The amount leaves the deposit two epochs from now. Until then it still backs what your agents signed.", cmd: "request_withdraw", button: "Ask to withdraw", unit: "USDC" },
+  bond: { title: "Post UNB to the bond", description: "One bond per wallet stands behind every entry you list and route you serve. It is refundable and earns nothing by itself; a full bond stops claims being withheld into it.", cmd: "post_bond", button: "Post bond", unit: "UNB" },
+  unbond: { title: "Unbond UNB", description: "Only bond above the target can leave; it comes back after the unbonding period of 30 epochs.", cmd: "request_unbond", button: "Unbond", unit: "UNB" },
 };
+
+/** What a move can take at most: the wallet's USDC for a deposit, its UNB for the bond, the deposit, the bond above target. */
+function maxOf(move: Exclude<Move, null>, w: WalletData | null): number | undefined {
+  if (!w) return undefined;
+  switch (move) {
+    case "deposit":
+      return w.held;
+    case "bond":
+      return w.unb_held;
+    case "withdraw":
+      return w.deposit;
+    case "unbond":
+      return Math.max(0, w.bond_filled - w.bond_target);
+    case "faucet":
+      return undefined;
+  }
+}
 
 function MoveDialog({ move, wallet, onClose }: { move: Exclude<Move, null>; wallet: WalletData | null; onClose: () => void }) {
   const m = MOVES[move];
-  const max = move === "deposit" || move === "pledge" ? wallet?.held : move === "withdraw" ? wallet?.deposit : move === "unpledge" ? wallet?.free : undefined;
-  const [amount, setAmount] = useState(move === "faucet" ? "50000" : max ? String(Math.floor(Math.min(max, move === "pledge" ? 2000 : max))) : "");
+  const max = maxOf(move, wallet);
+  const [value, setValue] = useState(move === "faucet" ? "300000" : max ? String(Math.floor(max)) : "");
   const act = useAction();
-  const n = Number(amount);
+  const n = Number(value);
   const tooMuch = max != null && n > max;
   return (
     <Dialog
@@ -285,8 +335,56 @@ function MoveDialog({ move, wallet, onClose }: { move: Exclude<Move, null>; wall
         </>
       }
     >
-      <Field label="Amount" suffix="UNB" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} hint={max != null ? `${unb(max)} UNB available.` : undefined} />
+      <Field label="Amount" suffix={move === "faucet" ? "of each" : m.unit} inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} hint={max != null ? `${amount(max)} ${m.unit} available.` : undefined} />
       {tooMuch && <p className="type-body text-fail-text">That's more than you have.</p>}
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+    </Dialog>
+  );
+}
+
+/** The node's one fee for every route it lists: set by hand, or moved with demand once an epoch between bounds. */
+function PricingDialog({ wallet, onClose }: { wallet: WalletData; onClose: () => void }) {
+  const [fee, setFee] = useState(String(wallet.fee > 0 ? wallet.fee : 0.01));
+  const [auto, setAuto] = useState(wallet.pricing.auto);
+  const [floor, setFloor] = useState(String(wallet.pricing.floor));
+  const [ceiling, setCeiling] = useState(String(wallet.pricing.ceiling));
+  const act = useAction();
+  const n = Number(fee);
+  const [lo, hi] = [Number(floor), Number(ceiling)];
+  const badBounds = auto && !(lo > 0 && hi >= lo);
+  async function save() {
+    // Off auto, the node keeps the bounds it had; it reads them only while auto pricing is on.
+    const args = { fee: n, auto, floor: auto ? lo : wallet.pricing.floor, ceiling: auto ? hi : wallet.pricing.ceiling };
+    if (await act.run("price", "set_pricing", args)) onClose();
+  }
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => !o && onClose()}
+      title="Your price"
+      description="Agents pay this fee per detail fetch that passes, on every route your node lists. 55% comes to you, 30% to the site, 5% to the nodes that serve it, 5% to the platform and 5% is burned."
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button disabled={!(n > 0) || badBounds} pending={act.busy === "price"} onClick={save}>Save price</Button>
+        </>
+      }
+    >
+      <Field label="Detail fee per fetch" suffix="USDC" inputMode="decimal" value={fee} onChange={(e) => setFee(e.target.value)} hint={n > 0 ? `You earn ${amount(n * 0.55, { decimals: 4 })} USDC each time an agent's fetch passes. A failed call is never charged.` : "Set a fee above zero."} />
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex flex-col gap-0.5">
+          <span className="type-label font-medium text-text-1">Adjust with demand</span>
+          <span className="type-body-sm text-text-2">Once an epoch: up a tenth when more paid fetches came than the epoch before, down when fewer or none, never past your bounds.</span>
+        </div>
+        <Switch aria-label="Adjust with demand" checked={auto} onCheckedChange={setAuto} />
+      </div>
+      {auto && (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Floor" suffix="USDC" inputMode="decimal" value={floor} onChange={(e) => setFloor(e.target.value)} />
+          <Field label="Ceiling" suffix="USDC" inputMode="decimal" value={ceiling} onChange={(e) => setCeiling(e.target.value)} />
+        </div>
+      )}
+      {badBounds && <p className="type-body text-fail-text">Set a floor above zero and a ceiling at or above it.</p>}
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
     </Dialog>
   );
@@ -326,7 +424,7 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
       }
     >
       <Field label="Agent name" placeholder="Claude Code" value={name} onChange={(e) => setName(e.target.value)} />
-      <Field label="Cap an epoch" suffix="UNB" inputMode="decimal" value={cap} onChange={(e) => setCap(e.target.value)} hint="Spending past it is refused before signing and again by the contract." />
+      <Field label="Cap an epoch" suffix="USDC" inputMode="decimal" value={cap} onChange={(e) => setCap(e.target.value)} hint="Spending past it is refused before signing and again by the contract." />
       <Field label="Expires after" suffix="days" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
     </Dialog>

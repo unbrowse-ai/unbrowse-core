@@ -256,6 +256,10 @@ fn delete_route(id: String) -> Result<(), String> {
 
 async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
+    // The owner runs a kept copy of another contributor's route only while it is still listed, as agents do.
+    share::still_listed(node, &route).await.map_err(|n| n.why())?;
+    // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
+    share::bound(&route)?;
     let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
@@ -1667,6 +1671,7 @@ async fn claim_loop(n: &Arc<Node>) {
             eprintln!("pricing: {e}");
         }
         peers::hold_tick(n).await;
+        share::check_kept(n).await;
         autolist::tick(n).await;
         top_up(n).await;
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -1822,6 +1827,36 @@ mod tests {
         assert!(!is_host("a/b.com"));
         assert!(forget_session("../../etc/passwd".into()).is_err());
         assert!(store::load_route("../x").is_none());
+    }
+
+    /// The quoted words between `from` and `to` in `text`.
+    fn quoted(text: &str, from: &str, to: &str) -> std::collections::BTreeSet<String> {
+        let start = text.find(from).expect(from);
+        let end = start + text[start..].find(to).expect(to);
+        text[start..end].split('"').skip(1).step_by(2).filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).map(String::from).collect()
+    }
+
+    /// The web window's page reaches the node only through the app's bridge, which passes on the commands it lists
+    /// (`window/src/door.zig`): every one of them is a command the owner door answers, so a command the node drops
+    /// can't linger in the window as a button that does nothing.
+    #[test]
+    fn every_command_the_bridge_passes_on_is_one_the_node_answers() {
+        // The dispatch's arms: each line that starts with a command's name, up to its `=>`.
+        let main = include_str!("main.rs");
+        let start = main.find("pub async fn owner(").unwrap();
+        let end = start + main[start..].find("_ => Err(OwnerError::Unknown)").unwrap();
+        let answered: std::collections::BTreeSet<String> = main[start..end]
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('"') && l.contains("=>"))
+            .flat_map(|l| quoted(l, "\"", "=>"))
+            .collect();
+        assert!(answered.contains("post_bond") && answered.contains("set_pricing"), "the dispatch was read");
+        let door = include_str!("../../window/src/door.zig");
+        let passed: Vec<String> = quoted(door, "const sent = ", "};").into_iter().chain(quoted(door, "const asked = ", "};").into_iter().filter(|w| w.contains('_'))).collect();
+        assert!(passed.len() > 40, "{passed:?}");
+        let unknown: Vec<&String> = passed.iter().filter(|c| !answered.contains(*c)).collect();
+        assert!(unknown.is_empty(), "the bridge passes on commands the node doesn't answer: {unknown:?}");
     }
 
     /// Reads this machine's real profiles and jars; prints what the window would get.

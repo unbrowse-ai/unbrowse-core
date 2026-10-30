@@ -5,7 +5,7 @@ import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, Pa
 import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
-import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode } from "../core";
+import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode, UpdateStatus } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Field } from "../parts/Input";
 
@@ -14,6 +14,7 @@ export function Settings() {
   const node = useNode();
   const s = node.settings.data;
   const [error, setError] = useState<string | null>(null);
+  const update = useUpdates();
   if (!s) return <p className="type-body text-text-2">{node.settings.error ?? "Loading settings…"}</p>;
 
   async function save(patch: Partial<SettingsData>) {
@@ -43,6 +44,8 @@ export function Settings() {
           <ToggleRow label="Map while browsing" hint="Walks the node's browser makes can be kept as routes" checked={s.map_while_browsing} onChange={(v) => save({ map_while_browsing: v })} />
           <ToggleRow label="Join the peer network" hint="Advertise this node and find other nodes' routes. Off: the node keeps to itself from its next start." checked={s.peer_network ?? true} onChange={(v) => save({ peer_network: v })} />
           <ToggleRow label="Reach private networks" hint="Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused." checked={s.private_network ?? false} onChange={(v) => save({ private_network: v })} />
+          <ToggleRow label="Serve routes for others" hint={`Hold and serve other nodes' routes (up to ${s.storage_gb} GB) so you earn the 5% serving share when a caller fetches through you. Your bond backs it; holding locks nothing.`} checked={s.hold_routes} onChange={(v) => save({ hold_routes: v })} />
+          <ToggleRow label="Keep up to date" hint={updates(update, s.auto_update ?? true)} checked={s.auto_update ?? true} onChange={(v) => save({ auto_update: v })} />
           <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="Takes effect the next time the app starts." />
         </Section>
 
@@ -96,6 +99,23 @@ export function Settings() {
       </div>
     </>
   );
+}
+
+function useUpdates() {
+  return useLive<UpdateStatus>("update_status", undefined, 60000).data;
+}
+
+/** Where updates stand, in a line: what the node runs, what it's waiting to run, and what the network takes. */
+function updates(u: UpdateStatus | null, on: boolean) {
+  if (!u) return "New releases are fetched, checked against Unbrowse's signature and run once no call is under way.";
+  if (u.outdated) return `Version ${u.running} is older than the network takes (${u.min_version ?? ""}): the node stays off it until it updates.`;
+  if (!on) return `Off: the node stays at version ${u.running}.`;
+  if (!u.enabled) return `Version ${u.running} was built from source, so it doesn't update itself.`;
+  if (u.ready) return `Version ${u.ready} is ready: the node restarts into it once no call is running.`;
+  if (u.checking) return "Checking for a newer release…";
+  if (u.error) return `The last check failed: ${u.error}`;
+  if (u.latest && u.latest !== u.running) return `Running ${u.running}; ${u.latest} is the latest.`;
+  return `Up to date: version ${u.running}. New releases are checked against Unbrowse's signature before they run.`;
 }
 
 /** What each sharing mode does, in a line. */

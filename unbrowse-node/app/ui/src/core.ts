@@ -151,6 +151,8 @@ let stream: EventStream | null = null;
 const events = () => (stream ??= owner.events());
 
 export const call = <T>(cmd: string, args?: Record<string, unknown>) => owner.command<T>(cmd, args);
+/** The newest picture of a walk, as a JPEG. */
+export const frame = (walk: string) => owner.frame(walk);
 export const on = (event: keyof OwnerEvents, fn: () => void) => Promise.resolve(events().on(event, () => fn()));
 /** A node event with its payload: what an agent's walk saw, a call leaving and answering. */
 export const onPayload = <T>(event: keyof OwnerEvents, fn: (payload: T) => void) => Promise.resolve(events().on(event, (p) => fn(p as T)));
@@ -165,6 +167,12 @@ export type {
   Deployment,
   Eye,
   Funding,
+  Hands,
+  HandsAsk,
+  HandsBrowser,
+  HandsInput,
+  HandsPage,
+  FrameNote,
   Identity,
   LinkStart,
   NodeInfo,
@@ -177,8 +185,10 @@ export type {
   ShareMode,
   ShareRoute,
   ShareStatus,
+  Pricing,
   Site,
   Sort,
+  UpdateStatus,
   Wallet,
   KeptRoute as Route,
   KeptRouteInput as RouteInput,
