@@ -7,7 +7,6 @@ import { cn } from "@/lib/quartz/utils";
 import { hasKey, TERMS_VERSION } from "./core";
 import { useNode } from "./node";
 import { Mark, Uni } from "./parts/Uni";
-import { ApprovalDialog } from "./screens/Approval";
 import { Overview } from "./screens/Overview";
 import { Routes } from "./screens/Routes";
 import { Wallet } from "./screens/Wallet";
@@ -50,8 +49,6 @@ export function App() {
   const node = useNode();
   const [area, go] = useArea();
   const [menu, setMenu] = useState(false);
-  const [asking, setAsking] = useState(false);
-  const waiting = node.approvals.data ?? [];
 
   // A new identity starts on the welcome screen; so does #welcome, to look at it again, and a node whose owner hasn't
   // been shown the current terms yet (once; the node joins the network unless the owner keeps it off there).
@@ -60,8 +57,8 @@ export function App() {
 
   const current = areas.find((a) => a.id === area)!;
   const paused = node.settings.data?.paused ?? false;
-  const mood = paused ? "sleepy" : waiting.length ? "surprised" : node.chain.data?.error ? "nervous" : "neutral";
-  const state = paused ? "Paused" : waiting.length ? "Waiting on you" : node.chain.data?.error ? "Chain unavailable" : "Online";
+  const mood = paused ? "sleepy" : node.chain.data?.error ? "nervous" : "neutral";
+  const state = paused ? "Paused" : node.chain.data?.error ? "Chain unavailable" : "Online";
 
   const nav = (
     <nav aria-label="Areas" className="flex flex-col gap-0.5">
@@ -77,7 +74,6 @@ export function App() {
           )}
         >
           {a.label}
-          {a.id === "access" && waiting.length > 0 && <Badge aria-label={`${waiting.length} waiting`}>{waiting.length}</Badge>}
         </a>
       ))}
     </nav>
@@ -93,7 +89,7 @@ export function App() {
           <span className="type-heading-sm tracking-heading text-text-1">Unbrowse</span>
         </a>
         {nav}
-        <NodeCard mood={mood} state={state} onAsk={() => setAsking(true)} waiting={waiting.length > 0} />
+        <NodeCard mood={mood} state={state} />
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -112,11 +108,6 @@ export function App() {
           </Breadcrumb>
           <div className="ms-auto flex items-center gap-2">
             <Badge status={node.chain.data?.error ? "warn" : undefined}>{chainBadge}</Badge>
-            {waiting.length > 0 && (
-              <Button size="sm" onClick={() => setAsking(true)}>
-                Review {waiting.length === 1 ? "approval" : `${waiting.length} approvals`}
-              </Button>
-            )}
           </div>
         </header>
 
@@ -133,7 +124,7 @@ export function App() {
             {area === "routes" && <Routes />}
             {area === "wallet" && <Wallet />}
             {area === "vault" && <Vault />}
-            {area === "access" && <Access onReview={() => setAsking(true)} />}
+            {area === "access" && <Access />}
             {area === "activity" && <ActivityLog />}
             {area === "board" && <Leaderboard go={go} />}
             {area === "settings" && <Settings />}
@@ -151,29 +142,21 @@ export function App() {
             </Button>
           </div>
           {nav}
-          <NodeCard mood={mood} state={state} onAsk={() => { setMenu(false); setAsking(true); }} waiting={waiting.length > 0} />
+          <NodeCard mood={mood} state={state} />
         </div>
       )}
-
-      <ApprovalDialog open={asking && waiting.length > 0} onOpenChange={setAsking} request={waiting[0]} />
     </div>
   );
 }
 
 /** Uni at the foot of the frame, showing what the node is doing. The word carries the state; Uni is the face. */
-function NodeCard({ mood, state, waiting, onAsk }: { mood: "neutral" | "sleepy" | "surprised" | "nervous"; state: string; waiting: boolean; onAsk: () => void }) {
+function NodeCard({ mood, state }: { mood: "neutral" | "sleepy" | "nervous"; state: string }) {
   const node = useNode();
   return (
     <div className="mt-auto flex items-end gap-3 px-2">
       <Uni mood={mood} className="w-14 shrink-0" />
       <div className="flex min-w-0 flex-col gap-0.5 pb-1">
-        {waiting ? (
-          <button type="button" onClick={onAsk} className="text-start type-label text-text-1 underline decoration-1 underline-offset-4 outline-none focus-visible:focus-ring">
-            {state}
-          </button>
-        ) : (
-          <span className="type-label text-text-1">{state}</span>
-        )}
+        <span className="type-label text-text-1">{state}</span>
         <span className="truncate type-code-sm text-text-3">{node.info.name}</span>
         <span className="type-label-sm text-text-3 data">Version {node.info.version}</span>
       </div>

@@ -19,7 +19,10 @@ function answer(req, body) {
     case "GET /v1/routes":
       if (url.searchParams.get("q") === "nothing here") return [200, { routes: [] }];
       if (url.searchParams.get("q") === "flights") {
-        return [200, { routes: [{ id: "0x" + "a".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xdef", fee: 0.4, remote: true }] }];
+        return [200, { routes: [
+          { id: "0x" + "a".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xdef", fee: 0.4, remote: true, over_max: "it costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch, and the node never pays more" },
+          { id: "0x" + "b".repeat(64), site: "example-air.com", what: "search flights", contributor: "0xfed", fee: 0.02, remote: true },
+        ] }];
       }
       return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] }] }];
     case "POST /v1/do": {
@@ -28,6 +31,14 @@ function answer(req, body) {
       const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
       if (body.goal === "search HN stories") return [200, { how: "called", route: hn, result: call }];
       if (body.goal === "search HN comments") return [200, { how: "learned", picked_by: "judge", route: { ...hn, id: "hn-comments", what: body.goal }, result: call, route_failed: { route_id: "old-comments", error: "the site answered 404" } }];
+      if (body.goal === "search flights") {
+        const entry = { id: "0x" + "b".repeat(64), contributor: "0xfed", fee: 0.02, listed_as: { site: "example-air.com", what: "Search flights" } };
+        return [200, { how: "network", entry, result: { ...call, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } } }];
+      }
+      if (body.goal === "search hotels") {
+        const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
+        return [200, { how: "browse", site: "hotels.example", page: "- searchbox [ref=e1]", why: "no call on the page answers the goal", network_skipped: skipped }];
+      }
       if (body.goal === "search stories") return [409, { error: "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean" }];
       if (!body.url) return [404, { error: "no route does that yet: give url, a page that does it, and the node learns it" }];
       return [200, { how: "browse", site: "chat.example.com", page: '- textbox "Message" [ref=e3]', why: "no call on the page answers the goal", next: "drive it with unbrowse_browse" }];
@@ -102,22 +113,42 @@ test("search encodes the query and marks local routes as not remote", async () =
   assert.deepEqual(routes[0].inputs, [{ name: "q", default: "rust", secret: false }]);
 });
 
-test("search returns network routes with their fee", async () => {
-  const [r] = await node().search("flights");
-  assert.equal(r.remote, true);
-  assert.equal(r.fee, 0.4);
-  assert.equal(r.contributor, "0xdef");
+test("search returns network routes with their fee, and says which are over the owner's maximum", async () => {
+  const [over, under] = await node().search("flights");
+  assert.equal(over.remote, true);
+  assert.equal(over.fee, 0.4);
+  assert.equal(over.contributor, "0xdef");
+  assert.match(over.overMax, /maximum of 0\.05 USDC/);
+  assert.equal(under.overMax, undefined);
   assert.deepEqual(await node().search("nothing here"), []);
 });
 
-test("do calls the route that does the goal, with the url and payment fields in snake case", async () => {
+test("do calls the route that does the goal, sending nothing about payment", async () => {
+  // An older caller's paysUsd still compiles and is dropped: the node pays a route's fee itself.
   const r = await node().do("search HN stories", { url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: 2 }, paysUsd: 3 });
-  assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" }, pays_usd: 3 });
+  assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" } });
   assert.equal(r.how, "called");
   assert.equal(r.route.id, "hn-search");
   assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
   assert.equal(r.pickedBy, null);
   assert.equal(r.routeFailed, null);
+  assert.equal(r.networkSkipped, null);
+});
+
+test("do answers with another contributor's route the node paid for itself", async () => {
+  const r = await node().do("search flights", { url: "https://example-air.com/?from=SIN" });
+  assert.equal(r.how, "network");
+  assert.deepEqual(r.entry, { id: "0x" + "b".repeat(64), contributor: "0xfed", fee: 0.02, listedAs: { site: "example-air.com", what: "Search flights" } });
+  assert.equal(r.result.ok, true);
+  assert.equal(r.result.paidUnb, 0.02);
+});
+
+test("do says which routes it passed over for costing more than the owner's maximum", async () => {
+  const r = await node().do("search hotels", { url: "https://hotels.example/" });
+  assert.equal(r.how, "browse");
+  assert.deepEqual(r.networkSkipped.entries, [{ entryId: "0x" + "c".repeat(64), feeUsdc: 0.4 }]);
+  assert.equal(r.networkSkipped.maxFetchUsdc, 0.05);
+  assert.match(r.networkSkipped.why, /over the owner's maximum/);
 });
 
 test("do says when it learned the route, and which route failed first", async () => {
@@ -141,15 +172,15 @@ test("do without a url or a route, or with routes on two sites, throws", async (
   await assert.rejects(node().do("search stories"), (e) => e.code === "conflict");
 });
 
-test("call sends inputs as strings and payment fields in snake case", async () => {
+test("call sends inputs as strings, and nothing about payment", async () => {
   const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
-  assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" }, pays_usd: 12.5 });
+  assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" } });
   assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
 });
 
 test("a call that does not pass resolves with what to do next", async () => {
   const r = await node().call("post-listing", {}, { pays: true });
-  assert.deepEqual(last().body, { inputs: {}, pays: true });
+  assert.deepEqual(last().body, { inputs: {} });
   assert.equal(r.ok, false);
   assert.equal(r.possibleCommit, true);
   assert.equal(r.retry, "check_first");

@@ -11,6 +11,7 @@ import { clock, count, date, short, unb } from "../lib/money";
 type View = "all" | "calls" | "money" | "node";
 const views: Record<View, (k: string) => boolean> = {
   all: () => true,
+  // "approval" lines are from before the node paid route fees by itself; they stay readable in the log.
   calls: (k) => k === "call" || k === "approval",
   money: (k) => ["deposit", "withdraw", "pledge", "claim", "list"].includes(k),
   node: (k) => ["learn", "key", "vault"].includes(k),
