@@ -12,7 +12,7 @@
 //! claims the passed lines from the contract, which splits each one 55% contributor, 30% the site's escrow, 5%
 //! platform, 5% the node that served the use and 5% bought and burned (spec §47.2). Fees settle in USDC and the bond
 //! in UNB (spec §41); the two meet only in the pool Settlement names, where the withheld part of a claim buys the
-//! bond's UNB and the burn share buys UNB to burn.
+//! bond's UNB and, once an epoch, the burn buffer buys UNB to burn (`burnBatch`).
 //! Arc testnet is the same contracts at another RPC URL.
 //!
 //! A node can instead run on a live Arc network (`chain` in Settings, or `UNBROWSE_CHAIN`): then no Anvil is started,
@@ -1499,6 +1499,51 @@ pub async fn unbond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Strin
     Ok(tx)
 }
 
+/// Runs Settlement's burn batch (R4.6) once this epoch's is due: it swaps the burn buffer, a capped share of the pool
+/// at a time, for UNB, and burns it. Anyone may run it, and it repays its caller from the buffer
+/// for a fixed gas at the base fee plus the relayer margin (R1.7), so the node sends it as a write it pays for itself,
+/// never through the sponsor. `None` when there is nothing to send: this epoch's batch has run, the buffer holds no
+/// more than the repayment, the pool can't swap (the buffer waits), or the node can't pay the gas. When `when` is
+/// `Worth`, as in the claim loop, the node waits a share of the epoch drawn from its own address, so the network's
+/// nodes don't all send it at the epoch's first minute; the first to send runs it and the rest find it run.
+pub async fn burn_batch(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let s = LeanSettlement::new(d.settlement, &p);
+    let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
+    if U256::from(now) < s.nextBurnEpoch().call().await.map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    if let ClaimWhen::Worth(_) = when {
+        let length: u64 = s.epochLength().call().await.map_err(|e| e.to_string())?;
+        let at = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+        if at % length.max(1) < burn_offset(me, length) {
+            return Ok(None);
+        }
+    }
+    // A gas estimate runs at a base fee of zero, where the batch repays nothing and skips the repayment's transfer, so
+    // it comes in short of what the batch takes once mined. The limit is set instead: what isn't used isn't paid.
+    let call = s.burnBatch().gas(BURN_BATCH_GAS);
+    if call.call().await.is_err() || short_of(&call, me).await?.is_some() {
+        return Ok(None);
+    }
+    let tx = send!(call, "the burn batch");
+    log("Ran the burn batch", "claim", None, &tx, Some("repaid its gas from the burn buffer".into()));
+    Ok(Some(tx))
+}
+
+/// The gas limit the node sends `burnBatch` with: well over the about 182,000 it takes through the stand-in pool, and
+/// the 250,000 the contract repays (`BATCH_GAS` in `LeanSettlement.sol`).
+const BURN_BATCH_GAS: u64 = 400_000;
+
+/// How far into an epoch of `length` seconds the claim loop lets `me` run the burn batch: a point in its first half,
+/// drawn from the address, so that nodes spread out and one has usually run it before the next would.
+pub fn burn_offset(me: Address, length: u64) -> u64 {
+    let half = (length / 2).max(1);
+    u64::from_be_bytes(me.0[12..20].try_into().unwrap_or_default()) % half
+}
+
 pub fn entry_id(route_id: &str) -> FixedBytes<32> {
     keccak256(format!("unbrowse/entry/{route_id}").as_bytes())
 }
@@ -2796,6 +2841,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
+        let day = 86_400;
+        let offsets: Vec<u64> = (1u8..=50).map(|i| burn_offset(Address::from([i; 20]), day)).collect();
+        assert!(offsets.iter().all(|o| *o < day / 2), "every node may run it by midday");
+        let mut distinct = offsets.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert!(distinct.len() > 40, "and different nodes wait different times");
+        assert_eq!(burn_offset(Address::ZERO, 1), 0, "a one-second epoch never waits");
+    }
+
+    #[test]
     fn a_node_runs_on_its_devnet_unless_told_otherwise() {
         assert!(matches!(choose(None, "devnet", None), Ok(Mode::Devnet)));
         assert!(matches!(choose(None, "", None), Ok(Mode::Devnet)), "an empty setting is the default");
@@ -3277,8 +3334,9 @@ mod tests {
         assert_eq!(s.pool().call().await.unwrap(), d.pool);
         let pool = UnbPool::new(d.pool, &probe);
         assert_eq!((pool.usdc().call().await.unwrap(), pool.unb().call().await.unwrap()), (d.usdc, d.unb));
-        assert!(pool.reserveUsdc().call().await.unwrap() > usdc_units(1_000.0, 6), "seeded with 1,000 USDC, and the claim's burn bought in");
-        assert!(pool.reserveUnb().call().await.unwrap() < unb_units(1_000.0), "and 1,000 UNB, some bought out");
+        assert_eq!(pool.reserveUsdc().call().await.unwrap(), usdc_units(1_000.0, 6), "seeded with 1,000 USDC; a claim never swaps to burn");
+        assert_eq!(pool.reserveUnb().call().await.unwrap(), unb_units(1_000.0), "and 1,000 UNB");
+        assert!(s.burnBuffer().call().await.unwrap() > U256::ZERO, "the claims' burn share waits in the buffer for burnBatch");
 
         // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
         // Settlement and the account delegate is deployed. One that names a token the pool doesn't trade is refused before anything is sent.
@@ -3728,13 +3786,26 @@ mod tests {
         assert_eq!(w.earned.lines, 2);
         assert!(w.earned.holding.abs() < 1e-9, "no serving share for lines that name no server: {}", w.earned.holding);
         assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "both passed lines count as demand");
-        // The burn share bought UNB through the pool the devnet was deployed with: 5% of the 1.0 claimed, and the 5%
-        // serving share no server was named for, so 0.1 USDC.
+        // The burn share waits in Settlement's burn buffer (R4.6): 5% of the 1.0 claimed, and the 5% serving share no
+        // server was named for, so 0.1 USDC. The pool the devnet was deployed with is untouched until `burnBatch`.
         {
             let p = ProviderBuilder::new().connect_http(url());
-            assert_eq!(LeanSettlement::new(d.settlement, &p).pool().call().await.unwrap(), d.pool);
+            let s = LeanSettlement::new(d.settlement, &p);
+            assert_eq!(s.pool().call().await.unwrap(), d.pool);
+            assert_eq!(d.usdc_f(s.burnBuffer().call().await.unwrap()), 0.1, "the burn share is in the buffer");
             let reserve = UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap();
-            assert_eq!(d.usdc_f(reserve - d.usdc_units(POOL_SEED as f64)), 0.1, "the burn share bought UNB in the pool");
+            assert_eq!(reserve, d.usdc_units(POOL_SEED as f64), "and no claim swapped to burn");
+            // The node runs this epoch's burn batch: the buffer, less the caller's repayment, buys UNB through the pool
+            // and burns it, and the batch can't run again until the next epoch.
+            let unb = UNB::new(d.unb, &p);
+            let supply = unb.totalSupply().call().await.unwrap();
+            assert!(burn_batch(&chain, &keys, ClaimWhen::Now).await.unwrap().is_some(), "the batch is due");
+            assert!(unb.totalSupply().call().await.unwrap() < supply, "the UNB it bought was burned");
+            let swapped = UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap() - reserve;
+            let left = s.burnBuffer().call().await.unwrap();
+            assert!(swapped > U256::ZERO && swapped + left <= d.usdc_units(0.1), "the buffer paid the swap and the repayment");
+            assert_eq!(s.nextBurnEpoch().call().await.unwrap(), U256::from(epoch + 1));
+            assert!(burn_batch(&chain, &keys, ClaimWhen::Now).await.unwrap().is_none(), "once an epoch");
         }
 
         // A line paid from fee credit pays nobody (R3.35): the node grants itself the cap's 0.50, as any wallet may, and
