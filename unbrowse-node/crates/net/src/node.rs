@@ -69,6 +69,17 @@ const JOIN_RETRY_MAX: Duration = Duration::from_secs(120);
 /// How soon a peer whose identity couldn't be read is asked again, at first and at most.
 const UNREAD_RETRY: Duration = Duration::from_secs(5);
 const UNREAD_RETRY_MAX: Duration = Duration::from_secs(300);
+/// How long a peer the registry doesn't list yet stays turned away, at first and at most, before it is asked again
+/// while still connected. A node meets others before its metadata lands (its network starts first), so "not listed"
+/// is often "not listed yet": it stands seconds, rising to minutes, never as long as a refusal the registry made.
+const UNLISTED_RETRY: Duration = Duration::from_secs(3);
+const UNLISTED_RETRY_MAX: Duration = Duration::from_secs(300);
+/// How soon after a peer is first admitted the node announces again what it provides, so admissions that come
+/// together are one announcement.
+const REANNOUNCE_AFTER: Duration = Duration::from_secs(2);
+/// How often a node whose table is small announces again what it provides. A young network's peers turn each other
+/// away and drop each other's records while they join; the table's own refresh is a day away.
+const REANNOUNCE_EVERY: Duration = Duration::from_secs(300);
 
 /// One route as the network carries it between nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,8 +136,9 @@ pub struct Config {
     pub provider_refresh: Duration,
     /// How long an admission stands before the registry is read again.
     pub admission_ttl: Duration,
-    /// How long a refusal stands. Shorter: a peer refused because its identity hadn't yet said where it is should
-    /// count as soon as it has.
+    /// How long a refusal the registry made stands (a peer placed where its identity's node can't sit, an index past
+    /// the identity's nodes, a release too old). A peer the registry doesn't list under its identity is refused only
+    /// seconds to minutes (`UNLISTED_RETRY`): its metadata may not have landed yet.
     pub refusal_ttl: Duration,
     /// How long reading a peer's identity from the registry may take. Past it the peer isn't judged, and is asked
     /// again soon: a read that hangs never keeps a peer out for good.
@@ -268,6 +280,8 @@ enum Cmd {
 
 enum Inner {
     Judged(PeerId, Claim, Result<(), Refusal>),
+    /// Time to announce again everything the node provides.
+    Reannounce,
     /// The registry couldn't be read for this peer's identity, in time or at all.
     Unread(PeerId),
     /// Time to ask a peer whose identity couldn't be read again.
@@ -721,7 +735,15 @@ struct State {
     saved: Option<PathBuf>,
     min_peer: Option<semver::Version>,
     admitted: HashMap<PeerId, (String, Instant)>,
-    refused: HashMap<PeerId, Instant>,
+    /// Peers turned away, when, and for how long.
+    refused: HashMap<PeerId, (Instant, Duration)>,
+    /// Peers the registry didn't list under the identity they named, and how many times in a row: each is asked again
+    /// while connected, later each time (`UNLISTED_RETRY`).
+    unlisted: HashMap<PeerId, u32>,
+    /// Peers per bucket: a table holding fewer is small, and re-announces on admissions and on `REANNOUNCE_EVERY`.
+    k: usize,
+    /// An announcement of everything the node provides is due shortly.
+    reannouncing: bool,
     /// Peers asked who they are and not yet judged.
     asking: HashSet<PeerId>,
     /// Peers whose identity couldn't be read, and how many times in a row: each is asked again, later each time.
@@ -765,6 +787,9 @@ impl State {
             min_peer: cfg.min_peer_version.as_deref().and_then(|v| semver::Version::parse(v).ok()),
             admitted: HashMap::new(),
             refused: HashMap::new(),
+            unlisted: HashMap::new(),
+            k: cfg.k,
+            reannouncing: false,
             asking: HashSet::new(),
             unread: HashMap::new(),
             too_old: HashSet::new(),
@@ -791,7 +816,7 @@ impl State {
             }
         }
         match self.refused.get(peer) {
-            Some(at) if at.elapsed() < self.refusal_ttl => Some(Standing::Refused),
+            Some((at, ttl)) if at.elapsed() < *ttl => Some(Standing::Refused),
             _ => None,
         }
     }
@@ -885,18 +910,32 @@ async fn run<R: Registry, L: Listings, B: Bodies>(
     itx: mpsc::UnboundedSender<Inner>,
     mut irx: mpsc::UnboundedReceiver<Inner>,
 ) {
+    let mut every = tokio::time::interval_at(tokio::time::Instant::now() + REANNOUNCE_EVERY, REANNOUNCE_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = every.tick() => {
+                let size = table_of(&mut swarm).len();
+                if size > 0 && size < st.k {
+                    reannounce(&mut swarm);
+                }
+            }
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break };
                 command(&mut swarm, &mut st, cmd);
             }
             Some(inner) = irx.recv() => match inner {
-                Inner::Judged(peer, claim, verdict) => judged(&mut swarm, &mut st, peer, claim, verdict),
+                Inner::Judged(peer, claim, verdict) => judged(&mut swarm, &mut st, &itx, peer, claim, verdict),
+                Inner::Reannounce => {
+                    st.reannouncing = false;
+                    reannounce(&mut swarm);
+                }
                 Inner::Unread(peer) => unread(&mut st, &itx, peer),
                 Inner::AskAgain(peer) => {
                     if swarm.is_connected(&peer) && st.standing(&peer).is_none() {
-                        sut_reachable!("a peer the registry couldn't be read for was asked again", &serde_json::json!({ "peer": peer.to_string() }));
+                        if st.unread.contains_key(&peer) {
+                            sut_reachable!("a peer the registry couldn't be read for was asked again", &serde_json::json!({ "peer": peer.to_string() }));
+                        }
                         ask_who(&mut swarm, &mut st, peer);
                     }
                 }
@@ -1023,7 +1062,7 @@ fn table_of(swarm: &mut Swarm<Behaviour>) -> Vec<(PeerId, Vec<Multiaddr>)> {
     out
 }
 
-fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, claim: Claim, verdict: Result<(), Refusal>) {
+fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSender<Inner>, peer: PeerId, claim: Claim, verdict: Result<(), Refusal>) {
     st.asking.remove(&peer);
     #[allow(unused_variables)]
     let retried = st.unread.remove(&peer).is_some();
@@ -1034,22 +1073,63 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, claim: Cla
             sut_always!(!st.too_old.contains(&peer), "an admission never lands for a peer already seen too old", &serde_json::json!({ "peer": peer.to_string() }));
             // Admission recovers after a registry stall: a peer whose read failed is judged once the registry answers.
             sut_sometimes!(retried, "a peer was admitted after a registry read for it had failed", &serde_json::json!({ "peer": peer.to_string() }));
-            st.admitted.insert(peer, (claim.identity.clone(), Instant::now()));
+            let new = st.admitted.insert(peer, (claim.identity.clone(), Instant::now())).is_none();
+            #[allow(unused_variables)]
+            let was_unlisted = st.unlisted.remove(&peer).is_some();
+            sut_sometimes!(was_unlisted, "a peer turned away as not listed was admitted once the registry listed it", &serde_json::json!({ "peer": peer.to_string() }));
             st.refused.remove(&peer);
             into_table(swarm, st, &peer);
+            // What it announced while unjudged, or while not listed yet, is kept now that it counts.
             for rec in st.held.remove(&peer).unwrap_or_default() {
                 let _ = swarm.behaviour_mut().kad.store_mut().add_provider(rec);
             }
             st.tell(&peer, Standing::Counts(claim.identity));
             relay_through(swarm, st);
+            // A peer this node hadn't counted may have dropped what it announced before: in a small table it may
+            // be one of the few the records belong on, so they go out again.
+            if new && !st.reannouncing && table_of(swarm).len() < st.k {
+                st.reannouncing = true;
+                later(itx, REANNOUNCE_AFTER, Inner::Reannounce);
+            }
+        }
+        // The registry doesn't list it under that identity: maybe not yet. It is turned away for a short while and
+        // asked again while connected; what it announces meanwhile is held, within the bounds, not dropped.
+        Err(Refusal::Unregistered | Refusal::NotItsNode) => {
+            let tries = st.unlisted.entry(peer).or_insert(0);
+            *tries += 1;
+            let wait = UNLISTED_RETRY.saturating_mul(1 << (*tries - 1).min(16)).min(UNLISTED_RETRY_MAX);
+            st.refused.insert(peer, (Instant::now(), wait));
+            st.admitted.remove(&peer);
+            swarm.behaviour_mut().kad.remove_peer(&peer);
+            st.tell(&peer, Standing::Refused);
+            later(itx, wait, Inner::AskAgain(peer));
         }
         Err(_) => {
-            st.refused.insert(peer, Instant::now());
+            st.refused.insert(peer, (Instant::now(), st.refusal_ttl));
+            st.unlisted.remove(&peer);
             st.admitted.remove(&peer);
             st.held.remove(&peer);
             swarm.behaviour_mut().kad.remove_peer(&peer);
             st.tell(&peer, Standing::Refused);
         }
+    }
+}
+
+/// Sends `what` to the swarm's loop after `wait`.
+fn later(itx: &mpsc::UnboundedSender<Inner>, wait: Duration, what: Inner) {
+    let itx = itx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        let _ = itx.send(what);
+    });
+}
+
+/// Announces again every record this node provides, a site's or a body's, to the peers closest to its key now.
+fn reannounce(swarm: &mut Swarm<Behaviour>) {
+    let kad = &mut swarm.behaviour_mut().kad;
+    let keys: Vec<RecordKey> = kad.store_mut().provided().map(|r| r.key.clone()).collect();
+    for key in keys {
+        let _ = kad.start_providing(key);
     }
 }
 
@@ -1061,11 +1141,7 @@ fn unread(st: &mut State, itx: &mpsc::UnboundedSender<Inner>, peer: PeerId) {
     let tries = st.unread.entry(peer).or_insert(0);
     *tries += 1;
     let wait = UNREAD_RETRY.saturating_mul(1 << (*tries - 1).min(16)).min(UNREAD_RETRY_MAX);
-    let itx = itx.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(wait).await;
-        let _ = itx.send(Inner::AskAgain(peer));
-    });
+    later(itx, wait, Inner::AskAgain(peer));
 }
 
 fn event_of<R: Registry, L: Listings, B: Bodies>(
@@ -1093,8 +1169,10 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
         SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
             st.hop.remove(&peer_id);
             st.asking.remove(&peer_id);
-            if st.standing(&peer_id).is_none() {
+            if st.standing(&peer_id).is_none() || st.unlisted.contains_key(&peer_id) {
                 st.held.remove(&peer_id);
+            }
+            if st.standing(&peer_id).is_none() {
                 st.tell(&peer_id, Standing::Unreachable);
             }
         }
@@ -1112,7 +1190,8 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 st.admitted.remove(&peer_id);
                 st.asking.remove(&peer_id);
                 st.held.remove(&peer_id);
-                st.refused.insert(peer_id, Instant::now());
+                st.unlisted.remove(&peer_id);
+                st.refused.insert(peer_id, (Instant::now(), st.refusal_ttl));
                 st.routable.remove(&peer_id);
                 swarm.behaviour_mut().kad.remove_peer(&peer_id);
                 st.tell(&peer_id, Standing::Refused);
@@ -1191,10 +1270,17 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             }
         },
         SwarmEvent::Behaviour(BehaviourEvent::Hello(request_response::Event::OutboundFailure { peer, .. })) => {
+            // Still connected (the ask went out on a connection that closed, or timed out): no word on the peer, so
+            // it is asked again later, as one whose identity couldn't be read is. Nothing else would ask it while
+            // the connection stands.
             st.asking.remove(&peer);
-            // Never judged, so nothing it sent is kept.
-            st.held.remove(&peer);
             st.tell(&peer, Standing::Unreachable);
+            if swarm.is_connected(&peer) {
+                later(itx, UNREAD_RETRY, Inner::AskAgain(peer));
+            } else {
+                // Never judged, so nothing it sent is kept.
+                st.held.remove(&peer);
+            }
         }
         SwarmEvent::Behaviour(BehaviourEvent::Listings(request_response::Event::Message { message, .. })) => match message {
             request_response::Message::Request { request, channel, .. } => {
@@ -1270,6 +1356,8 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, e: kad::Event) {
                 Some(Standing::Counts(_)) => {
                     let _ = swarm.behaviour_mut().kad.store_mut().add_provider(rec);
                 }
+                // Not listed yet: held, kept if the registry lists it when it is asked again.
+                Some(Standing::Refused) if st.unlisted.contains_key(&peer) => hold(&mut st.held, peer, rec),
                 Some(_) => {}
                 None => {
                     hold(&mut st.held, peer, rec);

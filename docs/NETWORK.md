@@ -1,0 +1,433 @@
+# The peer network
+
+How nodes find each other and each other's routes, who counts, how a route's body moves between them, and what a node
+does when the chain or a peer stops answering. Written for engineers changing the network code and operators running
+nodes on a live chain. What a listing is and what a body may carry is in [SHARING.md](SHARING.md); what any of it costs
+is in [MONEY.md](MONEY.md).
+
+The code is in two places. [`unbrowse-node/crates/net`](../unbrowse-node/crates/net) is the swarm: Kademlia keyed by
+site, admission, positions, reachability and the wire protocols. It never reads a body or the chain. The node's side is
+[`unbrowse-node/app/src/`](../unbrowse-node/app/src): `peers.rs` (joining, publishing, answering listings, holding),
+`erc8004.rs` (the registry), `share.rs` (serving and fetching bodies), `network.rs` (body vouchers, receipts, node ads)
+and `main.rs` (`join_peers`, the background loop). The design is spec §52 and §53 in the papers (protocol R7.18 to
+R7.26). The crate's own [README](../unbrowse-node/crates/net/README.md) is the short form of the first half of this
+page.
+
+- [1. The swarm and its protocols](#1-the-swarm-and-its-protocols)
+- [2. Who counts: admission](#2-who-counts-admission)
+- [3. Joining](#3-joining)
+- [4. Site keys and provider records](#4-site-keys-and-provider-records)
+- [5. The listings protocol](#5-the-listings-protocol)
+- [6. The body protocol and vouchers](#6-the-body-protocol-and-vouchers)
+- [7. A fetch across nodes](#7-a-fetch-across-nodes)
+- [8. Seeding, light mode and the dark set](#8-seeding-light-mode-and-the-dark-set)
+- [9. Being reached: NAT, relays, addresses, the peer port](#9-being-reached-nat-relays-addresses-the-peer-port)
+- [10. Opting out](#10-opting-out)
+- [11. What each node publishes](#11-what-each-node-publishes)
+- [12. Failure behaviour](#12-failure-behaviour)
+- [13. Not built yet](#13-not-built-yet)
+
+---
+
+## 1. The swarm and its protocols
+
+`Net::start_with_bodies` (`crates/net/src/node.rs`) builds one libp2p 0.57 swarm under the node's Ed25519 key. The
+transports are TCP with Noise and Yamux, and QUIC. Connections idle for 120 s are closed.
+
+| Protocol | Name | What it carries | Bounds |
+|---|---|---|---|
+| Kademlia | `/unbrowse/kad/1.0.0` (`KAD_PROTOCOL`) | the routing table and provider records. A private name keeps Unbrowse peers in their own table | k = 20, α = 3, disjoint query paths |
+| Identify | `/unbrowse/id/1.0.0` | listen addresses, supported protocols, and the agent version `unbrowse/<release>` | |
+| Hello | `/unbrowse/hello/1` | the peer's `Claim`: its identity and which of the identity's nodes it is (`index`) | 4 KiB each way |
+| Listings | `/unbrowse/listings/1` | a site's signed listings, JSON | ask 4 KiB, answer 256 KiB, §5 |
+| Body | `/unbrowse/body/1` (`BODY_PROTOCOL`) | one body by content id, with its payment, raw bytes | §6 |
+| AutoNAT | libp2p's | dial-back probes | §9 |
+| Circuit relay v2 | libp2p's hop and stop | relayed connections for nodes that can't be dialled | §9 |
+| DCUtR | libp2p's | hole punching over a relayed connection | |
+
+The table's settings are `Config::new` (spec §53): k = 20 peers a bucket and copies of each record, α = 3 lookups in
+flight, two distinct identities before a lookup counts as checked (`listing_sources`), provider records valid two
+epochs and refreshed every epoch (an epoch is 24 hours). Bucket inserts are manual (`BucketInserts::Manual`) and record
+inserts filtered (`StoreInserts::FilterBoth`), so neither happens until admission (§2) says yes.
+
+The node-side handle is `Net`: `provide(site)`, `find(site)`, `provide_body`, `stop_providing_body`,
+`find_body_providers`, `fetch_body`, `admit`, `table`, `published`. `peers::start` makes it and puts it in `Node::net`.
+
+---
+
+## 2. Who counts: admission
+
+Meeting a peer is not trusting it. On every new connection each side asks the other who it is over `/unbrowse/hello/1`
+and judges the answer against the registry (`crates/net/src/admission.rs`, `admit`). Noise has already proved the peer
+holds its peer ID's key. Then:
+
+| Check | Refusal |
+|---|---|
+| the registry has an identity under the id the peer named | `Unregistered` |
+| that identity lists this peer ID among its nodes | `NotItsNode` |
+| the claimed index is below `nodes_per_identity` (16) | `IndexTooHigh` |
+| the peer's position starts with the 16 bits drawn from the identity and its anchor (`position::placed`) | `Misplaced` |
+| Identify reported a release no older than the network's minimum | `TooOld` |
+
+A peer that passes enters the routing table and its provider records are stored. One that fails can still ask
+questions; it never enters a routing table, and its records are dropped. An admission stands for a day
+(`admission_ttl`), a refusal for 600 s (`refusal_ttl`).
+
+**The registry.** On Arc, and on a devnet that forks Arc testnet, it is the ERC-8004 IdentityRegistry
+(`erc8004::Erc8004Registry`). An identity is the owner's `agentId`; its metadata `unbrowse.peerId` and
+`unbrowse.addrs` name its nodes; `unbrowse.registeredAt` points at the block that registered it, and the reader checks
+the identity's own `Registered` event is in that block before taking the block's hash as the **anchor**
+(`Erc8004Registry::read`). A devnet that forks nothing (`UNBROWSE_DEVNET_FORK=none`, or offline) has no registry: the
+identity is the wallet address, the folder of node ads in `~/.unbrowse-network` (`UNBROWSE_NETWORK_DIR`) stands in
+(`peers::DevnetRegistry`), and the anchor is drawn from the address alone (`peers::anchor`).
+
+**Positions are fixed.** A node's position is the hash of its peer ID, as in stock Kademlia, but it must start with
+16 bits of `sha256("unbrowse/position/v1" ‖ identity ‖ anchor ‖ index)` (`position::target`). The anchor didn't exist
+while the owner chose keys, so nobody can grind a key next to one site's key. The node grinds its own key once, about
+2^16 tries (`position::grind`), and keeps it in `~/.unbrowse/peer-key.json` with the identity, anchor and index it was
+ground for (`peers::key_for`). A node always runs as index 0 (`peers::INDEX`).
+
+**One owner is one source.** Several nodes of one identity answering a lookup count once (`Net::find`, `counted`).
+
+**The version gate.** Each release's signed manifest carries `min_version`, from
+[`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (13.0.0 now). A released node takes it as the network's
+minimum (`update::network_minimum`). Identify tells each peer the other's release; one older than the minimum, or one
+that doesn't say, is refused and disconnected, whatever its admission said, until Identify says it is new enough
+(`too_old`, `event_of`). A node that is itself older stays off the network until it has updated (`main.rs`
+`join_peers`, `update::below_minimum`). A build the release didn't make (`UNBROWSE_RELEASE` unset, as on a devnet)
+takes any version.
+
+**The registry read is bounded.** Reading a peer's identity may take 30 s (`registry_timeout`). A read that times out
+or fails leaves the peer unjudged, never refused: anyone waiting hears it can't be reached now, and it is asked again
+after 5 s, doubling to 300 s (`UNREAD_RETRY`, `UNREAD_RETRY_MAX`, `unread`). An RPC that answers with an error has said
+something about the identity; one that never answers has said nothing (`erc8004::unreachable`).
+
+> **Changing with `harness-defects`:** a peer the registry doesn't list *yet* is still refused for the full 600 s
+> today. The fix being built retries it on a short backoff instead.
+
+---
+
+## 3. Joining
+
+There is no bootstrap list (R7.24). `join` and `first_contact` (`node.rs`) run as soon as the swarm starts:
+
+1. Dial every peer in the saved routing table (`~/.unbrowse/peer-table.json`).
+2. If none of them counts within 3 s, read the registry's **seeds** and dial them. On ERC-8004 the seeds are every
+   identity with a `MetadataSet` event for `unbrowse.peerId` since the network file's `registry_from` block
+   (`Erc8004Registry::seeds`); on a forkless devnet, every node ad in the folder.
+3. Wait for the table to hold a peer, 3 s at first. Until it does, go back to step 1, doubling the wait to 120 s
+   (`JOIN_RETRY`, `JOIN_RETRY_MAX`). The seeds are read again on every round: nodes that boot together each read the
+   registry before the others have said where they are, and find them once they have.
+4. Bootstrap: a lookup of the node's own ID, which fills its buckets.
+
+After that, every 10 minutes the node bootstraps again and saves its table. The table is saved whole or not at all
+(written beside the file and renamed over it), and an empty table is never saved. If the table empties, the node
+makes first contact again.
+
+**The peer table** is the routing table: admitted peers that serve the table (Identify lists `KAD_PROTOCOL`) and have
+an address another machine could dial. A peer that stops serving, or is refused, is removed.
+
+---
+
+## 4. Site keys and provider records
+
+**The key is the site.** Routes are announced and found under `/unbrowse/site/<registrable domain>` (`site::site_key`).
+The registrable domain is the public suffix plus one label, lowercased (`site::site_of`, from the `psl` crate), so
+every page and subdomain of a site meets at one key. An IP address or a bare suffix has no site.
+
+A node **provides** a site's key for every site it has a live listing on (`peers::start_serving`, once the table holds
+a peer, waiting up to 120 s), again after each listing (`peers::provide`), and for every site it holds others' routes
+for (`peers::hold_tick`). A **body** is provided under `/unbrowse/body/<content id>` (`body::body_key`), §8. Records
+last two epochs and the node refreshes them every epoch; `stop_providing_body` stops the refresh and other peers'
+copies lapse.
+
+A record from a peer not yet judged is held until the verdict, at most 64 per peer and for at most 256 peers
+(`MAX_HELD_PER_PEER`, `MAX_HELD_PEERS`); past either it is dropped, and the peer announces again once it counts.
+
+**Finding a site** (`Net::find`):
+
+1. `GET_PROVIDERS` for the site key. A lookup takes at most 32 providers (`MAX_PROVIDERS`), however many the
+   answering peers name.
+2. Meet them four at a time (`ADMITTING`), each with up to two 10 s tries (`Net::admit`), and stop once 8 distinct
+   identities count (`MAX_SOURCES`). This node is never one of them.
+3. Ask one node per identity for the site's listings (§5), 15 s each.
+4. Keep only listings for the site asked about with a well-formed entry id, each entry once, at most 32 from one
+   source and 64 in all (`kept`).
+5. `checked` is true when at least two identities answered.
+
+> **Changing with `harness-defects`:** provider records a peer sent while it was unjudged and then refused are not asked
+> for again until the next daily refresh. The fix being built re-announces to newly admitted peers.
+
+---
+
+## 5. The listings protocol
+
+`/unbrowse/listings/1` asks a provider for one site's listings: `{"site": "<site>"}` in, `{"listings": [...]}` out. A
+listing is `Listing` (`node.rs`): entry id, site, description, contributor, fee, and `signed`, the contributor's signed
+listing with its proof under a posted root, carried as it is. The network never checks it; the reading node does
+(`peers::find_signed`, `listing::verify`), and drops any that is unsigned, for another site or entry than the answer
+files it under, or doesn't check against the chain ([SHARING.md §2](SHARING.md#2-signed-listings-under-posted-roots)).
+
+**What a node answers** (`peers::ServedListings`): its own live, signed listings for that site, newest root first; then,
+when holding is on and light mode off, the signed listings of other contributors' routes it holds for the site. Each
+signed listing is at most 7 KiB (`MAX_SIGNED_BYTES`). An answer carries what fits of them in that order, at most 32
+listings and 256 KiB (`fit`), so an answer is never refused whole by its asker.
+
+**Bounds and timeouts:**
+
+| | Bound |
+|---|---|
+| Asks answered at once, from all peers together | 16 (`MAX_ANSWERING`); one past that is dropped unanswered, and the asker may ask again |
+| Time to make an answer | 10 s (`SERVE_TIMEOUT`). Past it the slot is given back and the asker hears nothing, rather than an empty answer that would count this node as a source with nothing |
+| Asker's wait | 15 s (`Net::fetch`) |
+| Own listings, as read from the chain | kept 60 s (`OWN_LISTINGS_FOR`). A stale copy answers at once while one background read refreshes it; only the first read ever waits. Listing or delisting clears it (`peers::listings_changed`) |
+
+Any connected peer may ask, admitted or not, which is why the chain is read at most once a minute however many ask.
+
+---
+
+## 6. The body protocol and vouchers
+
+A **body** is a route's recipe, opaque bytes named by a content id ([SHARING.md §1](SHARING.md#1-routes-as-recipes)).
+`/unbrowse/body/1` is one ask, one answer (`crates/net/src/body.rs`):
+
+- ask: the content id and a payment;
+- answer: `Ok { body }` or `Refused { reason }`.
+
+| | Bound |
+|---|---|
+| Content id | 256 bytes (`MAX_CONTENT_ID_BYTES`) |
+| Payment | 4 KiB (`MAX_PAYMENT_BYTES`) |
+| Body | 64 KiB (`MAX_BODY_BYTES`). A provider's node refuses to send more; a caller reads one byte past the bound and stops (`FetchError::TooLarge`) |
+| Refusal reason | 512 bytes, cut |
+| Caller's wait | 15 s (`BODY_TIMEOUT`); the provider's store gets 10 s of it (`SERVE_TIMEOUT`), so a slow store is a refusal the caller hears, not a silence |
+| Asks answered | 16 at once from all peers; each peer a burst of 20, then one a second, admitted or not (`BODY_RATE`, R7.26). Past either, an immediate refusal ("ask again later") |
+| Providers one lookup returns | 20 (`MAX_BODY_PROVIDERS`): each identity's first node before any identity's second |
+
+**The payment is a body voucher** (`network::BodyVoucher`): the caller's agent key signs, as EIP-712 under
+Settlement's domain, that its payer pays at least the entry's fee for this body of this entry in this epoch, with a
+fresh nonce. The server's node releases the body (`share::release`) only when:
+
+- the owner hasn't paused the node;
+- it serves that content id (a version of a route it lists, or, unless in light mode, a body it fetched and keeps);
+- the entry is live on the chain;
+- the voucher is the agent's, for this entry and this body, and pays at least the fee (`check_body_voucher`);
+- the payer authorised the agent and the key is live, and the payer's fee credit plus deposit, less withdrawals asked
+  for, covers it (`chain::check_agent`, `chain::spendable`);
+- the voucher's epoch is this one or the last;
+- its nonce hasn't paid for a body before (`spend`).
+
+The voucher moves no money. The fee moves later, as the receipt line of the use, which names this node as the line's
+server ([SHARING.md §3](SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body)).
+
+> **Changing with `harness-defects`:** today a server matches a content id to the first entry that lists it
+> (`share::held`), so a voucher for a second entry with byte-identical body is refused ("the voucher pays for another
+> entry"). The fix being built releases the body for any live entry whose listing names it.
+
+---
+
+## 7. A fetch across nodes
+
+An agent asks its node for something on a site its node has no route for. Another node lists one.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Agent
+    participant C as Caller node
+    participant K as Kademlia table
+    participant P as Provider node
+    participant Ch as Chain
+    participant S as Site
+
+    A->>C: unbrowse_do(goal, url)
+    C->>K: GET_PROVIDERS /unbrowse/site/(site)
+    K-->>C: provider peers, admitted, one per identity
+    C->>P: /unbrowse/listings/1 for the site
+    P-->>C: signed listings with proofs
+    C->>Ch: verify each, live, under a posted root, the contributor's
+    Note over C: pick the cheapest listing whose words match the goal, at or under max_fetch_usdc
+    C->>Ch: reserve the fee under the agent's cap and the payer's credit and deposit
+    C->>K: find_body_providers /unbrowse/body/(content id)
+    K-->>C: up to 20 holders, the contributor's own nodes first
+    C->>P: /unbrowse/body/1 with a body voucher
+    P->>Ch: check the voucher, the agent and the payer's funds
+    P-->>C: the body bytes
+    Note over C: bytes must hash to the listing's content id, then the body becomes a local route
+    C->>S: run the route, under the caller's own session
+    S-->>C: the site's JSON
+    Note over C: the receipt line names P as server, and the body is kept only once the line passes
+    C-->>A: the site's JSON
+```
+
+The site never hears from the provider, and nothing the call sends or gets back passes through it. A provider that
+doesn't answer, or serves bytes that don't match, is set aside for that body (§8) and the next is asked. The call path
+is `api.rs` `network_goal`, `call_entry`, `run_route`; the fetch is `share::fetch`.
+
+---
+
+## 8. Seeding, light mode and the dark set
+
+**Seeding.** A node provides the body of each route it lists, as its contributor, and each body it fetched, paid for
+and kept (`share::provide`, `share::provide_all` on joining, `share::keep` after a use). A kept body that fails is let
+go: its route is deleted and the node stops providing it (`share::drop_cached`).
+
+**Holding** (`hold_routes`, off by default) is the serving role of spec §6: each minute the node finds other
+contributors' routes for the sites it already touches (its own routes, the hosts it walked, what it holds), records a
+hold on chain (`holdRoute`), and serves their signed listings beside its own, up to `storage_gb ÷ 64 KB` routes
+(`peers::hold_tick`, `max_held`). `held.json` follows the chain: a hold is kept on record until its release shows on
+chain, and the first tick after a start reconciles the two. Holding on chain isn't needed to be paid the serving share:
+a line pays the server it names.
+
+**Light mode** (`network light`, Settings `light`, R7.18, R7.23) only asks. The node:
+
+- runs Kademlia in client mode: it stores no records and answers no lookups (`Serve::Client`);
+- relays for nobody;
+- seeds no body it fetched, and serves none (`share::held`);
+- answers listings with its own routes only, never held ones, and releases all holds.
+
+It still finds and fetches other nodes' routes, and serves the bodies of the routes it lists itself. Light and full
+take effect at the next start.
+
+**Providers set aside** (`crates/net/src/providers.rs`, R7.20). A provider that answers nothing or serves a body that
+doesn't match is set aside for that body on its `k`-th failure for `min(2^(k-1), 32)` epochs. A good serve clears it.
+A refusal isn't a failure: the provider answered.
+
+**The dark set** (`share::Dark`, R7.11, R7.12). An entry none of whose asked providers served its body is off the
+ranking for the rest of that epoch and `min(2^(k-1), 32)` epochs after it on its `k`-th dark epoch; callers skip it and
+try the next. A body served clears it. Only providers that were asked and served nothing mark an entry dark: the
+caller's own failure (no chain, not on the network, no provider found to ask) doesn't (`NoBody::dark`). Both sets live
+in memory; a restart starts them afresh.
+
+---
+
+## 9. Being reached: NAT, relays, addresses, the peer port
+
+**A devnet** lives on one machine: its nodes listen on `127.0.0.1` and every address they listen on counts as reachable
+(`announce_listen`), loopback included.
+
+**A live chain** (an ERC-8004 registry on a chain that isn't local, `peers::live`): the node listens on every interface,
+IPv4 and IPv6, TCP and QUIC, on one port (`reach::listen_all`).
+
+- **The peer port** is chosen once: `UNBROWSE_PEER_PORT` if set (never saved), else the one in
+  `~/.unbrowse/peer-port.json` while it is free for both TCP and UDP, else a random free one in 20000–29999, which is
+  then saved (`peers::choose_port`). The same port every start keeps the published addresses the same, so a start costs
+  no write.
+- **AutoNAT** asks connected peers to dial it back, 15 s after start and every 15 s until one answers, and asks a peer
+  again only after six probes' time. A private address counts once a peer dials it, since on a LAN or a tailnet the
+  nodes that reach it are on that network too (`only_global_ips: false`). It dials back for others at most 30 a minute,
+  3 per peer.
+- **Serving the table.** Under `Serve::Auto` (the default) a node serves the table while it is reachable (AutoNAT says
+  public, or the owner named an address) and only asks it while it isn't (`serve_as`).
+- **Circuit relay v2.** A reachable node relays for others: 32 reservations, 2 a peer, 16 circuits, 2 a peer, each
+  circuit at most 120 s and 512 KiB, enough to set up a hole punch or carry one listings answer (`relay_config`). A node
+  AutoNAT finds unreachable takes reservations on up to two admitted peers that relay (`MAX_RELAYS`, `relay_through`),
+  and drops them once it is reachable.
+- **DCUtR** turns a relayed connection into a direct one by punching through both routers.
+
+**Announced addresses.** What the node publishes (`reach::published`) is what another machine could dial, in this
+order: the addresses the owner names in `UNBROWSE_ANNOUNCE` (comma-separated multiaddrs, such as a forwarded port; one
+that doesn't parse is skipped and said), then those peers confirmed (AutoNAT, a relay's reservation), then its interface
+addresses. Never loopback, unspecified, multicast or link-local. A peer's own loopback addresses are dropped too, outside
+a devnet. An address once confirmed that nobody reaches any more is taken out when AutoNAT says so.
+
+**Publishing them** (`peers::start_serving`): the node waits for its interfaces to settle, writes its addresses to its
+node ad and the registry, then checks every 30 s (`RECHECK`) and writes again only when the set changes. For the first
+300 s (`SETTLE`) an address published before and not seen yet is kept, so a restart doesn't drop and re-add it. A write
+that fails is tried at the next check; the node stays on the network meanwhile.
+
+---
+
+## 10. Opting out
+
+`peer_network` in Settings (on by default; `store::Settings`). `unbrowse-node network off` keeps the node off the peer
+network from its next start; `network on` joins as soon as the running node sees it (`join_peers` looks once a second).
+The window has the same switch.
+
+Off the network the node:
+
+- writes no node ad, registers no identity, publishes nothing, provides nothing;
+- lists nothing by itself (`autolist::Blocked::NetworkOff`);
+- can't fetch another node's body, so a network route fails with "the node isn't on the peer network";
+- still learns, calls its own routes, and claims what its agents paid for (`claim_loop` runs either way).
+
+A search still asks the chain for listed entries matching the words (`network::search_network`), the work an index
+node does, so an agent may still see network routes it can't fetch.
+
+---
+
+## 11. What each node publishes
+
+| Where | What | Written by |
+|---|---|---|
+| ERC-8004 registry, once per owner | `register(agentURI)`: the registration file, a data URI with the node's name (the machine's host name, `main.rs` `host_name`) and its trust models | `erc8004::ensure` |
+| ERC-8004 metadata | `unbrowse.registeredAt` (the registering block), `unbrowse.peerId` (a JSON array, index 0), `unbrowse.addrs` (the matching address lists), `unbrowse.version` | `erc8004::ensure`, `erc8004::publish` |
+| `setAgentURI` | the registration file again, with the libp2p endpoint `<first address>/p2p/<peer id>` | `erc8004::publish` |
+| Node ad, `~/.unbrowse-network/<address>.json` | wallet address, the local agent API endpoint `http://127.0.0.1:<port>`, host name, peer ID, peer addresses | `network::advertise`, `advertise_peer` |
+| `~/.unbrowse/peer-published.json` | what was published last, so an unchanged set isn't written again | `peers::publish` |
+| Kademlia provider records | each site it lists live or holds; each body it serves | §4, §8 |
+| Identify | listen addresses, protocols, `unbrowse/<release>` | the swarm |
+| Listings answers | its signed listings: entry, site, description, contributor wallet, fee, content id, terms | §5 |
+
+A value already on chain isn't written again. On a live chain each of these writes is the node's own, paid by its key
+or by the sponsor ([ONBOARDING.md](ONBOARDING.md#3-the-sponsored-start), [MONEY.md §2](MONEY.md#2-every-action-that-needs-funds)).
+Nothing of a route's session, inputs or the owner's browsing is published. The privacy notice says the same from the
+owner's side: [PRIVACY.md](../PRIVACY.md).
+
+---
+
+## 12. Failure behaviour
+
+Since #61 a node recovers from a chain or a peer that stops answering without a restart. Every wait is bounded and
+every boot step is retried.
+
+**The chain** (`app/src/rpc.rs`). Every provider the node makes comes from its own `ProviderBuilder`, whose one HTTP
+client bounds each request to 30 s and each connect to 10 s (`REQUEST_TIMEOUT`, `CONNECT_TIMEOUT`). A sent write is
+waited on for 60 s (`RECEIPT_TIMEOUT`, `mined!`); past that it is reported as failed and its caller decides whether to
+send it again. Writes from the node's key go **one at a time** under one lock (`WRITING`, `write_turn`), each with the
+nonce the chain gives it as it is sent (`with_simple_nonce_management`), so two writes made at once (the claim loop, an
+owner command, an address republish) never take the same nonce. Because every write is bounded, so is the lock. The
+same layer decides whether a write the key can't pay for goes to the sponsor ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)).
+
+**Boot steps** (`main.rs`). Each retries on a wait that starts at 2 s and doubles to 120 s (`BOOT_RETRY`,
+`BOOT_RETRY_MAX`), saying why on the log meanwhile:
+
+| Step | On failure |
+|---|---|
+| Start the chain (`start_chain`) | the chain's status carries the error; tried again |
+| Find Settlement (`claim_loop`) | tried again soon when the RPC didn't answer, every 600 s when it said there is none |
+| Join the peer network (`join_peers`) | tried again; woken at once when the sponsored start arrives (`link::FUNDED`) |
+| Register the identity (`erc8004::ensure`) | one at a time (`ENSURING`); the chain is asked whether the owner already holds an identity before another is registered |
+| First address publish | the node is on the network anyway; tried at the next 30 s check |
+| Owner token's port | an update's new process tries 30 times for the port the old one held (`api::serve`) |
+
+**The background pass** (`claim_loop`, once a minute): claims, repricing, holding, kept-body checks, automatic listing
+and deposit top-up, each bounded, on the peer network or off it. Repricing waits on the network at most 15 s
+(`peers::market_fee`).
+
+**Peers.** Registry reads are bounded and retried (§2); first contact re-reads the seeds (§3); listings and body answers
+give their slot back however they end (§5, §6); a search waits 3 s on the network when the node has a route of its own
+to answer with, 15 s when it has none (`api.rs` `NETWORK_WAIT`, `NETWORK_WAIT_ALONE`), and a slower answer is left out.
+
+**Writes that must converge.** The saved peer table and the kept release manifest are written whole. Holds converge
+with the chain (§8).
+
+The tests: `cargo test -p unbrowse-net` runs `tests/liveness.rs` (nodes booting together, a registry that stalls or
+fails, a peer seen too old, a stuck listings answer, an answer past its bound), `tests/network.rs` (six nodes, one
+unlisted, one identity with two) and `tests/bodies.rs`; on Anvil, `cargo test -p unbrowse-node-app rpc -- --ignored`
+(nonces, a write never mined), `peers -- --ignored` (a first publish that fails, holds converging, two nodes finding
+each other's route by site) and `erc8004 -- --ignored` (one identity per owner). Run the Anvil tests one per process;
+[TESTING.md](TESTING.md) has the commands.
+
+---
+
+## 13. Not built yet
+
+- A provider that only asks the table (one behind a router) is fetched from only if the caller already has an address
+  for it: the addresses in a provider record last only as long as the lookup.
+- Rate limits on `GET_PROVIDERS` per peer: Kademlia answers it inside its behaviour.
+- A real anchor without ERC-8004: on a forkless devnet nothing stops an identity choosing its address.
+- One identity with several nodes publishing at once: the node writes index 0 of its identity's metadata.
+- Holding by DHT position: holding takes routes for sites the node already touches (§26, §53).
+- Receipts still go to the contributor's node over HTTP, found through the node ads folder on this machine
+  (`network::send_receipt`). On another machine the receipt doesn't arrive, and the payer's own claim pays the line.
