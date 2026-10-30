@@ -12,7 +12,8 @@
 //! A node serves a body only against a voucher that pays the entry's fee for that body (`network::verify_body_voucher`),
 //! and only bodies it holds: the routes it lists, and, unless the owner keeps it in light mode, the bodies it fetched
 //! and paid for (R7.18). Which providers a caller still asks, and which entries served nothing lately, it keeps in
-//! memory (`Share`): a restart starts both afresh.
+//! `Share`, saved under the node's home on every change (`Share::kept`): a restart still skips them, rather than
+//! learning again, one timeout each, which providers are gone.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -43,7 +44,21 @@ pub struct Share {
     refused: Mutex<HashMap<String, String>>,
 }
 
+/// The files the two schedules are kept in, under the node's home.
+pub const SET_ASIDE_FILE: &str = "set-aside.json";
+pub const DARK_FILE: &str = "dark-entries.json";
+
 impl Share {
+    /// The node's share state with the providers set aside (R7.20) and the entries that served nothing (R7.12) as
+    /// they were last saved under `home`, and saved there again on every change. A file that doesn't read is empty.
+    pub fn kept(home: &std::path::Path) -> Share {
+        Share {
+            providers: Mutex::new(Providers::open(home.join(SET_ASIDE_FILE))),
+            dark: Mutex::new(Dark::open(home.join(DARK_FILE))),
+            ..Share::default()
+        }
+    }
+
     /// Keeps a listing this node checked, the newest version of each entry.
     pub fn saw(&self, p: &listing::Proven) {
         let mut all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,9 +213,26 @@ pub async fn check_kept(node: &Node) {
 pub struct Dark {
     /// Dark epochs counted, and the last one.
     entries: HashMap<FixedBytes<32>, (u32, u64)>,
+    /// The file the schedule is kept in, if any.
+    kept: Option<std::path::PathBuf>,
+}
+
+/// One dark entry, as the file keeps it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptDark {
+    entry: FixedBytes<32>,
+    count: u32,
+    last: u64,
 }
 
 impl Dark {
+    /// The schedule kept at `path` (`unbrowse_net::load_kept`: small, versioned, bounded, and empty when it doesn't
+    /// read), saved there on every change.
+    pub fn open(path: std::path::PathBuf) -> Dark {
+        let entries = unbrowse_net::load_kept::<KeptDark>(&path).into_iter().filter(|k| k.count > 0).map(|k| (k.entry, (k.count, k.last))).collect();
+        Dark { entries, kept: Some(path) }
+    }
+
     /// `entry` was tried in `epoch` and no provider served it. An epoch counts once, however often it was tried.
     pub fn served_nothing(&mut self, entry: FixedBytes<32>, epoch: u64) {
         let (k, last) = self.entries.entry(entry).or_insert((0, 0));
@@ -209,10 +241,24 @@ impl Dark {
         }
         *k += 1;
         *last = epoch;
+        // Past the bound, the entries dark longest ago are forgotten first.
+        while self.entries.len() > unbrowse_net::MAX_KEPT {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, last))| *last).map(|(e, _)| *e) else { break };
+            self.entries.remove(&oldest);
+        }
+        self.save();
     }
 
     pub fn served(&mut self, entry: FixedBytes<32>) {
-        self.entries.remove(&entry);
+        if self.entries.remove(&entry).is_some() {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.kept else { return };
+        let items: Vec<KeptDark> = self.entries.iter().map(|(e, (count, last))| KeptDark { entry: *e, count: *count, last: *last }).collect();
+        unbrowse_net::save_kept(path, &items);
     }
 
     /// While `entry` is off the ranking in `epoch`, the epoch it returns in.
@@ -629,6 +675,28 @@ mod tests {
         assert_eq!(d.off_until(FixedBytes::repeat_byte(2), 300), None, "another entry stands");
         d.served(e);
         assert_eq!(d.off_until(e, 300), None);
+    }
+
+    /// The schedules are kept under the node's home: a node that restarts still skips the entry that served nothing
+    /// and the provider it set aside, on the same schedule; a file that doesn't read is an empty schedule.
+    #[test]
+    fn a_restart_keeps_what_was_set_aside() {
+        let home = std::env::temp_dir().join(format!("unbrowse-share-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (e, peer) = (FixedBytes::repeat_byte(7), PeerId::random());
+        {
+            let share = Share::kept(&home);
+            share.served_nothing(e, 10);
+            share.providers().failed("sha256:aa", peer, 10);
+        }
+        let share = Share::kept(&home);
+        assert_eq!(share.off_until(e, 10), Some(12));
+        assert_eq!(share.providers().usable("sha256:aa", [peer], 10), Vec::<PeerId>::new());
+        share.served(e);
+        assert_eq!(Share::kept(&home).off_until(e, 10), None, "a body served clears it on disk too");
+        std::fs::write(home.join(DARK_FILE), b"{\"v\":1,\"items\":[{\"entry\":").unwrap();
+        assert_eq!(Share::kept(&home).off_until(e, 10), None, "a torn file is an empty schedule");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A fetch that fails for the caller's own reasons (here, it isn't on the peer network, and has no chain) asked no
