@@ -10,7 +10,7 @@ import warnings
 from typing import Any, Dict, List, Mapping, Optional, Union
 
 from .browser import Browser
-from .models import BrowseReply, CallResult, Card, DoResult, Login, Route, Whoami
+from .models import BrowseReply, CallResult, Card, DoResult, Login, ReportResult, Route, Whoami
 
 DEFAULT_NODE = "http://127.0.0.1:7788"
 
@@ -245,6 +245,34 @@ class UnbrowseNode:
         and asks the owner to approve the payment first. Card numbers never leave the node."""
         r = self._request("GET", "/v1/logins")
         return [Card.of(x) for x in (r or {}).get("cards") or []]
+
+    def report(
+        self,
+        kind: str,
+        summary: str,
+        expected: str,
+        got: str,
+        *,
+        route_id: Optional[str] = None,
+        goal: Optional[str] = None,
+        url: Optional[str] = None,
+        tool: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> ReportResult:
+        """Report a problem with Unbrowse itself, so it gets fixed.
+
+        ``kind``: ``wrong_data`` (a result for another thing than asked), ``false_success`` (ok with a block page,
+        captcha, error page or no data), ``failed`` (a call failed or needed a workaround), ``slow``, ``confusing`` or
+        ``other``. Once per distinct problem, then carry on. The node scrubs it (no query strings, emails, tokens or
+        your names), adds the route's shape and your last error, and sends it to be filed as a public GitHub issue on
+        unbrowse-ai/unbrowse. Never for a site that is simply down, and never with personal data. ``report`` in the
+        result says whether it was sent, queued or off.
+        """
+        body: Dict[str, Any] = {"kind": kind, "summary": summary, "expected": expected, "got": got}
+        for k, v in (("route_id", route_id), ("goal", goal), ("url", url), ("tool", tool), ("error", error)):
+            if v:
+                body[k] = v
+        return ReportResult.of(self._request("POST", "/v1/report", body) or {})
 
     def browser(self, goal: str = "", site: str = "") -> Browser:
         """The node's browser, driven by hand, for a page that needs it (``do`` says so with ``how == "browse"``).

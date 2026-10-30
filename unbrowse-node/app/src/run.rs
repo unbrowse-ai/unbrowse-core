@@ -123,6 +123,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         return Err(format!("{} is a login from this node's vault: only its owner or an agent of theirs can call with it", i.name));
     }
     let t0 = Instant::now();
+    // Whether the call failed even after the node walked the route's page again and rebuilt its chain: the site
+    // answered the walk, so the node, not the site, is the likelier fault, and it reports that itself.
+    let mut rewalked = false;
     // A failure comes back twice: as the caller is told it, and whole, for the owner's log.
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who);
@@ -154,6 +157,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             client = client.with_frames(sink);
         }
         let (answer, ledger) = client.call_with_ledger(&values);
+        rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
         let steps = route.graph.steps.len();
         (answer.map_err(|e| (told(&e, steps), e.to_string())), ledger)
     };
@@ -169,6 +173,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
     record(&route, socket_before, ok, ms, whole.clone());
+    if rewalked {
+        crate::report::by_node("failed", "a route still failed after the node walked its page again", None, Some(&route), error.as_deref().unwrap_or_default());
+    }
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),

@@ -13,6 +13,11 @@
 //!                                           its one-time code with `vault:code:<site>:<account>`
 //!   unb logins                              the vault's logins, by reference (never a password)
 //!   unb whoami
+//!   unb report <kind> <summary...> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>]
+//!              [--tool <tool>] [--error <text>]
+//!                                           report a problem with Unbrowse: scrubbed by the node, filed as a
+//!                                           public GitHub issue (kind: wrong_data, false_success, failed, slow,
+//!                                           confusing, other)
 //!   unb connect [agent index]               register this node with Claude Code as agent `index` (default 0)
 
 use std::process::ExitCode;
@@ -35,7 +40,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
@@ -88,6 +93,30 @@ fn request(args: &[String]) -> Option<Req> {
         Some("do") if args.len() >= 2 => {
             let (goal, url, inputs) = parts(&args[1..]);
             Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs }))
+        }
+        Some("report") if args.len() >= 2 => {
+            let mut body = serde_json::Map::new();
+            let mut summary = Vec::new();
+            let mut rest = args[2..].iter();
+            while let Some(a) = rest.next() {
+                let field = match a.as_str() {
+                    "--expected" => "expected",
+                    "--got" => "got",
+                    "--route" => "route_id",
+                    "--goal" => "goal",
+                    "--url" => "url",
+                    "--tool" => "tool",
+                    "--error" => "error",
+                    _ => {
+                        summary.push(a.clone());
+                        continue;
+                    }
+                };
+                body.insert(field.into(), json!(rest.next().cloned().unwrap_or_default()));
+            }
+            body.insert("kind".into(), json!(args[1]));
+            body.insert("summary".into(), json!(summary.join(" ")));
+            Req::Post("/v1/report".into(), Value::Object(body))
         }
         Some("call") if args.len() >= 2 => {
             let (_, _, inputs) = parts(&args[2..]);
@@ -218,6 +247,14 @@ mod tests {
                 None => panic!("unb has no command {cli} for {}", p["tool"]),
             }
         }
+    }
+
+    #[test]
+    fn a_report_says_its_kind_summary_and_what_was_expected_and_got() {
+        let args: Vec<String> = ["report", "wrong_data", "returned", "another", "repo", "--expected", "treg", "--got", "firecrawl", "--route", "r1"].iter().map(|s| s.to_string()).collect();
+        let Some(Req::Post(path, body)) = request(&args) else { panic!("a report is a POST") };
+        assert_eq!(path, "/v1/report");
+        assert_eq!(body, json!({ "kind": "wrong_data", "summary": "returned another repo", "expected": "treg", "got": "firecrawl", "route_id": "r1" }));
     }
 
     #[test]
