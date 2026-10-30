@@ -1073,10 +1073,18 @@ fn start_funds_cli(args: &[String]) -> i32 {
 ///   unbrowse-node chain <name>          devnet (the node's own Anvil), arc-testnet or arc-mainnet, from the next start
 ///   unbrowse-node chain deploy          deploys UNB and Settlement to the live chain, signed by the owner's key, and
 ///                                       writes ~/.unbrowse/networks/<name>.json
+///   unbrowse-node chain deploy --pool <usdc> <unb>
+///                                       the same, seeding the stand-in pool with that much of each from the owner's
+///                                       own (minted where the owner deployed the token): needed beside a network's
+///                                       own USDC, whose seed is never assumed
 fn chain_cli(args: &[String]) -> i32 {
     let done = match args.first().map(String::as_str) {
         None => chain_show(),
-        Some("deploy") if args.len() == 1 => chain_deploy(),
+        Some("deploy") if args.len() == 1 => chain_deploy(None),
+        Some("deploy") if args.len() == 4 && args[1] == "--pool" => match (args[2].parse::<f64>(), args[3].parse::<f64>()) {
+            (Ok(usdc), Ok(unb)) if usdc > 0.0 && unb > 0.0 => chain_deploy(Some(chain::PoolSeed { usdc, unb })),
+            _ => Err("--pool takes the USDC and the UNB to seed the pool with, each a number above zero".into()),
+        },
         Some(name) if args.len() == 1 && chain::names().contains(&name) => {
             let mut s = store::load_settings();
             s.chain = name.into();
@@ -1088,7 +1096,7 @@ fn chain_cli(args: &[String]) -> i32 {
             })
         }
         _ => {
-            eprintln!("usage: unbrowse-node chain [{} | deploy]", chain::names().join(" | "));
+            eprintln!("usage: unbrowse-node chain [{} | deploy [--pool <usdc> <unb>]]", chain::names().join(" | "));
             return 2;
         }
     };
@@ -1123,8 +1131,8 @@ fn chain_show() -> Result<(), String> {
 }
 
 /// `chain deploy`: the shared contracts on the live chain, signed by the owner's key, then what to copy into the
-/// repository so every node on the network uses them.
-fn chain_deploy() -> Result<(), String> {
+/// repository so every node on the network uses them. `seed` is what a stand-in pool is seeded with.
+fn chain_deploy(seed: Option<chain::PoolSeed>) -> Result<(), String> {
     let chain::Mode::Live(l) = chain::chosen()? else {
         return Err("`chain deploy` is for a live chain (`unbrowse-node chain arc-testnet` first); the devnet deploys its own contracts when it starts".into());
     };
@@ -1132,9 +1140,12 @@ fn chain_deploy() -> Result<(), String> {
     let owner = open_identity(keys.as_ref())?.address;
     println!("deploying Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref()))?;
+    let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref(), seed))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
-    println!("deployed on {}: Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, in block {}", l.net.name, d.settlement, d.usdc, d.unb, d.pool, d.block);
+    println!(
+        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, in block {}",
+        l.net.name, d.settlement, d.usdc, d.usdc_decimals, d.unb, d.pool, d.block
+    );
     println!("wrote {}: this node uses it from its next start", path.display());
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
     println!("{}", serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?);

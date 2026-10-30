@@ -20,12 +20,14 @@ contract DeployLean is Script {
     uint256 constant BOND_FLOOR = 50_000e18;
     uint256 constant BOND_OPEN = 250_000e18;
     uint64 constant UNBOND_EPOCHS = 30;
+    // The devnet's test USDC counts in 18 decimals, as the node's devnet does; Arc's own counts in 6.
+    uint8 constant USDC_DECIMALS = 18;
     // The stand-in pool opens at one USDC a UNB, deep enough that a day's claims barely move it.
     uint256 constant SEED = 1_000_000e18;
 
     function run() external returns (USDC usdc, UNB unb, UnbPool pool, LeanSettlement settlement) {
         vm.startBroadcast();
-        usdc = new USDC();
+        usdc = new USDC(USDC_DECIMALS);
         unb = new UNB();
         pool = new UnbPool(usdc, unb);
         usdc.faucet(msg.sender, SEED);

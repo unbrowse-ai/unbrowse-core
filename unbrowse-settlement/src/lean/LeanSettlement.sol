@@ -403,8 +403,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         }
         unbOut = usdcIn == 0 ? 0 : p.quoteUnbOut(usdcIn);
         if (unbOut == 0) revert Refused(NoSwap.NoLiquidity);
+        // The sliver is at least one unit, so a swap of a few units of a USDC with few decimals is probed too, and the
+        // two quotes are compared at their own sizes: rounding the sliver down never makes the probe more lenient.
         uint256 sliver = usdcIn / IMPACT_PROBE;
-        if (sliver != 0 && unbOut * Bond.BPS < p.quoteUnbOut(sliver) * IMPACT_PROBE * (Bond.BPS - MAX_IMPACT_BPS)) {
+        if (sliver == 0) sliver = 1;
+        if (unbOut * sliver * Bond.BPS < p.quoteUnbOut(sliver) * usdcIn * (Bond.BPS - MAX_IMPACT_BPS)) {
             revert Refused(NoSwap.PriceImpact);
         }
         uint256 usdcBefore = usdc.balanceOf(address(this));

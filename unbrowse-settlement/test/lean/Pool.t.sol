@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {UnbPool} from "../../src/lean/Pool.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 contract UnbPoolTest is Test {
     UNB unb;
@@ -15,9 +16,19 @@ contract UnbPoolTest is Test {
     address trader = makeAddr("trader");
     address constant LOCKED = 0x000000000000000000000000000000000000dEaD;
 
+    /// The test USDC's decimals; `UnbPoolSixDecimalTest` runs every test on Arc's 6.
+    function _usdcDecimals() internal pure virtual returns (uint8) {
+        return 18;
+    }
+
+    /// `x`, an amount of USDC written with 18 decimals, in the test USDC's own units.
+    function usd(uint256 x) internal pure returns (uint256) {
+        return x * 10 ** _usdcDecimals() / 1e18;
+    }
+
     function setUp() public {
         unb = new UNB();
-        usdc = new USDC();
+        usdc = new USDC(_usdcDecimals());
         pool = new UnbPool(usdc, unb);
         for (uint256 i; i < 3; ++i) {
             address a = [lp, lp2, trader][i];
@@ -36,74 +47,75 @@ contract UnbPoolTest is Test {
     }
 
     function test_theFirstDepositSetsThePriceAndLocksAMinimum() public {
-        uint256 shares = _seed(400 ether, 100 ether);
-        assertEq(shares, 200 ether - pool.MINIMUM_LIQUIDITY());
+        uint256 shares = _seed(usd(400 ether), 100 ether);
+        assertEq(shares, Math.sqrt(usd(400 ether) * 100 ether) - pool.MINIMUM_LIQUIDITY());
         assertEq(pool.balanceOf(LOCKED), pool.MINIMUM_LIQUIDITY());
-        assertEq(pool.reserveUsdc(), 400 ether);
+        assertEq(pool.reserveUsdc(), usd(400 ether));
         assertEq(pool.reserveUnb(), 100 ether);
         assertEq(pool.usdc(), address(usdc));
         assertEq(pool.unb(), address(unb));
     }
 
     function test_aLaterDepositTakesOnlyItsProportion() public {
-        _seed(400 ether, 100 ether);
+        _seed(usd(400 ether), 100 ether);
+        uint256 supply = pool.totalSupply();
         uint256 before = unb.balanceOf(lp2);
         vm.prank(lp2);
-        (uint256 shares, uint256 usdcIn, uint256 unbIn) = pool.addLiquidity(40 ether, 1_000 ether, 0, lp2);
-        assertEq(usdcIn, 40 ether, "the scarcer side binds");
+        (uint256 shares, uint256 usdcIn, uint256 unbIn) = pool.addLiquidity(usd(40 ether), 1_000 ether, 0, lp2);
+        assertEq(usdcIn, usd(40 ether), "the scarcer side binds");
         assertEq(unbIn, 10 ether, "the other is taken at the pool's ratio");
         assertEq(before - unb.balanceOf(lp2), 10 ether);
-        assertEq(shares, 20 ether);
+        assertEq(shares, supply / 10);
         vm.prank(lp2);
         vm.expectRevert(UnbPool.BelowMinimum.selector);
-        pool.addLiquidity(40 ether, 10 ether, 21 ether, lp2);
+        pool.addLiquidity(usd(40 ether), 10 ether, shares + 1, lp2);
     }
 
     function test_providersTakeTheFeesOut() public {
-        uint256 shares = _seed(1_000 ether, 1_000 ether);
+        uint256 shares = _seed(usd(1_000 ether), 1_000 ether);
         vm.prank(trader);
-        pool.swapUsdcForUnb(100 ether, 0, trader);
+        pool.swapUsdcForUnb(usd(100 ether), 0, trader);
         vm.prank(trader);
         pool.swapUnbForUsdc(100 ether, 0, trader);
         // Both legs paid 4% into the reserves, so the provider's share is worth more than it put in.
         vm.prank(lp);
         (uint256 u, uint256 b) = pool.removeLiquidity(shares, 0, 0, lp);
-        assertGt(u * b, uint256(1_000 ether) * 1_000 ether * 99 / 100);
-        assertGt(u + b, 2_000 ether - 2 * pool.MINIMUM_LIQUIDITY());
+        assertGt(u * b, usd(1_000 ether) * 1_000 ether * 99 / 100);
+        assertGt(u * 1e18 / usd(1e18) + b, 2_000 ether - 2 * pool.MINIMUM_LIQUIDITY() * 1e18 / usd(1e18));
         vm.prank(lp);
         vm.expectRevert();
         pool.removeLiquidity(1, 0, 0, lp);
     }
 
     function test_aSwapPaysItsQuoteAndKeepsTheFee() public {
-        _seed(1_000 ether, 1_000 ether);
-        uint256 q = pool.quoteUnbOut(10 ether);
+        _seed(usd(1_000 ether), 1_000 ether);
+        uint256 q = pool.quoteUnbOut(usd(10 ether));
         // 10 less 4% into 1,000: 9.6·1,000 / 1,009.6.
-        assertEq(q, uint256(9.6 ether) * 1_000 ether / 1_009.6 ether);
+        assertEq(q, usd(9.6 ether) * 1_000 ether / usd(1_009.6 ether));
         uint256 k = pool.reserveUsdc() * pool.reserveUnb();
         vm.prank(trader);
-        assertEq(pool.swapUsdcForUnb(10 ether, q, trader), q);
+        assertEq(pool.swapUsdcForUnb(usd(10 ether), q, trader), q);
         assertGt(pool.reserveUsdc() * pool.reserveUnb(), k, "the fee stays in the pool");
-        uint256 over = pool.quoteUnbOut(10 ether) + 1;
+        uint256 over = pool.quoteUnbOut(usd(10 ether)) + 1;
         vm.prank(trader);
         vm.expectRevert(UnbPool.BelowMinimum.selector);
-        pool.swapUsdcForUnb(10 ether, over, trader);
+        pool.swapUsdcForUnb(usd(10 ether), over, trader);
     }
 
     function test_anEmptyPoolQuotesNothingAndSellsNothing() public {
-        assertEq(pool.quoteUnbOut(1 ether), 0);
+        assertEq(pool.quoteUnbOut(usd(1 ether)), 0);
         assertEq(pool.quoteUsdcIn(1 ether), type(uint256).max);
         vm.prank(trader);
         vm.expectRevert(UnbPool.NoLiquidity.selector);
-        pool.swapUsdcForUnb(1 ether, 0, trader);
+        pool.swapUsdcForUnb(usd(1 ether), 0, trader);
     }
 
     function test_aTokenSentUnaskedMovesNoPrice() public {
-        _seed(1_000 ether, 1_000 ether);
-        uint256 q = pool.quoteUnbOut(10 ether);
+        _seed(usd(1_000 ether), 1_000 ether);
+        uint256 q = pool.quoteUnbOut(usd(10 ether));
         vm.prank(trader);
-        usdc.transfer(address(pool), 500 ether);
-        assertEq(pool.quoteUnbOut(10 ether), q);
+        usdc.transfer(address(pool), usd(500 ether));
+        assertEq(pool.quoteUnbOut(usd(10 ether)), q);
     }
 
     /// The exact-out quote is the least input that buys the amount, so the shortfall Settlement prices with it is
@@ -158,5 +170,12 @@ contract UnbPoolTest is Test {
         assertGe(pool.reserveUsdc() * pool.reserveUnb(), k);
         assertEq(pool.reserveUsdc(), usdc.balanceOf(address(pool)));
         assertEq(pool.reserveUnb(), unb.balanceOf(address(pool)));
+    }
+}
+
+/// Every pool test again, on a USDC of 6 decimals (Arc's own, as an ERC-20) against UNB's 18.
+contract UnbPoolSixDecimalTest is UnbPoolTest {
+    function _usdcDecimals() internal pure override returns (uint8) {
+        return 6;
     }
 }

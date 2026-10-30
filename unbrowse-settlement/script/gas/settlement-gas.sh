@@ -4,6 +4,7 @@
 # gasUsed. The figures in docs/MONEY.md come from here. Nothing touches a live chain.
 #
 #   bash unbrowse-settlement/script/gas/settlement-gas.sh
+#   USDC_DECIMALS=6 bash …   the same on a test USDC of Arc's own 6 decimals (the default is the devnet's 18)
 set -euo pipefail
 export PATH="$HOME/.foundry/bin:$PATH"
 REPO=${REPO:-$(cd "$(dirname "$0")/../../.." && pwd)}
@@ -44,23 +45,29 @@ create() { # label artifact [ctor-sig args...] -> prints address
 }
 warp_days() { cast rpc --rpc-url $RPC evm_increaseTime $(( $1 * 86400 )) >/dev/null; cast rpc --rpc-url $RPC evm_mine >/dev/null; }
 E18=000000000000000000
+# USDC amounts are whole USDC followed by $EU, in the test USDC's decimals; UNB amounts follow $E18.
+USDC_DECIMALS=${USDC_DECIMALS:-18}
+EU=$(printf '%0*d' "$USDC_DECIMALS" 0)
+# A fee of 0.01 USDC, and of 0.0095 (an auto-reprice), in the USDC's units.
+CENT=$(python3 -c "print(10**$USDC_DECIMALS // 100)"); CENT95=$(python3 -c "print(10**$USDC_DECIMALS * 95 // 10000)")
 SEED=1000000$E18
+SEED_USDC=1000000$EU
 
 row "== deploy (chain::deploy_as, as unbrowse-node chain deploy sends it) ==" ""
-USDC=$(create "deploy test USDC" USDC)
+USDC=$(create "deploy test USDC" USDC "constructor(uint8)" $USDC_DECIMALS)
 UNB=$(create "deploy test UNB" UNB)
 POOL=$(create "deploy the stand-in pool" UnbPool "constructor(address,address)" $USDC $UNB)
-send "mint the pool's USDC (faucet)" $K0 $USDC "faucet(address,uint256)" $A0 $SEED
+send "mint the pool's USDC (faucet)" $K0 $USDC "faucet(address,uint256)" $A0 $SEED_USDC
 send "mint the pool's UNB (faucet)" $K0 $UNB "faucet(address,uint256)" $A0 $SEED
-send "approve the pool's USDC" $K0 $USDC "approve(address,uint256)" $POOL $SEED
+send "approve the pool's USDC" $K0 $USDC "approve(address,uint256)" $POOL $SEED_USDC
 send "approve the pool's UNB" $K0 $UNB "approve(address,uint256)" $POOL $SEED
-send "seed the pool (addLiquidity, first)" $K0 $POOL "addLiquidity(uint256,uint256,uint256,address)" $SEED $SEED 0 $A0
+send "seed the pool (addLiquidity, first)" $K0 $POOL "addLiquidity(uint256,uint256,uint256,address)" $SEED_USDC $SEED 0 $A0
 SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL)
 
 row "== a new contributor's first writes (owner key) ==" ""
 entry() { cast keccak "unbrowse/entry/$1"; }
-send "setFee 0.01 (first, STARTING_FEE)" $K1 $SET "setFee(uint256)" 10000000000000000
-send "setFee (auto-reprice, a later change)" $K1 $SET "setFee(uint256)" 9500000000000000
+send "setFee 0.01 (first, STARTING_FEE)" $K1 $SET "setFee(uint256)" $CENT
+send "setFee (auto-reprice, a later change)" $K1 $SET "setFee(uint256)" $CENT95
 send "listEntry, first route (joins the network)" $K1 $SET "listEntry(bytes32,string,string)" $(entry r1) "shop.example.com" "Search the catalogue for products by keyword"
 send "listEntry, second route" $K1 $SET "listEntry(bytes32,string,string)" $(entry r2) "shop.example.com" "Read one product's price and stock"
 send "listEntry, third route, another site" $K1 $SET "listEntry(bytes32,string,string)" $(entry r3) "news.example.org" "Latest headlines in a section"
@@ -73,12 +80,12 @@ send "releaseHold" $K3 $SET "releaseHold(bytes32)" $(entry r1)
 send "holdRoute again" $K3 $SET "holdRoute(bytes32)" $(entry r1)
 
 row "== a payer: deposit, agent key, claims (owner key) ==" ""
-send "(devnet) mint USDC to the payer" $K0 $USDC "faucet(address,uint256)" $PAYER 100$E18
+send "(devnet) mint USDC to the payer" $K0 $USDC "faucet(address,uint256)" $PAYER 100$EU
 send "approve Settlement for USDC (first deposit only)" $K4 $USDC "approve(address,uint256)" $SET $(cast max-uint)
-send "deposit 1 USDC (first)" $K4 $SET "deposit(uint256)" 1$E18
-send "deposit (a top-up)" $K4 $SET "deposit(uint256)" 1$E18
+send "deposit 1 USDC (first)" $K4 $SET "deposit(uint256)" 1$EU
+send "deposit (a top-up)" $K4 $SET "deposit(uint256)" 1$EU
 EXP=$(( $(cast block --rpc-url $RPC latest --field timestamp) + 30*86400 ))
-send "authorizeAgent (new key, cap 100, 30 days)" $K4 $SET "authorizeAgent(address,uint256,uint64)" $PAGENT 100$E18 $EXP
+send "authorizeAgent (new key, cap 100, 30 days)" $K4 $SET "authorizeAgent(address,uint256,uint64)" $PAGENT 100$EU $EXP
 
 LINE_T="(uint256,bytes32,uint256,bool,address[])"
 V_T="(address,address,uint64,uint256,bytes32)"
@@ -93,11 +100,11 @@ claim_one() { # label index entry amount holders cumulative
   send "$label" $K4 $SET "claim($V_T,bytes,$LINE_T,bytes32[])" "$v" $sig "$line" "[]"
 }
 # Each claim is a fresh voucher with one line, its own root: the shape of a claim the node sends for one line.
-claim_one "claim: first line for a contributor, no server (bond short: withhold via pool, burn via pool)" 0 $(entry r1) 10000000000000000 "[]" 10000000000000000
-claim_one "claim: a later line, no server" 1 $(entry r1) 10000000000000000 "[]" 20000000000000000
-claim_one "claim: a line naming one server (first for that server)" 2 $(entry r2) 10000000000000000 "[$SERVER]" 30000000000000000
-claim_one "claim: a line naming one server (later)" 3 $(entry r2) 10000000000000000 "[$SERVER]" 40000000000000000
-send "requestWithdraw" $K4 $SET "requestWithdraw(uint256)" 500000000000000000
+claim_one "claim: first line for a contributor, no server (bond short: withhold via pool, burn via pool)" 0 $(entry r1) $CENT "[]" $CENT
+claim_one "claim: a later line, no server" 1 $(entry r1) $CENT "[]" $((2 * CENT))
+claim_one "claim: a line naming one server (first for that server)" 2 $(entry r2) $CENT "[$SERVER]" $((3 * CENT))
+claim_one "claim: a line naming one server (later)" 3 $(entry r2) $CENT "[$SERVER]" $((4 * CENT))
+send "requestWithdraw" $K4 $SET "requestWithdraw(uint256)" $((50 * CENT))
 warp_days 2
 send "withdraw (two epochs later)" $K4 $SET "withdraw()"
 send "revokeAgent" $K4 $SET "revokeAgent(address)" $PAGENT
@@ -118,11 +125,11 @@ send "bindDomain (admin, devnet only)" $K0 $SET "bindDomain(string,address)" "sh
 send "claimEscrow" $K0 $SET "claimEscrow(string)" "shop.example.com"
 
 row "== the pool ==" ""
-send "(devnet) mint USDC to an LP" $K0 $USDC "faucet(address,uint256)" $SERVER 1000$E18
+send "(devnet) mint USDC to an LP" $K0 $USDC "faucet(address,uint256)" $SERVER 1000$EU
 send "(devnet) mint UNB to an LP" $K0 $UNB "faucet(address,uint256)" $SERVER 1000$E18
 send "approve the pool's USDC (LP)" $K3 $USDC "approve(address,uint256)" $POOL $(cast max-uint)
 send "approve the pool's UNB (LP)" $K3 $UNB "approve(address,uint256)" $POOL $(cast max-uint)
-send "addLiquidity (a later provider)" $K3 $POOL "addLiquidity(uint256,uint256,uint256,address)" 1000$E18 1000$E18 0 $SERVER
+send "addLiquidity (a later provider)" $K3 $POOL "addLiquidity(uint256,uint256,uint256,address)" 1000$EU 1000$E18 0 $SERVER
 SH=$(cast call --rpc-url $RPC $POOL "balanceOf(address)(uint256)" $SERVER | cut -d' ' -f1)
 send "removeLiquidity (all of it)" $K3 $POOL "removeLiquidity(uint256,uint256,uint256,address)" $SH 0 0 $SERVER
 POOL2=$(create "deploy a replacement pool" UnbPool "constructor(address,address)" $USDC $UNB)
