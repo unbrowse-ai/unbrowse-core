@@ -365,3 +365,43 @@ fn a_restarted_node_still_skips_a_provider_it_set_aside() {
     assert!(p.excluded(&format!("sha256:{last:064x}"), dead, last as u64), "the latest are kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Measures what re-announcing costs: a network of nodes each providing `SITES` sites and `BODIES` bodies, run for a
+/// number of refreshes, with what each node announced and what its peers asked of it counted. Prints the counts per
+/// node per refresh; at the protocol's 20-minute refresh an hour is three of them.
+/// `cargo test -p unbrowse-net --test offline reannouncing_costs -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn reannouncing_costs() {
+    const NODES: usize = 8;
+    const SITES: usize = 3;
+    const BODIES: usize = 2;
+    let ttl = Duration::from_secs(9);
+    let ids: Vec<String> = (1..NODES).map(|i| format!("0x{i:x}")).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (_reg, nodes) = network(&refs, |id| config(id, ttl, Duration::from_secs(3600))).await;
+    for (i, n) in nodes.iter().enumerate() {
+        for s in 0..SITES {
+            n.net.provide(&format!("site{i}-{s}.example")).await.unwrap();
+        }
+        for b in 0..BODIES {
+            n.net.provide_body(&format!("sha256:{i:032x}{b:032x}")).await.unwrap();
+        }
+    }
+    // Past the network's own first announcements, and its small-table ones, into the steady refresh.
+    tokio::time::sleep(ttl).await;
+    let before: Vec<_> = futures::future::join_all(nodes.iter().map(|n| n.net.load())).await;
+    let refreshes = 6u32;
+    tokio::time::sleep((ttl / 3) * refreshes).await;
+    let after: Vec<_> = futures::future::join_all(nodes.iter().map(|n| n.net.load())).await;
+    let per = |f: fn(&unbrowse_net::Load) -> u64| -> f64 {
+        after.iter().zip(&before).map(|(a, b)| (f(a) - f(b)) as f64).sum::<f64>() / NODES as f64 / refreshes as f64
+    };
+    println!(
+        "{NODES} nodes, {SITES} sites and {BODIES} bodies each; per node per refresh: announced {:.1}, asked find_node {:.1}, get_providers {:.1}, add_provider {:.1}",
+        per(|l| l.announced),
+        per(|l| l.find_node),
+        per(|l| l.get_providers),
+        per(|l| l.add_provider)
+    );
+}
