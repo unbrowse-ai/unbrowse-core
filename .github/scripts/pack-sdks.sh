@@ -41,6 +41,10 @@ cp "$out/manifest.json" "$ts/"
   # Named after the install, which would otherwise look for platform packages not yet published.
   npm version "$version" --no-git-tag-version --allow-same-version >/dev/null
   while read -r platform tag; do npm pkg set "optionalDependencies.@unbrowse/$platform=$version"; done < "$stage/machines"
+  # npm's trusted publishing takes a package only when its repository is the one the workflow runs in.
+  if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+    npm pkg set repository.type=git "repository.url=git+${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY.git"
+  fi
   npm pack --pack-destination "$out" >/dev/null
 )
 
