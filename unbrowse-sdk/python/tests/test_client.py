@@ -193,7 +193,9 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.how, "network")
         self.assertEqual((r.entry.id, r.entry.contributor, r.entry.fee, r.entry.listed_what), ("0x" + "b" * 64, "0xfed", 0.02, "Search flights"))
         self.assertTrue(r.result.ok)
-        self.assertEqual(r.result.paid_unb, 0.02)
+        self.assertEqual(r.result.paid_usdc, 0.02)
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(r.result.paid_unb, 0.02, "the old name still reads the same amount")
         self.assertIsNone(r.route)
 
     def test_do_says_which_routes_it_passed_over_for_costing_more_than_the_owners_maximum(self):
@@ -232,7 +234,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.data, {"hits": [{"title": "tauri"}]})
         self.assertEqual(r.retry, "as_is")
         self.assertFalse(r.possible_commit)
-        self.assertIsNone(r.paid_unb)
+        self.assertIsNone(r.paid_usdc)
 
     def test_a_call_that_does_not_pass_returns_what_to_do_next(self):
         r = self.node().call("post-listing")

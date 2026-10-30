@@ -741,16 +741,30 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
     }
 }
 
-/// The use of another contributor's entry this call pays for: its line names the node that served the body.
+/// The use of another contributor's entry this call pays for: its line names the node that served the body, in the
+/// place the call reserved under the cap and the deposit before it fetched the body, and the body is kept only once
+/// that line passed.
 struct Use {
     entry: alloy::primitives::FixedBytes<32>,
     contributor: alloy::primitives::Address,
     server: Option<alloy::primitives::Address>,
-    fee: f64,
     epoch: u64,
-    spent: f64,
-    cap: f64,
-    deposit: f64,
+    held: Option<chain::Reserved>,
+    body: Vec<u8>,
+}
+
+/// Writes the passed line of a use that was served, and sends it to the contributor's node to keep and claim. A
+/// receipt that doesn't arrive is said in the note: this node's own claim pays it.
+async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<(chain::Receipt, Option<String>), Fail> {
+    let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
+    let line = held.network_line(u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    let mut note = None;
+    if passed {
+        if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await {
+            note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
+        }
+    }
+    Ok((line, note))
 }
 
 /// Calls another contributor's entry (R3.9–R3.12, R7.9): its body is fetched from a node that holds it, paid for with
@@ -769,6 +783,10 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
         return Err((StatusCode::NOT_FOUND, "entry has been delisted".into()));
     }
     let epoch = chain::current_epoch(&node.chain).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    // A body kept from an earlier fetch is never paid for again (R3.12): one that writes doesn't answer a read.
+    if reads_only && share::cached(entry_hex).is_some_and(|r| r.write) {
+        return Err((StatusCode::CONFLICT, "the entry's route writes, and the goal only reads: nothing ran (its body is already kept here, for a goal that asks for a change)".into()));
+    }
     if let Some(back) = node.share.off_until(entry, epoch) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("no node served this entry's body lately, so it is off the ranking until epoch {back}: use another route for the site, or learn one with unbrowse_do")));
     }
@@ -779,25 +797,24 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
         return Err((StatusCode::PAYMENT_REQUIRED, format!("this node won't fetch that route: {why}. Use another route for the site, or learn one from its page with unbrowse_do; the owner can raise the maximum (Settings, or unbrowse-node max-fetch <usdc>)")));
     }
 
-    // The fee goes on the agent's running voucher, within the key's cap and the deposit, only if the use passes.
-    let (spent, cap) = chain::agent_spend(&node.chain, node.keys.as_ref(), a.index)
+    // The fee goes on the agent's running voucher, within the key's cap and the deposit, only if the use passes. Its
+    // place is taken now, before the body is fetched or the site hears anything: a call the cap or the deposit can't
+    // cover is refused here, and calls running at once can't both take the last room.
+    let (spent, cap) = chain::agent_spend(&node.chain, node.keys.as_ref(), a.index, epoch)
         .await
         .map_err(|_| (StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into()))?;
     if cap <= 0.0 {
         return Err((StatusCode::PAYMENT_REQUIRED, "this agent key has no spending cap".into()));
     }
-    if spent + listed.fee > cap + 1e-9 {
-        return Err((StatusCode::PAYMENT_REQUIRED, format!("this would pass the key's cap of {cap} UNB for today")));
-    }
     let me = chain::owner_address(node.keys.as_ref()).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let deposit = chain::spendable(&node.chain, me).await.map(chain::to_f).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-    chain::covers(epoch, listed.fee, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    let held = chain::reserve(a.index, epoch, listed.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
 
     let got = match share::fetch(node, a.index, &listed).await {
         Ok(g) => g,
         Err(share::NoBody(why)) => {
             share::tried(node, entry, epoch, false);
-            let line = chain::add_network_receipt(a.index, epoch, entry, None, listed.fee, false, spent, cap, deposit);
+            let line = held.network_line(entry, None, false);
             store::log_activity(&store::Activity {
                 at: store::now(),
                 who: a.name.clone(),
@@ -818,13 +835,30 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
         }
     };
     share::tried(node, entry, epoch, true);
-    // A read is never answered by a route that writes (#25). The body was served, but nothing ran: there is no use to
-    // pay for, and the body stays here.
-    if reads_only && got.route.write {
-        return Err((StatusCode::CONFLICT, "the entry's route writes, and the goal only reads".into()));
-    }
     let inputs = inputs_for(&got.route, page, given);
-    let paying = Use { entry, contributor, server: got.server, fee: listed.fee, epoch, spent, cap, deposit };
+    let mut paying = Use { entry, contributor, server: got.server, epoch, held: Some(held), body: got.body };
+    // A read is never answered by a route that writes (#25). The signed listing doesn't say whether a route writes, so
+    // that is known only from the body: it was served, the server did its work, and the fetch is billed as a passed
+    // line. The body is kept, paid for, for a goal that asks for a change; nothing ran.
+    if reads_only && got.route.write {
+        let (line, note) = bill(node, a, &mut paying, true).await?;
+        share::keep(node, &got.route, &paying.body).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: a.name.clone(),
+            site: got.route.site.clone(),
+            what: format!("Fetched another contributor's route (entry {:.10}…), which writes; the goal only reads, so nothing ran", entry_hex.trim_start_matches("0x")),
+            kind: "network".into(),
+            result: "kept".into(),
+            ms: None,
+            unb: Some(line.amount),
+            tx: None,
+            note: Some("The server released the body, so the fetch is paid; the body is kept for a goal that asks for a change".into()),
+        });
+        let _ = node.events.emit("activity", ());
+        let paid = format!("the body was fetched and paid for ({} USDC) and is kept for a goal that asks for a change", listed.fee);
+        return Err((StatusCode::CONFLICT, format!("the entry's route writes, and the goal only reads: nothing ran; {paid}{}", note.map(|n| format!(". {n}")).unwrap_or_default())));
+    }
     run_route(node, a, got.route, inputs, Some(paying)).await
 }
 
@@ -843,14 +877,19 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
         Some(_) => None,
         None => chain::entry_by_hash(&node.chain, chain::entry_id(&id)).await.ok().flatten().filter(|(contributor, e)| e.live && Some(*contributor) == me).map(|(_, e)| e),
     };
-    let (mut spent, mut cap, mut deposit) = (0.0, 0.0, 0.0);
-    if let (Some(_), Some(me)) = (&entry, me) {
-        match chain::agent_spend(&node.chain, node.keys.as_ref(), a.index).await {
-            Ok((s, c)) if c > 0.0 => (spent, cap) = (s, c),
+    // The fee's place under the cap and the deposit is taken before the site is called, for the epoch the line is
+    // filed under: a call that can't be covered, or whose epoch the chain can't say, never reaches the site.
+    let mut held = None;
+    if let (Some(e), Some(me)) = (&entry, me) {
+        let epoch = chain::current_epoch(&node.chain).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("the chain didn't say the epoch, so the call wasn't made: {e}")))?;
+        let (spent, cap) = match chain::agent_spend(&node.chain, node.keys.as_ref(), a.index, epoch).await {
+            Ok((s, c)) if c > 0.0 => (s, c),
             _ => return Err((StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into())),
-        }
-        deposit = chain::spendable(&node.chain, me).await.map(chain::to_f).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        };
+        let deposit = chain::spendable(&node.chain, me).await.map(chain::to_f).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        held = Some(chain::reserve(a.index, epoch, e.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?);
     }
+    let mut paying = paying;
     // A host the check refuses is never sent anything, so the try makes no line (R2.28).
     share::bound(&route).map_err(|e| (StatusCode::FORBIDDEN, e))?;
     let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
@@ -874,23 +913,24 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
         }
     };
     let mut paid = None;
-    if let Some(e) = &entry {
-        let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
-        let line = chain::add_receipt(a.index, epoch, &id, e.fee, r.ok, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    if let Some(held) = held {
+        let line = held.line(&id, None, None, r.ok).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
         paid = Some(line.amount);
     }
     let mut note = None;
-    if let Some(u) = &paying {
-        // The caller judged the call itself, from what it received: the line passes only on that.
-        let line = chain::add_network_receipt(a.index, u.epoch, u.entry, u.server, u.fee, r.ok, u.spent, u.cap, u.deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
+    if let Some(u) = paying.as_mut() {
+        // The caller judged the call itself, from what it received: the line passes only on that. Only then is the
+        // body kept: it is one its use paid for. A body whose use failed was never kept, so the next call fetches it
+        // afresh.
+        let (line, said) = bill(node, a, u, r.ok).await?;
         paid = Some(line.amount);
+        note = said;
         if r.ok {
-            if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await {
-                note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
+            if let Err(e) = share::keep(node, &route, &u.body).await {
+                note = Some(format!("The body wasn't kept ({e}); the next call fetches it again."));
             }
         }
-    }
-    if route.fetched.is_some() && !r.ok {
+    } else if route.fetched.is_some() && !r.ok {
         share::drop_cached(node, &route).await;
     }
     if let (Some(u), Some(f)) = (&paying, &route.fetched) {
@@ -909,7 +949,7 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
     }
     node.events.tell("call", &started.end(&r, paid));
     let _ = node.events.emit("activity", ());
-    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry });
+    let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry });
     if let Some(f) = &route.fetched {
         out["network"] = json!({
             "entry_id": f.entry_id,
@@ -935,7 +975,7 @@ pub fn heal_frames(node: &Arc<Node>, route: &str) -> unbrowse_learn::screencast:
 
 /// Why `/v1/remote/call/{id}` runs nothing now: a node used to run its listed routes for other nodes' agents there. A
 /// caller now fetches the body and runs it itself, so this answers an older node with the reason, for one release.
-const NO_REMOTE_CALLS: &str = "this node no longer runs routes for other nodes: a caller fetches the route's body over the peer network, pays for it and runs it on its own node, under its own session. Update the calling node (`unbrowse update`).";
+const NO_REMOTE_CALLS: &str = "this node no longer runs routes for other nodes: a caller fetches the route's body over the peer network, pays for it and runs it on its own node, under its own session. Update the calling node: a released node updates itself while automatic updates are on (Settings), else install the newest release (`npm install -g unbrowse`).";
 
 async fn retired_remote_call() -> Reply {
     refuse(StatusCode::GONE, NO_REMOTE_CALLS)
