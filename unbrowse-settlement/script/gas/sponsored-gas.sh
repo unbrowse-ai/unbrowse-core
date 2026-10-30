@@ -67,14 +67,11 @@ row "delegate (type-4, sponsor-sent)" "$(cast send --rpc-url $RPC --private-key 
 lc() { echo "$1" | tr 'A-F' 'a-f'; }
 [ "$(lc $(cast code --rpc-url $RPC $NODE))" = "0xef0100$(lc ${DELEGATE#0x})" ] || { echo "the node isn't delegated"; exit 1; }
 
-# The credit (R9.21 to R9.23): a node is granted it only once it holds the 5.00 eligibility deposit, its owner's own
-# USDC (minted here from the test USDC's faucet), which the node approves and deposits itself.
-for n in $NODE $DIRECT; do cast send --rpc-url $RPC --private-key $KS --json $USDC 'faucet(address,uint256)' $n 5000000 >/dev/null; done
-both "approve Settlement for USDC (first deposit only)" $USDC "approve(address,uint256)" $SET $(cast max-uint)
-both "deposit 5.00 (the eligibility deposit)" $SET "deposit(uint256)" 5000000
+# The credit (R9.21): the sponsor grants a new node its 0.50 USDC sign-up credit, with no deposit asked. The node holds
+# no USDC at all.
 row "approve Settlement for the credit (sponsor, once)" "$(cast send --rpc-url $RPC --private-key $KS --json $USDC 'faucet(address,uint256)' $SPONSOR 1000000000 >/dev/null; cast send --rpc-url $RPC --private-key $KS --json $USDC 'approve(address,uint256)' $SET $(cast max-uint) | ok_gas)" "-"
-row "grantCredit 0.10 USDC (sponsor, first for a node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $NODE 100000 | ok_gas)" "-"
-row "grantCredit (another node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $DIRECT 100000 | ok_gas)" "-"
+row "grantCredit 0.50 USDC (sponsor, first for a node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $NODE 500000 | ok_gas)" "-"
+row "grantCredit (another node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $DIRECT 500000 | ok_gas)" "-"
 
 # The identity, as erc8004::ensure and erc8004::publish write it (the shapes identity-gas.sh uses).
 enc() { python3 -c 'import sys,string;s=sys.argv[1];print("".join(c if c in string.ascii_letters+string.digits else "".join("%%%02X"%b for b in c.encode()) for c in s))' "$1"; }
@@ -118,7 +115,7 @@ both "holdRoute" $SET "holdRoute(bytes32)" $(entry r9)
 both "releaseHold" $SET "releaseHold(bytes32)" $(entry r9)
 
 # A claim of one credit line the node's agent signed on the other contributor's (DIRECT's) entry: it pays nobody, and
-# its USDC goes back to the sponsor that granted the credit (R3.35).
+# its USDC goes to the platform, never back to the sponsor that granted the credit (R3.35).
 LINE_T="(uint256,bytes32,uint256,bool,address[],bool)"; V_T="(address,address,uint64,uint256,bytes32)"
 EP=$(cast call --rpc-url $RPC $SET "epoch()(uint64)" | cut -d' ' -f1)
 claim_data() { # index entry cumulative
