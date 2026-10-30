@@ -44,7 +44,7 @@ fn anchor(id: &str) -> [u8; 32] {
 }
 
 fn listing(entry: &str, by: &str) -> Listing {
-    Listing { entry_id: entry.into(), site: SITE.into(), description: format!("search flights ({by})"), contributor: by.into(), fee: 0.01 }
+    Listing { entry_id: entry.into(), site: SITE.into(), description: format!("search flights ({by})"), contributor: by.into(), fee: 0.01, signed: None }
 }
 
 /// Starts a node for `id`'s `index`th slot; `register` puts it in the registry the way an identity's metadata would.
