@@ -5,7 +5,8 @@ running a node and an operator running a network. Every gas figure here was meas
 
 The contracts are [`unbrowse-settlement/src/lean/`](../unbrowse-settlement/src/lean): `LeanSettlement.sol`, the
 stand-in pool `Pool.sol`, the test tokens, and `UnbrowseAccount.sol`, the EIP-7702 delegate that lets a sponsor pay for
-a node's writes (§5). The node's side is [`unbrowse-node/app/src/`](../unbrowse-node/app/src):
+a node's writes (§5). Each one's functions, events and invariants are in the
+[contracts reference](../unbrowse-settlement/README.md). The node's side is [`unbrowse-node/app/src/`](../unbrowse-node/app/src):
 `chain.rs` (every Settlement write), `erc8004.rs` (the identity), `listing.rs` (listing roots), `peers.rs` (joining
 the network, holding) and `main.rs` (the owner commands and the background loop). The map of the whole system is
 [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -29,7 +30,7 @@ A node touches three kinds of money. Keep them apart: each comes from somewhere 
 |---|---|---|
 | **Gas** | Arc's native coin, which is USDC (18 decimals at the native level) | every transaction the node sends |
 | **Settlement USDC** | the fee token named in the Settlement deployment (`Deployment.usdc`) | deposits, fees, claims, escrow |
-| **UNB** | the bond token named in the same deployment (`Deployment.unb`) | the one entry bond per wallet |
+| **UNB** | the bond token named in the same deployment (`Deployment.unb`): Unbrowse's own UNB on Arc mainnet, a test UNB elsewhere (§6) | the one entry bond per wallet |
 
 All three sit at one address: the node's own key, the root key (`chain::owner_signer`). The code calls it the
 *owner* key because it signs as the node's owner. It is not the person's Privy wallet; that wallet only signs the link
@@ -161,15 +162,15 @@ to about 2.8 million gas after a long quiet spell.
 
 | Action | Call | Gas (measured) | ≈ USDC | When |
 |---|---|---:|---:|---|
-| Deploy a network's contracts | on Arc: test UNB, the pool, mint UNB, approve both, seed the pool from the deployer's USDC, Settlement on Arc's USDC, and the account delegate `UnbrowseAccount` (`chain::deploy_as`) | 8,070,671 | 0.202 | Operator, once per network, by hand (`unbrowse-node chain deploy --pool <usdc> <unb>`) |
+| Deploy a network's contracts | on Arc testnet: test UNB, the pool, mint UNB, approve both, seed the pool from the deployer's USDC, Settlement on Arc's USDC, and the account delegate `UnbrowseAccount` (`chain::deploy_as`). On Arc mainnet the test UNB's deploy and mint drop out: the seed's UNB comes from the deployer's own | 8,070,671 | 0.202 | Operator, once per network, by hand (`unbrowse-node chain deploy --pool <usdc> <unb>`, [OPERATIONS.md](OPERATIONS.md)) |
 | Deploy a devnet's contracts | test USDC too, both tokens minted for the seed | 8,727,294 | 0.218 | The devnet, by itself, when it starts |
 | Name another pool | `setPool(pool)` | 32,656 | 0.0008 | The platform address only (the deployer) |
 | Deploy a replacement stand-in pool | `new UnbPool` | 1,241,575 | 0.031 | Operator |
 | Add liquidity (first) | `addLiquidity` | 200,046 | 0.0050 | Anyone; the deploy seeds the pool with what `--pool <usdc> <unb>` names, the USDC from the deployer's own (never assumed beside Arc's USDC), and a devnet with 1,000,000 of each |
 | Add liquidity (later) | `addLiquidity` | 103,363 | 0.0026 | Anyone |
 | Remove liquidity | `removeLiquidity` | 76,223 | 0.0019 | A share holder |
-| Bind a domain to its owner | `bindDomain` | 56,647 | 0.0014 | The admin (the deployer); devnet only by design (DNSSEC replaces it) |
-| Mint test tokens | `faucet(to, amount)` | 36,122–70,366 | | Only the token's owner: the devnet's deployer, or whoever deployed it on a live network (`chain::faucet`) |
+| Bind a domain to its owner | `bindDomain` | 56,647 | 0.0014 | The admin (the deployer), on every deployment, live ones included. DNSSEC proofs are meant to replace it and aren't built |
+| Mint test tokens | `faucet(to, amount)` | 36,122–70,366 | | Only the token's owner: the devnet's deployer, or whoever deployed it on a live network (`chain::faucet`). Arc's USDC and mainnet's UNB have no faucet |
 
 None of the operator's actions is sponsored. The sponsor's own (approving Settlement once, granting each signup its
 credit, sending delegations and relays) are in §5.
@@ -256,7 +257,8 @@ withdraw any of it. Delisting releases nothing: the one bond stands behind every
 | Its own fee | auto pricing: up a tenth after a busier epoch, down after a quieter one, between floor 0.0001 and ceiling 1.0 USDC | `set_pricing` (fee, auto, floor, ceiling) |
 | Gas for identity writes, claims, repricing, holds, automatic listing | what the node holds; each write is sent only if the node can pay its own estimate, and a deposit always leaves the gas for a full claim batch (§2). While the node can't, the sponsor pays the sponsored ones up to the node's budget (§5) | Topping up gas (§5); when the node claims (`claim_gas_share`) |
 
-**The currencies are fixed per deployment.** Fees are USDC and the bond is UNB (spec §41). The contract holds both
+**The currencies are fixed per deployment.** Fees are USDC and the bond is UNB (spec §41): on Arc mainnet, Arc's USDC
+and Unbrowse's own UNB (§6). The contract holds both
 tokens as `immutable`: a deployment never changes them, so a bond held in one UNB is never owed in another. The pool
 is the one place the two meet. It is replaceable: the platform names another with `setPool`, which accepts only a pool
 of this contract's own USDC and UNB. Settlement never leaves a balance approved to a pool, so a new pool reaches no
@@ -321,7 +323,29 @@ Settlement (`Deployment.delegate`). The key keeps its address, so its ERC-8004 i
 receipt it signed are unchanged; only who pays for the transaction changes.
 
 **How it runs.** The sponsor is the site's worker (`unbrowse-landing` `worker/sponsor.js`, at `{site}/sponsor`, where
-the site is `UNBROWSE_SITE`).
+the site is `UNBROWSE_SITE`, `link::sites`). Its endpoints and settings are in the landing repository's `README.md`.
+
+```mermaid
+sequenceDiagram
+    participant N as Node's key
+    participant P as Link page and Privy
+    participant W as Sponsor worker
+    participant C as Arc
+    N->>P: opens site/link/ with node, nonce and sponsor in the fragment
+    P->>P: owner signs in, the owner wallet signs the link
+    P->>N: the signature, through the site's relay
+    P->>W: POST /sponsor/v1/signup with the Privy tokens and the link signature
+    W->>C: grantCredit(node, credit) from the sponsor's wallet
+    W-->>P: the credit and the gas budget
+    N->>W: GET /sponsor/v1/terms
+    N->>W: POST /sponsor/v1/delegate with a 7702 authorization for the delegate
+    W->>C: one type-4 transaction to the node, paid from its budget
+    loop each write the node can't pay for
+        N->>W: POST /sponsor/v1/relay, an Execute signed by the node's key
+        W->>C: execute(calls, deadline, signature) at the node's address
+        W-->>N: the transaction and the budget left
+    end
+```
 
 1. The node is on a live chain, can't pay gas, and has a site. Linking opens
    `{site}/link/#node=<node address>&nonce=<nonce>&sponsor=<chain id>`. The part after `#` never reaches a server log.
@@ -329,8 +353,8 @@ the site is `UNBROWSE_SITE`).
    as linking does today. Because `sponsor` is set, the page then posts `POST /sponsor/v1/signup` with the owner's
    Privy access token, their identity token and the link signature. The worker checks the access token, the identity
    token (the owner wallet must be one of that user's) and the link signature, in that order, then takes the signup:
-   **one per Privy user, one per node address and one per owner wallet, ever**, a few a day per caller address, and up
-   to a daily cap. It grants the node its credit from the sponsor's wallet (`Settlement.grantCredit(node, credit)`,
+   **one per Privy user, one per node address and one per owner wallet, ever**, 3 a day per caller address by default
+   (`SPONSOR_SIGNUPS_PER_IP_PER_DAY`; the address is kept only as a keyed hash for the day), and up to a daily cap. It grants the node its credit from the sponsor's wallet (`Settlement.grantCredit(node, credit)`,
    having approved Settlement once) and records the node's gas budget. The page shows both. The node never sees the
    Privy tokens.
 3. The node reads `GET /sponsor/v1/terms` (the chain, `delegate`, `settlement`, `registry`, the credit and budget, the
@@ -341,8 +365,8 @@ the site is `UNBROWSE_SITE`).
 4. Each write the node can't pay for (`chain::can_pay`) whose target and selector are on the allowlist, the node signs
    as an EIP-712 `Execute(Call[] calls,uint256 nonce,uint256 deadline)` at `UnbrowseAccount.nonce()`, in the domain
    `{name: "UnbrowseAccount", version: "1", chainId, verifyingContract: <the node>}`, and posts to
-   `POST /sponsor/v1/relay`. The worker checks every call (no value, to Settlement or the registry, an allowlisted
-   selector), that the node signed up and is delegated, that the signature is the node's at its current nonce and the
+   `POST /sponsor/v1/relay`, at most 16 calls a relay (`MAX_CALLS`). The worker checks every call (no value, to
+   Settlement or the registry, an allowlisted selector), that the node signed up and is delegated, that the signature is the node's at its current nonce and the
    deadline is within the hour, simulates the batch (`eth_estimateGas`), holds its estimate at the current gas price
    against the node's budget and the day's cap, and sends `execute(calls, deadline, signature)` to the node's address.
    Once mined, the budget is charged the receipt's `gasUsed × effectiveGasPrice`. One relay per node is in flight at a
@@ -382,31 +406,35 @@ Never `deposit`, `requestWithdraw`, `withdraw`, `postBond`, `requestUnbond`, `un
 operator's writes, or any token's `transfer` or `approve`. `authorizeAgent` is on it because without an agent key the
 credit can pay nothing: the node signs its fees with one.
 
-**What each sponsored step costs**, measured on a fork of Arc testnet (§8), the sponsor's own transactions too:
+**What each sponsored step costs**, measured on a fork of Arc testnet (§8), the sponsor's own transactions too, by
+`sponsored-gas.sh` on 30 October 2026:
 
 | Step | Gas, sponsored | Gas, sent directly |
 |---|---:|---:|
 | Delegation: one type-4 transaction, sponsor-sent | 46,067 | |
 | Sponsor approves Settlement for the credit, once ever | 46,269 | |
 | Grant a signup's credit (`grantCredit`), the first for a node | 83,225 | |
+| Grant another node's credit | 66,125 | |
 | `register` (the account's first sponsored write) | 377,529 | 338,938 |
 | `setMetadata` `unbrowse.registeredAt` | 77,439 | 57,708 |
-| `setMetadata` `unbrowse.peerId` | 122,839 | 103,066 |
+| `setMetadata` `unbrowse.peerId` | 122,827 | 103,066 |
 | `setMetadata` `unbrowse.addrs` (3) | 168,764 | 148,954 |
 | `setMetadata` `unbrowse.version` | 77,355 | 57,612 |
 | `setAgentURI` | 211,682 | 191,743 |
 | `setFee`, first | 65,002 | 45,366 |
-| `listEntry`, a later route | 128,247 | 108,486 |
-| `postRoot` | 66,321 | 46,697 |
-| `authorizeAgent` | 89,725 | 70,068 |
+| `listEntry`, the first route (joins the network) | 202,768 | 165,883 |
+| `listEntry`, a later route | 128,259 | 108,486 |
+| `postRoot` | 66,333 | 46,697 |
+| `authorizeAgent` | 89,737 | 70,068 |
 | `holdRoute` / `releaseHold` | 65,888 / 44,451 | 46,252 / 24,827 |
-| A claim of one line, paid from the credit, no swap | 207,273 | |
+| A claim of one line, paid from the credit, no swap, the first ever for its earners | 425,341 | |
+| A claim of one line, paid from the credit, no swap, later | 207,285 | |
 
 A sponsored write costs what it costs sent directly plus about 19,700 gas (the account's first, 38,600).
 
 **What the default terms buy.** `CREDIT_USDC` 0.5, `BUDGET_USDC` 0.25 per signup for its whole life, and a
 `DAILY_CAP_USDC` (100) on what a day gives out in credit and gas together. At 25 gwei the budget is 10,000,000 gas.
-The start the old grant was sized for, sponsored (§2's figures plus 19,700 a transaction, the first 38,600):
+A typical first few days, sponsored (§2's figures plus 19,700 a transaction, the first 38,600):
 
 | Start | Gas, sponsored |
 |---|---:|
@@ -437,7 +465,10 @@ the sponsor alone until the budget is spent. There is no UNB in the start: the b
 balance on Arc). `unbrowse-node chain deploy` prints the Settlement and delegate addresses to set. With no key, or a
 contract unnamed, the terms say `enabled: false` and every write answers 503. `GET /sponsor/v1/node/<address>` says
 whether a node signed up and is delegated, and what its budget has left. The old start grant's `/faucet/*` answers
-410.
+410. One site sponsors one chain: the node refuses terms that don't name its own network's chain, delegate,
+Settlement and registry (`sponsor::Terms::check`). The site's vars name Arc mainnet now, with Settlement and the
+delegate empty, so it is off until mainnet is deployed. Turning it on, funding it and the Privy setting it needs are in
+[OPERATIONS.md](OPERATIONS.md) §4.
 
 **Topping up afterwards.**
 
@@ -469,11 +500,16 @@ exactly. A voucher's total is the sum of its lines' units, and a receipt file an
 were recorded makes the same lines it always did.
 
 Both `arc-testnet.json` and `arc-mainnet.json` name Arc's USDC, `0x3600…0000`, under `existing.usdc`
-(`unbrowse-node/app/networks/`; mainnet's address and decimals were read from its RPC). So `unbrowse-node chain
-deploy` builds Settlement on it, with the test UNB and a stand-in pool beside it. How much goes into the pool is set
-at deploy: `--pool <usdc> <unb>` seeds it with that much of each, the USDC from the deployer's own balance and the
-UNB minted. A deploy beside Arc's USDC with no seed, or a seed the deployer doesn't hold, is refused before anything
-is sent. A UNB that isn't 18 decimals is refused.
+(`unbrowse-node/app/networks/`; mainnet's address and decimals were read from its RPC). Neither file names a UNB. On
+mainnet the bond is Unbrowse's own UNB, 18 decimals, and the operator names it on the deploying machine with
+`UNBROWSE_ARC_MAINNET_UNB`, which overrides the network file's `existing.unb` (the general form is
+`UNBROWSE_<NETWORK>_<USDC|UNB|POOL>`, `chain::network_file`). So
+`unbrowse-node chain deploy` on mainnet, with that set, builds Settlement and a stand-in pool on Arc's USDC and
+Unbrowse's UNB ([OPERATIONS.md](OPERATIONS.md) §3). Where no UNB is named, as on arc-testnet, it deploys the test
+UNB. How much goes into the pool is set at deploy: `--pool <usdc> <unb>` seeds it with that much of each. A token
+the network names comes from the deployer's own balance (on mainnet, both the USDC and the UNB); only a test token is
+minted. A deploy beside a named token with no seed, or a seed the deployer doesn't hold, is refused before anything
+is sent. A UNB that isn't 18 decimals is refused. Mainnet is not deployed yet.
 
 What that means:
 
@@ -533,7 +569,11 @@ Found while measuring.
   twice: relayed (`execute` signed by the key, sent by the sponsor) and directly by a second fresh key, printing both
   receipts' `gasUsed`. Its claims spend the credit; the pool there holds no liquidity, so they swap nothing. Every
   transaction goes to the local fork only. The first listing relayed costs more than the direct one beside it because
-  it was the epoch's first join, which writes a fresh slot; the other pairs differ by the relay's own cost alone.
+  it was the epoch's first join, which writes a fresh slot; the other pairs differ by the relay's own cost alone. Two
+  runs on 30 October 2026 differed by up to 36 gas on a few rows (the fresh keys and signatures change the calldata).
+- **The node's own sponsored start:** `cargo test -p unbrowse-node-app a_node_with_no_gas_starts_through_the_sponsor
+  -- --ignored --nocapture` in `unbrowse-node` runs a node with no gas through a stand-in sponsor on a local Anvil and
+  prints what the sponsor paid; its figures are in [TESTING.md](TESTING.md) §3.
 - **The fee credit's own cost:** it adds about 44 gas to every Settlement call (one more function to dispatch past) and
   2,175 to each claim (reading the payer's credit), and Settlement's deploy grew by 95,573 gas; the delegate's deploy
   is 662,757 (`settlement-gas.sh`). §2's other figures were measured before the credit and are low by that much.

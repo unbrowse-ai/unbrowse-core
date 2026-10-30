@@ -6,7 +6,7 @@ description: Use websites through the Unbrowse node on this machine instead of a
 # unbrowse
 
 The Unbrowse app runs a node on this machine. A **route** is a website's own API call, learned once and replayed
-without a browser. You drive it; the owner watches, approves big payments, handles the money, and steps in on a page only they can
+without a browser. You drive it; the owner watches, approves each card checkout, handles the money, and steps in on a page only they can
 get past when you ask.
 
 ## Install (once)
