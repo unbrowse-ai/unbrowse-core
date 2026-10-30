@@ -1,3 +1,5 @@
+#[macro_use]
+mod antithesis;
 mod agents;
 mod api;
 mod arc;
@@ -1837,6 +1839,8 @@ async fn join_peers(n: Arc<Node>, port: u16) {
 async fn claim_loop(n: &Arc<Node>) {
     const NONE_DEPLOYED_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
     let mut wait = BOOT_RETRY;
+    #[allow(unused_variables, unused_assignments)]
+    let mut failed_before = false;
     loop {
         if !n.unlocked() {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1859,7 +1863,16 @@ async fn claim_loop(n: &Arc<Node>) {
                 }
             }
         }
-        if let Err(e) = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await {
+        #[allow(unused_variables)]
+        let started = std::time::Instant::now();
+        let claimed = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await;
+        // The claim pass completes once the chain answers again, whatever held up the one before.
+        sut_sometimes!(claimed.is_ok() && failed_before, "a claim pass completed after the one before it failed");
+        #[allow(unused_assignments)]
+        {
+            failed_before = claimed.is_err();
+        }
+        if let Err(e) = claimed {
             eprintln!("claims: {e}");
         }
         if let Err(e) = reprice(n).await {
@@ -1869,6 +1882,13 @@ async fn claim_loop(n: &Arc<Node>) {
         share::check_kept(n).await;
         autolist::tick(n).await;
         top_up(n).await;
+        // Every chain call it makes is bounded (rpc.rs), so a pass ends even while the chain doesn't answer.
+        sut_reachable!("a node's background pass of claims, pricing and holding completed");
+        sut_sometimes!(
+            started.elapsed() > std::time::Duration::from_secs(120),
+            "a background pass completed after the chain held it up for over two minutes",
+            &serde_json::json!({ "seconds": started.elapsed().as_secs() })
+        );
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
 }
@@ -1896,7 +1916,14 @@ pub async fn top_up(n: &Node) -> bool {
 
 /// The node runs on its own, with no window: agents reach it on 127.0.0.1, and the owner's window (a separate,
 /// native app) watches it over the same port with the owner's token. Closing the window leaves the node working.
+// Links the Antithesis coverage runtime, which the sanitizer-coverage rustflags of antithesis/Dockerfile call into.
+#[cfg(feature = "antithesis-coverage")]
+use antithesis_instrumentation as _;
+
 fn main() {
+    // Registers the harness's assertion catalog before anything can reach an assertion.
+    #[cfg(feature = "antithesis")]
+    antithesis_sdk::antithesis_init();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
         std::process::exit(agent_new(&args[3..]));
