@@ -146,11 +146,30 @@ egress rule, the vault's binding of each login to its own site, and `share::boun
 secret only to hosts on the site the body lists, by registrable domain, and never to a host built at call time. Nothing
 the call sends or gets back passes through the node that served the body.
 
+**Someone else's route never reaches the owner's network** (R2.28, `share::egress`). A route this node didn't learn
+itself is someone else's code, so every request it makes is held to two rules, whatever the owner's Reach private
+networks setting says (that setting is for the owner's own routes and their intranet):
+
+- **HTTPS only.** No `http://`, no other scheme.
+- **Public addresses only.** Every hop, setup steps and redirects included, must resolve to a public internet address:
+  not loopback, private (RFC 1918), CGNAT, link-local (169.254.169.254 among them), unique-local, multicast,
+  unspecified, or an IPv4-mapped form of those, and not a name no public suffix lists.
+
+The rule is passed down with the call (`unbrowse_learn::egress::Egress::Foreign`, `RouteClient::with_egress`), so the
+transport checks it on every request and redirect hop, and its resolver checks the address it connects to, so a name
+rebound inside after the check can't get round it. A step that breaks either rule fails the call before anything is
+sent, and the error says which rule. Such a route never runs in the browser, neither a walled step nor a heal's
+re-walk: the browser connects by itself, out of reach of the per-call rule. The body is checked against the same rule
+when it is fetched (`recipe::goes_where_it_may`): one that names plain HTTP or a private address is refused before it is
+kept, and set aside by its content identifier (`Share::set_aside`), not marked dark, since it was served. A call the
+rule refuses was never made, so it makes no line, and the entry is skipped.
+
 **Billing and keeping.** The use's receipt line names the node that served the body as its **server**, which is how the
 serving share is paid (R7.6). The line passes only if the call did, judged by the caller from what it received. Only a
 passed line keeps the body (`share::keep`): a body this node keeps is one its use was billed for. Once kept, the route
 is reused with no new payment while it works (R3.12) and the node seeds it. A kept route that fails is let go, and the
-next call fetches the entry afresh. A passed line is also sent to the contributor's node to keep and claim
+next call fetches the entry afresh. This fetch is the only call a node pays for: a route it learned itself is free
+to its own agents, listed or not ([MONEY.md §3](MONEY.md#3-where-money-flows)). A passed line is also sent to the contributor's node to keep and claim
 (`network::send_receipt`); if it doesn't arrive, the payer's own claim pays it. When no provider serves the body, the
 line is written as failed and pays nothing.
 

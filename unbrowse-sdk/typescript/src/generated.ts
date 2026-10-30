@@ -58,6 +58,9 @@ export type CallResult = {
   paid_unb: number | null;
   possible_commit: boolean;
   retry: Retry | null;
+  truncated: Truncated | null;
+  ignored_inputs?: string[];
+  inputs?: string[];
   network?: {
     entry_id: string;
     content_id: string;
@@ -80,6 +83,7 @@ export type Card = {
   name: string;
 };
 export type ChainStatus = { up: boolean; error: string | null; rpc: string; network: string; deployment: Deployment | null };
+export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };
 export type Deployment = {
   usdc: string;
   usdc_decimals: number;
@@ -298,6 +302,7 @@ export type SponsorStatus = {
   refused: string | null;
   error: string | null;
 };
+export type Truncated = { kept_bytes: number; total_bytes: number; cuts: Cut[]; whole: string | null; note: string };
 export type UpdateStatus = {
   running: string;
   enabled: boolean;
