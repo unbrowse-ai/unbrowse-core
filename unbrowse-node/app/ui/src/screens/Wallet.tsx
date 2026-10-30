@@ -153,14 +153,13 @@ export function Wallet() {
             <TableHead className="w-[30%]">Agent</TableHead>
             <TableHead className="text-end">Spent this epoch</TableHead>
             <TableHead className="text-end">Cap an epoch</TableHead>
-            <TableHead>Asks you above</TableHead>
             <TableHead className="text-end">Expires</TableHead>
             <TableHead className="text-end"><span className="sr-only">Revoke</span></TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {(agents.data ?? []).length === 0 ? (
-            <TableRow><TableCell colSpan={6} className="type-body text-text-2">No agent keys yet. Give each agent its own, with a cap and an expiry.</TableCell></TableRow>
+            <TableRow><TableCell colSpan={5} className="type-body text-text-2">No agent keys yet. Give each agent its own, with a cap and an expiry.</TableCell></TableRow>
           ) : (
             (agents.data ?? []).map((a) => {
               const s = spend.data?.find((x) => x.index === a.index);
@@ -172,7 +171,6 @@ export function Wallet() {
                   </TableCell>
                   <TableCell className="text-end data">{s ? `${unb(s.spent)} UNB` : <span className="text-text-3">None</span>}</TableCell>
                   <TableCell className="text-end data">{unb(a.cap_unb, { decimals: 0 })} UNB</TableCell>
-                  <TableCell className="type-label text-text-2">{a.approval_usd > 0 ? `$${a.approval_usd} a payment` : "Every payment"}</TableCell>
                   <TableCell className="text-end data">{a.revoked ? <Badge status="warn">Revoked</Badge> : date(a.expires)}</TableCell>
                   <TableCell className="text-end">{!a.revoked && <Button size="xs" variant="ghost" onClick={() => setRevoking(a)}>Revoke</Button>}</TableCell>
                 </TableRow>
@@ -299,11 +297,10 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState("");
   const [cap, setCap] = useState("100");
   const [days, setDays] = useState("30");
-  const [ask, setAsk] = useState("25");
   const [setup, setSetup] = useState<string | null>(null);
   const act = useAction();
   async function create() {
-    const r = await act.run<{ agent: Agent; setup: string }>("create", "agent_create", { name, capUnb: Number(cap), days: Number(days), approvalUsd: Number(ask) });
+    const r = await act.run<{ agent: Agent; setup: string }>("create", "agent_create", { name, cap_unb: Number(cap), days: Number(days) });
     if (r) setSetup(r.setup);
   }
   if (setup) {
@@ -331,7 +328,6 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
       <Field label="Agent name" placeholder="Claude Code" value={name} onChange={(e) => setName(e.target.value)} />
       <Field label="Cap an epoch" suffix="UNB" inputMode="decimal" value={cap} onChange={(e) => setCap(e.target.value)} hint="Spending past it is refused before signing and again by the contract." />
       <Field label="Expires after" suffix="days" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
-      <Field label="Ask me for payments above" suffix="USD" inputMode="decimal" value={ask} onChange={(e) => setAsk(e.target.value)} hint="Bigger payments wait up to five minutes for you in this window; no answer declines them." />
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
     </Dialog>
   );
