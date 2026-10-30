@@ -1,0 +1,72 @@
+# Connect your agent
+
+Any agent that speaks MCP or HTTP can use the node. It needs a running node and an agent key: make one in the window
+(**Wallet**, **New agent key**) or with `unbrowse agent new <name>`, and keep the setup it prints
+([your-first-call.md](../start/your-first-call.md#1-make-an-agent-key)).
+
+| Endpoint | What it is |
+|---|---|
+| `POST http://127.0.0.1:7788/mcp` | MCP over Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call` |
+| `http://127.0.0.1:7788/v1/*` | the same primitives as HTTP |
+
+Each request carries `Authorization: Bearer <token>`. Both surfaces are made from one list, `PRIMITIVES` in
+`unbrowse-node/app/src/api.rs`, and written out as [`agent-api.json`](../../unbrowse-node/agent-api.json):
+
+| MCP tool | HTTP | What it does |
+|---|---|---|
+| `unbrowse_do` | `POST /v1/do` | Say what you want with the URL of a page that does it. The node calls the route that does it, tries other nodes' routes for the site, or learns one from the page and calls that |
+| `unbrowse_browse` | `POST /v1/browse` | Drive the node's browser when a page needs clicks or typing; the node learns a route from the steps. `ask_owner` hands the page to the owner |
+| `unbrowse_search` | `GET /v1/routes?q=` | The routes this node knows and those other nodes list, ranked together |
+| `unbrowse_call` | `POST /v1/routes/{id}/call` | Call a route by its id with new inputs |
+| `unbrowse_logins` | `GET /v1/logins` | The vault's logins and cards, by reference only |
+| `unbrowse_whoami` | `GET /v1/whoami` | Which agent key this is, and the node it's live on |
+| `unbrowse_report` | `POST /v1/report` | Report a problem with Unbrowse itself (wrong data, a block page answered as a success, a failed call). The node scrubs it and files it as a public GitHub issue |
+
+What each takes and returns: [CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tools).
+
+## Claude Code
+
+Run the `claude mcp add` line from the key's setup:
+
+```sh
+claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
+```
+
+Or let `unb` do it without the token passing through a terminal: `unbrowse connect [agent index]` derives that
+agent's token from the root key on this machine, checks the agent is live on the node, and runs
+`claude mcp add --scope user --transport http unbrowse <node>/mcp` with it (`app/src/bin/unb.rs` `connect`). The key
+must already exist.
+
+Then give Claude Code the skill: a global npm install puts it in `~/.claude/skills/unbrowse`; otherwise
+`unbrowse skill` ([the-skill.md](../reference/the-skill.md)).
+
+## Any other MCP client
+
+Point it at `http://127.0.0.1:7788/mcp` with the header `Authorization: Bearer <token>`. A framework that takes an MCP
+server as an object can have it from the SDK: `node.mcpServer()` in TypeScript, `node.mcp_server()` in Python, which
+read `UNBROWSE_NODE` and `UNBROWSE_AGENT_TOKEN` and carry the token (keep it out of logs). Where the agent takes
+skills, copy [`skills/unbrowse`](../../skills/unbrowse) into its skills folder.
+
+## A script, or a shell
+
+- **The SDK.** `Unbrowse` (also `UnbrowseNode`) in the `unbrowse` package, TypeScript and Python
+  ([your-first-call.md](../start/your-first-call.md#4-from-your-own-code)).
+- **`unb`.** `unbrowse do …`, `unbrowse browse …`, `unbrowse search …` and the rest, with the two `export` lines from
+  the setup ([CLI.md §4](../CLI.md#4-unb-the-agents-shell-client)).
+- **HTTP.** `curl` the `/v1` routes with the bearer header. Agent access in the window has example requests to copy.
+
+Before it sends the token, `unb` asks the node to prove it is the node the token is for (`GET /v1/node/proof`), so a
+process that took the port never sees it. Every request must also name the node's own host and port
+(`api.rs` `own_host_only`), so a web page in a browser can't reach it by another name.
+
+Not built: plugins that connect an agent for you (no `integrations/` directory in this repository).
+
+## Limits on an agent
+
+Each key has a spending cap per epoch in USDC and an expiry, set on the chain when it is authorised and enforced
+there too; the owner can revoke it (Wallet, Revoke: an on-chain write, from the next epoch on). The node pays another
+contributor's fee itself, never more for one fetch than `max_fetch_usdc` (0.05 USDC by default), with nothing for
+the owner to approve. A card checkout and a page only a person can pass are the two things that wait for the owner
+([the-app.md](../start/the-app.md#what-asks-you)). How the node keeps secrets from agents: [SECURITY.md](../../SECURITY.md#how-the-node-keeps-secrets).
+
+Related: [Unbrowse a site](unbrowse-a-site.md) · [The agent skill](../reference/the-skill.md).

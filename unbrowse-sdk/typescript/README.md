@@ -161,6 +161,10 @@ never comes back). The `Browser` also keeps `site`, `goal`, every route it has
 
 The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.
 
+Each client browses in its own session (`node.session`, drawn fresh unless you pass `{ session }`): its own tab in a
+site's browser on the node, so two agents on the same site at once each read and drive their own page. Tabs share the
+site's profile, so a login holds across them.
+
 ## Logins
 
 ```ts
@@ -223,6 +227,11 @@ at startup. A page in a browser can't read it: serve the page beside a proxy tha
 
 Records come back in the node's own snake case (`map_while_browsing`), so a record goes back as it came:
 `saveSettings({ ...await owner.settings(), paused: true })`. Method arguments are camel case.
+
+Every command the node answers has its method, generated from the node's `agent-api.json` (`OwnerCommands`, which
+`UnbrowseOwner` extends), with its arguments in order, required ones first; its records are typed as the node sends
+them (`wire.KeptRoute`, re-exported under the names below). `createAgent`, `vaultAdd`, `setPricing` and
+`passkeyEnrol` also take the object forms shown.
 
 Fees, deposits, caps and earnings are USDC; the bond is UNB. Two field names are older than that and say UNB for a USDC
 amount: an agent key's `cap_unb` and an activity line's `unb` (USDC on every line but a `bond` one, which is UNB).
@@ -292,7 +301,7 @@ bodies use the API's snake case; results come back camel-cased.
 | `search(query)` | `GET /v1/routes?q=` |
 | `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
-| `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
+| `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal, session }`) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcpServer()` | `POST /mcp` |
@@ -303,7 +312,11 @@ bodies use the API's snake case; results come back camel-cased.
 ```bash
 npm install
 npm test   # builds, then runs the tests against fake nodes that answer in the API's shapes
+npm run gen   # rewrites src/generated.ts from the node's agent-api.json (gen:check fails when it's stale)
 ```
+
+`src/generated.ts` is written from the node's `agent-api.json` by `../codegen/generate.py`: never edit it by hand. The
+node's records as they cross the wire are exported as `wire` (`import type { wire } from "unbrowse"`).
 
 ## Licence
 

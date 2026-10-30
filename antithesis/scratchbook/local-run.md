@@ -190,3 +190,15 @@ podman logs -f unbrowse-workload            # until "workload setup: setup compl
 podman exec unbrowse-workload python3 /opt/antithesis/test/v1/unbrowse/parallel_driver_call.py   # and so on
 podman compose -f antithesis/config/docker-compose.yaml down -v
 ```
+
+## After the fixes (branch `harness-defects`, 2026-10-30)
+
+Both findings are fixed in the node; see each property file's "fixed" section. In the harness:
+
+- `workload/entrypoint.py` no longer waits for every `peer-published.json` and then `REFUSAL_TTL` (630 s) before
+  listing: the routes are listed as soon as the nodes answer, and the callers finding the listing is the check.
+- `node/route-lookup.json` is again the duplicate body: the same `POST /api/cart` call as `route-cart`, listed as
+  "Look up items", so two entries share one content id. `site/site.py` is back to the shop without `/api/lookup`.
+  `parallel_driver_call.py` gains `call_lookup`, a paid call of that entry.
+
+Not re-run on the deck yet.

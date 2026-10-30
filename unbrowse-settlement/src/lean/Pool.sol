@@ -11,7 +11,7 @@ import {IUnbPool} from "./IUnbPool.sol";
 /// @title A stand-in UNB/USDC pool
 /// @notice A minimal constant-product market maker of UNB against USDC, with the launch fee of 4% a trade left in the
 ///         reserves for its liquidity providers (R9.28). It exists so a devnet and a testnet have a pool to swap
-///         through; the real pool replaces it by `LeanSettlement.setPool`, and nothing else names it.
+///         through. A Settlement's pool is fixed when it is deployed, so the real pool comes with a new deployment.
 /// @dev The reserves are counted here, never read from balances, so a token sent to the pool unasked changes no
 ///      price and is nobody's. Liquidity shares are this contract's own ERC-20; the first deposit locks
 ///      MINIMUM_LIQUIDITY of them at the burn address, as Uniswap v2 does, so the share price can't be inflated

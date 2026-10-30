@@ -7,10 +7,13 @@ import {UnbPool} from "../../src/lean/Pool.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
 import {Merkle} from "../utils/Merkle.sol";
+import {TestZone} from "./fixtures/TestZone.sol";
 
-/// Drives Settlement and its pool the ways the network does: payers deposit and withdraw, a sponsor grants the payer
-/// fee credit, agents' lines are claimed (drawing on the credit first, with withholding into bonds that start empty), wallets top up and unbond, earnings vest and are withdrawn, quiet
-/// epochs pass, and third parties trade and provide liquidity in the pool between all of it.
+/// Drives Settlement and its pool the ways the network does: payers deposit and withdraw, two sponsors grant trial
+/// credit to payers that hold the eligibility deposit, agents' lines are claimed (paid lines from the deposit, with
+/// withholding into bonds that start empty, and credit lines from the credit, paying nobody), wallets top up, unbond,
+/// leave and list again, earnings vest and are withdrawn, quiet epochs pass, and third parties trade and provide
+/// liquidity in the pool between all of it.
 contract SettlementHandler is Test {
     uint64 constant EPOCH = 1 days;
     uint256 constant AGENT_PK = 0xA11CE;
@@ -27,6 +30,11 @@ contract SettlementHandler is Test {
     address public trader = makeAddr("inv-trader");
     address public lp = makeAddr("inv-lp");
     address public sponsor = makeAddr("inv-sponsor");
+    address public sponsor2 = makeAddr("inv-sponsor2");
+    /// Payers new to the network, each with only the eligibility deposit and an agent key, there to be granted credit and
+    /// spend it. The first is the main payer, which has credit too.
+    address[3] public newcomers;
+    uint256[3] public newcomerPks = [uint256(0xC1), 0xC2, 0xC3];
     /// Every wallet that can hold a bond or earn: three contributors (two start empty), two holders, and a seeder that
     /// serves bodies but never holds a route on chain (R7.3).
     address[6] public wallets;
@@ -43,13 +51,22 @@ contract SettlementHandler is Test {
     /// The most gas a withdrawal of vested earnings took, and whether one ever took a claim still vesting.
     uint256 public maxWithdrawGas;
     bool public tookVesting;
-    /// The fee credit granted the payer in all, what claims drew from it, and how many claims drew on it. A claim that
-    /// drew credit other than first, or a withdrawal that moved any, is recorded as a breach.
+    /// The trial credit granted in all, what credit lines spent of it, and how many claims did. A paid line that drew on
+    /// credit, a credit line that paid anyone or drew on a deposit, or a withdrawal that moved credit, is a breach.
     uint256 public creditGranted;
     uint256 public creditSpent;
     uint256 public creditClaims;
     bool public creditMisspent;
+    bool public creditPaidSomeone;
     bool public withdrawalTookCredit;
+    /// Leavings, and the UNB each wallet that left is owed back: its filled bond and unbonding when it left, plus what it
+    /// asked to unbond since, due no earlier than `leftUntil`. An unbonding that paid other than that is a breach.
+    uint256 public leavings;
+    uint256 public rejoins;
+    mapping(address => uint256) public owedBack;
+    mapping(address => uint64) public leftUntil;
+    mapping(address => bool) public hasLeft;
+    bool public leftPaidWrong;
 
     constructor(LeanSettlement s_, UNB unb_, USDC usdc_, UnbPool pool_) {
         (s, unb, usdc, pool) = (s_, unb_, usdc_, pool_);
@@ -64,6 +81,11 @@ contract SettlementHandler is Test {
         _approveAll(trader);
         _approveAll(lp);
         _approveAll(sponsor);
+        _approveAll(sponsor2);
+        for (uint256 i; i < 3; ++i) {
+            newcomers[i] = i == 0 ? payer : makeAddr(string.concat("inv-newcomer", vm.toString(i)));
+            _approveAll(newcomers[i]);
+        }
     }
 
     function _approveAll(address a) private {
@@ -88,7 +110,7 @@ contract SettlementHandler is Test {
                 s.holdRoute(entries[i]);
             }
         }
-        (,, uint256 target,,,) = s.bondOf(wallets[0]);
+        (,, uint256 target,,,,) = s.bondOf(wallets[0]);
         unb.faucet(wallets[0], target);
         vm.prank(wallets[0]);
         s.postBond(target);
@@ -97,6 +119,13 @@ contract SettlementHandler is Test {
         s.deposit(10_000 * ONE);
         vm.prank(payer);
         s.authorizeAgent(agent, type(uint128).max, 0);
+        for (uint256 i = 1; i < 3; ++i) {
+            usdc.faucet(newcomers[i], 5 * ONE);
+            vm.startPrank(newcomers[i]);
+            s.deposit(5 * ONE);
+            s.authorizeAgent(vm.addr(newcomerPks[i]), type(uint128).max, 0);
+            vm.stopPrank();
+        }
     }
 
     // ─────────────────────────────────────────── actions
@@ -108,36 +137,114 @@ contract SettlementHandler is Test {
         s.deposit(amount);
     }
 
-    function requestWithdraw(uint256 amount) external {
-        uint256 room = s.spendable(payer);
+    function requestWithdraw(uint256 who, uint256 amount) external {
+        address p = newcomers[who % 3];
+        uint256 room = s.spendable(p);
         if (room == 0) return;
-        uint256 credit = s.creditOf(payer);
-        vm.prank(payer);
+        uint256 credit = s.creditOf(p);
+        vm.prank(p);
         s.requestWithdraw(bound(amount, 1, room));
-        if (s.creditOf(payer) != credit) withdrawalTookCredit = true;
+        if (s.creditOf(p) != credit) withdrawalTookCredit = true;
     }
 
-    function withdraw() external {
-        (, uint256 pending, uint64 at) = s.account(payer);
+    function withdraw(uint256 who) external {
+        address p = newcomers[who % 3];
+        (, uint256 pending, uint64 at) = s.account(p);
         if (pending == 0 || s.epoch() < at) return;
-        uint256 credit = s.creditOf(payer);
-        vm.prank(payer);
+        uint256 credit = s.creditOf(p);
+        vm.prank(p);
         s.withdraw();
-        if (s.creditOf(payer) != credit) withdrawalTookCredit = true;
+        if (s.creditOf(p) != credit) withdrawalTookCredit = true;
     }
 
-    /// The sponsor puts fee credit in for the payer, as the platform does for a new owner.
-    function grantCredit(uint256 amount) external {
-        amount = bound(amount, 1, 500 * ONE);
-        usdc.faucet(sponsor, amount);
-        vm.prank(sponsor);
-        s.grantCredit(payer, amount);
+    /// A sponsor grants a payer trial credit, as the platform does for a new owner: as much of the room the cap leaves
+    /// as the fuzzer asks, when the payer still holds its eligibility deposit.
+    function grantCredit(uint256 who, bool second, uint256 amount) external {
+        address p = newcomers[who % 3];
+        uint256 room = s.creditRoomOf(p);
+        if (room == 0) return;
+        uint256 least = s.creditCap() / 10;
+        amount = room <= least ? room : bound(amount, least, room);
+        address from = second ? sponsor2 : sponsor;
+        usdc.faucet(from, amount);
+        vm.prank(from);
+        s.grantCredit(p, amount);
         creditGranted += amount;
+    }
+
+    /// A newcomer's agent signs `n` credit lines on random entries, named as served by random servers, and they are
+    /// claimed: the credit pays them, nobody is paid, and the sponsors get their USDC back.
+    function creditClaim(uint256 who, uint256 seed, uint256 n) external {
+        uint256 i = who % 3;
+        address p = newcomers[i];
+        uint256 pk = i == 0 ? AGENT_PK : newcomerPks[i];
+        uint256 credit = s.creditOf(p);
+        if (credit == 0) return;
+        n = bound(n, 1, 4);
+        uint64 e = s.epoch();
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](n);
+        uint256 total;
+        for (uint256 j; j < n; ++j) {
+            uint256 r = uint256(keccak256(abi.encode(seed, j)));
+            uint256 amount = bound(r >> 128, 0, (credit - total) / (n - j));
+            address[] memory hs = new address[]((r >> 8) % 3);
+            for (uint256 h; h < hs.length; ++h) {
+                hs[h] = wallets[3 + (r >> (16 + 3 * h)) % 3];
+            }
+            ls[j] = LeanSettlement.Line(_nextIndex[e]++, entries[r % 3], amount, true, hs, true);
+            total += amount;
+        }
+        (uint256 balance,,) = s.account(p);
+        uint256 owed = _earnedAndEscrowed();
+        uint256 platformHad = usdc.balanceOf(s.platform());
+        uint256 poolHad = pool.reserveUsdc();
+        uint256 sponsorsHad = usdc.balanceOf(sponsor) + usdc.balanceOf(sponsor2);
+        _claimAs(p, pk, e, ls, total);
+        claims += 1;
+        creditClaims += 1;
+        creditSpent += total;
+        (uint256 after_,,) = s.account(p);
+        if (s.creditOf(p) != credit - total || after_ != balance) creditMisspent = true;
+        if (
+            _earnedAndEscrowed() != owed || usdc.balanceOf(s.platform()) != platformHad
+                || pool.reserveUsdc() != poolHad
+                || usdc.balanceOf(sponsor) + usdc.balanceOf(sponsor2) != sponsorsHad + total
+        ) creditPaidSomeone = true;
+    }
+
+    function _earnedAndEscrowed() private view returns (uint256 sum) {
+        for (uint256 i; i < 3; ++i) {
+            sum += s.escrow(keccak256(bytes(domains[i])));
+        }
+        for (uint256 i; i < 6; ++i) {
+            sum += s.vestingOf(wallets[i]) + s.vestedOf(wallets[i]);
+        }
+    }
+
+    /// Signs one running voucher over `ls` for payer `p`'s key `pk` and claims every line in one batch.
+    function _claimAs(address p, uint256 pk, uint64 e, LeanSettlement.Line[] memory ls, uint256 total) private {
+        uint256 k = ls.length;
+        bytes32[] memory leaves = new bytes32[](k);
+        for (uint256 i; i < k; ++i) {
+            leaves[i] = s.lineLeaf(ls[i]);
+        }
+        address a = vm.addr(pk);
+        LeanSettlement.Voucher memory v =
+            LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + total, Merkle.root(leaves));
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
+        bytes memory sig = abi.encodePacked(sr, ss, sv);
+        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](k);
+        bytes[] memory sigs = new bytes[](k);
+        bytes32[][] memory proofs = new bytes32[][](k);
+        for (uint256 i; i < k; ++i) {
+            (vs[i], sigs[i], proofs[i]) = (v, sig, Merkle.proof(leaves, i));
+        }
+        s.claimBatch(vs, sigs, ls, proofs);
     }
 
     /// Claims `n` lines in one batch under a fresh running voucher: each on a random entry, of a random amount, served
     /// by a random set of servers: the holders, the seeder that holds nothing, and the payer or its agent naming
-    /// themselves. Lines the deposit can't cover are left out.
+    /// themselves. Lines the deposit can't cover are left out. These are paid lines: the payer's credit is never touched.
     function claim(uint256 seed, uint256 n) external {
         n = bound(n, 1, 8);
         uint64 e = s.epoch();
@@ -149,7 +256,7 @@ contract SettlementHandler is Test {
         for (uint256 i; i < n; ++i) {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
             uint256 amount = bound(r >> 128, 1, 200 * ONE);
-            if (total + amount > balance + credit) break;
+            if (total + amount > balance) break;
             address[] memory hs = new address[]((r >> 8) % 3);
             for (uint256 h; h < hs.length; ++h) {
                 uint256 pick = (r >> (16 + 3 * h)) % 5;
@@ -157,42 +264,24 @@ contract SettlementHandler is Test {
                 if (pick >= 3) selfNamed += 1;
                 if (pick == 2) seeded += 1;
             }
-            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, entries[r % 3], amount, true, hs);
+            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, entries[r % 3], amount, true, hs, false);
             total += amount;
         }
         if (k == 0) return;
         assembly ("memory-safe") {
             mstore(ls, k)
         }
-        bytes32[] memory leaves = new bytes32[](k);
-        for (uint256 i; i < k; ++i) {
-            leaves[i] = s.lineLeaf(ls[i]);
-        }
-        LeanSettlement.Voucher memory v =
-            LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + total, Merkle.root(leaves));
-        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(AGENT_PK, s.voucherDigest(v));
-        bytes memory sig = abi.encodePacked(sr, ss, sv);
-        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](k);
-        bytes[] memory sigs = new bytes[](k);
-        bytes32[][] memory proofs = new bytes32[][](k);
-        for (uint256 i; i < k; ++i) {
-            (vs[i], sigs[i], proofs[i]) = (v, sig, Merkle.proof(leaves, i));
-        }
         uint256 before = _contributorsFilled();
-        s.claimBatch(vs, sigs, ls, proofs);
+        _claimAs(payer, AGENT_PK, e, ls, total);
         claims += 1;
-        // The credit pays first, the deposit the rest.
-        uint256 fromCredit = total < credit ? total : credit;
         (uint256 after_,,) = s.account(payer);
-        if (s.creditOf(payer) != credit - fromCredit || after_ != balance - (total - fromCredit)) creditMisspent = true;
-        creditSpent += fromCredit;
-        if (fromCredit != 0) creditClaims += 1;
+        if (s.creditOf(payer) != credit || after_ != balance - total) creditMisspent = true;
         if (_contributorsFilled() > before) withheldClaims += 1;
     }
 
     function _contributorsFilled() private view returns (uint256 sum) {
         for (uint256 i; i < 3; ++i) {
-            (uint256 f,,,,,) = s.bondOf(wallets[i]);
+            (uint256 f,,,,,,) = s.bondOf(wallets[i]);
             sum += f;
         }
     }
@@ -207,18 +296,56 @@ contract SettlementHandler is Test {
 
     function requestUnbond(uint256 who, uint256 amount) external {
         address w = wallets[who % 6];
-        (uint256 f,, uint256 t,,,) = s.bondOf(w);
+        (uint256 f,, uint256 t,,,,) = s.bondOf(w);
         if (f <= t) return;
+        amount = bound(amount, 1, f - t);
         vm.prank(w);
-        try s.requestUnbond(bound(amount, 1, f - t)) {} catch {} // the target may move up as the request folds it
+        try s.requestUnbond(amount) {
+            if (hasLeft[w]) {
+                owedBack[w] += amount;
+                leftUntil[w] = s.epoch() + s.unbondEpochs();
+            }
+        } catch {} // the target may move up as the request folds it
     }
 
     function unbond(uint256 who) external {
         address w = wallets[who % 6];
-        (,,,, uint256 unbonding, uint64 at) = s.bondOf(w);
+        (,,,, uint256 unbonding, uint64 at,) = s.bondOf(w);
         if (unbonding == 0 || s.epoch() < at) return;
+        uint256 held = unb.balanceOf(w);
         vm.prank(w);
         s.unbond();
+        if (hasLeft[w]) {
+            if (unb.balanceOf(w) - held != owedBack[w] || s.epoch() < leftUntil[w]) leftPaidWrong = true;
+            (hasLeft[w], owedBack[w]) = (false, 0);
+        }
+    }
+
+    /// A wallet leaves (R6.14): every entry it listed leaves the live set and its whole bond starts unbonding.
+    function leave(uint256 who) external {
+        address w = wallets[who % 6];
+        (uint256 f,,,, uint256 u,,) = s.bondOf(w);
+        vm.prank(w);
+        try s.leave() {
+            leavings += 1;
+            (uint256 f2,,,, uint256 u2, uint64 at,) = s.bondOf(w);
+            if (f2 != 0 || u2 != f + u || at != s.epoch() + s.unbondEpochs()) leftPaidWrong = true;
+            for (uint256 i; i < 3; ++i) {
+                (address c,,, bool live) = s.entry(entries[i]);
+                if (c == w && live) leftPaidWrong = true;
+            }
+            (hasLeft[w], owedBack[w], leftUntil[w]) = (true, u2, at);
+        } catch {}
+    }
+
+    /// A contributor lists its entry again, after leaving or delisting: a new join, at the price then.
+    function relist(uint256 who) external {
+        uint256 i = who % 3;
+        (,,, bool live) = s.entry(entries[i]);
+        if (live) return;
+        vm.prank(wallets[i]);
+        s.listEntry(entries[i], domains[i], "a route");
+        rejoins += 1;
     }
 
     function withdrawVested(uint256 who) external {
@@ -272,20 +399,27 @@ contract SettlementHandler is Test {
 
     function bonded() external view returns (uint256 sum) {
         for (uint256 i; i < 6; ++i) {
-            (uint256 f,,,, uint256 unbonding,) = s.bondOf(wallets[i]);
+            (uint256 f,,,, uint256 unbonding,,) = s.bondOf(wallets[i]);
             sum += f + unbonding;
         }
     }
 
     function owedUsdc() external view returns (uint256 sum) {
-        (sum,,) = s.account(payer);
-        sum += s.creditOf(payer);
         for (uint256 i; i < 3; ++i) {
-            sum += s.escrow(keccak256(bytes(domains[i])));
+            (uint256 balance,,) = s.account(newcomers[i]);
+            sum += balance + s.creditOf(newcomers[i]);
         }
-        for (uint256 i; i < 6; ++i) {
-            sum += s.vestingOf(wallets[i]) + s.vestedOf(wallets[i]);
+        sum += _earnedAndEscrowed();
+    }
+
+    function creditLeft() external view returns (uint256 sum) {
+        for (uint256 i; i < 3; ++i) {
+            sum += s.creditOf(newcomers[i]);
         }
+    }
+
+    function creditReturned() external view returns (uint256) {
+        return usdc.balanceOf(sponsor) + usdc.balanceOf(sponsor2);
     }
 
     /// What the payer and its agent key were credited: nothing, however often a line named them as its server.
@@ -318,13 +452,13 @@ contract SettlementInvariants is Test {
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(5_000 * one, 5_000 ether, 0, address(this));
-        s = new LeanSettlement(usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("inv-platform"), pool);
+        s = new LeanSettlement(usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("inv-platform"), pool, TestZone.anchors(), 14);
         h = new SettlementHandler(s, unb, usdc, pool);
         unb.transferOwnership(address(h));
         usdc.transferOwnership(address(h));
         h.open();
         targetContract(address(h));
-        bytes4[] memory acts = new bytes4[](14);
+        bytes4[] memory acts = new bytes4[](18);
         acts[0] = h.deposit.selector;
         acts[1] = h.requestWithdraw.selector;
         acts[2] = h.withdraw.selector;
@@ -339,6 +473,10 @@ contract SettlementInvariants is Test {
         acts[11] = h.addLiquidity.selector;
         acts[12] = h.removeLiquidity.selector;
         acts[13] = h.grantCredit.selector;
+        acts[14] = h.creditClaim.selector;
+        acts[15] = h.leave.selector;
+        acts[16] = h.relist.selector;
+        acts[17] = h.creditClaim.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
@@ -347,19 +485,28 @@ contract SettlementInvariants is Test {
         assertGe(unb.balanceOf(address(s)), h.bonded());
     }
 
-    /// settlement-usdc-equals-its-liabilities: the contract's USDC is exactly its deposits, fee credit, escrow and vesting. A
+    /// settlement-usdc-equals-its-liabilities: the contract's USDC is exactly its deposits, trial credit, escrow and vesting. A
     /// withheld share leaves for the pool as it buys the bond, and the burn share leaves as it buys UNB to burn, so
     /// nothing is left over. (Only a transfer nobody asked for, which no call makes, could leave it above.)
     function invariant_settlementUsdcEqualsItsLiabilities() public view {
         assertEq(usdc.balanceOf(address(s)), h.owedUsdc());
     }
 
-    /// credit-leaves-only-as-fees: every unit of fee credit granted is still the payer's credit or was spent on a fee,
-    /// first, before the deposit; no withdrawal ever moved any.
-    function invariant_creditLeavesOnlyAsFees() public view {
-        assertEq(h.creditGranted(), s.creditOf(h.payer()) + h.creditSpent());
+    /// credit-pays-nobody (R3.35, R9.22): every unit of trial credit granted is still a payer's credit or was spent on a
+    /// credit line, and every unit spent went back to the sponsor that granted it; a credit line paid no contributor,
+    /// site, server, platform or burn, and touched no deposit; a paid line touched no credit; no withdrawal moved any.
+    function invariant_creditPaysNobodyAndGoesBackToItsGranter() public view {
+        assertEq(h.creditGranted(), h.creditLeft() + h.creditSpent());
+        assertEq(h.creditReturned(), h.creditSpent());
         assertFalse(h.creditMisspent());
+        assertFalse(h.creditPaidSomeone());
         assertFalse(h.withdrawalTookCredit());
+    }
+
+    /// R6.14: a wallet that leaves gets back exactly the bond it had filled plus what it had unbonding (and what it asked
+    /// to unbond since), `unbondEpochs` after, and never more; its entries are out of the live set when it leaves.
+    function invariant_aWalletThatLeavesGetsBackExactlyWhatItHeld() public view {
+        assertFalse(h.leftPaidWrong());
     }
 
     /// The pool's reserves are its balances: nothing Settlement does leaves it owed or owing.
@@ -394,8 +541,9 @@ contract SettlementInvariants is Test {
         // And lines named the seeder that holds nothing, and the payer or its agent naming themselves.
         assertGt(h.seeded(), 0);
         assertGt(h.selfNamed(), 0);
-        // And claims drew on the fee credit.
+        // And credit lines were claimed, and wallets left.
         assertGt(h.creditClaims(), 0);
+        assertGt(h.leavings(), 0);
     }
 }
 

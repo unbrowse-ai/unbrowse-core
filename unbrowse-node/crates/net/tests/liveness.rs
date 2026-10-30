@@ -253,3 +253,55 @@ async fn listings_answer_fits_its_bound() {
     // The ones kept are the provider's first, in its order.
     assert_eq!(found.listings[0].entry_id, format!("0x{:064x}", 0));
 }
+
+/// Two nodes form a network; a third meets them before it has said where it is, as a node's network starts before it
+/// publishes, so each reads no node of its identity and turns it away. It then publishes and lists a site at once.
+/// Both find the site within a bound: a peer the registry doesn't list yet is not one the registry refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_site_listed_by_nodes_booting_together_is_found() {
+    let reg = Arc::new(Reg::default());
+    reg.seeds_on.store(true, Ordering::SeqCst);
+    let (b, _) = node(&reg, "0xb", true, vec![]).await;
+    let (c, _) = node(&reg, "0xc", true, vec![]).await;
+    for n in [&b, &c] {
+        until(|| async { (!n.table().await.is_empty()).then_some(()) }).await;
+    }
+    let (a, a_addrs) = node(&reg, "0xa", false, vec![listing(ENTRY_A, "0xa")]).await;
+    until(|| async { (b.admit(a.peer_id()).await == Standing::Refused && c.admit(a.peer_id()).await == Standing::Refused).then_some(()) }).await;
+    register_node(&reg, "0xa", &a, &a_addrs);
+    a.provide(SITE).await.unwrap();
+    let t = Instant::now();
+    for n in [&b, &c] {
+        until(|| async { Some(n.find(SITE).await.ok()?).filter(|f| f.sources == ["0xa"]) }).await;
+    }
+    assert!(t.elapsed() < Duration::from_secs(40), "found long before a refusal would lapse: {:?}", t.elapsed());
+}
+
+/// A node announces a site while the others still turn it away as unlisted, then publishes and announces nothing
+/// more. Nothing new connects (no peer is asked to dial back), so only the turned-away peer being asked again, while
+/// it is still connected, lets the others find the site; a refusal that only lapses is never acted on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_node_announced_before_it_was_listed_is_found_once_it_is() {
+    let reg = Arc::new(Reg::default());
+    reg.seeds_on.store(true, Ordering::SeqCst);
+    let short = |id: &str| {
+        let mut cfg = config(id, "1.0.0");
+        cfg.refusal_ttl = Duration::from_secs(5);
+        cfg.probe = Duration::from_secs(3600);
+        cfg
+    };
+    let (b, _) = node_with(&reg, "0xb", true, vec![], short("0xb")).await;
+    let (c, _) = node_with(&reg, "0xc", true, vec![], short("0xc")).await;
+    for n in [&b, &c] {
+        until(|| async { (!n.table().await.is_empty()).then_some(()) }).await;
+    }
+    let (a, a_addrs) = node_with(&reg, "0xa", false, vec![listing(ENTRY_A, "0xa")], short("0xa")).await;
+    until(|| async { (b.admit(a.peer_id()).await == Standing::Refused && c.admit(a.peer_id()).await == Standing::Refused).then_some(()) }).await;
+    a.provide(SITE).await.unwrap();
+    register_node(&reg, "0xa", &a, &a_addrs);
+    let t = Instant::now();
+    for n in [&b, &c] {
+        until(|| async { Some(n.find(SITE).await.ok()?).filter(|f| f.sources == ["0xa"]) }).await;
+    }
+    assert!(t.elapsed() < Duration::from_secs(40), "{:?}", t.elapsed());
+}

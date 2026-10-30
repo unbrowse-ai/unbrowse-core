@@ -608,7 +608,6 @@ mod tests {
             (settlement, S::delistEntryCall::SELECTOR, "delistEntry"),
             (settlement, S::postRootCall::SELECTOR, "postRoot"),
             (settlement, S::setFeeCall::SELECTOR, "setFee"),
-            (settlement, S::claimCall::SELECTOR, "claim"),
             (settlement, S::claimBatchCall::SELECTOR, "claimBatch"),
             (settlement, S::holdRouteCall::SELECTOR, "holdRoute"),
             (settlement, S::releaseHoldCall::SELECTOR, "releaseHold"),
@@ -636,9 +635,10 @@ mod tests {
 
     /// A new owner starts with no gas and no USDC: on a live network (Arc testnet's ID, on a local Anvil with the real
     /// contracts and a stand-in registry that mints as Arc's does), the node's sign-in signs the owner up with the
-    /// sponsor, which grants a fee credit; the node has its key delegated, and with no gas of its own registers its
-    /// ERC-8004 identity, lists a route and authorises an agent key, each write paid by the sponsor. The credit pays
-    /// the agent's fetch: the claim draws on it, never on a deposit. A write the sponsor doesn't pay for is refused
+    /// sponsor, which grants no trial credit, since the node holds no eligibility deposit (R9.21, R9.23); the node has
+    /// its key delegated, and with no gas of its own registers its ERC-8004 identity, lists a route and authorises an
+    /// agent key, each write paid by the sponsor. With nothing to pay with, a paid fetch is refused before it runs.
+    /// A write the sponsor doesn't pay for is refused
     /// without asking it, and one past the budget is refused with the sponsor's numbers. The node never holds USDC.
     /// `cargo test -p unbrowse-node-app sponsor -- --ignored --nocapture` (needs Anvil).
     #[tokio::test]
@@ -708,9 +708,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(execute_digest(net.chain_id, me, &calls, U256::from(7), U256::from(99)), theirs);
-        assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.5, "the sign-up's fee credit");
-        assert_eq!(chain::spendable_usdc(&node.chain, me).await.unwrap(), 0.5, "agents can spend the credit");
-        assert_eq!(crate::top_up(&node).await, false, "the credit covers the deposit floor, and there's no USDC to move");
+        assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.0, "no trial credit without the eligibility deposit");
+        assert_eq!(chain::spendable_usdc(&node.chain, me).await.unwrap(), 0.0);
+        assert_eq!(crate::top_up(&node).await, false, "there's no USDC to move");
 
         // With no gas of its own, the node registers its identity and lists a route, paid by the sponsor.
         let r = crate::erc8004::ensure(&node.chain, keys, "sponsored node").await.expect("the identity, sponsored");
@@ -738,17 +738,11 @@ mod tests {
         assert!(e.contains("for gas"), "{e}");
         assert_eq!(sponsor.state.lock().unwrap().asked, asked, "the sponsor wasn't asked");
 
-        // The credit pays a fetch: the agent's paid use of another contributor's entry, claimed from the credit.
-        chain::set_fee(&op.chain, op.keys.as_ref(), 0.01, None).await.unwrap();
-        chain::list_entry(&op.chain, op.keys.as_ref(), "route-other", "shop.example", "a route").await.unwrap();
+        // With no deposit, a paid fetch has nothing to be drawn on, so it is refused before it runs.
         let epoch = chain::current_epoch(&node.chain).await.unwrap();
-        let (spent, cap) = chain::agent_spend(&node.chain, keys, 0, epoch).await.unwrap();
+        let (spent, _) = chain::agent_spend(&node.chain, keys, 0, epoch).await.unwrap();
         let can = chain::spendable_usdc(&node.chain, me).await.unwrap();
-        assert!(chain::reserve(0, epoch, 0.6, spent, 10.0, can).is_err(), "nothing past the credit");
-        chain::add_network_receipt(0, epoch, chain::entry_id("route-other"), None, 0.01, true, spent, cap, can).expect("the line, within the credit");
-        let tx = chain::claim(&node.chain, keys, 0, epoch, chain::ClaimWhen::Now).await.expect("the claim, sponsored");
-        assert!(tx.is_some());
-        assert_eq!(chain::credit_of(&node.chain, me).await.unwrap(), 0.49, "the fee came out of the credit");
+        assert!(chain::reserve(0, epoch, 0.01, spent, 10.0, can).is_err(), "nothing to pay with");
         let s = S::new(settlement, &read);
         assert_eq!(s.account(me).call().await.unwrap().balance, U256::ZERO, "no deposit was ever made or drawn");
         assert_eq!(read.get_balance(me).await.unwrap(), U256::ZERO, "the node paid no gas");

@@ -1,0 +1,242 @@
+"""A fake node's owner door, answering as app/src/commands.rs does: POST /owner/{cmd}, GET /owner/events, GET
+/owner/frame. The answers are in the shapes agent-api.json gives each command."""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from unbrowse import NotFoundError, OwnerCommands, UnbrowseError, UnbrowseOwner  # noqa: E402
+from unbrowse.local import node_address, node_port, owner_token  # noqa: E402
+
+TOKEN = "owner-token"
+SEEN = []
+MANIFEST = Path(__file__).resolve().parents[3] / "unbrowse-node" / "agent-api.json"
+
+SETTINGS = {"map_while_browsing": True, "hold_routes": False, "signed_in_calls": True, "paused": False, "api_port": 7788, "storage_gb": 4, "excluded": [], "share_routes": "used"}
+
+COMMANDS = {
+    "node_info": lambda a: {"name": "lewis-mac", "version": "0.1.0", "api_port": 7788, "dev": True},
+    "identity": lambda a: {"address": "0x1234567890AbcdEF1234567890aBcdef12345678", "created": False},
+    "settings": lambda a: SETTINGS,
+    "save_settings": lambda a: a["settings"],
+    "activity": lambda a: [{"at": 1, "who": "claude", "site": "hn.algolia.com", "what": f"limit {a.get('limit', 'none')}", "kind": "call", "result": "passed", "ms": 212, "unb": None, "tx": None, "note": None}],
+    "agent_create": lambda a: {"agent": {"index": 3, "name": a["name"], "address": "0xabc", "cap_unb": a["cap_unb"], "expires": 9, "created": 1, "revoked": False, "tx": None}, "setup": "UNBROWSE_AGENT_TOKEN=…"},
+    "vault_add": lambda a: {"site": a["site"], "account": a["account"], "kind": a["kind"], "counter": 0, "created": 1, "code": False},
+    "vault_reveal": lambda a: "hunter2",
+    "delete_route": lambda a: None,
+    "claim_now": lambda a: 2,
+    "hands_input": lambda a: {"site": a["site"], "url": "https://www.linkedin.com/login", "walk": f"hands:{a['site']}", "width": 1280, "height": 720, "held": True},
+    "hands_give_back": lambda a: {"site": a["site"], "answered": 1},
+    "passkey_never": lambda a: a["site"],
+    "set_pricing": lambda a: {"auto": a["auto"], "floor": a["floor"], "ceiling": a["ceiling"], "epoch": 3, "block": 120, "lines": 0},
+    "wallet": lambda a: (_ for _ in ()).throw(Refused(400, "the chain isn't up")),
+}
+
+
+class Refused(Exception):
+    def __init__(self, status, error):
+        super().__init__(error)
+        self.status = status
+        self.error = error
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _handle(self):
+        u = urlparse(self.path)
+        n = int(self.headers.get("content-length") or 0)
+        body = json.loads(self.rfile.read(n)) if n else None
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        SEEN.append({"method": self.command, "url": self.path, "headers": headers, "body": body})
+        auth = headers.get("authorization")
+        # A request without a token stands for one a proxy in front of the node would have signed.
+        if auth is not None and auth != f"Bearer {TOKEN}":
+            return self._reply(401, {"error": "the owner's token only"})
+        if self.command == "GET" and u.path == "/owner/events":
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b": keep-alive\n\nevent: activity\ndata: null\n\n")
+            self.wfile.write(b'event: call\ndata: {"phase":"start",\ndata: "route":"hn-search"}\n\n')
+            self.wfile.write(b"event: eye\r\ndata: not json\r\n\r\n")
+            return
+        if self.command == "GET" and u.path == "/owner/frame":
+            if parse_qs(u.query).get("walk") == ["none"]:
+                return self._reply(404, {"error": "no picture of that walk"})
+            self.send_response(200)
+            self.send_header("content-type", "image/jpeg")
+            self.send_header("content-length", "4")
+            self.end_headers()
+            self.wfile.write(bytes([0xFF, 0xD8, 0xFF, 0xD9]))
+            return
+        run = COMMANDS.get(u.path[len("/owner/"):])
+        if run is None:
+            return self._reply(404, {"error": f"no command {u.path[len('/owner/'):]}"})
+        try:
+            self._reply(200, run(body or {}))
+        except Refused as e:
+            self._reply(e.status, {"error": e.error})
+
+    def _reply(self, status, out):
+        data = json.dumps(out).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = _handle
+
+    def log_message(self, *args):
+        pass
+
+
+def last():
+    return SEEN[-1]
+
+
+class OwnerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server.daemon_threads = True
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def owner(self, token=TOKEN):
+        return UnbrowseOwner(token=token, base_url=self.base + "/")
+
+    def test_a_command_posts_its_arguments_to_owner_cmd_with_the_owners_token(self):
+        info = self.owner().node_info()
+        self.assertEqual(info["name"], "lewis-mac")
+        self.assertEqual((last()["method"], last()["url"]), ("POST", "/owner/node_info"))
+        self.assertEqual(last()["headers"]["authorization"], f"Bearer {TOKEN}")
+        self.assertEqual(last()["body"], {})
+        self.assertEqual(self.owner().command("claim_now"), 2)
+
+    def test_reads_the_token_and_address_from_the_environment(self):
+        env = {"UNBROWSE_NODE": self.base, "UNBROWSE_OWNER_TOKEN": TOKEN}
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            o = UnbrowseOwner()
+            self.assertEqual(o.base_url, self.base)
+            o.node_info()
+            self.assertEqual(last()["headers"]["authorization"], f"Bearer {TOKEN}")
+            self.assertNotIn(TOKEN, repr(o))
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_without_a_token_nothing_is_signed_for_a_proxy_that_signs_it(self):
+        old = os.environ.pop("UNBROWSE_OWNER_TOKEN", None)
+        try:
+            UnbrowseOwner(base_url=self.base).node_info()
+            self.assertNotIn("authorization", last()["headers"])
+        finally:
+            if old is not None:
+                os.environ["UNBROWSE_OWNER_TOKEN"] = old
+
+    def test_named_methods_send_the_nodes_own_argument_names(self):
+        o = self.owner()
+        o.agent_create("claude", 5, 30)
+        self.assertEqual(last()["body"], {"name": "claude", "cap_unb": 5, "days": 30})
+        o.vault_add("example.com", "me", "derived")
+        self.assertEqual(last()["body"], {"site": "example.com", "account": "me", "kind": "derived"}, "an argument left as None isn't sent")
+        o.vault_add(site="example.com", account="me", kind="stored", password="pw")
+        self.assertEqual(last()["body"], {"site": "example.com", "account": "me", "kind": "stored", "password": "pw"})
+        self.assertEqual(o.vault_reveal("example.com", "me"), "hunter2")
+        self.assertEqual(o.activity()[0]["what"], "limit none")
+        o.activity(50)
+        self.assertEqual(last()["body"], {"limit": 50})
+        self.assertIsNone(o.delete_route("hn-search"))
+        self.assertEqual(o.set_pricing(0.02, True, 0.001, 0.5)["auto"], True)
+        self.assertEqual(last()["body"], {"fee": 0.02, "auto": True, "floor": 0.001, "ceiling": 0.5})
+        self.assertEqual(o.passkey_never("github.com"), "github.com")
+        self.assertEqual(last()["body"], {"site": "github.com"}, "the node reads a missing never as true")
+
+    def test_the_owner_drives_a_sites_page_and_gives_it_back(self):
+        o = self.owner()
+        page = o.hands_input("linkedin.com", {"kind": "click", "x": 0.5, "y": 0.4})
+        self.assertEqual(last()["body"], {"site": "linkedin.com", "kind": "click", "x": 0.5, "y": 0.4})
+        self.assertTrue(page["held"])
+        self.assertEqual(o.hands_give_back("linkedin.com", done=False), {"site": "linkedin.com", "answered": 1})
+        self.assertEqual(last()["body"], {"site": "linkedin.com", "done": False})
+
+    def test_settings_go_back_as_they_came_and_carry_the_per_fetch_maximum(self):
+        o = self.owner()
+        s = o.settings()
+        self.assertEqual(o.save_settings(dict(s, paused=True))["paused"], True)
+        self.assertEqual(last()["body"], {"settings": dict(s, paused=True)})
+        self.assertEqual(o.set_max_fetch(0.2)["max_fetch_usdc"], 0.2)
+        self.assertEqual(last()["body"], {"settings": dict(s, max_fetch_usdc=0.2)})
+
+    def test_the_nodes_address_reads_from_its_identity(self):
+        self.assertEqual(self.owner().address(), "0x1234567890AbcdEF1234567890aBcdef12345678")
+        self.assertEqual(last()["url"], "/owner/identity")
+
+    def test_refusals_raise_with_the_nodes_reason(self):
+        with self.assertRaises(UnbrowseError) as e:
+            self.owner().wallet()
+        self.assertEqual((e.exception.code, e.exception.message), ("bad_request", "the chain isn't up"))
+        with self.assertRaises(NotFoundError):
+            self.owner().command("nope")
+        with self.assertRaises(UnbrowseError) as e:
+            self.owner("wrong").node_info()
+        self.assertEqual(e.exception.code, "unauthorized")
+
+    def test_a_walks_picture_comes_back_as_a_jpeg(self):
+        self.assertEqual(self.owner().frame("learn-1"), bytes([0xFF, 0xD8, 0xFF, 0xD9]))
+        self.assertEqual(last()["url"], "/owner/frame?walk=learn-1")
+        with self.assertRaises(NotFoundError):
+            self.owner().frame("none")
+
+    def test_events_arrive_by_name_whole(self):
+        got = list(self.owner().events())
+        self.assertEqual(SEEN[-1]["url"], "/owner/events")
+        self.assertEqual(got, [("open", None), ("activity", None), ("call", {"phase": "start", "route": "hn-search"}), ("eye", "not json")])
+
+    def test_every_command_the_node_answers_has_its_method(self):
+        """The node writes agent-api.json from its one list of owner commands, and the client's methods are generated
+        from it: each command's ``sdk.py`` is a method here, and one that takes no arguments goes out by its own name."""
+        manifest = json.loads(MANIFEST.read_text())
+        o = self.owner()
+        self.assertIsInstance(o, OwnerCommands)
+        for c in manifest["owner"]:
+            self.assertTrue(callable(getattr(o, c["sdk"]["py"], None)), f"UnbrowseOwner has no {c['sdk']['py']}() for {c['command']}")
+            if c["input"].get("required") or "allOf" in c["input"]:
+                continue
+            try:
+                getattr(o, c["sdk"]["py"])()
+            except UnbrowseError:
+                pass
+            self.assertEqual(urlparse(last()["url"]).path, f"/owner/{c['command']}")
+
+    def test_local_reads_the_token_and_port_where_the_node_keeps_them(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.assertIsNone(owner_token(home), "a node that never ran here has no token")
+            self.assertEqual(node_port(home), 7788)
+            Path(home, "owner.token").write_text("abc123\n")
+            Path(home, "settings.json").write_text(json.dumps({"api_port": 7790}))
+            self.assertEqual(owner_token(home), "abc123")
+            self.assertEqual(node_port(home), 7790)
+            self.assertEqual(node_address(home), os.environ.get("UNBROWSE_NODE") or "http://127.0.0.1:7790")
+
+
+if __name__ == "__main__":
+    unittest.main()
