@@ -1,5 +1,2633 @@
 {
-  "about": "The node's agent API, written from PRIMITIVES in app/src/api.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
+  "about": "The node's API, written from PRIMITIVES in app/src/api.rs (the agent API), OWNER_COMMANDS in app/src/commands.rs (the owner's) and the types in app/src/apischema.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
+  "version": 2,
+  "types": {
+    "Activity": {
+      "title": "Activity",
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "integer"
+        },
+        "who": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "what": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "result": {
+          "type": "string"
+        },
+        "ms": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "unb": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tx": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "at",
+        "who",
+        "site",
+        "what",
+        "kind",
+        "result",
+        "ms",
+        "unb",
+        "tx",
+        "note"
+      ],
+      "additionalProperties": false
+    },
+    "Agent": {
+      "title": "Agent",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string"
+        },
+        "cap_unb": {
+          "type": "number"
+        },
+        "expires": {
+          "type": "integer"
+        },
+        "created": {
+          "type": "integer"
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "tx": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "salt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "name",
+        "address",
+        "cap_unb",
+        "expires",
+        "created",
+        "revoked",
+        "tx"
+      ],
+      "additionalProperties": false
+    },
+    "AgentSpend": {
+      "title": "AgentSpend",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer"
+        },
+        "spent": {
+          "type": "number"
+        },
+        "cap": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "index",
+        "spent",
+        "cap"
+      ],
+      "additionalProperties": false
+    },
+    "BoardRow": {
+      "title": "BoardRow",
+      "type": "object",
+      "properties": {
+        "contributor": {
+          "type": "string"
+        },
+        "entries": {
+          "type": "integer"
+        },
+        "lines": {
+          "type": "integer"
+        },
+        "earned": {
+          "type": "number"
+        },
+        "sites": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "contributor",
+        "entries",
+        "lines",
+        "earned",
+        "sites"
+      ],
+      "additionalProperties": false
+    },
+    "BrowseReply": {
+      "title": "BrowseReply",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string"
+        },
+        "output": {
+          "type": "string"
+        },
+        "learned": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/LearnedRoute"
+          }
+        },
+        "route_for_goal": {
+          "$ref": "#/types/LearnedRoute"
+        },
+        "note": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string",
+          "enum": [
+            "done",
+            "declined",
+            "no_answer"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "waited_s": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "site",
+        "output"
+      ],
+      "additionalProperties": false
+    },
+    "BrowserFound": {
+      "title": "BrowserFound",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "downloaded": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "downloaded"
+      ],
+      "additionalProperties": false
+    },
+    "Browsers": {
+      "title": "Browsers",
+      "type": "object",
+      "properties": {
+        "using": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chosen": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "found": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/BrowserFound"
+          }
+        },
+        "downloading": {
+          "type": "boolean"
+        },
+        "download_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "using",
+        "chosen",
+        "found",
+        "downloading",
+        "download_error"
+      ],
+      "additionalProperties": false
+    },
+    "CallResult": {
+      "title": "CallResult",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "ms": {
+          "type": "integer"
+        },
+        "data": {},
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paid_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "paid_unb": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "possible_commit": {
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/types/Retry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "network": {
+          "type": "object",
+          "properties": {
+            "entry_id": {
+              "type": "string"
+            },
+            "content_id": {
+              "type": "string"
+            },
+            "contributor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "served_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cached": {
+              "type": "boolean"
+            },
+            "listed_as": {
+              "type": "string"
+            },
+            "ran_on": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "entry_id",
+            "content_id",
+            "contributor",
+            "served_by",
+            "cached",
+            "listed_as",
+            "ran_on"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "ok",
+        "ms",
+        "data",
+        "error",
+        "paid_usdc",
+        "paid_unb",
+        "possible_commit",
+        "retry"
+      ],
+      "additionalProperties": false
+    },
+    "Card": {
+      "title": "Card",
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "last4": {
+          "type": "string"
+        },
+        "number": {
+          "type": "string"
+        },
+        "expiry": {
+          "type": "string"
+        },
+        "month": {
+          "type": "string"
+        },
+        "year": {
+          "type": "string"
+        },
+        "yy": {
+          "type": "string"
+        },
+        "cvv": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "last4",
+        "number",
+        "expiry",
+        "month",
+        "year",
+        "yy",
+        "cvv",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "ChainStatus": {
+      "title": "ChainStatus",
+      "type": "object",
+      "properties": {
+        "up": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rpc": {
+          "type": "string"
+        },
+        "network": {
+          "type": "string"
+        },
+        "deployment": {
+          "anyOf": [
+            {
+              "$ref": "#/types/Deployment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "up",
+        "error",
+        "rpc",
+        "network",
+        "deployment"
+      ],
+      "additionalProperties": false
+    },
+    "Deployment": {
+      "title": "Deployment",
+      "type": "object",
+      "properties": {
+        "usdc": {
+          "type": "string"
+        },
+        "usdc_decimals": {
+          "type": "integer"
+        },
+        "unb": {
+          "type": "string"
+        },
+        "pool": {
+          "type": "string"
+        },
+        "settlement": {
+          "type": "string"
+        },
+        "delegate": {
+          "type": "string"
+        },
+        "chain_id": {
+          "type": "integer"
+        },
+        "block": {
+          "type": "integer"
+        },
+        "code": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "usdc",
+        "usdc_decimals",
+        "unb",
+        "pool",
+        "settlement",
+        "delegate",
+        "chain_id",
+        "block",
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "DoResult": {
+      "title": "DoResult",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "how": {
+              "type": "string",
+              "enum": [
+                "called",
+                "learned"
+              ]
+            },
+            "route": {
+              "$ref": "#/types/Route"
+            },
+            "result": {
+              "$ref": "#/types/CallResult"
+            },
+            "picked_by": {
+              "type": "string"
+            },
+            "route_failed": {
+              "$ref": "#/types/RouteFailure"
+            },
+            "network_skipped": {
+              "$ref": "#/types/NetworkSkipped"
+            }
+          },
+          "required": [
+            "how",
+            "route",
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "how": {
+              "type": "string",
+              "enum": [
+                "network"
+              ]
+            },
+            "entry": {
+              "$ref": "#/types/NetworkEntry"
+            },
+            "result": {
+              "$ref": "#/types/CallResult"
+            },
+            "route_failed": {
+              "$ref": "#/types/RouteFailure"
+            }
+          },
+          "required": [
+            "how",
+            "entry",
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "how": {
+              "type": "string",
+              "enum": [
+                "browse"
+              ]
+            },
+            "site": {
+              "type": "string"
+            },
+            "page": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            },
+            "next": {
+              "type": "string"
+            },
+            "route_failed": {
+              "$ref": "#/types/RouteFailure"
+            },
+            "network_skipped": {
+              "$ref": "#/types/NetworkSkipped"
+            }
+          },
+          "required": [
+            "how",
+            "site",
+            "page",
+            "why",
+            "next"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "FetchedFrom": {
+      "title": "FetchedFrom",
+      "type": "object",
+      "properties": {
+        "entry_id": {
+          "type": "string"
+        },
+        "route_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "content_id": {
+          "type": "string"
+        },
+        "listed_as": {
+          "type": "string"
+        },
+        "fetched_at": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entry_id",
+        "route_id",
+        "agent_id",
+        "content_id",
+        "listed_as",
+        "fetched_at"
+      ],
+      "additionalProperties": false
+    },
+    "Funding": {
+      "title": "Funding",
+      "type": "object",
+      "properties": {
+        "live": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "short": {
+          "anyOf": [
+            {
+              "$ref": "#/types/GasShort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "funds": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "waiting",
+            "arrived",
+            "timed_out",
+            null
+          ]
+        },
+        "site": {
+          "type": "string"
+        },
+        "sponsor": {
+          "anyOf": [
+            {
+              "$ref": "#/types/SponsorStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "live",
+        "short",
+        "funds",
+        "site",
+        "sponsor"
+      ],
+      "additionalProperties": false
+    },
+    "GasShort": {
+      "title": "GasShort",
+      "type": "object",
+      "properties": {
+        "have": {
+          "type": "number"
+        },
+        "need": {
+          "type": "number"
+        },
+        "why": {
+          "type": "string"
+        },
+        "chain_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "have",
+        "need",
+        "why",
+        "chain_id"
+      ],
+      "additionalProperties": false
+    },
+    "Hands": {
+      "title": "Hands",
+      "type": "object",
+      "properties": {
+        "browsers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/HandsBrowser"
+          }
+        },
+        "asks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/HandsAsk"
+          }
+        },
+        "watching": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "browsers",
+        "asks",
+        "watching"
+      ],
+      "additionalProperties": false
+    },
+    "HandsAsk": {
+      "title": "HandsAsk",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "asked_at": {
+          "type": "integer"
+        },
+        "expires_at": {
+          "type": "integer"
+        },
+        "pay": {
+          "type": "object",
+          "properties": {
+            "card": {
+              "type": "string"
+            },
+            "merchant": {
+              "type": "string"
+            },
+            "route": {
+              "type": "string"
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "card",
+            "merchant"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "site",
+        "why",
+        "agent",
+        "asked_at",
+        "expires_at"
+      ],
+      "additionalProperties": false
+    },
+    "HandsBrowser": {
+      "title": "HandsBrowser",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "held": {
+          "type": "boolean"
+        },
+        "walk": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "site",
+        "url",
+        "held",
+        "walk"
+      ],
+      "additionalProperties": false
+    },
+    "HandsInput": {
+      "title": "HandsInput",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "click"
+              ]
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "clicks": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "x",
+            "y"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "scroll"
+              ]
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "dy": {
+              "type": "number"
+            },
+            "dx": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "x",
+            "y",
+            "dy"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "key"
+              ]
+            },
+            "key": {
+              "type": "string",
+              "enum": [
+                "Enter",
+                "Tab",
+                "Backspace",
+                "Delete",
+                "Escape",
+                "ArrowLeft",
+                "ArrowUp",
+                "ArrowRight",
+                "ArrowDown",
+                "Home",
+                "End",
+                "PageUp",
+                "PageDown"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ]
+        }
+      ]
+    },
+    "HandsPage": {
+      "title": "HandsPage",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "walk": {
+          "type": "string"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "held": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "site",
+        "url",
+        "walk",
+        "width",
+        "height",
+        "held"
+      ],
+      "additionalProperties": false
+    },
+    "Identity": {
+      "title": "Identity",
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "created": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "address",
+        "created"
+      ],
+      "additionalProperties": false
+    },
+    "KeptRoute": {
+      "title": "KeptRoute",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "what": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/KeptRouteInput"
+          }
+        },
+        "steps": {
+          "type": "integer"
+        },
+        "browser_assisted": {
+          "type": "boolean"
+        },
+        "write": {
+          "type": "boolean"
+        },
+        "provisional": {
+          "type": "boolean"
+        },
+        "learned_at": {
+          "type": "integer"
+        },
+        "stats": {
+          "type": "object",
+          "properties": {
+            "calls": {
+              "type": "integer"
+            },
+            "passed": {
+              "type": "integer"
+            },
+            "last_ms": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "last_at": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "last_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pass_days": {
+              "type": "integer"
+            },
+            "last_pass_day": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "calls",
+            "passed",
+            "last_ms",
+            "last_at",
+            "last_error",
+            "pass_days",
+            "last_pass_day"
+          ],
+          "additionalProperties": false
+        },
+        "listing": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "entry_id": {
+                  "type": "string"
+                },
+                "tx": {
+                  "type": "string"
+                },
+                "listed_at": {
+                  "type": "integer"
+                },
+                "live": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "entry_id",
+                "tx",
+                "listed_at",
+                "live"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "yours": {
+          "type": "boolean"
+        },
+        "socket": {
+          "type": "object"
+        },
+        "fetched": {
+          "$ref": "#/types/FetchedFrom"
+        },
+        "share": {
+          "type": "boolean"
+        },
+        "graph": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "site",
+        "what",
+        "method",
+        "path",
+        "root",
+        "inputs",
+        "steps",
+        "browser_assisted",
+        "write",
+        "provisional",
+        "learned_at",
+        "stats",
+        "listing",
+        "yours",
+        "graph"
+      ],
+      "additionalProperties": false
+    },
+    "KeptRouteInput": {
+      "title": "KeptRouteInput",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "secret": {
+          "type": "boolean"
+        },
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "secret",
+        "default"
+      ],
+      "additionalProperties": false
+    },
+    "LearnedRoute": {
+      "title": "LearnedRoute",
+      "type": "object",
+      "properties": {
+        "route_id": {
+          "type": "string"
+        },
+        "what": {
+          "type": "string"
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "route_id",
+        "what",
+        "inputs",
+        "write"
+      ],
+      "additionalProperties": false
+    },
+    "LinkStart": {
+      "title": "LinkStart",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "opened": {
+          "type": "boolean"
+        },
+        "sponsor": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url",
+        "opened",
+        "sponsor"
+      ],
+      "additionalProperties": false
+    },
+    "Login": {
+      "title": "Login",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "site"
+      ],
+      "additionalProperties": false
+    },
+    "NetworkEntry": {
+      "title": "NetworkEntry",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "contributor": {
+          "type": "string"
+        },
+        "fee": {
+          "type": "number"
+        },
+        "listed_as": {
+          "type": "object",
+          "properties": {
+            "site": {
+              "type": "string"
+            },
+            "what": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "site",
+            "what"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "contributor",
+        "fee",
+        "listed_as"
+      ],
+      "additionalProperties": false
+    },
+    "NetworkSkipped": {
+      "title": "NetworkSkipped",
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "entry_id": {
+                "type": "string"
+              },
+              "fee_usdc": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "entry_id",
+              "fee_usdc"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "max_fetch_usdc": {
+          "type": "number"
+        },
+        "why": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entries",
+        "max_fetch_usdc",
+        "why"
+      ],
+      "additionalProperties": false
+    },
+    "NewAgent": {
+      "title": "NewAgent",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "$ref": "#/types/Agent"
+        },
+        "setup": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent",
+        "setup"
+      ],
+      "additionalProperties": false
+    },
+    "NodeInfo": {
+      "title": "NodeInfo",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "api_port": {
+          "type": "integer"
+        },
+        "dev": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "api_port",
+        "dev"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerCallResult": {
+      "title": "OwnerCallResult",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "ms": {
+          "type": "integer"
+        },
+        "data": {},
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "possible_commit": {
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/types/Retry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ok",
+        "ms",
+        "data",
+        "error",
+        "possible_commit",
+        "retry"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerLink": {
+      "title": "OwnerLink",
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waiting": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sponsor": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "funds": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "waiting",
+            "arrived",
+            "timed_out",
+            null
+          ]
+        }
+      },
+      "required": [
+        "owner",
+        "waiting",
+        "error",
+        "sponsor",
+        "funds"
+      ],
+      "additionalProperties": false
+    },
+    "Passkey": {
+      "title": "Passkey",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "created": {
+          "type": "integer"
+        },
+        "used": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "how": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "manual"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "site",
+        "account",
+        "created",
+        "used",
+        "how"
+      ],
+      "additionalProperties": false
+    },
+    "PasskeyArmed": {
+      "title": "PasskeyArmed",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string"
+        },
+        "until": {
+          "type": "integer"
+        },
+        "how": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "site",
+        "until",
+        "how"
+      ],
+      "additionalProperties": false
+    },
+    "Passkeys": {
+      "title": "Passkeys",
+      "type": "object",
+      "properties": {
+        "on": {
+          "type": "boolean"
+        },
+        "never": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "passkeys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/Passkey"
+          }
+        }
+      },
+      "required": [
+        "on",
+        "never",
+        "passkeys"
+      ],
+      "additionalProperties": false
+    },
+    "Pricing": {
+      "title": "Pricing",
+      "type": "object",
+      "properties": {
+        "auto": {
+          "type": "boolean"
+        },
+        "floor": {
+          "type": "number"
+        },
+        "ceiling": {
+          "type": "number"
+        },
+        "epoch": {
+          "type": "integer"
+        },
+        "block": {
+          "type": "integer"
+        },
+        "lines": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "auto",
+        "floor",
+        "ceiling",
+        "epoch",
+        "block",
+        "lines"
+      ],
+      "additionalProperties": false
+    },
+    "Restored": {
+      "title": "Restored",
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "previous": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "address",
+        "previous"
+      ],
+      "additionalProperties": false
+    },
+    "Retry": {
+      "title": "Retry",
+      "type": "string",
+      "enum": [
+        "as_is",
+        "check_first",
+        "never"
+      ]
+    },
+    "Route": {
+      "title": "Route",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "site": {
+              "type": "string"
+            },
+            "what": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "write": {
+              "type": "boolean"
+            },
+            "listed": {
+              "type": "boolean"
+            },
+            "yours": {
+              "type": "boolean"
+            },
+            "inputs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/types/RouteInput"
+              }
+            }
+          },
+          "required": [
+            "id",
+            "site",
+            "what",
+            "method",
+            "path",
+            "write",
+            "listed",
+            "yours",
+            "inputs"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "remote": {
+              "type": "boolean",
+              "enum": [
+                true
+              ]
+            },
+            "contributor": {
+              "type": "string"
+            },
+            "fee": {
+              "type": "number"
+            },
+            "listed_as": {
+              "type": "object",
+              "properties": {
+                "site": {
+                  "type": "string"
+                },
+                "what": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "site",
+                "what"
+              ],
+              "additionalProperties": false
+            },
+            "unverified": {
+              "type": "string"
+            },
+            "over_max": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "remote",
+            "contributor",
+            "fee",
+            "listed_as",
+            "unverified"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RouteChain": {
+      "title": "RouteChain",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "listed": {
+          "type": "boolean"
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "fee": {
+          "type": "number"
+        },
+        "held": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "listed",
+        "live",
+        "fee",
+        "held"
+      ],
+      "additionalProperties": false
+    },
+    "RouteFailure": {
+      "title": "RouteFailure",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "route_id": {
+              "type": "string"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "route_id",
+            "error"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "entry_id": {
+              "type": "string"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "entry_id",
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RouteInput": {
+      "title": "RouteInput",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "default",
+        "secret"
+      ],
+      "additionalProperties": false
+    },
+    "Session": {
+      "title": "Session",
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "cookies": {
+          "type": "integer"
+        },
+        "updated": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "cookies",
+        "updated"
+      ],
+      "additionalProperties": false
+    },
+    "Settings": {
+      "title": "Settings",
+      "type": "object",
+      "properties": {
+        "map_while_browsing": {
+          "type": "boolean"
+        },
+        "hold_routes": {
+          "type": "boolean"
+        },
+        "signed_in_calls": {
+          "type": "boolean"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "api_port": {
+          "type": "integer"
+        },
+        "storage_gb": {
+          "type": "number"
+        },
+        "excluded": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "share_routes": {
+          "$ref": "#/types/ShareMode"
+        },
+        "share_notice_seen": {
+          "type": "boolean"
+        },
+        "list_per_day": {
+          "type": "integer"
+        },
+        "private_network": {
+          "type": "boolean"
+        },
+        "terms_accepted": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer_network": {
+          "type": "boolean"
+        },
+        "light": {
+          "type": "boolean"
+        },
+        "auto_update": {
+          "type": "boolean"
+        },
+        "passkeys": {
+          "type": "boolean"
+        },
+        "passkeys_never": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "chain": {
+          "type": "string"
+        },
+        "max_fetch_usdc": {
+          "type": "number"
+        },
+        "deposit_floor_usdc": {
+          "type": "number"
+        },
+        "gas_reserve_usdc": {
+          "type": "number"
+        },
+        "claim_gas_share": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "map_while_browsing",
+        "hold_routes",
+        "signed_in_calls",
+        "paused",
+        "api_port",
+        "storage_gb",
+        "excluded",
+        "share_routes",
+        "share_notice_seen",
+        "private_network",
+        "terms_accepted",
+        "peer_network",
+        "light",
+        "auto_update",
+        "passkeys",
+        "passkeys_never",
+        "chain",
+        "max_fetch_usdc",
+        "deposit_floor_usdc",
+        "gas_reserve_usdc",
+        "claim_gas_share"
+      ],
+      "additionalProperties": false
+    },
+    "ShareBlocked": {
+      "title": "ShareBlocked",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "locked",
+                "network_off"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "no_settlement"
+              ]
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "error"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "no_gas"
+              ]
+            },
+            "have": {
+              "type": "number"
+            },
+            "need": {
+              "type": "number"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "have",
+            "need",
+            "message"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ShareMode": {
+      "title": "ShareMode",
+      "type": "string",
+      "enum": [
+        "used",
+        "all",
+        "off"
+      ]
+    },
+    "ShareRoute": {
+      "title": "ShareRoute",
+      "allOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "site": {
+              "type": "string"
+            },
+            "what": {
+              "type": "string"
+            },
+            "share": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "passed": {
+              "type": "integer"
+            },
+            "days": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "site",
+            "what",
+            "share",
+            "passed",
+            "days"
+          ]
+        },
+        {
+          "$ref": "#/types/ShareStanding"
+        }
+      ]
+    },
+    "ShareStanding": {
+      "title": "ShareStanding",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "enum": [
+                "listed",
+                "off",
+                "opted_out",
+                "not_run_yet",
+                "queued"
+              ]
+            }
+          },
+          "required": [
+            "why"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "enum": [
+                "excluded"
+              ]
+            },
+            "host": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "why",
+            "host"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "enum": [
+                "not_shareable"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "why",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "enum": [
+                "below_threshold"
+              ]
+            },
+            "days": {
+              "type": "integer"
+            },
+            "runs": {
+              "type": "integer"
+            },
+            "days_needed": {
+              "type": "integer"
+            },
+            "runs_needed": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "why",
+            "days",
+            "runs",
+            "days_needed",
+            "runs_needed"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "enum": [
+                "cap_reached"
+              ]
+            },
+            "per_day": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "why",
+            "per_day"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "enum": [
+                "blocked"
+              ]
+            },
+            "reason": {
+              "$ref": "#/types/ShareBlocked"
+            }
+          },
+          "required": [
+            "why",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "enum": [
+                "failed"
+              ]
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "why",
+            "error"
+          ]
+        }
+      ]
+    },
+    "ShareStatus": {
+      "title": "ShareStatus",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/types/ShareMode"
+        },
+        "per_day": {
+          "type": "integer"
+        },
+        "listed_today": {
+          "type": "integer"
+        },
+        "blocked": {
+          "anyOf": [
+            {
+              "$ref": "#/types/ShareBlocked"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/ShareRoute"
+          }
+        }
+      },
+      "required": [
+        "mode",
+        "per_day",
+        "listed_today",
+        "blocked",
+        "routes"
+      ],
+      "additionalProperties": false
+    },
+    "Site": {
+      "title": "Site",
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "walked": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "walked"
+      ],
+      "additionalProperties": false
+    },
+    "Split": {
+      "title": "Split",
+      "type": "object",
+      "properties": {
+        "contributor": {
+          "type": "integer"
+        },
+        "site": {
+          "type": "integer"
+        },
+        "platform": {
+          "type": "integer"
+        },
+        "serving": {
+          "type": "integer"
+        },
+        "burn": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "contributor",
+        "site",
+        "platform",
+        "serving",
+        "burn"
+      ],
+      "additionalProperties": false
+    },
+    "SponsorStatus": {
+      "title": "SponsorStatus",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "delegated": {
+          "type": "boolean"
+        },
+        "credit_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "budget_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "budget_left_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "writes": {
+          "type": "integer"
+        },
+        "pays_for": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "refused": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "site",
+        "enabled",
+        "delegated",
+        "credit_usdc",
+        "budget_usdc",
+        "budget_left_usdc",
+        "writes",
+        "pays_for",
+        "refused",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "UpdateStatus": {
+      "title": "UpdateStatus",
+      "type": "object",
+      "properties": {
+        "running": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "latest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outdated": {
+          "type": "boolean"
+        },
+        "checking": {
+          "type": "boolean"
+        },
+        "ready": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "running",
+        "enabled",
+        "latest",
+        "min_version",
+        "outdated",
+        "checking",
+        "ready",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "VaultImport": {
+      "title": "VaultImport",
+      "type": "object",
+      "properties": {
+        "added": {
+          "type": "integer"
+        },
+        "codes": {
+          "type": "integer"
+        },
+        "known": {
+          "type": "integer"
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "why": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "why",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "added",
+        "codes",
+        "known",
+        "skipped"
+      ],
+      "additionalProperties": false
+    },
+    "VaultLogin": {
+      "title": "VaultLogin",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "derived",
+            "stored"
+          ]
+        },
+        "counter": {
+          "type": "integer"
+        },
+        "created": {
+          "type": "integer"
+        },
+        "code": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "site",
+        "account",
+        "kind",
+        "counter",
+        "created",
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "Wallet": {
+      "title": "Wallet",
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "chain_id": {
+          "type": "integer"
+        },
+        "block": {
+          "type": "integer"
+        },
+        "epoch": {
+          "type": "integer"
+        },
+        "epoch_ends_in": {
+          "type": "integer"
+        },
+        "usdc": {
+          "type": "string"
+        },
+        "unb": {
+          "type": "string"
+        },
+        "settlement": {
+          "type": "string"
+        },
+        "held": {
+          "type": "number"
+        },
+        "unb_held": {
+          "type": "number"
+        },
+        "deposit": {
+          "type": "number"
+        },
+        "credit": {
+          "type": "number"
+        },
+        "pending_withdrawal": {
+          "type": "number"
+        },
+        "withdraw_epoch": {
+          "type": "integer"
+        },
+        "bond_filled": {
+          "type": "number"
+        },
+        "bond_target": {
+          "type": "number"
+        },
+        "bond_base": {
+          "type": "number"
+        },
+        "bond_unbonding": {
+          "type": "number"
+        },
+        "bond_unbond_epoch": {
+          "type": "integer"
+        },
+        "bond_join_epoch": {
+          "type": "integer"
+        },
+        "join_price": {
+          "type": "number"
+        },
+        "earned": {
+          "type": "object",
+          "properties": {
+            "entries": {
+              "type": "number"
+            },
+            "holding": {
+              "type": "number"
+            },
+            "lines": {
+              "type": "integer"
+            },
+            "by_day": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "required": [
+            "entries",
+            "holding",
+            "lines",
+            "by_day"
+          ],
+          "additionalProperties": false
+        },
+        "vesting": {
+          "type": "number"
+        },
+        "vested": {
+          "type": "number"
+        },
+        "fee": {
+          "type": "number"
+        },
+        "pricing": {
+          "$ref": "#/types/Pricing"
+        },
+        "split": {
+          "$ref": "#/types/Split"
+        }
+      },
+      "required": [
+        "address",
+        "chain_id",
+        "block",
+        "epoch",
+        "epoch_ends_in",
+        "usdc",
+        "unb",
+        "settlement",
+        "held",
+        "unb_held",
+        "deposit",
+        "credit",
+        "pending_withdrawal",
+        "withdraw_epoch",
+        "bond_filled",
+        "bond_target",
+        "bond_base",
+        "bond_unbonding",
+        "bond_unbond_epoch",
+        "bond_join_epoch",
+        "join_price",
+        "earned",
+        "vesting",
+        "vested",
+        "fee",
+        "pricing",
+        "split"
+      ],
+      "additionalProperties": false
+    },
+    "Whoami": {
+      "title": "Whoami",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent",
+        "address",
+        "node"
+      ],
+      "additionalProperties": false
+    }
+  },
   "primitives": [
     {
       "tool": "unbrowse_search",
@@ -18,7 +2646,33 @@
       "sdk": [
         "search"
       ],
-      "cli": "search"
+      "cli": "search",
+      "input": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "routes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/types/Route"
+            }
+          },
+          "checked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "routes"
+        ],
+        "additionalProperties": false
+      }
     },
     {
       "tool": "unbrowse_do",
@@ -36,7 +2690,33 @@
       "sdk": [
         "do"
       ],
-      "cli": "do"
+      "cli": "do",
+      "input": {
+        "type": "object",
+        "properties": {
+          "goal": {
+            "type": "string",
+            "description": "What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time."
+          },
+          "url": {
+            "type": "string",
+            "description": "A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs."
+          },
+          "inputs": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Values by the route's input names; they win over the url's."
+          }
+        },
+        "required": [
+          "goal"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/DoResult"
+      }
     },
     {
       "tool": "unbrowse_browse",
@@ -55,7 +2735,33 @@
         "browser",
         "browse"
       ],
-      "cli": "browse"
+      "cli": "browse",
+      "input": {
+        "type": "object",
+        "properties": {
+          "do": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The command and its arguments, e.g. [\"open\", \"https://example.com\"], [\"snapshot\", \"-i\"], [\"fill\", \"@e4\", \"hello\"]"
+          },
+          "site": {
+            "type": "string",
+            "description": "Which site's browser, when you have several open; defaults to the last one used."
+          },
+          "goal": {
+            "type": "string",
+            "description": "What you're doing here, e.g. 'post a listing': the node names what it learns from this browsing after it."
+          }
+        },
+        "required": [
+          "do"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/BrowseReply"
+      }
     },
     {
       "tool": "unbrowse_logins",
@@ -68,7 +2774,33 @@
         "logins",
         "cards"
       ],
-      "cli": "logins"
+      "cli": "logins",
+      "input": {
+        "type": "object",
+        "properties": {}
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "logins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/types/Login"
+            }
+          },
+          "cards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/types/Card"
+            }
+          }
+        },
+        "required": [
+          "logins",
+          "cards"
+        ],
+        "additionalProperties": false
+      }
     },
     {
       "tool": "unbrowse_call",
@@ -90,7 +2822,27 @@
       "sdk": [
         "call"
       ],
-      "cli": "call"
+      "cli": "call",
+      "input": {
+        "type": "object",
+        "properties": {
+          "route_id": {
+            "type": "string"
+          },
+          "inputs": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "route_id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CallResult"
+      }
     },
     {
       "tool": "unbrowse_whoami",
@@ -102,7 +2854,1586 @@
       "sdk": [
         "whoami"
       ],
-      "cli": "whoami"
+      "cli": "whoami",
+      "input": {
+        "type": "object",
+        "properties": {}
+      },
+      "returns": {
+        "$ref": "#/types/Whoami"
+      }
+    }
+  ],
+  "owner": [
+    {
+      "command": "activity",
+      "description": "What happened on the node, the latest first: the last 200 lines unless limit says how many.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/Activity"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "activity",
+        "py": "activity"
+      }
+    },
+    {
+      "command": "advance_day",
+      "description": "Moves the devnet's clock one epoch forward.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "null"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "advanceDay",
+        "py": "advance_day"
+      }
+    },
+    {
+      "command": "agent_create",
+      "description": "Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "cap_unb": {
+            "type": "number"
+          },
+          "days": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "cap_unb",
+          "days"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/NewAgent"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "createAgent",
+        "py": "agent_create"
+      }
+    },
+    {
+      "command": "agent_revoke",
+      "description": "Revokes an agent key here at once, then on the chain.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "index"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Agent"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "revokeAgent",
+        "py": "agent_revoke"
+      }
+    },
+    {
+      "command": "agents_list",
+      "description": "The agent keys made on this node.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/Agent"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "agents",
+        "py": "agents_list"
+      }
+    },
+    {
+      "command": "agents_spend",
+      "description": "What each agent key has spent this epoch, against its cap.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/AgentSpend"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "agentsSpend",
+        "py": "agents_spend"
+      }
+    },
+    {
+      "command": "board",
+      "description": "The contributors' leaderboard, from the chain's own logs.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/BoardRow"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "board",
+        "py": "board"
+      }
+    },
+    {
+      "command": "browsers",
+      "description": "The browser the node walks and browses in, and the Chromium browsers on this machine it could use instead.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Browsers"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "browsers",
+        "py": "browsers"
+      }
+    },
+    {
+      "command": "call_route",
+      "description": "Runs a kept route as the owner, with no fee.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "inputs": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/OwnerCallResult"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "callRoute",
+        "py": "call_route"
+      }
+    },
+    {
+      "command": "chain_status",
+      "description": "Whether the chain is up, the network the node runs on, and the contracts it uses there.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/ChainStatus"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "chainStatus",
+        "py": "chain_status"
+      }
+    },
+    {
+      "command": "choose_browser",
+      "description": "Uses one of the browsers found, by its path, or with null lets the node pick again.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Browsers"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "chooseBrowser",
+        "py": "choose_browser"
+      }
+    },
+    {
+      "command": "claim_now",
+      "description": "Claims what the node's routes earned this epoch and the last, worth its gas or not, answering how many claims went through.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "integer"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "claimNow",
+        "py": "claim_now"
+      }
+    },
+    {
+      "command": "delete_route",
+      "description": "Deletes a kept route.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "type": "null"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "deleteRoute",
+        "py": "delete_route"
+      }
+    },
+    {
+      "command": "delist_all",
+      "description": "Delists every route this node lists and keeps each off the network until it is shared again, answering the ids delisted.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "delistAll",
+        "py": "delist_all"
+      }
+    },
+    {
+      "command": "delist_route",
+      "description": "Delists a route and keeps it off the network until it is shared again.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/KeptRoute"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "delistRoute",
+        "py": "delist_route"
+      }
+    },
+    {
+      "command": "deposit",
+      "description": "Moves USDC from the wallet into the agents' deposit in Settlement, answering the transaction.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "deposit",
+        "py": "deposit"
+      }
+    },
+    {
+      "command": "download_browser",
+      "description": "Starts downloading Chrome for Testing for the node; a browser event says when it ends.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Browsers"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "downloadBrowser",
+        "py": "download_browser"
+      }
+    },
+    {
+      "command": "faucet",
+      "description": "Mints test USDC and test UNB to the owner, answering the transaction.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "faucet",
+        "py": "faucet"
+      }
+    },
+    {
+      "command": "forget_session",
+      "description": "Drops a site's kept session, so its next call walks the site again.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "host"
+        ]
+      },
+      "returns": {
+        "type": "null"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "forgetSession",
+        "py": "forget_session"
+      }
+    },
+    {
+      "command": "funding",
+      "description": "Whether the node needs the sponsored start: on a live chain, what its own key lacks for gas and where it stands with the sponsor.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Funding"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "funding",
+        "py": "funding"
+      }
+    },
+    {
+      "command": "hands",
+      "description": "The sites' browsers the owner can take over, the agents' asks waiting on them, and the site being watched.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Hands"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "hands",
+        "py": "hands"
+      }
+    },
+    {
+      "command": "hands_give_back",
+      "description": "Gives a page back to the agents, telling the one that asked whether the owner did what it needed.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "done": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "site"
+        ]
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "answered": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "site",
+          "answered"
+        ],
+        "additionalProperties": false
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "handsGiveBack",
+        "py": "hands_give_back"
+      }
+    },
+    {
+      "command": "hands_input",
+      "description": "A click, scroll, text or key on the watched page; the first click or key takes the page from the agents until it is given back.",
+      "input": {
+        "allOf": [
+          {
+            "type": "object",
+            "properties": {
+              "site": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "site"
+            ]
+          },
+          {
+            "$ref": "#/types/HandsInput"
+          }
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/HandsPage"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "handsInput",
+        "py": "hands_input"
+      }
+    },
+    {
+      "command": "hands_stop",
+      "description": "Stops the pictures; a page the owner has stays theirs.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "handsStop",
+        "py": "hands_stop"
+      }
+    },
+    {
+      "command": "hands_watch",
+      "description": "Shows a site's page: its pictures come as hands_frame events.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "site"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/HandsPage"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "handsWatch",
+        "py": "hands_watch"
+      }
+    },
+    {
+      "command": "hold_route",
+      "description": "Says on the chain that this node holds a route, or no longer does.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "on"
+        ]
+      },
+      "returns": {
+        "type": "null"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "holdRoute",
+        "py": "hold_route"
+      }
+    },
+    {
+      "command": "identity",
+      "description": "This node's own address, the key that signs its writes and pays their gas, and whether this run made it.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Identity"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "identity",
+        "py": "identity"
+      }
+    },
+    {
+      "command": "import_session",
+      "description": "Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "host"
+        ]
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "cookies": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cookies"
+        ],
+        "additionalProperties": false
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "importSession",
+        "py": "import_session"
+      }
+    },
+    {
+      "command": "link_start",
+      "description": "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/LinkStart"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "linkStart",
+        "py": "link_start"
+      }
+    },
+    {
+      "command": "link_status",
+      "description": "The owner's wallet this node is linked to, if any, whether a sign-in is being waited on, and the sponsored start it asked for.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/OwnerLink"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "linkStatus",
+        "py": "link_status"
+      }
+    },
+    {
+      "command": "list_route",
+      "description": "Lists a route on the network at the node's fee, so other nodes' agents can fetch it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/KeptRoute"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "listRoute",
+        "py": "list_route"
+      }
+    },
+    {
+      "command": "node_info",
+      "description": "The node's name, its version, the port it answers on and whether it is a dev build.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/NodeInfo"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "nodeInfo",
+        "py": "node_info"
+      }
+    },
+    {
+      "command": "passkey_enrol",
+      "description": "Keeps the next passkey a site makes for some minutes, in the node's browser for it or in another one at a DevTools address.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "cdp": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minutes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "site"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/PasskeyArmed"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "passkeyEnrol",
+        "py": "passkey_enrol"
+      }
+    },
+    {
+      "command": "passkey_never",
+      "description": "Keeps passkeys off one site, or allows them there again, answering the site as the node keeps it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "never": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "site"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "passkeyNever",
+        "py": "passkey_never"
+      }
+    },
+    {
+      "command": "passkey_remove",
+      "description": "Deletes a kept passkey by its id.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "passkeyRemove",
+        "py": "passkey_remove"
+      }
+    },
+    {
+      "command": "passkey_use",
+      "description": "Holds a site's passkeys in a browser the node doesn't run, at a DevTools address, answering how many it holds.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "cdp": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minutes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "site"
+        ]
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "held": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "held"
+        ],
+        "additionalProperties": false
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "passkeyUse",
+        "py": "passkey_use"
+      }
+    },
+    {
+      "command": "passkeys",
+      "description": "The passkeys the node keeps, whether it makes them, and the sites it never does.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Passkeys"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "passkeys",
+        "py": "passkeys"
+      }
+    },
+    {
+      "command": "post_bond",
+      "description": "Posts UNB from the wallet to the wallet's one entry bond, answering the transaction.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "postBond",
+        "py": "post_bond"
+      }
+    },
+    {
+      "command": "request_unbond",
+      "description": "Asks to take UNB of bond above its target out, which unbond completes after the unbonding period.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "requestUnbond",
+        "py": "request_unbond"
+      }
+    },
+    {
+      "command": "request_withdraw",
+      "description": "Asks to take USDC out of the deposit, which withdraw completes two epochs later.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "requestWithdraw",
+        "py": "request_withdraw"
+      }
+    },
+    {
+      "command": "routes",
+      "description": "Every route the node keeps, with its steps, its record of calls and its listing.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/KeptRoute"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "routes",
+        "py": "routes"
+      }
+    },
+    {
+      "command": "routes_on_chain",
+      "description": "What the chain says of each kept route: whether it is listed and live, its fee, and whether this node holds it.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/RouteChain"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "routesOnChain",
+        "py": "routes_on_chain"
+      }
+    },
+    {
+      "command": "save_settings",
+      "description": "Checks and keeps the owner's settings, answering them as kept.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "settings": {
+            "type": "object",
+            "properties": {
+              "map_while_browsing": {
+                "type": "boolean"
+              },
+              "hold_routes": {
+                "type": "boolean"
+              },
+              "signed_in_calls": {
+                "type": "boolean"
+              },
+              "paused": {
+                "type": "boolean"
+              },
+              "api_port": {
+                "type": "integer"
+              },
+              "storage_gb": {
+                "type": "number"
+              },
+              "excluded": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "share_routes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/types/ShareMode"
+                  },
+                  {
+                    "type": "boolean"
+                  }
+                ]
+              },
+              "share_notice_seen": {
+                "type": "boolean"
+              },
+              "list_per_day": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "private_network": {
+                "type": "boolean"
+              },
+              "terms_accepted": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "peer_network": {
+                "type": "boolean"
+              },
+              "light": {
+                "type": "boolean"
+              },
+              "auto_update": {
+                "type": "boolean"
+              },
+              "passkeys": {
+                "type": "boolean"
+              },
+              "passkeys_never": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "chain": {
+                "type": "string"
+              },
+              "max_fetch_usdc": {
+                "type": "number"
+              },
+              "deposit_floor_usdc": {
+                "type": "number"
+              },
+              "gas_reserve_usdc": {
+                "type": "number"
+              },
+              "claim_gas_share": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "map_while_browsing",
+              "hold_routes",
+              "signed_in_calls",
+              "paused",
+              "api_port",
+              "storage_gb",
+              "excluded"
+            ]
+          }
+        },
+        "required": [
+          "settings"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Settings"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "saveSettings",
+        "py": "save_settings"
+      }
+    },
+    {
+      "command": "sessions",
+      "description": "The sessions the node keeps for sites: how many cookies each holds and when it was last refreshed, never a value.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/Session"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "sessions",
+        "py": "sessions"
+      }
+    },
+    {
+      "command": "set_pricing",
+      "description": "Sets the node's one fee for all its routes, in USDC, and whether demand may move it between a floor and a ceiling.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "fee": {
+            "type": "number"
+          },
+          "auto": {
+            "type": "boolean"
+          },
+          "floor": {
+            "type": "number"
+          },
+          "ceiling": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "fee",
+          "auto",
+          "floor",
+          "ceiling"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Pricing"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "setPricing",
+        "py": "set_pricing"
+      }
+    },
+    {
+      "command": "settings",
+      "description": "The owner's settings.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Settings"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "settings",
+        "py": "settings"
+      }
+    },
+    {
+      "command": "share_route",
+      "description": "Shares one route, even one delisted before, or keeps it off the network, delisting it if it is listed.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "on": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "on"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/KeptRoute"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "shareRoute",
+        "py": "share_route"
+      }
+    },
+    {
+      "command": "share_status",
+      "description": "Which routes the node lists by itself, today's listings against the day's cap, and where each route stands.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/ShareStatus"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "shareStatus",
+        "py": "share_status"
+      }
+    },
+    {
+      "command": "sites",
+      "description": "The sites the node's browser has walked, the latest first.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/Site"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "sites",
+        "py": "sites"
+      }
+    },
+    {
+      "command": "unbond",
+      "description": "Completes an unbonding whose period has passed: the UNB comes back to the wallet.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "unbond",
+        "py": "unbond"
+      }
+    },
+    {
+      "command": "unlink",
+      "description": "Forgets the owner's signature, leaving the wallet itself untouched.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "unlink",
+        "py": "unlink"
+      }
+    },
+    {
+      "command": "update_status",
+      "description": "The node's own updates: the version running, the newest out, and one waiting to restart into.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/UpdateStatus"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "updateStatus",
+        "py": "update_status"
+      }
+    },
+    {
+      "command": "vault_add",
+      "description": "Saves a login: a derived one's password is made from the root key, a stored one keeps the password given.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "derived",
+              "stored"
+            ]
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "site",
+          "account",
+          "kind"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/VaultLogin"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "vaultAdd",
+        "py": "vault_add"
+      }
+    },
+    {
+      "command": "vault_code",
+      "description": "Keeps a login's one-time code key, so agents fill its codes and no one reads them.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "site",
+          "account",
+          "key"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/VaultLogin"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "vaultCode",
+        "py": "vault_code"
+      }
+    },
+    {
+      "command": "vault_import",
+      "description": "Imports the logins of a browser's or a password manager's export, counting the rows it left out by why.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "csv": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "csv"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/VaultImport"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "vaultImport",
+        "py": "vault_import"
+      }
+    },
+    {
+      "command": "vault_list",
+      "description": "The logins in the vault, never a password.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/VaultLogin"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "vaultList",
+        "py": "vault_list"
+      }
+    },
+    {
+      "command": "vault_remove",
+      "description": "Removes a login from the vault.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "site",
+          "account"
+        ]
+      },
+      "returns": {
+        "type": "null"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "vaultRemove",
+        "py": "vault_remove"
+      }
+    },
+    {
+      "command": "vault_reveal",
+      "description": "A login's password, in the clear.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "site",
+          "account"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "asked",
+      "ask": "Show this saved password in the window?",
+      "sdk": {
+        "ts": "vaultReveal",
+        "py": "vault_reveal"
+      }
+    },
+    {
+      "command": "vault_rotate",
+      "description": "Moves a derived login on to its next password; the old one is gone.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "site",
+          "account"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/VaultLogin"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "vaultRotate",
+        "py": "vault_rotate"
+      }
+    },
+    {
+      "command": "wallet",
+      "description": "The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Wallet"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "wallet",
+        "py": "wallet"
+      }
+    },
+    {
+      "command": "wallet_phrase",
+      "description": "The root key as 24 words, for the owner to write down and keep off this machine.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "asked",
+      "ask": "Show your recovery phrase in the window?",
+      "sdk": {
+        "ts": "walletPhrase",
+        "py": "wallet_phrase"
+      }
+    },
+    {
+      "command": "wallet_restore",
+      "description": "Brings back the root key its 24 words write out, keeping the key it replaces.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "words": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "words"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Restored"
+      },
+      "web": "asked",
+      "ask": "Replace this node's key with the one from these words?",
+      "sdk": {
+        "ts": "walletRestore",
+        "py": "wallet_restore"
+      }
+    },
+    {
+      "command": "withdraw",
+      "description": "Completes a withdrawal whose two epochs have passed, answering the transaction.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "withdraw",
+        "py": "withdraw"
+      }
+    },
+    {
+      "command": "withdraw_vested",
+      "description": "Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "withdrawVested",
+        "py": "withdraw_vested"
+      }
     }
   ]
 }
