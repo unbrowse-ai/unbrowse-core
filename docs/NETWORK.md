@@ -212,10 +212,8 @@ fresh nonce. The server's node releases the body (`share::release`) only when:
 - it serves that content id (a version of a route it lists, or, unless in light mode, a body it fetched and keeps);
 - the entry is live on the chain;
 - the voucher is the agent's, for this entry and this body, and pays at least the fee (`check_body_voucher`);
-- the payer authorised the agent and the key is live, and the payer's trial credit plus deposit, less withdrawals
-  asked for, covers it (`chain::check_agent`, `chain::spendable`);
-- with `serve_credit_fetches` off, the payer holds no trial credit: a fee the credit pays pays the server nothing (R9.22),
-  so such a node declines it;
+- the payer authorised the agent and the key is live, and the payer's deposit, less withdrawals asked for, covers it
+  (`chain::check_agent`, `chain::spendable`);
 - the voucher's epoch is this one or the last;
 - its nonce hasn't paid for a body before (`spend`).
 
@@ -249,7 +247,7 @@ sequenceDiagram
     P-->>C: signed listings with proofs
     C->>Ch: verify each, live, under a posted root, the contributor's
     Note over C: pick the cheapest listing whose words match the goal, at or under max_fetch_usdc
-    C->>Ch: reserve the fee under the agent's cap and the payer's credit and deposit
+    C->>Ch: reserve the fee under the agent's cap and the payer's deposit
     C->>K: find_body_providers /unbrowse/body/(content id)
     K-->>C: up to 20 holders, the contributor's own nodes first
     C->>P: /unbrowse/body/1 with a body voucher

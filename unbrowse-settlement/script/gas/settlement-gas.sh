@@ -20,10 +20,10 @@ trap 'kill $APID 2>/dev/null' EXIT
 until cast chain-id --rpc-url $RPC >/dev/null 2>&1; do sleep 0.2; done
 
 # Anvil's default accounts: 0 deploys (the platform-share recipient, nothing more), 1 contributes, 3 serves, 4 pays
-# through agent key 5, and 6 is a sponsor granting 4 trial credit.
+# through agent key 5.
 MN="test test test test test test test test test test test junk"
 key() { cast wallet private-key --mnemonic "$MN" --mnemonic-index "$1"; }
-K0=$(key 0); K1=$(key 1); K3=$(key 3); K4=$(key 4); K5=$(key 5); K6=$(key 6)
+K0=$(key 0); K1=$(key 1); K3=$(key 3); K4=$(key 4); K5=$(key 5)
 addr() { cast wallet address --private-key "$1"; }
 A0=$(addr $K0); OWNER=$(addr $K1); SERVER=$(addr $K3); PAYER=$(addr $K4); PAGENT=$(addr $K5)
 
@@ -92,12 +92,12 @@ send "deposit (a top-up)" $K4 $SET "deposit(uint256)" 1$EU
 EXP=$(( $(cast block --rpc-url $RPC latest --field timestamp) + 30*86400 ))
 send "authorizeAgent (new key, cap 100, 30 days)" $K4 $SET "authorizeAgent(address,uint256,uint64)" $PAGENT 100$EU $EXP
 
-LINE_T="(uint256,bytes32,uint256,bool,address[],bool)"
+LINE_T="(uint256,bytes32,uint256,bool,address[])"
 V_T="(address,address,uint64,uint256,bytes32)"
-claim_one() { # label index entry amount holders cumulative [credit]
-  local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6 credit=${7:-false}
+claim_one() { # label index entry amount holders cumulative
+  local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6
   local ep; ep=$(cast call --rpc-url $RPC $SET "epoch()(uint64)" | cut -d" " -f1)
-  local line="($idx,$ent,$amt,true,$holders,$credit)"
+  local line="($idx,$ent,$amt,true,$holders)"
   local leaf; leaf=$(cast call --rpc-url $RPC $SET "lineLeaf($LINE_T)(bytes32)" "$line")
   local v="($PAYER,$PAGENT,$ep,$cum,$leaf)"
   local dig; dig=$(cast call --rpc-url $RPC $SET "voucherDigest($V_T)(bytes32)" "$v")
@@ -111,12 +111,6 @@ claim_one "claim: a later line, no server" 1 $(entry r1) $CENT "[]" $((2 * CENT)
 claim_one "claim: a line naming one server (first for that server)" 2 $(entry r2) $CENT "[$SERVER]" $((3 * CENT))
 claim_one "claim: a line naming one server (later)" 3 $(entry r2) $CENT "[$SERVER]" $((4 * CENT))
 
-row "== trial credit (R9.21 to R9.23): the payer holds the 5.00 eligibility deposit ==" ""
-send "deposit 4 USDC more (past the 5.00 eligibility deposit)" $K4 $SET "deposit(uint256)" 4$EU
-send "(devnet) mint USDC to the sponsor" $K0 $USDC "faucet(address,uint256)" $(addr $K6) 1$EU
-send "approve Settlement for USDC (sponsor, once)" $K6 $USDC "approve(address,uint256)" $SET $(cast max-uint)
-send "grantCredit 0.10 (the cap, first for a payer)" $K6 $SET "grantCredit(address,uint256)" $PAYER $((10 * CENT))
-claim_one "claim: a credit line (pays nobody, returns to the sponsor)" 4 $(entry r2) $CENT "[$SERVER]" $((5 * CENT)) true
 send "requestWithdraw" $K4 $SET "requestWithdraw(uint256)" $((50 * CENT))
 warp_days 2
 send "withdraw (two epochs later)" $K4 $SET "withdraw()"

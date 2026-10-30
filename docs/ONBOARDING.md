@@ -29,13 +29,11 @@ sequenceDiagram
     W->>Sp: POST /sponsor/v1/signup with the Privy tokens and the link
     N->>Sp: GET /sponsor/v1/terms, POST /delegate with a 7702 authorization
     Sp->>Ch: type-4 transaction, the node's key now points at UnbrowseAccount
-    N->>Sp: relay 1, register; relay 2, its metadata in one batch
+    N->>Sp: relay 1, register, then relay 2, its metadata in one batch
     Sp->>Ch: execute(calls) at the node's address, the sponsor's gas
-    O->>N: sends 5 USDC of their own, and a little gas
-    N->>Sp: relay 3, approve and deposit the 5 USDC, kept as its call deposit
-    N->>Sp: POST /sponsor/v1/credit
-    Sp->>Ch: grantCredit(node, 0.10 USDC), once the chain shows the deposit
-    Note over N,Ch: every later write is the node's own gas; trial credit pays the first fees, and listed routes earn
+    O->>N: sends USDC of their own, and a little gas
+    N->>Sp: relay 3, approve and deposit up to deposit_floor_usdc, kept as its call deposit
+    Note over N,Ch: every later write is the node's own gas, fees are paid from the deposit, and listed routes earn
 ```
 
 ---
@@ -48,7 +46,7 @@ is `unbrowse-node`). The first start makes the **root key** and keeps it in the 
 `~/.unbrowse/root.key` on a machine with no desktop session ([ARCHITECTURE.md §6](ARCHITECTURE.md#6-keys-and-the-vault)).
 
 The root key's address is **the node's address**. It signs every write the node makes and pays their gas, and it
-holds the node's Settlement roles: its deposit, its fee credit, its listings, its earnings. It is not your Privy
+holds the node's Settlement roles: its deposit, its listings, its earnings. It is not your Privy
 wallet (§2).
 
 Which chain a fresh install runs on is set when the release is built (`UNBROWSE_DEFAULT_CHAIN`, `build_config.rs`): a
@@ -110,21 +108,16 @@ on a devnet or a node with gas they have no way to link yet.
 ## 3. The sponsored start
 
 On a live chain a new node's key holds no gas, and a new owner is never sent USDC to spend as they like. The protocol
-spec gives a new identity two things (R9.20 to R9.23, `app/src/sponsor.rs`; the sponsor is the site's worker,
-`{site}/sponsor`):
-
-- **The gas of its first three writes**: registering its node, setting its on-chain metadata, and its first deposit.
-  Each is one relayed batch. After those the node pays its own gas for everything.
-- **$0.10 of trial credit** in Settlement, once you have funded the node's **$5.00 eligibility deposit** yourself.
-  That deposit is your own money and stays the node's call deposit, what your agents' fetches are paid from; you can
-  withdraw it like any deposit. The credit pays only route fees, and a fetch it pays pays nobody, so the node serving
-  it may decline it.
+spec gives a new identity one thing (R9.20, `app/src/sponsor.rs`; the sponsor is the site's worker,
+`{site}/sponsor`): **the gas of its first three writes**, registering its node, setting its on-chain metadata, and its
+first deposit. Each is one relayed batch. After those the node pays its own gas for everything. There is no trial
+credit (removed by the owner on 31 October 2026): every fee the node pays comes from its own deposit.
 
 So getting started is: sign up (no money), let the node register and say where it is on the sponsor's gas, send the
-node's address **5 USDC of your own plus a little for gas** (`funding` says how much, `fund_usdc`; on Arc the gas is
-USDC too), and the node deposits the 5 and asks for its credit by itself. The amounts are the landing site's
-`CREDIT_USDC` and `DEPOSIT_USDC` (`wrangler.jsonc`); what the start costs the sponsor is in
-[MONEY.md §5](MONEY.md#5-sponsored-start).
+node's address **some USDC of your own plus a little for gas** (`funding` says how much, `fund_usdc`; on Arc the gas is
+USDC too), and the node deposits it by itself, on the sponsor's gas the first time. That deposit is your own money and
+stays the node's call deposit, what your agents' fetches are paid from; you can withdraw it like any deposit. What the
+start costs the sponsor is in [MONEY.md §5](MONEY.md#5-sponsored-start).
 
 **Signing up.** When the link page was opened with `sponsor=`, it posts `POST /sponsor/v1/signup` once the link is
 signed, with the owner's Privy access token and identity token. The worker checks the access token, that the identity
@@ -167,17 +160,15 @@ where to get gas and that its sponsored writes are used, without asking the spon
 sponsor (402 that write is used or costs more than one write may, 403 not one of the three, 409 a nonce or a deadline,
 which the node signs again once) is sent by the node itself when it can pay.
 
-**The deposit and the credit.** While the sponsor still owes the node credit, the node's background pass deposits the
-eligibility deposit whole, once the wallet holds all of it and the gas it keeps, and no less (`main.rs` `top_up`,
-`chain::top_up`): a smaller first deposit would earn nothing. Then it asks `POST /sponsor/v1/credit`
-(`sponsor::credit_tick`); the sponsor reads the registry and Settlement itself, and grants the credit, or says why not
-(no identity yet, the deposit short, the day's credit given out), and the node asks again ten minutes later.
+**The first deposit.** The node's background pass moves the USDC its wallet holds into its deposit, up to
+`deposit_floor_usdc` (0.5) and always leaving the gas it keeps (`main.rs` `top_up`, `chain::top_up`). The first time,
+that deposit is the third sponsored write.
 
 **Where you stand.** `unbrowse-node start-funds` says it, and signs up when the node isn't set up yet: it opens the
 page and waits up to 30 minutes for the link and the delegation (`main.rs` `start_funds_cli`). The `funding` owner
-command answers the same for the windows: whether the key can pay, the writes left, the deposit made and to make,
-how much to send, the credit offered, owed and held, and why the sponsor last refused. The web window's Welcome shows
-it as three steps: the sponsored start, your deposit, the trial credit. The sponsor's own view is
+command answers the same for the windows: whether the key can pay, the writes left, the deposit made against the floor it keeps
+(`deposit_floor_usdc`, `deposited_usdc`), how much to send to reach it (`fund_usdc`), and why the sponsor last refused.
+The web window's Welcome shows it as one step, the sponsored start, which covers the three writes. The sponsor's own view is
 `GET /sponsor/v1/node/<address>`.
 
 **Not live yet.** Neither Arc network file names a deployment yet (`unbrowse-node/app/networks/arc-testnet.json`,
@@ -194,7 +185,7 @@ off until the operator deploys and sets its contracts ([OPERATIONS.md](OPERATION
 2. **Learn routes.** The agent says what it wants with `unbrowse_do` and a page that does it; the node learns the
    route once and calls it after that ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever)).
 3. **Pay for others' routes.** When another node lists a route for the page's site, the node fetches its body and pays
-   its fee by itself, up to `max_fetch_usdc` (0.05 USDC). Trial credit pays the first fees, and pays the server nothing
+   its fee by itself, up to `max_fetch_usdc` (0.05 USDC), from its deposit
    ([SHARING.md §3](SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body)).
 4. **Join the network.** On the sponsor's gas the first time, the node registers its ERC-8004 identity once, publishes
    where it is, and joins ([NETWORK.md](NETWORK.md)).
@@ -215,8 +206,7 @@ off until the operator deploys and sets its contracts ([OPERATIONS.md](OPERATION
 | When | What to do |
 |---|---|
 | Its three sponsored writes are made | Send native USDC to the node's address (`unbrowse-node wallet address --copy`). On Arc testnet it is free from Circle's faucet, https://faucet.circle.com (`arc::ARC_TESTNET.faucet`); on Arc mainnet it is real USDC. Every write after the three (listing, agent keys, claims, holds, withdrawals, the bond) is paid from it |
-| The trial credit | Send the node 5 USDC of your own plus a little gas (`funding`'s `fund_usdc`): it deposits the 5 whole as its call deposit, which stays yours, and then gets 0.10 USDC of trial credit (§3) |
-| The credit is spent and agents keep paying fees | Hold Settlement's USDC at the node's address. While the credit and the deposit together are below `deposit_floor_usdc` (0.5), the node moves it into the deposit itself, once a pass, always leaving `gas_reserve_usdc` (0.25) for gas (`main.rs` `top_up`, `chain::top_up`). Or deposit by hand: Wallet, "Add to deposit" |
+| Its first deposit, and agents keep paying fees | Hold Settlement's USDC at the node's address (`funding`'s `fund_usdc` says how much to send). While the deposit is below `deposit_floor_usdc` (0.5), the node moves it into the deposit itself, once a pass, always leaving `gas_reserve_usdc` (0.25) for gas (`main.rs` `top_up`, `chain::top_up`). Or deposit by hand: Wallet, "Add to deposit" |
 | You want the earnings | `withdrawVested` once they vest, in the window's Wallet |
 | You didn't get the sponsored start | `unbrowse-node start-funds` says why. Each Privy user, node and owner wallet signs up once ever |
 

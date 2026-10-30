@@ -26,15 +26,15 @@ testnet or mainnet yet: both network files have `"deployment": null` (`unbrowse-
 | §6 The entry bond, capacity and forfeit | 8 | 8 | 3 | 3 | 1 | 0 | 23 |
 | §7 Serving | 9 | 9 | 1 | 1 | 7 | 0 | 27 |
 | §8 Bounties | 0 | 0 | 0 | 21 | 4 | 0 | 25 |
-| §9 Supply, allocation and distribution | 0 | 3 | 5 | 13 | 10 | 2 | 33 |
+| §9 Supply, allocation and distribution | 0 | 3 | 3 | 12 | 13 | 2 | 33 |
 | §10 What no version may change | 8 | 1 | 2 | 3 | 2 | 1 | 17 |
 | §11 Launch | 0 | 0 | 0 | 1 | 13 | 0 | 14 |
-| **All** | **25** | **21** | **11** | **42** | **37** | **3** | **139** |
+| **All** | **25** | **21** | **9** | **41** | **40** | **3** | **139** |
 
-Of the 37 n/a, 12 are rules the spec marks removed (R7.2, R7.7, R7.8, R7.10, R7.14, R9.6, R9.7, R9.10, R9.11,
-R9.12a, R9.13, R11.2). The other 25 are launch, governance, disclosure or owner decisions.
+Of the 40 n/a, 15 are rules the spec marks removed (R7.2, R7.7, R7.8, R7.10, R7.14, R9.6, R9.7, R9.10, R9.11,
+R9.12a, R9.13, R9.21, R9.22, R9.23, R11.2). The other 25 are launch, governance, disclosure or owner decisions.
 
-Annex A: of 122 parameters, 26 match the code, 4 match in part, 9 have another value in the code, 63 have nothing in
+Annex A: of 117 parameters, 27 match the code, 4 match in part, 6 have another value in the code, 60 have nothing in
 the code yet, 18 are launch or owner decisions the code doesn't hold, and 2 are unknown. Annex C: of the 25 open
 parameters, the code has already settled 5 (`supply.decimals`, `liveness.reports`, `privacy.relay`, `escrow.wait`,
 `escrow.unclaimed`).
@@ -47,24 +47,21 @@ parameters, the code has already settled 5 (`supply.decimals`, `liveness.reports
 2. **The contracts have two privileged roles** (R10.3). The deployer is `admin`, the only address that can bind a
    domain to an owner, so it decides who receives each site's 30% escrow. It is also `platform`, which can name
    another pool at any time; every withholding and burn swap goes through that pool.
-3. **The sponsored start pays contributors real USDC** (R9.17, R9.21, R9.22). The spec's trial credit "pays nobody"
-   and needs a $5 deposit. The built credit is 0.5 USDC from the sponsor's wallet, needs no deposit, and splits like
-   any fee. Its size and the 0.25 USDC gas budget are the sponsor's off-chain terms, which it can change at any time.
-4. **There is no refund right** (R10.4, R7.6). Failed lines can't be claimed by anyone, so a failure costs every payer
+3. **There is no refund right** (R10.4, R7.6). Failed lines can't be claimed by anyone, so a failure costs every payer
    nothing and burns nothing, where the spec charges payers without the right in full and burns the serving share.
-5. **There is no fraud proof** (R6.15, R6.16), so nothing is ever forfeited and frauds never raise the join price
+4. **There is no fraud proof** (R6.15, R6.16), so nothing is ever forfeited and frauds never raise the join price
    (R6.6). The bond is keyed by the node key's address, not by its ERC-8004 identity (R6.2), and Settlement doesn't
    notice an identity changing owner (R6.21).
-6. **Nothing of the token's side is in this repository** (§8, §9). There are no bounties, rewards reserve, genesis
+5. **Nothing of the token's side is in this repository** (§8, §9). There are no bounties, rewards reserve, genesis
    allocation, team or treasury locks, partner bonds or trade tax. The mainnet UNB's source isn't here, so its supply
    and mint can't be checked (R9.1, R10.2).
-7. **Capacity isn't enforced** (R6.12). `Bond.capacity` is written and fuzzed; nothing calls it.
-8. **Writes aren't reimbursed** (R6.18, R6.19). The sponsor pays gas for free within its budget, and claimants pay
+6. **Capacity isn't enforced** (R6.12). `Bond.capacity` is written and fuzzed; nothing calls it.
+7. **Writes aren't reimbursed** (R6.18, R6.19). The sponsor pays the first three writes' gas for free, and claimants pay
    their own gas outside the payout.
-9. **Liveness is each node's own** (R7.11, R7.21). A caller sets an entry aside from its own failed tries, at once and
+8. **Liveness is each node's own** (R7.11, R7.21). A caller sets an entry aside from its own failed tries, at once and
    in memory. It takes a site's listings from one source when only one answers. Kademlia queries have no per-peer
    limit (R7.18, R7.26).
-10. **UNB's decimals are already fixed** at 18 (R9.2); the spec leaves them open.
+9. **UNB's decimals are already fixed** at 18 (R9.2); the spec leaves them open.
 
 ## Where the evidence lives
 
@@ -117,7 +114,7 @@ parameters, the code has already settled 5 (`supply.decimals`, `liveness.reports
 | R7.2 | Removed (no ring) | | **n/a** | Removed |
 | R7.3 | A host or seeder needs no bond or record; paid as a server; a silent provider is dropped | client | **built** | `_payHolders` pays a named server with no hold or bond (`test_servingShare_aReleasedHoldStillPaysTheNamedServer`); `Providers::failed` |
 | R7.4 | The server sees which body; a client MAY fetch through a relay; how is OPEN | client | **n/a** | Open (`privacy.relay`). Bodies are fetched straight from the provider (`Net::fetch_body`) |
-| R7.5 | A body is released only on payment: a voucher covering the fee after checking the deposit, pending withdrawals, the agent key and the refund right; or a pay-on-fetch authorisation | client | **partly** | `share::release` → `network::verify_body_voucher` (`check_body_voucher`, `chain::check_agent`, `chain::spendable` with credit, epoch, nonce). Not built: the refund-right check and pay-on-fetch (R4.30) |
+| R7.5 | A body is released only on payment: a voucher covering the fee after checking the deposit, pending withdrawals, the agent key and the refund right; or a pay-on-fetch authorisation | client | **partly** | `share::release` → `network::verify_body_voucher` (`check_body_voucher`, `chain::check_agent`, `chain::spendable`, epoch, nonce). Not built: the refund-right check and pay-on-fetch (R4.30) |
 | R7.6 | The server of a passed line gets 5%; on a refund-right failure that share burns; no cost floor | contract | **partly** | `HOLDERS_PCT` 5, `_payHolders`, an unserved share burns with the remainder; `test_servingSharePaysTheNodeThatServed`, `test_claim_noHolders_theirShareBurns`. Differs: failed lines can't be claimed at all (`_claim` reverts `LineFailed`), so nothing burns |
 | R7.7 | Removed (no holder sets) | | **n/a** | Removed |
 | R7.8 | Removed | | **n/a** | Removed |
@@ -193,16 +190,16 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | R9.12 | Team and treasury lines unlock by locks of 3, 3 and 6 months | contract | **not built** | |
 | R9.12a | Removed | | **n/a** | Removed |
 | R9.13 | Removed | | **n/a** | Removed |
-| R9.14 | The reserve pays only bounty rewards, the late match, onboarding, partner bonds and its roots; never earnings or a liquid airdrop | contract | **not built** | No reserve. The sponsored start is paid from the sponsor's own wallet (`grantCredit`) |
+| R9.14 | The reserve pays only bounty rewards, the late match, onboarding, partner bonds and its roots; never earnings or a liquid airdrop | contract | **not built** | No reserve. The sponsored start's gas is paid from the sponsor's own wallet |
 | R9.15 | The reserve pays out at most its allocation | contract | **not built** | |
 | R9.16 | The reserve has no time limit; the pilot uses a test token | | **n/a** | Launch. The test token exists (`UNB`); the reserve doesn't |
-| R9.17 | Onboarding from the reserve under UNB budgets of 50,000 / 35,000 / 15,000 an epoch; help paid in USDC from reserve sales through the pool | contract | **differs** | The sponsor (the landing site's worker, outside this repo) pays from its own USDC: a 0.5 USDC fee credit by `grantCredit` and up to 0.25 USDC of gas a signup (`sponsor::Terms` `credit_usdc`, `budget_usdc`; test `a_node_with_no_gas_starts_through_the_sponsor`). No UNB budget, no pool sales |
+| R9.17 | Onboarding from the reserve under a UNB budget of 50,000 an epoch, all for sponsored first writes; help paid in USDC from reserve sales through the pool | contract | **differs** | The sponsor (the landing site's worker, outside this repo) pays the gas of the three writes from its own USDC, at most 0.1 USDC a write, under a daily cap in USDC (test `a_node_with_no_gas_starts_through_the_sponsor`). No UNB budget, no pool sales |
 | R9.18 | Onboarding over the network's life at most 20,000,000 UNB | contract | **not built** | No cap on chain |
 | R9.19 | Within a budget, identities are granted in order and the rest wait | contract | **unknown** | The rationing would be the worker's daily cap (`docs/ONBOARDING.md` §3), whose code is in unbrowse-landing. Decided by reading `worker/sponsor.js` there |
-| R9.20 | A new identity's first 3 writes gas-sponsored through a paymaster; later writes through a relayer | client | **differs** | EIP-7702 delegation to `UnbrowseAccount`; the sponsor pays any allowlisted write (`Terms::allows`) until the 0.25 USDC budget is spent, not three writes; then the node pays its own gas (`sponsor::would_relay`, `rpc::mined!`) |
-| R9.21 | Trial credit $0.10 (5× with proof of personhood) for an identity with the eligibility deposit; non-transferable; pays only calls | contract | **differs** | 0.5 USDC per Privy signup, no deposit, no proof of personhood. As the spec says, the credit pays only fees and nothing withdraws it (`_claim` spends credit first; `test_credit_aWithdrawalNeverTouchesCredit`) |
-| R9.22 | A call paid from trial credit pays nobody | contract | **differs** | A fee paid from credit splits like any other: contributor, escrow, platform, server, burn (`_claim`; `test_credit_aClaimDrawsOnCreditBeforeTheDeposit`) |
-| R9.23 | The eligibility deposit is $5.00 | contract | **not built** | No deposit is asked before credit |
+| R9.20 | A new identity's first 3 writes gas-sponsored through a paymaster; later writes through a relayer | client | **differs** | EIP-7702 delegation to `UnbrowseAccount`, no paymaster: the sponsor relays exactly the three (registering, metadata, the first deposit; `sponsor::offer`, `Write::ALL`); then the node pays its own gas directly, not through a relayer (`rpc::mined!`) |
+| R9.21 | Removed (trial credit removed by the owner, 2026-10-31) | | **n/a** | Removed. Settlement has no `grantCredit` or `creditOf` |
+| R9.22 | Removed (trial credit removed by the owner, 2026-10-31) | | **n/a** | Removed |
+| R9.23 | Removed (trial credit removed by the owner, 2026-10-31) | | **n/a** | Removed. No deposit is asked before the sponsored start; the first deposit is the third sponsored write |
 | R9.24 | The reserve MAY lend bonds only to named partners | contract | **not built** | |
 | R9.25 | Anyone MAY recall a partner bond idle 14 epochs | contract | **not built** | |
 | R9.26 | Partner bonds at most 30% of the reserve's allocation | contract | **not built** | |
@@ -352,14 +349,9 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `bounty.match_daily` | not set | | not built |
 | `bounty.deadline_range` | not set | | not built |
 | `bounty.minimum` | not set | | not built |
-| `onboarding.daily` | 50,000 UNB | no UNB budget; the sponsor's per-signup terms in USDC (R9.17) | no |
-| `onboarding.writes_daily` | 35,000 UNB | | not built |
-| `onboarding.credits_daily` | 15,000 UNB | | not built |
+| `onboarding.daily` | 50,000 UNB, all for sponsored first writes | no UNB budget; the sponsor's daily gas cap in USDC (R9.17) | no |
 | `onboarding.lifetime_cap` | 20,000,000 UNB | | not built |
-| `onboarding.sponsored_writes` | 3 | any allowlisted write within a 0.25 USDC gas budget (`sponsor::Terms`) | no |
-| `onboarding.credit` | $0.10 | 0.5 USDC (`sponsor::Terms` `credit_usdc`; the worker's `CREDIT_USDC`) | no |
-| `onboarding.credit_times` | 5 | no proof of personhood | not built |
-| `onboarding.eligibility_deposit` | $5.00 | none asked | no |
+| `onboarding.sponsored_writes` | 3 | 3 (`sponsor::Write::ALL`: identity, metadata, first deposit) | yes |
 | `onboarding.daily_alternative` | 20,000 UNB | | n/a |
 | `partner.loan_cap` | 30% | no partner bonds | not built |
 | `partner.idle_recall` | 14 epochs | | not built |

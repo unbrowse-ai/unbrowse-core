@@ -399,7 +399,7 @@ sequenceDiagram
     Owner->>SC: authorizeAgent(key, cap per epoch, expiry)
     Note over Agent: each paid fetch adds a receipt line,<br/>the agent key signs a running voucher
     Owner->>SC: claim / claimBatch(voucher, signature, lines, proofs)
-    SC->>SC: draw each fee from the fee credit first, then the deposit
+    SC->>SC: draw each fee from the payer's deposit
     SC->>SC: split each fee 55 / 30 / 5 / 5 / 5
     SC->>Pool: buy UNB for short bonds and for the burn
     Note over SC: earnings vest 14 epochs, then withdrawVested
@@ -425,7 +425,7 @@ pie showData
 | 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
 | 5% | bought-and-burned | the remainder, so the five always sum to the fee; buys UNB through the pool and burns it |
 
-**What the contract enforces:** credits move only against a voucher the payer's agent signed, capped by the key's cap
+**What the contract enforces:** a deposit moves only against a voucher the payer's agent signed, capped by the key's cap
 per epoch and the payer's deposit; a voucher for epoch `e` is claimable in `e` and `e + 1`; a withdrawal waits two
 epochs, so a payer can't leave ahead of vouchers it signed; each line is spent once. The split, vesting and bond
 parameters are constants; the tokens are fixed per deployment; only the platform may replace the pool. Every action

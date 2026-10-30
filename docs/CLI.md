@@ -120,7 +120,7 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 
 | Command | What it does and prints |
 |---|---|
-| `start-funds` | **Running node.** On a live chain where the node's key can't pay gas: says where it stands with the sponsor (whether its key is set up, its sponsored writes left, the $5.00 deposit to send and the trial credit it earns); when it isn't set up, opens the sign-in page, prints it, and waits up to 30 minutes for the link and the delegation. On a devnet, or with gas, says there's nothing to get ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)) |
+| `start-funds` | **Running node.** On a live chain where the node's key can't pay gas: says where it stands with the sponsor (whether its key is set up, its sponsored writes left, and the USDC to send for its first deposit); when it isn't set up, opens the sign-in page, prints it, and waits up to 30 minutes for the link and the delegation. On a devnet, or with gas, says there's nothing to get ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)) |
 
 ### telemetry
 
@@ -287,7 +287,7 @@ JPEG. An unknown command is refused.
 | `wallet_phrase` | | The 24-word recovery phrase |
 | `wallet_restore` | `{words}` | Restores the root key from them |
 | `chain_status` | | Whether the chain is up, its error, RPC, network and deployment |
-| `wallet` | | Balances, deposit, credit, bond, vesting |
+| `wallet` | | Balances, deposit, bond, vesting |
 | `faucet` | `{amount}` | Mints test tokens: only the token's owner, so a devnet's |
 | `deposit` | `{amount}` | Deposits Settlement USDC |
 | `request_withdraw` | `{amount}` | Asks to withdraw; it waits 2 epochs |
