@@ -97,6 +97,16 @@ pub const ROOT_ANCHORS: [u8; 94] = alloy::hex!(
     "00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d"
     "00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16"
 );
+/// The slots in an epoch of the devnet's Anvil: 0, so its blocks are final as they are made, as Arc's are, unless
+/// `UNBROWSE_DEVNET_EPOCH_SLOTS` names more, as a test of a chain whose blocks become final later does (Anvil's
+/// finalized block is then two epochs behind its head). Read when the devnet's Anvil starts.
+fn devnet_epoch_slots() -> Result<u64, String> {
+    match std::env::var("UNBROWSE_DEVNET_EPOCH_SLOTS").ok().filter(|v| !v.trim().is_empty()) {
+        None => Ok(0),
+        Some(v) => v.trim().parse().map_err(|_| format!("UNBROWSE_DEVNET_EPOCH_SLOTS={v} isn't a number of slots")),
+    }
+}
+
 /// What a stand-in pool is seeded with when its deployer mints both tokens, in whole tokens of each: one USDC a UNB,
 /// deep enough that a day of a devnet's claims barely moves it (Settlement refuses a swap that would move it 1%).
 const POOL_SEED: u64 = 1_000_000;
@@ -682,6 +692,9 @@ impl Chain {
             // Loopback only, and no CORS: a web page in a browser on this machine can't drive the chain the node
             // trusts for its agents' caps, its listings and its fees.
             anvil.args(["--host", "127.0.0.1", "--port", &port().to_string(), "--no-cors", "--silent", "--state-interval", "5"]);
+            // Anvil's finalized block runs two epochs behind its head; with none, each block is final as it is made,
+            // as Arc's are, so a write the devnet mines counts at once (`rpc::finalized`).
+            anvil.args(["--slots-in-an-epoch", &devnet_epoch_slots()?.to_string()]);
             match devnet_fork().await {
                 // The fork brings the network's chain ID, base fee and contracts.
                 Some(n) => anvil.args(["--fork-url", n.rpc]),
@@ -1561,15 +1574,17 @@ pub async fn hold(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, o
     Ok(tx)
 }
 
-/// Whether `holder` is registered on-chain as a holder of the entry `entry_id_hex`.
+/// Whether `holder` is registered on-chain as a holder of the entry `entry_id_hex`, as of the chain's final block: a
+/// hold or release in a block that may still be dropped isn't yet what `held.json` follows.
 pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> Result<bool, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
-    LeanSettlement::new(d.settlement, &p).holding(holder, id).call().await.map_err(|e| e.to_string())
+    LeanSettlement::new(d.settlement, &p).holding(holder, id).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())
 }
 
-/// The entries `holder` holds on the chain now: those its `HoldStarted` events name, each still held.
+/// The entries `holder` holds on the chain now: those its `HoldStarted` events name, each still held as of the
+/// chain's final block.
 pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections::HashSet<FixedBytes<32>>, String> {
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
@@ -1579,7 +1594,7 @@ pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections
     let mut out = std::collections::HashSet::new();
     for l in logs(&p, filter, d.block, None).await? {
         let Ok(ev) = LeanSettlement::HoldStarted::decode_log(&l.inner) else { continue };
-        if !out.contains(&ev.routeId) && s.holding(holder, ev.routeId).call().await.map_err(|e| e.to_string())? {
+        if !out.contains(&ev.routeId) && s.holding(holder, ev.routeId).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
             out.insert(ev.routeId);
         }
     }
@@ -2232,8 +2247,14 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let mut under_voucher = v.cumulative.saturating_sub(paid);
     for i in open {
         let l = &run.lines[i];
-        if s.spentLine(spent_key(v, line_leaf(l))).call().await.map_err(|e| e.to_string())? {
-            spent.push(i);
+        let key = spent_key(v, line_leaf(l));
+        if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
+            // Marked claimed only once the claim that spent it is final. One in a block that isn't final yet (a claim
+            // given up on before its block was) is neither marked nor sent again: a later pass marks it, or claims it
+            // again if a reorg drops that block.
+            if s.spentLine(key).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
+                spent.push(i);
+            }
         } else if l.amount > if l.credit { credit } else { room } {
             // The deposit may grow again before the window closes: left for a later try.
         } else if l.amount <= under_cap && l.amount <= under_voucher && one_line!(s, v, run.sig, l, run.proofs[i]).call().await.is_ok() {
@@ -2478,8 +2499,16 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     let (mut todo, mut gone) = (Vec::new(), Vec::new());
     for o in all {
         let (v, l) = (o.voucher(), o.line());
-        if now > o.epoch.saturating_add(1) || o.epoch > now || s.spentLine(spent_key(&v, line_leaf(&l))).call().await.map_err(|e| e.to_string())? {
+        let key = spent_key(&v, line_leaf(&l));
+        if now > o.epoch.saturating_add(1) || o.epoch > now {
             gone.push(owed_key(&o));
+            continue;
+        }
+        if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
+            // Let go of once the claim that spent it is final; until then it is kept, and not sent again.
+            if s.spentLine(key).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
+                gone.push(owed_key(&o));
+            }
             continue;
         }
         if one_line!(s, v, o.signature, l, o.proof).call().await.is_ok() {
@@ -3110,6 +3139,7 @@ mod tests {
         let net = &arc::ARC_TESTNET;
         let mut stand_in = Command::new(anvil_bin())
             .args(["--host", "127.0.0.1", "--port", port, "--silent", "--chain-id", &net.chain_id.to_string(), "--base-fee", &arc::BASE_FEE_FLOOR.to_string()])
+            .args(["--slots-in-an-epoch", "0"])
             .spawn()
             .unwrap();
         let mut other_chain = Command::new(anvil_bin()).args(["--host", "127.0.0.1", "--port", other_port, "--silent"]).spawn().unwrap();
