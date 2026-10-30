@@ -645,10 +645,6 @@ fn find_file(tgz: &[u8], path: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }
 
-fn read_file(tgz: &[u8], path: &str) -> Result<Vec<u8>, String> {
-    find_file(tgz, path)?.ok_or_else(|| format!("the package has no {path}"))
-}
-
 /// Unpacks an npm tarball's `package/` into `into`: files and folders only. A path that would land outside it, a link,
 /// or more than a release ever holds is refused.
 pub fn unpack(tgz: &[u8], into: &Path) -> Result<(), String> {
@@ -717,11 +713,13 @@ pub fn choose(t: &Targets, place: &Place) -> (Channel, Option<String>) {
     (channel, Some(want))
 }
 
-/// What a check found: the metadata checked, the channel the node runs, and the version it unpacked, if any.
+/// What a check found: the metadata checked, the channel the node runs and the release it runs there (none while
+/// halted), and the version it unpacked, if any.
 #[derive(Debug)]
 pub struct Checked {
     pub targets: Targets,
     pub channel: Channel,
+    pub want: Option<String>,
     pub unpacked: Option<(String, PathBuf)>,
 }
 
@@ -786,14 +784,10 @@ pub fn check(reg: &str, builtin: &Root, running: &str, machine: &str, versions: 
     let pkg = tarball(&client, reg, METADATA_PACKAGE, &v, None)?;
     let targets = check_metadata(builtin, &|p| find_file(&pkg, p), versions, place.now)?;
     let (channel, want) = choose(&targets, place);
-    set(|s| {
-        s.latest = want.clone().or(s.latest.take());
-        s.min_version = Some(targets.min_version.clone());
-        s.channel = Some(channel.name().into());
-        s.halted = targets.halt.clone();
-    });
     // Never an older release than this one: a channel moved back is a rollback, and isn't followed.
-    let Some(want) = want.filter(|w| newer(w, running)) else { return Ok(Checked { targets, channel, unpacked: None }) };
+    let Some(next) = want.clone().filter(|w| newer(w, running)) else { return Ok(Checked { targets, channel, want, unpacked: None }) };
+    let want_now = want;
+    let want = next;
     let release = targets.releases.get(&want).ok_or_else(|| format!("the update metadata names {want} for {} but has no release of it", channel.name()))?;
     let p = release.platforms.get(machine).ok_or_else(|| format!("{want} has nothing for {machine}"))?;
     let bytes = tarball(&client, reg, &p.name, &want, Some(&p.integrity))?;
@@ -807,7 +801,7 @@ pub fn check(reg: &str, builtin: &Root, running: &str, machine: &str, versions: 
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&part, &dir).map_err(|e| e.to_string())?;
     std::fs::write(versions.join("current"), &want).map_err(|e| e.to_string())?;
-    Ok(Checked { targets, channel, unpacked: Some((want, dir)) })
+    Ok(Checked { targets, channel, want: want_now, unpacked: Some((want, dir)) })
 }
 
 fn now() -> u64 {
@@ -832,6 +826,10 @@ pub fn check_now(node: Option<&crate::Node>) -> Result<Option<(String, PathBuf)>
             Ok(c) => {
                 s.error = None;
                 s.ready = c.unpacked.as_ref().map(|(v, _)| v.clone()).or(s.ready.take());
+                s.latest = c.want.clone().or(s.latest.take());
+                s.min_version = Some(c.targets.min_version.clone());
+                s.channel = Some(c.channel.name().into());
+                s.halted = c.targets.halt.clone();
             }
             Err(e) => s.error = Some(e.clone()),
         }
