@@ -7,6 +7,10 @@ paying, fees and the split, and reports and ranking. Chapters 6 to 11 and the an
 The code read is unbrowse-core `main` at `e8f59f82`. Every "built" below names a code path that was read, not a doc
 that says so. Where the spec and the code disagree, this page says what the code does; the spec is not changed here.
 
+The fee-credit rows (R1.2, R1.33, R3.35 here; R9.17, R9.21 to R9.23 in part 2) were brought up to date on 31 October
+2026, when a credit line stopped paying anyone and its USDC began going to the platform. Spec §70 has since replaced
+those rules with a 0.50 USDC credit and no deposit; the rule texts here are still the 29 October draft's.
+
 - [How to read the tables](#how-to-read-the-tables)
 - [Counts](#counts)
 - [Where the code is](#where-the-code-is)
@@ -42,10 +46,10 @@ is **n/a**.
 | §0 | 7 | 0 | 1 | 2 | 0 | 4 | 0 |
 | §1 | 34 | 8 | 11 | 9 | 3 | 3 | 0 |
 | §2 | 29 | 9 | 12 | 3 | 3 | 2 | 0 |
-| §3 | 37 | 8 | 14 | 5 | 9 | 1 | 0 |
+| §3 | 37 | 9 | 14 | 4 | 9 | 1 | 0 |
 | §4 | 32 | 8 | 0 | 6 | 15 | 3 | 0 |
 | §5 | 22 | 1 | 0 | 0 | 20 | 1 | 0 |
-| **All** | **161** | **34** | **38** | **25** | **50** | **14** | **0** |
+| **All** | **161** | **35** | **38** | **24** | **50** | **14** | **0** |
 
 Chapter 5 is almost wholly unbuilt: the node keeps no ratings, no reputation and no canaries, and picks among a site's
 entries by their words and their fee. Chapter 4's gaps are the refund right, skill and execute lines, site policies
@@ -97,7 +101,7 @@ and fetching are [SHARING.md](../SHARING.md).
 | Rule | Says | Binds | Status | Evidence |
 |---|---|---|---|---|
 | R1.1 | Contributor, server, relayer, index node are roles of one node, one wallet, one identity, one reputation | — | **partly** | One node key lists (`main.rs` `list_route`), serves (`share.rs` `release`) and pays (`api.rs` `call_entry`). Gap: a node relays no one else's writes, plays no index-node role, and has no reputation |
-| R1.2 | A payer pays from its own USDC deposit by vouchers and posts no bond | — | **built** | `LeanSettlement.sol` `_claim` draws from the fee credit, then the deposit; a wallet joins the bond only in `listEntry` (`_join`) |
+| R1.2 | A payer pays from its own USDC deposit by vouchers and posts no bond | — | **built** | `LeanSettlement.sol` `_claim` draws a paid line from the deposit alone (a credit line from the fee credit alone); a wallet joins the bond only in `listEntry` (`_join`) |
 | R1.3 | Listing is free; a contributor is paid only when fetched; its bond fills from payouts | — | **partly** | No bond up front (`test_listing_needsNoBondUpFront`) and withholding fills it (`_withhold`, `test_zeroStart_withholdsHalfIntoBond`). Gap: listing is a chain write that costs gas (R2.15), and the node's own agents pay its fee on every call of a route it listed (`api.rs` `run_route`) |
 | R1.4 | A contributor serves its entries or names hosts; nobody buys a place; servers paid by the serving share | client | **built** | Bodies served by the contributor and by nodes that kept them (`share.rs` `provide`, `release`); the share pays the servers a line names (`LeanSettlement.sol` `_payHolders`). A contributor names no hosts; any keeper seeds |
 | R1.5 | A website posts no bond and earns without knowing the protocol | contract | **built** | `_claim` adds 30% to `escrow[domainHash]` for every claimed line; `test_escrow_bindAndClaim` |
@@ -128,7 +132,7 @@ and fetching are [SHARING.md](../SHARING.md).
 | R1.30 | The app shows exact dollar amounts, and the bond in UNB with a dollar estimate | client | **partly** | `chain.rs` `wallet` gives USDC amounts and the bond in UNB. Gap: no dollar estimate of the bond |
 | R1.31 | Confirm by passkey before a payment over $25, an unreadable amount, signed-in data to another site, a first account | client | **partly** | A payment with a vault card asks the owner in the window: on every route call, and once per checkout page (`api.rs` `ask_to_pay`, `approve_route_payment`, `approve_checkout`). Gap: protocol fees never ask (bounded by `max_fetch_usdc` and the cap instead, `agents.rs`); no threshold, no passkey or biometric; signed-in data to another site is refused (`share.rs` `bound`), not confirmed; a first account isn't asked about |
 | R1.32 | An unanswered confirmation lapses after 5 minutes as declined | client | **built** | `hands.rs` `ASK_WAIT` is 300 s; `NoAnswer` refuses the payment (`api.rs` `ask_to_pay`) |
-| R1.33 | Proof of personhood gates shared bad reports and trial credit | client; contract | **not built** | No proof of personhood. The fee credit (`grantCredit`) is one per Privy signup and pays real shares (R3.35) |
+| R1.33 | Proof of personhood gates shared bad reports and trial credit | client; contract | **not built** | No proof of personhood. The fee credit (`grantCredit`) is one per Privy signup, checked by the sponsor off chain, and pays nobody (R3.35) |
 | R1.34 | Which proofs count is OPEN | — | **n/a** | OPEN (owner) |
 
 ---
@@ -209,7 +213,7 @@ and fetching are [SHARING.md](../SHARING.md).
 | R3.32 | A verified site may set a detail-fee floor with `setSitePolicy` | contract; client | **not built** | No `setSitePolicy` |
 | R3.33 | The client suggests $0.01 a fetch | client | **built** | `main.rs` `STARTING_FEE` 0.01 USDC, set at first listing |
 | R3.34 | Search is free; running is free unless the site set an execute price | client | **partly** | Search pays nothing (`api.rs` `do_search`). Gap: a call of the node's own listed route is billed to its own agent (`run_route`) |
-| R3.35 | A line paid from trial credit pays nobody | contract | **differs** | Credit pays every share like a deposit (`_claim`; `test_credit_aClaimDrawsOnCreditBeforeTheDeposit`) |
+| R3.35 | A line paid from trial credit pays nobody | contract | **built** | A line marked `credit` draws on the credit alone, pays no share and sends its USDC to the platform (`_spendCredit`; `test_credit_aCreditLinePaysNobodyAndItsUsdcGoesToThePlatform`, `test_credit_farmingGainsNothing`, `invariant_creditPaysNobodyAndGoesToThePlatform`). The node never marks a line `credit` yet |
 
 ---
 

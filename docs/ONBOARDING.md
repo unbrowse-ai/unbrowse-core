@@ -33,7 +33,7 @@ sequenceDiagram
     Note over N: registers its identity, joins, lists, claims, each write signed by the node
     N->>Sp: POST /sponsor/v1/relay with a signed Execute
     Sp->>Ch: execute(calls) at the node's address, gas from the node's budget
-    Note over N,Ch: agents' first fees are paid from the credit, and listed routes earn
+    Note over N,Ch: listed routes earn; the credit pays only credit lines, which the node doesn't write yet
 ```
 
 ---
@@ -111,8 +111,10 @@ On a live chain a new node's key holds no gas, so it can't register its identity
 never sent USDC to spend as they like. The platform pays for two things instead, and neither can leave as money
 (`app/src/sponsor.rs`; the sponsor is the site's worker, `{site}/sponsor`):
 
-- **A fee credit** in Settlement (`grantCredit`): USDC that only route fees can spend, before the deposit, and that
-  nothing withdraws.
+- **A fee credit** in Settlement (`grantCredit`), with no deposit asked: USDC that only route fees can spend, and that
+  nothing withdraws. A fee paid from it pays nobody: its USDC goes to the platform, so steering credit to your own
+  listings earns nothing. The node doesn't write credit lines yet, so for now its fees come from the deposit
+  ([MONEY.md §7](MONEY.md#7-known-gaps)).
 - **A gas budget**: the sponsor pays the gas of the node's own Unbrowse writes, up to a budget per signup for the
   node's whole life.
 
