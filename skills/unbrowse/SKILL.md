@@ -87,7 +87,7 @@ unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step s
 
 ## Cards
 
-The owner's payment cards stay in the vault too. `unbrowse_logins` (`GET /v1/logins`, `unb logins`) lists each by its
+The owner's payment cards stay in the vault too. `unbrowse_logins` (`GET /v1/logins`, `unb logins`, `cards()` in the SDKs) lists each by its
 label and last four digits, with a reference for every field a checkout asks for:
 
 ```
