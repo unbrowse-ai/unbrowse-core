@@ -3,7 +3,7 @@ and drive the node's browser by hand when a page needs it."""
 
 from .browser import Browser
 from .client import DEFAULT_NODE, UnbrowseError, UnbrowseNode
-from .models import BrowseReply, CallResult, DoResult, LearnedRoute, Login, Retry, Route, RouteFailure, RouteInput, Whoami
+from .models import BrowseReply, CallResult, DoResult, LearnedRoute, Login, NetworkEntry, NetworkSkipped, Retry, Route, RouteFailure, RouteInput, SkippedEntry, Whoami
 
 __version__ = "0.1.0"
 
@@ -18,6 +18,9 @@ __all__ = [
     "Retry",
     "DoResult",
     "RouteFailure",
+    "NetworkEntry",
+    "NetworkSkipped",
+    "SkippedEntry",
     "LearnedRoute",
     "BrowseReply",
     "Whoami",
