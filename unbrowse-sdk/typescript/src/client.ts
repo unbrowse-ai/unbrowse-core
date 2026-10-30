@@ -1,6 +1,6 @@
 import { Browser, type BrowserOptions } from "./browser.js";
 import { DEFAULT_NODE, UnbrowseError, env, send, trimBase, type Line } from "./http.js";
-import type { BrowseReply, CallOptions, CallResult, DoOptions, DoResult, Json, LearnedRoute, Login, Route, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Route, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -31,7 +31,13 @@ function toRoute(r: any): Route {
     ...(Array.isArray(r.inputs) && { inputs: r.inputs }),
     ...(r.contributor !== undefined && { contributor: r.contributor }),
     ...(r.fee !== undefined && { fee: r.fee }),
+    ...(typeof r.over_max === "string" && { overMax: r.over_max }),
   };
+}
+
+function toSkipped(s: any): NetworkSkipped | null {
+  if (!s || !Array.isArray(s.entries)) return null;
+  return { entries: s.entries.map((e: any) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), why: str(s.why) ?? "" };
 }
 
 function toCall<T>(r: any): CallResult<T> {
@@ -90,8 +96,9 @@ export class UnbrowseNode {
   }
 
   /**
-   * Routes for what you want, by plain words or the site's name. This node's routes first; when it has none, routes
-   * other nodes serve (`remote: true`, cost UNB). An empty query lists every local route.
+   * Routes for what you want, by plain words or the site's name: this node's and other contributors' (`remote: true`,
+   * with their fetch fee; `overMax` on one the owner's maximum rules out), ranked together. An empty query lists
+   * every local route.
    */
   async search(query = ""): Promise<Route[]> {
     const r = await this.request("GET", `/v1/routes?q=${encodeURIComponent(query)}`);
@@ -102,28 +109,33 @@ export class UnbrowseNode {
    * What you want, done: the route that does `goal` is called. When none does yet and you give `url` (a page that
    * does it), the node's browser walks the page once, keeps the call that answers the goal, and calls that; the
    * next `do` with the same goal skips the browser. When the page needs clicks or typing, `how` is `"browse"` and the
-   * page is open in the node's browser for you to drive. A write that fails is answered as it failed, never retried
-   * another way: read `result.retry`.
+   * page is open in the node's browser for you to drive. Before the browser, another contributor's route for the
+   * page's site may do it (`how: "network"`): the node pays its fee itself, with nothing to approve, up to the
+   * owner's per-fetch maximum, and `networkSkipped` names any it passed over for costing more. A write that fails is
+   * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
     const body: Record<string, unknown> = { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}) };
-    if (opts.paysUsd !== undefined) body.pays_usd = opts.paysUsd;
-    if (opts.pays) body.pays = true;
     const r = await this.request("POST", "/v1/do", body, opts.signal);
     const routeFailed = r.route_failed ? { routeId: String(r.route_failed.route_id), error: str(r.route_failed.error) } : null;
-    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed };
-    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result ?? {}), pickedBy: str(r.picked_by), routeFailed };
+    const networkSkipped = toSkipped(r.network_skipped);
+    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped };
+    if (r.how === "network") {
+      const e = r.entry ?? {};
+      const entry = { id: String(e.id ?? ""), contributor: e.contributor ?? "", fee: Number(e.fee ?? 0), listedAs: { site: e.listed_as?.site ?? "", what: e.listed_as?.what ?? "" } };
+      return { how: "network", entry, result: toCall<T>(r.result ?? {}), routeFailed };
+    }
+    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result ?? {}), pickedBy: str(r.picked_by), routeFailed, networkSkipped };
   }
 
   /**
    * Call a route and get the site's answer. Inputs go by the names in the route's `inputs`; values are sent as
    * strings. A call that doesn't pass resolves with `ok: false` rather than throwing: read `retry` before you run a
-   * write again.
+   * write again. Nothing waits for the owner; a network route whose fee is over the owner's per-fetch maximum is
+   * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
     const body: Record<string, unknown> = { inputs: inputStrings(inputs) };
-    if (opts.paysUsd !== undefined) body.pays_usd = opts.paysUsd;
-    if (opts.pays) body.pays = true;
     return toCall<T>(await this.request("POST", `/v1/routes/${encodeURIComponent(routeId)}/call`, body, opts.signal));
   }
 
