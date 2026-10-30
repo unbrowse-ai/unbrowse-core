@@ -198,3 +198,213 @@ pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
     std::env::set_var("UNBROWSE_DEVNET_PORT", anvil_port.to_string());
     *node.chain.deployment.lock().unwrap() = Some(chain::Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
 }
+
+/// A stand-in for the site's sponsor (`worker/sponsor.js`), on this machine: the routes and answers the node reads
+/// (`sponsor`), each acting on the test's Anvil for real with a sponsor key of its own. Sign-up grants the fee credit
+/// through Settlement (`grantCredit`, from USDC the key holds); `delegate` sends the type-4 transaction carrying the
+/// node's authorization; `relay` checks the call against its list, simulates it, checks the budget at the gas price
+/// now, submits `execute` to the node's address and charges what the receipt says it cost. It also serves the sign-in
+/// page and the link relay, and signs the owner up a moment after the link is collected, as the page does.
+pub struct Sponsor {
+    pub site: String,
+    pub key: alloy::signers::local::PrivateKeySigner,
+    pub state: Arc<std::sync::Mutex<SponsorState>>,
+}
+
+#[derive(Default)]
+pub struct SponsorState {
+    /// The terms it answers with.
+    pub terms: serde_json::Value,
+    /// Signed-up nodes and their gas budget left, in wei.
+    pub budgets: std::collections::HashMap<Address, alloy::primitives::U256>,
+    /// What each relayed or delegated transaction cost in gas, by what it was (`delegate`, or the call's name).
+    pub spent: Vec<(String, u64)>,
+    /// Every relay request it was asked, allowed or not.
+    pub asked: usize,
+    /// The node whose link the relay answers for, and the owner who signs it.
+    pub node: Option<String>,
+    pub owner: Option<alloy::signers::local::PrivateKeySigner>,
+}
+
+impl Sponsor {
+    /// Starts the stand-in for the chain at `rpc`, paying for `allowlist` (to, selector, name) with `budget_usdc` of
+    /// gas and `credit_usdc` of fee credit a sign-up, on the network's `delegate` and `settlement`.
+    pub async fn start(rpc: String, delegate: Address, settlement: Address, credit_usdc: f64, budget_usdc: f64, allowlist: Vec<(Address, [u8; 4], &str)>) -> Sponsor {
+        use axum::extract::{Path, State};
+        use axum::routing::{get, post};
+        use axum::Json;
+        let key = alloy::signers::local::PrivateKeySigner::random();
+        let net = &arc::ARC_TESTNET;
+        let terms = serde_json::json!({
+            "chain_id": net.chain_id, "delegate": format!("{delegate:#x}"), "settlement": format!("{settlement:#x}"),
+            "registry": format!("{:#x}", net.identity), "credit_usdc": credit_usdc, "budget_usdc": budget_usdc, "enabled": true,
+            "allowlist": allowlist.iter().map(|(to, sel, name)| serde_json::json!({ "to": format!("{to:#x}"), "selector": format!("0x{}", hex::encode(sel)), "name": name })).collect::<Vec<_>>(),
+        });
+        let state = Arc::new(std::sync::Mutex::new(SponsorState { terms, ..Default::default() }));
+        #[derive(Clone)]
+        struct Ctx {
+            rpc: String,
+            key: alloy::signers::local::PrivateKeySigner,
+            state: Arc<std::sync::Mutex<SponsorState>>,
+            settlement: Address,
+            credit: f64,
+            budget: f64,
+        }
+        let ctx = Ctx { rpc, key: key.clone(), state: state.clone(), settlement, credit: credit_usdc, budget: budget_usdc };
+        type Answer = (axum::http::StatusCode, Json<serde_json::Value>);
+        fn no(code: u16, why: impl Into<String>) -> Answer {
+            (axum::http::StatusCode::from_u16(code).unwrap(), Json(serde_json::json!({ "error": why.into() })))
+        }
+        fn yes(v: serde_json::Value) -> Answer {
+            (axum::http::StatusCode::OK, Json(v))
+        }
+        async fn signup(c: &Ctx, node: Address) -> Answer {
+            if c.state.lock().unwrap().budgets.contains_key(&node) {
+                return no(409, "already signed up");
+            }
+            c.state.lock().unwrap().budgets.insert(node, chain::gas_units(c.budget));
+            let p = ProviderBuilder::new().wallet(c.key.clone()).connect_http(c.rpc.parse().unwrap());
+            let d = chain::Deployment { settlement: c.settlement, usdc_decimals: 6, ..Default::default() };
+            let s = chain::LeanSettlement::new(c.settlement, &p);
+            let usdc = chain::USDC::new(arc::ARC_TESTNET.usdc, &p);
+            let _ = usdc.approve(c.settlement, alloy::primitives::U256::MAX).send().await.unwrap().get_receipt().await.unwrap();
+            let r = s.grantCredit(node, d.usdc_units(c.credit)).send().await.unwrap().get_receipt().await.unwrap();
+            assert!(r.status(), "grantCredit");
+            c.state.lock().unwrap().spent.push(("grantCredit (the sponsor's own)".into(), r.gas_used));
+            yes(serde_json::json!({ "credit_tx": format!("{:#x}", r.transaction_hash), "credit_usdc": c.credit, "budget_usdc": c.budget }))
+        }
+        let app = axum::Router::new()
+            .route("/link/", get(|| async { "the sign-in page" }))
+            .route(
+                "/relay/{nonce}",
+                get(|State(c): State<Ctx>, Path(nonce): Path<String>| async move {
+                    use alloy::signers::SignerSync;
+                    let (node, owner) = {
+                        let st = c.state.lock().unwrap();
+                        (st.node.clone().unwrap(), st.owner.clone().unwrap())
+                    };
+                    let sig = owner.sign_message_sync(crate::link::message(&node, &owner.address().to_string(), &nonce).as_bytes()).unwrap();
+                    // The page signs the owner up once the link is relayed: a moment later, so the node asks first.
+                    let (c2, n) = (c.clone(), node.parse::<Address>().unwrap());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        let _ = signup(&c2, n).await;
+                    });
+                    Json(serde_json::json!({ "owner": owner.address().to_string(), "signature": format!("0x{}", hex::encode(sig.as_bytes())) }))
+                }),
+            )
+            .route(
+                "/sponsor/v1/terms",
+                get(|State(c): State<Ctx>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    let st = c.state.lock().unwrap();
+                    let mut t = st.terms.clone();
+                    // With `?node=`, what is left of that node's budget, as landing PR #7's sponsor answers.
+                    if let Some(left) = q.get("node").and_then(|n| n.parse::<Address>().ok()).and_then(|n| st.budgets.get(&n)) {
+                        t["left_usdc"] = serde_json::json!(chain::gas_f(*left));
+                    }
+                    Json(t)
+                }),
+            )
+            .route(
+                "/sponsor/v1/signup",
+                post(|State(c): State<Ctx>, Json(b): Json<serde_json::Value>| async move { signup(&c, b["node"].as_str().unwrap().parse().unwrap()).await }),
+            )
+            .route(
+                "/sponsor/v1/delegate",
+                post(|State(c): State<Ctx>, Json(b): Json<serde_json::Value>| async move {
+                    use alloy::network::{TransactionBuilder, TransactionBuilder7702};
+                    use alloy::primitives::U256;
+                    let node: Address = b["node"].as_str().unwrap().parse().unwrap();
+                    if !c.state.lock().unwrap().budgets.contains_key(&node) {
+                        return no(403, "not signed up");
+                    }
+                    let a = &b["authorization"];
+                    let delegate: Address = a["address"].as_str().unwrap().parse().unwrap();
+                    let want: Address = c.state.lock().unwrap().terms["delegate"].as_str().unwrap().parse().unwrap();
+                    if delegate != want {
+                        return no(403, "not the network's delegate");
+                    }
+                    let p = ProviderBuilder::new().wallet(c.key.clone()).connect_http(c.rpc.parse().unwrap());
+                    if crate::sponsor::delegated(&p, node, delegate).await.unwrap() {
+                        return yes(serde_json::json!({ "already": true }));
+                    }
+                    let auth = alloy::eips::eip7702::SignedAuthorization::new_unchecked(
+                        alloy::eips::eip7702::Authorization { chain_id: U256::from(a["chain_id"].as_u64().unwrap()), address: delegate, nonce: a["nonce"].as_u64().unwrap() },
+                        a["y_parity"].as_u64().unwrap() as u8,
+                        a["r"].as_str().unwrap().parse().unwrap(),
+                        a["s"].as_str().unwrap().parse().unwrap(),
+                    );
+                    let tx = alloy::rpc::types::TransactionRequest::default().with_to(node).with_authorization_list(vec![auth]);
+                    let r = p.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+                    let cost = U256::from(r.gas_used) * U256::from(r.effective_gas_price);
+                    let mut st = c.state.lock().unwrap();
+                    let left = st.budgets.get_mut(&node).unwrap();
+                    *left = left.saturating_sub(cost);
+                    st.spent.push(("delegate (type-4)".into(), r.gas_used));
+                    yes(serde_json::json!({ "tx": format!("{:#x}", r.transaction_hash) }))
+                }),
+            )
+            .route(
+                "/sponsor/v1/relay",
+                post(|State(c): State<Ctx>, Json(b): Json<serde_json::Value>| async move {
+                    use alloy::primitives::U256;
+                    let node: Address = b["node"].as_str().unwrap().parse().unwrap();
+                    let (terms, left) = {
+                        let mut st = c.state.lock().unwrap();
+                        st.asked += 1;
+                        (st.terms.clone(), st.budgets.get(&node).copied())
+                    };
+                    let Some(left) = left else { return no(403, "not signed up") };
+                    let p = ProviderBuilder::new().wallet(c.key.clone()).connect_http(c.rpc.parse().unwrap());
+                    let delegate: Address = terms["delegate"].as_str().unwrap().parse().unwrap();
+                    if !crate::sponsor::delegated(&p, node, delegate).await.unwrap() {
+                        return no(403, "not delegated");
+                    }
+                    let mut calls = Vec::new();
+                    let mut names = Vec::new();
+                    for call in b["calls"].as_array().unwrap() {
+                        let to: Address = call["to"].as_str().unwrap().parse().unwrap();
+                        let value: U256 = call["value"].as_str().unwrap().parse().unwrap();
+                        let data: Bytes = call["data"].as_str().unwrap().parse().unwrap();
+                        let sel = format!("0x{}", hex::encode(&data[..4.min(data.len())]));
+                        let Some(name) = terms["allowlist"].as_array().unwrap().iter().find(|a| a["to"].as_str().unwrap().parse::<Address>().unwrap() == to && a["selector"] == sel).map(|a| a["name"].as_str().unwrap().to_string()) else {
+                            return no(403, format!("{sel} on {to:#x} isn't sponsored"));
+                        };
+                        if !value.is_zero() {
+                            return no(403, "a sponsored call sends no value");
+                        }
+                        names.push(name);
+                        calls.push(crate::chain::UnbrowseAccount::Call { to, value, data });
+                    }
+                    let deadline = U256::from(b["deadline"].as_u64().unwrap());
+                    let sig: Bytes = b["signature"].as_str().unwrap().parse().unwrap();
+                    let account = crate::chain::UnbrowseAccount::new(node, &p);
+                    let run = account.execute_0(calls, deadline, sig);
+                    let gas = match run.estimate_gas().await {
+                        Ok(g) => g,
+                        Err(e) => return no(409, format!("simulation failed: {e}")),
+                    };
+                    let price = p.get_gas_price().await.unwrap();
+                    let need = U256::from(gas) * U256::from(price);
+                    if need > left {
+                        let (code, mut body) = no(402, "out of budget");
+                        body["need_usdc"] = serde_json::json!(chain::gas_f(need));
+                        body["left_usdc"] = serde_json::json!(chain::gas_f(left));
+                        return (code, body);
+                    }
+                    let r = run.send().await.unwrap().get_receipt().await.unwrap();
+                    let cost = U256::from(r.gas_used) * U256::from(r.effective_gas_price);
+                    let mut st = c.state.lock().unwrap();
+                    let left = st.budgets.get_mut(&node).unwrap();
+                    *left = left.saturating_sub(cost);
+                    st.spent.push((names.join("+"), r.gas_used));
+                    yes(serde_json::json!({ "tx": format!("{:#x}", r.transaction_hash) }))
+                }),
+            )
+            .with_state(ctx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Sponsor { site, key, state }
+    }
+}

@@ -4,13 +4,21 @@
 //! it holds, and every pass after it. Here each request has a bound, a sent write is waited on for a bounded time
 //! (`mined!`), and the node's writes go out one at a time, each with the nonce the chain gives it then, so two writes
 //! made at once never take the same nonce.
+//!
+//! A write the node's key can't pay for on a live network goes to the sponsor instead, when it is one the sponsor pays
+//! for (`sponsor::relay`): the key signs it, and the sponsor submits it to the key's own address and pays its gas. That
+//! is decided here, as each write is sent, so every write the sponsor pays for is sponsored with nothing asked of the
+//! code that makes it.
 
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use alloy::network::EthereumWallet;
+use alloy::consensus::{TxEnvelope, TypedTransaction};
+use alloy::network::{Ethereum, EthereumWallet, NetworkWallet};
+use alloy::primitives::Address;
 use alloy::providers::fillers::BlobGasFiller;
 use alloy::providers::{Provider, WalletProvider};
+use alloy::signers::local::PrivateKeySigner;
 use alloy::transports::http::reqwest;
 
 /// How long one request to the chain may take, and connecting for it. A healthy RPC answers in well under a second;
@@ -49,19 +57,52 @@ impl ProviderBuilder {
         alloy::providers::ProviderBuilder::new().connect_reqwest(CLIENT.clone(), url)
     }
 
-    /// A provider that signs as `wallet`.
-    pub fn wallet(self, wallet: EthereumWallet) -> Signing {
-        Signing(wallet)
+    /// A provider that signs as `key`.
+    pub fn wallet(self, key: PrivateKeySigner) -> Signing {
+        Signing(NodeWallet { wallet: EthereumWallet::from(key.clone()), key })
+    }
+}
+
+/// The wallet every signing provider of the node's holds: alloy's, for transactions, and the key it was made from, so
+/// a write the sponsor relays can be signed by the same key the write would have been sent with (`mined!`).
+#[derive(Clone, Debug)]
+pub struct NodeWallet {
+    wallet: EthereumWallet,
+    key: PrivateKeySigner,
+}
+
+impl NodeWallet {
+    /// The key this wallet signs with.
+    pub fn key(&self) -> &PrivateKeySigner {
+        &self.key
+    }
+}
+
+impl NetworkWallet<Ethereum> for NodeWallet {
+    fn default_signer_address(&self) -> Address {
+        NetworkWallet::<Ethereum>::default_signer_address(&self.wallet)
+    }
+
+    fn has_signer_for(&self, address: &Address) -> bool {
+        NetworkWallet::<Ethereum>::has_signer_for(&self.wallet, address)
+    }
+
+    fn signer_addresses(&self) -> impl Iterator<Item = Address> {
+        NetworkWallet::<Ethereum>::signer_addresses(&self.wallet)
+    }
+
+    async fn sign_transaction_from(&self, sender: Address, tx: TypedTransaction) -> alloy::signers::Result<TxEnvelope> {
+        NetworkWallet::<Ethereum>::sign_transaction_from(&self.wallet, sender, tx).await
     }
 }
 
 /// A provider builder that signs.
-pub struct Signing(EthereumWallet);
+pub struct Signing(NodeWallet);
 
 impl Signing {
     /// alloy's recommended fillers, but the nonce read from the chain for each write rather than counted up from the
     /// first: a provider that sends more than one write would otherwise reuse a nonce another write took between them.
-    pub fn connect_http(self, url: reqwest::Url) -> impl Provider + WalletProvider + Clone {
+    pub fn connect_http(self, url: reqwest::Url) -> impl Provider + WalletProvider<Wallet = NodeWallet> + Clone {
         alloy::providers::ProviderBuilder::new()
             .disable_recommended_fillers()
             .with_gas_estimation()
@@ -76,21 +117,25 @@ impl Signing {
 /// Sends a contract write and waits, a bounded time, for it to be mined: its receipt, or the error, prefixed with what
 /// the write was, returned from the enclosing function. No other write the node makes is in flight meanwhile.
 ///
-/// A write the signer can't pay for on a live network, by its own estimate, isn't sent (`chain::can_pay`).
+/// A write the signer can't pay for on a live network, by its own estimate (`chain::short_of`), isn't sent by the
+/// signer: it goes to the sponsor, which pays for it if it is one of the writes it pays for, and its receipt is waited
+/// on the same way (`sponsor::relay`). One it doesn't pay for is refused, saying the node needs its own gas for it.
 macro_rules! mined {
     ($call:expr, $what:expr) => {{
         let _writing = $crate::rpc::write_turn().await;
         // A match keeps the call's temporaries (the contract it was made from) alive while it is checked and sent.
         match &$call {
             call => {
-                let payer = {
-                    #[allow(unused_imports)]
-                    use alloy::providers::WalletProvider as _;
-                    call.provider.default_signer_address()
-                };
-                $crate::chain::can_pay(call, payer).await.map_err(|e| format!("{}: {}", $what, e))?;
-                let pending = call.send().await.map_err(|e| $crate::rpc::not_sent(&$what.to_string(), e.to_string()))?;
-                pending.with_timeout(Some($crate::rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?
+                #[allow(unused_imports)]
+                use alloy::providers::WalletProvider as _;
+                let payer = call.provider.default_signer_address();
+                match $crate::chain::short_of(call, payer).await.map_err(|e| format!("{}: {}", $what, e))? {
+                    None => {
+                        let pending = call.send().await.map_err(|e| $crate::rpc::not_sent(&$what.to_string(), e.to_string()))?;
+                        pending.with_timeout(Some($crate::rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?
+                    }
+                    Some(short) => $crate::sponsor::relay(call, call.provider.wallet().key(), short).await.map_err(|e| format!("{}: {}", $what, e))?,
+                }
             }
         }
     }};
