@@ -17,7 +17,8 @@ fn in(v: View, kind: []const u8) bool {
         .all => true,
         // "approval" lines are from before the node paid route fees by itself; they stay readable in the log.
         .calls => eq(u8, kind, "call") or eq(u8, kind, "approval"),
-        .money => for ([_][]const u8{ "deposit", "withdraw", "pledge", "claim", "list" }) |k| {
+        // "pledge" lines are from before the one entry bond; they stay readable in the log, as bond lines.
+        .money => for ([_][]const u8{ "deposit", "withdraw", "bond", "pledge", "claim", "list", "body", "network" }) |k| {
             if (eq(u8, kind, k)) break true;
         } else false,
         .node => for ([_][]const u8{ "learn", "key", "vault" }) |k| {
@@ -29,11 +30,17 @@ fn in(v: View, kind: []const u8) bool {
 fn kindWord(kind: []const u8) []const u8 {
     const words = [_][2][]const u8{
         .{ "call", "Route call" }, .{ "approval", "Approval" }, .{ "deposit", "Deposit" },  .{ "withdraw", "Withdrawal" },
-        .{ "pledge", "Pledge" },   .{ "claim", "Claim" },       .{ "list", "Listing" },     .{ "learn", "Learning" },
-        .{ "key", "Agent key" },   .{ "vault", "Vault" },
+        .{ "bond", "Bond" },       .{ "pledge", "Bond" },       .{ "claim", "Claim" },      .{ "list", "Listing" },
+        .{ "learn", "Learning" },  .{ "key", "Agent key" },     .{ "vault", "Vault" },
     };
     for (words) |w| if (std.mem.eql(u8, w[0], kind)) return w[1];
     return kind;
+}
+
+/// The token a line's amount is in. The node calls the field `unb` from before fees were USDC: every amount in it is
+/// USDC (fees, deposits, claims), except a bond line's, which is UNB.
+pub fn unitOf(kind: []const u8) []const u8 {
+    return if (std.mem.eql(u8, kind, "bond") or std.mem.eql(u8, kind, "pledge")) "UNB" else "USDC";
 }
 
 fn resultStatus(r: []const u8) look.Status {
@@ -47,7 +54,7 @@ const cols = [_]look.Col{
     .{ .name = "When", .w = 84, .end = true },
     .{ .name = "What" },
     .{ .name = "Kind", .w = 96 },
-    .{ .name = "UNB", .w = 72, .end = true },
+    .{ .name = "Amount", .w = 104, .end = true },
     .{ .name = "Result", .w = 96 },
     .{ .name = "Time", .w = 64, .end = true },
 };
@@ -134,7 +141,7 @@ fn row(a: *App, c: *ui.Context, r: types.Activity) void {
     {
         const cell = look.cellBox(c, cols[3]);
         defer cell.end();
-        if (r.unb) |u| look.figure(c, fmt.unbSigned(fa, u), false) else look.figure(c, "None", true);
+        if (r.unb) |u| look.figure(c, c.print("{s} {s}", .{ fmt.signed(fa, u), unitOf(r.kind) }), false) else look.figure(c, "None", true);
     }
     {
         const cell = look.cellBox(c, cols[4]);
@@ -156,13 +163,15 @@ fn exportCsv(a: *App, rows: []const types.Activity, v: View) void {
     var out: std.Io.Writer.Allocating = .init(a.gpa);
     defer out.deinit();
     const wr = &out.writer;
-    wr.writeAll("time,who,site,what,kind,result,ms,unb,tx,note\n") catch return;
+    wr.writeAll("time,who,site,what,kind,result,ms,amount,unit,tx,note\n") catch return;
     for (rows) |r| {
         wr.print("{d},", .{r.at}) catch {};
         for ([_][]const u8{ r.who, r.site, r.what, r.kind, r.result }) |f| quote(wr, f);
         if (r.ms) |ms| wr.print("{d}", .{ms}) catch {};
         wr.writeByte(',') catch {};
         if (r.unb) |u| wr.print("{d}", .{u}) catch {};
+        wr.writeByte(',') catch {};
+        if (r.unb != null) wr.writeAll(unitOf(r.kind)) catch {};
         wr.writeByte(',') catch {};
         quote(wr, r.tx orelse "");
         wr.writeByte('"') catch {};
