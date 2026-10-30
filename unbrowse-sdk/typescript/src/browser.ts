@@ -6,6 +6,8 @@ export type BrowserOptions = {
   goal?: string;
   /** Which site's browser to drive, when you pick up one already open. `open()` sets it. */
   site?: string;
+  /** The browsing session, and so the tab, this browser drives. Defaults to the client's (`node.session`). */
+  session?: string;
 };
 
 export type SnapshotOptions = {
@@ -41,6 +43,8 @@ export class Browser {
   /** The site this browser is on, once a page is open. */
   site: string;
   goal: string;
+  /** The browsing session this browser drives: its own tab in the site's browser. */
+  readonly session: string;
   /** Every route this browsing has learned, newest last. */
   readonly learned: LearnedRoute[] = [];
   /** The last reply's route for the goal, if `open` found one. */
@@ -52,6 +56,7 @@ export class Browser {
   ) {
     this.site = opts.site ?? "";
     this.goal = opts.goal ?? "";
+    this.session = opts.session ?? node.session;
   }
 
   /** Any command the node's browser takes, word by word: `run("get", "attr", "@e2", "href")`. */
@@ -60,7 +65,7 @@ export class Browser {
   }
 
   private async runWaiting(args: string[], timeoutMs?: number): Promise<BrowseReply> {
-    const reply = await this.node.browse(args, { site: this.site, goal: this.goal, timeoutMs });
+    const reply = await this.node.browse(args, { site: this.site, goal: this.goal, session: this.session, timeoutMs });
     if (reply.site) this.site = reply.site;
     for (const r of reply.learned) {
       if (!this.learned.some((l) => l.routeId === r.routeId)) this.learned.push(r);
@@ -204,9 +209,13 @@ export class Browser {
     return this.run("reload");
   }
 
-  /** Run JavaScript in the page; the reply's `output` is its result. */
-  eval(js: string): Promise<BrowseReply> {
-    return this.run("eval", js);
+  /**
+   * Run JavaScript in the page; the reply's `output` is its result. A script has 30 s; `timeoutMs` gives it longer, up
+   * to 300 000.
+   */
+  eval(js: string, opts: { timeoutMs?: number } = {}): Promise<BrowseReply> {
+    if (opts.timeoutMs === undefined) return this.run("eval", js);
+    return this.runWaiting(["eval", "--timeout", String(opts.timeoutMs), js], opts.timeoutMs + 60_000);
   }
 
   /** A screenshot, saved on the node's machine; the reply's `output` says where. */

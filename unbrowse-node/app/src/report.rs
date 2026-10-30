@@ -1150,6 +1150,9 @@ mod tests {
         let (r, _) = build(&asked, &cx(&known, Some(last.clone())));
         assert_eq!((r["tool"].clone(), r["route"]["host"].clone()), (json!("unbrowse_call"), json!("api.github.com")));
         assert_eq!(r["last_error"], json!({ "tool": "unbrowse_call", "class": "site", "error": "the site answered 403: blocked for [ip]" }));
+        let mut shown = r.clone();
+        shown.as_object_mut().unwrap().remove("install_id");
+        crate::apischema::check(&crate::apischema::r("ReportContents"), &shown, &crate::apischema::types()).unwrap_or_else(|e| panic!("{shown}: {e}"));
         // An hour later, the last call is someone else's story.
         let stale = Last { at: 1_000_000 - 3600, failure: Some(Failure { at: 1_000_000 - 3600, ..failure }), ..last };
         let (r, _) = build(&asked, &cx(&known, Some(stale)));
@@ -1204,6 +1207,11 @@ mod tests {
         Config { on: true, endpoint: endpoint.into(), timeout: Duration::from_millis(800), version: "1.4.2".into(), install_id: ID.into() }
     }
 
+    /// A reply as `agent-api.json` describes it (`ReportResult`), so the SDKs' types hold for it.
+    fn typed(reply: &Value) {
+        crate::apischema::check(&crate::apischema::r("ReportResult"), reply, &crate::apischema::types()).unwrap_or_else(|e| panic!("{reply}: {e}"));
+    }
+
     fn wrong_data() -> (Value, Counts) {
         let asked = Asked { kind: "wrong_data".into(), summary: "returned another repo".into(), expected: "treg".into(), got: "firecrawl from https://x.com/a?q=secret".into(), ..Asked::default() };
         build(&asked, &cx(&Known::none(), None))
@@ -1219,11 +1227,13 @@ mod tests {
         assert_eq!((reply["report"].clone(), reply["issue"].clone(), reply["new_issue"].clone()), (json!("sent"), json!("https://github.com/unbrowse-ai/unbrowse/issues/7"), json!(true)), "{reply}");
         assert_eq!(reply["scrubbed"]["query"], 1);
         assert!(reply["contents"].get("install_id").is_none(), "the agent is shown what goes public");
+        typed(&reply);
         assert_eq!(got.lock().unwrap()[0], r, "the relay is sent the report as built, install id and all");
         // The same problem again today: not sent, and the issue is named.
         let again = rt.block_on(file(&cfg(&url), r.clone(), c.clone(), "agent", 1_000_100));
         assert_eq!((again["report"].clone(), again["issue"].clone()), (json!("already_sent"), json!("https://github.com/unbrowse-ai/unbrowse/issues/7")));
         assert_eq!(got.lock().unwrap().len(), 1);
+        typed(&again);
         // Tomorrow it counts again.
         let tomorrow = rt.block_on(file(&cfg(&url), r, c, "agent", 1_000_000 + 86_400));
         assert_eq!(tomorrow["report"], "sent");
@@ -1243,6 +1253,7 @@ mod tests {
         assert_eq!(reply["report"], "queued", "{reply}");
         assert!(reply["why"].as_str().unwrap().contains("sends it later"));
         assert_eq!(reply["scrubbed"]["query"], 1, "the reply shows what was scrubbed");
+        typed(&reply);
         let queued: Vec<Queued> = store::read_json(&queue_path());
         assert_eq!(queued.len(), 1);
         // A relay that is down (503) keeps it queued; one that's back takes it and empties the queue.
@@ -1259,6 +1270,7 @@ mod tests {
         let (r2, c2) = build(&Asked { kind: "slow".into(), summary: "took a minute".into(), ..Asked::default() }, &cx(&Known::none(), None));
         let reply = rt.block_on(file(&off, r2, c2, "agent", 1_000_200));
         assert_eq!(reply["report"], "off");
+        typed(&reply);
         assert_eq!(got.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(home);
     }
@@ -1271,6 +1283,7 @@ mod tests {
         let (r, c) = wrong_data();
         let reply = rt.block_on(file(&cfg(&url), r, c, "agent", 1_000_000));
         assert_eq!((reply["report"].clone(), reply["why"].clone()), (json!("refused"), json!("tool is not an allowed value")));
+        typed(&reply);
         assert!(store::read_json::<Vec<Queued>>(&queue_path()).is_empty());
         let _ = std::fs::remove_dir_all(home);
     }

@@ -130,6 +130,15 @@ fn attach_pin_tab_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
     }
 }
 
+/// Unbrowse fork: names the tab a command runs in, from `AGENT_BROWSER_TAB`: the daemon switches to that
+/// tab, making it the first time, before running the command (`actions::enter_tab`). Sessions that share
+/// one browser each act on their own page.
+fn attach_tab_to_command(cmd: &mut serde_json::Value) {
+    if let Some(tab) = env::var("AGENT_BROWSER_TAB").ok().filter(|t| !t.trim().is_empty()) {
+        cmd["tab"] = json!(tab.trim());
+    }
+}
+
 fn attach_input_mode(cmd: &mut serde_json::Value, flags: &Flags) {
     if flags.cli_input_mode {
         cmd["defaultInputMode"] = json!(flags.input_mode);
@@ -1703,6 +1712,7 @@ fn main() {
     attach_plugins_to_command(&mut cmd, &flags.plugins);
 
     attach_pin_tab_to_command(&mut cmd, &flags);
+    attach_tab_to_command(&mut cmd);
     attach_restore_config_to_command(&mut cmd, &flags);
 
     // Validate restore/session persistence name before starting daemon

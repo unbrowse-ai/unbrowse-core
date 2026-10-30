@@ -1365,20 +1365,25 @@ impl BrowserManager {
     }
 
     pub async fn evaluate(&self, script: &str, _args: Option<Value>) -> Result<Value, String> {
+        self.evaluate_within(script, super::cdp::client::COMMAND_TIMEOUT).await
+    }
+
+    /// Unbrowse fork: [`evaluate`](Self::evaluate), waiting up to `within` for the script's answer.
+    pub async fn evaluate_within(&self, script: &str, within: std::time::Duration) -> Result<Value, String> {
         let session_id = self.active_session_id()?.to_string();
 
-        let result: EvaluateResult = self
-            .client
-            .send_command_typed(
-                "Runtime.evaluate",
-                &EvaluateParams {
-                    expression: script.to_string(),
-                    return_by_value: Some(true),
-                    await_promise: Some(true),
-                },
-                Some(&session_id),
-            )
-            .await?;
+        let params = serde_json::to_value(EvaluateParams {
+            expression: script.to_string(),
+            return_by_value: Some(true),
+            await_promise: Some(true),
+        })
+        .map_err(|e| format!("Failed to serialize params: {}", e))?;
+        let result: EvaluateResult = serde_json::from_value(
+            self.client
+                .send_command_within("Runtime.evaluate", Some(params), Some(&session_id), within)
+                .await?,
+        )
+        .map_err(|e| format!("Failed to deserialize CDP response for Runtime.evaluate: {}", e))?;
 
         if let Some(ref details) = result.exception_details {
             let msg = details
@@ -1707,6 +1712,26 @@ impl BrowserManager {
     /// Returns true iff a tab already carries the given label.
     pub fn has_label(&self, label: &str) -> bool {
         self.pages.iter().any(|p| p.label.as_deref() == Some(label))
+    }
+
+    /// Unbrowse fork: the active tab's label, if it has one.
+    pub fn active_label(&self) -> Option<&str> {
+        self.pages.get(self.active_page_index).and_then(|p| p.label.as_deref())
+    }
+
+    /// Unbrowse fork: names the active tab `label` when nobody has it yet: an unlabelled tab showing
+    /// nothing (the blank page a browser starts with). True when it did.
+    pub fn adopt_blank_active(&mut self, label: &str) -> bool {
+        if !is_valid_label(label) || self.has_label(label) {
+            return false;
+        }
+        let Some(page) = self.pages.get_mut(self.active_page_index) else { return false };
+        let blank = matches!(page.url.as_str(), "" | "about:blank" | "chrome://newtab/" | "chrome://new-tab-page/");
+        if page.label.is_some() || !blank {
+            return false;
+        }
+        page.label = Some(label.to_string());
+        true
     }
 
     pub async fn tab_new(
