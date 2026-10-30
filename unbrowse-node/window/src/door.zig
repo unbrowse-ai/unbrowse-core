@@ -17,19 +17,20 @@ pub const Verdict = union(enum) {
 /// The owner commands the web window (app/ui) sends. Anything else the node
 /// answers (exporting a site's cookies, say) never leaves the app from here.
 const sent = [_][]const u8{
-    "activity",         "advance_day",      "agent_create",   "agent_revoke",
-    "agents_list",      "agents_spend",     "board",          "browsers",
-    "call_route",       "chain_status",     "choose_browser", "claim_now",
-    "delete_route",     "delist_all",       "delist_route",
-    "deposit",          "download_browser", "faucet",         "forget_session",
-    "funding",          "link_start",       "link_status",
-    "hold_route",       "identity",         "list_route",     "node_info",
-    "pledge",           "request_unpledge", "request_withdraw", "routes",
-    "routes_on_chain",  "save_settings",    "sessions",       "set_route_fee",
-    "settings",         "share_route",      "share_status",   "sites",
-    "unlink",           "unpledge",         "vault_add",
-    "vault_code",       "vault_import",     "vault_list",     "vault_remove",
-    "vault_rotate",     "wallet",           "withdraw",
+    "activity",         "advance_day",      "agent_create",     "agent_revoke",
+    "agents_list",      "agents_spend",     "board",            "browsers",
+    "call_route",       "chain_status",     "choose_browser",   "claim_now",
+    "delete_route",     "delist_all",       "delist_route",     "deposit",
+    "download_browser", "faucet",           "forget_session",   "funding",
+    "hands",            "hands_give_back",  "hands_input",      "hands_stop",
+    "hands_watch",      "hold_route",       "identity",         "link_start",
+    "link_status",      "list_route",       "node_info",        "post_bond",
+    "request_unbond",   "request_withdraw", "routes",           "routes_on_chain",
+    "save_settings",    "sessions",         "set_pricing",      "settings",
+    "share_route",      "share_status",     "sites",            "unbond",
+    "unlink",           "update_status",    "vault_add",        "vault_code",
+    "vault_import",     "vault_list",       "vault_remove",     "vault_rotate",
+    "wallet",           "withdraw",         "withdraw_vested",
 };
 
 /// The commands that hand the page a secret, or put a new key in the node's
@@ -80,6 +81,17 @@ test "the bridge sends only the commands the window uses" {
     try std.testing.expect(judge("POST", "/owner/") == .refuse);
     try std.testing.expect(judge("POST", "/v1/whoami") == .refuse);
     try std.testing.expect(judge("DELETE", "/owner/routes") == .refuse);
+}
+
+test "the bridge sends the bond, pricing and the owner's hands as the node names them, and never the old pledges" {
+    for ([_][]const u8{ "post_bond", "request_unbond", "unbond", "withdraw_vested", "set_pricing", "hands_input", "update_status" }) |c| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expect(judge("POST", try std.fmt.bufPrint(&buf, "/owner/{s}", .{c})) == .send);
+    }
+    for ([_][]const u8{ "pledge", "request_unpledge", "unpledge", "set_route_fee" }) |c| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expect(judge("POST", try std.fmt.bufPrint(&buf, "/owner/{s}", .{c})) == .refuse);
+    }
 }
 
 test "a command that hands the page a secret waits on the owner" {

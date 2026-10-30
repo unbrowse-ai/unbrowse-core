@@ -4,7 +4,7 @@ import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, Pa
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import type { Agent } from "../core";
 import { useLive, useNode } from "../node";
-import { date, unb } from "../lib/money";
+import { date, amount } from "../lib/money";
 
 export function Access() {
   const node = useNode();
@@ -47,7 +47,7 @@ unb search hn stories`;
                     <ItemContent>
                       <ItemTitle>{a.name}</ItemTitle>
                       <ItemDescription>
-                        Cap {unb(a.cap_unb, { decimals: 0 })} USDC an epoch, key expires {date(a.expires)}
+                        Cap {amount(a.cap_unb, { decimals: 0 })} USDC an epoch, key expires {date(a.expires)}
                       </ItemDescription>
                     </ItemContent>
                   </Item>

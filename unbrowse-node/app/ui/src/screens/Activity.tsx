@@ -6,15 +6,16 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import type { Activity } from "../core";
 import { useLive } from "../node";
 import { Tabs } from "../parts/Tabs";
-import { clock, count, date, short, unb } from "../lib/money";
+import { clock, count, date, short, amount } from "../lib/money";
 
 type View = "all" | "calls" | "money" | "node";
 const views: Record<View, (k: string) => boolean> = {
   all: () => true,
   // "approval" lines are from before the node paid route fees by itself; they stay readable in the log.
   calls: (k) => k === "call" || k === "approval",
-  money: (k) => ["deposit", "withdraw", "pledge", "claim", "list"].includes(k),
-  node: (k) => ["learn", "key", "vault"].includes(k),
+  // "pledge" lines are from before the one entry bond; they stay readable in the log.
+  money: (k) => ["deposit", "withdraw", "bond", "pledge", "claim", "list", "body", "network"].includes(k),
+  node: (k) => ["learn", "key", "vault", "wallet", "hands"].includes(k),
 };
 
 const kindWord: Record<string, string> = {
@@ -22,20 +23,31 @@ const kindWord: Record<string, string> = {
   approval: "Approval",
   deposit: "Deposit",
   withdraw: "Withdrawal",
+  bond: "Bond",
   pledge: "Pledge",
   claim: "Claim",
+  network: "Network route",
+  body: "Served a body",
+  hands: "Your hands",
+  wallet: "Wallet",
   list: "Listing",
   learn: "Learning",
   key: "Agent key",
   vault: "Vault",
 };
 
+/**
+ * The currency of a line's amount. The node calls the field `unb` from before fees were USDC: every amount in it is
+ * USDC (fees, deposits, claims), except a bond line's, which is UNB.
+ */
+export const unitOf = (a: Pick<Activity, "kind">) => (a.kind === "bond" || a.kind === "pledge" ? "UNB" : "USDC");
+
 const resultStatus = (r: string) => (r === "failed" || r === "declined" ? "fail" : r === "passed" || r === "done" ? "ok" : "idle");
 
 function toCsv(rows: Activity[]) {
   const q = (v: unknown) => `"${String(v ?? "").replaceAll('"', '""')}"`;
-  const head = ["time", "who", "site", "what", "kind", "result", "ms", "unb", "tx", "note"];
-  const body = rows.map((r) => [new Date(r.at * 1000).toISOString(), r.who, r.site, r.what, r.kind, r.result, r.ms ?? "", r.unb ?? "", r.tx ?? "", r.note ?? ""].map(q).join(","));
+  const head = ["time", "who", "site", "what", "kind", "result", "ms", "amount", "currency", "tx", "note"];
+  const body = rows.map((r) => [new Date(r.at * 1000).toISOString(), r.who, r.site, r.what, r.kind, r.result, r.ms ?? "", r.unb ?? "", r.unb == null ? "" : unitOf(r), r.tx ?? "", r.note ?? ""].map(q).join(","));
   return [head.join(","), ...body].join("\n");
 }
 
@@ -85,7 +97,7 @@ export function ActivityLog() {
               <TableHead className="text-end">When</TableHead>
               <TableHead className="w-[40%]">What</TableHead>
               <TableHead>Kind</TableHead>
-              <TableHead className="text-end">UNB</TableHead>
+              <TableHead className="text-end">Amount</TableHead>
               <TableHead>Result</TableHead>
               <TableHead className="text-end">Time</TableHead>
             </TableRow>
@@ -109,7 +121,7 @@ export function ActivityLog() {
                     {r.note && <div className="type-body-sm text-text-2">{r.note}</div>}
                   </TableCell>
                   <TableCell className="type-label text-text-2 align-top">{kindWord[r.kind] ?? r.kind}</TableCell>
-                  <TableCell className="text-end data align-top">{r.unb == null ? <span className="text-text-3">None</span> : unb(r.unb, { sign: true })}</TableCell>
+                  <TableCell className="text-end data align-top">{r.unb == null ? <span className="text-text-3">None</span> : `${amount(r.unb, { sign: true })} ${unitOf(r)}`}</TableCell>
                   <TableCell className="align-top"><Status status={resultStatus(r.result)}>{r.result[0].toUpperCase() + r.result.slice(1)}</Status></TableCell>
                   <TableCell className="text-end data align-top">{r.ms != null ? `${count(r.ms)} ms` : <span className="text-text-3">None</span>}</TableCell>
                 </TableRow>

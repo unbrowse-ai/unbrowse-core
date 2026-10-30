@@ -1827,6 +1827,36 @@ mod tests {
         assert!(store::load_route("../x").is_none());
     }
 
+    /// The quoted words between `from` and `to` in `text`.
+    fn quoted(text: &str, from: &str, to: &str) -> std::collections::BTreeSet<String> {
+        let start = text.find(from).expect(from);
+        let end = start + text[start..].find(to).expect(to);
+        text[start..end].split('"').skip(1).step_by(2).filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).map(String::from).collect()
+    }
+
+    /// The web window's page reaches the node only through the app's bridge, which passes on the commands it lists
+    /// (`window/src/door.zig`): every one of them is a command the owner door answers, so a command the node drops
+    /// can't linger in the window as a button that does nothing.
+    #[test]
+    fn every_command_the_bridge_passes_on_is_one_the_node_answers() {
+        // The dispatch's arms: each line that starts with a command's name, up to its `=>`.
+        let main = include_str!("main.rs");
+        let start = main.find("pub async fn owner(").unwrap();
+        let end = start + main[start..].find("_ => Err(OwnerError::Unknown)").unwrap();
+        let answered: std::collections::BTreeSet<String> = main[start..end]
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('"') && l.contains("=>"))
+            .flat_map(|l| quoted(l, "\"", "=>"))
+            .collect();
+        assert!(answered.contains("post_bond") && answered.contains("set_pricing"), "the dispatch was read");
+        let door = include_str!("../../window/src/door.zig");
+        let passed: Vec<String> = quoted(door, "const sent = ", "};").into_iter().chain(quoted(door, "const asked = ", "};").into_iter().filter(|w| w.contains('_'))).collect();
+        assert!(passed.len() > 40, "{passed:?}");
+        let unknown: Vec<&String> = passed.iter().filter(|c| !answered.contains(*c)).collect();
+        assert!(unknown.is_empty(), "the bridge passes on commands the node doesn't answer: {unknown:?}");
+    }
+
     /// Reads this machine's real profiles and jars; prints what the window would get.
     #[test]
     fn reads_the_node_state() {

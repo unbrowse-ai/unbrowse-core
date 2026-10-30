@@ -77,7 +77,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
             <p className="type-body text-text-2">
               {node.chain.data?.error
                 ? `The test chain didn't start: ${node.chain.data.error}`
-                : "A test chain on this Mac with the Settlement contract deployed. Get test UNB from its faucet on Wallet; Arc testnet is the same contracts at another address."}
+                : "A test chain on this Mac with the Settlement contract deployed. Get test USDC and UNB from its faucets on Wallet; Arc testnet is the same contracts at another address."}
             </p>
           </Step>
         </ol>
