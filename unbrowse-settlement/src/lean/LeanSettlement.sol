@@ -11,6 +11,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Bond} from "./Bond.sol";
 import {IUnbPool} from "./IUnbPool.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
+import {Listings, IIdentityRegistry} from "./Listings.sol";
 
 /// @dev A token that can burn its holder's own balance. UNB is burned this way when it can be; one without `burn` is
 ///      sent to the burn address instead.
@@ -247,6 +248,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice The most fee credit one payer may be granted over its life (R9.21, `onboarding.credit_per_signup`):
     ///         0.50 USDC, in this deployment's USDC. It bounds what a sponsor's mistake could hand one payer.
     uint256 public immutable creditCap;
+    /// @notice Where listings shown at first claim are checked and credited (R2.14 to R2.18). Made by this contract's
+    ///         constructor; the only caller of `creditEntry`.
+    Listings public immutable listings;
 
     mapping(address => Account) private _accounts;
     /// @dev payer => fee credit unspent: USDC granted to it that only credit lines can spend (`grantCredit`).
@@ -418,7 +422,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         address platform_,
         IUnbPool pool_,
         bytes memory anchors_,
-        uint64 escrowWait_
+        uint64 escrowWait_,
+        IIdentityRegistry identity_
     ) EIP712("Unbrowse Settlement", "1") {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
@@ -440,6 +445,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         escrowWait = escrowWait_;
         // 0.50 USDC in the USDC's own units (Annex A `onboarding.credit_per_signup`).
         creditCap = 10 ** IERC20Metadata(address(usdc_)).decimals() / 2;
+        listings = new Listings(this, identity_);
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -1043,7 +1049,30 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── listing
 
-    /// @notice Lists an entry in the live set. The first lister of an id is its contributor and joins the network here,
+    /// @notice Credits an entry to the contributor of the earliest listing of its content shown to `listings` (R2.18),
+    ///         for the site that listing names, in place of whoever held it: `listings` judges which listing is
+    ///         earliest, and any listing shown outranks a `listEntry`. Moving an entry to another contributor makes it
+    ///         live under that contributor, who joins the network here if it hasn't (R6.10: the chain first learns of its
+    ///         listing now). The contributor already holding it keeps its entry as it was, live or delisted, so showing
+    ///         one of its listings never undoes its own delisting.
+    function creditEntry(bytes32 entryId, address contributor, bytes32 domainHash) external {
+        if (msg.sender != address(listings)) revert NotAuthorized();
+        Entry storage e = _entries[entryId];
+        if (e.contributor != contributor) _list(e, contributor);
+        e.domainHash = domainHash;
+    }
+
+    /// @dev Makes `who` an entry's contributor and the entry live under its tenure now, joining it if it hasn't.
+    function _list(Entry storage e, address who) private {
+        _accrue();
+        _join(who);
+        e.contributor = who;
+        e.live = true;
+        e.tenure = _bond[who].tenure;
+    }
+
+    /// @notice Lists an entry in the live set, the legacy way: one write per listing, kept while nodes move to listings
+    ///         shown at first claim (`listings`). The first lister of an id is its contributor and joins the network here,
     ///         fixing its base price (R6.10); only that contributor can relist after delisting. Listing posts no bond
     ///         up front (R6.8). The domain is kept in its canonical form (`canonicalDomain`), so every spelling of one
     ///         host accrues to the same escrow; the event is the registry (§25.3).
@@ -1051,13 +1080,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         Entry storage e = _entries[entryId];
         if (_isLive(e)) revert EntryTaken();
         if (e.contributor != address(0) && e.contributor != msg.sender) revert EntryTaken();
-        _accrue();
-        _join(msg.sender);
         bytes memory name = canonicalDomain(domain);
-        e.contributor = msg.sender;
+        _list(e, msg.sender);
         e.domainHash = keccak256(name);
-        e.live = true;
-        e.tenure = _bond[msg.sender].tenure;
         emit EntryListed(entryId, msg.sender, string(name), description);
     }
 

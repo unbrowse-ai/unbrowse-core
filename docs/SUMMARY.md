@@ -44,6 +44,7 @@
 * [Architecture](ARCHITECTURE.md)
 * [The peer network](NETWORK.md)
 * [Sharing routes](SHARING.md)
+* [Listings without an on-chain write](LISTINGS.md)
 * [Money](MONEY.md)
 
 ## Operating
