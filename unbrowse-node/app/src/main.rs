@@ -1794,6 +1794,7 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         peers::hold_tick(n).await;
         share::check_kept(n).await;
+        share::trim(n).await;
         autolist::tick(n).await;
         top_up(n).await;
         // Every chain call it makes is bounded (rpc.rs), so a pass ends even while the chain doesn't answer.
