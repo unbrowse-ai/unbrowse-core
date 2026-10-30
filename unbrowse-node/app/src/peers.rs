@@ -464,6 +464,15 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     Ok(net)
 }
 
+/// Leaves the peer network cleanly, if the node is on it (`Net::stop`): every record it provides is withdrawn and the
+/// peers that may hold them are told, signed, that it is leaving, all within a couple of seconds. Every graceful stop
+/// goes through here: a signal asking the node to stop, and an update's hand-over to the next release.
+pub async fn leave(node: &Node) {
+    if let Some(net) = node.net.get() {
+        net.stop().await;
+    }
+}
+
 /// The node listed or delisted an entry: the next seeker is answered from the chain as it is now.
 pub async fn listings_changed() {
     OWN_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
