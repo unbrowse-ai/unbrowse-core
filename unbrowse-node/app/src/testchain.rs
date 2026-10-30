@@ -53,6 +53,8 @@ impl Anvil {
         let bin = store::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX));
         let child = Command::new(bin)
             .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--silent", "--chain-id", &chain_id.to_string(), "--base-fee", &arc::BASE_FEE_FLOOR.to_string()])
+            // Each block final as it is made, as Arc's are: the node's writes count once final (`rpc::finalized`).
+            .args(["--slots-in-an-epoch", "0"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
