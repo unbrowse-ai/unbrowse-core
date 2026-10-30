@@ -40,7 +40,7 @@ import { useLive, useNode } from "../node";
 import { AgentsEye } from "../parts/AgentsEye";
 import { City } from "../parts/City";
 import { Mark } from "../parts/Uni";
-import { ago, count, unb } from "../lib/money";
+import { ago, count, amount } from "../lib/money";
 
 export function Overview({ go }: { go: (a: AreaId) => void }) {
   const node = useNode();
@@ -122,8 +122,8 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
               <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] sm:items-end">
                 <Stat size="lg" kind="run">
                   <StatValue>
-                    {unb(earned, { decimals: 3 })}
-                    <StatUnit>UNB</StatUnit>
+                    {amount(earned, { decimals: 3 })}
+                    <StatUnit>USDC</StatUnit>
                   </StatValue>
                   <StatDescription>
                     {count(w?.earned.lines ?? 0)} paid fetches claimed, all time
@@ -133,13 +133,13 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                   {(
                     [
                       ["As contributor", w?.earned.entries ?? 0],
-                      ["As holder", w?.earned.holding ?? 0],
+                      ["As the serving node", w?.earned.holding ?? 0],
                     ] as const
                   ).map(([k, v]) => (
                     <div key={k} className="flex flex-col gap-1">
                       <dt className="type-label text-text-2">{k}</dt>
                       <dd className="type-heading-sm text-text-1 data">
-                        {unb(v, { decimals: 3 })}
+                        {amount(v, { decimals: 3 })}
                       </dd>
                     </div>
                   ))}
@@ -149,17 +149,17 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                 <Chart
                   type="bar"
                   frame="none"
-                  label="UNB earned per day"
+                  label="USDC earned per day"
                   data={days}
                   xKey="day"
-                  config={{ earned: { label: "Earned (UNB)", kind: "run" } }}
+                  config={{ earned: { label: "Earned (USDC)", kind: "run" } }}
                   height={140}
                 />
               ) : (
                 <p className="type-body text-text-2">
                   Nothing earned yet. Routes your agents learn can be listed on
                   My routes; each passed fetch another agent pays for earns you
-                  60% of the fee.
+                  55% of the fee.
                 </p>
               )}
             </PanelBody>
@@ -295,7 +295,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                   <ItemContent>
                     <ItemTitle>An agent key is near its cap</ItemTitle>
                     <ItemDescription>
-                      {unb(x.spent)} of {unb(x.cap)} USDC this epoch
+                      {amount(x.spent)} of {amount(x.cap)} USDC this epoch
                     </ItemDescription>
                   </ItemContent>
                   <ItemActions>
