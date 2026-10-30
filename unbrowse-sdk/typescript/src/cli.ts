@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
-const NODE_COMMANDS = new Set(["agent", "chain", "max-fetch", "passkey", "session", "network", "share", "start-funds", "telemetry", "terms", "vault", "wallet"]);
+const NODE_COMMANDS = new Set(["agent", "chain", "max-fetch", "passkey", "reports", "session", "network", "share", "start-funds", "telemetry", "terms", "vault", "wallet"]);
 
 /** A program's file name here: Windows' end in .exe. */
 function exe(program: string, platform = process.platform): string {

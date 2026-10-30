@@ -56,7 +56,7 @@ flowchart TB
 
     peers["Other nodes<br/>Kademlia DHT, route bodies"]
     chain["Settlement contracts<br/>Arc / local devnet"]
-    tele["Telemetry worker<br/>anonymous usage"]
+    tele["Telemetry worker<br/>anonymous usage, bug reports"]
     sponsor["Site's sponsor<br/>pays the gas of the node's own writes"]
 
     agent --> sdk --> api
@@ -78,7 +78,7 @@ flowchart TB
 | [`unbrowse-sdk/`](../unbrowse-sdk) | `unbrowse` for npm + PyPI: the node, its browser, the skill, the client | TS, Python |
 | [`unbrowse-settlement/`](../unbrowse-settlement) | The contracts that pay contributors, sites, holders and the network | Solidity |
 | [`unbrowse-node/crates/net`](../unbrowse-node/crates/net) | The peer network: Kademlia keyed by site, route bodies by content id | Rust |
-| [`unbrowse-telemetry/`](../unbrowse-telemetry) | The worker that takes nodes' anonymous usage events | JavaScript |
+| [`unbrowse-telemetry/`](../unbrowse-telemetry) | The worker that takes nodes' anonymous usage events, and files their scrubbed bug reports as public GitHub issues | JavaScript |
 | [`skills/`](../skills) | Agent skills that teach an agent to use the node | Markdown |
 | [`antithesis/`](../antithesis) | The Antithesis harness: nodes, a chain and a site in containers, with a workload and the properties it checks | Docker, Python, shell |
 
@@ -347,6 +347,11 @@ name:
 - **Timeouts.** Each request is bounded to 30 s and each connect to 10 s; a sent write is waited on for 60 s
   (`REQUEST_TIMEOUT`, `CONNECT_TIMEOUT`, `RECEIPT_TIMEOUT`). One RPC that never answers can no longer hold a claim pass,
   and every pass after it, for good.
+- **Finality.** A write counts once its block is final, not when its receipt arrives (`rpc::finalized`, inside
+  `mined!`): the chain's `finalized` block has reached it and it is still the block at its height. A write a reorg
+  drops before then is an error, and its caller records nothing. Reads that decide a write already happened (a spent
+  line, a hold) are made at the final block (`rpc::SETTLED`). Arc's blocks are final as they are committed, so on Arc
+  this costs a read or two; the devnet's Anvil runs with `--slots-in-an-epoch 0` so its blocks are too.
 - **The write lock.** The node's key sends one write at a time (`WRITING`), each with the nonce the chain gives it as it
   is sent, so the claim loop, an owner command and an address republish never take the same nonce.
 - **The relay.** Before each write on a live network the node checks it can pay that write's own gas estimate at twice
@@ -402,7 +407,8 @@ sequenceDiagram
     Owner->>SC: claim / claimBatch(voucher, signature, lines, proofs)
     SC->>SC: a credit line draws on the fee credit and sends it all to the platform
     SC->>SC: a paid line draws on the deposit and splits 55 / 30 / 5 / 5 / 5
-    SC->>Pool: buy UNB for short bonds and for the burn
+    SC->>Pool: buy UNB for short bonds (the burn share waits in the buffer)
+    Anyone->>SC: burnBatch(), once an epoch: buy UNB with the buffer and burn it
     Note over SC: earnings vest 14 epochs, then withdrawVested
 ```
 
@@ -424,7 +430,7 @@ pie showData
 | 30% | the website, per domain | escrow; released by `releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`), then paid to it directly |
 | 5% | platform | sent at once |
 | 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
-| 5% | bought-and-burned | the remainder, so the five always sum to the fee; buys UNB through the pool and burns it |
+| 5% | bought-and-burned | the remainder, so the five always sum to the fee; waits in the burn buffer until `burnBatch`, once an epoch, buys UNB through the pool and burns it |
 
 **What the contract enforces:** credits move only against a voucher the payer's agent signed, capped by the key's cap
 per epoch and the payer's deposit; a voucher for epoch `e` is claimable in `e` and `e + 1`; a withdrawal waits two

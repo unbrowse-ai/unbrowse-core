@@ -17,6 +17,7 @@ page.
 - [2. Who counts: admission](#2-who-counts-admission)
 - [3. Joining](#3-joining)
 - [4. Site keys and provider records](#4-site-keys-and-provider-records)
+- [4a. Going offline](#4a-going-offline)
 - [5. The listings protocol](#5-the-listings-protocol)
 - [6. The body protocol and vouchers](#6-the-body-protocol-and-vouchers)
 - [7. A fetch across nodes](#7-a-fetch-across-nodes)
@@ -41,17 +42,20 @@ transports are TCP with Noise and Yamux, and QUIC. Connections idle for 120 s ar
 | Hello | `/unbrowse/hello/1` | the peer's `Claim`: its identity and which of the identity's nodes it is (`index`) | 4 KiB each way |
 | Listings | `/unbrowse/listings/1` | a site's signed listings, JSON | ask 4 KiB, answer 256 KiB, §5 |
 | Body | `/unbrowse/body/1` (`BODY_PROTOCOL`) | one body by content id, with its payment, raw bytes | §6 |
+| Leaving | `/unbrowse/leaving/1` | a stopping node's signed goodbye, JSON (§4a) | 4 KiB each way; answered within `goodbye_within` |
+| Ping | libp2p's | a liveness check on every connection as it opens and every `check_after` (§4a) | `ping_timeout` 10 s; holds no connection open |
 | AutoNAT | libp2p's | dial-back probes | §9 |
 | Circuit relay v2 | libp2p's hop and stop | relayed connections for nodes that can't be dialled | §9 |
 | DCUtR | libp2p's | hole punching over a relayed connection | |
 
 The table's settings are `Config::new` (spec §53): k = 20 peers a bucket and copies of each record, α = 3 lookups in
-flight, two distinct identities before a lookup counts as checked (`listing_sources`), provider records valid two
-epochs and refreshed every epoch (an epoch is 24 hours). Bucket inserts are manual (`BucketInserts::Manual`) and record
+flight, two distinct identities before a lookup counts as checked (`listing_sources`), provider records valid an hour
+and announced again every 20 minutes (`provider_ttl`, `provider_refresh`, R7.18). Bucket inserts are manual (`BucketInserts::Manual`) and record
 inserts filtered (`StoreInserts::FilterBoth`), so neither happens until admission (§2) says yes.
 
 The node-side handle is `Net`: `provide(site)`, `find(site)`, `provide_body`, `stop_providing_body`,
-`find_body_providers`, `fetch_body`, `admit`, `table`, `published`. `peers::start` makes it and puts it in `Node::net`.
+`find_body_providers`, `fetch_body`, `admit`, `table`, `published`, `stop` (a clean goodbye, §4a), and for checks and
+tests `recorded_site_providers`, `recorded_body_providers`, `load` and `vanish` (an exit that says nothing). `peers::start` makes it and puts it in `Node::net`.
 
 ---
 
@@ -138,8 +142,12 @@ every page and subdomain of a site meets at one key. An IP address or a bare suf
 A node **provides** a site's key for every site it has a live listing on (`peers::start_serving`, once the table holds
 a peer, waiting up to 120 s), again after each listing (`peers::provide`), and for every site it holds others' routes
 for (`peers::hold_tick`). A **body** is provided under `/unbrowse/body/<content id>` (`body::body_key`), §8. Records
-last two epochs and the node refreshes them every epoch; `stop_providing_body` stops the refresh and other peers'
-copies lapse.
+last an hour on the peers that hold them, counted from the last announcement, and the node announces them again every
+20 minutes; `stop_providing_body` stops the announcements and other peers' copies lapse within the hour. Kademlia
+applies both values itself: a peer stamps a record it takes with `provider_ttl` from then and drops it once lapsed
+(`provider_received`, `provider_peers`), and the node's own records never lapse on it but go out again every
+`provider_refresh`. A peer never announces another's records again. A table smaller than k also announces again 2 s
+after each first admission and every 5 minutes (`REANNOUNCE_AFTER`, `REANNOUNCE_EVERY`).
 
 A record from a peer not yet judged is held until the verdict, at most 64 per peer and for at most 256 peers
 (`MAX_HELD_PER_PEER`, `MAX_HELD_PEERS`); past either it is dropped, and the peer announces again once it counts.
@@ -148,15 +156,65 @@ A record from a peer not yet judged is held until the verdict, at most 64 per pe
 
 1. `GET_PROVIDERS` for the site key. A lookup takes at most 32 providers (`MAX_PROVIDERS`), however many the
    answering peers name.
-2. Meet them four at a time (`ADMITTING`), each with up to two 10 s tries (`Net::admit`), and stop once 8 distinct
-   identities count (`MAX_SOURCES`). This node is never one of them.
+   Once the first providers are known, the rest are waited for `connect_timeout`, no longer (`Inner::Enough`):
+   Kademlia waits up to 10 s on each peer it asks, and a peer that has gone never answers.
+2. Meet them live first (`Net::counted`): those connected now, then those seen within a record's life, then the rest,
+   16 at a time (`ADMITTING`). One not connected counts only if it is reached within `connect_timeout` (3 s), so a
+   provider that has gone costs a lookup that long once, however many have; an admission made while it was up never
+   stands in for reaching it now. Stop once 8 distinct identities count (`MAX_SOURCES`). This node is never one.
 3. Ask one node per identity for the site's listings (§5), 15 s each.
 4. Keep only listings for the site asked about with a well-formed entry id, each entry once, at most 32 from one
    source and 64 in all (`kept`).
 5. `checked` is true when at least two identities answered.
 
-> **Changing with `harness-defects`:** provider records a peer sent while it was unjudged and then refused are not asked
-> for again until the next daily refresh. The fix being built re-announces to newly admitted peers.
+`find_body_providers` meets a body's providers the same way, then puts each identity's first node before any
+identity's second.
+
+---
+
+## 4a. Going offline
+
+A node that goes offline stops being found, the way BitTorrent's peers do (BEP 5: records expire in about 30 minutes,
+a leaving peer says "stopped", clients expect dead peers).
+
+**A clean stop** (`Net::stop`, `peers::leave`) takes at most `goodbye_within` (2 s) and a moment. The node stops
+providing every key, then sends `/unbrowse/leaving/1` to every admitted peer it is connected to or was within a
+record's life, connected ones first, at most 64 (`MAX_GOODBYES`): those are the peers that may hold its records. The
+notice is its public key, the peer it tells, the time, and its signature over the three after the domain
+`unbrowse/leaving/1` (`leaving_bytes`). A peer takes it only from the node it names, addressed to itself, within 5
+minutes of its own clock (`goodbye_from`), so nobody can say another node's goodbye or pass on one said to someone
+else. Then it drops every provider record it holds for that node, for every key (`said_goodbye`, from the keys it
+noted as it kept them, `State::recorded`), takes it out of the routing table and its admission, and answers
+`Unreachable` for it until it connects anew, its old connections gone, and is admitted again. The node then saves its
+table and ends its swarm. Graceful stops: SIGTERM (a service stop, a logout), SIGINT, SIGHUP, and on Windows Ctrl-C,
+console close and shutdown (`main.rs` `stop_asked`); and an update's hand-over to the next release (`update::run`).
+The window's quit leaves the node running, by design.
+
+**A crash** says nothing. Its records stand on the peers that hold them until they lapse, at most `provider_ttl` (an
+hour) after its last announcement; meanwhile lookups pass it over, since it can't be reached within `connect_timeout`.
+
+**The table checks itself** (`check_table`, a few times each `check_after`). Ping answers on every connection as it
+opens and every `check_after` (5 minutes); an answer is the peer seen. A peer in the table silent `check_after` is
+pinged, dialled first if it isn't connected; one that can't be dialled, or doesn't answer within `connect_timeout +
+ping_timeout`, leaves the table and its admission (`evict`) and is judged again when next met. Kademlia doesn't do this
+itself: on a failed dial it removes the address but keeps a peer's last one, and drops a peer only for one waiting to
+enter a full bucket, which with manual inserts never happens. A peer whose release has no ping counts as seen when it
+connects.
+
+**What it costs.** Each provided key is announced 3 times an hour. An announcement is one closest-peers lookup and an
+`ADD_PROVIDER` to each of the k = 20 closest peers: about 20 to 30 `FIND_NODE` requests (each answer up to 20 peers,
+about 1.5 KB) and 20 `ADD_PROVIDER` (about 200 B), some 40 KB. For N sites and M bodies a node sends about 3(N + M)
+announcements, 150(N + M) requests and 120(N + M) KB an hour, and on average takes as many; at the old daily refresh it
+was a seventy-second of that. Measured on 8 nodes with 3 sites and 2 bodies each, per node per refresh: 5
+announcements, 35 `FIND_NODE` and 35 `ADD_PROVIDER` asked of it (k exceeds the network, so every peer is asked;
+`reannouncing_costs` in `tests/offline.rs`). The table check adds a ping, 32 bytes each way, per connection every 5
+minutes, and a dial to each table peer that went quiet and idle.
+
+**Kept schedules.** The providers set aside (R7.20) and the dark entries (R7.12) are saved under the node's home on
+every change, `set-aside.json` and `dark-entries.json` (`Providers::open`, `share::Dark::open`, `Share::kept`), so a
+restart still skips them. The format is `{"v": 1, "items": [...]}`, at most 2048 items and 1 MiB
+(`unbrowse_net::load_kept`, `save_kept`), written whole by a rename; a file torn, unreadable, too large or of another
+version reads as empty.
 
 ---
 
@@ -269,8 +327,16 @@ is `api.rs` `network_goal`, `call_entry`, `run_route`; the fetch is `share::fetc
 ## 8. Seeding, light mode and the dark set
 
 **Seeding.** A node provides the body of each route it lists, as its contributor, and each body it fetched, paid for
-and kept (`share::provide`, `share::provide_all` on joining, `share::keep` after a use). A kept body that fails is let
-go: its route is deleted and the node stops providing it (`share::drop_cached`).
+and kept (`share::provide`, `share::provide_all` on joining, `share::keep` after a use). It announces only bodies it
+would serve: their bytes are on disk, the body isn't one it set aside (`Share::set_aside`), and, for a fetched one, it
+isn't in light mode. A kept body that fails is let go: its route is deleted and the node stops providing it
+(`share::drop_cached`).
+
+**The body store is bounded** by `storage_gb` (IPFS's pinning and garbage collection). The node's own bodies and those
+its agents used within 7 days are pinned; past the bound the others are let go least recently used first, and each
+one let go is no longer provided (`share::trim`, `stop_providing_body`). Records of it already on other peers lapse
+within the hour; a caller sent here meanwhile is refused, not served. The rules are
+[SHARING.md §3](SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body).
 
 **Holding** (`hold_routes`, off by default) is the serving role of spec §6: each minute the node finds other
 contributors' routes for the sites it already touches (its own routes, the hosts it walked, what it holds), records a
@@ -296,8 +362,8 @@ A refusal isn't a failure: the provider answered.
 **The dark set** (`share::Dark`, R7.11, R7.12). An entry none of whose asked providers served its body is off the
 ranking for the rest of that epoch and `min(2^(k-1), 32)` epochs after it on its `k`-th dark epoch; callers skip it and
 try the next. A body served clears it. Only providers that were asked and served nothing mark an entry dark: the
-caller's own failure (no chain, not on the network, no provider found to ask) doesn't (`NoBody::dark`). Both sets live
-in memory; a restart starts them afresh.
+caller's own failure (no chain, not on the network, no provider found to ask) doesn't (`NoBody::dark`). Both sets are
+kept under the node's home and survive a restart (§4a).
 
 ---
 
@@ -386,8 +452,12 @@ client bounds each request to 30 s and each connect to 10 s (`REQUEST_TIMEOUT`, 
 waited on for 60 s (`RECEIPT_TIMEOUT`, `mined!`); past that it is reported as failed and its caller decides whether to
 send it again. Writes from the node's key go **one at a time** under one lock (`WRITING`, `write_turn`), each with the
 nonce the chain gives it as it is sent (`with_simple_nonce_management`), so two writes made at once (the claim loop, an
-owner command, an address republish) never take the same nonce. Because every write is bounded, so is the lock. The
-same layer decides whether a write the key can't pay for goes to the sponsor ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)).
+owner command, an address republish) never take the same nonce. Because every write is bounded, so is the lock. A
+mined write counts only once its block is **final**: the chain's `finalized` block has reached it and it is still the
+block at its height (`rpc::finalized`, waited on for at most 60 s, `FINALITY_TIMEOUT`). A write whose block a reorg drops
+first is reported as failed, so nothing the node records for it (a claim mark, `held.json`, a listing) is written. Arc
+finalizes each block as it commits it, so there this is a read or two after the receipt. The same layer decides
+whether a write the key can't pay for goes to the sponsor ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)).
 
 **Boot steps** (`main.rs`). Each retries on a wait that starts at 2 s and doubles to 120 s (`BOOT_RETRY`,
 `BOOT_RETRY_MAX`), saying why on the log meanwhile:
@@ -409,12 +479,18 @@ and deposit top-up, each bounded, on the peer network or off it. Repricing waits
 give their slot back however they end (§5, §6); a search waits 3 s on the network when the node has a route of its own
 to answer with, 15 s when it has none (`api.rs` `NETWORK_WAIT`, `NETWORK_WAIT_ALONE`), and a slower answer is left out.
 
-**Writes that must converge.** The saved peer table and the kept release manifest are written whole. Holds converge
+**Peers that go offline** drop out of lookups as §4a describes: at once when they stop cleanly, within an hour when
+they crash, and a lookup never waits on one longer than `connect_timeout`.
+
+**Writes that must converge.** The saved peer table, the kept schedules (§4a) and the kept release manifest are written
+whole. Holds converge
 with the chain (§8).
 
 The tests: `cargo test -p unbrowse-net` runs `tests/liveness.rs` (nodes booting together, a registry that stalls or
 fails, a peer seen too old, a stuck listings answer, an answer past its bound), `tests/network.rs` (six nodes, one
-unlisted, one identity with two) and `tests/bodies.rs`; on Anvil, `cargo test -p unbrowse-node-app rpc -- --ignored`
+unlisted, one identity with two), `tests/bodies.rs` and `tests/offline.rs` (a crash, a clean stop, a forged goodbye,
+a dead provider beside a live one, a silent peer pinged and dropped, a return after a goodbye, a restart's kept
+schedule); on Anvil, `cargo test -p unbrowse-node-app rpc -- --ignored`
 (nonces, a write never mined), `peers -- --ignored` (a first publish that fails, holds converging, two nodes finding
 each other's route by site) and `erc8004 -- --ignored` (one identity per owner). Run the Anvil tests one per process;
 [TESTING.md](TESTING.md) has the commands.
@@ -426,6 +502,10 @@ each other's route by site) and `erc8004 -- --ignored` (one identity per owner).
 - A provider that only asks the table (one behind a router) is fetched from only if the caller already has an address
   for it: the addresses in a provider record last only as long as the lookup.
 - Rate limits on `GET_PROVIDERS` per peer: Kademlia answers it inside its behaviour.
+- A peer that holds a stopping node's record but wasn't connected to it within a record's life isn't told; that record
+  lapses within the hour. Records announced to a node still on the old two-day life last there two days.
+- The contributor's own nodes, read from its identity's metadata, are asked for a body before the table's providers and
+  one at a time (`share::fetch`), so a contributor node that has gone costs that fetch its own timeout.
 - A real anchor without ERC-8004: on a forkless devnet nothing stops an identity choosing its address.
 - One identity with several nodes publishing at once: the node writes index 0 of its identity's metadata.
 - Holding by DHT position: holding takes routes for sites the node already touches (§26, §53).
