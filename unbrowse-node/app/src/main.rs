@@ -261,7 +261,7 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     share::still_listed(node, &route).await.map_err(|n| n.why())?;
     // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
     share::bound(&route)?;
-    let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs)?;
+    let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs, false)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
@@ -1184,8 +1184,13 @@ fn vault_cli(args: &[String]) -> i32 {
                 let code = if l.code { format!("\tvault:code:{}:{}", l.site, l.account) } else { String::new() };
                 println!("vault:{}:{}\t{}{code}", l.site, l.account, l.kind);
             }
+            for c in vault::cards() {
+                println!("vault:card:{}:<field>\tcard ending {}", c.label, c.last4);
+            }
             Ok(())
         }
+        ("card", 3) if a(1) == "add" => card_add_cli(a(2)),
+        ("card", 3) if a(1) == "remove" => cli_vault_keep().and_then(|k| vault::remove_card(&k, a(2))).map(|_| println!("removed the card {}", a(2))),
         ("add", 3) => cli_vault_keep().and_then(|k| vault::add(&k, a(1), a(2), "derived", None, "You")).map(|l| println!("added vault:{}:{} (derived)", l.site, l.account)),
         ("add", 4) if a(3) == "--stored" => {
             let mut password = zeroize::Zeroizing::new(String::new());
@@ -1207,7 +1212,7 @@ fn vault_cli(args: &[String]) -> i32 {
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> (a site's cookies: `unbrowse-node session import`)");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -1218,6 +1223,26 @@ fn vault_cli(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `vault card add <label>`: a card from stdin, one line each: the number, the expiry (MM/YY), the security code and the
+/// name on the card. Never from a command line, where it would sit in the shell's history and the process list.
+fn card_add_cli(label: &str) -> Result<(), String> {
+    let mut lines = Vec::new();
+    for what in ["card number", "expiry (MM/YY)", "security code", "name on the card"] {
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            eprint!("{what}: ");
+        }
+        let mut line = zeroize::Zeroizing::new(String::new());
+        std::io::stdin().read_line(&mut line).map_err(|e| format!("couldn't read the {what} from stdin: {e}"))?;
+        lines.push(line);
+    }
+    let t = |n: usize| lines[n].trim_end_matches(['\n', '\r']);
+    let card = zeroize::Zeroizing::new(unbrowse_core::Card::read(t(0), t(1), t(2), t(3))?);
+    let keep = cli_vault_keep()?;
+    let c = vault::add_card(&keep, label, &card, "You")?;
+    println!("added the card {}, ending {} ({}): agents fill vault:card:{}:number, :expiry, :cvv and :name, and each checkout asks you first", c.label, c.last4, kept_where(keep.is_sealed()), c.label);
+    Ok(())
 }
 
 /// Where a stored password went, as the owner is told.
