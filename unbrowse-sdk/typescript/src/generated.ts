@@ -216,6 +216,39 @@ export type Passkey = {
 export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
 export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
+export type ReportContents = {
+  kind: "wrong_data" | "false_success" | "failed" | "slow" | "confusing" | "other";
+  summary?: string;
+  expected?: string;
+  got?: string;
+  goal?: string;
+  error?: string;
+  url?: string;
+  tool?: "unbrowse_search" | "unbrowse_do" | "unbrowse_browse" | "unbrowse_logins" | "unbrowse_call" | "unbrowse_whoami";
+  route?: ReportRoute;
+  last_error?: ReportLastError;
+  version: string;
+  os: string;
+  source: "agent" | "node";
+};
+export type ReportLastError = {
+  tool: "unbrowse_search" | "unbrowse_do" | "unbrowse_browse" | "unbrowse_logins" | "unbrowse_call" | "unbrowse_whoami";
+  class: string;
+  error?: string;
+};
+export type ReportResult = {
+  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused";
+  fingerprint: string;
+  scrubbed: Record<string, number>;
+  contents: ReportContents;
+  public: string;
+  next: string;
+  why?: string;
+  issue?: string;
+  new_issue?: boolean;
+  reports?: number;
+};
+export type ReportRoute = { method: string; host: string; path: string; inputs: string[]; write: boolean; steps: number };
 export type Restored = { address: string; previous: string | null };
 export type Retry = "as_is" | "check_first" | "never";
 export type Route =
@@ -403,6 +436,29 @@ export interface AgentPrimitives {
     args: Record<string, never>;
     result: Whoami;
   };
+  unbrowse_report: {
+    args: {
+      /** wrong_data: a result for another thing than asked. false_success: ok: true with a block, captcha, error page or no data. failed: a call failed or needed a workaround. slow, confusing, other. */
+      kind: "wrong_data" | "false_success" | "failed" | "slow" | "confusing" | "other";
+      /** One line: what went wrong, e.g. 'unbrowse_do for github.com/superdesigndev/treg returned firecrawl/firecrawl'. */
+      summary: string;
+      /** What you asked for or expected. */
+      expected: string;
+      /** What came back instead, trimmed. No personal data. */
+      got: string;
+      /** The route the problem is with, when you have its id. */
+      route_id?: string;
+      /** The goal you gave unbrowse_do, if it's part of the problem. */
+      goal?: string;
+      /** The page you gave; only its scheme, host and path are kept. */
+      url?: string;
+      /** The tool whose answer was wrong. */
+      tool?: "unbrowse_search" | "unbrowse_do" | "unbrowse_browse" | "unbrowse_logins" | "unbrowse_call" | "unbrowse_whoami";
+      /** The error the node gave, if there was one. */
+      error?: string;
+    };
+    result: ReportResult;
+  };
 }
 export type PrimitiveArgs<P extends keyof AgentPrimitives> = AgentPrimitives[P]["args"];
 export type PrimitiveResult<P extends keyof AgentPrimitives> = AgentPrimitives[P]["result"];
@@ -427,6 +483,7 @@ export const PRIMITIVES = {
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },
+  unbrowse_report: { tool: "unbrowse_report", method: "POST", path: "/v1/report", renamed: [], args: ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], required: ["kind", "summary", "expected", "got"], sdk: ["report"], cli: "report" },
 } as const satisfies Record<keyof AgentPrimitives, PrimitiveSpec>;
 
 /**

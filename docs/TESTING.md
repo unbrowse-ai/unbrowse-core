@@ -105,6 +105,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 |---|---|---|---|
 | `claim_gas_is_a_call_plus_its_lines` | `app/src/chain.rs` | Anvil | free |
 | `claims_wait_until_worth_it_and_no_line_outlives_its_window` | `app/src/chain.rs` | Anvil | free |
+| `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again` | `app/src/chain.rs` | Anvil, its finalized block two behind its head (`UNBROWSE_DEVNET_EPOCH_SLOTS=1`, set by the test), forced reorgs (`anvil_reorg`) | free |
 | `pays_and_claims_on_a_local_chain` | `app/src/chain.rs` | Anvil; forks Arc testnet unless `UNBROWSE_DEVNET_FORK=none` | 8599 |
 | `pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc` | `app/src/chain.rs` | the same | 8598 |
 | `usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor` | `app/src/chain.rs` | Anvil | free |
@@ -114,6 +115,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_new_devnet_forks_arc_testnet` | `app/src/chain.rs` | Anvil and Arc testnet's RPC, read only | 8597 |
 | `a_node_starts_on_arc_testnet` | `app/src/chain.rs` | Arc testnet's RPC, read only | |
 | `the_table_matches_the_live_chains` | `app/src/arc.rs` | every Arc RPC, read only | |
+| `arc_blocks_are_final_as_they_are_made` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `a_node_with_no_gas_starts_through_the_sponsor` | `app/src/sponsor.rs` | Anvil, a stand-in registry and sponsor | free |
 | `a_node_with_no_settlement_is_alive_but_not_ready_and_does_not_serve` | `app/src/health.rs` | Anvil | free |
 | `one_erc8004_identity_per_owner` | `app/src/erc8004.rs` | Anvil and a stand-in registry | free |
@@ -147,11 +149,12 @@ Two of them print what they measure:
   30 October 2026: 301,302 gas for one line (model 312,000), 2,436,882 for 40 (model 2,496,000), and 1,494,169 for
   10 lines paying 11 wallets (model 1,518,000).
 - `a_node_with_no_gas_starts_through_the_sponsor` runs a node with no gas and no USDC through a stand-in sponsor: it
-  signs up, delegates, registers its identity, lists a route and authorises an agent key. With no eligibility deposit
-  it is granted no trial credit (R9.21, R9.23), so a paid fetch is refused before it runs. It prints the gas the
-  sponsor paid. Its figures before 31 October 2026, when the credit still paid fees: the delegation 46,067,
-  `register` 360,151, `listEntry` 202,490, `postRoot` 66,321, `authorizeAgent` 69,789. [MONEY.md](MONEY.md) §5 has
-  the full table from `sponsored-gas.sh`.
+  signs up, delegates, registers its identity, lists a route and authorises an agent key. It is granted the 0.5 USDC
+  fee credit with no deposit (R9.21), but the node writes only paid lines, which the credit can't pay, so with no
+  deposit a paid fetch is refused before it runs. It prints the gas the sponsor paid; on 31 October 2026,
+  `grantCredit` 105,671 (the sponsor's own), the delegation 46,067, `register` 360,151, `setMetadata` 72,371, `setFee`
+  65,029, `listEntry` 180,899, `postRoot` 66,360, `authorizeAgent` 69,838. [MONEY.md](MONEY.md) §5 has the full table
+  from `sponsored-gas.sh`.
 
 ---
 
@@ -199,7 +202,8 @@ bash unbrowse-settlement/script/gas/sponsored-gas.sh                   # forks A
 PORT=8621 bash unbrowse-settlement/script/gas/sponsored-gas.sh         # on another port
 ```
 
-All three exited 0 on 30 October 2026, in about 21, 12 and 22 seconds. Two runs of `sponsored-gas.sh` differed by up
+All three exited 0 on 30 October 2026, in about 21, 12 and 22 seconds; `settlement-gas.sh` again on 31 October, at
+18 and 6 decimals. Two runs of `sponsored-gas.sh` differed by up
 to 36 gas on a few rows, because its fresh keys and signatures change the calldata's bytes.
 
 ---

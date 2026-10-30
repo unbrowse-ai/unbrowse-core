@@ -277,6 +277,8 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 **R3.24** A claim is final when it is made. *(contract)* (whitepaper §10)
 
+*Informative.* A claim is made when the block holding it is final, not when its receipt arrives. A node counts a claim, and marks its lines claimed, only once the chain's finalized block has reached the claim's block and that block is still the one at its height; a claim whose block a reorg drops before then counts for nothing and is claimed again. Arc finalizes each block as it commits it (Malachite BFT), so there the two moments are a block apart at most. The node does the same for every write that moves money or that its records follow: a deposit, a withdrawal, a bond, a hold, a listing (`rpc::finalized`).
+
 **R3.25** Each claim updates the payer's record (lines, failed lines, sites, first epoch) and the entry's served and unanswered counts (R7.11). *(contract)* (whitepaper §10, §17)
 
 **R3.26** Lines MAY be claimed in batches through a relayer. The relayer's fee comes out of the batch's payout, so a payee with an empty deposit can claim, and its first batch pays its first write fees. *(contract)* (whitepaper §10, §17; `Unb.fee_from_payout_conserves`)
@@ -647,7 +649,9 @@ Serving is a market, like listing, and the map is stored peer to peer, the way B
 
 ### 7.8 Peer-to-peer storage
 
-**R7.18** A node that holds an entry's body, having fetched and paid for it, MAY seed it by publishing a provider record in the nodes' distributed hash table: the content identifier and the node's identity, signed by the node's key. A record is valid for 2 epochs and refreshed every epoch; a lookup returns at most 20 providers; each node rate-limits provider queries per peer. A record from an unregistered node is ignored. A node in light mode does not seed. *(client)* (spec §26, §52.1 item 1)
+**R7.18** A node that holds an entry's body, having fetched and paid for it, MAY seed it by publishing a provider record in the nodes' distributed hash table: the content identifier and the node's identity, signed by the node's key. A record is valid for 1 hour and refreshed every 20 minutes; a lookup returns at most 20 providers; each node rate-limits provider queries per peer. A record from an unregistered node is ignored. A node in light mode does not seed. A node that stops cleanly stops providing every key and sends each admitted peer it was connected to within a record's validity a leaving notice signed by its key; a peer that receives a valid one drops every provider record it holds for that node and stops counting it until it reconnects and is admitted again (R7.26). *(client)* (spec §26, §52.1 item 1)
+
+*Informative.* The model is BitTorrent's: Mainline DHT (BEP 5) peer records expire in about 30 minutes and clients announce again every 15 to 30 minutes, a peer leaving a tracker says "stopped", and clients expect dead peers. A node that crashes says nothing, so the short validity bounds how long it stays findable; a lookup tries connected providers first and reaches the rest in parallel with a short timeout, so a provider that has gone costs it one timeout, not one each.
 
 **R7.19** A client MUST check every body it is served against the content identifier in the entry's signed listing (R2.4, R2.14). A body that does not match is a failed try of that provider, is never paid, and is never used. So a seeder can serve a recipe but cannot change it. *(client)* (spec §52.1 item 2)
 
@@ -657,7 +661,7 @@ Serving is a market, like listing, and the map is stored peer to peer, the way B
 
 ### 7.9 Finding peers and sites
 
-**R7.21** Listings are found by site. A node that holds listings for a site, its own or listings it fetched and keeps, MAY publish a provider record under the site's key, `/unbrowse/site/<registrable domain>`, with the registrable domain taken from the public suffix list. Site records follow R7.18's validity, refresh, lookup limit and rate limit. A seeker looks up the site's providers and fetches the site's signed listings from at least 2 of them that belong to distinct identities; several nodes of one identity count as one source. It checks every listing against its contributor's identity and a posted root (R2.15), merges them, and ranks the result itself (R3.2). *(client)* (spec §53.1 items 2 and 3)
+**R7.21** Listings are found by site. A node that holds listings for a site, its own or listings it fetched and keeps, MAY publish a provider record under the site's key, `/unbrowse/site/<registrable domain>`, with the registrable domain taken from the public suffix list. Site records follow R7.18's validity, refresh, leaving notice, lookup limit and rate limit. A seeker looks up the site's providers and fetches the site's signed listings from at least 2 of them that belong to distinct identities; several nodes of one identity count as one source. It checks every listing against its contributor's identity and a posted root (R2.15), merges them, and ranks the result itself (R3.2). *(client)* (spec §53.1 items 2 and 3)
 
 **R7.22** A peer is a node, not a wallet. One identity MAY run up to 16 nodes, each with its own peer ID, position, routing table and connections, all listed in the identity's metadata (R1.15). They share the identity's reputation, bond and payouts, and any of them MAY serve the identity's entries (R7.1). *(client)* (spec §53.1 item 1)
 
@@ -1060,7 +1064,7 @@ Every protocol parameter, with its value, status, the date it was decided and th
 | `liveness.penalty_cap` | 32 epochs | launch | 2026-10-28 | spec §51.1 item 3 (the §38.4, §50.2 schedule, now on entries) | longest time an entry that served nothing stays off the ranking (1, 2, 4 … doubling to this) |
 | `liveness.detection_lag` | 1 epoch | client | 2026-10-28 | spec §51.1 item 3, §51.3 | epochs before an entry that served nothing is off the ranking; the model assumes the next epoch, the pilot measures it |
 | `liveness.reports` | not set | open | 2026-10-28 | spec §51.3 | who reports that an entry served nothing, and how many payers' reports it takes |
-| `serving.provider_record` | 2 epochs | launch | 2026-10-28 | spec §26, §52.1 item 1 | a seeder's signed provider record stays valid this long; refreshed every epoch |
+| `serving.provider_record` | 1 hour | launch | 2026-10-31 | spec §26, §52.1 item 1; R7.18 | a provider record, a body's or a site's (R7.21), stays valid this long from its last announcement; refreshed every 20 minutes, and withdrawn at once by a leaving notice |
 | `serving.max_providers` | 20 | launch | 2026-10-28 | spec §26, §52.1 item 1 | providers a hash-table lookup returns, at most |
 | `dht.k` | 20 | proposed | 2026-10-28 | spec §53.1 item 8 | Kademlia bucket size, and the number of closest peers that keep each provider record |
 | `dht.alpha` | 3 | client | 2026-10-28 | spec §53.1 item 8 | queries a lookup keeps in flight |

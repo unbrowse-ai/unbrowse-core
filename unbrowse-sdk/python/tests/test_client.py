@@ -86,6 +86,13 @@ def answer(method, path, query, headers, body):
     if route == "GET /v1/logins":
         card = {f: f"vault:card:visa:{f}" for f in ("number", "expiry", "month", "year", "yy", "cvv", "name")}
         return 200, {"logins": [{"ref": "vault:example.com:me", "site": "example.com"}], "cards": [dict(card, label="visa", last4="4242")]}
+    if route == "POST /v1/report":
+        if not body.get("kind") or not body.get("summary"):
+            return 400, {"error": "unbrowse_report needs kind"}
+        return 200, {
+            "report": "queued", "why": "the relay didn't answer (offline?); the node keeps it and sends it later", "fingerprint": "1392a3941a151c5e",
+            "scrubbed": {"query": 1}, "contents": {"kind": body["kind"], "summary": body["summary"], "url": "https://github.com/superdesigndev/treg", "source": "agent"},
+        }
     if route == "POST /v1/browse":
         verb, *rest = body["do"]
         # Like the node, a command naming no site acts on the site its own session browsed last.
@@ -339,6 +346,13 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(last()["url"], "/v1/logins")
         self.assertEqual((card.label, card.last4, card.number, card.cvv), ("visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"))
 
+    def test_a_report_goes_in_the_apis_names_and_comes_back_saying_it_was_scrubbed_and_queued(self):
+        r = self.node().report("wrong_data", "returned another repo", "treg", "firecrawl", route_id="r1", url="https://github.com/superdesigndev/treg?tab=1")
+        self.assertEqual(last()["url"], "/v1/report")
+        self.assertEqual(last()["body"], {"kind": "wrong_data", "summary": "returned another repo", "expected": "treg", "got": "firecrawl", "route_id": "r1", "url": "https://github.com/superdesigndev/treg?tab=1"})
+        self.assertEqual((r.report, r.issue, r.new_issue, r.scrubbed), ("queued", None, False, {"query": 1}))
+        self.assertEqual(r.contents["url"], "https://github.com/superdesigndev/treg")
+
     def test_every_primitive_the_node_has_is_reachable_from_the_sdk(self):
         """The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and
         reach its route: a primitive added to the node fails this until the SDK has it, and says how to call it here."""
@@ -353,6 +367,7 @@ class ClientTest(unittest.TestCase):
             "cards": node.cards,
             "call": lambda: node.call("hn-search", {"q": "x"}),
             "whoami": node.whoami,
+            "report": lambda: node.report("wrong_data", "x", "x", "y"),
         }
         for p in manifest["primitives"]:
             for m in p["sdk"]:

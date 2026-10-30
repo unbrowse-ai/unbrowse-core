@@ -555,7 +555,9 @@ impl Drop for Busy {
 }
 
 /// Waits for what's in flight, an hour at most, then becomes the node at `exe`.
-fn restart_when_idle(exe: PathBuf, into: String) {
+/// A restart is a clean stop: the node leaves the peer network first (`peers::leave`, on `rt`, the runtime that runs
+/// it), so its peers hear it is going and the program it becomes is admitted afresh when it connects.
+fn restart_when_idle(node: &crate::Node, rt: &tokio::runtime::Handle, exe: PathBuf, into: String) {
     for _ in 0..720 {
         if IN_FLIGHT.load(Ordering::SeqCst) == 0 {
             break;
@@ -563,21 +565,22 @@ fn restart_when_idle(exe: PathBuf, into: String) {
         std::thread::sleep(Duration::from_secs(5));
     }
     eprintln!("update: restarting into {into}");
+    rt.block_on(crate::peers::leave(node));
     hand_over(&exe);
 }
 
 /// The owner's restart: into the newest version unpacked here, else this same program, once no call is in flight.
 /// The version it restarts into.
-pub fn restart() -> Result<String, String> {
+pub fn restart(node: &Arc<crate::Node>) -> Result<String, String> {
     let (into, exe) = match waiting().filter(|_| released()) {
         Some(w) => w,
         None => (RUNNING.to_string(), std::env::current_exe().map_err(|e| format!("this node's program: {e}"))?),
     };
-    let v = into.clone();
+    let (v, node, rt) = (into.clone(), node.clone(), tokio::runtime::Handle::current());
     std::thread::spawn(move || {
         // The reply to the command that asked goes out first.
         std::thread::sleep(Duration::from_millis(300));
-        restart_when_idle(exe, v);
+        restart_when_idle(&node, &rt, exe, v);
     });
     Ok(into)
 }
@@ -847,7 +850,8 @@ pub fn update_now(node: &Arc<crate::Node>) -> Result<Status, String> {
     node.events.emit("update", ());
     if let Some((v, dir)) = found? {
         if let Some(exe) = program(&dir) {
-            std::thread::spawn(move || restart_when_idle(exe, v));
+            let (node, rt) = (node.clone(), tokio::runtime::Handle::current());
+            std::thread::spawn(move || restart_when_idle(&node, &rt, exe, v));
         }
     }
     Ok(status())
@@ -858,6 +862,7 @@ pub fn run(node: Arc<crate::Node>) {
     if platform().is_none() {
         return;
     }
+    let rt = tokio::runtime::Handle::current();
     std::thread::spawn(move || loop {
         if enabled() {
             node.events.emit("update", ());
@@ -865,7 +870,7 @@ pub fn run(node: Arc<crate::Node>) {
                 Ok(Some((v, dir))) => {
                     node.events.emit("update", ());
                     if let Some(exe) = program(&dir) {
-                        restart_when_idle(exe, v);
+                        restart_when_idle(&node, &rt, exe, v);
                     }
                 }
                 Ok(None) => {}

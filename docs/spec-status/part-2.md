@@ -26,10 +26,10 @@ testnet or mainnet yet: both network files have `"deployment": null` (`unbrowse-
 | §6 The entry bond, capacity and forfeit | 8 | 8 | 3 | 3 | 1 | 0 | 23 |
 | §7 Serving | 9 | 9 | 1 | 1 | 7 | 0 | 27 |
 | §8 Bounties | 0 | 0 | 0 | 21 | 4 | 0 | 25 |
-| §9 Supply, allocation and distribution | 0 | 3 | 5 | 13 | 10 | 2 | 33 |
+| §9 Supply, allocation and distribution | 1 | 3 | 4 | 13 | 10 | 2 | 33 |
 | §10 What no version may change | 8 | 1 | 2 | 3 | 2 | 1 | 17 |
 | §11 Launch | 0 | 0 | 0 | 1 | 13 | 0 | 14 |
-| **All** | **25** | **21** | **11** | **42** | **37** | **3** | **139** |
+| **All** | **26** | **21** | **10** | **42** | **37** | **3** | **139** |
 
 Of the 37 n/a, 12 are rules the spec marks removed (R7.2, R7.7, R7.8, R7.10, R7.14, R9.6, R9.7, R9.10, R9.11,
 R9.12a, R9.13, R11.2). The other 25 are launch, governance, disclosure or owner decisions.
@@ -47,9 +47,10 @@ parameters, the code has already settled 5 (`supply.decimals`, `liveness.reports
 2. **The contracts have two privileged roles** (R10.3). The deployer is `admin`, the only address that can bind a
    domain to an owner, so it decides who receives each site's 30% escrow. It is also `platform`, which can name
    another pool at any time; every withholding and burn swap goes through that pool.
-3. **The sponsored start pays contributors real USDC** (R9.17, R9.21, R9.22). The spec's trial credit "pays nobody"
-   and needs a $5 deposit. The built credit is 0.5 USDC from the sponsor's wallet, needs no deposit, and splits like
-   any fee. Its size and the 0.25 USDC gas budget are the sponsor's off-chain terms, which it can change at any time.
+3. **The sponsored start's credit is never spent** (R9.17, R9.21, R9.22). The built credit is 0.5 USDC from the
+   sponsor's wallet with no deposit asked, and a line paid from it pays nobody, its USDC going to the platform, as the
+   spec says. But the node writes no credit lines, so a new node can't pay a fee until it deposits. The credit's size
+   and the 0.25 USDC gas budget are the sponsor's off-chain terms, which it can change at any time.
 4. **There is no refund right** (R10.4, R7.6). Failed lines can't be claimed by anyone, so a failure costs every payer
    nothing and burns nothing, where the spec charges payers without the right in full and burns the serving share.
 5. **There is no fraud proof** (R6.15, R6.16), so nothing is ever forfeited and frauds never raise the join price
@@ -124,15 +125,15 @@ parameters, the code has already settled 5 (`supply.decimals`, `liveness.reports
 | R7.9 | Find listings in the table and providers from metadata and the table; ask the fastest; no body is a failed use and the next entry is tried; none serving falls back to the browser | client | **partly** | `api::network_goal` (listings via `peers::find_signed`, candidates in fee order, each tried); `api::call_entry` writes a failed line (`network_line(entry, None, false)`); with none left the browser learns. Gap: providers are asked in a fixed order (contributor's nodes, then the table's), not the fastest first |
 | R7.10 | Removed (no holder lookup) | | **n/a** | Removed |
 | R7.11 | A try with no body is a failed use naming the request; clients detect dark entries from receipts and drop them 1 epoch later; reports OPEN | client | **differs** | Each caller judges from its own tries (`share::Dark::served_nothing`, `share::tried`), in memory, lost on restart. The entry is off at once for the rest of the epoch, not one epoch later. The failed line names no server or request |
-| R7.12 | On its `k`-th dark epoch an entry is off for `min(2^(k−1), 32)` epochs | client | **built** | `share::Dark::off_until` with `unbrowse_net::exclusion` (`providers::MAX_EXCLUSION` 32); counted per entry, cleared by a served body; test `an_entry_that_serves_nothing_is_skipped_on_the_doubling_schedule` |
+| R7.12 | On its `k`-th dark epoch an entry is off for `min(2^(k−1), 32)` epochs | client | **built** | `share::Dark::off_until` with `unbrowse_net::exclusion` (`providers::MAX_EXCLUSION` 32); counted per entry, cleared by a served body, kept across restarts (`Dark::open`, `Share::kept`); test `an_entry_that_serves_nothing_is_skipped_on_the_doubling_schedule` |
 | R7.13 | Going dark never forfeits; it costs picks and fees | client | **built** | Nothing forfeits; `network_goal` and `call_entry` skip an entry while `off_until` is set. The pass-rate cost waits on R5.16 |
 | R7.16 | A dark default entry loses the default through its pass rate | client | **not built** | No default entry, pass rate or switch test (R5.16, R5.17); candidates are the exact goal words, cheapest first (`network_goal`) |
 | R7.14 | Removed (no genesis seats) | | **n/a** | Removed |
 | R7.15 | No secrecy promised; a copy is a later listing and loses ties | | **n/a** | A statement. Bodies are kept in plain (`recipe::save_body`); the earliest-listing tie-break (R2.18) isn't built (`listing::Verified.root_block` is unused) |
 | R7.17 | Redundancy from competing entries and relearning; a fallback to the browser is relearned and listed again | client | **built** | `network_goal` tries every matching entry before the browser; a learned route is listed by `autolist` once it has earned it (`DAYS_EARNED` 3 or `RUNS_EARNED` 5 in `used` mode) |
-| R7.18 | Seed with a signed provider record; valid 2 epochs, refreshed every epoch; at most 20 providers; per-peer query limits; unregistered nodes ignored; light mode doesn't seed | client | **partly** | `Net::provide_body`, `share::provide` and `share::keep` (only after a passed use); `Config::new` (`provider_ttl` 2 days, `provider_refresh` 1 day); `MAX_BODY_PROVIDERS` 20; `StoreInserts::FilterBoth` with admission; light mode skips. Differs: records are libp2p's own, authenticated by the connection, not signed records. Not built: per-peer limits on provider queries |
+| R7.18 | Seed with a signed provider record; valid 1 hour, refreshed every 20 minutes; at most 20 providers; per-peer query limits; unregistered nodes ignored; light mode doesn't seed; a clean stop withdraws its records with a signed leaving notice | client | **partly** | `Net::provide_body`, `share::provide` and `share::keep` (only after a passed use); `Config::new` (`provider_ttl` 1 hour, `provider_refresh` 20 minutes); `MAX_BODY_PROVIDERS` 20; `StoreInserts::FilterBoth` with admission; light mode skips; `Net::stop` (`leave`, `goodbye_from`, `said_goodbye`) from `peers::leave` on SIGTERM, SIGINT, SIGHUP and an update's hand-over; tests in `crates/net/tests/offline.rs`. Differs: records are libp2p's own, authenticated by the connection, not signed records. Not built: per-peer limits on provider queries |
 | R7.19 | A client MUST check every body against the listing's content id; a mismatch is a failed try, never paid or used | client | **built** | `share::fetch` → `recipe::verify_body`; a mismatch sets the provider aside and asks the next; if all fail the line written is a failed one |
-| R7.20 | A provider that answers nothing or serves a wrong body is dropped on the doubling schedule up to 32; an entry is dark only when none serves | client | **built** | `unbrowse_net::Providers` (`failed`, `usable`, `served`); `NoBody { dark: true }` only when every provider asked failed; tests in `providers.rs`, `entry_dark_only_when_providers_served_nothing` |
+| R7.20 | A provider that answers nothing or serves a wrong body is dropped on the doubling schedule up to 32; an entry is dark only when none serves | client | **built** | `unbrowse_net::Providers` (`failed`, `usable`, `served`), kept across restarts (`Providers::open`); `NoBody { dark: true }` only when every provider asked failed; tests in `providers.rs`, `entry_dark_only_when_providers_served_nothing` |
 | R7.21 | Site key `/unbrowse/site/<registrable domain>` from the public suffix list; R7.18's limits; listings from at least 2 distinct identities, each checked, merged and ranked locally | client | **partly** | `site::site_of` (psl), `site::site_key`; `Net::find` (one node per identity, up to 8); `peers::find_signed` → `listing::verify`; merged in `network_goal`. Gaps: listings from one identity are used too (`Found.checked` is reported, never required); a site lookup takes up to 32 providers (`MAX_PROVIDERS`), not 20 |
 | R7.22 | A peer is a node; one identity MAY run 16, each in its metadata, sharing its record | client | **partly** | Admission refuses an index of 16 or more (`Rules.nodes_per_identity`, `admission::admit`); one identity counts once (`Net::find`). The node always runs as index 0 (`peers::INDEX`) |
 | R7.23 | Kademlia `/unbrowse/kad/1.0.0`, k 20, α 3, disjoint paths; client mode when light or unreachable; relays and hole punching | client | **built** | `KAD_PROTOCOL`; `kad::Config` in `Net::start_with_bodies` (replication k, parallelism α, `disjoint_query_paths(true)`); `serve_as` (`Serve::Client`, `Serve::Auto`); relay client and DCUtR |
@@ -200,16 +201,16 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | R9.18 | Onboarding over the network's life at most 20,000,000 UNB | contract | **not built** | No cap on chain |
 | R9.19 | Within a budget, identities are granted in order and the rest wait | contract | **unknown** | The rationing would be the worker's daily cap (`docs/ONBOARDING.md` §3), whose code is in unbrowse-landing. Decided by reading `worker/sponsor.js` there |
 | R9.20 | A new identity's first 3 writes gas-sponsored through a paymaster; later writes through a relayer | client | **differs** | EIP-7702 delegation to `UnbrowseAccount`; the sponsor pays any allowlisted write (`Terms::allows`) until the 0.25 USDC budget is spent, not three writes; then the node pays its own gas (`sponsor::would_relay`, `rpc::mined!`) |
-| R9.21 | Trial credit $0.10 (5× with proof of personhood) for an identity with the eligibility deposit; non-transferable; pays only calls | contract | **differs** | 0.5 USDC per Privy signup, no deposit, no proof of personhood. As the spec says, the credit pays only fees and nothing withdraws it (`_claim` spends credit first; `test_credit_aWithdrawalNeverTouchesCredit`) |
-| R9.22 | A call paid from trial credit pays nobody | contract | **differs** | A fee paid from credit splits like any other: contributor, escrow, platform, server, burn (`_claim`; `test_credit_aClaimDrawsOnCreditBeforeTheDeposit`) |
-| R9.23 | The eligibility deposit is $5.00 | contract | **not built** | No deposit is asked before credit |
+| R9.21 | Trial credit $0.10 (5× with proof of personhood) for an identity with the eligibility deposit; non-transferable; pays only calls | contract | **differs** | 0.5 USDC per Privy signup, no deposit, no proof of personhood. As the spec says, the credit pays only fees and nothing withdraws it (`test_credit_aWithdrawalNeverTouchesCredit`). Only a line marked `credit` spends it, and the node marks none |
+| R9.22 | A call paid from trial credit pays nobody | contract | **built** | A credit line pays no share and its USDC goes to the platform, never back to the granter (`_spendCredit`; `test_credit_aCreditLinePaysNobodyAndItsUsdcGoesToThePlatform`, `test_credit_aSelfGranterGainsNothing`). The node's earnings, paid demand and board leave credit lines out (`chain::claimed_lines`) |
+| R9.23 | The eligibility deposit is $5.00 | contract | **not built** | No deposit is asked before credit; spec §70 removes the rule |
 | R9.24 | The reserve MAY lend bonds only to named partners | contract | **not built** | |
 | R9.25 | Anyone MAY recall a partner bond idle 14 epochs | contract | **not built** | |
 | R9.26 | Partner bonds at most 30% of the reserve's allocation | contract | **not built** | |
-| R9.27 | The pool is named in Settlement; every protocol swap goes through it; call payments never do | contract | **partly** | `pool`, `setPool`, `_checkPool`, `poolBuy` and `_tryBuy` for withholding and the burn; payments stay USDC (`_claim`). A stand-in `UnbPool` is deployed unless the network file names a pool (`chain::deploy_as`). Not built: bond buys (wallets post UNB they hold), bounty and onboarding swaps |
+| R9.27 | The pool is named in Settlement; every protocol swap goes through it; call payments never do | contract | **partly** | `pool` (immutable, named at construction), `_checkPool`, `poolBuy` and `_tryBuy` for withholding and `burnBatch`; payments stay USDC (`_claim`). A stand-in `UnbPool` is deployed unless the network file names a pool (`chain::deploy_as`). Not built: bond buys (wallets post UNB they hold), bounty and onboarding swaps |
 | R9.28 | 4% fee to liquidity providers pro rata, 3% from 20,000 daily active agents; D-fee3 OPEN | contract | **partly** | `UnbPool.FEE_BPS` 400, left in the reserves for shareholders. No step down to 3% |
 | R9.28a | A 4% trade tax to Unbrowse, PROPOSED | | **not built** | |
-| R9.29 | Burned: 5% of detail fees and of skill and execute prices, bounty burn shares, forfeits, rejected submissions, lost escalation bonds | contract | **partly** | The detail-fee burn share (5% with the unserved serving share and dust) is bought and burned per claim (`_burnShare`, `IBurnable.burn`; `test_aClaimBatchSwapsOncePerEarnerAndOnceToBurn`). Differs: with no swap the USDC goes to `0x…dEaD` (`BurnedAsUsdc`). Not built: the other sources |
+| R9.29 | Burned: 5% of detail fees and of skill and execute prices, bounty burn shares, forfeits, rejected submissions, lost escalation bonds | contract | **partly** | The detail-fee burn share (5% with the unserved serving share and dust) fills the burn buffer and is bought and burned once an epoch (`burnBatch`, `IBurnable.burn`; `test_burnBatchSwapsTheBufferForUnbAndBurnsIt`); a batch that can't swap reverts and the buffer waits. Not built: the other sources |
 | R9.30 | Unburned supply only shrinks; the burn share is disclosed as a buyback | | **n/a** | Disclosure. `docs/MONEY.md` says the share buys UNB and burns it, without the word buyback |
 
 ## §10. What no version may change
@@ -289,7 +290,7 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `fees.smallest_unit` | $0.000001 | Arc USDC at 6 decimals (`networks/*.json` `existing.usdc`); a devnet's test USDC has 18 | yes |
 | `fees.suggested_detail` | $0.01 | `main.rs` `STARTING_FEE` 0.01 | yes |
 | `fees.fetch_authorisation` | 1 epoch | no pay-on-fetch | not built |
-| `fees.burn_batch_max_share` | 0.5% | the burn is per claim; a swap moving the pool over 1% is refused and the USDC goes to `0x…dEaD` (`MAX_IMPACT_BPS` 100) | no |
+| `fees.burn_batch_max_share` | 0.5% | `LeanSettlement.sol` `BURN_BATCH_BPS` 50 | yes |
 | `refund.min_lines` | 20 | no refund right | not built |
 | `refund.min_sites` | 3 | | not built |
 | `refund.min_epochs` | 2 epochs | | not built |
@@ -332,7 +333,7 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `liveness.penalty_cap` | 32 epochs | `providers::MAX_EXCLUSION` 32, used by `share::Dark` | yes |
 | `liveness.detection_lag` | 1 epoch | 0: an entry is off at once for the rest of its dark epoch (`share::Dark::off_until`) | no |
 | `liveness.reports` | not set | each caller's own tries, no reports | n/a |
-| `serving.provider_record` | 2 epochs | `provider_ttl` 2 days, `provider_refresh` 1 day (`Config::new`) | yes |
+| `serving.provider_record` | 1 hour | `provider_ttl` 1 hour, `provider_refresh` 20 minutes (`Config::new`) | yes |
 | `serving.max_providers` | 20 | 20 for bodies (`MAX_BODY_PROVIDERS`); up to 32 for a site (`MAX_PROVIDERS`) | partly |
 | `dht.k` | 20 | `Config::new` `k` 20, bucket size and replication | yes |
 | `dht.alpha` | 3 | `alpha` 3 | yes |
@@ -376,7 +377,7 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `launch.gate_payers` | 50 | | n/a |
 | `launch.pilot_agents` | 1,000 | | n/a |
 | `launch.pilot_length` | not set | | n/a |
-| `relay.margin` | 10% | the sponsor pays relayed gas with no margin | not built |
+| `relay.margin` | 10% | `LeanSettlement.sol` `RELAY_MARGIN_BPS` 1,000, for the `burnBatch` caller only; the sponsor pays relayed gas with no margin | partly |
 | `listing.reserve_root_interval` | 1 hour | no reserve; each node posts its own roots (`listing::publish`) | not built |
 | `routes.description_max` | not set | no limit; a signed listing is at most 7 KiB (`peers::MAX_SIGNED_BYTES`) and an agent is shown 300 characters (`api::listed_text`) | n/a |
 | `routes.binding_window` | 30 epochs | | not built |

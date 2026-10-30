@@ -46,6 +46,10 @@ contract BrokenPool is IUnbPool {
         return honest.unb();
     }
 
+    function reserveUsdc() external view returns (uint256) {
+        return honest.reserveUsdc();
+    }
+
     function quoteUnbOut(uint256 usdcIn) external view returns (uint256) {
         return honest.quoteUnbOut(usdcIn);
     }
@@ -172,10 +176,9 @@ contract LeanSettlementTest is Test {
         vm.stopPrank();
     }
 
-    /// USDC the burn share has spent so far: bought into the pool, or sent to the burn address when it couldn't be.
-    /// Only meaningful while nothing is withheld (withholding buys from the same pool).
+    /// USDC the burn share has taken so far: a claim puts it in the burn buffer, and only `burnBatch` swaps it.
     function _burnedUsdc() internal view returns (uint256) {
-        return pool.reserveUsdc() - usd(SEED) + usdc.balanceOf(BURN);
+        return s.burnBuffer();
     }
 
     function _fund(address who, uint256 amount) internal {
@@ -675,11 +678,10 @@ contract LeanSettlementTest is Test {
     function test_claim_fullSplit_withHolders() public {
         Signed memory x = _signed();
         uint256 supply = unb.totalSupply();
-        uint256 bought = pool.quoteUnbOut(usd(0.5 ether));
         vm.expectEmit(true, true, true, true, address(s));
         emit LeanSettlement.Claimed(payer, agent, ENTRY_A, usd(10 ether), 0);
         vm.expectEmit(false, false, false, true, address(s));
-        emit LeanSettlement.BoughtAndBurned(usd(0.5 ether), bought);
+        emit LeanSettlement.BurnBuffered(usd(0.5 ether), usd(0.5 ether));
         _claim(x, 0);
 
         assertEq(earned(contributor), usd(5.5 ether)); // 55%
@@ -687,9 +689,10 @@ contract LeanSettlementTest is Test {
         assertEq(usdc.balanceOf(platform), usd(0.5 ether)); // 5%
         assertEq(earned(holder1), usd(0.25 ether)); // 5% split between two holders
         assertEq(earned(holder2), usd(0.25 ether));
-        assertEq(_burnedUsdc(), usd(0.5 ether)); // 5% buys UNB...
+        assertEq(_burnedUsdc(), usd(0.5 ether)); // 5% waits in the burn buffer...
         assertEq(usdc.balanceOf(BURN), 0, "...so no USDC is sent to the burn address");
-        assertEq(unb.totalSupply(), supply - bought, "and the UNB it bought is destroyed");
+        assertEq(unb.totalSupply(), supply, "and nothing is swapped or burned until the batch");
+        assertEq(pool.reserveUsdc(), usd(SEED));
         assertEq(usdc.balanceOf(relayer), 0);
         (uint256 bal,,) = s.account(payer);
         assertEq(bal, usd(990 ether));
@@ -1727,14 +1730,9 @@ contract LeanSettlementTest is Test {
         _list(freshc, fe, DOMAIN, usd(1 ether));
         uint256 reserve = pool.reserveUsdc();
         _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
-        uint256 withheld = pool.reserveUsdc() - reserve - _burnShareOf(usd(10 ether));
+        uint256 withheld = pool.reserveUsdc() - reserve; // the burn share never swaps at a claim
         assertEq(withheld + earned(freshc), usd(5.5 ether));
         assertEq(withheld, usd(2.75 ether), "at most half is withheld");
-    }
-
-    /// The burn share of a line with no holders that hold: the 5% burn plus the unserved 5%.
-    function _burnShareOf(uint256 amount) internal pure returns (uint256) {
-        return amount - amount * 30 / 100 - amount * 5 / 100 - amount * 55 / 100;
     }
 
     function test_phiBar_raisesTheHighEarnersTarget() public {
@@ -1839,8 +1837,7 @@ contract LeanSettlementTest is Test {
         assertEq(address(s.pool()), address(pool));
         assertEq(dnssec.anchors(), TestZone.anchors());
         assertEq(s.escrowWait(), ESCROW_WAIT);
-        assertEq(s.creditCap(), usd(0.1 ether));
-        assertEq(s.eligibilityDeposit(), usd(5 ether));
+        assertEq(s.creditCap(), usd(0.5 ether));
         assertEq(s.epoch(), uint64(block.timestamp / EPOCH));
     }
 
@@ -1879,12 +1876,11 @@ contract LeanSettlementTest is Test {
         (address w, bytes32 fe) = _freshWallet("no-pool", 0);
         vm.expectEmit(true, false, false, true, address(s));
         emit LeanSettlement.WithholdSkipped(w, usd(5.5 ether), LeanSettlement.NoSwap.NoPool);
-        vm.expectEmit(false, false, false, true, address(s));
-        emit LeanSettlement.BurnedAsUsdc(usd(1 ether), LeanSettlement.NoSwap.NoPool);
         _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
         assertEq(earned(w), usd(5.5 ether), "nothing withheld");
         assertEq(_filled(w), 0);
-        assertEq(usdc.balanceOf(BURN), usd(1 ether), "the burn share falls back to the burn address");
+        assertEq(s.burnBuffer(), usd(1 ether), "the burn share waits in the buffer");
+        assertEq(usdc.balanceOf(BURN), 0, "and is never sent to the burn address");
     }
 
     function test_aPoolTooThinForTheSwapPaysTheClaimInFull() public {
@@ -1894,25 +1890,24 @@ contract LeanSettlementTest is Test {
         (address w, bytes32 fe) = _freshWallet("thin", 0);
         vm.expectEmit(true, false, false, true, address(s));
         emit LeanSettlement.WithholdSkipped(w, usd(5.5 ether), LeanSettlement.NoSwap.PriceImpact);
-        vm.expectEmit(false, false, false, true, address(s));
-        emit LeanSettlement.BurnedAsUsdc(usd(1 ether), LeanSettlement.NoSwap.PriceImpact);
         _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
         assertEq(earned(w), usd(5.5 ether));
         assertEq(thin.reserveUsdc(), usd(10 ether), "the pool was never traded");
     }
 
-    /// A swap smaller than the probe's divisor (a few units, as the burn share of a small fee is in a USDC of 6
+    /// A swap smaller than the probe's divisor (a few units, as the withheld share of a small fee is in a USDC of 6
     /// decimals) is probed too: one that would move a thin pool by more than MAX_IMPACT_BPS isn't made.
     function test_aSwapOfAFewUnitsIsStillProbedForItsImpact() public {
         UnbPool thin = _seededPool(1_000, 1_000 * 1e12);
         _deploy(thin);
-        // A line of 500 units with no server: the burn takes 50, which would move a pool of 1,000 by about 5%.
-        uint256 amount = 500;
-        vm.expectEmit(false, false, false, true, address(s));
-        emit LeanSettlement.BurnedAsUsdc(50, LeanSettlement.NoSwap.PriceImpact);
-        _claimOneLine(ENTRY_A, 0, amount, amount);
+        // A line of 300 units: the contributor's 165 withholds 82, which would move a pool of 1,000 by about 8%.
+        (address w, bytes32 fe) = _freshWallet("few-units", 0);
+        uint256 amount = 300;
+        vm.expectEmit(true, false, false, true, address(s));
+        emit LeanSettlement.WithholdSkipped(w, 165, LeanSettlement.NoSwap.PriceImpact);
+        _claimOneLine(fe, 0, amount, amount);
         assertEq(thin.reserveUsdc(), 1_000, "the pool was never traded");
-        assertEq(usdc.balanceOf(BURN), 50);
+        assertEq(earned(w), 165);
     }
 
     function test_aPoolWithNothingToSellPaysTheClaimInFull() public {
@@ -2036,6 +2031,156 @@ contract LeanSettlementTest is Test {
         s.poolBuy(usd(1 ether), type(uint256).max);
     }
 
+    // ─────────────────────────────────────────── the burn batch (R4.6)
+
+    /// A claim never swaps to burn: its burn share joins the buffer, and the pool and UNB's supply are untouched.
+    function test_aClaimAddsItsBurnShareToTheBufferAndNeverSwapsToBurn() public {
+        uint256 supply = unb.totalSupply();
+        vm.recordLogs();
+        _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
+        _claimOneLine(ENTRY_A, 1, usd(10 ether), usd(20 ether));
+        assertEq(_swaps(vm.getRecordedLogs()), 0, "the bond is full and the burn waits: no swap");
+        assertEq(s.burnBuffer(), usd(2 ether), "the 5% burn and the unserved 5% of each line");
+        assertEq(unb.totalSupply(), supply);
+        assertEq(pool.reserveUsdc(), usd(SEED));
+        assertEq(usdc.balanceOf(BURN), 0);
+    }
+
+    function test_burnBatchSwapsTheBufferForUnbAndBurnsIt() public {
+        _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
+        uint256 bought = pool.quoteUnbOut(usd(1 ether));
+        uint256 held = unb.balanceOf(address(s));
+        uint256 supply = unb.totalSupply();
+        uint64 e = s.epoch();
+        assertEq(s.nextBurnEpoch(), 0, "no batch yet");
+        vm.expectEmit(true, true, false, true, address(s));
+        emit LeanSettlement.BurnBatched(e, relayer, usd(1 ether), bought, 0, 0);
+        vm.prank(relayer);
+        (uint256 usdcIn, uint256 burned, uint256 reimbursed) = s.burnBatch();
+        assertEq(usdcIn, usd(1 ether));
+        assertEq(burned, bought);
+        assertEq(reimbursed, 0, "no base fee, so no gas to repay");
+        assertEq(unb.totalSupply(), supply - bought, "the UNB it bought is destroyed");
+        assertEq(unb.balanceOf(address(s)), held, "none of it stays");
+        assertEq(pool.reserveUsdc(), usd(SEED) + usd(1 ether));
+        assertEq(s.burnBuffer(), 0);
+        assertEq(s.nextBurnEpoch(), e + 1);
+        assertEq(usdc.balanceOf(BURN), 0, "no USDC is ever sent to the burn address");
+        assertEq(usdc.allowance(address(s), address(pool)), 0);
+    }
+
+    function test_burnBatchRunsOnceAnEpoch() public {
+        _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
+        s.burnBatch();
+        _claimOneLine(ENTRY_A, 1, usd(10 ether), usd(20 ether));
+        vm.expectRevert(LeanSettlement.TooEarly.selector);
+        s.burnBatch();
+        assertEq(s.burnBuffer(), usd(1 ether), "the second epoch's share waits");
+        _warpEpochs(1);
+        s.burnBatch();
+        assertEq(s.burnBuffer(), 0);
+    }
+
+    function test_burnBatchOfAnEmptyBufferIsRefused() public {
+        vm.expectRevert(LeanSettlement.ZeroAmount.selector);
+        s.burnBatch();
+        assertEq(s.nextBurnEpoch(), 0, "and the epoch's batch is still to run");
+    }
+
+    /// One batch swaps at most 0.5% of the pool's USDC reserve; the rest waits for later epochs, then goes too.
+    function test_burnBatchSwapsAtMostItsShareOfThePool() public {
+        UnbPool small = _seededPool(usd(1_000 ether), 1_000 ether);
+        _deploy(small);
+        _claimOneLine(ENTRY_A, 0, usd(100 ether), usd(100 ether)); // 10 USDC to burn against a cap of 5
+        assertEq(s.burnBuffer(), usd(10 ether));
+        (uint256 usdcIn,,) = s.burnBatch();
+        assertEq(usdcIn, usd(5 ether), "0.5% of 1,000");
+        assertEq(s.burnBuffer(), usd(5 ether), "the rest waits");
+        _warpEpochs(1);
+        (usdcIn,,) = s.burnBatch();
+        assertEq(usdcIn, usd(5 ether), "0.5% of 1,005 covers what was left");
+        assertEq(s.burnBuffer(), 0);
+        assertEq(small.reserveUsdc(), usd(1_010 ether));
+    }
+
+    /// A batch that can't swap moves nothing: no pool, a pool with nothing to sell, or a pool that breaks its word.
+    /// It reverts with the reason, the buffer waits whole, the caller is paid nothing, and the epoch's batch can still
+    /// run once the pool can swap.
+    function test_aBurnBatchThatCannotSwapLeavesTheBufferWhole() public {
+        IUnbPool[] memory pools = new IUnbPool[](6);
+        LeanSettlement.NoSwap[] memory whys = new LeanSettlement.NoSwap[](6);
+        (pools[0], whys[0]) = (IUnbPool(address(0)), LeanSettlement.NoSwap.NoPool);
+        UnbPool empty = new UnbPool(usdc, unb);
+        (pools[1], whys[1]) = (empty, LeanSettlement.NoSwap.NoLiquidity);
+        for (uint8 f; f < 4; ++f) {
+            BrokenPool broken = new BrokenPool(pool, BrokenPool.Fault(f));
+            unb.faucet(address(broken), 100 ether);
+            (pools[2 + f], whys[2 + f]) = (broken, LeanSettlement.NoSwap.PoolFailed);
+        }
+        vm.fee(1 gwei);
+        for (uint256 i; i < pools.length; ++i) {
+            _deploy(pools[i]);
+            _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
+            uint256 heldUsdc = usdc.balanceOf(address(s));
+            uint256 supply = unb.totalSupply();
+            vm.prank(relayer);
+            // A pool that refuses the swap gives its own reason, and one that burns its gas fails for want of gas.
+            if (i == 4) vm.expectRevert(bytes("no"));
+            else if (i == 5) vm.expectRevert();
+            else vm.expectRevert(abi.encodeWithSelector(LeanSettlement.Refused.selector, whys[i]));
+            s.burnBatch{gas: 5_000_000}();
+            assertEq(s.burnBuffer(), usd(1 ether), "the buffer waits whole");
+            assertEq(usdc.balanceOf(address(s)), heldUsdc, "no USDC left the contract");
+            assertEq(unb.totalSupply(), supply, "and no UNB was bought or burned");
+            assertEq(usdc.balanceOf(relayer), 0, "and its caller is paid nothing");
+            assertEq(usdc.balanceOf(BURN), 0, "and no USDC goes to the burn address");
+            if (address(pools[i]) != address(0)) assertEq(usdc.allowance(address(s), address(pools[i])), 0);
+            assertEq(s.nextBurnEpoch(), 0, "the epoch's batch is still to run");
+        }
+        // The pool with nothing to sell gets liquidity, and the same epoch's batch runs on it.
+        _deploy(empty);
+        _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
+        vm.expectRevert(abi.encodeWithSelector(LeanSettlement.Refused.selector, LeanSettlement.NoSwap.NoLiquidity));
+        s.burnBatch();
+        usdc.faucet(lp, usd(SEED));
+        unb.faucet(lp, SEED);
+        vm.startPrank(lp);
+        usdc.approve(address(empty), type(uint256).max);
+        unb.approve(address(empty), type(uint256).max);
+        empty.addLiquidity(usd(SEED), SEED, 0, lp);
+        vm.stopPrank();
+        s.burnBatch();
+        assertLt(s.burnBuffer(), usd(1 ether), "once the pool can swap, the same epoch's batch runs");
+        assertEq(s.nextBurnEpoch(), s.epoch() + 1);
+    }
+
+    /// The caller is repaid from the buffer for a fixed BATCH_GAS (250,000) at the base fee, plus the 10% relayer margin
+    /// (R1.7), whatever gas it sent or spent; and that covers what a batch takes.
+    function test_burnBatchRepaysItsCallerGasPlusTheMargin() public {
+        _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
+        uint256 baseFee = 20 gwei;
+        vm.fee(baseFee);
+        uint256 perUnit = 10 ** (18 - _usdcDecimals());
+        vm.prank(relayer);
+        uint256 g = gasleft();
+        (uint256 usdcIn,, uint256 reimbursed) = s.burnBatch();
+        g -= gasleft();
+        assertEq(reimbursed, 250_000 * baseFee * 11 / 10 / perUnit, "BATCH_GAS at the base fee, plus 10%");
+        assertEq(usdc.balanceOf(relayer), reimbursed, "paid to the caller");
+        assertEq(usdcIn + reimbursed + s.burnBuffer(), usd(1 ether), "out of the buffer");
+        assertLt(g + 21_000, 250_000, "a batch through this pool, with its transaction, takes less than it is repaid for");
+    }
+
+    /// A buffer no bigger than the repayment is refused, so nothing is swapped from what the caller is owed.
+    function test_aBufferTooSmallToRepayTheBatchWaits() public {
+        _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether)); // 1 USDC to burn
+        vm.fee(4_000 gwei); // 250,000 gas at this base fee, plus 10%, is 1.1 USDC
+        vm.expectRevert(LeanSettlement.ZeroAmount.selector);
+        s.burnBatch();
+        assertEq(s.burnBuffer(), usd(1 ether));
+        assertEq(s.nextBurnEpoch(), 0);
+    }
+
     struct Batch {
         LeanSettlement.Voucher[] vs;
         bytes[] sigs;
@@ -2076,17 +2221,18 @@ contract LeanSettlementTest is Test {
         }
     }
 
-    function test_aClaimBatchSwapsOncePerEarnerAndOnceToBurn() public {
+    function test_aClaimBatchSwapsOncePerEarnerAndNeverToBurn() public {
         // A short contributor and two holders on 16 lines: the holders never joined, so only the contributor is
-        // withheld from, and the whole batch makes one swap for its bond and one for the burn.
+        // withheld from, and the whole batch makes one swap, for its bond. Its burn share joins the buffer.
         (, bytes32 fe) = _freshWallet("batch-short", 0);
         _hold(holder1, fe);
         _hold(holder2, fe);
         Batch memory b = _batch(16, fe, usd(1 ether), _holders(holder1, holder2));
         vm.recordLogs();
         _claimBatch(b);
-        assertEq(_swaps(vm.getRecordedLogs()), 2);
+        assertEq(_swaps(vm.getRecordedLogs()), 1);
         assertEq(s.vestingOf(holder1), 16 * usd(0.025 ether), "each earner's share sums over the batch");
+        assertEq(s.burnBuffer(), 16 * usd(0.05 ether), "and the burn share waits for the batch");
     }
 
     /// Claims `n` lines of 10 USDC for a fresh wallet one by one, or in one batch; returns its bond and its pay.
@@ -2104,7 +2250,7 @@ contract LeanSettlementTest is Test {
 
     function test_aBatchFillsTheBondAtLeastAsFarAsLineByLineClaims() public {
         // Three lines leave the bond short either way, so each withholds its half. One swap of the sum buys at least
-        // what three swaps would, with the burn's swaps moving the price between them.
+        // what three swaps would.
         uint256 snap = vm.snapshotState();
         (uint256 lineFilled, uint256 linePaid) = _fill(3, false);
         vm.revertToState(snap);
@@ -2123,7 +2269,7 @@ contract LeanSettlementTest is Test {
     }
 
     function test_theBurnSendsUnbItCannotBurnToTheBurnAddress() public {
-        // A UNB with no burn function: the UNB the burn share buys is sent out of circulation instead.
+        // A UNB with no burn function: the UNB the burn batch buys is sent out of circulation instead.
         TestUNB plain = new TestUNB(10 * SEED);
         UnbPool p = new UnbPool(usdc, IERC20(address(plain)));
         usdc.faucet(address(this), usd(SEED));
@@ -2143,6 +2289,7 @@ contract LeanSettlementTest is Test {
         vm.stopPrank();
         uint256 bought = p.quoteUnbOut(usd(1 ether));
         _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether));
+        s.burnBatch();
         assertEq(plain.balanceOf(BURN), bought);
         assertEq(usdc.balanceOf(BURN), 0);
     }
@@ -2177,8 +2324,8 @@ contract LeanSettlementTest is Test {
         );
     }
 
-    /// Withheld USDC leaves for the pool as it buys the bond's UNB: the contract's USDC is its deposits, escrow and
-    /// vesting exactly, before and after the wallet unbonds and withdraws.
+    /// Withheld USDC leaves for the pool as it buys the bond's UNB: the contract's USDC is its deposits, escrow,
+    /// vesting and burn buffer exactly, before and after the wallet unbonds and withdraws.
     function test_withheldUsdcBuysTheBondAndIsNeverStranded() public {
         (address w, bytes32 fe) = _freshWallet("stranded", 0);
         _claimOneLine(fe, 0, usd(10 ether), usd(10 ether));
@@ -2200,7 +2347,7 @@ contract LeanSettlementTest is Test {
         assertEq(usdc.balanceOf(address(s)), _usdcOwed(w));
     }
 
-    // ─────────────────────────────────────────── trial credit (R9.21 to R9.23, R3.35)
+    // ─────────────────────────────────────────── fee credit (R9.21, R9.22, R3.35)
 
     address sponsorWallet = makeAddr("sponsor");
 
@@ -2214,10 +2361,9 @@ contract LeanSettlementTest is Test {
         s.grantCredit(to, amount);
     }
 
-    /// A payer with the eligibility deposit and an agent key, ready to be granted credit.
-    function _eligible(string memory name, uint256 agentKey) internal returns (address node) {
+    /// A new node as the sponsor finds it at sign-up: an agent key, and no deposit and no USDC of its own.
+    function _newNode(string memory name, uint256 agentKey) internal returns (address node) {
         node = makeAddr(name);
-        _deposit(node, usd(5 ether));
         _authorize(node, vm.addr(agentKey), usd(100 ether), 0);
     }
 
@@ -2252,116 +2398,111 @@ contract LeanSettlementTest is Test {
         _lineFor(payer_, pk, ENTRY_A, index, amount, cumulative, _holders(holder1, holder2), true);
     }
 
-    function test_credit_aGrantNeedsTheEligibilityDeposit() public {
-        address node = makeAddr("new-node");
-        _fundUsdc(sponsorWallet, usd(1 ether));
-        assertEq(s.creditRoomOf(node), 0);
-        vm.prank(sponsorWallet);
-        vm.expectRevert(LeanSettlement.NotEligible.selector);
-        s.grantCredit(node, usd(0.1 ether));
-
-        _deposit(node, usd(5 ether) - 1);
-        vm.prank(sponsorWallet);
-        vm.expectRevert(LeanSettlement.NotEligible.selector);
-        s.grantCredit(node, usd(0.1 ether));
-
-        _deposit(node, 1);
-        assertEq(s.creditRoomOf(node), usd(0.1 ether));
+    /// R9.21: the sponsor grants a new node its 0.50 USDC sign-up credit, and the node needs no deposit for it.
+    function test_credit_aSponsorGrantsANewNodeItsSignupCreditWithNoDeposit() public {
+        address node = _newNode("new-node", 0xC0DD);
+        _fundUsdc(sponsorWallet, usd(0.5 ether));
+        assertEq(s.spendable(node), 0);
+        assertEq(s.creditRoomOf(node), usd(0.5 ether));
         vm.expectEmit(true, true, false, true, address(s));
-        emit LeanSettlement.CreditGranted(node, sponsorWallet, usd(0.1 ether));
+        emit LeanSettlement.CreditGranted(node, sponsorWallet, usd(0.5 ether));
         vm.prank(sponsorWallet);
-        s.grantCredit(node, usd(0.1 ether));
-        assertEq(s.creditOf(node), usd(0.1 ether));
-        assertEq(usdc.balanceOf(node), 0, "the payer is handed no USDC");
-        assertEq(s.spendable(node), usd(5 ether), "and its deposit stays its own");
-
-        // A deposit on its way out doesn't count.
-        address leaving = makeAddr("leaving-node");
-        _deposit(leaving, usd(5 ether));
-        vm.prank(leaving);
-        s.requestWithdraw(1);
-        vm.prank(sponsorWallet);
-        vm.expectRevert(LeanSettlement.NotEligible.selector);
-        s.grantCredit(leaving, usd(0.1 ether));
+        s.grantCredit(node, usd(0.5 ether));
+        assertEq(s.creditOf(node), usd(0.5 ether));
+        assertEq(s.creditRoomOf(node), 0);
+        assertEq(usdc.balanceOf(node), 0, "the node is handed no USDC");
+        assertEq(s.spendable(node), 0, "and no deposit");
+        // A node that holds a deposit is granted the same, and its deposit stays its own.
+        address funded = _newNode("funded-node", 0xC0DE);
+        _deposit(funded, usd(5 ether));
+        _grant(funded, usd(0.5 ether));
+        assertEq(s.creditOf(funded), usd(0.5 ether));
+        assertEq(s.spendable(funded), usd(5 ether));
     }
 
-    function test_credit_isCappedAtTenCentsForLife() public {
-        uint256 pk = 0xC0DE;
-        address node = _eligible("capped", pk);
+    function test_credit_isCappedAtFiftyCentsForLife() public {
+        uint256 pk = 0xC0DF;
+        address node = _newNode("capped", pk);
         _fundUsdc(sponsorWallet, usd(1 ether));
         vm.prank(sponsorWallet);
         vm.expectRevert(LeanSettlement.OverCreditCap.selector);
-        s.grantCredit(node, usd(0.1 ether) + 1);
-        _grant(node, usd(0.1 ether));
+        s.grantCredit(node, usd(0.5 ether) + 1);
+        // Grants of any size add up to the cap, from one granter or several.
+        _grant(node, 1);
+        _grantFrom(makeAddr("another-granter"), node, usd(0.2 ether));
+        _grant(node, usd(0.3 ether) - 1);
+        assertEq(s.creditOf(node), usd(0.5 ether));
         assertEq(s.creditRoomOf(node), 0);
+        vm.prank(sponsorWallet);
+        vm.expectRevert(LeanSettlement.OverCreditCap.selector);
+        s.grantCredit(node, 1);
         // Spending it makes no room: the cap is on all it was ever granted, not on what is left.
-        _creditFor(node, pk, 0, usd(0.05 ether), usd(0.05 ether));
-        assertEq(s.creditOf(node), usd(0.05 ether));
+        _creditFor(node, pk, 0, usd(0.25 ether), usd(0.25 ether));
+        assertEq(s.creditOf(node), usd(0.25 ether));
+        assertEq(s.creditRoomOf(node), 0);
         vm.prank(sponsorWallet);
         vm.expectRevert(LeanSettlement.OverCreditCap.selector);
         s.grantCredit(node, usd(0.01 ether));
     }
 
-    function test_credit_aGrantIsATenthOfTheCapOrTheRoomLeft() public {
-        address node = _eligible("tenths", 0xC0DF);
+    function test_credit_aGrantNeedsAPayerAnAmountAndTheUsdc() public {
+        address node = _newNode("refused", 0xC0E0);
         _fundUsdc(sponsorWallet, usd(1 ether));
-        vm.prank(sponsorWallet);
-        vm.expectRevert(LeanSettlement.GrantTooSmall.selector);
-        s.grantCredit(node, usd(0.01 ether) - 1);
-        _grant(node, usd(0.095 ether));
-        _grant(node, usd(0.005 ether)); // under a tenth, but all the room left
-        assertEq(s.creditOf(node), usd(0.1 ether));
-        // Anyone's grant to anyone else is refused the same way.
+        vm.startPrank(sponsorWallet);
         vm.expectRevert(LeanSettlement.ZeroAmount.selector);
         s.grantCredit(node, 0);
         vm.expectRevert(LeanSettlement.ZeroAddress.selector);
-        s.grantCredit(address(0), usd(0.1 ether));
+        s.grantCredit(address(0), usd(0.5 ether));
+        vm.stopPrank();
         // A granter that hasn't approved the USDC, or doesn't hold it, moves nothing.
-        address other_ = _eligible("other-node", 0xC0E0);
         vm.prank(makeAddr("broke"));
         vm.expectRevert();
-        s.grantCredit(other_, usd(0.1 ether));
-        assertEq(s.creditOf(other_), 0);
+        s.grantCredit(node, usd(0.5 ether));
+        assertEq(s.creditOf(node), 0);
+        assertEq(s.creditRoomOf(node), usd(0.5 ether));
     }
 
     /// R3.35, `Unb.credit_pays_nobody`: a line paid from credit pays no contributor, website, server, burn or platform
-    /// share, and its USDC goes back to the granter.
-    function test_credit_aCreditLinePaysNobodyAndItsUsdcGoesBackToTheGranter() public {
+    /// share. Its USDC goes to the platform whole, and none of it back to the granter.
+    function test_credit_aCreditLinePaysNobodyAndItsUsdcGoesToThePlatform() public {
         uint256 pk = 0xC0E1;
-        address node = _eligible("credit-pays-nobody", pk);
-        _grant(node, usd(0.1 ether));
+        address node = _newNode("credit-pays-nobody", pk);
+        _grant(node, usd(0.5 ether));
         uint256 burnedBefore = _burnedUsdc();
         uint256 supply = unb.totalSupply();
+        uint256 held = usdc.balanceOf(address(s));
         vm.expectEmit(true, false, false, true, address(s));
         emit LeanSettlement.CreditSpent(node, usd(0.04 ether));
-        vm.expectEmit(true, true, false, true, address(s));
-        emit LeanSettlement.CreditReturned(node, sponsorWallet, usd(0.04 ether));
+        vm.expectEmit(true, true, true, true, address(s));
+        emit LeanSettlement.Claimed(node, vm.addr(pk), ENTRY_A, usd(0.04 ether), 0);
         _creditFor(node, pk, 0, usd(0.04 ether), usd(0.04 ether));
 
-        assertEq(s.creditOf(node), usd(0.06 ether));
-        assertEq(usdc.balanceOf(sponsorWallet), usd(0.04 ether), "the granter has it back");
+        assertEq(s.creditOf(node), usd(0.46 ether));
+        assertEq(usdc.balanceOf(platform), usd(0.04 ether), "the platform has it, whole");
+        assertEq(usdc.balanceOf(sponsorWallet), 0, "none goes back to the granter");
+        assertEq(usdc.balanceOf(address(s)), held - usd(0.04 ether));
         assertEq(earned(contributor), 0, "no contributor share");
         assertEq(s.escrow(keccak256(bytes(DOMAIN))), 0, "no website share");
         assertEq(earned(holder1) + earned(holder2), 0, "no server share");
-        assertEq(usdc.balanceOf(platform), 0, "no platform share");
         assertEq(_burnedUsdc(), burnedBefore, "no burn share");
         assertEq(unb.totalSupply(), supply);
-        assertEq(s.spendable(node), usd(5 ether), "the deposit paid nothing");
+        assertEq(s.spendable(node), 0, "no deposit paid anything");
         assertEq(s.claimedOf(node, vm.addr(pk), s.epoch()), usd(0.04 ether), "it still counts against the agent's cap");
     }
 
     function test_credit_aLineIsPaidFromCreditOnlyWhenItSaysSo() public {
         uint256 pk = 0xC0E2;
-        address node = _eligible("marked-lines", pk);
-        _grant(node, usd(0.1 ether));
+        address node = _newNode("marked-lines", pk);
+        _deposit(node, usd(5 ether));
+        _grant(node, usd(0.5 ether));
         // A line not marked credit is a paid line: the deposit pays it and it splits like any fee.
         _claimFor(node, pk, 0, usd(1 ether), usd(1 ether));
-        assertEq(s.creditOf(node), usd(0.1 ether), "credit untouched");
+        assertEq(s.creditOf(node), usd(0.5 ether), "credit untouched");
         assertEq(s.spendable(node), usd(4 ether));
         assertEq(earned(contributor), usd(0.55 ether));
         // A credit line draws on the credit alone, however much the deposit holds.
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(1, ENTRY_A, usd(0.1 ether) + 1, true, _noHolders(), true);
+        ls[0] = LeanSettlement.Line(1, ENTRY_A, usd(0.5 ether) + 1, true, _noHolders(), true);
         bytes32[] memory leaves = _tree(ls);
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(node, vm.addr(pk), s.epoch(), usd(2 ether), Merkle.root(leaves));
         (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
@@ -2376,23 +2517,8 @@ contract LeanSettlementTest is Test {
         _claimLine(v, sig, ls[0], proof);
     }
 
-    function test_credit_isSpentOldestGrantFirst() public {
-        uint256 pk = 0xC0E3;
-        address node = _eligible("two-granters", pk);
-        address first = makeAddr("first-granter");
-        address second = makeAddr("second-granter");
-        _grantFrom(first, node, usd(0.04 ether));
-        _grantFrom(second, node, usd(0.06 ether));
-        _creditFor(node, pk, 0, usd(0.05 ether), usd(0.05 ether));
-        assertEq(usdc.balanceOf(first), usd(0.04 ether), "the first grant is spent first");
-        assertEq(usdc.balanceOf(second), usd(0.01 ether));
-        _creditFor(node, pk, 1, usd(0.05 ether), usd(0.1 ether));
-        assertEq(usdc.balanceOf(second), usd(0.06 ether));
-        assertEq(s.creditOf(node), 0);
-    }
-
     function test_credit_aWithdrawalNeverTouchesCredit() public {
-        _grant(payer, usd(0.1 ether));
+        _grant(payer, usd(0.5 ether));
         assertEq(s.spendable(payer), usd(1_000 ether), "spendable is the deposit's alone");
         vm.prank(payer);
         vm.expectRevert(LeanSettlement.InsufficientSpendable.selector);
@@ -2403,83 +2529,98 @@ contract LeanSettlementTest is Test {
         vm.prank(payer);
         s.withdraw();
         assertEq(usdc.balanceOf(payer), usd(1_000 ether));
-        assertEq(s.creditOf(payer), usd(0.1 ether), "the credit stays, for credit lines only");
+        assertEq(s.creditOf(payer), usd(0.5 ether), "the credit stays, for credit lines only");
         vm.prank(payer);
         vm.expectRevert(LeanSettlement.InsufficientSpendable.selector);
         s.requestWithdraw(1);
     }
 
     function test_credit_isThePayersOwn() public {
-        address node = _eligible("someone-else", 0xC0E4);
-        _grant(node, usd(0.1 ether));
+        address node = _newNode("someone-else", 0xC0E4);
+        _grant(node, usd(0.5 ether));
         Signed memory x = _signed();
         _claim(x, 0);
-        assertEq(s.creditOf(node), usd(0.1 ether), "another payer's claim spends none of it");
+        assertEq(s.creditOf(node), usd(0.5 ether), "another payer's claim spends none of it");
         (uint256 bal,,) = s.account(payer);
         assertEq(bal, usd(990 ether));
     }
 
+    /// `Unb.credit_farming_gains_nothing`: a wallet that grants itself credit and spends it all on its own route,
+    /// served by itself, gets none of it back. Its USDC ends at the platform, so granting credit to oneself buys
+    /// nothing a deposit wouldn't, and fetching on it is never free.
+    function test_credit_aSelfGranterGainsNothing() public {
+        uint256 pk = 0xC0E5;
+        address self_ = _newNode("self-granter", pk);
+        bytes32 own = keccak256("self-granter-route");
+        _list(self_, own, "self.example", usd(0.01 ether));
+        _fundUsdc(self_, usd(0.5 ether));
+        vm.prank(self_);
+        s.grantCredit(self_, usd(0.5 ether));
+        address[] memory serving = new address[](1);
+        serving[0] = self_;
+        for (uint256 j; j < 50; ++j) {
+            _lineFor(self_, pk, own, j, usd(0.01 ether), usd(0.01 ether) * (j + 1), serving, true);
+        }
+        assertEq(s.creditOf(self_), 0, "every unit of credit spent");
+        _warpEpochs(LeanSettlement(s).VEST_EPOCHS());
+        assertEq(usdc.balanceOf(self_) + earned(self_), 0, "it has none of its USDC back");
+        assertEq(s.escrow(keccak256("self.example")), 0);
+        assertEq(usdc.balanceOf(platform), usd(0.5 ether), "all of it is the platform's");
+        // And the cap holds for it as for anyone: it can't grant itself more.
+        _fundUsdc(self_, 1);
+        vm.prank(self_);
+        vm.expectRevert(LeanSettlement.OverCreditCap.selector);
+        s.grantCredit(self_, 1);
+    }
+
     /// `Unb.credit_farming_gains_nothing`: a farmer who runs the paying identities, the route and the serving node, and
     /// has the sponsor grant each identity its credit, spends it all on its own route and ends with exactly the USDC
-    /// it started with. The sponsor ends with all of its own back.
+    /// it started with. The sponsor's USDC is all at the platform: Unbrowse's money came back to Unbrowse.
     function test_credit_farmingGainsNothing() public {
         address farmer = makeAddr("farmer");
         bytes32 own = keccak256("farmer-route");
         _list(farmer, own, "farm.example", usd(0.01 ether));
-        _fundUsdc(sponsorWallet, usd(1 ether));
-        uint256 sponsorStart = usdc.balanceOf(sponsorWallet);
-        uint256 farmerStart;
+        _fundUsdc(sponsorWallet, usd(2.5 ether));
         address[] memory serving = new address[](1);
         serving[0] = farmer;
+        address[5] memory sybils;
         for (uint256 i; i < 5; ++i) {
             uint256 pk = 0xFA2A0 + i;
-            address sybil = makeAddr(string.concat("sybil", vm.toString(i)));
-            _fundUsdc(sybil, usd(5 ether));
-            farmerStart += usd(5 ether);
-            vm.prank(sybil);
-            s.deposit(usd(5 ether));
-            _authorize(sybil, vm.addr(pk), usd(1 ether), 0);
+            sybils[i] = _newNode(string.concat("sybil", vm.toString(i)), pk);
             vm.prank(sponsorWallet);
-            s.grantCredit(sybil, usd(0.1 ether));
-            for (uint256 j; j < 10; ++j) {
-                _lineFor(sybil, pk, own, j, usd(0.01 ether), usd(0.01 ether) * (j + 1), serving, true);
+            s.grantCredit(sybils[i], usd(0.5 ether));
+            for (uint256 j; j < 50; ++j) {
+                _lineFor(sybils[i], pk, own, j, usd(0.01 ether), usd(0.01 ether) * (j + 1), serving, true);
             }
-            assertEq(s.creditOf(sybil), 0, "every unit of credit spent");
-            vm.prank(sybil);
-            s.requestWithdraw(usd(5 ether));
+            assertEq(s.creditOf(sybils[i]), 0, "every unit of credit spent");
         }
         _warpEpochs(LeanSettlement(s).VEST_EPOCHS());
-        uint256 farmerEnd = earned(farmer);
+        uint256 farmerEnd = earned(farmer) + usdc.balanceOf(farmer);
         for (uint256 i; i < 5; ++i) {
-            address sybil = makeAddr(string.concat("sybil", vm.toString(i)));
-            vm.prank(sybil);
-            s.withdraw();
-            farmerEnd += usdc.balanceOf(sybil);
+            farmerEnd += usdc.balanceOf(sybils[i]) + s.spendable(sybils[i]);
         }
-        assertEq(farmerEnd, farmerStart, "the farmer gained nothing");
+        assertEq(farmerEnd, 0, "the farmer gained nothing");
         assertEq(s.escrow(keccak256("farm.example")), 0);
-        assertEq(usdc.balanceOf(sponsorWallet), sponsorStart, "the sponsor lost nothing");
+        assertEq(usdc.balanceOf(sponsorWallet), 0);
+        assertEq(usdc.balanceOf(platform), usd(2.5 ether), "the sponsor's USDC is all at the platform");
     }
 
-    /// A node with no gas of its own, delegated to UnbrowseAccount: a sponsor submits what its key signed, and every
-    /// write lands as the node's own, so it deposits, lists, prices, posts a root and authorises its agent key; once
-    /// its deposit is posted it may be granted credit, and its first credit line is paid from it.
+    /// A node with no gas and no USDC of its own, delegated to UnbrowseAccount: a sponsor submits what its key signed,
+    /// and every write lands as the node's own, so it lists, prices, posts a root and authorises its agent key; it is
+    /// granted its sign-up credit with no deposit, and its first credit line is paid from it.
     function test_credit_aDelegatedNodeWritesAndPaysWithNoGasOfItsOwn() public {
         uint256 nodePk = 0x7702;
         uint256 agentPk2 = 0x7703;
         address node = vm.addr(nodePk);
         vm.signAndAttachDelegation(address(new UnbrowseAccount()), nodePk);
         assertEq(node.balance, 0);
-        usdc.faucet(node, usd(5 ether));
 
         bytes32 entry = keccak256("sponsored-entry");
-        UnbrowseAccount.Call[] memory calls = new UnbrowseAccount.Call[](6);
-        calls[0] = UnbrowseAccount.Call(address(usdc), 0, abi.encodeCall(IERC20.approve, (address(s), usd(5 ether))));
-        calls[1] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.deposit, (usd(5 ether))));
-        calls[2] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.setFee, (usd(0.01 ether))));
-        calls[3] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.listEntry, (entry, "sponsored.example", "a route")));
-        calls[4] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.postRoot, (keccak256("root"))));
-        calls[5] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.authorizeAgent, (vm.addr(agentPk2), usd(10 ether), 0)));
+        UnbrowseAccount.Call[] memory calls = new UnbrowseAccount.Call[](4);
+        calls[0] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.setFee, (usd(0.01 ether))));
+        calls[1] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.listEntry, (entry, "sponsored.example", "a route")));
+        calls[2] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.postRoot, (keccak256("root"))));
+        calls[3] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.authorizeAgent, (vm.addr(agentPk2), usd(10 ether), 0)));
         uint256 deadline = block.timestamp + 60;
         UnbrowseAccount acct = UnbrowseAccount(payable(node));
         (uint8 v, bytes32 r, bytes32 ss) = vm.sign(nodePk, acct.executeDigest(calls, acct.nonce(), deadline));
@@ -2490,20 +2631,20 @@ contract LeanSettlementTest is Test {
         assertEq(contributor_, node, "the listing is the node's, not the sponsor's");
         assertTrue(live);
         assertEq(s.feeOf(node), usd(0.01 ether));
-        assertEq(s.spendable(node), usd(5 ether));
         (uint256 cap,,,) = s.agentOf(node, vm.addr(agentPk2));
         assertEq(cap, usd(10 ether));
         assertEq(node.balance, 0, "the node spent no gas");
 
-        _grant(node, usd(0.1 ether));
+        _grant(node, usd(0.5 ether));
         _creditFor(node, agentPk2, 0, usd(0.01 ether), usd(0.01 ether));
-        assertEq(s.creditOf(node), usd(0.09 ether));
+        assertEq(s.creditOf(node), usd(0.49 ether));
+        assertEq(s.spendable(node), 0, "and it never deposited");
     }
 
     function _usdcOwed(address w) internal view returns (uint256) {
         (uint256 bal,,) = s.account(payer);
         return bal + s.escrow(keccak256(bytes(DOMAIN))) + s.escrow(keccak256(bytes(DOMAIN_B))) + earned(w)
-            + earned(contributor) + earned(contributor2) + earned(holder1) + earned(holder2);
+            + earned(contributor) + earned(contributor2) + earned(holder1) + earned(holder2) + s.burnBuffer();
     }
 }
 
