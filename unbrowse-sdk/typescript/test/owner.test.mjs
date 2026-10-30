@@ -205,21 +205,36 @@ test("passkeys and updates read as the node keeps them", async () => {
   assert.equal((await o.updateStatus()).latest, "13.2.0");
 });
 
-// Every command the client sends by name is one the node's owner door answers: the client follows the node's dispatch
-// (`owner` in unbrowse-node/app/src/main.rs), read from the source when this package sits in its repository.
-test("every command the client sends is one the node answers", { skip: !existsSync(nodeMain()) && "the node's source isn't beside this package" }, () => {
-  const main = readFileSync(nodeMain(), "utf8");
-  const body = main.slice(main.indexOf("pub async fn owner("), main.indexOf("_ => Err(OwnerError::Unknown)"));
-  const answered = new Set([...body.matchAll(/"([a-z_]+)"\s*(?:=>|\|)/g)].map((m) => m[1]));
-  assert.ok(answered.has("list_route") && answered.has("post_bond"), "the dispatch was read");
-  const client = readFileSync(new URL("../dist/owner.js", import.meta.url), "utf8");
+// Every command the client sends by name is one the node's owner door answers: the client follows the node's commands
+// (`OWNER_COMMANDS` in unbrowse-node/app/src/commands.rs), read from the node's agent-api.json when this package sits in
+// its repository.
+test("every command the client sends is one the node answers", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, () => {
+  const api = JSON.parse(readFileSync(nodeApi(), "utf8"));
+  const answered = new Set(api.owner.map((c) => c.command));
+  assert.ok(answered.has("list_route") && answered.has("post_bond"), "the node's commands were read");
+  // The client's methods are generated from the node's list (generated.js) with a few friendlier forms (owner.js).
+  const client = ["owner.js", "generated.js"].map((f) => readFileSync(new URL(`../dist/${f}`, import.meta.url), "utf8")).join("\n");
   const sent = [...client.matchAll(/this\.command\("([a-z_]+)"/g)].map((m) => m[1]);
   assert.ok(sent.length > 40);
   assert.deepEqual(sent.filter((c) => !answered.has(c)), [], "commands the node doesn't answer");
 });
 
-function nodeMain() {
-  return join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "unbrowse-node", "app", "src", "main.rs");
+// The other way round: every command the node answers has the method its entry names, and that method reaches it.
+test("every command the node answers has its method", { skip: !existsSync(nodeApi()) && "the node's source isn't beside this package" }, async () => {
+  const api = JSON.parse(readFileSync(nodeApi(), "utf8"));
+  const o = owner();
+  for (const c of api.owner) {
+    assert.equal(typeof o[c.sdk.ts], "function", `UnbrowseOwner has no ${c.sdk.ts}() for ${c.command}`);
+  }
+  // A command with no arguments goes out by its own name.
+  const before = seen.length;
+  for (const c of api.owner.filter((c) => !c.input.required?.length && !c.input.allOf)) await o[c.sdk.ts]().catch(() => {});
+  const reached = new Set(seen.slice(before).map((r) => r.url.replace(/^\/owner\//, "")));
+  assert.deepEqual(api.owner.filter((c) => !c.input.required?.length && !c.input.allOf && !reached.has(c.command)).map((c) => c.command), []);
+});
+
+function nodeApi() {
+  return join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "unbrowse-node", "agent-api.json");
 }
 
 test("the owner takes over a site's page, drives it and gives it back", async () => {
