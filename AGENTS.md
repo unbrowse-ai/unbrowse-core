@@ -140,16 +140,17 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
 ## Review: when to ping steefpls
 
 steefpls, 29 October 2026: "If its been reviewed and doesnt need my decision, merge. If its product direction, ping
-me." Lewis, 31 October 2026: ping him only for important things, not over and over. The papers repo's `AGENTS.md` says
-the same.
+me." Lewis, 31 October 2026: ping him only for important decisions, not every open question, and not over and over.
+The papers repo's `AGENTS.md` says the same.
 
-- **Ping him only for a decision that is still open and that Lewis hasn't made:** product direction (what Unbrowse
-  builds or sells, for whom, launch gates, customer prices), token and money rules (supply, allocation, the fee split,
-  the bond, the burn, bounties, rewards, who pays or earns what), and the constitution.
-- **Building a decision Lewis already made isn't a ping.** That covers an adopted spec section, or his word in a
-  session, carried into the node, the contracts or the SDKs. It holds even when the change moves who pays what.
-- **Questions go to Lewis.** That covers a design trade-off, a gap you found, how to build a decision, and anything
-  you're unsure about. Ask him in the session; don't ping steefpls to find out.
+- **Ping him only for an important decision.** Important means it sets the direction, it's hard to undo, and Lewis
+  hasn't decided it: what Unbrowse builds or sells and for whom, the launch gates, customer prices, the token's supply
+  and allocation, the fee split, the bond and the burn, and the constitution.
+- **Everything else is Lewis's, even when it touches money.** That covers building a decision Lewis already made (an
+  adopted spec section, or his word in a session) into the node, the contracts or the SDKs; a parameter, cap or rule
+  detail inside a direction already set (a bounty's size, a free-failure count, who may call a setter); how to build a
+  rule; a design or security trade-off; and a gap you found. Ask Lewis in the session.
+- **If you're unsure whether it's important, it isn't.** Ask Lewis; he brings steefpls in when it needs him.
 - **One ping per PR.** @-mention steefpls once, in the PR's description, with every question he needs to answer listed
   there, and request his review. Never @-mention him in a follow-up comment, a rebase note, a status update or another
   PR about the same decision: edit the description instead. Write his name without the `@` anywhere else.
