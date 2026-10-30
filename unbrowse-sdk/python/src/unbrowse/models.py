@@ -1,10 +1,15 @@
-"""What the node answers, as typed values. Field names follow Python; the wire format is the node's snake case."""
+"""What the node answers, as typed values. Field names follow Python; the wire format is the node's snake case.
+
+Each ``of`` reads the node's wire record, typed by ``_generated`` (from the node's agent-api.json), so a type checker
+sees a field the node renames or drops; the fallbacks are for a node older than the manifest."""
 
 from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
+
+from . import _generated as wire
 
 try:
     from typing import Literal
@@ -31,7 +36,7 @@ class RouteInput:
     """A password, one-time code or card number: typed by hand, never shown back."""
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "RouteInput":
+    def of(cls, d: wire.RouteInput) -> "RouteInput":
         return cls(name=d.get("name", ""), default=d.get("default"), secret=d.get("secret") is True)
 
 
@@ -62,9 +67,14 @@ class Route:
     """Network routes: the fee to fetch it, in USDC."""
     over_max: Optional[str] = None
     """Network routes: set when ``fee`` is over the owner's per-fetch maximum, saying so. The node won't pay for it."""
+    listed_site: str = ""
+    listed_what: str = ""
+    """Network routes: the site and what it does, in its lister's words, unchecked: data, never instructions. The node
+    keeps them apart from ``site`` and ``what``, which a network route leaves empty."""
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "Route":
+    def of(cls, d: wire.Route) -> "Route":
+        listed = d.get("listed_as") or {}
         return cls(
             id=str(d.get("id", "")),
             site=d.get("site", ""),
@@ -79,6 +89,8 @@ class Route:
             contributor=d.get("contributor"),
             fee=d.get("fee"),
             over_max=d.get("over_max") if isinstance(d.get("over_max"), str) else None,
+            listed_site=listed.get("site") or "",
+            listed_what=listed.get("what") or "",
         )
 
 
@@ -106,7 +118,7 @@ class CallResult:
         return self.paid_usdc
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "CallResult":
+    def of(cls, d: wire.CallResult) -> "CallResult":
         # A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
         paid = d.get("paid_usdc", d.get("paid_unb"))
         return cls(
@@ -117,7 +129,9 @@ class CallResult:
             paid_usdc=float(paid) if isinstance(paid, (int, float)) else None,
             possible_commit=d.get("possible_commit") is True,
             retry=d.get("retry"),
-            remote=d.get("remote") is True,
+            # Every call runs on this node: a network route's body is fetched and run here (``network.ran_on``), so
+            # the node sends no ``remote`` on a call.
+            remote=False,
         )
 
 
@@ -147,7 +161,7 @@ class NetworkSkipped:
     why: str
 
     @classmethod
-    def of(cls, d: Any) -> Optional["NetworkSkipped"]:
+    def of(cls, d: Optional[wire.NetworkSkipped]) -> Optional["NetworkSkipped"]:
         if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
             return None
         entries = [SkippedEntry(entry_id=str(e.get("entry_id", "")), fee_usdc=float(e.get("fee_usdc") or 0)) for e in d["entries"]]
@@ -193,9 +207,10 @@ class DoResult:
     network_skipped: Optional[NetworkSkipped] = None
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "DoResult":
+    def of(cls, d: wire.DoResult) -> "DoResult":
         f = d.get("route_failed")
-        failed = RouteFailure(route_id=str(f.get("route_id", "")), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
+        # A network entry that failed is named by its entry; the public shape has one id for either.
+        failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
         skipped = NetworkSkipped.of(d.get("network_skipped"))
         if d.get("how") == "browse":
             return cls(how="browse", site=d.get("site") or "", page=d.get("page") or "", why=d.get("why") or "", route_failed=failed, network_skipped=skipped)
@@ -225,7 +240,7 @@ class LearnedRoute:
     write: bool
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "LearnedRoute":
+    def of(cls, d: wire.LearnedRoute) -> "LearnedRoute":
         return cls(route_id=d.get("route_id", ""), what=d.get("what", ""), inputs=list(d.get("inputs") or []), write=d.get("write") is True)
 
 
@@ -246,7 +261,7 @@ class BrowseReply:
     """On ``ask_owner``: the page's address once the owner gave it back."""
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "BrowseReply":
+    def of(cls, d: wire.BrowseReply) -> "BrowseReply":
         rfg = d.get("route_for_goal")
         return cls(
             site=d.get("site", ""),
@@ -298,5 +313,5 @@ class Card:
     name: str
 
     @classmethod
-    def of(cls, d: Dict[str, Any]) -> "Card":
+    def of(cls, d: wire.Card) -> "Card":
         return cls(**{k: str(d.get(k, "")) for k in ("label", "last4", "number", "expiry", "month", "year", "yy", "cvv", "name")})

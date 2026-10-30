@@ -1,0 +1,548 @@
+//! The shapes the node's two APIs answer with, as JSON Schema: the agent API's primitives (`api::PRIMITIVES`) and the
+//! owner's commands (`commands::OWNER_COMMANDS`) name these by `{"$ref": "#/types/<Name>"}`. `agent-api.json` carries
+//! them, so the SDKs and the web window's allowlist can be written from that one file. Each type keeps the name the
+//! TypeScript SDK exports it under, and the fields as the node sends them (snake case, as on the wire): where the two
+//! differ, the node is the truth, and the tests check real answers against these (`check`).
+// The node itself reads none of this: `api::manifest` writes it out, from a test.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use serde_json::{json, Map, Value};
+
+/// A reference to one of `types()`.
+pub fn r(name: &str) -> Value {
+    json!({ "$ref": format!("#/types/{name}") })
+}
+
+/// `s`, or null.
+pub fn or_null(s: Value) -> Value {
+    json!({ "anyOf": [s, { "type": "null" }] })
+}
+
+/// An object with exactly these properties, `required` among them always there.
+pub fn obj(properties: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+}
+
+/// The same, open to properties a flattened part adds (`allOf`, a tagged union's fields).
+fn open(properties: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": properties, "required": required })
+}
+
+/// An object with exactly these properties, every one always there.
+fn all(properties: Value) -> Value {
+    let required: Vec<String> = properties.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+}
+
+pub fn list(items: Value) -> Value {
+    json!({ "type": "array", "items": items })
+}
+
+fn one_of(values: &[&str]) -> Value {
+    json!({ "type": "string", "enum": values })
+}
+
+/// A tagged union's variant: `tag` is one of `values`, beside the variant's own fields.
+fn variant(tag: &str, values: &[&str], mut properties: Value, required: &[&str], closed: bool) -> Value {
+    let mut props = Map::new();
+    props.insert(tag.into(), one_of(values));
+    props.extend(properties.as_object_mut().map(std::mem::take).unwrap_or_default());
+    let required: Vec<&str> = std::iter::once(tag).chain(required.iter().copied()).collect();
+    if closed {
+        obj(Value::Object(props), &required)
+    } else {
+        open(Value::Object(props), &required)
+    }
+}
+
+/// What the node keeps on the sponsored start a sign-in asked for: being set up, set up, or not in time.
+fn funds() -> Value {
+    json!({ "type": ["string", "null"], "enum": ["waiting", "arrived", "timed_out", null] })
+}
+
+/// The named types, sorted by name, each with its name as `title`.
+pub fn types() -> Map<String, Value> {
+    let s = || json!({ "type": "string" });
+    let int = || json!({ "type": "integer" });
+    let num = || json!({ "type": "number" });
+    let yes = || json!({ "type": "boolean" });
+    let s_null = || json!({ "type": ["string", "null"] });
+    let int_null = || json!({ "type": ["integer", "null"] });
+    let num_null = || json!({ "type": ["number", "null"] });
+    let named: Vec<(&str, Value)> = vec![
+        // ---- the agent API ----
+        ("RouteInput", all(json!({ "name": s(), "default": s_null(), "secret": yes() }))),
+        (
+            "Route",
+            json!({ "anyOf": [
+                all(json!({ "id": s(), "site": s(), "what": s(), "method": s(), "path": s(), "write": yes(), "listed": yes(), "yours": yes(),
+                    "inputs": list(r("RouteInput")) })),
+                obj(json!({ "id": s(), "remote": { "type": "boolean", "enum": [true] }, "contributor": s(), "fee": num(),
+                    "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s() }),
+                    &["id", "remote", "contributor", "fee", "listed_as", "unverified"]),
+            ] }),
+        ),
+        ("Retry", one_of(&["as_is", "check_first", "never"])),
+        (
+            "CallResult",
+            obj(
+                json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(), "paid_unb": num_null(),
+                    "possible_commit": yes(), "retry": or_null(r("Retry")),
+                    "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
+                        "listed_as": s(), "ran_on": s() })) }),
+                &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry"],
+            ),
+        ),
+        ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
+        ("NetworkSkipped", all(json!({ "entries": list(all(json!({ "entry_id": s(), "fee_usdc": num() }))), "max_fetch_usdc": num(), "why": s() }))),
+        ("NetworkEntry", all(json!({ "id": s(), "contributor": s(), "fee": num(), "listed_as": all(json!({ "site": s(), "what": s() })) }))),
+        (
+            "DoResult",
+            json!({ "anyOf": [
+                variant("how", &["called", "learned"], json!({ "route": r("Route"), "result": r("CallResult"), "picked_by": s(),
+                    "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped") }), &["route", "result"], true),
+                variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure") }),
+                    &["entry", "result"], true),
+                variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "next": s(), "route_failed": r("RouteFailure"),
+                    "network_skipped": r("NetworkSkipped") }), &["site", "page", "why", "next"], true),
+            ] }),
+        ),
+        ("LearnedRoute", all(json!({ "route_id": s(), "what": s(), "inputs": list(s()), "write": yes() }))),
+        (
+            "BrowseReply",
+            obj(
+                json!({ "site": s(), "output": s(), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
+                    "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int() }),
+                &["site", "output"],
+            ),
+        ),
+        ("Whoami", all(json!({ "agent": s(), "address": s(), "node": s() }))),
+        ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
+        (
+            "Card",
+            all(json!({ "label": s(), "last4": s(), "number": s(), "expiry": s(), "month": s(), "year": s(), "yy": s(), "cvv": s(), "name": s() })),
+        ),
+        // ---- the owner's commands ----
+        ("Identity", all(json!({ "address": s(), "created": yes() }))),
+        ("OwnerLink", all(json!({ "owner": s_null(), "waiting": yes(), "error": s_null(), "sponsor": int_null(), "funds": funds() }))),
+        ("LinkStart", all(json!({ "url": s(), "opened": yes(), "sponsor": int_null() }))),
+        ("GasShort", all(json!({ "have": num(), "need": num(), "why": s(), "chain_id": int() }))),
+        (
+            "SponsorStatus",
+            all(json!({ "site": s(), "enabled": yes(), "delegated": yes(), "credit_usdc": num_null(), "budget_usdc": num_null(),
+                "budget_left_usdc": num_null(), "writes": int(), "pays_for": { "type": ["array", "null"], "items": s() }, "refused": s_null(),
+                "error": s_null() })),
+        ),
+        (
+            "Funding",
+            all(json!({ "live": s_null(), "short": or_null(r("GasShort")), "funds": funds(), "site": s(), "sponsor": or_null(r("SponsorStatus")) })),
+        ),
+        ("ShareMode", one_of(&["used", "all", "off"])),
+        (
+            "ShareBlocked",
+            json!({ "anyOf": [
+                variant("kind", &["locked", "network_off"], json!({}), &[], true),
+                variant("kind", &["no_settlement"], json!({ "error": s() }), &["error"], true),
+                variant("kind", &["no_gas"], json!({ "have": num(), "need": num(), "message": s() }), &["have", "need", "message"], true),
+            ] }),
+        ),
+        (
+            "ShareStanding",
+            json!({ "anyOf": [
+                variant("why", &["listed", "off", "opted_out", "not_run_yet", "queued"], json!({}), &[], false),
+                variant("why", &["excluded"], json!({ "host": s() }), &["host"], false),
+                variant("why", &["not_shareable"], json!({ "reason": s() }), &["reason"], false),
+                variant("why", &["below_threshold"], json!({ "days": int(), "runs": int(), "days_needed": int(), "runs_needed": int() }),
+                    &["days", "runs", "days_needed", "runs_needed"], false),
+                variant("why", &["cap_reached"], json!({ "per_day": int() }), &["per_day"], false),
+                variant("why", &["blocked"], json!({ "reason": r("ShareBlocked") }), &["reason"], false),
+                variant("why", &["failed"], json!({ "error": s() }), &["error"], false),
+            ] }),
+        ),
+        (
+            "ShareRoute",
+            json!({ "allOf": [
+                open(json!({ "id": s(), "site": s(), "what": s(), "share": { "type": ["boolean", "null"] }, "passed": int(), "days": int() }),
+                    &["id", "site", "what", "share", "passed", "days"]),
+                r("ShareStanding"),
+            ] }),
+        ),
+        (
+            "ShareStatus",
+            all(json!({ "mode": r("ShareMode"), "per_day": int(), "listed_today": int(), "blocked": or_null(r("ShareBlocked")), "routes": list(r("ShareRoute")) })),
+        ),
+        ("NodeInfo", all(json!({ "name": s(), "version": s(), "api_port": int(), "dev": yes() }))),
+        ("Site", all(json!({ "host": s(), "walked": int_null() }))),
+        ("Session", all(json!({ "host": s(), "cookies": int(), "updated": int_null() }))),
+        ("Settings", settings(false)),
+        ("KeptRouteInput", all(json!({ "name": s(), "secret": yes(), "default": s_null() }))),
+        (
+            "KeptRoute",
+            obj(
+                json!({ "id": s(), "site": s(), "what": s(), "method": s(), "path": s(), "root": s(), "inputs": list(r("KeptRouteInput")),
+                    "steps": int(), "browser_assisted": yes(), "write": yes(), "provisional": yes(), "learned_at": int(),
+                    "stats": all(json!({ "calls": int(), "passed": int(), "last_ms": int_null(), "last_at": int_null(), "last_error": s_null(),
+                        "pass_days": int(), "last_pass_day": int() })),
+                    "listing": or_null(all(json!({ "entry_id": s(), "tx": s(), "listed_at": int(), "live": yes() }))),
+                    "yours": yes(),
+                    // The socket a route opens, and the learner's graph of its steps: the node's own records, read back
+                    // only by the node.
+                    "socket": { "type": "object" },
+                    "fetched": r("FetchedFrom"),
+                    "share": yes(),
+                    "graph": { "type": "object" } }),
+                &["id", "site", "what", "method", "path", "root", "inputs", "steps", "browser_assisted", "write", "provisional", "learned_at", "stats",
+                    "listing", "yours", "graph"],
+            ),
+        ),
+        ("FetchedFrom", all(json!({ "entry_id": s(), "route_id": s(), "agent_id": s(), "content_id": s(), "listed_as": s(), "fetched_at": int() }))),
+        ("RouteChain", all(json!({ "id": s(), "listed": yes(), "live": yes(), "fee": num(), "held": yes() }))),
+        (
+            "OwnerCallResult",
+            all(json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "possible_commit": yes(), "retry": or_null(r("Retry")) })),
+        ),
+        (
+            "Activity",
+            all(json!({ "at": int(), "who": s(), "site": s(), "what": s(), "kind": s(), "result": s(), "ms": int_null(), "unb": num_null(), "tx": s_null(),
+                "note": s_null() })),
+        ),
+        (
+            "Agent",
+            obj(
+                json!({ "index": int(), "name": s(), "address": s(), "cap_unb": num(), "expires": int(), "created": int(), "revoked": yes(), "tx": s_null(),
+                    "salt": s() }),
+                &["index", "name", "address", "cap_unb", "expires", "created", "revoked", "tx"],
+            ),
+        ),
+        ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s() }))),
+        ("AgentSpend", all(json!({ "index": int(), "spent": num(), "cap": num() }))),
+        (
+            "VaultLogin",
+            all(json!({ "site": s(), "account": s(), "kind": one_of(&["derived", "stored"]), "counter": int(), "created": int(), "code": yes() })),
+        ),
+        ("VaultImport", all(json!({ "added": int(), "codes": int(), "known": int(), "skipped": list(all(json!({ "why": s(), "count": int() }))) }))),
+        ("BrowserFound", all(json!({ "name": s(), "path": s(), "downloaded": yes() }))),
+        (
+            "Browsers",
+            all(json!({ "using": s_null(), "chosen": s_null(), "found": list(r("BrowserFound")), "downloading": yes(), "download_error": s_null() })),
+        ),
+        ("Restored", all(json!({ "address": s(), "previous": s_null() }))),
+        (
+            "Passkey",
+            all(json!({ "id": s(), "site": s(), "account": s(), "created": int(), "used": int_null(), "how": one_of(&["auto", "manual"]) })),
+        ),
+        ("Passkeys", all(json!({ "on": yes(), "never": list(s()), "passkeys": list(r("Passkey")) }))),
+        ("PasskeyArmed", all(json!({ "site": s(), "until": int(), "how": s() }))),
+        (
+            "UpdateStatus",
+            all(json!({ "running": s(), "enabled": yes(), "latest": s_null(), "min_version": s_null(), "outdated": yes(), "checking": yes(),
+                "ready": s_null(), "error": s_null() })),
+        ),
+        (
+            "Deployment",
+            all(json!({ "usdc": s(), "usdc_decimals": int(), "unb": s(), "pool": s(), "settlement": s(), "delegate": s(), "chain_id": int(),
+                "block": int(), "code": s() })),
+        ),
+        ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")) }))),
+        (
+            "Wallet",
+            all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),
+                "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "credit": num(), "pending_withdrawal": num(),
+                "withdraw_epoch": int(), "bond_filled": num(), "bond_target": num(), "bond_base": num(), "bond_unbonding": num(),
+                "bond_unbond_epoch": int(), "bond_join_epoch": int(), "join_price": num(),
+                // Each day as [day, USDC earned].
+                "earned": all(json!({ "entries": num(), "holding": num(), "lines": int(), "by_day": list(list(num())) })),
+                "vesting": num(), "vested": num(), "fee": num(), "pricing": r("Pricing"), "split": r("Split") })),
+        ),
+        ("Split", all(json!({ "contributor": int(), "site": int(), "platform": int(), "serving": int(), "burn": int() }))),
+        ("Pricing", all(json!({ "auto": yes(), "floor": num(), "ceiling": num(), "epoch": int(), "block": int(), "lines": int() }))),
+        ("BoardRow", all(json!({ "contributor": s(), "entries": int(), "lines": int(), "earned": num(), "sites": int() }))),
+        ("HandsBrowser", all(json!({ "site": s(), "url": s(), "held": yes(), "walk": s() }))),
+        (
+            "HandsAsk",
+            obj(
+                json!({ "id": s(), "site": s(), "why": s(), "agent": s(), "asked_at": int(), "expires_at": int(),
+                    // A payment the owner is asked to approve: the card, where it goes, and for a route call what the
+                    // route does and the other values it sends.
+                    "pay": obj(json!({ "card": s(), "merchant": s(), "route": s(), "inputs": list(s()) }), &["card", "merchant"]) }),
+                &["id", "site", "why", "agent", "asked_at", "expires_at"],
+            ),
+        ),
+        ("Hands", all(json!({ "browsers": list(r("HandsBrowser")), "asks": list(r("HandsAsk")), "watching": s_null() }))),
+        ("HandsPage", all(json!({ "site": s(), "url": s(), "walk": s(), "width": num(), "height": num(), "held": yes() }))),
+        (
+            "HandsInput",
+            json!({ "anyOf": [
+                variant("kind", &["click"], json!({ "x": num(), "y": num(), "clicks": int() }), &["x", "y"], false),
+                variant("kind", &["scroll"], json!({ "x": num(), "y": num(), "dy": num(), "dx": num() }), &["x", "y", "dy"], false),
+                variant("kind", &["text"], json!({ "text": s() }), &["text"], false),
+                variant("kind", &["key"], json!({ "key": one_of(&["Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowLeft", "ArrowUp",
+                    "ArrowRight", "ArrowDown", "Home", "End", "PageUp", "PageDown"]) }), &["key"], false),
+            ] }),
+        ),
+    ];
+    let mut sorted: Vec<(&str, Value)> = named;
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    sorted
+        .into_iter()
+        .map(|(name, schema)| {
+            let mut titled = Map::new();
+            titled.insert("title".into(), json!(name));
+            if let Value::Object(o) = schema {
+                titled.extend(o);
+            }
+            (name.to_string(), Value::Object(titled))
+        })
+        .collect()
+}
+
+/// The owner's settings: as the node answers them (every field there but `list_per_day`, which is left out when it is
+/// the mode's own), or, for `taking`, as `save_settings` takes them: only the fields a settings file has always had
+/// are needed, the rest read their defaults, `share_routes` also reads an older file's switch, and anything else is
+/// read past.
+pub fn settings(taking: bool) -> Value {
+    let (s, int, num, yes) = (json!({ "type": "string" }), json!({ "type": "integer" }), json!({ "type": "number" }), json!({ "type": "boolean" }));
+    let props = json!({
+        "map_while_browsing": yes, "hold_routes": yes, "signed_in_calls": yes, "paused": yes, "api_port": int, "storage_gb": num,
+        "excluded": list(s.clone()),
+        "share_routes": if taking { json!({ "anyOf": [r("ShareMode"), yes] }) } else { r("ShareMode") },
+        "share_notice_seen": yes,
+        "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
+        "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes,
+        "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num,
+        "gas_reserve_usdc": num, "claim_gas_share": num
+    });
+    if taking {
+        return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);
+    }
+    let required: Vec<String> = props.as_object().unwrap().keys().filter(|k| *k != "list_per_day").cloned().collect();
+    let required: Vec<&str> = required.iter().map(String::as_str).collect();
+    obj(props, &required)
+}
+
+/// Whether `value` is what `schema` describes, its `$ref`s read from `types`: the part of JSON Schema these schemas
+/// use (`type`, with a list for nullable; `properties`, `required`, `additionalProperties`, `items`, `enum`, `anyOf`,
+/// `allOf` and `$ref`). Else where it first differs, as a path into `value`, and how.
+#[cfg(test)]
+pub fn check(schema: &Value, value: &Value, types: &Map<String, Value>) -> Result<(), String> {
+    check_at(schema, value, types, "$")
+}
+
+#[cfg(test)]
+fn check_at(schema: &Value, value: &Value, types: &Map<String, Value>, at: &str) -> Result<(), String> {
+    let Some(schema) = schema.as_object() else { return Err(format!("{at}: the schema isn't an object")) };
+    if let Some(to) = schema.get("$ref") {
+        let name = to.as_str().and_then(|t| t.strip_prefix("#/types/")).ok_or_else(|| format!("{at}: $ref {to} isn't #/types/<name>"))?;
+        let named = types.get(name).ok_or_else(|| format!("{at}: no type {name}"))?;
+        check_at(named, value, types, at)?;
+    }
+    if let Some(want) = schema.get("type") {
+        let kinds: Vec<&str> = match want {
+            Value::String(k) => vec![k.as_str()],
+            Value::Array(ks) => ks.iter().filter_map(Value::as_str).collect(),
+            _ => return Err(format!("{at}: type {want} isn't a name or a list of names")),
+        };
+        if !kinds.iter().any(|k| is_kind(value, k)) {
+            return Err(format!("{at}: {} isn't {}", short(value), kinds.join(" or ")));
+        }
+    }
+    if let Some(Value::Array(allowed)) = schema.get("enum") {
+        if !allowed.contains(value) {
+            return Err(format!("{at}: {} isn't one of {}", short(value), Value::Array(allowed.clone())));
+        }
+    }
+    if let Some(Value::Array(any)) = schema.get("anyOf") {
+        let tries: Vec<String> = any.iter().filter_map(|s| check_at(s, value, types, at).err()).collect();
+        if tries.len() == any.len() {
+            return Err(format!("{at}: matches none of anyOf ({})", tries.join("; ")));
+        }
+    }
+    if let Some(Value::Array(every)) = schema.get("allOf") {
+        for s in every {
+            check_at(s, value, types, at)?;
+        }
+    }
+    if let Value::Object(o) = value {
+        let props = schema.get("properties").and_then(Value::as_object);
+        for k in schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if !o.contains_key(k) {
+                return Err(format!("{at}: {k} is missing"));
+            }
+        }
+        for (k, v) in o {
+            let here = format!("{at}.{k}");
+            match (props.and_then(|p| p.get(k)), schema.get("additionalProperties")) {
+                (Some(s), _) => check_at(s, v, types, &here)?,
+                (None, Some(Value::Bool(false))) => return Err(format!("{here} isn't a property the schema names")),
+                (None, Some(s @ Value::Object(_))) => check_at(s, v, types, &here)?,
+                (None, _) => {}
+            }
+        }
+    }
+    if let (Value::Array(items), Some(each)) = (value, schema.get("items")) {
+        for (i, v) in items.iter().enumerate() {
+            check_at(each, v, types, &format!("{at}[{i}]"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn is_kind(v: &Value, kind: &str) -> bool {
+    match kind {
+        "null" => v.is_null(),
+        "boolean" => v.is_boolean(),
+        "string" => v.is_string(),
+        "number" => v.is_number(),
+        "integer" => v.is_i64() || v.is_u64() || v.as_f64().is_some_and(|f| f.fract() == 0.0),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+fn short(v: &Value) -> String {
+    let s = v.to_string();
+    match s.char_indices().nth(80) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s,
+    }
+}
+
+/// Every `$ref` in `schema`, by the type's name.
+#[cfg(test)]
+pub fn refs(schema: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match schema {
+        Value::Object(o) => {
+            if let Some(name) = o.get("$ref").and_then(Value::as_str).and_then(|t| t.strip_prefix("#/types/")) {
+                out.insert(name.to_string());
+            }
+            o.values().for_each(|v| refs(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| refs(v, out)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn types_with(name: &str, schema: Value) -> Map<String, Value> {
+        let mut t = Map::new();
+        t.insert(name.into(), schema);
+        t
+    }
+
+    #[test]
+    fn a_value_is_checked_against_its_type() {
+        let t = Map::new();
+        assert!(check(&json!({ "type": "string" }), &json!("x"), &t).is_ok());
+        assert!(check(&json!({ "type": "string" }), &json!(1), &t).is_err());
+        assert!(check(&json!({ "type": "integer" }), &json!(3), &t).is_ok());
+        assert!(check(&json!({ "type": "integer" }), &json!(3.5), &t).is_err());
+        assert!(check(&json!({ "type": "number" }), &json!(3.5), &t).is_ok());
+        assert!(check(&json!({ "type": "boolean" }), &json!(null), &t).is_err());
+        assert!(check(&json!({}), &json!({ "anything": [1, "two"] }), &t).is_ok(), "an empty schema takes any value");
+    }
+
+    #[test]
+    fn a_list_of_types_takes_any_of_them() {
+        let t = Map::new();
+        let s = json!({ "type": ["string", "null"] });
+        assert!(check(&s, &json!(null), &t).is_ok());
+        assert!(check(&s, &json!("x"), &t).is_ok());
+        assert!(check(&s, &json!(false), &t).is_err());
+    }
+
+    #[test]
+    fn an_object_has_what_it_requires_and_nothing_it_doesnt_name() {
+        let t = Map::new();
+        let s = obj(json!({ "a": { "type": "integer" }, "b": { "type": "string" } }), &["a"]);
+        assert!(check(&s, &json!({ "a": 1 }), &t).is_ok());
+        assert!(check(&s, &json!({ "a": 1, "b": "x" }), &t).is_ok());
+        let missing = check(&s, &json!({ "b": "x" }), &t).unwrap_err();
+        assert!(missing.contains("a is missing"), "{missing}");
+        let extra = check(&s, &json!({ "a": 1, "c": 2 }), &t).unwrap_err();
+        assert!(extra.contains("$.c"), "{extra}");
+        let wrong = check(&s, &json!({ "a": "1" }), &t).unwrap_err();
+        assert!(wrong.starts_with("$.a"), "{wrong}");
+        // Open, and with a schema for what it doesn't name.
+        assert!(check(&open(json!({}), &[]), &json!({ "c": 2 }), &t).is_ok());
+        let map = json!({ "type": "object", "additionalProperties": { "type": "string" } });
+        assert!(check(&map, &json!({ "q": "x" }), &t).is_ok());
+        assert!(check(&map, &json!({ "q": 1 }), &t).is_err());
+    }
+
+    #[test]
+    fn each_item_of_a_list_is_checked() {
+        let t = Map::new();
+        let s = list(json!({ "type": "integer" }));
+        assert!(check(&s, &json!([1, 2]), &t).is_ok());
+        let e = check(&s, &json!([1, "2"]), &t).unwrap_err();
+        assert!(e.starts_with("$[1]"), "{e}");
+    }
+
+    #[test]
+    fn an_enum_takes_only_its_values() {
+        let t = Map::new();
+        assert!(check(&one_of(&["a", "b"]), &json!("a"), &t).is_ok());
+        assert!(check(&one_of(&["a", "b"]), &json!("c"), &t).is_err());
+        assert!(check(&funds(), &json!(null), &t).is_ok());
+        assert!(check(&funds(), &json!("later"), &t).is_err());
+    }
+
+    #[test]
+    fn any_of_takes_one_branch_and_all_of_needs_every_one() {
+        let t = Map::new();
+        let either = json!({ "anyOf": [{ "type": "string" }, { "type": "integer" }] });
+        assert!(check(&either, &json!(1), &t).is_ok());
+        assert!(check(&either, &json!(true), &t).is_err());
+        let both = json!({ "allOf": [open(json!({ "a": { "type": "integer" } }), &["a"]), open(json!({ "b": { "type": "string" } }), &["b"])] });
+        assert!(check(&both, &json!({ "a": 1, "b": "x" }), &t).is_ok());
+        assert!(check(&both, &json!({ "a": 1 }), &t).is_err());
+    }
+
+    #[test]
+    fn a_ref_reads_the_named_type() {
+        let t = types_with("Thing", obj(json!({ "n": { "type": "integer" } }), &["n"]));
+        assert!(check(&r("Thing"), &json!({ "n": 1 }), &t).is_ok());
+        assert!(check(&list(r("Thing")), &json!([{ "n": "1" }]), &t).is_err());
+        assert!(check(&or_null(r("Thing")), &json!(null), &t).is_ok());
+        let e = check(&r("Other"), &json!({}), &t).unwrap_err();
+        assert!(e.contains("no type Other"), "{e}");
+    }
+
+    /// A tagged union's variants tell its values apart by the tag, as serde writes them.
+    #[test]
+    fn a_tagged_union_is_told_apart_by_its_tag() {
+        let t = types();
+        assert!(check(&r("ShareBlocked"), &json!({ "kind": "locked" }), &t).is_ok());
+        assert!(check(&r("ShareBlocked"), &json!({ "kind": "no_gas", "have": 0.1, "need": 1.0, "message": "m" }), &t).is_ok());
+        assert!(check(&r("ShareBlocked"), &json!({ "kind": "no_gas" }), &t).is_err());
+        let route = json!({ "id": "r", "site": "a.example", "what": "w", "share": null, "passed": 0, "days": 0, "why": "not_run_yet" });
+        assert!(check(&r("ShareRoute"), &route, &t).is_ok());
+        let blocked = json!({ "id": "r", "site": "a.example", "what": "w", "share": true, "passed": 3, "days": 1, "why": "blocked", "reason": { "kind": "network_off" } });
+        assert!(check(&r("ShareRoute"), &blocked, &t).is_ok());
+        assert!(check(&r("ShareRoute"), &json!({ "id": "r", "why": "listed" }), &t).is_err());
+    }
+
+    /// Every type names itself, and every type a schema refers to is one of them.
+    #[test]
+    fn every_ref_names_a_type() {
+        let t = types();
+        let names: Vec<&String> = t.keys().collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "sorted by name");
+        let mut used = std::collections::BTreeSet::new();
+        for (name, schema) in &t {
+            assert_eq!(schema["title"], json!(name));
+            refs(schema, &mut used);
+        }
+        refs(&settings(true), &mut used);
+        let missing: Vec<&String> = used.iter().filter(|n| !t.contains_key(*n)).collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+}
