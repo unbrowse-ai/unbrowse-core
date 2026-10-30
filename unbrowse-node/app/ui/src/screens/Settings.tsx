@@ -4,7 +4,8 @@ import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle }
 import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
-import type { Browsers, Settings as SettingsData } from "../core";
+import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
+import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Field } from "../parts/Input";
 
@@ -45,6 +46,8 @@ export function Settings() {
           <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="Takes effect the next time the app starts." />
         </Section>
 
+        <ShareSection settings={s} save={save} />
+
         <Section title="Paying for routes" description="Agents never wait for you. When another contributor's route does what an agent asks, the node fetches it and pays its fee itself, once; a route that costs more than this is passed over as if it weren't offered.">
           <Field
             label="Most the node pays to fetch one route"
@@ -59,7 +62,20 @@ export function Settings() {
             }}
             hint="The most your node pays to fetch one route; 0 uses only free and your own routes"
           />
+          <Field
+            label="Keep this much in the deposit"
+            suffix="USDC"
+            inputMode="decimal"
+            defaultValue={String(s.deposit_floor_usdc ?? 0.5)}
+            onBlur={(e) => {
+              const n = Number(e.target.value.trim());
+              if (!Number.isFinite(n) || n < 0) return setError("The deposit to keep is a sum of USDC, zero or more.");
+              if (n !== (s.deposit_floor_usdc ?? 0.5)) save({ deposit_floor_usdc: n });
+            }}
+            hint="On a live chain, USDC in your node's wallet (the start funds arrive there) moves into the deposit agents pay from, up to this; 0 never moves it"
+          />
         </Section>
+        <WalletSection />
 
         <BrowserSection />
 
@@ -79,6 +95,83 @@ export function Settings() {
         </Section>
       </div>
     </>
+  );
+}
+
+/** What each sharing mode does, in a line. */
+export const SHARE_HINTS: Record<ShareMode, string> = {
+  used: "Lists the routes your agents keep using, so listing costs stay small.",
+  all: "Lists every route you learn, once it has run successfully.",
+  off: "Lists nothing by itself. What is listed stays listed until you delist it.",
+};
+
+/** Share routes I learn: which routes the node lists on the network by itself, how many a day, and delisting them all. */
+function ShareSection({ settings: s, save }: { settings: SettingsData; save: (patch: Partial<SettingsData>) => Promise<void> }) {
+  const act = useAction();
+  const mode: ShareMode = s.share_routes ?? "used";
+  const perDay = s.list_per_day ?? (mode === "all" ? 20 : mode === "used" ? 5 : 0);
+  return (
+    <Section
+      title="Share routes I learn"
+      description="Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing a route costs gas, so the node lists a few at a time and a bounded number a day."
+    >
+      <div className="flex flex-col gap-2">
+        <SegmentedControl aria-label="Share routes I learn" value={mode} onValueChange={(v) => save({ share_routes: v as ShareMode, share_notice_seen: true })}>
+          <SegmentedControlItem value="used">Used</SegmentedControlItem>
+          <SegmentedControlItem value="all">All</SegmentedControlItem>
+          <SegmentedControlItem value="off">Off</SegmentedControlItem>
+        </SegmentedControl>
+        <span className="type-body-sm text-text-2">{SHARE_HINTS[mode]}</span>
+      </div>
+      {mode !== "off" && (
+        <Field
+          label="Most routes listed in a day"
+          inputMode="numeric"
+          defaultValue={String(perDay)}
+          key={mode}
+          onBlur={(e) => {
+            const n = Number(e.target.value.trim());
+            if (Number.isInteger(n) && n >= 0 && n !== perDay) save({ list_per_day: n });
+          }}
+          hint="Each listing is a few writes on the chain, paid from your node's gas"
+        />
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="secondary" pending={act.busy === "delist"} onClick={() => act.run("delist", "delist_all")}>Delist every route</Button>
+        <span className="type-body-sm text-text-2">Turning sharing off delists nothing; this does, and keeps each off until you share it again.</span>
+      </div>
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+    </Section>
+  );
+}
+
+/** The owner's wallet: signed in with Privy in the browser, linked to this node by one signature. */
+function WalletSection() {
+  const link = useLive<OwnerLink>("link_status");
+  const act = useAction();
+  const l = link.data;
+  const run = async (label: string, cmd: string) => {
+    await act.run(label, cmd);
+    link.reload();
+  };
+  return (
+    <Section title="Your wallet" description="Sign in with Privy in your browser and the wallet it keeps for you owns this node. It holds its own key; this node keeps only the signature that links them.">
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex min-w-0 flex-col gap-0.5">
+          {l?.owner ? (
+            <code className="type-code-sm break-all text-text-1">{l.owner}</code>
+          ) : (
+            <span className="type-label font-medium text-text-1">{l?.waiting ? "Waiting for you in the browser" : "Not signed in"}</span>
+          )}
+          {(act.error ?? l?.error) && <span className="type-body-sm text-fail-text">{act.error ?? l?.error}</span>}
+        </div>
+        {l?.owner ? (
+          <Button size="sm" variant="secondary" pending={act.busy === "unlink"} onClick={() => run("unlink", "unlink")}>Sign out</Button>
+        ) : (
+          <Button size="sm" variant="secondary" pending={act.busy === "start"} onClick={() => run("start", "link_start")}>{l?.waiting ? "Open the sign-in again" : "Sign in with Privy"}</Button>
+        )}
+      </div>
+    </Section>
   );
 }
 

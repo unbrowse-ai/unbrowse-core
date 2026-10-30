@@ -16,7 +16,7 @@ let base;
 
 const COMMANDS = {
   node_info: () => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
-  settings: () => ({ map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], auto_buy: false, auto_buy_level: 0 }),
+  settings: () => ({ map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" }),
   save_settings: (a) => a.settings,
   activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
   agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),

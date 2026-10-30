@@ -714,8 +714,12 @@ mod tests {
             p.settings(|s| s.max_fetch_usdc = 0.5);
         }
 
-        // a lists the shop's search, and opens its door for the receipts its callers send.
-        let route = search_route(shop.port);
+        // a shares the shop's search by itself, as a node does: its owner lets it list every route it learns, and the
+        // route has run successfully once (its first run is what a learn checks). It opens its door for the receipts
+        // its callers send.
+        a.settings(|s| s.share_routes = store::ShareMode::All);
+        let mut route = search_route(shop.port);
+        route.stats.passed_at(store::now());
         let body = recipe::canonical(&recipe::of_route(&route).unwrap());
         let cid = recipe::content_id(&body);
         a.on(move |n| async move {
@@ -725,7 +729,8 @@ mod tests {
             chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
             store::save_route(&route).unwrap();
-            crate::list_route(&n, "route-items".into()).await.expect("a lists its route");
+            assert_eq!(crate::autolist::tick(&n).await, ["route-items"], "a lists its route by itself");
+            assert!(store::load_route("route-items").unwrap().listing.is_some_and(|l| l.live));
             let at = n.clone();
             tokio::spawn(async move { crate::api::serve(at, door, "owner".into()).await });
         });
