@@ -40,7 +40,8 @@ DELEGATE=$(create UnbrowseAccount)
 USDC=$(create USDC "constructor(uint8)" 6)
 UNB=$(create UNB)
 POOL=$(create UnbPool "constructor(address,address)" $USDC $UNB)
-SET=$(create LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address)" $USDC $UNB 86400 50000000000000000000000 250000000000000000000000 30 $SPONSOR $POOL)
+ANCHORS=0x00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16
+SET=$(create LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64)" $USDC $UNB 86400 50000000000000000000000 250000000000000000000000 30 $SPONSOR $POOL $ANCHORS 14)
 
 # One sponsored write: the node signs execute([call]) at its nonce, the sponsor sends it to the node's address.
 CALL_T="(address,uint256,bytes)[]"
@@ -66,10 +67,14 @@ row "delegate (type-4, sponsor-sent)" "$(cast send --rpc-url $RPC --private-key 
 lc() { echo "$1" | tr 'A-F' 'a-f'; }
 [ "$(lc $(cast code --rpc-url $RPC $NODE))" = "0xef0100$(lc ${DELEGATE#0x})" ] || { echo "the node isn't delegated"; exit 1; }
 
-# The credit: the sponsor approves Settlement once, then grants each node its credit.
+# The credit (R9.21 to R9.23): a node is granted it only once it holds the 5.00 eligibility deposit, its owner's own
+# USDC (minted here from the test USDC's faucet), which the node approves and deposits itself.
+for n in $NODE $DIRECT; do cast send --rpc-url $RPC --private-key $KS --json $USDC 'faucet(address,uint256)' $n 5000000 >/dev/null; done
+both "approve Settlement for USDC (first deposit only)" $USDC "approve(address,uint256)" $SET $(cast max-uint)
+both "deposit 5.00 (the eligibility deposit)" $SET "deposit(uint256)" 5000000
 row "approve Settlement for the credit (sponsor, once)" "$(cast send --rpc-url $RPC --private-key $KS --json $USDC 'faucet(address,uint256)' $SPONSOR 1000000000 >/dev/null; cast send --rpc-url $RPC --private-key $KS --json $USDC 'approve(address,uint256)' $SET $(cast max-uint) | ok_gas)" "-"
-row "grantCredit 0.5 USDC (sponsor, first for a node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $NODE 500000 | ok_gas)" "-"
-row "grantCredit (another node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $DIRECT 500000 | ok_gas)" "-"
+row "grantCredit 0.10 USDC (sponsor, first for a node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $NODE 100000 | ok_gas)" "-"
+row "grantCredit (another node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $DIRECT 100000 | ok_gas)" "-"
 
 # The identity, as erc8004::ensure and erc8004::publish write it (the shapes identity-gas.sh uses).
 enc() { python3 -c 'import sys,string;s=sys.argv[1];print("".join(c if c in string.ascii_letters+string.digits else "".join("%%%02X"%b for b in c.encode()) for c in s))' "$1"; }
@@ -112,17 +117,18 @@ row "authorizeAgent (new key, cap 100, 30 days)" "$(relay $SET $(cast calldata '
 both "holdRoute" $SET "holdRoute(bytes32)" $(entry r9)
 both "releaseHold" $SET "releaseHold(bytes32)" $(entry r9)
 
-# A claim of one line the node's agent signed, paid from its credit: the node pays the other contributor (DIRECT).
-LINE_T="(uint256,bytes32,uint256,bool,address[])"; V_T="(address,address,uint64,uint256,bytes32)"
+# A claim of one credit line the node's agent signed on the other contributor's (DIRECT's) entry: it pays nobody, and
+# its USDC goes back to the sponsor that granted the credit (R3.35).
+LINE_T="(uint256,bytes32,uint256,bool,address[],bool)"; V_T="(address,address,uint64,uint256,bytes32)"
 EP=$(cast call --rpc-url $RPC $SET "epoch()(uint64)" | cut -d' ' -f1)
 claim_data() { # index entry cumulative
-  local line="($1,$2,10000,true,[])" leaf v dig sig
+  local line="($1,$2,10000,true,[],true)" leaf v dig sig
   leaf=$(cast call --rpc-url $RPC $SET "lineLeaf($LINE_T)(bytes32)" "$line")
   v="($NODE,$AGENT,$EP,$3,$leaf)"
   dig=$(cast call --rpc-url $RPC $SET "voucherDigest($V_T)(bytes32)" "$v")
   sig=$(cast wallet sign --no-hash --private-key $KA $dig)
-  cast calldata "claim($V_T,bytes,$LINE_T,bytes32[])" "$v" $sig "$line" "[]"
+  cast calldata "claimBatch($V_T[],bytes[],$LINE_T[],bytes32[][])" "[$v]" "[$sig]" "[$line]" "[[]]"
 }
-row "claim one line, paid from the credit (first ever)" "$(relay $SET $(claim_data 0 $(entry dr1) 10000))" "-"
-row "claim one line, paid from the credit (later)" "$(relay $SET $(claim_data 1 $(entry dr1) 20000))" "-"
+row "claim one credit line (first ever)" "$(relay $SET $(claim_data 0 $(entry dr1) 10000))" "-"
+row "claim one credit line (later)" "$(relay $SET $(claim_data 1 $(entry dr1) 20000))" "-"
 echo "credit left: $(cast call --rpc-url $RPC $SET 'creditOf(address)(uint256)' $NODE) (6 decimals); node's own gas: $(cast balance --rpc-url $RPC $NODE)"

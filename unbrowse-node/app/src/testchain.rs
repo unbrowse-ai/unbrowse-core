@@ -200,8 +200,9 @@ pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
 }
 
 /// A stand-in for the site's sponsor (`worker/sponsor.js`), on this machine: the routes and answers the node reads
-/// (`sponsor`), each acting on the test's Anvil for real with a sponsor key of its own. Sign-up grants the fee credit
-/// through Settlement (`grantCredit`, from USDC the key holds); `delegate` sends the type-4 transaction carrying the
+/// (`sponsor`), each acting on the test's Anvil for real with a sponsor key of its own. Sign-up grants trial credit
+/// through Settlement (`grantCredit`, from USDC the key holds) when the node holds the eligibility deposit, as much of
+/// `credit_usdc` as the cap leaves room for, and none otherwise (R9.21, R9.23); `delegate` sends the type-4 transaction carrying the
 /// node's authorization; `relay` checks the call against its list, simulates it, checks the budget at the gas price
 /// now, submits `execute` to the node's address and charges what the receipt says it cost. It also serves the sign-in
 /// page and the link relay, and signs the owner up a moment after the link is collected, as the page does.
@@ -266,12 +267,17 @@ impl Sponsor {
             let p = ProviderBuilder::new().wallet(c.key.clone()).connect_http(c.rpc.parse().unwrap());
             let d = chain::Deployment { settlement: c.settlement, usdc_decimals: 6, ..Default::default() };
             let s = chain::LeanSettlement::new(c.settlement, &p);
+            let room = s.creditRoomOf(node).call().await.unwrap();
+            let grant = d.usdc_units(c.credit).min(room);
+            if grant.is_zero() {
+                return yes(serde_json::json!({ "credit_usdc": 0.0, "budget_usdc": c.budget }));
+            }
             let usdc = chain::USDC::new(arc::ARC_TESTNET.usdc, &p);
             let _ = usdc.approve(c.settlement, alloy::primitives::U256::MAX).send().await.unwrap().get_receipt().await.unwrap();
-            let r = s.grantCredit(node, d.usdc_units(c.credit)).send().await.unwrap().get_receipt().await.unwrap();
+            let r = s.grantCredit(node, grant).send().await.unwrap().get_receipt().await.unwrap();
             assert!(r.status(), "grantCredit");
             c.state.lock().unwrap().spent.push(("grantCredit (the sponsor's own)".into(), r.gas_used));
-            yes(serde_json::json!({ "credit_tx": format!("{:#x}", r.transaction_hash), "credit_usdc": c.credit, "budget_usdc": c.budget }))
+            yes(serde_json::json!({ "credit_tx": format!("{:#x}", r.transaction_hash), "credit_usdc": d.usdc_f(grant), "budget_usdc": c.budget }))
         }
         let app = axum::Router::new()
             .route("/link/", get(|| async { "the sign-in page" }))
