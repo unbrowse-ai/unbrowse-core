@@ -8,6 +8,7 @@ import { hasKey, TERMS_VERSION } from "./core";
 import { useNode } from "./node";
 import { Mark, Uni } from "./parts/Uni";
 import { Overview } from "./screens/Overview";
+import { Browser } from "./screens/Browser";
 import { Routes } from "./screens/Routes";
 import { Wallet } from "./screens/Wallet";
 import { Vault } from "./screens/Vault";
@@ -19,6 +20,7 @@ import { Welcome } from "./screens/Welcome";
 
 const areas = [
   { id: "node", label: "Node" },
+  { id: "browser", label: "Browser" },
   { id: "routes", label: "My routes" },
   { id: "wallet", label: "Wallet" },
   { id: "vault", label: "Vault" },
@@ -79,7 +81,8 @@ export function App() {
     </nav>
   );
 
-  const chainBadge = node.chain.data?.up ? "Local devnet, test UNB" : node.chain.data?.error ? "Chain unavailable" : "Starting the chain";
+  const network = node.chain.data?.network ?? "devnet";
+  const chainBadge = node.chain.data?.up ? (network === "devnet" ? "Local devnet, test tokens" : network) : node.chain.data?.error ? "Chain unavailable" : "Starting the chain";
 
   return (
     <div className="app-frame flex min-h-dvh">
@@ -122,6 +125,7 @@ export function App() {
             )}
             <ShareNotice go={go} />
             {area === "node" && <Overview go={go} />}
+            {area === "browser" && <Browser />}
             {area === "routes" && <Routes />}
             {area === "wallet" && <Wallet />}
             {area === "vault" && <Vault />}

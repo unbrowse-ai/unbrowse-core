@@ -397,11 +397,15 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     if let Some(route) = found.iter().find(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write)).map(|r| (*r).clone()) {
         tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
         let inputs = inputs_for(&route, &url, body.inputs.clone());
-        let r = do_call(node, a, route.id.clone(), inputs).await?;
-        if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() {
-            return Ok(json!({ "how": "called", "route": route_json(&route), "result": r }));
+        match do_call(node, a, route.id.clone(), inputs).await {
+            Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
+                return Ok(json!({ "how": "called", "route": route_json(&route), "result": r }));
+            }
+            Ok(r) => failed = Some(json!({ "route_id": route.id, "error": r["error"] })),
+            // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.
+            Err((StatusCode::GONE, e)) if route.fetched.is_some() => failed = Some(json!({ "route_id": route.id, "error": e })),
+            Err(e) => return Err(e),
         }
-        failed = Some(json!({ "route_id": route.id, "error": r["error"] }));
     }
     if url.is_empty() {
         return Err((StatusCode::NOT_FOUND, "no route does that yet: give url, a page that does it, and the node learns it".into()));
@@ -782,6 +786,8 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
     if !ev.live {
         return Err((StatusCode::NOT_FOUND, "entry has been delisted".into()));
     }
+    // A body kept from this fetch runs from the copy for a while on this answer (`share::still_listed`).
+    node.share.saw_live(entry, std::time::Instant::now());
     let epoch = chain::current_epoch(&node.chain).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     // A body kept from an earlier fetch is never paid for again (R3.12): one that writes doesn't answer a read.
     if reads_only && share::cached(entry_hex).is_some_and(|r| r.write) {
@@ -874,6 +880,11 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
 /// go, so the next call fetches the entry afresh.
 async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>) -> Result<Value, Fail> {
     let id = route.id.clone();
+    // A body run from the copy this node keeps runs only while its contributor still lists it; one just fetched was
+    // checked live on the way in.
+    if paying.is_none() {
+        share::still_listed(node, &route).await.map_err(not_run)?;
+    }
     // Route ids are content addressed, so anyone can list one: the entry bills only when the owner listed it.
     let me = chain::owner_address(node.keys.as_ref()).ok();
     let entry = match &route.fetched {
@@ -965,6 +976,16 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
         });
     }
     Ok(out)
+}
+
+/// What an agent hears when a route made from another contributor's body didn't run from the kept copy: a delisted
+/// one is gone (the goal goes on to other routes and the page), one whose check couldn't be made is for later.
+pub(crate) fn not_run(n: share::NotRun) -> Fail {
+    let status = match n {
+        share::NotRun::Delisted => StatusCode::GONE,
+        share::NotRun::Unchecked(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    (status, n.why())
 }
 
 /// Where a call's heal (the site's page walked again, if the site has drifted) shows its pictures: walk `heal-…`.

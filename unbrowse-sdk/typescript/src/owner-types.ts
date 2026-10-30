@@ -77,6 +77,15 @@ export type Settings = {
   deposit_floor_usdc?: number;
   /** Where the deposit's USDC is also the chain's gas, what a top-up always leaves in the wallet for gas. 0.25 when unset. */
   gas_reserve_usdc?: number;
+  /** Light mode: the node keeps the bodies it fetched but serves them to no other node. */
+  light?: boolean;
+  /** Whether the node updates itself when a release is out. */
+  auto_update?: boolean;
+  /** Whether a site the node signs in to may get a passkey the node keeps, and the sites that never do. */
+  passkeys?: boolean;
+  passkeys_never?: string[];
+  /** The chain the node runs on: `devnet`, or a live network's name. */
+  chain?: string;
 };
 
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
@@ -95,10 +104,17 @@ export type KeptRoute = {
   provisional: boolean;
   learned_at: number;
   stats: { calls: number; passed: number; last_ms: number | null; last_at: number | null; last_error: string | null; pass_days?: number; last_pass_day?: number };
-  listing: { entry_id: string; fee_unb: number; tx: string; listed_at: number; live: boolean } | null;
+  /** Its entry on the Settlement contract, while this node lists it. The fee is the node's one fee (`wallet().fee`). */
+  listing: { entry_id: string; tx: string; listed_at: number; live: boolean } | null;
+  /** Learned from the owner's own browsing: it acts as them, so it is theirs alone and never listed. */
+  yours?: boolean;
+  /** Made from another contributor's listed body: the entry it came from. It runs here, under this node's session. */
+  fetched?: FetchedFrom;
   /** The owner's say on sharing this route: unset follows `share_routes`, false keeps it off, true shares it. */
   share?: boolean | null;
 };
+/** The listing a route made from another contributor's body came from. */
+export type FetchedFrom = { entry_id: string; route_id: string; agent_id: string; content_id: string; listed_as: string; fetched_at: number };
 export type RouteChain = { id: string; listed: boolean; live: boolean; fee: number; held: boolean };
 
 /** What a route the owner called answered, in the node's words. */
@@ -112,11 +128,16 @@ export type Activity = {
   kind: string;
   result: string;
   ms: number | null;
+  /**
+   * The amount that moved, signed: USDC (a fee, a deposit, a claim), except on a `bond` line, where it is UNB. The
+   * name is the node's own, from before fees were USDC, and stays so the log's older lines and readers still read.
+   */
   unb: number | null;
   tx: string | null;
   note: string | null;
 };
 
+/** An agent key. `cap_unb` is its cap an epoch, in USDC (the field's name is the node's, from before fees were USDC). */
 export type Agent = { index: number; name: string; address: string; cap_unb: number; expires: number; created: number; revoked: boolean; tx: string | null };
 /** A new agent key, and its setup: shown once, carries the agent's token. */
 export type NewAgent = { agent: Agent; setup: string };
@@ -140,29 +161,69 @@ export type Browsers = { using: string | null; chosen: string | null; found: Bro
 /** What a restore from the recovery phrase did: `previous` is the key it replaced, kept in the Keychain. */
 export type Restored = { address: string; previous: string | null };
 
-export type Deployment = { unb: string; settlement: string; chain_id: number; block: number };
-export type ChainStatus = { up: boolean; error: string | null; rpc: string; deployment: Deployment | null };
+/** A passkey the node keeps for a site. Its credential and key never leave the vault. */
+export type Passkey = { id: string; site: string; account: string; created: number; used: number | null; how: "auto" | "manual" };
+export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
+/** An enrolment armed: the next passkey `site` makes in that browser before `until` (ms) is kept. */
+export type PasskeyArmed = { site: string; until: number; how: string };
+/** The node's own updates: the version running, the newest out, and one unpacked and waiting for a quiet moment. */
+export type UpdateStatus = {
+  running: string;
+  enabled: boolean;
+  latest: string | null;
+  min_version: string | null;
+  /** This node is older than the network takes. */
+  outdated: boolean;
+  checking: boolean;
+  ready: string | null;
+  error: string | null;
+};
+
+/** The contracts a network runs on: the fee token (USDC), the bond token (UNB), their pool and Settlement. */
+export type Deployment = { usdc: string; unb: string; pool: string; settlement: string; chain_id: number; block: number; code: string };
+/** `network` is `devnet` or the live network's name. */
+export type ChainStatus = { up: boolean; error: string | null; rpc: string; network: string; deployment: Deployment | null };
+/**
+ * The owner's wallet on the chain. Fees, deposits, earnings and the fee are USDC (`held` is the wallet's USDC); the
+ * bond and `unb_held` are UNB.
+ */
 export type Wallet = {
   address: string;
   chain_id: number;
   block: number;
   epoch: number;
   epoch_ends_in: number;
+  /** The fee token's and the bond token's addresses. */
+  usdc: string;
   unb: string;
   settlement: string;
+  /** USDC in the wallet: what a deposit moves, and where vested earnings are withdrawn to. */
   held: number;
+  /** UNB in the wallet: what a bond posts. */
+  unb_held: number;
+  /** The agents' deposit in Settlement, in USDC, and a withdrawal on its way out. */
   deposit: number;
   pending_withdrawal: number;
   withdraw_epoch: number;
-  pledged: number;
-  locked: number;
-  free: number;
-  unpledging: number;
-  unpledge_epoch: number;
-  p_list: number;
-  p_hold: number;
+  /** The wallet's one entry bond, in UNB: posted and withheld, its target, its base price, and any leaving. */
+  bond_filled: number;
+  bond_target: number;
+  bond_base: number;
+  bond_unbonding: number;
+  bond_unbond_epoch: number;
+  bond_join_epoch: number;
+  /** What a new wallet would pay to join now, in UNB. */
+  join_price: number;
+  /** Earned all time, in USDC: as contributor, as the serving node, lines claimed, and by day. */
   earned: { entries: number; holding: number; lines: number; by_day: [number, number][] };
+  /** Earnings still vesting, and vested and ready for `withdrawVested()`, in USDC. */
+  vesting: number;
+  vested: number;
+  /** The node's one fee for every route it lists, in USDC, and how it moves. */
+  fee: number;
+  pricing: Pricing;
 };
+/** How the node's fee moves: by hand, or with demand once an epoch between `floor` and `ceiling` (USDC). */
 export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
 export type BoardRow = { contributor: string; entries: number; lines: number; earned: number; sites: number };
 
