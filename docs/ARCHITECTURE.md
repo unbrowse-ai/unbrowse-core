@@ -305,7 +305,8 @@ goes and how a new owner gets the funds to start: [MONEY.md](MONEY.md).
 
 Payers deposit USDC. Their agents sign **running EIP-712 vouchers** off chain: no transaction per call. Each passed
 receipt line is claimed straight from the payer's deposit, with its Merkle proof and the agent's signature; there are
-no epochs to post and no council to wait for. The payer's node claims its agents' lines once a minute.
+no epochs to post and no council to wait for. The payer's node claims its agents' lines once a claim is worth its
+gas, and always on the first pass after their epoch ends ([MONEY.md §2](MONEY.md#2-every-action-that-needs-funds)).
 
 ```mermaid
 sequenceDiagram

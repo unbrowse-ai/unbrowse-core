@@ -496,9 +496,37 @@ pub struct Settings {
     /// wallet so the node can still pay its writes.
     #[serde(default = "gas_reserve")]
     pub gas_reserve_usdc: f64,
+    /// The most of what a batch of receipt lines pays that its gas may cost before the node claims it by itself
+    /// (`chain::claim_due`): 0.1 sends a claim once its gas is a tenth of what it pays. Lines too small to be worth
+    /// it still go once their epoch is over, a whole epoch before their window closes, so none is lost by waiting; the
+    /// owner's claim sends them whatever they pay.
+    #[serde(default = "claim_gas_share")]
+    pub claim_gas_share: f64,
 }
 
-/// The gas a top-up leaves in the wallet until the owner says otherwise.
+fn claim_gas_share() -> f64 {
+    crate::chain::CLAIM_GAS_SHARE
+}
+
+/// A claim gas share the owner may set: a share of what a claim pays, zero or more. Zero claims only once lines fill
+/// a batch or their epoch is over.
+pub fn check_claim_gas_share(share: f64) -> Result<f64, String> {
+    if share.is_finite() && share >= 0.0 {
+        Ok(share)
+    } else {
+        Err("the share of a claim its gas may cost is a number, zero or more".into())
+    }
+}
+
+impl Settings {
+    /// The claim gas share the node holds to. One it can't read (a file edited by hand) is the default.
+    pub fn claim_gas_share(&self) -> f64 {
+        check_claim_gas_share(self.claim_gas_share).unwrap_or(crate::chain::CLAIM_GAS_SHARE)
+    }
+}
+
+/// The gas a top-up leaves in the wallet until the owner says otherwise. A top-up never leaves less than a full claim
+/// batch takes at the gas price then (`chain::claim_reserve`, about 0.15 USDC at 25 gwei), whatever this says.
 pub const GAS_RESERVE_USDC: f64 = 0.25;
 
 fn gas_reserve() -> f64 {
@@ -619,6 +647,7 @@ impl Default for Settings {
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
+            claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
         }
     }
 }

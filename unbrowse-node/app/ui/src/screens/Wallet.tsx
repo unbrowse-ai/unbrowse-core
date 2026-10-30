@@ -120,7 +120,7 @@ export function Wallet() {
             </dl>
             <p className="type-body-sm text-text-2">Earnings vest for 14 epochs before they leave the contract, so a fraud proof can still claw back a recent payout.</p>
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <span className="type-body-sm text-text-2">The node claims passed receipts every minute.</span>
+              <span className="type-body-sm text-text-2">The node claims once it's worth the gas, always before the lines' window closes.</span>
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="secondary" pending={act.busy === "claim"} onClick={() => act.run("claim", "claim_now")}>Claim now</Button>
                 <Button size="sm" disabled={!(d && d.vested > 0)} pending={act.busy === "vested"} onClick={() => act.run("vested", "withdraw_vested")}>Withdraw vested</Button>

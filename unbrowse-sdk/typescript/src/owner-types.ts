@@ -75,8 +75,16 @@ export type Settings = {
    * there). 0: the node never deposits by itself. The node reads 0.5 when it isn't set.
    */
   deposit_floor_usdc?: number;
-  /** Where the deposit's USDC is also the chain's gas, what a top-up always leaves in the wallet for gas. 0.25 when unset. */
+  /**
+   * Where the deposit's USDC is also the chain's gas, what a top-up always leaves in the wallet for gas, and never less
+   * than a full claim batch needs. 0.25 when unset.
+   */
   gas_reserve_usdc?: number;
+  /**
+   * The most of what a batch of receipt lines pays that its gas may cost before the node claims it by itself. Lines too
+   * small to be worth it still go once their epoch is over, before their window closes. 0.1 when unset.
+   */
+  claim_gas_share?: number;
   /** Light mode: the node keeps the bodies it fetched but serves them to no other node. */
   light?: boolean;
   /** Whether the node updates itself when a release is out. */
@@ -222,7 +230,11 @@ export type Wallet = {
   /** The node's one fee for every route it lists, in USDC, and how it moves. */
   fee: number;
   pricing: Pricing;
+  /** How the contract splits each fee, in percent, as the node states it. */
+  split: Split;
 };
+/** How each fee is split, in percent: the contributor, the site's escrow, the platform, the serving nodes and the burn. */
+export type Split = { contributor: number; site: number; platform: number; serving: number; burn: number };
 /** How the node's fee moves: by hand, or with demand once an epoch between `floor` and `ceiling` (USDC). */
 export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
 export type BoardRow = { contributor: string; entries: number; lines: number; earned: number; sites: number };
