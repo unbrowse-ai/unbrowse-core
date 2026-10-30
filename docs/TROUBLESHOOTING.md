@@ -1,0 +1,135 @@
+# Troubleshooting
+
+Symptom first, then why, then what to do. Every entry here came from a real failure.
+
+The node's messages go to its standard error: the terminal you started `unbrowse-node` in, or your service manager's
+log (for a systemd user service, `journalctl --user -u <unit>`). The window logs to its own standard error.
+
+- [The window or an agent says "the owner's token only"](#the-window-or-an-agent-says-the-owners-token-only)
+- [The node logs "port 7788: Address already in use"](#the-node-logs-port-7788-address-already-in-use)
+- ["the stored root key is unreadable"](#the-stored-root-key-is-unreadable)
+- [The window crashes when importing passwords (Linux)](#the-window-crashes-when-importing-passwords-linux)
+- [The window doesn't open (Linux)](#the-window-doesnt-open-linux)
+- [The recovery phrase gives a different address in MetaMask](#the-recovery-phrase-gives-a-different-address-in-metamask)
+- ["Settlement isn't deployed on arc-testnet yet"](#settlement-isnt-deployed-on-arc-testnet-yet)
+- ["couldn't join the peer network ... 0 USDC for gas"](#couldnt-join-the-peer-network--0-usdc-for-gas)
+- [`npm install -g unbrowse` installs an old version](#npm-install--g-unbrowse-installs-an-old-version)
+
+Fixes marked "fixed on `main`" ship in the first release after the change; until then, build from source
+([README](../README.md#run-from-source)) or use the workaround given.
+
+---
+
+## The window or an agent says "the owner's token only"
+
+**Why.** The node makes a fresh owner token every time it starts and keeps it in `~/.unbrowse/owner.token`; the window
+reads it from there. If **two nodes** run at once, the file can hold a token the node actually answering on port 7788
+doesn't have. The usual cause is a supervisor (a systemd unit with `Restart=on-failure`, a launch agent) starting a
+second node while one is already serving, or the window starting one while a service runs another.
+
+**Check.**
+
+```bash
+pgrep -ax unbrowse-node          # more than one line: more than one node
+ss -ltnp | grep 7788             # (Linux) which process holds the port; macOS: lsof -iTCP:7788 -sTCP:LISTEN
+```
+
+**Fix.** Stop every node, then start exactly one — the app, `unbrowse-node` (or `unbrowse start` from the npm
+package), or your service, not several:
+
+```bash
+pkill -x unbrowse-node           # stops all of them
+unbrowse-node                    # or open the app, or start your service
+```
+
+Fixed on `main` (#56): a node that can't take the port no longer touches the running node's token.
+
+## The node logs "port 7788: Address already in use"
+
+**Why.** Another node — often an older one still running — already serves `127.0.0.1:7788`. The new one exits; a
+supervisor may restart it every few seconds (watch for a climbing restart counter).
+
+**Fix.** As above: `pgrep -ax unbrowse-node`, stop the extra ones, keep one. To run two nodes on purpose (testing),
+give each its own `UNBROWSE_HOME` and port.
+
+## "the stored root key is unreadable"
+
+**Why.** The node keeps its root key in the OS keystore — the Keychain, Windows' Credential Manager, or the Secret
+Service on Linux. Some Linux keyrings *accept* a secret and hand back different bytes, so the node writes a key it can
+never read again. Everything made from it — the wallet, agent keys, the vault's sealed secrets, the recovery phrase —
+is then out of reach.
+
+**New installs: fixed on `main` (#51).** On first start the node checks that the keystore gives back exactly what it
+stored; when it doesn't, the key is kept in `~/.unbrowse/root.key` (readable by you alone) instead.
+
+**An install that already hit it.** The key in the keyring can't be recovered from the keyring.
+
+- **If you saved the 24-word recovery phrase:** back up `~/.unbrowse`, then restore —
+  `unbrowse-node wallet restore` and paste the words (they're read from standard input, never from the command line).
+- **If you didn't:** the old key is gone. Back up `~/.unbrowse` (`cp -a ~/.unbrowse ~/.unbrowse.bak`), remove the
+  keyring entry (service `network.unbrowse.node`, username `root-key`: `secret-tool clear service
+  network.unbrowse.node username root-key`), and start fresh. Logins imported into the old vault were sealed under the old key; import them again from
+  your password export.
+
+Save the new recovery phrase (window: Wallet, Show recovery phrase) somewhere off the machine.
+
+## The window crashes when importing passwords (Linux)
+
+**Symptom.** Vault → Import passwords → choosing the file closes the window; its log shows
+`panic: reached unreachable code` in `screens/vault.zig`.
+
+**Why.** The file chooser was opened from inside a frame; on Linux it runs a nested GTK loop that re-enters drawing.
+
+**Fixed on `main` (#52).** The import itself usually finished before the crash — check the Vault. Until the fix ships,
+import from a shell; nothing is lost:
+
+```bash
+unbrowse vault import ~/Downloads/passwords.csv   # or: unbrowse-node vault import <file>
+```
+
+Then delete the export: it holds every password in plain text.
+
+## The window doesn't open (Linux)
+
+The native window needs GTK 4 (or GTK 3). Check that it's running and read its output:
+
+```bash
+pgrep -ax unbrowse-window
+unbrowse-window                  # run in a terminal to see why it stops
+```
+
+`Gtk-WARNING ... Unknown key gtk-modules in ~/.config/gtk-4.0/settings.ini` is harmless. If the process is running
+but nothing shows, it may be on another workspace. Closing the window leaves the node running.
+
+## The recovery phrase gives a different address in MetaMask
+
+**By design.** The 24 words are the node's root key written straight out as BIP-39 *entropy*. Other wallets treat any
+24 words as a *seed*, hash it and derive a key along a path (`m/44'/60'/0'/0/0`), so they arrive at a different key.
+The phrase restores the key into another Unbrowse node (`unbrowse-node wallet restore`); it doesn't import into other
+wallets.
+
+To use the address elsewhere, import the raw 32-byte private key instead. The node has no export for it; on a node that
+keeps its key in a file it is the hex in `~/.unbrowse/root.key`. Whoever holds it controls the wallet: treat it like
+the phrase.
+
+## "Settlement isn't deployed on arc-testnet yet"
+
+**Why.** The node is pointed at a live network (`chain` in Settings, or `UNBROWSE_CHAIN`) where the Settlement
+contract isn't deployed, so the wallet's payment views have nothing to read. Routes, browsing and the vault still work.
+
+**Fix.** For payments, use the local devnet: clear `chain` in Settings (and unset `UNBROWSE_CHAIN`). The node then runs
+Anvil in `~/.unbrowse/devnet` and deploys the contracts itself.
+
+## "couldn't join the peer network ... 0 USDC for gas"
+
+**Why.** On a live Arc network every signer pays its own gas, in USDC, and registering the node's identity is a write.
+
+**Fix.** Fund the address the message names with testnet USDC from Circle's faucet (https://faucet.circle.com), then
+restart the node. The node works without the peer network; it only won't find other nodes' routes.
+
+## `npm install -g unbrowse` installs an old version
+
+**Why.** The current releases aren't on npm yet: npm still serves the older `unbrowse` package.
+
+**Fix.** Install from the [latest release](https://github.com/unbrowse-ai/unbrowse-core/releases): the macOS app, or
+the `unbrowse-<version>-<os>-<arch>` download for your machine, whose README says how to start it.
