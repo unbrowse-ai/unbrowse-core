@@ -267,7 +267,6 @@ export type Settings = {
   deposit_floor_usdc: number;
   gas_reserve_usdc: number;
   claim_gas_share: number;
-  serve_credit_fetches: boolean;
 };
 export type ShareBlocked =
   | { kind: "locked" | "network_off" }
@@ -301,15 +300,10 @@ export type SponsorStatus = {
   writes_used: number;
   writes_left: number;
   left: ("identity" | "metadata" | "deposit")[];
-  credit_usdc: number | null;
-  credit_offer_usdc: number | null;
-  credit_owed_usdc: number | null;
-  deposit_usdc: number | null;
+  deposit_floor_usdc: number;
   deposited_usdc: number | null;
   fund_usdc: number | null;
-  eligible: boolean | null;
   refused: string | null;
-  credit_refused: string | null;
   error: string | null;
 };
 export type Truncated = { kept_bytes: number; total_bytes: number; cuts: Cut[]; whole: string | null; note: string };
@@ -344,7 +338,6 @@ export type Wallet = {
   held: number;
   unb_held: number;
   deposit: number;
-  credit: number;
   pending_withdrawal: number;
   withdraw_epoch: number;
   bond_filled: number;
@@ -656,7 +649,6 @@ export interface OwnerCommandTypes {
         deposit_floor_usdc?: number;
         gas_reserve_usdc?: number;
         claim_gas_share?: number;
-        serve_credit_fetches?: boolean;
       };
     };
     result: Settings;
