@@ -111,7 +111,7 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_unb: f64, days: u64, port: u1
         ms: None,
         unb: None,
         tx: None,
-        note: Some(format!("cap {cap_unb} UNB a day")),
+        note: Some(format!("cap {cap_unb} USDC a day")),
     });
     let token = token_of(&root, &agent);
     let setup = format!(
