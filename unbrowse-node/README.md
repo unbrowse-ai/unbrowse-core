@@ -170,6 +170,10 @@ The reply says `owner: done | declined | no_answer`, and the page's address.
   and frame are on that login's site. Walk records and routes keep the reference. A stored password is in the
   system's keystore, or sealed in `vault.sealed.json` on a node whose root key is in a file. See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
+- **Cards.** Agents fill a card's fields as `vault:card:<label>:<field>`; the node types them itself, into a page
+  that came over https and a field whose frame is on that page's site. Every checkout asks the owner first, in the
+  window, with the page live; every call of a route that pays with a card asks too. The owner adds a card with
+  `unbrowse-node vault card add <label>` (from stdin). `cards.json` holds labels and last four digits only.
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
   `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's
   authenticator, never to an agent, a log, the network or a peer.
