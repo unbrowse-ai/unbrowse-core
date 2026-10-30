@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use alloy::network::EthereumWallet;
 use alloy::primitives::{keccak256, Address, Bytes, FixedBytes, U256};
-use alloy::providers::Provider;
+use alloy::providers::{Provider, WalletProvider};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
 use alloy::sol;
@@ -874,20 +874,23 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     Ok((path, file))
 }
 
-/// The gas the dearest of the node's ordinary writes takes, at most (a batch of claims): what a signer must be able to
-/// pay before the node sends one on a live network.
+/// About what one of the node's ordinary writes takes: the gas below which the owner is told the node can't pay for
+/// its writes (`gas_short`). Each write is still checked against its own estimate as it is sent (`can_pay`), and a
+/// claim is sized to what the node holds (`claim_fits`).
 const WRITE_GAS: u64 = 1_000_000;
 /// The gas deploying the tokens, the pool, seeding it and Settlement take together, with room.
 const DEPLOY_GAS: u64 = 14_000_000;
 
-/// A provider that signs as `signer`, paying its own gas.
-pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + Clone, String> {
-    paying(signer, WRITE_GAS).await
+/// A provider that signs as `signer`, paying its own gas. Nothing is checked ahead: each write checks its own gas as
+/// it is sent (`rpc::mined!`).
+pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + WalletProvider + Clone, String> {
+    paying(signer, 0).await
 }
 
-/// The same, once the signer can pay for `gas`. On the devnet Anvil's own cheat tops it up when it runs low; on a live
-/// network the gas is real and the signer's own, so one that can't pay is told where to get it, and nothing is sent.
-async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + Clone, String> {
+/// The same, once the signer can pay for `gas` ahead of the writes it is for (a deploy's several). On the devnet
+/// Anvil's own cheat tops it up when it runs low; on a live network the gas is real and the signer's own, so one that
+/// can't pay is told where to get it, and nothing is sent.
+async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + WalletProvider + Clone, String> {
     let me = signer.address();
     let p = ProviderBuilder::new().wallet(EthereumWallet::from(signer)).connect_http(url());
     let bal = p.get_balance(me).await.map_err(|e| e.to_string())?;
@@ -909,6 +912,28 @@ async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + Cl
         None => {}
     }
     Ok(p)
+}
+
+/// Whether `me` can pay for the write `call` on a live network: its own estimate, at twice the gas price the node's
+/// fee estimates go up to. Checked as each write is sent (`rpc::mined!`), so a write is refused, and the owner told
+/// where to get gas, only when it is that write the node can't pay for. A write whose estimate fails is left to fail
+/// as it is sent, with the chain's own reason. Nothing is checked on the devnet, where Anvil tops the signer up.
+pub(crate) async fn can_pay<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<(), String>
+where
+    P: Provider + Clone,
+    D: alloy::contract::CallDecoder + Clone,
+{
+    let Some(l) = live() else { return Ok(()) };
+    let Ok(gas) = call.clone().from(me).estimate_gas().await else { return Ok(()) };
+    let p = &call.provider;
+    let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+    let need = U256::from(price) * U256::from(gas) * U256::from(2u64);
+    let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
+    if have < need {
+        sut_reachable!("a write was refused before it was sent because the node's gas couldn't pay for it");
+        return Err(needs_gas(l.net, me, have, need));
+    }
+    Ok(())
 }
 
 /// What the node's key can't pay, on a live network: the gas it has and about what one write needs, when it has less.
@@ -1025,6 +1050,35 @@ fn log(what: &str, kind: &str, unb_amount: Option<f64>, tx: &str, note: Option<S
     });
 }
 
+/// How the contract splits each fee, in percent: `CONTRIB_PCT`, `SITE_PCT`, `PLATFORM_PCT` and `HOLDERS_PCT` in
+/// `LeanSettlement.sol` (spec §47.2), and the burn, the rest. The node's one statement of it: what it reads earnings
+/// back with, and what the owner's windows show.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Split {
+    pub contributor: u8,
+    pub site: u8,
+    pub platform: u8,
+    pub serving: u8,
+    pub burn: u8,
+}
+
+pub const SPLIT: Split = Split { contributor: 55, site: 30, platform: 5, serving: 5, burn: 5 };
+
+impl Split {
+    /// The contributor's share, as a fraction of the fee.
+    pub fn contributor_share(self) -> f64 {
+        f64::from(self.contributor) / 100.0
+    }
+
+    /// As the activity log says it.
+    pub fn said(self) -> String {
+        format!(
+            "{}% contributor, {}% the site escrow, {}% platform, {}% the serving node, {}% burned",
+            self.contributor, self.site, self.platform, self.serving, self.burn
+        )
+    }
+}
+
 #[derive(Serialize)]
 pub struct WalletView {
     pub address: String,
@@ -1057,6 +1111,8 @@ pub struct WalletView {
     /// The node's detail fee, for every route it lists, and how it moves.
     pub fee: f64,
     pub pricing: store::Pricing,
+    /// How each fee is split (`SPLIT`).
+    pub split: Split,
 }
 
 #[derive(Default, Serialize)]
@@ -1111,10 +1167,11 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         vested: d.usdc_f(vested),
         fee: d.usdc_f(s.feeOf(me).call().await.map_err(|e| e.to_string())?),
         pricing: store::load_pricing(),
+        split: SPLIT,
     })
 }
 
-/// What this identity earned, read back from the chain's events: the contributor's 55% of each claimed line of its
+/// What this identity earned, read back from the chain's events: the contributor's share of each claimed line of its
 /// entries (Claimed), and everything claims credited it (Vesting, and BondWithheld while its bond was short), whose
 /// rest is the serving share of the lines that named it as their server, whatever it holds on chain.
 async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
@@ -1131,7 +1188,7 @@ async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned
     for l in claimed {
         let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
         if s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?.contributor == me {
-            out.entries += d.usdc_f(ev.amount) * 0.55;
+            out.entries += d.usdc_f(ev.amount) * SPLIT.contributor_share();
             out.lines += 1;
         }
     }
@@ -1188,7 +1245,7 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
 
 /// Approves the Settlement to pull `amount` of `token` (USDC for deposits, UNB for the bond) from the owner, if it
 /// can't already. USDC and UNB share the ERC-20 allowance ABI.
-async fn approve(p: &impl Provider, settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
+async fn approve(p: &(impl Provider + WalletProvider), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
     let t = UNB::new(token, p);
     let allowed = t.allowance(me, settlement).call().await.map_err(|e| e.to_string())?;
     if allowed < amount {
@@ -1203,12 +1260,16 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let me = signer.address();
     let p = as_signer(signer).await?;
     // Where Settlement's USDC is the chain's gas, the deposit and the gas are one balance: a deposit never takes what
-    // the node keeps to pay for its writes.
+    // the node keeps to claim a full batch of what its agents signed (`claim_reserve`).
     if let Some(net) = chain.network().filter(|n| gas_is_usdc(n, &d)) {
         let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
         let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
-        let keep = U256::from(price) * U256::from(WRITE_GAS) * U256::from(2u64);
+        let keep = claim_reserve(price);
+        if have < keep {
+            return Err(needs_gas(net, me, have, keep));
+        }
         if have.saturating_sub(gas_units(amount)) < keep {
+            sut_reachable!("a deposit was refused to keep the gas a full claim batch needs");
             let most = d.usdc_f(d.usdc_units(gas_f(have.saturating_sub(keep))));
             return Err(format!(
                 "{me:#x} has {} USDC on {}, which is its gas too, and keeps {} of it for gas: it can deposit at most {most}",
@@ -1232,8 +1293,9 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
 /// owner deposits by hand. What it deposited, if anything.
 ///
 /// When the deployment's USDC is the chain's gas token (the network's own USDC interface, `arc::Network::usdc`), the
-/// wallet's USDC and its gas are one balance: `reserve` of it always stays for gas, and only what is above it moves.
-/// With a token of its own (a test USDC), the gas is apart and the whole token balance can move.
+/// wallet's USDC and its gas are one balance: `reserve` of it always stays for gas, and never less than a full claim
+/// batch takes at the gas price now (`claim_reserve`), and only what is above it moves. With a token of its own (a
+/// test USDC), the gas is apart and the whole token balance can move.
 pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, reserve: f64) -> Result<Option<f64>, String> {
     let Some(net) = chain.network() else { return Ok(None) };
     if !(floor > 0.0) {
@@ -1245,7 +1307,12 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
     let deposited = LeanSettlement::new(d.settlement, &p).account(me).call().await.map_err(|e| e.to_string())?.balance;
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     // Both in the deployment's USDC units: the reserve rounded up, so at least it stays for gas, and the floor down.
-    let held = if gas_is_usdc(net, &d) { held.saturating_sub(units(reserve, d.usdc_decimals, Round::Up)) } else { held };
+    let held = if gas_is_usdc(net, &d) {
+        let claims = gas_f(claim_reserve(p.get_gas_price().await.map_err(|e| e.to_string())?));
+        held.saturating_sub(units(reserve.max(claims), d.usdc_decimals, Round::Up))
+    } else {
+        held
+    };
     let floor = d.usdc_units(floor);
     if deposited >= floor || held.is_zero() {
         return Ok(None);
@@ -1917,10 +1984,100 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
     Ok(Some(Running { voucher, sig: Bytes::from(sig.as_bytes().to_vec()), lines, proofs }))
 }
 
-/// The most lines one claim transaction carries. A claimed line costs about 110k gas with no server and 220k with
-/// two (measured cold); 40 keep a batch near 9M gas at worst, well under a block, so a backlog is paid in several
-/// transactions rather than never.
-const CLAIM_BATCH: usize = 40;
+/// The most lines one claim transaction carries. By `CLAIM_GAS` 40 lines paying one contributor and one server take
+/// about 2.5 million gas, well under a block, so a backlog is paid in several transactions rather than never.
+pub const CLAIM_BATCH: usize = 40;
+
+/// What a claim transaction takes in gas: once for the call, once more for each line it carries, and once for each
+/// wallet it pays. A claim settles each earner once however many of its lines pay that earner (the withheld part of
+/// a short bond bought through the pool in one swap, the rest vested in one write), and buys the burn share in one
+/// swap, so a line in a batch costs a fraction of a claim of one line.
+#[derive(Clone, Copy, Debug)]
+pub struct ClaimGas {
+    pub call: u64,
+    pub line: u64,
+    pub earner: u64,
+}
+
+impl ClaimGas {
+    pub fn of(self, lines: usize, earners: usize) -> u64 {
+        self.call.saturating_add(self.line.saturating_mul(lines as u64)).saturating_add(self.earner.saturating_mul(earners as u64))
+    }
+}
+
+/// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
+/// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
+/// it). One contributor whose bond is short and one server: about 299,100 gas for 1 line, 781,000 for 10 and
+/// 2,415,200 for 40 (54,260 a line past the first). Ten contributors, each short of its bond, and one server: about
+/// 1,486,800 for 10 lines, some 78,000 for each wallet past the first two. The forge gas report's 64-line batch agrees: 67,903 a line inside
+/// the call, with a server each (`test_claimBatch_64LinesWithAServerFitWellUnderABlock`). An earner's very first claim
+/// writes its storage fresh and costs about 170,000 more, once ever; the model leaves that out, and the write's own
+/// estimate, checked as it is sent, shrinks a batch that can't pay for it (`claim`).
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 100_000, line: 56_000, earner: 78_000 };
+
+/// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
+/// is counted as a wallet of its own though two may share a contributor, so this is never below the true number.
+pub fn earners<'a>(lines: impl IntoIterator<Item = &'a LeanSettlement::Line>) -> usize {
+    let (mut entries, mut servers) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for l in lines {
+        entries.insert(l.entryId);
+        servers.extend(l.holders.iter().copied());
+    }
+    entries.len() + servers.len()
+}
+
+/// The share of what a batch pays its gas may cost before the claim loop sends it, until the owner says otherwise.
+pub const CLAIM_GAS_SHARE: f64 = 0.10;
+
+/// How the node sends a stream's claim: now, as the owner asks, or once it is worth sending.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClaimWhen {
+    /// Every line that can be paid, at once (the owner's `claim_now`).
+    Now,
+    /// Once the lines are worth their gas: at most this share of what they pay (`claim_due`).
+    Worth(f64),
+}
+
+/// Whether a stream of `lines` paying `earners` wallets and `pays` USDC in all is sent now, at a gas price of
+/// `price` (wei, in the chain's native coin, which on Arc is USDC). Once its gas is at most `share` of what the lines
+/// pay; once the lines fill a batch, since more lines would only start another; and whatever they pay once the stream
+/// is `closed`, so that no line is lost by waiting.
+pub fn claim_due(lines: usize, earners: usize, pays: f64, price: u128, share: f64, closed: bool) -> bool {
+    if lines == 0 {
+        return false;
+    }
+    let gas = gas_f(U256::from(price) * U256::from(CLAIM_GAS.of(lines.min(CLAIM_BATCH), earners)));
+    closed || lines >= CLAIM_BATCH || gas <= share * pays
+}
+
+/// The most lines one claim may carry that `have` (wei) pays for at a gas price of `price`, by `CLAIM_GAS` at twice
+/// the price, as each write is checked (`can_pay`), up to `CLAIM_BATCH`; `earners(n)` is how many wallets the first
+/// `n` lines pay. Zero when it can't pay for one.
+pub fn claim_fits(have: U256, price: u128, earners: impl Fn(usize) -> usize) -> usize {
+    let at = U256::from(price) * U256::from(2u64);
+    (1..=CLAIM_BATCH).rev().find(|&n| at * U256::from(CLAIM_GAS.of(n, earners(n))) <= have).unwrap_or(0)
+}
+
+/// The gas the node keeps for its claims, in wei: what a full batch paying one contributor and one server takes at
+/// twice the gas price. A deposit never moves it out of the wallet (`deposit`, `top_up`), so the node can always
+/// claim what its agents signed; a batch paying more wallets than that is sent in smaller ones.
+pub fn claim_reserve(price: u128) -> U256 {
+    U256::from(price) * U256::from(CLAIM_GAS.of(CLAIM_BATCH, 2)) * U256::from(2u64)
+}
+
+/// How many of `lines` the next claim `p` signs may carry: on a live network, what the signer's gas pays for, so a
+/// short balance sends a smaller batch rather than none; an error saying where to get gas when it can't pay for one.
+/// The devnet's Anvil tops the signer up, so a full batch there.
+async fn claim_size(p: &impl Provider, me: Address, lines: &[LeanSettlement::Line]) -> Result<usize, String> {
+    let Some(l) = live() else { return Ok(CLAIM_BATCH.min(lines.len())) };
+    let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+    let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
+    let first = |n: usize| earners(&lines[..n.min(lines.len())]);
+    match claim_fits(have, price, first).min(lines.len()) {
+        0 => Err(needs_gas(l.net, me, have, U256::from(price) * U256::from(CLAIM_GAS.of(1, first(1))) * U256::from(2u64))),
+        n => Ok(n),
+    }
+}
 
 /// The lines this node already said the chain won't pay, so each is told once (`claim`).
 static UNPAYABLE: Mutex<std::collections::BTreeSet<(u32, u64, u64)>> = Mutex::new(std::collections::BTreeSet::new());
@@ -1930,17 +2087,37 @@ static UNPAYABLE: Mutex<std::collections::BTreeSet<(u32, u64, u64)>> = Mutex::ne
 /// marked claimed and skipped. Each line is tried alone, and in order the lines must fit together what the deposit,
 /// the key's cap for the epoch and the voucher still allow, since a batch is all or nothing: one the chain refuses
 /// is left out and told, and one the deposit no longer covers is left for a later try, so neither keeps the others
-/// from being paid. The rest go in batches of at most `CLAIM_BATCH`, and a batch the chain would refuse whole is
-/// claimed line by line.
-pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<String>, String> {
+/// from being paid. The rest go in batches of at most `CLAIM_BATCH`, or fewer when the node's gas pays for fewer
+/// (`claim_size`), and a batch the chain would refuse whole is claimed line by line.
+///
+/// `when` says whether the lines go now (the owner asked) or only once they are worth their gas (`claim_due`): a
+/// stream whose epoch is over takes no more lines, so waiting can't make it cheaper, and it is claimed on the first
+/// pass after, a whole epoch before its window closes.
+pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64, when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
     let d = chain.deployed()?;
-    if !receipts(agent, epoch)?.iter().any(|r| r.passed && !r.claimed) {
+    let open: Vec<Receipt> = receipts(agent, epoch)?.into_iter().filter(|r| r.passed && !r.claimed).collect();
+    if open.is_empty() {
         return Ok(None);
+    }
+    if let ClaimWhen::Worth(share) = when {
+        let read = ProviderBuilder::new().connect_http(url());
+        let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
+        let price = read.get_gas_price().await.map_err(|e| e.to_string())?;
+        let owed: Vec<_> = open.iter().map(|r| line_of(r, d.usdc_decimals)).collect();
+        let due = claim_due(open.len(), earners(&owed), open.iter().map(|r| r.amount).sum(), price, share, epoch < now);
+        // Passed lines are claimed within their window: waiting for gas never holds back a stream whose epoch is over,
+        // which has one epoch of its window left.
+        sut_always!(due || epoch >= now, "a stream whose epoch has closed is never held back for its gas", &serde_json::json!({ "agent": agent, "epoch": epoch, "now": now, "lines": open.len() }));
+        if !due {
+            sut_reachable!("a claim waited until its lines were worth their gas", &serde_json::json!({ "agent": agent, "epoch": epoch, "lines": open.len() }));
+            return Ok(None);
+        }
     }
     let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
     let lines: Vec<Receipt> = receipts(agent, epoch)?.into_iter().take(run.lines.len()).collect();
     let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
     let s = LeanSettlement::new(d.settlement, &p);
     let v = &run.voucher;
     let (mut todo, mut spent, mut refused) = (Vec::new(), Vec::new(), Vec::new());
@@ -1979,28 +2156,38 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     mark(&spent)?;
     tell_unpayable(agent, epoch, &refused.iter().map(|&i| &lines[i]).collect::<Vec<_>>());
     let (mut tx, mut claimed, mut total, mut failed) = (None, 0usize, 0.0, None);
-    for batch in todo.chunks(CLAIM_BATCH) {
-        let call = s.claimBatch(
-            batch.iter().map(|_| v.clone()).collect(),
-            batch.iter().map(|_| run.sig.clone()).collect(),
-            batch.iter().map(|&i| run.lines[i].clone()).collect(),
-            batch.iter().map(|&i| run.proofs[i].clone()).collect(),
-        );
-        let whole: Vec<Vec<usize>> = if call.call().await.is_ok() { vec![batch.to_vec()] } else { batch.iter().map(|&i| vec![i]).collect() };
+    let batch_of = |part: &[usize]| {
+        s.claimBatch(
+            part.iter().map(|_| v.clone()).collect(),
+            part.iter().map(|_| run.sig.clone()).collect(),
+            part.iter().map(|&i| run.lines[i].clone()).collect(),
+            part.iter().map(|&i| run.proofs[i].clone()).collect(),
+        )
+    };
+    let mut rest = &todo[..];
+    while !rest.is_empty() {
+        // Sized as each batch goes, from the gas left after the last: by the model, then halved while the batch's own
+        // estimate is more than the node can pay.
+        let ahead: Vec<_> = rest.iter().map(|&i| run.lines[i].clone()).collect();
+        let mut size = match claim_size(&p, me, &ahead).await {
+            Ok(n) => n,
+            Err(e) => {
+                failed.get_or_insert(e);
+                break;
+            }
+        };
+        while size > 1 && can_pay(&batch_of(&rest[..size]), me).await.is_err() {
+            size /= 2;
+        }
+        let (batch, after) = rest.split_at(size);
+        rest = after;
+        let whole: Vec<Vec<usize>> = if batch_of(batch).call().await.is_ok() { vec![batch.to_vec()] } else { batch.iter().map(|&i| vec![i]).collect() };
         for part in whole {
             let sent: Result<String, String> = async {
                 Ok(if let [i] = part[..] {
                     send!(s.claim(v.clone(), run.sig.clone(), run.lines[i].clone(), run.proofs[i].clone()), "claiming a line")
                 } else {
-                    send!(
-                        s.claimBatch(
-                            part.iter().map(|_| v.clone()).collect(),
-                            part.iter().map(|_| run.sig.clone()).collect(),
-                            part.iter().map(|&i| run.lines[i].clone()).collect(),
-                            part.iter().map(|&i| run.proofs[i].clone()).collect()
-                        ),
-                        "claiming"
-                    )
+                    send!(batch_of(&part), "claiming")
                 })
             }
             .await;
@@ -2032,7 +2219,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             ms: None,
             unb: Some(total),
             tx: Some(tx.clone()),
-            note: Some("Split on chain (USDC): 55% contributor, 30% the site escrow, 5% platform, 5% the serving node, 5% burned".into()),
+            note: Some(format!("Split on chain (USDC): {}", SPLIT.said())),
         });
     }
     match (tx, failed) {
@@ -2113,6 +2300,16 @@ impl PaidLine {
     }
 }
 
+/// How long into the last epoch of a served line's window its serving node waits for the payer's claim before
+/// claiming the line itself: half of it, which leaves the other half before the window closes.
+const SERVED_WAIT: u64 = EPOCH / 2;
+
+/// Whether a served line of `epoch` is the serving node's to claim at chain time `at`: once its window's last epoch
+/// is `SERVED_WAIT` old.
+fn served_due(epoch: u64, at: u64) -> bool {
+    at >= epoch.saturating_add(1).saturating_mul(EPOCH).saturating_add(SERVED_WAIT)
+}
+
 fn owed_path() -> PathBuf {
     dir().join("owed.json")
 }
@@ -2149,7 +2346,12 @@ fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
 /// enough (later lines were claimed under a newer voucher) is kept until its window closes, since the payer's own
 /// claim with the newer voucher pays it. Lines that pass alone but not together (between them they pass their
 /// voucher or the payer's deposit) are claimed one by one, so none holds up the others.
-pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+///
+/// The payer's own claim pays these lines, and its node sends it once its stream is over (`claim`), so the serving
+/// node's claim is the line's backstop: unless the owner asks for it now, it waits until the line's window is half
+/// over (`SERVED_WAIT`), and pays gas only for lines the payer left. Batches are sized to the node's gas as the payer's
+/// are.
+pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
     let all: Vec<PaidLine> = store::read_json_strict(&owed_path())?;
     if all.is_empty() {
@@ -2157,8 +2359,15 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
     }
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
+    if let ClaimWhen::Worth(_) = when {
+        let at = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
+        if !all.iter().any(|o| served_due(o.epoch, at)) {
+            return Ok(None);
+        }
+    }
     let (mut todo, mut gone) = (Vec::new(), Vec::new());
     for o in all {
         let (v, l) = (o.voucher(), o.line());
@@ -2170,36 +2379,59 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
             todo.push(o);
         }
     }
-    let (mut tx, mut claimed) = (None, Vec::new());
-    if !todo.is_empty() {
-        let batch = s.claimBatch(
-            todo.iter().map(PaidLine::voucher).collect(),
-            todo.iter().map(|o| o.signature.clone()).collect(),
-            todo.iter().map(PaidLine::line).collect(),
-            todo.iter().map(|o| o.proof.clone()).collect(),
-        );
+    let (mut tx, mut claimed, mut failed) = (None, Vec::new(), None);
+    let batch_of = |part: &[PaidLine]| {
+        s.claimBatch(
+            part.iter().map(PaidLine::voucher).collect(),
+            part.iter().map(|o| o.signature.clone()).collect(),
+            part.iter().map(PaidLine::line).collect(),
+            part.iter().map(|o| o.proof.clone()).collect(),
+        )
+    };
+    let mut rest = &todo[..];
+    while !rest.is_empty() {
+        let ahead: Vec<_> = rest.iter().map(PaidLine::line).collect();
+        let mut size = match claim_size(&p, me, &ahead).await {
+            Ok(n) => n,
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        };
+        while size > 1 && can_pay(&batch_of(&rest[..size]), me).await.is_err() {
+            size /= 2;
+        }
+        let (part, after) = rest.split_at(size);
+        rest = after;
+        let batch = batch_of(part);
         if batch.call().await.is_ok() {
             let sent: Result<String, String> = async { Ok(send!(batch, "claiming served calls")) }.await;
             match sent {
-                Ok(t) => (tx, claimed) = (Some(t), todo),
+                Ok(t) => {
+                    tx = Some(t);
+                    claimed.extend(part.iter().cloned());
+                }
                 Err(e) => {
-                    forget_owed(&gone)?;
-                    return Err(e);
+                    failed = Some(e);
+                    break;
                 }
             }
         } else {
-            for o in todo {
+            for o in part {
                 let one = s.claim(o.voucher(), o.signature.clone(), o.line(), o.proof.clone());
                 let sent: Result<String, String> = async { Ok(send!(one, "claiming a served call")) }.await;
                 if let Ok(t) = sent {
                     tx = Some(t);
-                    claimed.push(o);
+                    claimed.push(o.clone());
                 }
             }
         }
     }
     gone.extend(claimed.iter().map(owed_key));
     forget_owed(&gone)?;
+    if let (None, Some(e)) = (&tx, failed) {
+        return Err(e);
+    }
     let todo = claimed;
     if let Some(tx) = &tx {
         let total: f64 = todo.iter().map(|o| d.usdc_f(o.amount)).sum();
@@ -2213,7 +2445,7 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<O
             ms: None,
             unb: Some(total),
             tx: Some(tx.clone()),
-            note: Some("Paid from the callers' deposits in USDC: 55% contributor, 30% the site escrow, 5% platform, 5% the serving node, 5% burned".into()),
+            note: Some(format!("Paid from the callers' deposits in USDC: {}", SPLIT.said())),
         });
     }
     Ok(tx)
@@ -2290,8 +2522,8 @@ pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
             let e = s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?;
             let r = rows.entry(e.contributor).or_default();
             r.1 += 1;
-            // The contributor's 55%; the serving share goes to whichever node served each line.
-            r.2 += d.usdc_f(ev.amount) * 0.55;
+            // The contributor's share; the serving share goes to whichever node served each line.
+            r.2 += d.usdc_f(ev.amount) * SPLIT.contributor_share();
         }
     }
     let mut out: Vec<BoardRow> = rows
@@ -2604,6 +2836,87 @@ mod tests {
         forget_live();
     }
 
+    /// Arc testnet's gas price on 30 October 2026: its 20 gwei base fee floor and a 5 gwei tip.
+    const ARC_PRICE: u128 = 25_000_000_000;
+
+    #[test]
+    fn a_line_too_small_to_pay_for_its_claim_waits() {
+        // One 0.01 USDC line: its claim's gas is about what the line pays, far past a tenth of it.
+        assert!(!claim_due(1, 2, 0.01, ARC_PRICE, CLAIM_GAS_SHARE, false));
+        assert!(!claim_due(CLAIM_BATCH - 1, 2, 0.01 * (CLAIM_BATCH - 1) as f64, ARC_PRICE, CLAIM_GAS_SHARE, false), "nor a batch short of full");
+        assert!(!claim_due(0, 0, 0.0, ARC_PRICE, CLAIM_GAS_SHARE, true), "and no lines are never a claim");
+    }
+
+    #[test]
+    fn lines_go_once_they_pay_for_their_gas() {
+        // Lines of 0.05 USDC: a claim of one costs more than a tenth of it; enough of them carry the call's part.
+        let wait = |n: usize| !claim_due(n, 2, 0.05 * n as f64, ARC_PRICE, CLAIM_GAS_SHARE, false);
+        assert!(wait(1));
+        let first = (1..CLAIM_BATCH).find(|&n| !wait(n)).expect("some batch short of full pays for itself");
+        assert!(first > 1 && (first..CLAIM_BATCH).all(|n| !wait(n)), "from {first} lines on, every claim goes");
+        let gas = gas_f(U256::from(ARC_PRICE) * U256::from(CLAIM_GAS.of(first, 2)));
+        assert!(gas <= CLAIM_GAS_SHARE * 0.05 * first as f64, "and its gas is within the share: {gas}");
+        assert!(claim_due(1, 2, 1.0, ARC_PRICE, CLAIM_GAS_SHARE, false), "a dear line goes alone");
+        assert!(!claim_due(10, 20, 0.5, ARC_PRICE, CLAIM_GAS_SHARE, false), "a line goes later when it pays many wallets: each costs the claim gas");
+        assert!(!claim_due(1, 2, 1.0, ARC_PRICE * 100, CLAIM_GAS_SHARE, false), "unless gas is dear too: the price is the chain's");
+    }
+
+    #[test]
+    fn a_closed_stream_goes_however_little_it_pays() {
+        // Its epoch is over, so no more lines join it and waiting can't make it cheaper: it goes before its window.
+        assert!(claim_due(1, 2, 0.0001, ARC_PRICE * 100, CLAIM_GAS_SHARE, true));
+        assert!(claim_due(1, 2, 0.0001, ARC_PRICE, 0.0, true), "whatever share the owner set");
+    }
+
+    #[test]
+    fn a_full_batch_goes_whatever_it_pays() {
+        assert!(claim_due(CLAIM_BATCH, 2, 0.0001, ARC_PRICE, CLAIM_GAS_SHARE, false));
+        assert!(claim_due(CLAIM_BATCH * 3, 2, 0.0001, ARC_PRICE, 0.0, false));
+    }
+
+    #[test]
+    fn a_short_balance_sends_a_smaller_batch() {
+        let two = |_: usize| 2;
+        let pays_for = |lines: usize| U256::from(ARC_PRICE) * U256::from(2u64) * U256::from(CLAIM_GAS.of(lines, 2));
+        assert_eq!(claim_fits(pays_for(CLAIM_BATCH) * U256::from(5u64), ARC_PRICE, two), CLAIM_BATCH, "never past a full batch");
+        assert_eq!(claim_fits(pays_for(7), ARC_PRICE, two), 7);
+        assert_eq!(claim_fits(pays_for(7) - U256::from(1u64), ARC_PRICE, two), 6);
+        assert_eq!(claim_fits(pays_for(1), ARC_PRICE, two), 1, "down to one line");
+        assert_eq!(claim_fits(pays_for(1) - U256::from(1u64), ARC_PRICE, two), 0, "and none it can't pay for");
+        assert_eq!(claim_fits(claim_reserve(ARC_PRICE), ARC_PRICE, two), CLAIM_BATCH, "the gas a deposit keeps pays a full batch");
+        assert!(claim_fits(pays_for(7), ARC_PRICE, |n| 2 * n) < 7, "fewer when each line pays wallets of its own");
+    }
+
+    #[test]
+    fn a_batch_counts_each_wallet_it_pays_once() {
+        let (a, b) = (FixedBytes::repeat_byte(1), FixedBytes::repeat_byte(2));
+        let line = |entry, holders: Vec<Address>| LeanSettlement::Line { index: U256::ZERO, entryId: entry, amount: U256::ZERO, passed: true, holders };
+        let server = Address::repeat_byte(9);
+        assert_eq!(earners(&[line(a, vec![]), line(a, vec![])]), 1, "the payer's own lines pay their contributor");
+        assert_eq!(earners(&[line(a, vec![server]), line(a, vec![server]), line(b, vec![server])]), 3);
+    }
+
+    #[test]
+    fn a_served_line_waits_for_its_payer_through_half_its_last_epoch() {
+        let e = 20_000;
+        let window_ends = (e + 1 + 1) * EPOCH;
+        assert!(!served_due(e, e * EPOCH + 1), "not in its own epoch, when the payer is still adding to it");
+        assert!(!served_due(e, (e + 1) * EPOCH), "nor as it closes, when the payer's claim goes");
+        assert!(served_due(e, (e + 1) * EPOCH + SERVED_WAIT), "half way through the last epoch of its window");
+        assert!(window_ends - ((e + 1) * EPOCH + SERVED_WAIT) >= EPOCH / 2, "with half an epoch left to claim it");
+    }
+
+    #[test]
+    fn a_claim_gas_share_is_a_number_zero_or_more() {
+        assert_eq!(store::check_claim_gas_share(0.25), Ok(0.25));
+        assert_eq!(store::check_claim_gas_share(0.0), Ok(0.0));
+        assert!(store::check_claim_gas_share(-0.1).is_err() && store::check_claim_gas_share(f64::NAN).is_err());
+        let hand_edited = store::Settings { claim_gas_share: f64::INFINITY, ..Default::default() };
+        assert_eq!(hand_edited.claim_gas_share(), CLAIM_GAS_SHARE, "one the node can't read is the default");
+        let old: store::Settings = serde_json::from_str(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[]}"#).unwrap();
+        assert_eq!(old.claim_gas_share, CLAIM_GAS_SHARE, "a settings file from before it reads the default");
+    }
+
     #[test]
     fn a_signer_without_gas_is_told_where_to_get_it() {
         let who = Address::repeat_byte(0xab);
@@ -2739,10 +3052,39 @@ mod tests {
         assert_eq!(s.agentOf(owner, agent_signer(&keys, 0).unwrap().address()).call().await.unwrap().capPerEpoch, U256::from(10_000_000u64));
         let epoch = current_epoch(&chain).await.unwrap();
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 10.0, 1_000.0).unwrap();
-        claim(&chain, &keys, 0, epoch).await.unwrap().expect("the line is claimed");
+        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("the line is claimed");
         let paid = s.claimedOf(owner, agent_signer(&keys, 0).unwrap().address(), epoch).call().await.unwrap();
         assert_eq!(paid, U256::from(500_000u64), "the fee's units, exactly");
         assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, 999.5);
+
+        // Gas for a claim of three lines, not of all ten waiting: the node sends batches no bigger than its gas pays
+        // for, sized again from what is left after each, rather than one it can't pay for or none.
+        let price = probe.get_gas_price().await.unwrap();
+        let few = U256::from(price) * U256::from(2u64) * U256::from(CLAIM_GAS.of(3, 1));
+        let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, few)).await.unwrap();
+        for _ in 0..10 {
+            add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 10.0, 1_000.0).unwrap();
+        }
+        let open = || receipts(0, epoch).unwrap().iter().filter(|r| r.passed && !r.claimed).count();
+        let sent = probe.get_transaction_count(owner).await.unwrap();
+        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("smaller batches are claimed");
+        let (paid_lines, txs) = (10 - open(), (probe.get_transaction_count(owner).await.unwrap() - sent) as usize);
+        assert!(paid_lines > 0, "the gas pays for some");
+        assert!(txs >= paid_lines.div_ceil(3) && txs > 1, "no batch carried more than the gas paid for: {paid_lines} lines in {txs} claims");
+        let paid = d.usdc_f(s.claimedOf(owner, agent_signer(&keys, 0).unwrap().address(), epoch).call().await.unwrap());
+        assert!((paid - 0.5 * (1 + paid_lines) as f64).abs() < 1e-9, "what was claimed was paid: {paid}");
+        // With gas for no line, the owner is told where to get it and nothing is sent.
+        add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 10.0, 1_000.0).unwrap();
+        let left = open();
+        let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, U256::from(price))).await.unwrap();
+        let sent = probe.get_transaction_count(owner).await.unwrap();
+        let e = claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap_err();
+        assert!(e.contains("for gas") && e.contains("faucet"), "{e}");
+        assert_eq!((open(), probe.get_transaction_count(owner).await.unwrap()), (left, sent), "nothing sent");
+        let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, funded)).await.unwrap();
+        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("with gas, the rest");
+        assert_eq!(open(), 0);
+        assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, 994.0, "every line paid, once");
 
         // Another owner: UNB's faucet isn't theirs, and with no gas a write is refused and nothing pays it.
         let other = unbrowse_core::MemoryStore::default();
@@ -3186,9 +3528,9 @@ mod tests {
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
         assert!(add_receipt(0, epoch, "route-a", 200.0, true, 0.0, 100.0, 20_000.0).is_err(), "the cap is enforced before signing");
         assert!(add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1.0).is_err(), "so is the deposit: 1 USDC is already signed for");
-        let tx = claim(&chain, &keys, 0, epoch).await.unwrap().expect("something to claim");
+        let tx = claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("something to claim");
         println!("claimed in {tx}");
-        assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "nothing left to claim");
+        assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "nothing left to claim");
 
         let w = wallet(&chain, &keys).await.unwrap();
         println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
@@ -3242,8 +3584,8 @@ mod tests {
         crate::network::served(s_addr, &fetch, epoch);
         crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
         crate::network::accept_receipt(&chain, &server, &paid).await.unwrap();
-        claim_owed(&chain, &server).await.unwrap().expect("the served call is claimed");
-        assert!(claim_owed(&chain, &server).await.unwrap().is_none(), "a line is kept once and claimed once");
+        claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().expect("the served call is claimed");
+        assert!(claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().is_none(), "a line is kept once and claimed once");
 
         let s_after = wallet(&chain, &server).await.unwrap();
         // 0.25 from the payer: 55% contributor + 5% holder = 0.15 USDC, both the serving node, vest (§33) rather than
@@ -3265,7 +3607,7 @@ mod tests {
         let drawn = wallet(&chain, &server).await.unwrap();
         assert!((drawn.held - (s_held + 0.15)).abs() < 1e-9, "vested earnings paid out: {} then {}", s_held, drawn.held);
         assert_eq!(drawn.vested, 0.0, "nothing left to withdraw");
-        assert!(claim(&chain, &keys, 0, epoch).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
+        assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "the payer's own claim skips the line its payee claimed");
         assert!(receipts(0, epoch).unwrap()[line.index as usize].claimed, "and marks it claimed");
 
         request_withdraw(&chain, &keys, 999.0).await.unwrap();
@@ -3290,7 +3632,7 @@ mod tests {
         };
         authorize(&chain, &keys, 1, 10.0, 0).await.unwrap();
         written(1, 3, 4.0);
-        claim(&chain, &keys, 1, now).await.unwrap().expect("the lines that fit are paid");
+        claim(&chain, &keys, 1, now, ClaimWhen::Now).await.unwrap().expect("the lines that fit are paid");
         let p = ProviderBuilder::new().connect_http(url());
         let s = LeanSettlement::new(d.settlement, &p);
         let me = owner_address(&keys).unwrap();
@@ -3298,16 +3640,162 @@ mod tests {
         assert_eq!(d.usdc_f(claimed_of(agent_signer(&keys, 1).unwrap().address()).call().await.unwrap()), 8.0);
         let left: Vec<bool> = receipts(1, now).unwrap().iter().map(|r| r.claimed).collect();
         assert_eq!(left, [true, true, false], "the line past the cap waits, told, and blocks nothing");
-        assert!(claim(&chain, &keys, 1, now).await.unwrap().is_none(), "and isn't sent again");
+        assert!(claim(&chain, &keys, 1, now, ClaimWhen::Now).await.unwrap().is_none(), "and isn't sent again");
 
         // A backlog longer than one batch is paid in several transactions, every line of it.
         authorize(&chain, &keys, 2, 1_000.0, 0).await.unwrap();
         written(2, CLAIM_BATCH * 2 + 10, 0.01);
-        claim(&chain, &keys, 2, now).await.unwrap().expect("the backlog is paid");
+        claim(&chain, &keys, 2, now, ClaimWhen::Now).await.unwrap().expect("the backlog is paid");
         assert!(receipts(2, now).unwrap().iter().all(|r| r.claimed), "every line of the backlog is claimed");
         let paid = d.usdc_f(claimed_of(agent_signer(&keys, 2).unwrap().address()).call().await.unwrap());
         assert!((paid - 0.01 * (CLAIM_BATCH * 2 + 10) as f64).abs() < 1e-9, "{paid}");
         drop(chain);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A devnet of the test's own, forking nothing, and a payer on it: a deposit, a fee of `fee`, one listed route and
+    /// `agents` agent keys. Its home, chain and keys; the guards stay held while the test runs.
+    async fn payer_on_a_devnet(name: &str, fee: f64, agents: u32) -> (PathBuf, crate::testchain::Env, Chain, unbrowse_core::MemoryStore) {
+        let home = crate::testchain::home(name);
+        let env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let chain = Chain::default();
+        chain.start().await.expect("chain").expect("the devnet's contracts");
+        faucet(&chain, &keys, 10_000.0).await.unwrap();
+        deposit(&chain, &keys, 1_000.0).await.unwrap();
+        set_fee(&chain, &keys, fee, None).await.unwrap();
+        list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
+        for a in 0..agents {
+            authorize(&chain, &keys, a, 100.0, 0).await.unwrap();
+        }
+        (home, env, chain, keys)
+    }
+
+    /// The claim loop's pass over one agent, as `claim_all` makes it: the last epoch's lines and this one's, each
+    /// once worth sending.
+    async fn loop_pass(chain: &Chain, keys: &unbrowse_core::MemoryStore, agent: u32) {
+        let now = current_epoch(chain).await.unwrap();
+        for e in [now.saturating_sub(1), now] {
+            claim(chain, keys, agent, e, ClaimWhen::Worth(CLAIM_GAS_SHARE)).await.unwrap();
+        }
+    }
+
+    /// Lines each paying far less than their claim's gas (as 0.01 USDC lines do at Arc's gas price; the devnet's gas
+    /// is cheaper, so the lines are priced from its own) wait while their epoch runs and go together on the loop's
+    /// first pass after it, a whole epoch before their window closes: over several days, every line is paid on chain
+    /// and none is left past its window. The owner's claim sends what the loop waits on, and a line dear enough to pay
+    /// for its own claim goes at once. `cargo test -p unbrowse-node-app claims_wait -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn claims_wait_until_worth_it_and_no_line_outlives_its_window() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let (home, _env, chain, keys) = payer_on_a_devnet("claims-wait", 0.01, 3).await;
+        let d = chain.deployed().unwrap();
+        let p = ProviderBuilder::new().connect_http(url());
+        let s = LeanSettlement::new(d.settlement, &p);
+        let me = owner_address(&keys).unwrap();
+        // A claim of one line, at the gas price now: the chain's price only falls while the lines wait, since a block
+        // is made only when something is sent.
+        let one = gas_f(U256::from(p.get_gas_price().await.unwrap()) * U256::from(CLAIM_GAS.of(1, 1)));
+        let (small, dear) = (one / 20.0, one * 50.0);
+        let (d, s) = (&d, &s);
+        let claimed_on_chain = |agent: u32, e: u64| {
+            let a = agent_signer(&keys, agent).unwrap().address();
+            async move { d.usdc_f(s.claimedOf(me, a, e).call().await.unwrap()) }
+        };
+        let paid = |got: f64, want: f64| (got - want).abs() <= want * 1e-6;
+        let open = |agent: u32, e: u64| receipts(agent, e).unwrap().iter().filter(|r| r.passed && !r.claimed).count();
+
+        let start = current_epoch(&chain).await.unwrap();
+        let days = 4u64;
+        for day in 0..days {
+            let now = current_epoch(&chain).await.unwrap();
+            assert_eq!(now, start + day);
+            // A light day: a fetch now and then, a pass of the loop after each.
+            for _ in 0..3 {
+                add_receipt(0, now, "route-a", small, true, 0.0, 100.0, 1_000.0).unwrap();
+                loop_pass(&chain, &keys, 0).await;
+            }
+            assert_eq!(open(0, now), 3, "day {day}: lines too small to pay for their claim wait");
+            assert_eq!(claimed_on_chain(0, now).await, 0.0);
+            if day > 0 {
+                assert_eq!(open(0, now - 1), 0, "day {day}: yesterday's lines went on the first pass after it");
+                assert!(paid(claimed_on_chain(0, now - 1).await, 3.0 * small), "and were paid on chain");
+            }
+            advance_day(&chain).await.unwrap();
+        }
+        loop_pass(&chain, &keys, 0).await;
+        for e in start..start + days {
+            assert_eq!(open(0, e), 0, "epoch {e}: no line left");
+            assert!(paid(claimed_on_chain(0, e).await, 3.0 * small), "epoch {e}: every line paid inside its window");
+        }
+
+        // The owner's claim overrides the wait.
+        let now = current_epoch(&chain).await.unwrap();
+        add_receipt(1, now, "route-a", small, true, 0.0, 100.0, 1_000.0).unwrap();
+        assert!(claim(&chain, &keys, 1, now, ClaimWhen::Worth(CLAIM_GAS_SHARE)).await.unwrap().is_none(), "the loop waits");
+        claim(&chain, &keys, 1, now, ClaimWhen::Now).await.unwrap().expect("the owner's claim goes now");
+        assert_eq!(open(1, now), 0);
+        assert!(paid(claimed_on_chain(1, now).await, small));
+
+        // A line that pays well past its claim's gas goes on the pass after it.
+        add_receipt(2, now, "route-a", dear, true, 0.0, 100.0, 1_000.0).unwrap();
+        loop_pass(&chain, &keys, 2).await;
+        assert_eq!(open(2, now), 0, "a dear line doesn't wait");
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// What claims take in gas, read from the receipts of claims the node sends, against `CLAIM_GAS`, which the node
+    /// sizes its batches, its claims' worth and its gas reserve by: 1 to 40 lines for an entry whose contributor's bond
+    /// is short, so every swap a claim makes is made, each naming a server other than the payer; then lines paying ten
+    /// contributors, each short of its bond. No claim takes more than the model says, and the model is never far
+    /// above what one took. An earner's very first claim, which writes its storage fresh, is shown apart: the model
+    /// leaves it out, and the write's own estimate guards it. `cargo test -p unbrowse-node-app claim_gas -- --ignored
+    /// --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn claim_gas_is_a_call_plus_its_lines() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let (home, _env, chain, keys) = payer_on_a_devnet("claim-gas", 0.01, 1).await;
+        let mut entries = Vec::new();
+        for i in 0..10 {
+            let c = unbrowse_core::MemoryStore::default();
+            unbrowse_core::load_or_create(&c).unwrap();
+            set_fee(&chain, &c, 0.01, None).await.unwrap();
+            list_entry(&chain, &c, &format!("route-c{i}"), &format!("site{i}.example"), "Search").await.unwrap();
+            assert!(wallet(&chain, &c).await.unwrap().bond_filled < BOND_OPEN as f64, "the contributor's bond is short");
+            entries.push(entry_id(&format!("route-c{i}")));
+        }
+        let server = Address::repeat_byte(0x5e);
+        let p = ProviderBuilder::new().connect_http(url());
+        let epoch = current_epoch(&chain).await.unwrap();
+        let claimed = |lines: Vec<FixedBytes<32>>| {
+            let (chain, keys, p) = (&chain, &keys, &p);
+            async move {
+                for e in &lines {
+                    add_network_receipt(0, epoch, *e, Some(server), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+                }
+                let tx = claim(chain, keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+                p.get_transaction_receipt(tx.parse().unwrap()).await.unwrap().expect("its receipt").gas_used
+            }
+        };
+        let first = claimed(vec![entries[0]]).await;
+        println!("the first claim ever for its contributor and server, 1 line: {first} gas");
+        let mut shapes: Vec<(usize, usize, u64)> = Vec::new();
+        for n in [1usize, 2, 5, 10, 20, 40] {
+            shapes.push((n, 2, claimed(vec![entries[0]; n]).await));
+        }
+        claimed(entries[1..].to_vec()).await; // each of the other contributors' first claim
+        shapes.push((10, 11, claimed(entries.clone()).await));
+        for (n, earners, used) in shapes {
+            let model = CLAIM_GAS.of(n, earners);
+            println!("{n:>2} line(s) paying {earners:>2} wallets: {used:>9} gas; the model says {model:>9} ({:.2}x)", model as f64 / used as f64);
+            assert!(used <= model, "{n} lines took {used} gas, past the model's {model}");
+            assert!((model as f64) < used as f64 * 1.15, "the model is far above what {n} lines took: {model} for {used}");
+        }
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use alloy::network::EthereumWallet;
 use alloy::providers::fillers::BlobGasFiller;
-use alloy::providers::Provider;
+use alloy::providers::{Provider, WalletProvider};
 use alloy::transports::http::reqwest;
 
 /// How long one request to the chain may take, and connecting for it. A healthy RPC answers in well under a second;
@@ -61,7 +61,7 @@ pub struct Signing(EthereumWallet);
 impl Signing {
     /// alloy's recommended fillers, but the nonce read from the chain for each write rather than counted up from the
     /// first: a provider that sends more than one write would otherwise reuse a nonce another write took between them.
-    pub fn connect_http(self, url: reqwest::Url) -> impl Provider + Clone {
+    pub fn connect_http(self, url: reqwest::Url) -> impl Provider + WalletProvider + Clone {
         alloy::providers::ProviderBuilder::new()
             .disable_recommended_fillers()
             .with_gas_estimation()
@@ -75,11 +75,24 @@ impl Signing {
 
 /// Sends a contract write and waits, a bounded time, for it to be mined: its receipt, or the error, prefixed with what
 /// the write was, returned from the enclosing function. No other write the node makes is in flight meanwhile.
+///
+/// A write the signer can't pay for on a live network, by its own estimate, isn't sent (`chain::can_pay`).
 macro_rules! mined {
     ($call:expr, $what:expr) => {{
         let _writing = $crate::rpc::write_turn().await;
-        let pending = $call.send().await.map_err(|e| $crate::rpc::not_sent(&$what.to_string(), e.to_string()))?;
-        pending.with_timeout(Some($crate::rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?
+        // A match keeps the call's temporaries (the contract it was made from) alive while it is checked and sent.
+        match &$call {
+            call => {
+                let payer = {
+                    #[allow(unused_imports)]
+                    use alloy::providers::WalletProvider as _;
+                    call.provider.default_signer_address()
+                };
+                $crate::chain::can_pay(call, payer).await.map_err(|e| format!("{}: {}", $what, e))?;
+                let pending = call.send().await.map_err(|e| $crate::rpc::not_sent(&$what.to_string(), e.to_string()))?;
+                pending.with_timeout(Some($crate::rpc::RECEIPT_TIMEOUT)).get_receipt().await.map_err(|e| format!("{}: {}", $what, e))?
+            }
+        }
     }};
 }
 pub(crate) use mined;

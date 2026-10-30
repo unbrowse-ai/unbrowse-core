@@ -241,6 +241,7 @@ fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
             return Err(format!("{what} is a sum of USDC, zero or more"));
         }
     }
+    store::check_claim_gas_share(settings.claim_gas_share)?;
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
     Ok(settings)
@@ -683,9 +684,10 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 }
 
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
-/// nodes' agents sent for calls this node served. One claim that fails doesn't hold up the others: each is tried, and
-/// the first failure is reported after.
-async fn claim_all(node: &Node) -> Result<u32, String> {
+/// nodes' agents sent for calls this node served: now, when the owner asks, or once they are worth their gas, as the
+/// claim loop does (`chain::ClaimWhen`). One claim that fails doesn't hold up the others: each is tried, and the first
+/// failure is reported after.
+async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     let mut n = 0;
     let mut failed = None;
@@ -698,18 +700,19 @@ async fn claim_all(node: &Node) -> Result<u32, String> {
     };
     for a in agents::list() {
         for e in [epoch.saturating_sub(1), epoch] {
-            count(chain::claim(&node.chain, node.key()?, a.index, e).await);
+            count(chain::claim(&node.chain, node.key()?, a.index, e, when).await);
         }
     }
-    count(chain::claim_owed(&node.chain, node.key()?).await);
+    count(chain::claim_owed(&node.chain, node.key()?, when).await);
     if n > 0 {
         let _ = node.events.emit("activity", ());
     }
     failed.map_or(Ok(n), Err)
 }
 
+/// The owner's claim: every line that can be paid goes now, worth its gas or not.
 async fn claim_now(node: St<'_>) -> Result<u32, String> {
-    claim_all(&node).await
+    claim_all(&node, chain::ClaimWhen::Now).await
 }
 
 async fn board(node: St<'_>) -> Result<Vec<chain::BoardRow>, String> {
@@ -1648,9 +1651,9 @@ async fn join_peers(n: Arc<Node>, port: u16) {
     }
 }
 
-/// Claims, reprices and holds once a minute, whenever the identity is unlocked and Settlement can be used: on the
-/// peer network or off it, since what agents paid for is claimed either way (holding does nothing off it, finding no
-/// routes to hold). Where Settlement couldn't be used at start, it is looked for again: soon after the RPC didn't
+/// Claims what is due (`chain::claim_due`), reprices and holds once a minute, whenever the identity is unlocked and
+/// Settlement can be used: on the peer network or off it, since what agents paid for is claimed either way (holding
+/// does nothing off it, finding no routes to hold). Where Settlement couldn't be used at start, it is looked for again: soon after the RPC didn't
 /// answer, rarely after it said there's none.
 async fn claim_loop(n: &Arc<Node>) {
     const NONE_DEPLOYED_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
@@ -1681,7 +1684,7 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         #[allow(unused_variables)]
         let started = std::time::Instant::now();
-        let claimed = claim_all(n).await;
+        let claimed = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await;
         // The claim pass completes once the chain answers again, whatever held up the one before.
         sut_sometimes!(claimed.is_ok() && failed_before, "a claim pass completed after the one before it failed");
         #[allow(unused_assignments)]

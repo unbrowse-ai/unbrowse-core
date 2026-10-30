@@ -19,7 +19,7 @@ const cols = [_]look.Col{
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     {
-        const h = look.header(c, "Leaderboard", "Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Test UNB on the local chain.");
+        const h = look.header(c, "Leaderboard", "Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Test USDC on the local chain.");
         h.end();
     }
     const rows = a.store.list(.board);
@@ -65,10 +65,10 @@ pub fn view(a: *App, c: *ui.Context) void {
             }
             const cell = look.cellBox(c, cols[5]);
             defer cell.end();
-            look.figure(c, c.print("{s} UNB", .{fmt.unbd(fa, r.earned, 3)}), false);
+            look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, r.earned, 3)}), false);
         }
     }
-    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; pledges and holdings never enter it.");
+    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; bonds and holdings never enter it.");
 }
 
 pub fn dialogs(a: *App, c: *ui.Context) void {

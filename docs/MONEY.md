@@ -46,10 +46,14 @@ token is a test USDC of the devnet's own, apart from the gas.
 Every write is signed by the node's key. Agent keys sign nothing on chain: they sign the vouchers and receipt lines
 off chain (`chain::running_voucher`), and a claim carries that signature to the contract.
 
-**Before any write on a live network**, `chain::paying` checks that the node holds `2 × gas price × 1,000,000` gas
-(`WRITE_GAS`). At Arc testnet's 25 gwei that is **0.05 USDC**. The node keeps it back and doesn't spend it, but
-below it the node sends nothing and says where to get gas (`chain::needs_gas`). A deploy checks for 14,000,000 gas
-(`DEPLOY_GAS`), 0.70 USDC.
+**Before each write on a live network**, the node checks that it holds that write's own gas estimate at twice the gas
+price (`chain::can_pay`, run as every write is sent, `rpc::mined!`). Below it the write isn't sent and the node says
+where to get gas (`chain::needs_gas`). A claim is sized to what the node holds: as many lines as its gas pays for by
+the claim model (`chain::claim_fits`), halved while the batch's own estimate is still more, down to one line, so a
+short balance sends a smaller claim rather than none. A deposit never moves the gas a full claim batch needs out of
+the wallet (`chain::claim_reserve`: 2,496,000 gas at twice the price, **0.125 USDC** at 25 gwei), and the owner is told
+when the node holds less than about one ordinary write, 1,000,000 gas (`WRITE_GAS`, `chain::gas_short`). A deploy
+checks for 14,000,000 gas (`DEPLOY_GAS`), 0.70 USDC, before its first write.
 
 Costs below are at **25 gwei**, the gas price Arc testnet reported on 30 October 2026 (base fee at its 20 gwei floor
 plus a 5 gwei tip). 100,000 gas is 0.0025 USDC. "Measured" means a real transaction's `gasUsed` on local Anvil (§8).
@@ -99,16 +103,34 @@ bond base price (§3).
 | Withdraw | `withdraw` | 47,131 | 0.0012 | the amount comes back | Owner, 2 epochs later |
 | Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Owner, when making a key (window, or `unbrowse-node agent new`) |
 | Revoke an agent key | `revokeAgent` | 31,466 | 0.0008 | | Owner (`agent_revoke`) |
-| Claim one line, first for its earner | `claim` | 485,628–508,847 | 0.012–0.013 | the fee, from the deposit | Node, every minute (`main.rs` `claim_all`) |
-| Claim one line, later | `claim` | 260,603 (no server), 298,275 (one server) | 0.0065–0.0075 | the fee | the same |
-| Claim 64 lines in one batch | `claimBatch` | 4,345,767 (67,903 a line) | 0.109 (0.0017 a line) | the fees | the same, when lines pile up; at most 40 a batch (`CLAIM_BATCH`) |
-| Claim lines this node served | `claim` / `claimBatch` | as above | | | Node, every minute (`chain::claim_owed`) |
+| Claim one line, the first ever for its contributor and server | `claim` | 733,963 | 0.018 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once |
+| Claim one line, later | `claim` | 299,127 (a contributor short of its bond, one server) | 0.0075 | the fee | the same |
+| Claim 10 lines in one batch | `claimBatch` | 780,960 (78,096 a line) | 0.020 (0.0020 a line) | the fees | the same |
+| Claim 20 lines in one batch | `claimBatch` | 1,320,635 (66,032 a line) | 0.033 (0.0017 a line) | the fees | the same |
+| Claim 40 lines in one batch | `claimBatch` | 2,415,230 (60,381 a line) | 0.060 (0.0015 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) |
+| Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,486,761 | 0.037 | the fees | the same |
+| Claim lines this node served | `claim` / `claimBatch` | as above | | | Node, once the line's window is half over and its payer hasn't claimed it (`chain::claim_owed`) |
 
 The fee itself never leaves the node as a transaction: an agent's paid fetch adds a line to its running voucher, and
-the claim moves the fee from the deposit. A claim is expensive because it buys UNB through the pool twice: once for
-the bond of each earner still short of its target, and once for the burn share (§3). The payer's node sends the claims
-for its own agents' lines, so **the payer pays the claim's gas**. A serving node also tries the lines naming it
-(`claim_owed`) and drops each one the payer's claim already paid.
+the claim moves the fee from the deposit. A claim is expensive because it buys UNB through the pool: once for the
+bond of each earner still short of its target, and once for the burn share (§3). It does each once however many lines
+it carries, so a line in a batch costs a fifth of a claim of one. The payer's node sends the claims for its own agents'
+lines, so **the payer pays the claim's gas**.
+
+**When the node claims.** The claim model is `chain::CLAIM_GAS`: 100,000 gas a claim, 56,000 a line and 78,000 for each
+wallet it pays (measured, §8). Each minute the node claims an agent's lines for an epoch once their gas, at the chain's
+gas price, is at most a tenth of what they pay (`claim_gas_share` in Settings, 0.1), once they fill a batch of 40, and
+whatever they pay on the first pass after their epoch ends (`chain::claim_due`). A finished epoch takes no more lines,
+so waiting can't make its claim cheaper; claiming then leaves a whole epoch before the window closes. At the default
+fee of 0.01 USDC a line never pays for its own claim, so a light day's lines go together just after the day ends. The
+owner's "Claim now" sends every line at once. A serving node holds the lines naming it as a backstop: the payer's
+claim pays them, and it claims them itself only once their window is half over (`chain::claim_owed`, `SERVED_WAIT`),
+dropping each one the payer's claim already paid.
+
+Claims count toward an earner's bond target when they are made (R6.22), and earnings vest for 14 epochs from the
+claim. Waiting moves both: a line is claimed up to one epoch after it is signed (a served line the payer left, up to
+an epoch and a half), so it starts vesting, counts toward its earner's target and shows in its contributor's demand
+for auto pricing (`paid_since` reads claims) that much later. Batching never withholds less (R6.22).
 
 ### Earnings and the bond
 
@@ -148,7 +170,7 @@ flowchart TB
     owner["Node's key<br/>(Settlement USDC)"] -->|deposit| dep["Deposit in Settlement<br/>(the payer's balance)"]
     owner -->|authorizeAgent: cap per epoch, expiry| key["Agent key"]
     key -->|"signs a receipt line per paid fetch<br/>and a running voucher (off chain)"| line["Voucher + line<br/>(fee, entry, servers)"]
-    line -->|"claim / claimBatch<br/>(sent by the payer's node, each minute)"| split{"split of the fee"}
+    line -->|"claim / claimBatch<br/>(sent by the payer's node once worth its gas,<br/>or just after the epoch ends)"| split{"split of the fee"}
     dep -. the fee is drawn from .-> split
     split -->|55%| contrib["Contributor<br/>(the entry's lister)"]
     split -->|30%| escrow["Escrow, per domain"]
@@ -209,7 +231,7 @@ withdraw any of it. Delisting releases nothing: the one bond stands behind every
 | An agent's fees in an epoch | the key's cap (`capPerEpoch`), and its expiry | When making the key: the window starts at 100 an epoch and 30 days; `agent new <name> [cap] [days]` at 10 and 30 |
 | All fees together | the deposit | `deposit`, `request_withdraw` |
 | Its own fee | auto pricing: up a tenth after a busier epoch, down after a quieter one, between floor 0.0001 and ceiling 1.0 USDC | `set_pricing` (fee, auto, floor, ceiling) |
-| Gas for identity writes, claims, repricing, holds, automatic listing | what the node holds; it sends nothing below the 0.05 USDC reserve | Topping up gas (§5) |
+| Gas for identity writes, claims, repricing, holds, automatic listing | what the node holds; each write is sent only if the node can pay its own estimate, and a deposit always leaves the gas for a full claim batch (§2) | Topping up gas (§5); when the node claims (`claim_gas_share`) |
 
 **The currencies are fixed per deployment.** Fees are USDC and the bond is UNB (spec §41). The contract holds both
 tokens as `immutable`: a deployment never changes them, so a bond held in one UNB is never owed in another. The pool
@@ -244,6 +266,18 @@ a `listEntry` and a `postRoot`.
 
 The day at the cap is measured. The typical day is an assumption about how many routes a node learns. Add up to
 0.0007 USDC a day for auto-repricing once anything is listed.
+
+**What a day's claims cost the payer.** A day of light use: an agent makes 20 paid fetches spread over the day, at
+0.01 USDC each, 0.20 USDC in all.
+
+| | Claims | Gas | ≈ USDC | Share of what they pay |
+|---|---|---:|---:|---:|
+| Before: each line claimed within a minute | 20 claims of one line | 5,982,540 | 0.150 | 75% |
+| Now: one claim after the day ends | 1 claim of 20 lines | 1,320,635 | 0.033 | 17% |
+| Now, the lines paying 20 different contributors | 1 claim of 20 lines | about 2,858,000 | 0.071 | 36% |
+
+The first two rows are measured, one contributor short of its bond and one server; the third is the claim model's.
+The gas per line falls from 299,127 to 66,032.
 
 ---
 
@@ -280,19 +314,19 @@ to start, from the measurements in §2:
 | One agent key authorised | 70,072 |
 | Approve and deposit the grant's USDC | 129,399 |
 | Five routes listed, a day at the `used` cap (the first 274,984, four at 155,095) | 895,364 |
-| Ten claims of single lines: the first for a new earner, nine with a server | 3,193,322 |
+| Ten lines in one claim, the first for its earners (733,963 for one line, 54,260 for each more) | 1,222,303 |
 | Two address changes republished | 328,416 |
 | Three auto-reprices | 84,876 |
-| **Total** | **5,599,470** |
+| **Total** | **3,628,451** |
 
-At 25 gwei that is 0.140 USDC. On top of it the node must keep the 0.05 USDC reserve (§2), so the least that works is
-**0.19 USDC of gas**.
+At 25 gwei that is 0.091 USDC. On top of it the node keeps the gas for a full claim batch, 0.125 USDC (§2), so the
+least that works is **0.22 USDC of gas**.
 
 **Proposed terms.**
 
-- **`gas_usdc` = 0.25.** It covers the start above with about 30% to spare for a busier gas price or more address
-  changes. Spent at 25 gwei, it leaves the node 0.20 USDC above its reserve: about 8 million gas, the start plus a few
-  days of `used` sharing.
+- **`gas_usdc` = 0.25.** It covers the start above with about 15% to spare for a busier gas price or more address
+  changes. Spent at 25 gwei, it leaves the node 0.16 USDC, more than the 0.125 a full claim batch needs: the start
+  plus a few days of `used` sharing and claims.
 - **`deposit_usdc` = 0.50.** That is 50 fetches at the suggested fee (`STARTING_FEE`, 0.01 USDC), or 10 at the
   default most the node pays for one (`max_fetch_usdc`, 0.05). Each body is paid for once and then reused for free, so
   it covers the agent's first sites.
@@ -353,21 +387,15 @@ What that means:
 
 ## 7. Known gaps
 
-Found while measuring; none is fixed here.
+Found while measuring.
 
-- **A single-line claim costs about what it pays.** A claim with one 0.01 USDC line costs 0.0065–0.013 USDC of gas,
-  because it swaps through the pool for the bond and the burn. The node claims every minute, so an agent fetching less
-  than once a minute claims one line at a time. A batch costs 0.0017 USDC a line.
-- **The reserve is smaller than a big claim.** The node checks for `WRITE_GAS` (1,000,000 gas) before a write, but a
-  full 40-line `claimBatch` takes about 2.7 million. A node that passes the check can still be short for that send
-  (2.7 million gas at the 45 gwei fee cap is 0.12 USDC), and it is refused. The comment on `CLAIM_BATCH` still gives
-  the per-line cost from before the pool (110k–220k).
-- **The native window still labels some USDC amounts UNB.** Its commands are current (`post_bond`, `request_unbond`,
-  `unbond`, `withdraw_vested`, `set_pricing`), and so are the web window's and the TypeScript SDK's now, but its
-  Wallet's deposit dialog, price, agent caps and spend, the Routes listing dialog and the Activity column still say UNB
-  for amounts that are USDC, and quote the old 60/30/10 split and pledges.
 - **Withheld UNB is locked until the bond reaches its target.** With the price at 250,000 UNB and small fees, a
   contributor's withheld UNB can't be unbonded for a long time.
+- **The claim model leaves out an earner's first claim.** Paying a wallet for the first time ever writes its storage
+  fresh, about 170,000 gas more per wallet, once. The model doesn't count it, so the first claim to a new earner
+  goes a little later than the share says; the write's own estimate still guards the gas (§2).
+- **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
+  separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
 
 ---
 
@@ -384,6 +412,11 @@ Found while measuring; none is fixed here.
   `erc8004::publish` make. It uses the node's registration file, percent-encoded as the node does it: 266 bytes to
   register, 425 with the endpoint, and three listen addresses. Every transaction goes to the local fork; the fork only
   reads the registry's code from Arc's RPC.
+- **Claims as the node sends them:** `UNBROWSE_DEVNET_FORK=none cargo test -p unbrowse-node-app claim_gas --
+  --ignored --nocapture` in `unbrowse-node`. It starts a devnet of its own and has the node claim 1 to 40 lines for an
+  entry whose contributor's bond is short, each line naming a server, then 10 lines paying 10 such contributors, and
+  prints each receipt's `gasUsed` beside the claim model (`chain::CLAIM_GAS`). It fails if any claim takes more than
+  the model or the model is 15% or more above it.
 - **The forge gas report:** `forge test --match-path 'test/lean/*' --gas-report` in `unbrowse-settlement`: 126 tests,
   all passing. It gives each function's range: `listEntry` 26,570–180,219, `claim` up to 2,373,765, `claimBatch` up
   to 4,070,364, `postBond` and `requestUnbond` up to about 2.8 million after a long quiet spell. The 64-line batch is
