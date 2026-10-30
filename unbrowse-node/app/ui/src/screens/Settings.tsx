@@ -8,6 +8,7 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/s
 import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode, UpdateStatus } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Field } from "../parts/Input";
+import { Address } from "../parts/Address";
 
 /** Two columns per section: what it is on the left, its controls on the right. Every control saves itself. */
 export function Settings() {
@@ -179,7 +180,7 @@ function WalletSection() {
       <div className="flex items-center justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-0.5">
           {l?.owner ? (
-            <code className="type-code-sm break-all text-text-1">{l.owner}</code>
+            <Address address={l.owner} label="owner wallet" full />
           ) : (
             <span className="type-label font-medium text-text-1">{l?.waiting ? "Waiting for you in the browser" : "Not signed in"}</span>
           )}

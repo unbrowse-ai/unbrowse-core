@@ -5,6 +5,7 @@ import { Status } from "@/components/quartz/ui/status";
 import { PRIVACY_URL, TERMS_URL, TERMS_VERSION, type Funding, type LinkStart, type OwnerLink } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { cityMap } from "../parts/art";
+import { Address } from "../parts/Address";
 import { Mark, Uni } from "../parts/Uni";
 
 /**
@@ -117,16 +118,16 @@ function SignIn() {
     if (r) setStarted(r);
     link.reload();
   };
-  const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
   const error = act.error ?? l?.error;
 
   if (l?.owner) {
     return (
       <Step n="Your wallet" status="ok" word="Signed in">
         <p className="type-body text-text-2">
-          Signed in with Privy. Your wallet is <code className="type-code-sm text-text-1">{short(l.owner)}</code>; it owns this node, and what the node
-          reports names it. You can export it from Privy, or swap in your own, at any time.
+          Signed in with Privy. Your wallet owns this node, and what the node reports names it. You can export it from Privy, or swap in your own, at
+          any time.
         </p>
+        <Address address={l.owner} label="owner wallet" full />
       </Step>
     );
   }
@@ -153,8 +154,9 @@ function SignIn() {
   );
 }
 
-/** On a live chain where the node's key can't pay its gas: the same sign-in, asking the site's faucet for the minimum
- *  to start (gas for the identity, the first listings and claims, and a small deposit for the first fetches). */
+/** On a live chain where the node's key can't pay its gas: the same sign-in, signing the owner up with the site's
+ *  sponsor, which pays the gas of the node's own actions (its identity, listings, claims) within a budget and grants a
+ *  fee credit for the first route fees. No USDC is sent to the owner. */
 function StartFunds() {
   const funding = useLive<Funding>("funding", undefined, 10000);
   const link = useLive<OwnerLink>("link_status");
@@ -162,32 +164,57 @@ function StartFunds() {
   const [started, setStarted] = useState<LinkStart | null>(null);
   const f = funding.data;
   const funds = link.data?.funds;
-  if (!f?.live || (!f.short && funds !== "arrived")) return null;
+  const on = funds === "arrived" || f?.sponsor?.delegated === true;
+  if (!f?.live || (!f.short && !on)) return null;
   const start = async () => {
     const r = await act.run<LinkStart>("funds", "link_start");
     if (r) setStarted(r);
     link.reload();
   };
-  if (funds === "arrived" || !f.short) {
+  if (on || !f.short) {
+    const s = f.sponsor;
     return (
-      <Step n="Funds to start" status="ok" word="Arrived">
-        <p className="type-body text-text-2">The gas and the small deposit arrived. Your node registers its identity, joins the network and lists its first routes by itself.</p>
+      <Step n="Sponsored start" status="ok" word="On">
+        <p className="type-body text-text-2">
+          The network pays the gas of your node's own actions: it registers its identity, joins the network, lists its routes and claims by itself. Anything
+          else needs your own gas.
+        </p>
+        {s && (
+          <div className="flex flex-wrap gap-x-4 gap-y-1 type-body text-text-2">
+            <span>Fee credit {s.credit_usdc ?? 0} USDC</span>
+            <span>Gas budget left {(s.budget_left_usdc ?? 0).toFixed(4)} of {s.budget_usdc ?? 0} USDC</span>
+          </div>
+        )}
+        <NodeAddress />
       </Step>
     );
   }
   return (
-    <Step n="Funds to start" status={funds === "waiting" || link.data?.waiting ? "running" : funds === "timed_out" ? "fail" : "idle"} word={funds === "waiting" ? "Waiting for the funds" : link.data?.waiting ? "Waiting for you" : funds === "timed_out" ? "Didn't arrive" : "Needed"}>
+    <Step n="Sponsored start" status={funds === "waiting" || link.data?.waiting ? "running" : funds === "timed_out" ? "fail" : "idle"} word={funds === "waiting" ? "Setting up" : link.data?.waiting ? "Waiting for you" : funds === "timed_out" ? "Not set up" : "Needed"}>
       <p className="type-body text-text-2">
-        Your node runs on {f.live} and needs a little gas to register its identity and list its routes, which it doesn't have yet. Sign up with Privy in your
-        browser and the network sends the minimum to start: the gas, and a small deposit for your agents' first fetches. One grant per person and per node.
+        Your node runs on {f.live} and needs gas to register its identity and list its routes, which it doesn't have. Sign up with Privy in your browser and the
+        network pays the gas of your node's own actions, with a fee credit for your agents' first fetches. No USDC is sent to you. One sign-up per person and
+        per node.
       </p>
-      {funds === "timed_out" && <p className="type-body text-fail-text">Nothing arrived in 10 minutes. The sign-in page said why.</p>}
+      <NodeAddress />
+      {funds === "timed_out" && <p className="type-body text-fail-text">{link.data?.error ?? "Sponsored actions weren't set up in 10 minutes. The sign-in page said why."}</p>}
       {started && !started.opened && <p className="type-body text-text-2">The browser didn't open: go to <code className="type-code-sm break-all text-text-1">{started.url}</code></p>}
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
       <div>
-        <Button variant="secondary" onClick={start} pending={act.busy !== null}>Get started: sign up to receive the funds to start</Button>
+        <Button variant="secondary" onClick={start} pending={act.busy !== null}>Get started: sign up for sponsored actions</Button>
       </div>
     </Step>
+  );
+}
+
+/** The node's own address, the one that signs and pays gas: what to send gas to, or name to the sponsor. */
+function NodeAddress() {
+  const node = useNode();
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <span className="type-label text-text-1">This node's address</span>
+      <Address address={node.identity.data?.address} label="node address" full />
+    </div>
   );
 }
 

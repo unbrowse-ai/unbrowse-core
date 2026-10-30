@@ -105,6 +105,7 @@ fn sidebar(a: *App, c: *ui.Context) void {
     defer words.end();
     ui.text(c, a.stateWord(), .{ .size = 13, .weight = .medium });
     look.mono(c, a.nodeName(), null);
+    wallet.shortAddress(a, c);
     const version = if (a.store.get(.node_info)) |i| i.version else "";
     if (version.len > 0) ui.text(c, c.print("Version {s}", .{version}), .{ .size = 11.5, .color = x.text3 });
 }

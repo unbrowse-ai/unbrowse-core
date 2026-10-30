@@ -6,6 +6,7 @@ import { Close, Icon, List } from "@/components/quartz/icon";
 import { cn } from "@/lib/quartz/utils";
 import { hasKey, TERMS_VERSION } from "./core";
 import { useNode } from "./node";
+import { Address } from "./parts/Address";
 import { Mark, Uni } from "./parts/Uni";
 import { Overview } from "./screens/Overview";
 import { Browser } from "./screens/Browser";
@@ -185,6 +186,7 @@ function NodeCard({ mood, state }: { mood: "neutral" | "sleepy" | "nervous"; sta
       <div className="flex min-w-0 flex-col gap-0.5 pb-1">
         <span className="type-label text-text-1">{state}</span>
         <span className="truncate type-code-sm text-text-3">{node.info.name}</span>
+        <Address address={node.identity.data?.address} label="node address" />
         <span className="type-label-sm text-text-3 data">Version {node.info.version}</span>
       </div>
     </div>

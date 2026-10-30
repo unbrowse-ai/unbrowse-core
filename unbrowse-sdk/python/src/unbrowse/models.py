@@ -276,3 +276,27 @@ class Login:
     ref: str
     """``vault:<site>:<account>``"""
     site: str
+    code: Optional[str] = None
+    """``vault:code:<site>:<account>``, when the vault makes this login's two-step codes."""
+
+
+@dataclass
+class Card:
+    """A payment card saved on the node: what tells it apart, and a ``vault:card:<label>:<field>`` reference for each
+    field a checkout asks for. The node types the card itself, after the owner approves the payment."""
+
+    label: str
+    last4: str
+    number: str
+    expiry: str
+    """MM/YY"""
+    month: str
+    year: str
+    """YYYY"""
+    yy: str
+    cvv: str
+    name: str
+
+    @classmethod
+    def of(cls, d: Dict[str, Any]) -> "Card":
+        return cls(**{k: str(d.get(k, "")) for k in ("label", "last4", "number", "expiry", "month", "year", "yy", "cvv", "name")})

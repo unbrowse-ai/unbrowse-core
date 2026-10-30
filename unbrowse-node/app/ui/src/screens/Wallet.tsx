@@ -3,6 +3,7 @@ import { Badge } from "@/components/quartz/ui/badge";
 import { Button } from "@/components/quartz/ui/button";
 import { Chart } from "@/components/quartz/ui/chart";
 import { CopyButton } from "@/components/quartz/ui/copy-button";
+import { type OwnerLink } from "../core";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/quartz/ui/item";
 import { PageHeader, PageHeaderActions, PageHeaderContent, PageHeaderDescription, PageHeaderRow, PageHeaderTitle } from "@/components/quartz/ui/page-header";
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
@@ -18,6 +19,51 @@ import { Field } from "../parts/Input";
 import { amount, count, date, duration, short } from "../lib/money";
 
 type Move = "faucet" | "deposit" | "withdraw" | "bond" | "unbond" | null;
+
+/** The node's own address (the key that signs its writes and pays their gas) and the owner's wallet linked to it, both
+ *  read apart from the chain's wallet reply, so they show while Settlement isn't deployed: when the owner needs the
+ *  address to fund it. Settlement's address, once there is one. */
+function IdentityPanel({ settlement, meta }: { settlement: string | null; meta: string | null }) {
+  const node = useNode();
+  const link = useLive<OwnerLink>("link_status");
+  const me = node.identity.data?.address;
+  const owner = link.data?.owner;
+  return (
+    <Panel>
+      <PanelHeader>
+        <PanelTitle>Identity</PanelTitle>
+        {meta && <PanelMeta>{meta}</PanelMeta>}
+      </PanelHeader>
+      <PanelBody>
+        <ItemGroup>
+          <Item>
+            <ItemContent>
+              <ItemTitle>This node's address</ItemTitle>
+              <ItemDescription className="font-mono break-all">{me ?? node.identity.error ?? "Reading the key"}</ItemDescription>
+              <ItemDescription>Signs the node's writes and pays their gas: send gas here.</ItemDescription>
+            </ItemContent>
+            <ItemActions>{me && <CopyButton value={me} label="node address" />}</ItemActions>
+          </Item>
+          <Item>
+            <ItemContent>
+              <ItemTitle>Your wallet</ItemTitle>
+              <ItemDescription className="font-mono break-all">{owner ?? "Not linked: sign in with Privy in Settings"}</ItemDescription>
+            </ItemContent>
+            <ItemActions>{owner && <CopyButton value={owner} label="owner wallet" />}</ItemActions>
+          </Item>
+          {settlement && (
+            <Item>
+              <ItemContent>
+                <ItemTitle>Settlement contract</ItemTitle>
+                <ItemDescription className="font-mono">{settlement}</ItemDescription>
+              </ItemContent>
+            </Item>
+          )}
+        </ItemGroup>
+      </PanelBody>
+    </Panel>
+  );
+}
 
 export function Wallet() {
   const node = useNode();
@@ -36,6 +82,7 @@ export function Wallet() {
       <>
         <Header />
         <p className="type-body text-text-2">{node.chain.data?.error ? `The local chain didn't start: ${node.chain.data.error}` : "Starting the local chain…"}</p>
+        <IdentityPanel settlement={null} meta={null} />
         <RecoveryPhrase onRestored={() => w.reload()} />
       </>
     );
@@ -225,29 +272,7 @@ export function Wallet() {
             </div>
           </PanelBody>
         </Panel>
-        <Panel>
-          <PanelHeader>
-            <PanelTitle>Identity</PanelTitle>
-            <PanelMeta>Chain {d?.chain_id}, block {count(d?.block ?? 0)}</PanelMeta>
-          </PanelHeader>
-          <PanelBody>
-            <ItemGroup>
-              <Item>
-                <ItemContent>
-                  <ItemTitle>Your wallet</ItemTitle>
-                  <ItemDescription className="font-mono">{d?.address}</ItemDescription>
-                </ItemContent>
-                <ItemActions>{d && <CopyButton value={d.address} label="wallet address" />}</ItemActions>
-              </Item>
-              <Item>
-                <ItemContent>
-                  <ItemTitle>Settlement contract</ItemTitle>
-                  <ItemDescription className="font-mono">{d?.settlement}</ItemDescription>
-                </ItemContent>
-              </Item>
-            </ItemGroup>
-          </PanelBody>
-        </Panel>
+        <IdentityPanel settlement={d?.settlement ?? null} meta={d ? `Chain ${d.chain_id}, block ${count(d.block)}` : null} />
       </div>
       <RecoveryPhrase onRestored={() => w.reload()} />
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
