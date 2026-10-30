@@ -13,7 +13,7 @@ use tokio::sync::{Notify, RwLock};
 
 use super::actions::{
     auto_save_restore_state, close_all_browser_backends, close_current_browser, execute_command,
-    maybe_autosave_restore_state, DaemonState,
+    maybe_autosave_restore_state, DaemonState, WhileBusy,
 };
 use super::cdp::client::CdpClient;
 use super::state;
@@ -245,12 +245,10 @@ async fn run_socket_server(
     } else {
         None
     };
+    let daemon_state = DaemonState::new_with_stream(stream_client, stream_server, idle_activity.clone());
+    let while_busy = daemon_state.while_busy.clone();
     let state: std::sync::Arc<tokio::sync::Mutex<DaemonState>> =
-        std::sync::Arc::new(tokio::sync::Mutex::new(DaemonState::new_with_stream(
-            stream_client,
-            stream_server,
-            idle_activity.clone(),
-        )));
+        std::sync::Arc::new(tokio::sync::Mutex::new(daemon_state));
 
     // Notifier used by handle_connection to signal the daemon loop to exit
     // after a "close" command, instead of calling process::exit() which skips
@@ -270,11 +268,12 @@ async fn run_socket_server(
                 match accept_result {
                     Ok((stream, _)) => {
                         let state = state.clone();
+                        let while_busy = while_busy.clone();
                         let idle_activity = idle_activity.clone();
                         let sf = stream_file.clone();
                         let cn = close_notify.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, idle_activity, sf, cn).await;
+                            handle_connection(stream, state, while_busy, idle_activity, sf, cn).await;
                         });
                     }
                     Err(e) => {
@@ -393,12 +392,10 @@ async fn run_socket_server(
     } else {
         None
     };
+    let daemon_state = DaemonState::new_with_stream(stream_client, stream_server, idle_activity.clone());
+    let while_busy = daemon_state.while_busy.clone();
     let state: std::sync::Arc<tokio::sync::Mutex<DaemonState>> =
-        std::sync::Arc::new(tokio::sync::Mutex::new(DaemonState::new_with_stream(
-            stream_client,
-            stream_server,
-            idle_activity.clone(),
-        )));
+        std::sync::Arc::new(tokio::sync::Mutex::new(daemon_state));
 
     let close_notify = Arc::new(Notify::new());
 
@@ -418,11 +415,12 @@ async fn run_socket_server(
                 match accept_result {
                     Ok((stream, _)) => {
                         let state = state.clone();
+                        let while_busy = while_busy.clone();
                         let idle_activity = idle_activity.clone();
                         let sf = stream_file.clone();
                         let cn = close_notify.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, idle_activity, sf, cn).await;
+                            handle_connection(stream, state, while_busy, idle_activity, sf, cn).await;
                         });
                     }
                     Err(e) => {
@@ -533,6 +531,8 @@ fn spawn_background_tick_if_idle(
             } else {
                 maybe_autosave_restore_state(&mut state, autosave_interval_ms).await;
             }
+            let while_busy = state.while_busy.clone();
+            while_busy.publish(&state);
         }
     });
     true
@@ -541,6 +541,7 @@ fn spawn_background_tick_if_idle(
 async fn handle_connection<S>(
     stream: S,
     state: std::sync::Arc<tokio::sync::Mutex<DaemonState>>,
+    while_busy: Arc<WhileBusy>,
     idle_activity: Arc<IdleActivity>,
     stream_file_cleanup: Option<PathBuf>,
     close_notify: Arc<Notify>,
@@ -587,14 +588,28 @@ async fn handle_connection<S>(
                     .unwrap_or_default()
                     .to_string();
 
-                let response = {
-                    let mut s = state.lock().await;
-                    let response = execute_command(&cmd, &mut s).await;
-                    // Refresh while the state lock is still held. An idle
-                    // timer waiting on this command will observe the updated
-                    // clock as soon as it acquires the lock.
-                    idle_activity.mark();
-                    response
+                // Unbrowse fork: while another command holds the state (a long script, a slow
+                // page), the node's own housekeeping (a secret to forget, the tab list, the
+                // DevTools address) is answered without it ([`WhileBusy`]).
+                let busy = match state.try_lock() {
+                    Ok(guard) => Err(guard),
+                    Err(_) => Ok(while_busy.answer(&cmd)),
+                };
+                let response = match busy {
+                    Ok(Some(answer)) => answer,
+                    busy => {
+                        let mut s = match busy {
+                            Err(guard) => guard,
+                            Ok(_) => state.lock().await,
+                        };
+                        let response = execute_command(&cmd, &mut s).await;
+                        while_busy.publish(&s);
+                        // Refresh while the state lock is still held. An idle
+                        // timer waiting on this command will observe the updated
+                        // clock as soon as it acquires the lock.
+                        idle_activity.mark();
+                        response
+                    }
                 };
 
                 let mut resp = serde_json::to_string(&response).unwrap_or_default();
@@ -870,6 +885,52 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), state.lock())
             .await
             .expect("background tick should release the state lock");
+    }
+
+    /// Unbrowse fork: while a command holds the daemon's state (a script given minutes), a value the
+    /// node asks the capture to forget is answered at once and named before anything else is written,
+    /// and the tab list and DevTools address are answered as they were after the last command.
+    #[tokio::test]
+    async fn a_busy_daemon_still_forgets_a_secret_and_lists_its_tabs() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("busy-forget-{}-{}", std::process::id(), super::super::capture::now_secs()));
+        let mut daemon_state = DaemonState::new();
+        let mut log = super::super::capture::CaptureLog::open_in(&dir, "s").expect("capture log");
+        log.write(serde_json::json!({ "type": "exchange", "entry": { "request": { "url": "https://a.example/login", "postData": { "text": "pw=Owner-Typed-77" } } } }));
+        daemon_state.capture = Some(log);
+        let while_busy = daemon_state.while_busy.clone();
+        while_busy.seen(Some((vec![serde_json::json!({ "label": "ua", "targetId": "T1" })], "ws://127.0.0.1:1/devtools/browser/x".into())));
+        let state = Arc::new(tokio::sync::Mutex::new(daemon_state));
+        let held = state.lock().await;
+
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let conn = tokio::spawn(handle_connection(server, state.clone(), while_busy.clone(), Arc::new(IdleActivity::new()), None, Arc::new(Notify::new())));
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let mut answers = Vec::new();
+        for line in [
+            r#"{"id":"f1","action":"capture_forget","value":"Owner-Typed-77"}"#,
+            r#"{"id":"t1","action":"tab_list"}"#,
+            r#"{"id":"c1","action":"cdp_url"}"#,
+        ] {
+            write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            let answer = tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.expect("answered while busy").unwrap().unwrap();
+            answers.push(serde_json::from_str::<Value>(&answer).unwrap());
+        }
+        assert_eq!(answers[0]["success"], true, "{}", answers[0]);
+        assert_eq!(answers[0]["data"]["queued"], true, "{}", answers[0]);
+        assert_eq!(answers[1]["data"]["tabs"][0]["label"], "ua", "{}", answers[1]);
+        assert_eq!(answers[2]["data"]["cdpUrl"], "ws://127.0.0.1:1/devtools/browser/x", "{}", answers[2]);
+
+        // The command holding the state ends; the next write names the secret, in what the log holds too.
+        let mut s = held;
+        super::super::capture::flush(&mut s, false);
+        drop(s);
+        let written = std::fs::read_to_string(dir.join("s.jsonl")).unwrap();
+        assert!(!written.contains("Owner-Typed-77"), "{written}");
+        assert!(written.contains("secret:"), "{written}");
+        conn.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Guard against re-introducing `waitpid(-1)` in daemon code.

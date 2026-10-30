@@ -57,6 +57,10 @@ pub struct Ask {
     /// A payment the owner is asked to approve, when the ask is one: done approves it, declined refuses it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pay: Option<Pay>,
+    /// The tab of the session asking (`browse::tab_of`), when the ask is about a page: the one the owner's window
+    /// shows while the ask waits, whichever session's command acted on the site last. The node's own.
+    #[serde(skip)]
+    pub tab: Option<String>,
 }
 
 /// A payment with a card from the vault, as the owner is asked to approve it. The node can't read what a checkout
@@ -120,12 +124,13 @@ pub fn parse_ask(args: &[String]) -> Result<(String, Duration), String> {
 }
 
 /// Waits for the owner to give `site`'s page back, up to `wait`, or to answer the payment `pay` asks them to approve.
-/// `told` hears the ask once it is waiting.
-pub async fn ask(site: &str, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, told: impl FnOnce(&Ask)) -> Answer {
+/// `tab` is the asking session's tab of the site's browser, the page the window shows them. `told` hears the ask once
+/// it is waiting.
+pub async fn ask(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, told: impl FnOnce(&Ask)) -> Answer {
     let (tx, rx) = oneshot::channel();
     let now = store::now();
     let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay };
+    let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay, tab: tab.map(String::from) };
     ASKS.lock().unwrap().push((a.clone(), tx));
     // The ask leaves the list however the wait ends: answered, timed out, or dropped because the agent's request went
     // away. Left behind, it would hold the site's page for an agent that is no longer waiting.
@@ -162,6 +167,11 @@ pub fn busy(site: &str) -> Option<String> {
         .iter()
         .find(|(a, _)| a.site == site)
         .map(|(a, _)| format!("{site}'s page is waiting on the owner ({}: \"{}\"): ask_owner answers when they give it back", a.agent, a.why))
+}
+
+/// The tab of `site`'s browser an ask waiting on the owner is about: the asking session's.
+pub fn asking_tab(site: &str) -> Option<String> {
+    ASKS.lock().unwrap().iter().find(|(a, _)| a.site == site).and_then(|(a, _)| a.tab.clone())
 }
 
 /// Whether the owner holds `site`'s page.
@@ -360,7 +370,7 @@ fn current(site: &str) -> Option<Watch> {
 pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
     let s = site.to_string();
     let (ws, front) = tokio::task::spawn_blocking(move || {
-        let front = crate::browse::front_tab(&s).and_then(|tab| crate::browse::target_of(&s, &tab));
+        let front = crate::browse::shown_tab(&s).and_then(|tab| crate::browse::target_of(&s, &tab));
         (crate::browse::cdp_of(&s), front)
     })
     .await
@@ -611,12 +621,35 @@ async fn end_typing(w: &Watch) {
     let page = w.url.lock().unwrap().clone();
     for secret in secrets_of(&field, &typed) {
         let (site, page) = (w.site.clone(), page.clone());
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::browse::forget(&site, &secret);
+        let forgot = tokio::task::spawn_blocking(move || {
+            // Said as the owner's in every reply whether or not the record could be rewritten.
             crate::browse::owner_typed(&site, &secret, &page);
+            crate::browse::forget(&site, &secret)
         })
-        .await;
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(why) = forgot {
+            forget_failed(&w.site, &why);
+        }
     }
+}
+
+/// What the owner typed couldn't be taken out of the site's walk record: the owner hears it, the learner's flow
+/// ends here so nothing learned carries it, and the activity log says so.
+fn forget_failed(site: &str, why: &str) {
+    crate::learn::end_flow(site);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: site.to_string(),
+        what: "What you typed into a secret field may still be in the node's walk record of this page".into(),
+        kind: "hands".into(),
+        result: "failed".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(why.chars().take(200).collect()),
+    });
 }
 
 /// The owner gives `site`'s page back: what they typed is put away, the learner's next flow starts from here, and an
@@ -682,7 +715,7 @@ pub async fn list() -> Value {
             .map(|site| {
                 let url = match &w2 {
                     Some((s, u)) if *s == site && !u.is_empty() => u.clone(),
-                    _ => crate::browse::page_url(&site, crate::browse::front_tab(&site).as_deref()).unwrap_or_default(),
+                    _ => crate::browse::page_url(&site, crate::browse::shown_tab(&site).as_deref()).unwrap_or_default(),
                 };
                 json!({ "site": site, "url": url, "held": held(&site), "walk": walk_of(&site) })
             })
@@ -744,7 +777,7 @@ mod tests {
     async fn an_ask_waits_for_the_owner_and_holds_the_page_meanwhile() {
         let told = Arc::new(Mutex::new(None));
         let t = told.clone();
-        let waiting = tokio::spawn(async move { ask("wait.example", "sign in", "agent", Duration::from_secs(30), None, move |a| *t.lock().unwrap() = Some(a.clone())).await });
+        let waiting = tokio::spawn(async move { ask("wait.example", None, "sign in", "agent", Duration::from_secs(30), None, move |a| *t.lock().unwrap() = Some(a.clone())).await });
         while told.lock().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -764,7 +797,7 @@ mod tests {
     #[tokio::test]
     async fn an_ask_nobody_answers_ends_with_no_answer() {
         let started = Instant::now();
-        let answer = ask("late.example", "pass the check", "agent", Duration::from_millis(150), None, |_| {}).await;
+        let answer = ask("late.example", None, "pass the check", "agent", Duration::from_millis(150), None, |_| {}).await;
         assert_eq!(answer, Answer::NoAnswer);
         assert!(started.elapsed() >= Duration::from_millis(150), "it waited the whole time");
         assert!(!asks().iter().any(|a| a.site == "late.example"), "a lapsed ask leaves the list");
@@ -773,7 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_owner_can_decline() {
-        let waiting = tokio::spawn(ask("no.example", "sign in", "agent", Duration::from_secs(30), None, |_| {}));
+        let waiting = tokio::spawn(ask("no.example", None, "sign in", "agent", Duration::from_secs(30), None, |_| {}));
         while !asks().iter().any(|a| a.site == "no.example") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -784,7 +817,7 @@ mod tests {
     /// An agent that stops waiting (its request went away) takes its ask with it: the page is the agents' again.
     #[tokio::test]
     async fn an_ask_nobody_waits_for_leaves_the_list() {
-        let waiting = tokio::spawn(ask("gone.example", "sign in", "agent", Duration::from_secs(30), None, |_| {}));
+        let waiting = tokio::spawn(ask("gone.example", None, "sign in", "agent", Duration::from_secs(30), None, |_| {}));
         while !asks().iter().any(|a| a.site == "gone.example") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -799,7 +832,7 @@ mod tests {
     #[tokio::test]
     async fn a_payment_ask_shows_the_owner_what_they_approve() {
         let pay = Pay { card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()] };
-        let waiting = tokio::spawn(ask("pay.example", "approve paying", "agent", Duration::from_secs(30), Some(pay.clone()), |_| {}));
+        let waiting = tokio::spawn(ask("pay.example", None, "approve paying", "agent", Duration::from_secs(30), Some(pay.clone()), |_| {}));
         while !asks().iter().any(|a| a.site == "pay.example") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -807,7 +840,7 @@ mod tests {
         assert_eq!(shown["pay"], json!({ "card": "visa (card ending 4242)", "merchant": "pay.example", "route": "buy tickets", "inputs": ["qty: 2"] }));
         answer("pay.example", Answer::Done);
         assert_eq!(waiting.await.unwrap(), Answer::Done);
-        let plain = Ask { id: "a".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None };
+        let plain = Ask { id: "a".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None, tab: None };
         assert!(serde_json::to_value(plain).unwrap().get("pay").is_none());
     }
 
