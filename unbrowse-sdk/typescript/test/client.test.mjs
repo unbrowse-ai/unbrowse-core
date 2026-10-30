@@ -2,7 +2,18 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { UnbrowseNode, UnbrowseError } from "../dist/index.js";
+import Default, {
+  Unbrowse,
+  UnbrowseNode,
+  UnbrowseError,
+  BadRequestError,
+  AuthenticationError,
+  NotFoundError,
+  ConflictError,
+  NodeUnavailableError,
+  NodeConnectionError,
+  NodeTimeoutError,
+} from "../dist/index.js";
 
 const TOKEN = "agent-token";
 const seen = [];
@@ -193,6 +204,22 @@ test("refusals throw UnbrowseError with the node's reason and a code from the st
   await assert.rejects(node().do(""), (e) => e.code === "bad_request");
 });
 
+test("each refusal is its own UnbrowseError subclass, named for itself", async () => {
+  const is = (Cls, code) => (e) => e instanceof Cls && e instanceof UnbrowseError && e.name === Cls.name && e.code === code;
+  await assert.rejects(node().call("paused"), is(NodeUnavailableError, "unavailable"));
+  await assert.rejects(node().call("nope"), is(NotFoundError, "not_found"));
+  await assert.rejects(new UnbrowseNode({ token: "wrong", baseUrl: base }).whoami(), is(AuthenticationError, "unauthorized"));
+  await assert.rejects(new UnbrowseNode({ baseUrl: base }).whoami(), is(AuthenticationError, "unauthorized"));
+  await assert.rejects(node().do(""), is(BadRequestError, "bad_request"));
+  await assert.rejects(node().do("search stories"), is(ConflictError, "conflict"));
+});
+
+test("Unbrowse is UnbrowseNode under the familiar name, and the default export", () => {
+  assert.equal(Unbrowse, UnbrowseNode);
+  assert.equal(Default, UnbrowseNode);
+  assert.ok(new Unbrowse({ token: TOKEN, baseUrl: base }) instanceof UnbrowseNode);
+});
+
 test("no token fails before reaching the node", async () => {
   const before = seen.length;
   await assert.rejects(new UnbrowseNode({ baseUrl: base }).whoami(), (e) => e.code === "unauthorized" && /UNBROWSE_AGENT_TOKEN/.test(e.message));
@@ -204,7 +231,7 @@ test("a node that isn't running is unreachable, not a crash", async () => {
   await new Promise((r) => closed.listen(0, "127.0.0.1", r));
   const port = closed.address().port;
   await new Promise((r) => closed.close(r));
-  await assert.rejects(new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${port}` }).whoami(), (e) => e.code === "unreachable" && e.status === 0);
+  await assert.rejects(new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${port}` }).whoami(), (e) => e instanceof NodeConnectionError && !(e instanceof NodeTimeoutError) && e.code === "unreachable" && e.status === 0);
 });
 
 test("a node too slow to answer times out", async () => {
@@ -212,7 +239,7 @@ test("a node too slow to answer times out", async () => {
   await new Promise((r) => slow.listen(0, "127.0.0.1", r));
   try {
     const n = new UnbrowseNode({ token: TOKEN, baseUrl: `http://127.0.0.1:${slow.address().port}`, timeoutMs: 100 });
-    await assert.rejects(n.whoami(), (e) => e.code === "timeout");
+    await assert.rejects(n.whoami(), (e) => e instanceof NodeTimeoutError && e instanceof NodeConnectionError && e.code === "timeout");
   } finally {
     slow.closeAllConnections();
     slow.close();
