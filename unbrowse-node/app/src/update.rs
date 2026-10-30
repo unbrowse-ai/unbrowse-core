@@ -391,6 +391,8 @@ fn keep(pkg: &[u8], m: &Manifest, key: &str, versions: &Path) -> Result<(), Stri
 /// Checks now and every six hours; restarts into a newer version once no call is in flight.
 pub fn run(node: Arc<crate::Node>) {
     let Some(machine) = platform() else { return };
+    // The node leaves the peer network before it hands over, from this thread, on the runtime that runs it.
+    let rt = tokio::runtime::Handle::current();
     std::thread::spawn(move || loop {
         if enabled() {
             set(|s| s.checking = true);
@@ -412,6 +414,9 @@ pub fn run(node: Arc<crate::Node>) {
                     }
                     if let Some(exe) = program(&dir) {
                         eprintln!("update: restarting into {}", m.version);
+                        // A restart is a clean stop: the peers hear this node is leaving, and the new release is
+                        // admitted afresh when it connects.
+                        rt.block_on(crate::peers::leave(&node));
                         hand_over(&exe);
                     }
                 }

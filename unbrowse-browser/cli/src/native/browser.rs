@@ -1734,6 +1734,16 @@ impl BrowserManager {
         true
     }
 
+    /// Unbrowse fork: makes the tab `tab_id` the active one again, without switching to it over DevTools: a page
+    /// found by event (a popup) while sessions share the browser never takes the page from under another
+    /// session's command; the session it belongs to enters it with its own next command.
+    pub fn keep_active(&mut self, tab_id: u32) {
+        if let Some(index) = self.pages.iter().position(|p| p.tab_id == tab_id) {
+            self.active_page_index = index;
+            self.bind_active_target();
+        }
+    }
+
     pub async fn tab_new(
         &mut self,
         url: Option<&str>,
@@ -2907,6 +2917,7 @@ mod tests {
             url: String::new(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(should_track_target(&target));
@@ -2921,6 +2932,7 @@ mod tests {
             url: "chrome://newtab/".to_string(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(!should_track_target(&target));
@@ -2944,6 +2956,7 @@ mod tests {
             url: "https://example.com/popup".to_string(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(update_page_target_info_in_pages(&mut pages, &target));
