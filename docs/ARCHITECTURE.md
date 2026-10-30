@@ -295,38 +295,33 @@ Providers that fail or serve mismatched bytes are set aside for that body on a d
 ## 8. On chain: the money
 
 Fees settle on **Arc** (an EVM network) or on a **local devnet** — Anvil, state in `~/.unbrowse/devnet`, that forks Arc
-testnet so real USDC and the ERC-8004 registries sit at their real addresses. The node deploys a test UNB token and the
-**LeanSettlement** contract on the devnet; on a live network every node shares the contracts named in the network file.
-Fees settle in **USDC**, the listing/holding bond in **UNB** (spec §41). On a live chain each signer pays its own gas;
-a devnet is only ever cheaper.
+testnet so the ERC-8004 registries sit at their real addresses. The node deploys test USDC and UNB tokens, a stand-in
+UNB/USDC pool and the **LeanSettlement** contract on the devnet; on a live network every node shares the contracts
+named in the network file. Fees settle in **USDC**, the one entry bond per wallet in **UNB** (spec §41). On a live chain
+each signer pays its own gas in Arc's native USDC; a devnet is only ever cheaper. What each write costs, where a fee
+goes and how a new owner gets the funds to start: [MONEY.md](MONEY.md).
 
 ### The flow
 
-Payers deposit credits. Their agents sign **running EIP-712 vouchers** off-chain — no transaction per call. Once an
-epoch, a poster redeems the latest voucher per agent and posts Merkle roots that pay the split.
+Payers deposit USDC. Their agents sign **running EIP-712 vouchers** off chain: no transaction per call. Each passed
+receipt line is claimed straight from the payer's deposit, with its Merkle proof and the agent's signature; there are
+no epochs to post and no council to wait for. The payer's node claims its agents' lines once a minute.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Payer
-    participant Agent
-    participant SC as Settlement contract
-    participant Poster as Epoch job (poster)
-    participant Council
+    participant Owner as Payer (node's key)
+    participant Agent as Agent key
+    participant SC as LeanSettlement
+    participant Pool as UNB/USDC pool
 
-    Payer->>SC: deposit(UNB/USDC credits)
-    Payer->>SC: authorizeAgent(key, cap, expiry)
-    Note over Agent: each paid detail fetch adds a receipt line;<br/>the agent key signs a running voucher (cumulative)
-    loop during epoch e
-        Agent-->>Agent: voucher grows, off chain
-    end
-    Note over Poster: epoch e closes
-    Poster->>Poster: collect latest voucher per agent,<br/>Split.split(amount) per passed line,<br/>build Merkle roots (contributor/domain/network/clawback)
-    Poster->>SC: postRoot(roots) for epoch e (redeem in e+1)
-    Council->>SC: approveEpoch (co-sign) + challenge window
-    Note over SC: claims open only after approval and the window
-    SC-->>Agent: contributor claims 25% now, 75% vests over 90 days
-    SC-->>Payer: website escrow / platform / holders / burn per the split
+    Owner->>SC: deposit(USDC)
+    Owner->>SC: authorizeAgent(key, cap per epoch, expiry)
+    Note over Agent: each paid fetch adds a receipt line;<br/>the agent key signs a running voucher
+    Owner->>SC: claim / claimBatch(voucher, signature, lines, proofs)
+    SC->>SC: split each fee 55 / 30 / 5 / 5 / 5
+    SC->>Pool: buy UNB for short bonds and for the burn
+    Note over SC: earnings vest 14 epochs, then withdrawVested
 ```
 
 ### The split, per detail fee (spec §47.2)
@@ -337,25 +332,23 @@ pie showData
     "Contributor (learned the entry)" : 55
     "Website escrow (per domain)" : 30
     "Platform" : 5
-    "Serving holders (§27.8)" : 5
+    "Serving nodes (named on the line)" : 5
     "Bought-and-burned (remainder)" : 5
 ```
 
 | Share | Who | Notes |
 |---|---|---|
-| 55% | the contributor whose entry served the call | 25% at once, 75% vesting linearly over 90 days from epoch end; the unvested part can be clawed back by a won dispute |
-| 30% | the website, per domain | escrow; claimed once an owner binding is in the domain root |
-| 5% | platform | |
-| 5% | the holders that served the body (`§27.8` servedBy) | this is what a node earns for serving a route body |
-| 5% | bought-and-burned | the remainder, so the five always sum to the fee; under §41 (USDC fees) it is buy-and-burn |
+| 55% | the contributor whose entry served the call | up to half bought as UNB into its bond while the bond is short of its target; the rest vests 14 epochs, then `withdrawVested` |
+| 30% | the website, per domain | escrow; paid by `claimEscrow` once an owner is bound to the domain |
+| 5% | platform | sent at once |
+| 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
+| 5% | bought-and-burned | the remainder, so the five always sum to the fee; buys UNB through the pool and burns it |
 
-**What the contract enforces:** credits move only against a voucher the payer's agent signed, capped by the agent's
-lifetime cap and the wallet's credits; vouchers for epoch `e` redeem only in `e+1`; withdrawals wait two epochs so a
-payer can't leave ahead of vouchers it signed; an agent key binds to one wallet for good, with its own EIP-712 consent;
-posted totals must sum exactly to what was redeemed; claims open only after the council co-signs and the challenge
-window passes; disputes post a bond. Poster, council, arbiter, windows and bond sizes change only through a 7-day
-timelock; the split and vesting are constants. Attribution is off chain and recomputable from the published
-`dataHash`, and the council can void a bad epoch before claims open. Detail in
+**What the contract enforces:** credits move only against a voucher the payer's agent signed, capped by the key's cap
+per epoch and the payer's deposit; a voucher for epoch `e` is claimable in `e` and `e + 1`; a withdrawal waits two
+epochs, so a payer can't leave ahead of vouchers it signed; each line is spent once. The split, vesting and bond
+parameters are constants; the tokens are fixed per deployment; only the platform may replace the pool. Every action
+that costs gas or tokens, what it costs measured, and the start grant are in [MONEY.md](MONEY.md). Contract detail in
 [`unbrowse-settlement/`](../unbrowse-settlement).
 
 ---
@@ -376,7 +369,7 @@ flowchart TB
     door -->|no| callit
     door -->|yes| ask["ask_owner → window → owner signs in"]
     ask --> callit
-    callit --> receipt["paid fetch → receipt line →<br/>running voucher → epoch claim →<br/>55/30/5/5/5 split"]
+    callit --> receipt["paid fetch → receipt line →<br/>running voucher → claim →<br/>55/30/5/5/5 split"]
 ```
 
 Read next: [AGENTS.md](../AGENTS.md) for the pattern and the operating rules, then the directory you are changing —
