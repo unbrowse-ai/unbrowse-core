@@ -2,9 +2,10 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { UnbrowseOwner, UnbrowseError } from "../dist/index.js";
 import { nodeAddress, nodePort, ownerToken } from "../dist/local.js";
 
@@ -16,7 +17,7 @@ let base;
 
 const COMMANDS = {
   node_info: () => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
-  settings: () => ({ map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], auto_buy: false, auto_buy_level: 0 }),
+  settings: () => ({ map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" }),
   save_settings: (a) => a.settings,
   activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
   agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
@@ -35,6 +36,18 @@ const COMMANDS = {
   hands_give_back: (a) => ({ site: a.site, answered: 1 }),
   hands_stop: () => ({}),
   claim_now: () => 2,
+  deposit: () => "0xdeposit",
+  request_withdraw: () => "0xask",
+  withdraw: () => "0xwithdraw",
+  withdraw_vested: () => "",
+  post_bond: () => "0xbond",
+  request_unbond: () => "0xunbond-ask",
+  unbond: () => "0xunbond",
+  set_pricing: (a) => ({ auto: a.auto, floor: a.floor, ceiling: a.ceiling, epoch: 3, block: 120, lines: 0 }),
+  passkeys: () => ({ on: true, never: [], passkeys: [{ id: "pk-1", site: "github.com", account: "me", created: 1, used: null, how: "auto" }] }),
+  passkey_never: (a) => a.site,
+  passkey_enrol: (a) => ({ site: a.site, until: 600_000, how: "add a passkey on the site's security page" }),
+  update_status: () => ({ running: "13.1.0", enabled: true, latest: "13.2.0", min_version: null, outdated: false, checking: false, ready: null, error: null }),
   identity: () => {
     throw [503, "Waiting for Keychain access: allow Unbrowse in the macOS dialog."];
   },
@@ -112,6 +125,9 @@ test("a command posts its arguments to /owner/{cmd} with the owner's token", asy
 
 test("named methods send the node's own argument names", async () => {
   const o = owner();
+  await o.createAgent({ name: "claude", capUsdc: 5, days: 30 });
+  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 }, "the node's own name for the cap, in USDC");
+  // An older caller's capUnb is the same cap.
   await o.createAgent({ name: "claude", capUnb: 5, days: 30 });
   assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 });
   // An older caller's approvalUsd still compiles and is dropped: no call waits for the owner.
@@ -138,6 +154,60 @@ test("named methods send the node's own argument names", async () => {
   await o.activity(50);
   assert.deepEqual(last().body, { limit: 50 });
 });
+
+test("money moves by the node's current commands: the deposit in USDC, the bond in UNB, vested earnings out", async () => {
+  const o = owner();
+  const sent = [];
+  const note = () => sent.push([last().url, last().body]);
+  await o.deposit(2.5), note();
+  await o.requestWithdraw(1), note();
+  await o.withdraw(), note();
+  assert.equal(await o.withdrawVested(), "", "nothing had vested");
+  note();
+  await o.postBond(50_000), note();
+  await o.requestUnbond(10), note();
+  await o.unbond(), note();
+  assert.deepEqual(sent, [
+    ["/owner/deposit", { amount: 2.5 }],
+    ["/owner/request_withdraw", { amount: 1 }],
+    ["/owner/withdraw", {}],
+    ["/owner/withdraw_vested", {}],
+    ["/owner/post_bond", { amount: 50_000 }],
+    ["/owner/request_unbond", { amount: 10 }],
+    ["/owner/unbond", {}],
+  ]);
+  const p = await o.setPricing({ fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
+  assert.deepEqual(last().body, { fee: 0.02, auto: true, floor: 0.001, ceiling: 0.5 });
+  assert.equal(p.auto, true);
+  assert.equal(typeof o.pledge, "undefined", "the pledge commands are gone, as they are from the node");
+});
+
+test("passkeys and updates read as the node keeps them", async () => {
+  const o = owner();
+  assert.equal((await o.passkeys()).passkeys[0].how, "auto");
+  assert.equal(await o.passkeyNever("github.com"), "github.com");
+  assert.deepEqual(last().body, { site: "github.com", never: true });
+  await o.passkeyEnrol("github.com", { minutes: 5 });
+  assert.deepEqual(last().body, { site: "github.com", cdp: null, minutes: 5 });
+  assert.equal((await o.updateStatus()).latest, "13.2.0");
+});
+
+// Every command the client sends by name is one the node's owner door answers: the client follows the node's dispatch
+// (`owner` in unbrowse-node/app/src/main.rs), read from the source when this package sits in its repository.
+test("every command the client sends is one the node answers", { skip: !existsSync(nodeMain()) && "the node's source isn't beside this package" }, () => {
+  const main = readFileSync(nodeMain(), "utf8");
+  const body = main.slice(main.indexOf("pub async fn owner("), main.indexOf("_ => Err(OwnerError::Unknown)"));
+  const answered = new Set([...body.matchAll(/"([a-z_]+)"\s*(?:=>|\|)/g)].map((m) => m[1]));
+  assert.ok(answered.has("list_route") && answered.has("post_bond"), "the dispatch was read");
+  const client = readFileSync(new URL("../dist/owner.js", import.meta.url), "utf8");
+  const sent = [...client.matchAll(/this\.command\("([a-z_]+)"/g)].map((m) => m[1]);
+  assert.ok(sent.length > 40);
+  assert.deepEqual(sent.filter((c) => !answered.has(c)), [], "commands the node doesn't answer");
+});
+
+function nodeMain() {
+  return join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "unbrowse-node", "app", "src", "main.rs");
+}
 
 test("the owner takes over a site's page, drives it and gives it back", async () => {
   const o = owner();

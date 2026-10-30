@@ -5,7 +5,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import type { AreaId } from "../App";
 import type { BoardRow, Wallet } from "../core";
 import { useLive } from "../node";
-import { count, short, unb } from "../lib/money";
+import { count, short, amount } from "../lib/money";
 
 /** US-023: contributors ranked by paid uses that passed, read from the chain's own logs. Stake never appears. */
 export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
@@ -18,7 +18,7 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
         <PageHeaderRow>
           <PageHeaderContent>
             <PageHeaderTitle className="max-sm:type-heading">Leaderboard</PageHeaderTitle>
-            <PageHeaderDescription>Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Test UNB on the local chain.</PageHeaderDescription>
+            <PageHeaderDescription>Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Earnings are USDC; test USDC on the local chain.</PageHeaderDescription>
           </PageHeaderContent>
         </PageHeaderRow>
       </PageHeader>
@@ -59,14 +59,14 @@ export function Leaderboard({ go }: { go: (a: AreaId) => void }) {
                   <TableCell className="text-end data">{count(r.entries)}</TableCell>
                   <TableCell className="text-end data">{count(r.lines)}</TableCell>
                   <TableCell className="text-end data">{count(r.sites)}</TableCell>
-                  <TableCell className="text-end data">{unb(r.earned, { decimals: 3 })} UNB</TableCell>
+                  <TableCell className="text-end data">{amount(r.earned, { decimals: 3 })} USDC</TableCell>
                 </TableRow>
               );
             })
           )}
         </TableBody>
       </Table>
-      <p className="type-body-sm text-text-2">Past amounts only, never a projection. Ranking counts paid fetches that passed; pledges and holdings never enter it.</p>
+      <p className="type-body-sm text-text-2">Past amounts only, never a projection. Ranking counts paid fetches that passed; the bond and holding routes never enter it.</p>
     </>
   );
 }
