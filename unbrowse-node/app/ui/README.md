@@ -1,6 +1,6 @@
 # The node's web window
 
-The Unbrowse node's window as a web page: routes, agents and their approvals, the vault, the wallet and what the
+The Unbrowse node's window as a web page: routes, agents and their keys, the vault, the wallet and what the
 node's browser sees while it learns. It talks to the node only through the SDK's owner client
 (`UnbrowseOwner` in [`unbrowse-sdk/typescript`](../../../unbrowse-sdk/typescript)), imported from its source.
 

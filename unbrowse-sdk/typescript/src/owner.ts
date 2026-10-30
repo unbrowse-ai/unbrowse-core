@@ -1,4 +1,4 @@
-import { DEFAULT_NODE, UnbrowseError, env, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, UnbrowseError, errorFor, env, send, trimBase, type Line } from "./http.js";
 import type {
   Activity,
   Agent,
@@ -15,7 +15,6 @@ import type {
   Hands,
   HandsInput,
   HandsPage,
-  Pending,
   Pricing,
   RouteChain,
   Session,
@@ -101,13 +100,13 @@ export class EventStream {
     while (!this.closed) {
       try {
         const res: Response = await send(this.line, "GET", "/owner/events", { raw: true, accept: "text/event-stream", signal: this.stop.signal, timeoutMs: 0 });
-        if (!res.body) throw new UnbrowseError("the node's event stream had no body", 0, "unreachable");
+        if (!res.body) throw errorFor("the node's event stream had no body", 0, "unreachable");
         wait = 500;
         this.emit("open", null);
         await this.read(res.body);
       } catch (e) {
         if (this.closed) return;
-        this.onError?.(e instanceof UnbrowseError ? e : new UnbrowseError(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
+        this.onError?.(e instanceof UnbrowseError ? e : errorFor(`the node's event stream broke: ${(e as Error).message}`, 0, "unreachable"));
       }
       if (this.closed) return;
       await new Promise((r) => setTimeout(r, wait));
@@ -161,7 +160,7 @@ export class EventStream {
 
 /**
  * The node as its owner sees it: everything the Unbrowse window does, over `POST /owner/{command}`. Routes, agent
- * keys and their approvals, the vault, settings, the wallet and the chain. Records come back in the node's own snake
+ * keys, the vault, settings (the per-fetch maximum agents spend up to among them), the wallet and the chain. Records come back in the node's own snake
  * case, ready to send back (`saveSettings(settings)`).
  *
  * The owner's token can do anything on the node, the vault included. Keep it on this machine.
@@ -215,6 +214,15 @@ export class UnbrowseOwner {
     return this.command("save_settings", { settings });
   }
 
+  /**
+   * Set the most the node pays, in USDC, to fetch one route another contributor lists (a sum, zero or more; 0 uses
+   * only free routes and the node's own). Agents spend up to it on their own; nothing asks the owner.
+   */
+  async setMaxFetch(usdc: number): Promise<Settings> {
+    const settings = await this.settings();
+    return this.saveSettings({ ...settings, max_fetch_usdc: usdc });
+  }
+
   /** The browser the node walks and browses in, and the Chromium browsers on this Mac it could use instead. */
   browsers(): Promise<Browsers> {
     return this.command("browsers");
@@ -248,7 +256,7 @@ export class UnbrowseOwner {
     return this.command("delete_route", { id });
   }
 
-  /** Run a route as the owner: no approval, no fee. */
+  /** Run a route as the owner: no fee. */
   callRoute(id: string, inputs: Record<string, string> = {}): Promise<OwnerCallResult> {
     return this.command("call_route", { id, inputs });
   }
@@ -272,22 +280,16 @@ export class UnbrowseOwner {
     return this.command("agents_list");
   }
 
-  /** Make an agent key. `setup` carries its token and is shown once: hand it to the agent, then let it go. */
-  createAgent(key: { name: string; capUnb: number; days: number; approvalUsd: number }): Promise<NewAgent> {
-    return this.command("agent_create", { name: key.name, cap_unb: key.capUnb, days: key.days, approval_usd: key.approvalUsd });
+  /**
+   * Make an agent key. `setup` carries its token and is shown once: hand it to the agent, then let it go. What the key
+   * may spend is its cap; what the node pays for one fetch is the owner's maximum (`setMaxFetch`).
+   */
+  createAgent(key: { name: string; capUnb: number; days: number; /** @deprecated Ignored and not sent: no call waits for the owner. */ approvalUsd?: number }): Promise<NewAgent> {
+    return this.command("agent_create", { name: key.name, cap_unb: key.capUnb, days: key.days });
   }
 
   revokeAgent(index: number): Promise<Agent> {
     return this.command("agent_revoke", { index });
-  }
-
-  /** Payments waiting for the owner. */
-  approvals(): Promise<Pending[]> {
-    return this.command("approvals");
-  }
-
-  decide(id: string, approve: boolean): Promise<void> {
-    return this.command("decide", { id, approve });
   }
 
   agentsSpend(): Promise<AgentSpend[]> {

@@ -5,7 +5,7 @@ the next beside itself.
 
   unbrowse app                    open the window (it starts the node when none is running)
   unbrowse start                  run the node without the window
-  unbrowse agent|vault|wallet ...  the node's own commands
+  unbrowse agent|vault|wallet|max-fetch ...  the node's own commands
   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
   unbrowse where                  where the programs are
   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
@@ -21,12 +21,13 @@ from typing import List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
-NODE_COMMANDS = {"agent", "chain", "network", "passkey", "session", "terms", "vault", "wallet"}
+NODE_COMMANDS = {"agent", "chain", "max-fetch", "network", "passkey", "session", "terms", "vault", "wallet"}
 WINDOWS = sys.platform == "win32"
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
-       unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse skill [dir] | unbrowse where"""
+       unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse max-fetch [usdc]
+       unbrowse skill [dir] | unbrowse where"""
 
 
 def exe(program: str) -> str:

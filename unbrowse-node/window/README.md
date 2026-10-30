@@ -5,11 +5,11 @@ with the owner's token, starts the node if nothing answers, and leaves it runnin
 without the window.
 
 Screens (`src/screens/`): overview, routes, the live walk, the browser (a site's page to click and type on when it
-needs the owner, `hands.zig`), activity, access (agent keys and approvals), the vault and settings.
+needs the owner, `hands.zig`), activity, access (agent keys), the vault and settings (the per-fetch maximum among them).
 
 ## Build and run
 
-Zig 0.17, macOS.
+Zig 0.17. The native window builds and runs on macOS, Linux (GTK 4) and Windows; the web window (`--web`) is the Mac's.
 
 ```bash
 zig build run                                  # the native screens

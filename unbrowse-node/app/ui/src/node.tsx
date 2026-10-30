@@ -1,13 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { call, on, type ChainStatus, type Identity, type NodeInfo, type Pending, type Settings } from "./core";
+import { call, on, type ChainStatus, type Identity, type NodeInfo, type Settings } from "./core";
 
 // Live data from the node. A screen asks for a command's answer with useLive; it reloads when the node reports
-// something changed (activity, the chain coming up, an approval waiting), when the line to it comes back (open: what
+// something changed (activity, the chain coming up, the key handed over), when the line to it comes back (open: what
 // it said while the line was down is gone), and on a slow tick for the chain's clock.
 
 export type Live<T> = { data: T | null; error: string | null; loading: boolean; reload: () => void };
 
-const EVENTS = ["activity", "chain", "approval", "identity", "browser", "open"] as const;
+const EVENTS = ["activity", "chain", "identity", "browser", "open"] as const;
 
 export function useLive<T>(cmd: string, args?: Record<string, unknown>, every?: number): Live<T> {
   const [state, setState] = useState<{ data: T | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });
@@ -58,7 +58,6 @@ type NodeState = {
   identity: Live<Identity>;
   settings: Live<Settings>;
   chain: Live<ChainStatus>;
-  approvals: Live<Pending[]>;
   saveSettings: (s: Settings) => Promise<void>;
 };
 
@@ -70,7 +69,6 @@ export function NodeProvider({ children }: { children: ReactNode }) {
   const identity = useLive<Identity>("identity");
   const settings = useLive<Settings>("settings");
   const chain = useLive<ChainStatus>("chain_status", undefined, 5000);
-  const approvals = useLive<Pending[]>("approvals", undefined, 3000);
   const saveSettings = useCallback(
     async (s: Settings) => {
       await call("save_settings", { settings: s });
@@ -79,8 +77,8 @@ export function NodeProvider({ children }: { children: ReactNode }) {
     [settings.reload],
   );
   const value = useMemo(
-    () => ({ live: info.loading || (info.data !== null && info.error === null), info: info.data ?? unknownInfo, identity, settings, chain, approvals, saveSettings }),
-    [info.data, info.error, info.loading, identity, settings, chain, approvals, saveSettings],
+    () => ({ live: info.loading || (info.data !== null && info.error === null), info: info.data ?? unknownInfo, identity, settings, chain, saveSettings }),
+    [info.data, info.error, info.loading, identity, settings, chain, saveSettings],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

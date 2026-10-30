@@ -19,7 +19,7 @@ const COMMANDS = {
   settings: () => ({ map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], auto_buy: false, auto_buy_level: 0 }),
   save_settings: (a) => a.settings,
   activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
-  agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, approval_usd: a.approval_usd, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
+  agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
   vault_add: (a) => ({ site: a.site, account: a.account, kind: a.kind, counter: 0, created: 1 }),
   vault_reveal: () => "hunter2",
   vault_import: () => ({ added: 2, known: 1, skipped: [{ why: "no username", count: 1 }] }),
@@ -29,7 +29,6 @@ const COMMANDS = {
   browsers: () => ({ using: "/Applications/Chromium.app/Contents/MacOS/Chromium", chosen: null, found: [{ name: "Chromium", path: "/Applications/Chromium.app/Contents/MacOS/Chromium", downloaded: false }], downloading: false, download_error: null }),
   choose_browser: (a) => ({ using: a.path, chosen: a.path, found: [], downloading: false, download_error: null }),
   download_browser: () => ({ using: null, chosen: null, found: [], downloading: true, download_error: null }),
-  decide: () => null,
   hands: () => ({ browsers: [{ site: "linkedin.com", url: "https://www.linkedin.com/login", held: false, walk: "hands:linkedin.com" }], asks: [{ id: "ask-1", site: "linkedin.com", why: "sign in", agent: "claude", asked_at: 1, expires_at: 301 }], watching: null }),
   hands_watch: (a) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: false }),
   hands_input: (a) => ({ site: a.site, url: "https://www.linkedin.com/login", walk: `hands:${a.site}`, width: 1280, height: 720, held: true }),
@@ -113,8 +112,11 @@ test("a command posts its arguments to /owner/{cmd} with the owner's token", asy
 
 test("named methods send the node's own argument names", async () => {
   const o = owner();
+  await o.createAgent({ name: "claude", capUnb: 5, days: 30 });
+  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 });
+  // An older caller's approvalUsd still compiles and is dropped: no call waits for the owner.
   await o.createAgent({ name: "claude", capUnb: 5, days: 30, approvalUsd: 20 });
-  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30, approval_usd: 20 });
+  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 });
   await o.vaultAdd({ site: "example.com", account: "me", kind: "derived" });
   assert.deepEqual(last().body, { site: "example.com", account: "me", kind: "derived", password: null });
   assert.equal(await o.vaultReveal("example.com", "me"), "hunter2");
@@ -131,8 +133,6 @@ test("named methods send the node's own argument names", async () => {
   await o.chooseBrowser(null);
   assert.deepEqual(last().body, { path: null });
   assert.equal((await o.downloadBrowser()).downloading, true);
-  await o.decide("3-17", true);
-  assert.deepEqual(last().body, { id: "3-17", approve: true });
   const [a] = await o.activity();
   assert.equal(a.what, "limit none");
   await o.activity(50);
@@ -162,6 +162,14 @@ test("settings go back as they came", async () => {
   const saved = await o.saveSettings({ ...s, paused: true });
   assert.deepEqual(last().body, { settings: { ...s, paused: true } });
   assert.equal(saved.paused, true);
+});
+
+test("the per-fetch maximum is set by sending the settings back with it", async () => {
+  const o = owner();
+  const s = await o.settings();
+  const saved = await o.setMaxFetch(0.2);
+  assert.deepEqual(last().body, { settings: { ...s, max_fetch_usdc: 0.2 } });
+  assert.equal(saved.max_fetch_usdc, 0.2);
 });
 
 test("without a token nothing is signed, for a proxy that signs it", async () => {

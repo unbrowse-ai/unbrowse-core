@@ -1,10 +1,12 @@
 //! `unb`: the node from a shell, for agents and scripts. It talks to the node app's local API with an agent's token
 //! (`UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN`, both from the setup the app shows when it makes the key).
 //!
-//!   unb do <goal words...> [--url <page>] [name=value ...] [--pays-usd 12.50]
+//!   unb do <goal words...> [--url <page>] [name=value ...]
 //!                                           what you want: the route that does it, or one learned from the page
 //!   unb search [words]                      routes this node knows
-//!   unb call <route id> [name=value ...] [--pays-usd 12.50]
+//!   unb call <route id> [name=value ...]
+//!
+//! Nothing waits for the owner: the node pays a route's fee itself, up to the owner's per-fetch maximum.
 //!   unb browse <command...> [--site <site>] [--goal <words>]
 //!                                           the node's browser by hand, for a page that needs it; a vault login
 //!                                           goes in with `unb browse fill @e3 vault:<site>:<account>`, and
@@ -49,15 +51,15 @@ fn main() -> ExitCode {
         }
         Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
         Some("do") if args.len() >= 2 => {
-            let (goal, url, inputs, pays_usd) = parts(&args[1..]);
-            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "pays_usd": pays_usd }))
+            let (goal, url, inputs) = parts(&args[1..]);
+            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs }))
         }
         Some("call") if args.len() >= 2 => {
-            let (_, _, inputs, pays_usd) = parts(&args[2..]);
-            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "pays_usd": pays_usd }))
+            let (_, _, inputs) = parts(&args[2..]);
+            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs }))
         }
         _ => {
-            eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--pays-usd N] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--pays-usd N] | unb logins | unb whoami");
+            eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami");
             return ExitCode::from(2);
         }
     };
@@ -112,13 +114,15 @@ fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(
     }
 }
 
-/// A command's words: the plain ones (a goal), `--url <page>`, `name=value` inputs and `--pays-usd <dollars>`.
-fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>, Option<f64>) {
-    let (mut words, mut url, mut inputs, mut pays_usd) = (Vec::new(), None, serde_json::Map::new(), None);
+/// A command's words: the plain ones (a goal), `--url <page>` and `name=value` inputs. An older script's
+/// `--pays-usd <dollars>` is read past, never taken for goal words: the node no longer asks what a call pays.
+fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>) {
+    let (mut words, mut url, mut inputs) = (Vec::new(), None, serde_json::Map::new());
     let mut rest = args.iter();
     while let Some(a) = rest.next() {
         if a == "--pays-usd" {
-            pays_usd = rest.next().and_then(|v| v.parse::<f64>().ok());
+            rest.next();
+            eprintln!("--pays-usd is no longer used: the node pays a route's fee itself, up to its owner's per-fetch maximum");
         } else if a == "--url" {
             url = rest.next().cloned();
         } else if let Some((k, v)) = a.split_once('=') {
@@ -127,7 +131,7 @@ fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<Strin
             words.push(a.clone());
         }
     }
-    (words, url, inputs, pays_usd)
+    (words, url, inputs)
 }
 
 /// Derive agent `index`'s token from the root key in the Keychain and hand it straight to `claude mcp add`, so the
