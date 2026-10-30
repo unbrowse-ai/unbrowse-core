@@ -705,17 +705,25 @@ fn agent_new(args: &[String]) -> i32 {
 /// The version of the repository's TERMS.md and PRIVACY.md. Raising it asks every owner to accept again.
 pub const TERMS_VERSION: &str = "2026-10-29";
 
-/// Whether the owner accepted the current terms, the condition for joining the peer network.
+/// Whether the owner acknowledged the current terms. It records what the owner was shown; joining the network is
+/// decided by `network_on`.
 pub fn terms_accepted() -> bool {
     store::load_settings().terms_accepted.as_deref() == Some(TERMS_VERSION)
 }
 
-/// `unbrowse-node terms [accept]`: where the terms are and whether they're accepted, or accepting them from a shell.
+/// Whether the node joins the peer network: on unless the owner opted out.
+pub fn network_on() -> bool {
+    store::load_settings().peer_network
+}
+
+/// `unbrowse-node terms [accept]`: where the terms are and whether they're acknowledged, or acknowledging them from a
+/// shell.
 fn terms_cli(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None => {
             println!("terms {TERMS_VERSION}: TERMS.md and PRIVACY.md in the repository");
-            println!("{}", if terms_accepted() { "accepted" } else { "not accepted: the node stays off the peer network until you run `unbrowse-node terms accept`" });
+            println!("{}", if terms_accepted() { "acknowledged" } else { "not acknowledged yet: `unbrowse-node terms accept` records it" });
+            println!("{}", if network_on() { "the node joins the peer network (`unbrowse-node network off` keeps it off)" } else { "the node stays off the peer network (`unbrowse-node network on` joins)" });
             0
         }
         Some("accept") => {
@@ -735,6 +743,35 @@ fn terms_cli(args: &[String]) -> i32 {
         _ => {
             eprintln!("usage: unbrowse-node terms [accept]");
             2
+        }
+    }
+}
+
+/// `unbrowse-node network [on|off]`: whether the node joins the peer network, or turning that on or off. Turning it
+/// off takes effect when the node next starts; turning it on, as soon as the running node sees it.
+fn network_cli(args: &[String]) -> i32 {
+    let set = match args.first().map(String::as_str) {
+        None => {
+            println!("{}", if network_on() { "on: the node joins the peer network" } else { "off: the node stays off the peer network" });
+            return 0;
+        }
+        Some("on") => true,
+        Some("off") => false,
+        _ => {
+            eprintln!("usage: unbrowse-node network [on|off]");
+            return 2;
+        }
+    };
+    let mut s = store::load_settings();
+    s.peer_network = set;
+    match store::save_settings(&s) {
+        Ok(()) => {
+            println!("{}", if set { "on: the node joins the peer network" } else { "off: the node stays off the peer network from its next start (`unbrowse restart` now)" });
+            0
+        }
+        Err(e) => {
+            eprintln!("saving the setting: {e}");
+            1
         }
     }
 }
@@ -1158,6 +1195,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("terms") {
         std::process::exit(terms_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("network") {
+        std::process::exit(network_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("passkey") {
         std::process::exit(passkey_cli(&args[2..]));
     }
@@ -1223,12 +1263,12 @@ fn main() {
             match n.chain.start().await {
                 Ok(_) => {
                     n.events.emit("chain", ());
-                    // Wait for identity and the owner's acceptance of the terms, then advertise this node so others
-                    // on the network can reach it.
-                    if !terms_accepted() {
-                        eprintln!("peers: waiting for the owner to accept the terms ({TERMS_VERSION}) before joining the network");
+                    // Wait for identity, then advertise this node so others on the network can reach it: on unless
+                    // the owner opted out, and joined as soon as they turn it back on.
+                    if !network_on() {
+                        eprintln!("peers: off, the owner keeps this node off the peer network (`unbrowse-node network on` joins)");
                     }
-                    while !n.unlocked() || !terms_accepted() {
+                    while !n.unlocked() || !network_on() {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
                     if update::below_minimum() {
