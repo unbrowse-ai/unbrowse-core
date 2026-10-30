@@ -1135,6 +1135,47 @@ mod tests {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
+    /// A route this node learned itself is free to its own agents, listed or not (R3.12, R3.34): the node lists it,
+    /// its agent key can pay and its deposit could cover a line, and still a call of it writes no line, signs no
+    /// voucher, holds nothing under the cap and pays nothing. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn the_nodes_own_listed_route_is_free_to_its_own_agents() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("own-free");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let shop = shop();
+        let (n, agent) = listed("own", &["route-items"]).await;
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 100.0).await.unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, 0).await.unwrap();
+        // The node's own route, learned here, at the shop; its entry is the one `listed` put on the chain.
+        let mut own = kept(shop.port, "route-items", false);
+        store::delete_route(&own.id).unwrap();
+        own.id = "route-items".into();
+        own.fetched = None;
+        own.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id("route-items")), tx: String::new(), listed_at: 1, live: true });
+        store::save_route(&own).unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let (by, e) = chain::entry_by_hash(&n.chain, chain::entry_id("route-items")).await.unwrap().expect("listed");
+        assert!(by == me && e.live && e.fee > 0.0, "the node lists the route, at a fee");
+
+        let epoch = chain::current_epoch(&n.chain).await.unwrap();
+        for _ in 0..2 {
+            let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
+            let r = crate::api::do_call(&n, &agent, "route-items".into(), inputs).await.expect("the own route runs");
+            assert_eq!((r["ok"].clone(), r["paid_usdc"].clone()), (serde_json::json!(true), serde_json::Value::Null), "{r}");
+        }
+        assert_eq!(shop.seen.lock().unwrap().len(), 2);
+        assert!(chain::receipts(agent.index, epoch).unwrap().is_empty(), "no line");
+        assert!(chain::running_voucher(&n.chain, keys, agent.index, epoch).await.unwrap().is_none(), "no voucher");
+        assert_eq!(chain::agent_spend(&n.chain, keys, agent.index, epoch).await.unwrap().0, 0.0, "nothing spent");
+        assert_eq!(store::load_route("route-items").unwrap().stats.calls, 2, "the runs count toward its use");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A route travels as its body and runs on the caller, end to end on a local chain. Node a lists a route to a
     /// shop; b's agent asks for the search, and b finds a's signed listing, pays for the body, fetches it from a,
     /// checks it and runs it itself under its own session: the shop hears from b, and a gets the passed line naming it
