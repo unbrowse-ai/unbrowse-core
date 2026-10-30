@@ -258,6 +258,8 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     let route = store::load_route(&id).ok_or("no such route")?;
     // The owner runs a kept copy of another contributor's route only while it is still listed, as agents do.
     share::still_listed(node, &route).await.map_err(|n| n.why())?;
+    // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
+    share::bound(&route)?;
     let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
