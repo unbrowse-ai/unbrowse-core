@@ -10,14 +10,17 @@ you finish, check the fix against a site that isn't the one in front of you.
 
 ## Building and testing
 
+Install the toolchain first — Rust, [Foundry](https://getfoundry.sh) (`anvil`), Zig 0.17.0, Bun 1.4.3 and Node 22, the
+versions CI pins; the table in the root README's [Run from source](README.md#run-from-source) says which is for what.
+
 Each part builds and tests on its own. CI runs the same commands ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
 | Part | Test |
 |---|---|
 | Browser engine | `cargo test --manifest-path unbrowse-browser/core/Cargo.toml` |
 | Browser CLI | `cargo test --manifest-path unbrowse-browser/cli/Cargo.toml` (see [FORK.md](unbrowse-browser/FORK.md) for tests that fail by design) |
-| Node (macOS) | `cd unbrowse-node && sh scripts/apply-tls-patch.sh && cargo test --workspace` |
-| Window (macOS) | `cd unbrowse-node/window && zig build test` |
+| Node | `cd unbrowse-node && sh scripts/apply-tls-patch.sh && cargo test --workspace` (macOS, Linux, Windows) |
+| Window | `cd unbrowse-node/window && zig build test` (Zig 0.17; native on macOS, Linux, Windows) |
 | Web window | `cd unbrowse-node/app/ui && bun install && bun run build` |
 | TypeScript SDK | `cd unbrowse-sdk/typescript && npm ci && npm test` |
 | Python SDK | `cd unbrowse-sdk/python && python -m unittest discover -s tests` |
@@ -53,8 +56,9 @@ GitHub App; `/install-github-app` in Claude Code sets up both. For a deeper revi
 ## Releases
 
 Every commit on `main` that CI passes is released by [release.yml](.github/workflows/release.yml): a `vX.Y.Z` tag
-and a GitHub Release with the macOS app (the window with the node, `unb` and the browser inside it), the same programs
-as a tarball, both SDK packages, and notes made from the pull requests since the last release.
+and a GitHub Release with the macOS app (the window with the node, `unb` and the browser inside it), the same four
+programs as a tarball for macOS, Linux (x64, arm64) and Windows, both SDK packages, and notes made from the pull
+requests since the last release.
 
 The version is semantic. Each commit since the last release asks for a bump with a `Release:` trailer beside its
 `Co-Authored-By:` lines, and the release takes the biggest; a commit without one asks for a patch:

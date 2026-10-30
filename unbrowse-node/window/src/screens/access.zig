@@ -1,5 +1,6 @@
-//! Agent access (Access.tsx): payments waiting on the owner, the agents
-//! that can reach this node, and how an agent connects.
+//! Agent access (Access.tsx): the agents that can reach this node, and how
+//! an agent connects. No call waits on the owner: the node pays a route's fee
+//! itself, up to the owner's per-fetch maximum (Settings).
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -10,22 +11,10 @@ const App = @import("../app.zig").App;
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     {
-        const h = look.header(c, "Agent access", "Agents reach this node on this machine with their own key. A payment over a key's threshold stops here for you first.");
+        const max = if (a.store.get(.settings)) |s| s.max_fetch_usdc else 0.05;
+        const pays = if (max > 0) c.print("up to {d} USDC a fetch", .{max}) else "nothing (free routes only)";
+        const h = look.header(c, "Agent access", c.print("Agents reach this node on this machine with their own key, and never wait for you: the node pays another contributor's route fee itself, {s} (Settings), and each key stays within its cap.", .{pays}));
         h.end();
-    }
-    const waiting = a.store.list(.approvals);
-    {
-        const p = look.panel(c, "Waiting on you", c.print("{d}", .{waiting.len}));
-        defer p.end();
-        look.panelBody(c);
-        if (waiting.len == 0) look.empty(c, "Nothing waiting. When an agent's call pays more than its key's threshold, or can't say how much, it waits here for up to five minutes.");
-        for (waiting, 0..) |w, i| {
-            if (i > 0) look.rule(c);
-            const it = look.item(c, w.id, c.print("{s} wants to pay {s} on {s}", .{ w.agent, if (w.amount_usd) |amt| fmt.usd(fa, amt) else "an unknown amount", w.site }), w.what);
-            defer it.end();
-            it.right();
-            if (look.primary(c, "Review", .{ .size = .xs })) a.ask();
-        }
     }
     const port = a.port();
     const example = c.print(
@@ -50,7 +39,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (live.items.len == 0) look.empty(c, "No agent keys yet. Create one on Wallet; it comes with the setup an agent needs.");
         for (live.items, 0..) |ag, i| {
             if (i > 0) look.rule(c);
-            const it = look.item(c, c.print("agent-{d}", .{ag.index}), ag.name, c.print("Asks above {s}, key expires {s}", .{ if (ag.approval_usd > 0) fmt.usd(fa, ag.approval_usd) else "every payment", fmt.date(fa, ag.expires) }));
+            const it = look.item(c, c.print("agent-{d}", .{ag.index}), ag.name, c.print("Cap {s} UNB an epoch, key expires {s}", .{ fmt.unbd(fa, ag.cap_unb, 0), fmt.date(fa, ag.expires) }));
             it.right();
             it.end();
         }

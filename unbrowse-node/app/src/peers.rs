@@ -651,7 +651,6 @@ mod tests {
             keys: Box::new(keys),
             identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
             info: crate::NodeInfo { name: name.into(), version: "test".into(), api_port: 0, dev: true },
-            approvals: crate::agents::Approvals::default(),
             walks: crate::learn::Walks::default(),
             chain: chain::Chain::default(),
             chain_error: std::sync::Mutex::new(None),
