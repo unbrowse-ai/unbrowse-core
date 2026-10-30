@@ -105,8 +105,8 @@ fn holds_a_secret(site: &str, now: &str, password_fields: impl FnOnce() -> Optio
     if here.is_empty() {
         return false;
     }
-    // A code, and anything the owner typed by hand, may sit in a field no count can tell from any other.
-    let code = here.iter().any(|name| name.starts_with("vault:code:") || name.as_str() == crate::hands::BY_OWNER);
+    // A code, a card, and anything the owner typed by hand, may sit in a field no count can tell from any other.
+    let code = here.iter().any(|name| name.starts_with("vault:code:") || name.starts_with("vault:card:") || name.as_str() == crate::hands::BY_OWNER);
     drop(filled);
     now.is_empty() || code || password_fields().as_deref() != Some("0")
 }
@@ -312,9 +312,10 @@ fn site_for(args: &[String], site: Option<&str>) -> Result<(String, Option<url::
             return Err("the node's browser browses the web, never this machine's own services".into());
         }
     }
-    // A vault login is typed by the node, into its own field: anywhere else its name would go to the page as text.
-    if args.iter().enumerate().any(|(n, a)| crate::vault::Ref::parse(a).is_some() && !(verb == "fill" && n == 2 && args.len() == 3)) {
-        return Err("a vault login goes in with fill <ref> vault:<site>:<account>, one field at a time".into());
+    // A vault login or card is typed by the node, into its own field: anywhere else its name would go to the page as
+    // text.
+    if args.iter().enumerate().any(|(n, a)| crate::vault::is_ref(a) && !(verb == "fill" && n == 2 && args.len() == 3)) {
+        return Err("a vault login or card goes in with fill <ref> vault:…, one field at a time".into());
     }
     let site = match (&opened, site.filter(|s| !s.trim().is_empty())) {
         (Some(u), _) => u.host_str().map(site_of),
@@ -505,6 +506,115 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, keys: &dy
     // What a request carries of this typing is the login's name, as the walk record writes it.
     let mut typed = TYPED.lock().unwrap();
     typed.push((site, r.name()));
+    let n = typed.len();
+    if n > TYPED_KEPT {
+        typed.drain(..n - TYPED_KEPT);
+    }
+    Ok(format!("Filled {target} with {}", r.name()))
+}
+
+/// The card field a command fills, if it is `fill <target> vault:card:…`.
+pub fn card_fill(args: &[String]) -> Option<crate::vault::CardRef> {
+    (args.len() == 3 && args[0] == "fill").then(|| crate::vault::CardRef::parse(&args[2])).flatten()
+}
+
+/// How long the owner's approval of one checkout lasts: long enough to fill the number, expiry, code and name and
+/// send the form, short enough that a later purchase asks again.
+pub const CARD_GRANT_SECS: u64 = 600;
+
+/// The checkouts the owner approved: (the page's site, the card's label, until when). Kept in memory only, so a node
+/// that restarts asks again.
+static GRANTS: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
+
+/// Records the owner's approval of paying with `label` on `site`'s page, for [`CARD_GRANT_SECS`].
+pub fn grant_card(site: &str, label: &str) {
+    let now = store::now();
+    let mut g = GRANTS.lock().unwrap();
+    g.retain(|(s, l, until)| *until > now && !(s == site && l == label));
+    g.push((site.to_string(), label.to_string(), now + CARD_GRANT_SECS));
+}
+
+/// Whether the owner approved paying with `label` on `site`'s page, and the approval hasn't run out.
+pub fn card_granted(site: &str, label: &str) -> bool {
+    let now = store::now();
+    GRANTS.lock().unwrap().iter().any(|(s, l, until)| s == site && l == label && *until > now)
+}
+
+/// The site of the page `site`'s browser shows, if it came over https: the only page a card goes into.
+pub fn checkout_site(site: &str) -> Result<(String, String), String> {
+    let page = cli(site)?.args(["get", "url"]).output().map_err(|e| format!("the node's browser didn't answer: {e}"))?;
+    let page = String::from_utf8_lossy(&page.stdout).trim().to_string();
+    let u = url::Url::parse(&page).map_err(|_| "open the checkout page first")?;
+    let host = u.host_str().ok_or("open the checkout page first")?;
+    if u.scheme() != "https" {
+        return Err(format!("this page is on {}://{host}: a card goes only into a page that came over https", u.scheme()));
+    }
+    Ok((site_of(host), page))
+}
+
+/// Fills a card field from the vault into `target`, for `who`, once the owner approved paying with that card on this
+/// page's site ([`grant_card`]; the agent API asks them first). The node types the value itself, and only into a field
+/// whose own frame is on the page's site: a frame from another site inside the checkout gets nothing. The value goes
+/// to the browser over its own socket, never on a command line; the walk record says the reference, and what the
+/// browser says back says the reference where the page shows the number, the expiry or the code.
+pub fn fill_card(args: &[String], site: Option<&str>, who: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
+    let settings = store::load_settings();
+    if settings.paused {
+        return Err("the node is paused by its owner".into());
+    }
+    let r = card_fill(args).ok_or("fill <target> vault:card:<label>:<field>")?;
+    let (site, _) = site_for(args, site)?;
+    if let Some(why) = crate::hands::busy(&site) {
+        return Err(why);
+    }
+    excluded(&settings, &site)?;
+    let target = &args[1];
+    let (on, page) = checkout_site(&site)?;
+    if !card_granted(&on, &r.label) {
+        return Err(format!("the owner hasn't approved paying with {} on {on}: fill it through the node's agent API, which asks them", r.shown()?));
+    }
+    let keep = crate::vault_keep(Ok(keys))?;
+    let value = crate::vault::card_value(&keep, &r)?;
+    // The number, code and expiry go in under their reference, so the walk record and every request after say it
+    // instead. A month, a year or a name goes in as itself: naming it would rename every "12" the record holds.
+    let mut cmd = serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": value.as_str(), "site": on });
+    if r.field.is_secret() {
+        cmd["as"] = serde_json::json!(r.name());
+    }
+    let sent = send(&site, cmd);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.to_string(),
+        site: site.clone(),
+        what: format!("Filled {} from {} into {target}", r.field.name(), r.shown()?),
+        kind: "vault".into(),
+        result: if sent.is_ok() { "done" } else { "failed" }.into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
+    });
+    sent?;
+    if r.field.is_secret() {
+        // The number as the page may show it back too: in groups of four.
+        let mut said = vec![value.to_string()];
+        if r.field == unbrowse_core::CardField::Number {
+            said.push(value.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" "));
+        }
+        let mut filled = FILLED.lock().unwrap();
+        for v in said {
+            filled.retain(|(s, p, ..)| !(s == &site && p == &v));
+            filled.push((site.clone(), v, r.name(), page.clone()));
+        }
+        let n = filled.len();
+        if n > FILLED_KEPT {
+            filled.drain(..n - FILLED_KEPT);
+        }
+    }
+    *LAST.lock().unwrap() = Some(site.clone());
+    // What a request carries of this typing: the reference for a named field, the value itself for the others.
+    let mut typed = TYPED.lock().unwrap();
+    typed.push((site, if r.field.is_secret() { r.name() } else { value.to_string() }));
     let n = typed.len();
     if n > TYPED_KEPT {
         typed.drain(..n - TYPED_KEPT);
@@ -810,6 +920,39 @@ mod tests {
         assert!(!holds_a_secret("e.example", "https://e.example/login", || Some("0".into())));
     }
 
+    /// A card sits in an ordinary field, like a code: the checkout page runs no script while the agent is on it, and
+    /// what comes back says the reference where the page shows the number, whole or in groups of four.
+    #[test]
+    fn no_script_runs_where_a_card_was_typed() {
+        let page = "https://f.example/checkout";
+        for v in ["4242424242424242", "4242 4242 4242 4242"] {
+            FILLED.lock().unwrap().push(("f.example".into(), v.into(), "vault:card:visa:number".into(), page.into()));
+        }
+        assert!(holds_a_secret("f.example", page, || Some("0".into())));
+        assert!(!holds_a_secret("f.example", "https://f.example/thanks", || Some("0".into())), "the card went with the page");
+        assert_eq!(unsaid("f.example", "Card 4242 4242 4242 4242 (4242424242424242)".into()), "Card vault:card:visa:number (vault:card:visa:number)");
+    }
+
+    /// One approval covers one card on one site, and runs out.
+    #[test]
+    fn a_checkout_approval_is_for_one_card_on_one_site() {
+        assert!(!card_granted("g.example", "visa"));
+        grant_card("g.example", "visa");
+        assert!(card_granted("g.example", "visa"));
+        assert!(!card_granted("g.example", "amex"), "another card asks again");
+        assert!(!card_granted("h.example", "visa"), "another site asks again");
+        GRANTS.lock().unwrap().iter_mut().filter(|(s, ..)| s == "g.example").for_each(|g| g.2 = store::now() - 1);
+        assert!(!card_granted("g.example", "visa"), "a later purchase asks again");
+    }
+
+    /// A card reference goes in only as `fill <target> <ref>`: anywhere else its name would go to the page as text.
+    #[test]
+    fn a_card_reference_goes_in_only_by_fill() {
+        assert_eq!(card_fill(&args(&["fill", "@e4", "vault:card:visa:number"])).map(|r| r.name()), Some("vault:card:visa:number".into()));
+        assert!(card_fill(&args(&["fill", "@e4", "vault:github.com:me"])).is_none());
+        assert!(site_for(&args(&["type", "@e4", "vault:card:visa:number"]), Some("f.example")).is_err());
+    }
+
     /// What the owner typed by hand into a secret field (`hands`) never comes back to an agent, and no agent script
     /// runs on that page while the agent is on it: like a code, it may sit in a field no count can tell apart.
     #[test]
@@ -831,7 +974,7 @@ mod tests {
     #[test]
     fn an_agent_waits_while_the_owner_has_the_page() {
         let held = tokio::runtime::Runtime::new().unwrap();
-        let waiting = held.spawn(crate::hands::ask("busy.example", "sign in", "agent", std::time::Duration::from_secs(30), |_| {}));
+        let waiting = held.spawn(crate::hands::ask("busy.example", "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
         while !crate::hands::asks().iter().any(|a| a.site == "busy.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

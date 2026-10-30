@@ -85,6 +85,32 @@ unbrowse_browse  do: ["fill", "@e9", "vault:code:github.com:me"]    # two-step s
     `unbrowse passkey import bitwarden.json`. iCloud Keychain, Google Password Manager, Windows Hello and security
     keys never let a passkey out; for those sites the owner enrols one for the node (`unbrowse passkey enrol <site>`).
 
+## Cards
+
+The owner's payment cards stay in the vault too. `GET /v1/logins` (`unb logins`) lists each by its label and last
+four digits, with a reference for every field a checkout asks for:
+
+```
+unbrowse_browse  do: ["fill", "@e12", "vault:card:visa:number"]
+unbrowse_browse  do: ["fill", "@e13", "vault:card:visa:expiry"]   # MM/YY; or :month, :year (YYYY), :yy
+unbrowse_browse  do: ["fill", "@e14", "vault:card:visa:cvv"]
+unbrowse_browse  do: ["fill", "@e15", "vault:card:visa:name"]
+```
+
+- **Every checkout asks the owner.** Your first card fill on a page waits while the window shows the owner the card,
+  the site and the page itself, where they read the amount (up to 5 minutes). Once they approve, the rest of that
+  checkout's card fields go straight in for 10 minutes; a later purchase asks again. A refusal or no answer comes back
+  as the fill's error: tell the user, don't retry it.
+- The node fills a card only into a page that came over https, into a field whose own frame is on the page's site.
+  A card field inside another site's frame gets nothing; ask the owner to finish that payment on the page themselves
+  (below).
+- You never see the card: what the browser returns says the reference where the page shows the number, code or
+  expiry, and the checkout page runs no `eval` while you're on it.
+- A checkout you drive becomes a route whose card inputs are references. **Every call of it asks the owner**, showing
+  the card, the site, what the route does and the values you send, so send what you mean to buy. The card goes only
+  to the route's own site.
+- A card the vault doesn't have: the owner adds it (`unbrowse vault card add <label>`); you never do.
+
 ## When the page needs the owner
 
 Some pages only the owner can get past: a sign-in the vault has no login for, a two-step code the vault has no key
