@@ -5,7 +5,7 @@ import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, Pa
 import { Panel, PanelBody, PanelHeader, PanelMeta, PanelTitle } from "@/components/quartz/ui/panel";
 import { Status } from "@/components/quartz/ui/status";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/quartz/ui/table";
-import type { CallResult, Route, RouteChain } from "../core";
+import type { CallResult, Route, RouteChain, ShareRoute, ShareStatus } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
@@ -15,11 +15,13 @@ export function Routes() {
   const routes = useLive<Route[]>("routes");
   const node = useNode();
   const onChain = useLive<RouteChain[]>("routes_on_chain", undefined, 15000);
+  const sharing = useLive<ShareStatus>("share_status", undefined, 15000);
   const [running, setRunning] = useState<Route | null>(null);
   const [listing, setListing] = useState<Route | null>(null);
   const [removing, setRemoving] = useState<Route | null>(null);
   const act = useAction();
   const chainOf = (id: string) => onChain.data?.find((c) => c.id === id);
+  const shareOf = (id: string) => sharing.data?.routes.find((r) => r.id === id);
   const list = routes.data ?? [];
   const live = list.filter((r) => chainOf(r.id)?.live);
 
@@ -49,14 +51,15 @@ export function Routes() {
             <TableHead className="text-end">Last call</TableHead>
             <TableHead className="text-end">Detail fee</TableHead>
             <TableHead>State</TableHead>
+            <TableHead>Sharing</TableHead>
             <TableHead className="text-end"><span className="sr-only">Actions</span></TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {routes.error ? (
-            <TableRow><TableCell colSpan={7} className="type-body text-fail-text">{routes.error}</TableCell></TableRow>
+            <TableRow><TableCell colSpan={8} className="type-body text-fail-text">{routes.error}</TableCell></TableRow>
           ) : list.length === 0 ? (
-            <TableRow><TableCell colSpan={7} className="type-body text-text-2">Nothing learned yet.</TableCell></TableRow>
+            <TableRow><TableCell colSpan={8} className="type-body text-text-2">Nothing learned yet.</TableCell></TableRow>
           ) : (
             list.map((r) => {
               const c = chainOf(r.id);
@@ -100,6 +103,9 @@ export function Routes() {
                       <Status status="idle">Yours only</Status>
                     )}
                   </TableCell>
+                  <TableCell>
+                    <ShareCell standing={shareOf(r.id)} busy={act.busy === `share-${r.id}`} onToggle={async (on) => { await act.run(`share-${r.id}`, "share_route", { id: r.id, on }); sharing.reload(); onChain.reload(); }} />
+                  </TableCell>
                   <TableCell className="text-end">
                     <div className="flex justify-end gap-1.5">
                       <Button size="xs" variant="secondary" onClick={() => setRunning(r)}>Try it</Button>
@@ -142,6 +148,52 @@ export function Routes() {
       />
     </>
   );
+}
+
+/** Whether the route is shared, and why it waits if it isn't yet; a toggle to share it or keep it off. */
+function ShareCell({ standing: r, busy, onToggle }: { standing: ShareRoute | undefined; busy: boolean; onToggle: (on: boolean) => void }) {
+  if (!r) return <span className="type-label-sm text-text-3">…</span>;
+  const [status, word, note] = shareWords(r);
+  const canShare = r.why !== "not_shareable" && r.why !== "excluded";
+  const shared = r.why === "listed" || (r.share !== false && !["off", "opted_out", "not_shareable", "excluded"].includes(r.why));
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <Status status={status}>{word}</Status>
+      {note && <span className="max-w-56 type-label-sm text-text-3">{note}</span>}
+      {canShare && (
+        <Button size="xs" variant="ghost" pending={busy} onClick={() => onToggle(!shared)}>
+          {shared ? "Keep off the network" : "Share it"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function shareWords(r: ShareRoute): ["ok" | "idle" | "warn" | "running" | "waiting", string, string | null] {
+  switch (r.why) {
+    case "listed":
+      return ["ok", "Shared", null];
+    case "queued":
+      return ["running", "Listing next", null];
+    case "below_threshold":
+      return ["idle", "Not yet", `Shared once used on ${r.days_needed} days or ${r.runs_needed} times: ${r.days} day${r.days === 1 ? "" : "s"}, ${r.runs} run${r.runs === 1 ? "" : "s"} so far`];
+    case "not_run_yet":
+      return ["idle", "Not yet", "Shared once it has run successfully"];
+    case "cap_reached":
+      return ["waiting", "Waiting", `Today's ${r.per_day} listings are made; it goes tomorrow`];
+    case "blocked":
+      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Your node needs gas to list: get the funds to start on Welcome" : r.reason.kind === "network_off" ? "The node is off the peer network" : r.reason.kind === "locked" ? "The node's key isn't unlocked yet" : "Settlement isn't usable on this chain yet"];
+    case "failed":
+      return ["warn", "Waiting", `The last try failed, tried again later: ${r.error}`];
+    case "off":
+      return ["idle", "Not shared", "Sharing is off in Settings"];
+    case "opted_out":
+      return ["idle", "Kept off", null];
+    case "excluded":
+      return ["idle", "Not shared", `${r.host} is excluded`];
+    case "not_shareable":
+      return ["idle", "Can't be shared", r.reason];
+  }
 }
 
 /** Routes arrive from agents: an agent asks the node to learn a page with a goal, the node's browser walks it and

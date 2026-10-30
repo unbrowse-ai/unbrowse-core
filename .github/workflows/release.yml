@@ -124,8 +124,14 @@ jobs:
 
       # The node reports its version from the workspace's; the tag is the only place it changes. The lockfile's
       # entries for the workspace's own crates follow it, so the build stays --locked to every other dependency.
+      # What a fresh install starts with (app/src/build_config.rs), from the repository's variables: going live is
+      # setting them and cutting a release. A variable left unset reaches the build empty, which is today's default.
       - name: Build the node and unb
         working-directory: unbrowse-node
+        env:
+          UNBROWSE_DEFAULT_CHAIN: ${{ vars.UNBROWSE_DEFAULT_CHAIN }}
+          UNBROWSE_SITE: ${{ vars.UNBROWSE_SITE }}
+          UNBROWSE_SHARE_DEFAULT: ${{ vars.UNBROWSE_SHARE_DEFAULT }}
         run: |
           sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml && rm Cargo.toml.bak
           grep -qx "version = \"$VERSION\"" Cargo.toml

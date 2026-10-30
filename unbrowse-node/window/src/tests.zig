@@ -22,7 +22,7 @@ test {
 
 const canned = .{
     .{ .node_info, "{\"name\":\"studio-mac\",\"version\":\"0.1.0\",\"api_port\":7788,\"dev\":true}" },
-    .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"auto_buy\":false,\"auto_buy_level\":0}" },
+    .{ .settings, "{\"map_while_browsing\":true,\"hold_routes\":false,\"signed_in_calls\":false,\"paused\":false,\"api_port\":7788,\"storage_gb\":5,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true}" },
     .{ .chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"http://127.0.0.1:8545\",\"deployment\":null}" },
     .{ .routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/api/v1/crates?q={q}\",\"root\":\"crates.io\",\"inputs\":[{\"name\":\"q\",\"secret\":false,\"default\":null}],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}," ++
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
@@ -553,7 +553,8 @@ test "settings choose the browser; an import says what it kept and what to delet
         "{\"name\":\"Google Chrome\",\"path\":\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\",\"downloaded\":false}," ++
         "{\"name\":\"Brave\",\"path\":\"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\",\"downloaded\":false}],\"downloading\":false,\"download_error\":null}");
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1100 });
+    // Tall enough for every section down to the browser's, sharing's included.
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
     a.store.put(.update_status, "{\"running\":\"13.1.0\",\"enabled\":true,\"latest\":\"13.2.0\",\"min_version\":\"13.0.0\",\"outdated\":false,\"checking\":false,\"ready\":\"13.2.0\",\"error\":null}");
     a.go(.settings);
@@ -592,4 +593,47 @@ test "settings choose the browser; an import says what it kept and what to delet
     try t.clickText("Done");
     t.settle(1);
     try std.testing.expect(!a.dialog_open);
+}
+
+test "routes say whether each is shared and why one waits; a route can be kept off" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.share_status, "{\"mode\":\"used\",\"per_day\":5,\"listed_today\":1,\"blocked\":null,\"routes\":[" ++
+        "{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"share\":null,\"passed\":7,\"days\":4,\"why\":\"listed\"}," ++
+        "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"share\":null,\"passed\":1,\"days\":1,\"why\":\"below_threshold\",\"runs\":1,\"days_needed\":3,\"runs_needed\":5}]}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1400, .height = 900 });
+    defer t.deinit();
+    a.go(.routes);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Shared"));
+    try std.testing.expect(t.hasText("Not yet"));
+    try std.testing.expect(t.containsText("Shared once used on 3 days or 5 times"));
+    try t.clickText("Keep off the network");
+    try std.testing.expectEqualStrings("share_route {\"id\":\"r1\",\"on\":false}", a.store.lastLog());
+}
+
+test "a node that can't pay its gas offers the sign-up for the funds to start; sharing is announced once" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":false}");
+    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\"}");
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null,\"funds\":null}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.hasText("Sharing is on"));
+    try std.testing.expect(t.hasText("Funds to start"));
+    try t.clickText("Get started: sign up to receive the funds to start");
+    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
+    a.store.busy_len = 0;
+    try t.clickText("Got it");
+    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"share_notice_seen\":true") != null);
 }
