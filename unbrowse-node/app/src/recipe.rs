@@ -485,6 +485,13 @@ pub fn load_body(content_id: &str) -> Option<Vec<u8>> {
     (self::content_id(&bytes) == content_id).then_some(bytes)
 }
 
+/// Forgets a kept body's bytes. Gone already is fine.
+pub fn drop_body(content_id: &str) {
+    if let Some(path) = body_path(content_id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -417,6 +417,11 @@ pub fn start(version: &str, dev: bool) {
     let _ = GLOBAL.set(t);
 }
 
+/// Whether the node's telemetry was started and is on: the owner's choice, as `start` read it.
+pub fn on() -> bool {
+    GLOBAL.get().is_some_and(Telemetry::on)
+}
+
 /// Records a tool call on the node's telemetry, if it was started and is on.
 pub fn tool_call(tool: &'static str, took: Duration, r: &Result<Value, (StatusCode, String)>) {
     if let Some(t) = GLOBAL.get() {

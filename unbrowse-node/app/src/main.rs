@@ -1,8 +1,10 @@
 mod agents;
 mod api;
 mod arc;
+mod autolist;
 mod browse;
 mod browsers;
+mod build_config;
 mod chain;
 mod erc8004;
 mod frames;
@@ -10,6 +12,7 @@ mod hands;
 mod import;
 mod learn;
 mod listing;
+mod link;
 mod network;
 mod passkey;
 mod peers;
@@ -231,6 +234,11 @@ fn settings() -> store::Settings {
 
 fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
     store::check_max_fetch(settings.max_fetch_usdc)?;
+    for (what, v) in [("the deposit to keep", settings.deposit_floor_usdc), ("the gas to keep", settings.gas_reserve_usdc)] {
+        if !(v.is_finite() && v >= 0.0) {
+            return Err(format!("{what} is a sum of USDC, zero or more"));
+        }
+    }
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
     Ok(settings)
@@ -248,6 +256,10 @@ fn delete_route(id: String) -> Result<(), String> {
 
 async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<run::CallResult, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
+    // The owner runs a kept copy of another contributor's route only while it is still listed, as agents do.
+    share::still_listed(node, &route).await.map_err(|n| n.why())?;
+    // And only while its body keeps the owner's session on the route's own site, the check every agent call makes.
+    share::bound(&route)?;
     let inputs = vault::fill_inputs(&vault_keep(node.key().map(|k| k as &dyn KeyStore))?, node.key()?, &route, &inputs)?;
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
@@ -606,10 +618,13 @@ async fn reprice(node: &Node) -> Result<(), String> {
     Ok(())
 }
 
+/// Delists the route, and keeps it off the network: the node never lists it again by itself until the owner shares
+/// it again (`autolist::share_route`).
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     let tx = chain::delist_entry(&node.chain, node.key()?, &id, &route.what).await?;
     let route = store::update_route(&id, |r| {
+        r.share = Some(false);
         if let Some(l) = r.listing.as_mut() {
             l.live = false;
             l.tx = tx;
@@ -876,6 +891,177 @@ fn max_fetch_cli(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("saving the setting: {e}");
+            1
+        }
+    }
+}
+
+/// `unbrowse-node share …`: which routes the node lists on the network by itself, from a shell.
+///
+///   unbrowse-node share [status]            the mode, today's listings against the cap, and where each route stands
+///   unbrowse-node share used|all|off        list the routes agents keep using (the default), every route, or none
+///   unbrowse-node share route <id> on|off   share one route, or keep it off the network (delisting it if listed)
+///   unbrowse-node share per-day <n>         the most routes the node lists by itself in a day
+///   unbrowse-node share delist              delist every route this node lists, and keep each off until shared again
+///
+/// The running node reads the mode on every pass, so a change holds at once. Turning sharing off delists nothing.
+fn share_cli(args: &[String]) -> i32 {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let done = match a.as_slice() {
+        [] | ["status"] => share_show(),
+        [mode] if build_config::share_mode(Some(mode)).is_some() => {
+            let mode = build_config::share_mode(Some(mode)).expect("checked");
+            let mut s = store::load_settings();
+            s.share_routes = mode;
+            // Choosing a mode is the notice's point made: it needn't be shown again.
+            s.share_notice_seen = true;
+            store::save_settings(&s).map(|_| match mode {
+                store::ShareMode::Used => println!(
+                    "used: the node lists a route once your agents keep using it (passed on {} days or {} times), the most used first, at most {} a day",
+                    autolist::DAYS_EARNED, autolist::RUNS_EARNED, s.list_per_day()
+                ),
+                store::ShareMode::All => println!("all: the node lists every route it learns once it has run successfully, at most {} a day", s.list_per_day()),
+                store::ShareMode::Off => println!("off: the node lists nothing by itself; what is listed stays listed (`unbrowse-node share delist` delists it all)"),
+            })
+        }
+        ["route", id, on @ ("on" | "off")] => share_route_cli(id, *on == "on"),
+        ["per-day", n] => match n.trim().parse::<u32>() {
+            Ok(n) => {
+                let mut s = store::load_settings();
+                s.list_per_day = Some(n);
+                store::save_settings(&s).map(|_| println!("from now the node lists at most {n} route{} a day by itself", if n == 1 { "" } else { "s" }))
+            }
+            Err(_) => Err("the most routes listed a day is a whole number, zero or more".into()),
+        },
+        ["delist"] => owner_call("delist_all", serde_json::json!({})).map(|v| {
+            let n = v.as_array().map(Vec::len).unwrap_or(0);
+            println!("delisted {n} route{}; each stays off the network until you share it again", if n == 1 { "" } else { "s" });
+        }),
+        _ => {
+            eprintln!("usage: unbrowse-node share [status | used | all | off | route <id> on|off | per-day <n> | delist]");
+            return 2;
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// What `share` says with no argument: the running node's view, with what stops it listing now, or the files' when
+/// it isn't running.
+fn share_show() -> Result<(), String> {
+    let v = owner_call("share_status", serde_json::json!({})).or_else(|_| serde_json::to_value(autolist::view()).map_err(|e| e.to_string()))?;
+    let mode = v["mode"].as_str().unwrap_or("used");
+    let how = match mode {
+        "used" => format!("the routes your agents keep using (passed on {} days or {} times), the most used first", autolist::DAYS_EARNED, autolist::RUNS_EARNED),
+        "all" => "every route the node learns, once it has run successfully".into(),
+        _ => "nothing by itself".into(),
+    };
+    println!("{mode}: the node lists {how}; {} of {} listings today", v["listed_today"], v["per_day"]);
+    if let Some(b) = v["blocked"].as_object() {
+        println!("waiting: {}", b.get("message").or(b.get("error")).and_then(|m| m.as_str()).unwrap_or_else(|| b.get("kind").and_then(|k| k.as_str()).unwrap_or("")));
+    }
+    for r in v["routes"].as_array().into_iter().flatten() {
+        let why = match r["why"].as_str().unwrap_or_default() {
+            "listed" => "shared".to_string(),
+            "below_threshold" => format!("not yet: used on {} of {} days, {} of {} runs", r["days"], r["days_needed"], r["runs"], r["runs_needed"]),
+            "cap_reached" => format!("waiting: today's {} listings are made", r["per_day"]),
+            "blocked" => "waiting: the node can't list now".into(),
+            "queued" => "next to be listed".into(),
+            "opted_out" => "kept off by you".into(),
+            "off" => "not shared: sharing is off".into(),
+            "not_run_yet" => "not yet: it hasn't run successfully".into(),
+            "excluded" => format!("not shared: {} is excluded", r["host"].as_str().unwrap_or_default()),
+            "not_shareable" => format!("can't be shared: {}", r["reason"].as_str().unwrap_or_default()),
+            "failed" => format!("listing failed, tried again later: {}", r["error"].as_str().unwrap_or_default()),
+            other => other.to_string(),
+        };
+        println!("  {}  {} ({})  {why}", r["id"].as_str().unwrap_or_default(), r["what"].as_str().unwrap_or_default(), r["site"].as_str().unwrap_or_default());
+    }
+    Ok(())
+}
+
+/// One route's sharing. Turning a listed route off delists it, which the running node does; anything else is the
+/// route's record, which a stopped node keeps until it starts.
+fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
+    let route = store::load_route(id).ok_or_else(|| format!("no route {id}"))?;
+    let live = route.listing.as_ref().is_some_and(|l| l.live);
+    match owner_call("share_route", serde_json::json!({ "id": id, "on": on })) {
+        Ok(_) => {}
+        Err(e) if live && !on => return Err(format!("delisting needs the running node: {e}")),
+        Err(_) => {
+            store::update_route(id, |r| r.share = Some(on))?;
+        }
+    }
+    println!(
+        "{id}: {}",
+        match (on, live) {
+            (true, _) => "shared: the node lists it by itself, even before it has earned it",
+            (false, true) => "delisted, and kept off the network",
+            (false, false) => "kept off the network",
+        }
+    );
+    Ok(())
+}
+
+/// `unbrowse-node start-funds`: on a live chain where the node's key can't pay its gas, the sign-in that brings the
+/// funds to start. It prints the page to open (and opens it), waits for the owner to sign in and link this node, then
+/// for the gas the site's faucet sends; the node carries on by itself once it arrives.
+fn start_funds_cli(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: unbrowse-node start-funds");
+        return 2;
+    }
+    let done = (|| -> Result<(), String> {
+        let f = owner_call("funding", serde_json::json!({}))?;
+        let Some(net) = f["live"].as_str() else {
+            println!("the node runs on its devnet, which pays its own gas: there are no funds to start with to get");
+            return Ok(());
+        };
+        if f["short"].is_null() {
+            println!("this node's key can already pay its gas on {net}: nothing to get");
+            return Ok(());
+        }
+        println!("{}", f["short"]["why"].as_str().unwrap_or_default());
+        let started = owner_call("link_start", serde_json::json!({}))?;
+        println!("sign up to receive the funds to start: open {}", started["url"].as_str().unwrap_or_default());
+        if started["opened"] == true {
+            println!("(opened in your browser)");
+        }
+        println!("waiting for you to sign in and link this node…");
+        let mut said_linked = false;
+        for _ in 0..(30 * 60 / 2) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let st = owner_call("link_status", serde_json::json!({}))?;
+            if let Some(e) = st["error"].as_str() {
+                return Err(e.to_string());
+            }
+            if !said_linked && st["owner"].is_string() && st["funds"].is_string() {
+                println!("linked to {}; waiting for the funds…", st["owner"].as_str().unwrap_or_default());
+                said_linked = true;
+            }
+            match st["funds"].as_str() {
+                Some("arrived") => {
+                    println!("the funds arrived: the node registers its identity, joins the network and lists its routes by itself now");
+                    return Ok(());
+                }
+                Some("timed_out") => return Err("the funds didn't arrive in 10 minutes: the sign-in page said why (each owner and node is granted once)".into()),
+                _ => {}
+            }
+            if st["waiting"] == false && st["funds"].is_null() {
+                return Err("the sign-in ended without asking for the funds; run `unbrowse-node start-funds` again".into());
+            }
+        }
+        Err("nothing happened in 30 minutes; run `unbrowse-node start-funds` again".into())
+    })();
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
             1
         }
     }
@@ -1286,6 +1472,13 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
     let a = &a;
     match cmd {
         "identity" => out(identity(node)?),
+        "link_status" => out(link::status(node)?),
+        "link_start" => out(link::start(node).await?),
+        "unlink" => out(link::unlink(node)?),
+        "funding" => out(link::funding(node).await?),
+        "share_status" => out(autolist::view()),
+        "share_route" => out(autolist::share_route(node, arg(a, "id")?, arg(a, "on")?).await?),
+        "delist_all" => out(autolist::delist_all(node).await?),
         "node_info" => out(node_info(node)),
         "sites" => out(sites()),
         "sessions" => out(sessions()),
@@ -1443,7 +1636,11 @@ async fn join_peers(n: Arc<Node>, port: u16) {
             }
             Err(e) => {
                 eprintln!("peers: couldn't join the peer network yet, trying again in {}s: {e}", wait.as_secs());
-                tokio::time::sleep(backoff(&mut wait)).await;
+                // A node that couldn't pay to register its identity tries again as soon as the start funds arrive.
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff(&mut wait)) => {}
+                    _ = link::FUNDED.notified() => wait = BOOT_RETRY,
+                }
             }
         }
     }
@@ -1485,7 +1682,31 @@ async fn claim_loop(n: &Arc<Node>) {
             eprintln!("pricing: {e}");
         }
         peers::hold_tick(n).await;
+        share::check_kept(n).await;
+        autolist::tick(n).await;
+        top_up(n).await;
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
+/// Moves Settlement's USDC the wallet holds into the deposit, up to the owner's floor, at most once a pass: how the
+/// start grant becomes what agents pay with. Whether it deposited.
+pub async fn top_up(n: &Node) -> bool {
+    let Ok(keys) = n.key() else { return false };
+    let s = store::load_settings();
+    match chain::top_up(&n.chain, keys, s.deposit_floor_usdc, s.gas_reserve_usdc).await {
+        Ok(Some(_)) => {
+            let _ = n.events.emit("activity", ());
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            // Settlement not deployed yet, or no gas: the next pass asks again.
+            if n.chain.deployed().is_ok() {
+                eprintln!("deposit: {e}");
+            }
+            false
+        }
     }
 }
 
@@ -1520,12 +1741,19 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("wallet") {
         std::process::exit(wallet_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("share") {
+        std::process::exit(share_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("start-funds") {
+        std::process::exit(start_funds_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("telemetry") {
         std::process::exit(telemetry::cli(&args[2..]));
     }
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
     passkey::announce();
+    autolist::announce();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
@@ -1569,6 +1797,16 @@ fn main() {
             *n.identity.write().unwrap() = Some(id);
             n.events.emit("identity", ());
         });
+        // Once the key is readable, the node says it started: signed by that key, and naming its owner if linked.
+        let n = node.clone();
+        tokio::spawn(async move {
+            while n.identity.read().unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            if n.unlocked() {
+                link::tell(&n, "node_started");
+            }
+        });
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
         // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
         // works, so a node that booted while its chain didn't answer comes all the way up once it does.
@@ -1600,6 +1838,36 @@ mod tests {
         assert!(!is_host("a/b.com"));
         assert!(forget_session("../../etc/passwd".into()).is_err());
         assert!(store::load_route("../x").is_none());
+    }
+
+    /// The quoted words between `from` and `to` in `text`.
+    fn quoted(text: &str, from: &str, to: &str) -> std::collections::BTreeSet<String> {
+        let start = text.find(from).expect(from);
+        let end = start + text[start..].find(to).expect(to);
+        text[start..end].split('"').skip(1).step_by(2).filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).map(String::from).collect()
+    }
+
+    /// The web window's page reaches the node only through the app's bridge, which passes on the commands it lists
+    /// (`window/src/door.zig`): every one of them is a command the owner door answers, so a command the node drops
+    /// can't linger in the window as a button that does nothing.
+    #[test]
+    fn every_command_the_bridge_passes_on_is_one_the_node_answers() {
+        // The dispatch's arms: each line that starts with a command's name, up to its `=>`.
+        let main = include_str!("main.rs");
+        let start = main.find("pub async fn owner(").unwrap();
+        let end = start + main[start..].find("_ => Err(OwnerError::Unknown)").unwrap();
+        let answered: std::collections::BTreeSet<String> = main[start..end]
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('"') && l.contains("=>"))
+            .flat_map(|l| quoted(l, "\"", "=>"))
+            .collect();
+        assert!(answered.contains("post_bond") && answered.contains("set_pricing"), "the dispatch was read");
+        let door = include_str!("../../window/src/door.zig");
+        let passed: Vec<String> = quoted(door, "const sent = ", "};").into_iter().chain(quoted(door, "const asked = ", "};").into_iter().filter(|w| w.contains('_'))).collect();
+        assert!(passed.len() > 40, "{passed:?}");
+        let unknown: Vec<&String> = passed.iter().filter(|c| !answered.contains(*c)).collect();
+        assert!(unknown.is_empty(), "the bridge passes on commands the node doesn't answer: {unknown:?}");
     }
 
     /// Reads this machine's real profiles and jars; prints what the window would get.

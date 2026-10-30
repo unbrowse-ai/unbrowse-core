@@ -17,6 +17,7 @@ const cols = [_]look.Col{
     .{ .name = "Last call", .w = 84, .end = true },
     .{ .name = "Detail fee", .w = 84, .end = true },
     .{ .name = "State", .w = 128 },
+    .{ .name = "Sharing", .w = 168 },
     .{ .name = "", .w = 176, .end = true },
 };
 
@@ -114,7 +115,12 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
         else if (r.yours) look.status(c, .idle, "Acts as you") //
         else look.status(c, .idle, "Yours only");
     }
-    const cell = look.cellBox(c, cols[6]);
+    {
+        const cell = look.cellBox(c, cols[6]);
+        defer cell.end();
+        sharing(a, c, r.id);
+    }
+    const cell = look.cellBox(c, cols[7]);
     defer cell.end();
     const btns = ui.div(c).row().gap(4);
     defer btns.end();
@@ -128,6 +134,44 @@ fn row(a: *App, c: *ui.Context, r: types.Route) void {
         a.open(.delete_route);
         a.target.set(r.id);
     }
+}
+
+fn shareOf(a: *App, id: []const u8) ?types.ShareRoute {
+    const s = a.store.get(.share_status) orelse return null;
+    for (s.routes) |r| if (std.mem.eql(u8, r.id, id)) return r;
+    return null;
+}
+
+/// Whether the route is shared, why it waits if it isn't yet, and a toggle to share it or keep it off.
+fn sharing(a: *App, c: *ui.Context, id: []const u8) void {
+    const r = shareOf(a, id) orelse return look.figure(c, "…", true);
+    const w = struct {
+        status: look.Status,
+        word: []const u8,
+        note: []const u8 = "",
+    };
+    const is = struct {
+        fn f(x: []const u8, y: []const u8) bool {
+            return std.mem.eql(u8, x, y);
+        }
+    }.f;
+    const s: w = if (is(r.why, "listed")) .{ .status = .ok, .word = "Shared" } //
+        else if (is(r.why, "queued")) .{ .status = .running, .word = "Listing next" } //
+        else if (is(r.why, "below_threshold")) .{ .status = .idle, .word = "Not yet", .note = c.print("Shared once used on {d} days or {d} times: {d} days, {d} runs so far", .{ @as(u64, @intFromFloat(r.days_needed)), @as(u64, @intFromFloat(r.runs_needed)), @as(u64, @intFromFloat(r.days)), @as(u64, @intFromFloat(r.runs)) }) } //
+        else if (is(r.why, "not_run_yet")) .{ .status = .idle, .word = "Not yet", .note = "Shared once it has run successfully" } //
+        else if (is(r.why, "cap_reached")) .{ .status = .warn, .word = "Waiting", .note = c.print("Today's {d} listings are made; it goes tomorrow", .{@as(u64, @intFromFloat(r.per_day))}) } //
+        else if (is(r.why, "blocked")) .{ .status = .warn, .word = "Waiting", .note = "The node can't list now: it needs gas, or the network or Settlement" } //
+        else if (is(r.why, "failed")) .{ .status = .warn, .word = "Waiting", .note = r.@"error" } //
+        else if (is(r.why, "off")) .{ .status = .idle, .word = "Not shared", .note = "Sharing is off in Settings" } //
+        else if (is(r.why, "opted_out")) .{ .status = .idle, .word = "Kept off" } //
+        else if (is(r.why, "excluded")) .{ .status = .idle, .word = "Not shared", .note = c.print("{s} is excluded", .{r.host}) } //
+        else .{ .status = .idle, .word = "Can't be shared", .note = if (r.reason == .string) r.reason.string else "" };
+    look.status(c, s.status, s.word);
+    if (s.note.len > 0) ui.text(c, s.note, .{ .size = 11.5, .color = look.x(c).text3, .wrap = true });
+    if (is(r.why, "not_shareable") or is(r.why, "excluded")) return;
+    const shared = is(r.why, "listed") or !(is(r.why, "off") or is(r.why, "opted_out"));
+    const label = c.print("share-{s}", .{id});
+    if (look.ghost(c, if (shared) "Keep off the network" else "Share it", .{})) a.store.actWith(.generic, label, "share_route", .{ .id = id, .on = !shared });
 }
 
 pub fn openRun(a: *App, r: types.Route) void {
