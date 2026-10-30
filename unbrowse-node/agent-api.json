@@ -1922,6 +1922,17 @@
         "auto_update": {
           "type": "boolean"
         },
+        "update_channel": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "stable",
+            "canary",
+            null
+          ]
+        },
         "passkeys": {
           "type": "boolean"
         },
@@ -1962,6 +1973,7 @@
         "peer_network",
         "light",
         "auto_update",
+        "update_channel",
         "passkeys",
         "passkeys_never",
         "chain",
@@ -2465,6 +2477,18 @@
             "string",
             "null"
           ]
+        },
+        "channel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "halted": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2475,7 +2499,9 @@
         "outdated",
         "checking",
         "ready",
-        "error"
+        "error",
+        "channel",
+        "halted"
       ],
       "additionalProperties": false
     },
@@ -3907,6 +3933,32 @@
       }
     },
     {
+      "command": "restart",
+      "description": "Restarts the node once no call is under way: into the newest release unpacked here, else the same one.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "into": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "into"
+        ],
+        "additionalProperties": false
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "restart",
+        "py": "restart"
+      }
+    },
+    {
       "command": "routes",
       "description": "Every route the node keeps, with its steps, its record of calls and its listing.",
       "input": {
@@ -4015,6 +4067,17 @@
               },
               "auto_update": {
                 "type": "boolean"
+              },
+              "update_channel": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "stable",
+                  "canary",
+                  null
+                ]
               },
               "passkeys": {
                 "type": "boolean"
@@ -4235,6 +4298,23 @@
       "sdk": {
         "ts": "unlink",
         "py": "unlink"
+      }
+    },
+    {
+      "command": "update_now",
+      "description": "Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/UpdateStatus"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "updateNow",
+        "py": "update_now"
       }
     },
     {
