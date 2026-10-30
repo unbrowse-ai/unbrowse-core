@@ -1813,6 +1813,12 @@ async fn owner_events(State(door): State<Door>, headers: HeaderMap) -> axum::res
     Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
 }
 
+/// `GET /v1/health`: whether the node is alive and whether it is ready, each part of readiness said apart
+/// (`health.rs`). It names no secret, so it needs no token.
+async fn health(State(node): State<Arc<Node>>) -> Json<crate::health::Health> {
+    Json(crate::health::of(&node))
+}
+
 pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), String> {
     let token = owner.clone();
     let door = Door { node: node.clone(), owner: Arc::new(owner) };
@@ -1835,6 +1841,8 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
         .route("/v1/node/proof", get(node_proof))
         .route("/mcp", post(mcp))
         .layer(axum::middleware::from_fn(counted))
+        // A probe, asked often: never a call a restart waits for.
+        .route("/v1/health", get(health))
         .with_state(node)
         .merge(owner)
         .layer(axum::middleware::from_fn_with_state(port, own_host_only));
