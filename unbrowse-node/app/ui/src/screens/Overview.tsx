@@ -295,7 +295,7 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
                   <ItemContent>
                     <ItemTitle>An agent key is near its cap</ItemTitle>
                     <ItemDescription>
-                      {unb(x.spent)} of {unb(x.cap)} UNB this epoch
+                      {unb(x.spent)} of {unb(x.cap)} USDC this epoch
                     </ItemDescription>
                   </ItemContent>
                   <ItemActions>

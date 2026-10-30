@@ -13,7 +13,19 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from unbrowse import Route, UnbrowseError, UnbrowseNode  # noqa: E402
+from unbrowse import (  # noqa: E402
+    AuthenticationError,
+    BadRequestError,
+    ConflictError,
+    NodeConnectionError,
+    NodeTimeoutError,
+    NodeUnavailableError,
+    NotFoundError,
+    Route,
+    Unbrowse,
+    UnbrowseError,
+    UnbrowseNode,
+)
 
 TOKEN = "agent-token"
 SEEN = []
@@ -181,7 +193,9 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.how, "network")
         self.assertEqual((r.entry.id, r.entry.contributor, r.entry.fee, r.entry.listed_what), ("0x" + "b" * 64, "0xfed", 0.02, "Search flights"))
         self.assertTrue(r.result.ok)
-        self.assertEqual(r.result.paid_unb, 0.02)
+        self.assertEqual(r.result.paid_usdc, 0.02)
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(r.result.paid_unb, 0.02, "the old name still reads the same amount")
         self.assertIsNone(r.route)
 
     def test_do_says_which_routes_it_passed_over_for_costing_more_than_the_owners_maximum(self):
@@ -220,7 +234,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r.data, {"hits": [{"title": "tauri"}]})
         self.assertEqual(r.retry, "as_is")
         self.assertFalse(r.possible_commit)
-        self.assertIsNone(r.paid_unb)
+        self.assertIsNone(r.paid_usdc)
 
     def test_a_call_that_does_not_pass_returns_what_to_do_next(self):
         r = self.node().call("post-listing")
@@ -244,6 +258,24 @@ class ClientTest(unittest.TestCase):
             self.node().do("")
         self.assertEqual(e.exception.code, "bad_request")
 
+    def test_each_refusal_is_its_own_unbrowse_error_subclass(self):
+        cases = [
+            (lambda: self.node().call("paused"), NodeUnavailableError, "unavailable"),
+            (lambda: self.node().call("nope"), NotFoundError, "not_found"),
+            (lambda: UnbrowseNode(token="wrong", base_url=self.base).whoami(), AuthenticationError, "unauthorized"),
+            (lambda: self.node().do(""), BadRequestError, "bad_request"),
+            (lambda: self.node().do("search stories"), ConflictError, "conflict"),
+        ]
+        for call, cls, code in cases:
+            with self.assertRaises(cls) as e:
+                call()
+            self.assertIsInstance(e.exception, UnbrowseError)
+            self.assertEqual(e.exception.code, code)
+
+    def test_unbrowse_is_unbrowse_node_under_the_familiar_name(self):
+        self.assertIs(Unbrowse, UnbrowseNode)
+        self.assertIsInstance(Unbrowse(token=TOKEN, base_url=self.base), UnbrowseNode)
+
     def test_no_token_fails_before_reaching_the_node(self):
         before = len(SEEN)
         old = os.environ.pop("UNBROWSE_AGENT_TOKEN", None)
@@ -265,6 +297,8 @@ class ClientTest(unittest.TestCase):
         with self.assertRaises(UnbrowseError) as e:
             UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{port}").whoami()
         self.assertEqual((e.exception.code, e.exception.status), ("unreachable", 0))
+        self.assertIsInstance(e.exception, NodeConnectionError)
+        self.assertNotIsInstance(e.exception, NodeTimeoutError)
 
     def test_a_node_too_slow_to_answer_times_out(self):
         silent = socket.socket()
@@ -274,6 +308,8 @@ class ClientTest(unittest.TestCase):
             with self.assertRaises(UnbrowseError) as e:
                 UnbrowseNode(token=TOKEN, base_url=f"http://127.0.0.1:{silent.getsockname()[1]}", timeout=0.2).whoami()
             self.assertEqual(e.exception.code, "timeout")
+            self.assertIsInstance(e.exception, NodeTimeoutError)
+            self.assertIsInstance(e.exception, NodeConnectionError)
         finally:
             silent.close()
 
