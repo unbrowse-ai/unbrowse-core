@@ -14,6 +14,7 @@
 * [Decentralised from launch](concepts/decentralised.md)
 * [The papers](concepts/papers.md)
 * [Spec status](SPEC-STATUS.md)
+* [Roadmap](ROADMAP.md)
   * [Part 1: §0–§5](spec-status/part-1.md)
   * [Part 2: §6–§11 and the annexes](spec-status/part-2.md)
 

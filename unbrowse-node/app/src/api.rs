@@ -13,9 +13,10 @@
 //!          GET  /v1/routes?q=hn+search
 //!          POST /v1/routes/{id}/call     {"inputs": {"q": "tauri"}}
 //!          GET  /v1/whoami, GET /v1/logins
+//!          POST /v1/report               {"kind": "wrong_data", "summary": "…", "expected": "…", "got": "…"}
 //!          GET  /v1/node/proof?challenge=…  the node proving it is itself, before a client sends it a token
 //!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_search,
-//!          unbrowse_call
+//!          unbrowse_call, unbrowse_report
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use serde_json::{json, Value};
 
 use crate::agents::{self, Agent};
 use crate::apischema::{list, r};
-use crate::{chain, learn, network, rank, run, share, store, telemetry, update, vault, Node};
+use crate::{chain, learn, network, rank, report, run, share, store, telemetry, update, vault, Node};
 
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
@@ -326,7 +327,7 @@ fn browse_session(a: &Agent, named: &str) -> String {
 /// Asks the owner to approve paying with a card from the vault, and waits for their answer: the window shows them
 /// the card, the site it goes to and, for a page, the page itself live, where they read the amount. Ok once they
 /// approve; the agent hears a refusal or a lapse as the call's error, never the card.
-async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, pay: crate::hands::Pay) -> Result<(), Fail> {
+async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: Option<&str>, pay: crate::hands::Pay) -> Result<(), Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
@@ -348,7 +349,9 @@ async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, pay: crate::hands::Pa
         note: None,
     });
     let events = node.events.clone();
-    let answer = crate::hands::ask(on, &why, &a.name, std::time::Duration::from_secs(crate::hands::ASK_WAIT), Some(pay), |ask| {
+    // The window shows the checkout of the session asking, whichever session acts on the site meanwhile.
+    let tab = session.map(crate::browse::tab_of);
+    let answer = crate::hands::ask(on, tab.as_deref(), &why, &a.name, std::time::Duration::from_secs(crate::hands::ASK_WAIT), Some(pay), |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
     })
@@ -364,8 +367,8 @@ async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, pay: crate::hands::Pa
 }
 
 /// A card goes into a checkout page only once the owner approved paying with it there. One approval covers the
-/// checkout's fields (number, expiry, code, name) on that page's site for `browse::CARD_GRANT_SECS`; a later purchase
-/// asks again.
+/// checkout's fields (number, expiry, code, name) on that page's site, in the asking session's own tab, for
+/// `browse::CARD_GRANT_SECS`; a later purchase, or another session's checkout, asks again.
 async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
     let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
     let (browser, on) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
@@ -378,12 +381,14 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    if crate::browse::card_granted(&on, &card.label) {
+    if crate::browse::card_granted(&on, &card.label, session) {
         return Ok(());
     }
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    ask_to_pay(node, a, &browser, crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
-    crate::browse::grant_card(&on, &card.label);
+    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
+    // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
+    // asks again.
+    crate::browse::grant_card(&on, &card.label, session);
     Ok(())
 }
 
@@ -399,7 +404,7 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
         .collect();
     sent.sort();
     let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent };
-    ask_to_pay(node, a, &route.site, pay).await
+    ask_to_pay(node, a, &route.site, None, pay).await
 }
 
 /// `["ask_owner", what the agent needs]`: the page needs the owner (a sign-in the vault has no login for, a check only a
@@ -438,7 +443,9 @@ async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, ses
         note: None,
     });
     let events = node.events.clone();
-    let answer = crate::hands::ask(&on, &why, &a.name, wait, None, |ask| {
+    // The window shows the asking session's page while the ask waits, whichever session acts on the site meanwhile.
+    let tab = crate::browse::tab_of(session);
+    let answer = crate::hands::ask(&on, Some(&tab), &why, &a.name, wait, None, |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
     })
@@ -1449,7 +1456,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/browse",
         renamed: &[],
-        description: "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; unbrowse_logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
+        description: "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; unbrowse_logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -1517,6 +1524,32 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         cli: "whoami",
         run: |node, a, _| Box::pin(async move { Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name })) }),
     },
+    Primitive {
+        tool: "unbrowse_report",
+        method: "POST",
+        path: "/v1/report",
+        renamed: &[],
+        description: "Report a problem with Unbrowse itself so it gets fixed. It becomes a public GitHub issue on unbrowse-ai/unbrowse; the node scrubs it first and the reply shows what it sent. Call it once per distinct problem, then carry on with your task, when: a result is for a different thing than you asked, such as another repo, item or page (kind wrong_data); ok: true came back with a block page, captcha, login wall, error message or no data (false_success); a call failed, or you needed a workaround to get what you wanted (failed); a call was far slower than it should be (slow); the node's answer or error was wrong or confusing (confusing). Never for a site that is simply down or a page that doesn't have what you want, and never with personal data: describe the problem, not the user's content. The node adds the route's shape (method, host, path, input names: never values) and your last error; give route_id when you have it. The reply's report says sent (with the issue), queued (offline; sent later), already_sent (counted once a day), limited, or off (the owner turned reports off).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "kind": { "type": "string", "enum": report::KINDS, "description": "wrong_data: a result for another thing than asked. false_success: ok: true with a block, captcha, error page or no data. failed: a call failed or needed a workaround. slow, confusing, other." },
+                "summary": { "type": "string", "description": "One line: what went wrong, e.g. 'unbrowse_do for github.com/superdesigndev/treg returned firecrawl/firecrawl'." },
+                "expected": { "type": "string", "description": "What you asked for or expected." },
+                "got": { "type": "string", "description": "What came back instead, trimmed. No personal data." },
+                "route_id": { "type": "string", "description": "The route the problem is with, when you have its id." },
+                "goal": { "type": "string", "description": "The goal you gave unbrowse_do, if it's part of the problem." },
+                "url": { "type": "string", "description": "The page you gave; only its scheme, host and path are kept." },
+                "tool": { "type": "string", "enum": report::TOOLS, "description": "The tool whose answer was wrong." },
+                "error": { "type": "string", "description": "The error the node gave, if there was one." }
+            },
+            "required": ["kind", "summary", "expected", "got"]
+        }),
+        returns: || r("ReportResult"),
+        sdk: &["report"],
+        cli: "report",
+        run: |node, a, args| Box::pin(async move { report::from_agent(node, &a.address, &args).await }),
+    },
 ];
 
 /// A string argument, empty when it isn't one.
@@ -1538,9 +1571,16 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
         return Err((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
     }
     let started = std::time::Instant::now();
-    let r = (p.run)(node, a, args).await;
+    let r = (p.run)(node, a, args.clone()).await;
     if let Some(t) = telemetry::tool(counted_as) {
         telemetry::tool_call(t, started.elapsed(), &r);
+    }
+    // What the agent's next report is probably about; and the node's own error, which it reports itself.
+    if p.tool != "unbrowse_report" {
+        report::observe(&a.address, p.tool, &args, &r);
+        if let Err((StatusCode::INTERNAL_SERVER_ERROR, m)) = &r {
+            report::internal_error(p.tool, args.get("route_id").and_then(Value::as_str), m);
+        }
     }
     r
 }

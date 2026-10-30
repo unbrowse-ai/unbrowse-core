@@ -106,4 +106,27 @@ mod tests {
             assert!(!p.get_code_at(n.reputation).await.unwrap().is_empty(), "{} reputation", n.name);
         }
     }
+
+    /// Arc finalizes each block as it commits it (Malachite BFT, "deterministic, sub-second"): its RPC serves the
+    /// `finalized` and `safe` blocks, and they are the head or a block behind it. The node counts a write once its
+    /// block is final (`rpc::finalized`), so on Arc that costs a read or two; if this ever fails, writes start waiting
+    /// out `FINALITY_TIMEOUT`. Measured on 31 October 2026: 0 blocks behind on most reads, 1 on a few, on both
+    /// networks. Needs the network: `cargo test -p unbrowse-node-app arc -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn arc_blocks_are_final_as_they_are_made() {
+        use alloy::eips::BlockNumberOrTag;
+        for n in NETWORKS {
+            let p = ProviderBuilder::new().connect_http(n.rpc.parse().unwrap());
+            for _ in 0..5 {
+                let head = p.get_block_number().await.unwrap();
+                for tag in [BlockNumberOrTag::Finalized, BlockNumberOrTag::Safe] {
+                    let at = p.get_block_by_number(tag).await.unwrap().unwrap_or_else(|| panic!("{} serves {tag}", n.name)).header.number;
+                    // Read after the head, so a block made between the two reads puts it ahead, never further behind.
+                    assert!(at + 2 >= head, "{}: the {tag} block {at} is more than two behind the head {head}", n.name);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    }
 }

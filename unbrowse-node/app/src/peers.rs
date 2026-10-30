@@ -452,7 +452,8 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
                 eprintln!("peers: couldn't announce {site}: {e}");
             }
         }
-        // The bodies it serves, once the handle is the node's: its own routes' and those it fetched (R7.18).
+        // The bodies it serves, once the handle is the node's: its own routes' and those it fetched (R7.18), with the
+        // store brought within its bound first, so nothing it is about to let go is announced.
         for _ in 0..50 {
             if seeder.net.get().is_some() {
                 break;
@@ -462,6 +463,15 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
         crate::share::provide_all(&seeder).await;
     });
     Ok(net)
+}
+
+/// Leaves the peer network cleanly, if the node is on it (`Net::stop`): every record it provides is withdrawn and the
+/// peers that may hold them are told, signed, that it is leaving, all within a couple of seconds. Every graceful stop
+/// goes through here: a signal asking the node to stop, and an update's hand-over to the next release.
+pub async fn leave(node: &Node) {
+    if let Some(net) = node.net.get() {
+        net.stop().await;
+    }
 }
 
 /// The node listed or delisted an entry: the next seeker is answered from the chain as it is now.
@@ -481,7 +491,8 @@ pub async fn provide(node: &Node, domain: &str) {
 
 /// How many routes the node may hold for others, from the `storage_gb` setting. A held listing is light metadata, so
 /// this is a generous per-route estimate rather than a true byte count (the pilot's stand-in; §7 leaves the accounting
-/// to the owner, R7.3).
+/// to the owner, R7.3). The route bodies the node keeps are counted in bytes, against the same setting, by the body
+/// store (`share::trim`): a held listing is a line in `held.json`, no body.
 fn max_held(storage_gb: f64) -> usize {
     const PER_ROUTE_KB: f64 = 64.0;
     ((storage_gb * 1_000_000.0 / PER_ROUTE_KB) as usize).max(1)

@@ -23,7 +23,7 @@ unbrowse-net = { path = "../crates/net" }
 # The engine's DevTools client, for the vault's passkey authenticator (passkey.rs).
 agent-browser-core = { path = "../../unbrowse-browser/core" }
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "signal"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 hex = "0.4"
@@ -31,6 +31,8 @@ getrandom = "0.3"
 zeroize = "1"
 sha3 = "0.10"
 url = "2"
+# The public suffix list: which part of a host in a bug report names the site, and which a tenant (report.rs).
+psl = "2"
 percent-encoding = "2"
 alloy = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "json"] }

@@ -163,8 +163,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         return Err(format!("{} is a login from this node's vault: only its owner or an agent of theirs can call with it", i.name));
     }
     let t0 = Instant::now();
-    // A failure comes back twice: as the caller is told it, and whole, for the owner's log.
+    // Whether the call failed even after the node walked the route's page again and rebuilt its chain: the site
+    // answered the walk, so the node, not the site, is the likelier fault, and it reports that itself.
+    let mut rewalked = false;
+    // A failure comes back twice: as the caller is told it, and whole, for the owner's log; and a third time as its
+    // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
+    let mut variant = None;
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who);
         let socket_url = route.socket.as_ref().map(|s| s.url.clone()).unwrap_or_default();
@@ -178,6 +183,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 if called.possible_commit {
                     ledger.sending(1);
                 }
+                variant = Some("Socket: the socket call failed".to_string());
                 (Err((e.clone(), e)), ledger)
             }
         }
@@ -195,10 +201,12 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             client = client.with_frames(sink);
         }
         let (answer, ledger) = client.call_with_ledger(&values);
+        rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
         if let Err(unbrowse_learn::ReplayError::Refused(why)) = &answer {
             refused = Some(why.clone());
         }
         let steps = route.graph.steps.len();
+        variant = answer.as_ref().err().map(|e| failure_variant(e, steps));
         (answer.map_err(|e| (told(&e, steps), e.to_string())), ledger)
     };
     let ms = t0.elapsed().as_millis() as u64;
@@ -227,6 +235,12 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
     record(&route, socket_before, ok, ms, whole.clone());
+    if let Some(v) = variant.as_deref().filter(|_| !ok) {
+        crate::report::note_failure(&route.id, v);
+        if rewalked {
+            crate::report::by_node("failed", "a route still failed after the node walked its page again", None, Some(&route), v);
+        }
+    }
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
@@ -296,6 +310,28 @@ fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
         E::Http(_) | E::Transport(_) => "a request did not complete".into(),
         E::BadUrl(_) => "a request of the route couldn't be made".into(),
         E::Refused(why) => format!("the call wasn't made: {why}"),
+    }
+}
+
+/// A failed call as a bug report may say it: the error's variant, the step and the status, and nothing the site
+/// said or was sent. A body, a reason in the site's words, a URL, an input's or a cookie's name: none of them.
+pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
+    use unbrowse_learn::ReplayError as E;
+    match e {
+        E::Failed { step, status, .. } => format!("Failed: step {step} of {steps} answered {status}"),
+        E::NotAnAnswer { status, .. } => format!("NotAnAnswer: the target answered {status}, not with an answer"),
+        E::NeedsBrowser { step, .. } => format!("NeedsBrowser: step {step} of {steps}"),
+        E::Unconfirmed { step, .. } => format!("Unconfirmed: step {step} of {steps}"),
+        E::SourceMissing { step, .. } => format!("SourceMissing: step {step} of {steps}"),
+        E::UnsupportedBody { step, .. } => format!("UnsupportedBody: step {step} of {steps}"),
+        E::BreaksBody { step, .. } => format!("BreaksBody: step {step} of {steps}"),
+        E::MissingInput(_) => "MissingInput".into(),
+        E::MissingMinted(_) => "MissingMinted".into(),
+        E::ShapeMismatch { .. } => "ShapeMismatch".into(),
+        E::Http(_) => "Http".into(),
+        E::Transport(_) => "Transport".into(),
+        E::BadUrl(_) => "BadUrl".into(),
+        E::Refused(_) => "Refused".into(),
     }
 }
 
@@ -534,6 +570,32 @@ mod tests {
         assert!(target.contains("DUMMY-BODY-2") && !target.contains("DUMMY-TOKEN-1"), "{target}");
         let transport = told(&ReplayError::Transport("error sending request for url (https://example.com/?session=DUMMY-TOKEN-1)".into()), 2);
         assert!(!transport.contains("DUMMY-TOKEN-1"));
+    }
+
+    /// What a bug report may say of a failed call is its variant, step and status: never the target's answer the
+    /// caller is told, the address, a reason in the site's words, nor an input's or cookie's name.
+    #[test]
+    fn a_failed_call_tells_a_bug_report_only_its_variant_and_status() {
+        use unbrowse_learn::ReplayError as E;
+        let site = "DUMMY-SITE-WORDS Dear John Smith, account 4111";
+        let errors = [
+            E::Failed { step: 2, url: "https://bank.example/acct/42?session=DUMMY-TOKEN-1".into(), status: 403, body: site.into() },
+            E::NotAnAnswer { status: 200, why: site.into() },
+            E::MissingInput("john_smith_email".into()),
+            E::MissingMinted("DUMMY-COOKIE".into()),
+            E::Refused(format!("bank.example: {site}")),
+            E::Transport(format!("https://bank.example/?session=DUMMY-TOKEN-1 {site}")),
+            E::NeedsBrowser { step: 1, url: "https://bank.example/acct/42".into(), loc: unbrowse_learn::Loc::Query("DUMMY-NAME".into()) },
+        ];
+        for e in &errors {
+            let v = failure_variant(e, 2);
+            for leak in ["DUMMY", "John", "bank", "4111", "session", "john_smith"] {
+                assert!(!v.contains(leak), "{leak} in {v}");
+            }
+        }
+        assert_eq!(failure_variant(&errors[0], 2), "Failed: step 2 of 2 answered 403");
+        assert_eq!(failure_variant(&errors[1], 2), "NotAnAnswer: the target answered 200, not with an answer");
+        assert!(told(&errors[0], 2).contains("DUMMY-SITE-WORDS"), "the caller is still told the target's answer");
     }
 
     /// An earlier step that writes makes the call a write: the retry advice never says "as it was" once it may have
