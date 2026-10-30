@@ -882,7 +882,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
 /// About what one of the node's ordinary writes takes: the gas below which the owner is told the node can't pay for
 /// its writes (`gas_short`). Each write is still checked against its own estimate as it is sent (`short_of`), and a
 /// claim is sized to what the node holds (`claim_fits`).
-const WRITE_GAS: u64 = 1_000_000;
+pub(crate) const WRITE_GAS: u64 = 1_000_000;
 /// The gas deploying the tokens, the pool, seeding it and Settlement take together, with room.
 const DEPLOY_GAS: u64 = 14_000_000;
 
@@ -975,7 +975,7 @@ pub struct GasShort {
 
 /// What an address that can't pay a write's gas on a live network is told: how much it has, about how much the write
 /// needs, and where it gets more. Arc's gas is USDC, 18 decimals at the native level.
-fn needs_gas(net: &arc::Network, who: Address, have: U256, need: U256) -> String {
+pub(crate) fn needs_gas(net: &arc::Network, who: Address, have: U256, need: U256) -> String {
     let get = match net.faucet {
         Some(f) => format!("get {} USDC (its gas) for {who:#x} from {f}", net.name),
         None => format!("send USDC (its gas) to {who:#x} on {}", net.name),

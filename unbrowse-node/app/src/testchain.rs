@@ -293,7 +293,18 @@ impl Sponsor {
                     Json(serde_json::json!({ "owner": owner.address().to_string(), "signature": format!("0x{}", hex::encode(sig.as_bytes())) }))
                 }),
             )
-            .route("/sponsor/v1/terms", get(|State(c): State<Ctx>| async move { Json(c.state.lock().unwrap().terms.clone()) }))
+            .route(
+                "/sponsor/v1/terms",
+                get(|State(c): State<Ctx>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    let st = c.state.lock().unwrap();
+                    let mut t = st.terms.clone();
+                    // With `?node=`, what is left of that node's budget, as landing PR #7's sponsor answers.
+                    if let Some(left) = q.get("node").and_then(|n| n.parse::<Address>().ok()).and_then(|n| st.budgets.get(&n)) {
+                        t["left_usdc"] = serde_json::json!(chain::gas_f(*left));
+                    }
+                    Json(t)
+                }),
+            )
             .route(
                 "/sponsor/v1/signup",
                 post(|State(c): State<Ctx>, Json(b): Json<serde_json::Value>| async move { signup(&c, b["node"].as_str().unwrap().parse().unwrap()).await }),
@@ -376,7 +387,10 @@ impl Sponsor {
                     let price = p.get_gas_price().await.unwrap();
                     let need = U256::from(gas) * U256::from(price);
                     if need > left {
-                        return no(402, format!("out of budget: needs {} USDC of gas, {} left", chain::gas_f(need), chain::gas_f(left)));
+                        let (code, mut body) = no(402, "out of budget");
+                        body["need_usdc"] = serde_json::json!(chain::gas_f(need));
+                        body["left_usdc"] = serde_json::json!(chain::gas_f(left));
+                        return (code, body);
                     }
                     let r = run.send().await.unwrap().get_receipt().await.unwrap();
                     let cost = U256::from(r.gas_used) * U256::from(r.effective_gas_price);
