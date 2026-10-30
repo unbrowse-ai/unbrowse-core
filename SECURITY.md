@@ -79,6 +79,25 @@ The Chrome-shaped replay transport speaks BoringSSL, which takes a root list but
 list (`webpki-root-certs`). That list is held at a version without the distrusted root. A test checks that no list
 the node carries holds the key of the root those intermediates chain to (`tls::no_bundled_root_holds_a_distrusted_key`).
 
+### Updates
+
+A release node installs only what Unbrowse's release key signed (`unbrowse-node/app/src/update.rs`): the manifest in
+the npm package is checked against `manifest.sig` and the Ed25519 public key `RELEASE_KEY`, and each package against
+the sha512 the manifest names. So a compromised registry, mirror or certificate can withhold an update but not
+install one. Every read from the registry is size-bounded, a package unpacks to files and folders only (a link or a
+path outside its folder is refused), and an older signed manifest never lowers the network's `min_version` the node
+kept. A build from source never updates itself. More: [docs/guides/updates.md](docs/guides/updates.md).
+
+### What isn't defended
+
+- **Answers.** No one re-runs a call to check what a route answered. The contract pays a line the payer's agent signed
+  as passed; a wrong but well-formed answer is the caller's to catch. Forfeiting a bond for provable fraud is written
+  and tested (`Bond.forfeit`) but nothing triggers it ([unbrowse-settlement/README.md](unbrowse-settlement/README.md)).
+- **The chain.** Settlement is only as sound as the chain it runs on. Calls to routes a node already holds go
+  straight to the site and need no chain.
+- **Domains.** The contract's admin binds a domain to the owner its escrow pays, by hand, until DNSSEC proofs replace
+  it ([MONEY.md](docs/MONEY.md)).
+
 ### References
 
 1. Meta, [How We Built Safety Into Muse](https://research.meta.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse), 8 September 2026.
