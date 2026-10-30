@@ -95,12 +95,12 @@ marked `over_max` in `search`, and refused by `call` (`payment_required`, naming
 ```python
 r = node.do("search flights", url="https://example-air.com/?from=SIN")
 if r.how == "network":
-    print(r.entry.fee, r.result.paid_unb)  # paid by the node, once
+    print(r.entry.fee, r.result.paid_usdc)  # paid by the node, once
 elif r.network_skipped:
     print(r.network_skipped.why)
 ```
 
-A listed or network route charges its fee only when the call passes (`paid_unb` on the result). `pays_usd=` and
+A listed or network route charges its fee only when the call passes (`paid_usdc` on the result, in USDC; `paid_unb` is the same amount under its old name). `pays_usd=` and
 `pays=` from older code are still accepted, ignored and warned about (`DeprecationWarning`). The owner's per-fetch
 maximum is set on the node (`unbrowse max-fetch 0.1`, or the window's Settings); this package has no owner client.
 

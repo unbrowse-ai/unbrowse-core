@@ -358,7 +358,8 @@ pub fn delete_route(id: &str) -> Result<(), String> {
     fs::remove_file(routes_dir().join(format!("{id}.json"))).map_err(|e| e.to_string())
 }
 
-/// One thing the node did. Amounts are UNB (negative out of the deposit, positive in).
+/// One thing the node did. Amounts are what moved (negative out, positive in): USDC for fees, deposits and earnings,
+/// UNB for the bond. The field is still named `unb` for the files and replies that already carry it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Activity {
     pub at: u64,
@@ -551,6 +552,22 @@ impl Pricing {
         let rounded = (moved * 1e6).round() / 1e6;
         rounded.clamp(self.floor, self.ceiling.max(self.floor))
     }
+
+    /// Whether an auto-priced node looks at its fee in `epoch`: once an epoch, the first look after the last.
+    pub fn due(&self, epoch: u64) -> bool {
+        self.auto && epoch > self.epoch
+    }
+
+    /// This epoch's look: records it (the epoch, the block it ended on and the paid fetches it counted) and gives the
+    /// fee to set, if it moves. The record is saved before the fee is sent, so the look happens once an epoch however
+    /// the send ends: a send that landed but answered an error is never followed by a second step from the fee it set.
+    pub fn look(&mut self, epoch: u64, block: u64, lines: u64, fee: f64, market: Option<f64>, listed: bool) -> Option<f64> {
+        let next = self.next_fee(fee, lines, market);
+        self.epoch = epoch;
+        self.block = block;
+        self.lines = lines;
+        (listed && fee > 0.0 && (next - fee).abs() > 1e-9).then_some(next)
+    }
 }
 
 pub fn load_pricing() -> Pricing {
@@ -652,6 +669,23 @@ mod pricing_tests {
         assert_eq!(after(5).next_fee(0.1, 1, Some(0.5)), 0.09, "a dearer market changes nothing");
         assert_eq!(after(3).next_fee(0.1, 5, Some(0.02)), 0.11, "gaining sales raises it, whatever others charge");
         assert_eq!(after(4).next_fee(0.1, 4, Some(0.02)), 0.1, "steady demand holds it");
+    }
+
+    /// A look moves the fee one step and is recorded before the fee is sent: a `setFee` that landed but answered an
+    /// error, retried a minute later, finds the epoch already looked at, so the fee never compounds within an epoch.
+    #[test]
+    fn auto_pricing_moves_the_fee_once_per_epoch() {
+        let mut p = after(3);
+        assert!(p.due(7));
+        assert_eq!(p.look(7, 100, 5, 0.1, None, true), Some(0.11), "more demand: up a tenth");
+        // The send landed (the chain's fee is 0.11 now) and errored. The next pass, same epoch, same demand:
+        assert!(!p.due(7), "the epoch is recorded before the send");
+        // Had it looked again it would have moved from the new fee once more, to 0.121.
+        assert_eq!(p.next_fee(0.11, 5, None), 0.11, "and against this epoch's record, the same demand holds the fee");
+        assert!(p.due(8), "the next epoch looks again");
+        assert_eq!(p.look(8, 200, 5, 0.11, None, true), None, "steady demand holds it");
+        assert_eq!(p.look(9, 300, 0, 0.11, None, false), None, "nothing listed: nothing to send");
+        assert_eq!((p.epoch, p.block, p.lines), (9, 300, 0));
     }
 
     #[test]

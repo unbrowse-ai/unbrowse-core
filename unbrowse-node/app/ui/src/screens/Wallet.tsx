@@ -247,7 +247,7 @@ function Header({ actions }: { actions?: React.ReactNode }) {
       <PageHeaderRow>
         <PageHeaderContent>
           <PageHeaderTitle className="max-sm:type-heading">Wallet</PageHeaderTitle>
-          <PageHeaderDescription>Your agents pay detail fees from the deposit; what your routes earn is claimed into your wallet. All in test UNB on the local chain.</PageHeaderDescription>
+          <PageHeaderDescription>Your agents pay detail fees in USDC from the deposit; what your routes earn is claimed into your wallet. The bond is UNB. Test tokens on the local chain.</PageHeaderDescription>
         </PageHeaderContent>
         {actions && <PageHeaderActions>{actions}</PageHeaderActions>}
       </PageHeaderRow>

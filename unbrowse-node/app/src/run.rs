@@ -49,6 +49,9 @@ pub struct CallEvent {
     pub agent_index: Option<u32>,
     pub ok: Option<bool>,
     pub ms: Option<u64>,
+    /// What the call paid, in USDC.
+    pub paid_usdc: Option<f64>,
+    /// The same as `paid_usdc`, under the name older windows and SDKs read.
     pub paid_unb: Option<f64>,
     pub at: u64,
     /// When, in milliseconds: a burst's wall time is read from these.
@@ -67,6 +70,7 @@ impl CallEvent {
             agent_index,
             ok: None,
             ms: None,
+            paid_usdc: None,
             paid_unb: None,
             at: store::now(),
             at_ms: now_ms(),
@@ -74,14 +78,14 @@ impl CallEvent {
     }
 
     /// The same call answered.
-    pub fn end(&self, res: &CallResult, paid_unb: Option<f64>) -> Self {
-        CallEvent { phase: "end", ok: Some(res.ok), ms: Some(res.ms), paid_unb, at: store::now(), at_ms: now_ms(), ..self.clone() }
+    pub fn end(&self, res: &CallResult, paid: Option<f64>) -> Self {
+        CallEvent { phase: "end", ok: Some(res.ok), ms: Some(res.ms), paid_usdc: paid, paid_unb: paid, at: store::now(), at_ms: now_ms(), ..self.clone() }
     }
 
     /// The same call, failed before the site answered (no such route, a missing input, the node's own error).
     pub fn failed(&self) -> Self {
         let ms = now_ms().saturating_sub(self.at_ms);
-        CallEvent { phase: "end", ok: Some(false), ms: Some(ms), paid_unb: None, at: store::now(), at_ms: now_ms(), ..self.clone() }
+        CallEvent { phase: "end", ok: Some(false), ms: Some(ms), paid_usdc: None, paid_unb: None, at: store::now(), at_ms: now_ms(), ..self.clone() }
     }
 }
 

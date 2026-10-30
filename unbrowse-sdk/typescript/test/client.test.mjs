@@ -44,7 +44,7 @@ function answer(req, body) {
       if (body.goal === "search HN comments") return [200, { how: "learned", picked_by: "judge", route: { ...hn, id: "hn-comments", what: body.goal }, result: call, route_failed: { route_id: "old-comments", error: "the site answered 404" } }];
       if (body.goal === "search flights") {
         const entry = { id: "0x" + "b".repeat(64), contributor: "0xfed", fee: 0.02, listed_as: { site: "example-air.com", what: "Search flights" } };
-        return [200, { how: "network", entry, result: { ...call, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } } }];
+        return [200, { how: "network", entry, result: { ...call, paid_usdc: 0.02, paid_unb: 0.02, network: { entry_id: entry.id, cached: false } } }];
       }
       if (body.goal === "search hotels") {
         const skipped = { entries: [{ entry_id: "0x" + "c".repeat(64), fee_usdc: 0.4 }], max_fetch_usdc: 0.05, why: "1 route other contributors list for this site do this, but the cheapest costs 0.4 USDC to fetch, over the owner's maximum of 0.05 USDC a fetch" };
@@ -140,7 +140,7 @@ test("do calls the route that does the goal, sending nothing about payment", asy
   assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" } });
   assert.equal(r.how, "called");
   assert.equal(r.route.id, "hn-search");
-  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
+  assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
   assert.equal(r.pickedBy, null);
   assert.equal(r.routeFailed, null);
   assert.equal(r.networkSkipped, null);
@@ -151,7 +151,8 @@ test("do answers with another contributor's route the node paid for itself", asy
   assert.equal(r.how, "network");
   assert.deepEqual(r.entry, { id: "0x" + "b".repeat(64), contributor: "0xfed", fee: 0.02, listedAs: { site: "example-air.com", what: "Search flights" } });
   assert.equal(r.result.ok, true);
-  assert.equal(r.result.paidUnb, 0.02);
+  assert.equal(r.result.paidUsdc, 0.02);
+  assert.equal(r.result.paidUnb, 0.02, "the old name still reads the same amount");
 });
 
 test("do says which routes it passed over for costing more than the owner's maximum", async () => {
@@ -186,7 +187,7 @@ test("do without a url or a route, or with routes on two sites, throws", async (
 test("call sends inputs as strings, and nothing about payment", async () => {
   const r = await node().call("hn-search", { q: "tauri", page: 2, tags: true }, { paysUsd: 12.5 });
   assert.deepEqual(last().body, { inputs: { q: "tauri", page: "2", tags: "true" } });
-  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
+  assert.deepEqual(r, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
 });
 
 test("a call that does not pass resolves with what to do next", async () => {
