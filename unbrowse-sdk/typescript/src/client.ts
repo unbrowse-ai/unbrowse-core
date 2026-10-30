@@ -1,6 +1,8 @@
 import { Browser, type BrowserOptions } from "./browser.js";
+import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
+import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
-import type { BrowseReply, CallOptions, CallResult, Card, Cut, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Route, Truncated, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, Card, Cut, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -15,59 +17,82 @@ export type UnbrowseNodeOptions = {
   fetch?: typeof globalThis.fetch;
 };
 
+// The converters below read the node's wire records (generated.ts, from agent-api.json) into this package's camel
+// case. They take the wire types, so a field the node renames or drops fails to compile here rather than reading as
+// undefined; the fallbacks are for a node older than the manifest.
+
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 
-function toRoute(r: any): Route {
+function toRoute(r: W.Route): Route {
+  if ("remote" in r) {
+    // Another node's site and goal are its lister's words, unchecked: the node keeps them under `listed_as`, never
+    // under the keys its own routes are described by, and so does this.
+    return {
+      id: String(r.id),
+      site: "",
+      what: "",
+      remote: true,
+      ...(r.listed_as && { listedAs: { site: r.listed_as.site ?? "", what: r.listed_as.what ?? "" } }),
+      contributor: r.contributor,
+      fee: r.fee,
+      ...(typeof r.over_max === "string" && { overMax: r.over_max }),
+    };
+  }
   return {
     id: String(r.id),
     site: r.site ?? "",
     what: r.what ?? "",
-    remote: r.remote === true,
+    remote: false,
     ...(r.method !== undefined && { method: r.method }),
     ...(r.path !== undefined && { path: r.path }),
     ...(r.write !== undefined && { write: r.write }),
     ...(r.listed !== undefined && { listed: r.listed }),
     ...(r.yours !== undefined && { yours: r.yours }),
     ...(Array.isArray(r.inputs) && { inputs: r.inputs }),
-    ...(r.contributor !== undefined && { contributor: r.contributor }),
-    ...(r.fee !== undefined && { fee: r.fee }),
-    ...(typeof r.over_max === "string" && { overMax: r.over_max }),
   };
 }
 
-function toSkipped(s: any): NetworkSkipped | null {
+function toSkipped(s: W.NetworkSkipped | undefined): NetworkSkipped | null {
   if (!s || !Array.isArray(s.entries)) return null;
-  return { entries: s.entries.map((e: any) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), why: str(s.why) ?? "" };
+  return { entries: s.entries.map((e) => ({ entryId: String(e.entry_id), feeUsdc: Number(e.fee_usdc) })), maxFetchUsdc: Number(s.max_fetch_usdc), why: str(s.why) ?? "" };
 }
 
-function toTruncated(t: any): Truncated | null {
+function toTruncated(t: W.Truncated | null | undefined): Truncated | null {
   if (!t || typeof t !== "object") return null;
   const cuts: Cut[] = Array.isArray(t.cuts)
-    ? t.cuts.map((c: any) => ({ at: String(c.at ?? ""), kept: Number(c.kept ?? 0), total: Number(c.total ?? 0), unit: c.unit === "chars" ? "chars" : "items" }))
+    ? t.cuts.map((c: W.Cut) => ({ at: String(c.at ?? ""), kept: Number(c.kept ?? 0), total: Number(c.total ?? 0), unit: c.unit === "chars" ? "chars" : "items" }))
     : [];
   return { keptBytes: Number(t.kept_bytes ?? 0), totalBytes: Number(t.total_bytes ?? 0), cuts, whole: str(t.whole), note: str(t.note) ?? "" };
 }
 
-function toCall<T>(r: any): CallResult<T> {
+function toFailure(f: W.RouteFailure | undefined): RouteFailure | null {
+  if (!f) return null;
+  // A network entry that failed is named by its entry; the public shape has one id for either.
+  return { routeId: String("route_id" in f ? f.route_id : f.entry_id), error: str(f.error) };
+}
+
+function toCall<T>(r: W.CallResult): CallResult<T> {
   // A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
   const paid = typeof r.paid_usdc === "number" ? r.paid_usdc : typeof r.paid_unb === "number" ? r.paid_unb : null;
   return {
     ok: r.ok === true,
     ms: r.ms ?? 0,
-    data: r.data ?? null,
+    data: (r.data ?? null) as T | null,
     truncated: toTruncated(r.truncated),
     error: str(r.error),
     paidUsdc: paid,
     paidUnb: paid,
     possibleCommit: r.possible_commit === true,
     retry: r.retry ?? null,
-    remote: r.remote === true,
+    // Every call runs on this node: a network route's body is fetched and run here (`network.ran_on` says so), so
+    // the node sends no `remote` on a call.
+    remote: false,
   };
 }
 
 const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
 
-function toLearned(r: any): LearnedRoute {
+function toLearned(r: W.LearnedRoute): LearnedRoute {
   return { routeId: r.route_id, what: r.what ?? "", inputs: r.inputs ?? [], write: r.write === true };
 }
 
@@ -102,9 +127,15 @@ export class UnbrowseNode {
     return send(this.line, method, path, { body, signal, timeoutMs });
   }
 
+  /** One agent primitive, as its `/v1` route takes it, answering the node's wire record. */
+  private async primitive<P extends keyof AgentPrimitives>(tool: P, args: PrimitiveArgs<P>, signal?: AbortSignal, timeoutMs?: number): Promise<PrimitiveResult<P>> {
+    const req = primitiveRequest(tool, args);
+    return this.request(req.method, req.path, req.body, signal, timeoutMs);
+  }
+
   /** Which agent key this client holds, and the node it's live on. A cheap way to check the setup. */
   async whoami(): Promise<Whoami> {
-    return this.request("GET", "/v1/whoami");
+    return this.primitive("unbrowse_whoami", {});
   }
 
   /**
@@ -113,7 +144,7 @@ export class UnbrowseNode {
    * every local route.
    */
   async search(query = ""): Promise<Route[]> {
-    const r = await this.request("GET", `/v1/routes?q=${encodeURIComponent(query)}`);
+    const r = await this.primitive("unbrowse_search", { query });
     return (r?.routes ?? []).map(toRoute);
   }
 
@@ -127,17 +158,15 @@ export class UnbrowseNode {
    * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
-    const body: Record<string, unknown> = { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}) };
-    const r = await this.request("POST", "/v1/do", body, opts.signal);
-    const routeFailed = r.route_failed ? { routeId: String(r.route_failed.route_id), error: str(r.route_failed.error) } : null;
-    const networkSkipped = toSkipped(r.network_skipped);
-    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped };
+    const r = await this.primitive("unbrowse_do", { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}) }, opts.signal);
+    const routeFailed = toFailure(r.route_failed);
+    if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped) };
     if (r.how === "network") {
-      const e = r.entry ?? {};
-      const entry = { id: String(e.id ?? ""), contributor: e.contributor ?? "", fee: Number(e.fee ?? 0), listedAs: { site: e.listed_as?.site ?? "", what: e.listed_as?.what ?? "" } };
-      return { how: "network", entry, result: toCall<T>(r.result ?? {}), routeFailed };
+      const e = r.entry;
+      const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" } };
+      return { how: "network", entry, result: toCall<T>(r.result), routeFailed };
     }
-    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result ?? {}), pickedBy: str(r.picked_by), routeFailed, networkSkipped };
+    return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped) };
   }
 
   /**
@@ -147,13 +176,12 @@ export class UnbrowseNode {
    * refused (`payment_required`), naming both.
    */
   async call<T = Json>(routeId: string, inputs: Record<string, string | number | boolean> = {}, opts: CallOptions = {}): Promise<CallResult<T>> {
-    const body: Record<string, unknown> = { inputs: inputStrings(inputs) };
-    return toCall<T>(await this.request("POST", `/v1/routes/${encodeURIComponent(routeId)}/call`, body, opts.signal));
+    return toCall<T>(await this.primitive("unbrowse_call", { route_id: routeId, inputs: inputStrings(inputs) }, opts.signal));
   }
 
   /** Logins saved on the node, as references (`vault:<site>:<account>`). Values never leave the node. */
   async logins(): Promise<Login[]> {
-    const r = await this.request("GET", "/v1/logins");
+    const r = await this.primitive("unbrowse_logins", {});
     return r?.logins ?? [];
   }
 
@@ -163,7 +191,7 @@ export class UnbrowseNode {
    * the payment first. Card numbers never leave the node.
    */
   async cards(): Promise<Card[]> {
-    const r = await this.request("GET", "/v1/logins");
+    const r = await this.primitive("unbrowse_logins", {});
     return r?.cards ?? [];
   }
 
@@ -177,7 +205,7 @@ export class UnbrowseNode {
 
   /** @internal One raw browse command, as `POST /v1/browse` takes it. */
   async browse(args: string[], opts: { site?: string; goal?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<BrowseReply> {
-    const r = await this.request("POST", "/v1/browse", { do: args, site: opts.site ?? "", goal: opts.goal ?? "" }, opts.signal, opts.timeoutMs);
+    const r = await this.primitive("unbrowse_browse", { do: args, site: opts.site ?? "", goal: opts.goal ?? "" }, opts.signal, opts.timeoutMs);
     return {
       site: r.site ?? "",
       output: r.output ?? "",
