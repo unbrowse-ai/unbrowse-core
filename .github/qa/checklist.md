@@ -46,7 +46,11 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
     and `["snapshot", "-i"]` in `qa-a`, then in `qa-b`, then in `qa-a` again: `qa-a` always reads the checkboxes page
     (checkboxes in its snapshot) and `qa-b` the dropdown page, never each other's. Neither reply's `learned` names a
     route the other session's steps made. `["close"]` in `qa-b`, then `["get", "url"]` in `qa-a` still answers the
-    checkboxes page.
+    checkboxes page. `["close"]` in a session `qa-c` that never opened a page there (site
+    `the-internet.herokuapp.com`) closes nothing, and `["get", "url"]` in `qa-a` still answers the checkboxes page. In
+    `qa-a`, `["open", "https://the-internet.herokuapp.com/windows"]`, `["find", "text", "Click Here", "click"]`, then
+    `["get", "url"]` answers the new window's page (`/windows/new`), while `["get", "url"]` in `qa-b`'s session, once
+    it opens a page again, answers its own.
 11. **a long script returns or times out clearly.** In session `qa-a`, `["eval", "--timeout", "45000",
     "new Promise(r => setTimeout(() => r('waited'), 35000))"]` answers `waited`. `["eval", "new Promise(r =>
     setTimeout(r, 40000))"]` answers an error saying the script didn't finish within 30 s, not "Resource temporarily
