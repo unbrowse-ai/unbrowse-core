@@ -54,6 +54,26 @@ pub struct Ask {
     pub agent: String,
     pub asked_at: u64,
     pub expires_at: u64,
+    /// A payment the owner is asked to approve, when the ask is one: done approves it, declined refuses it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pay: Option<Pay>,
+}
+
+/// A payment with a card from the vault, as the owner is asked to approve it. The node can't read what a checkout
+/// costs, so the owner reads the amount where it is: on the page, which the window shows live, or, for a route call
+/// with no page, in the values the call sends.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Pay {
+    /// The card, as the owner knows it: its label and last four digits.
+    pub card: String,
+    /// The site the card goes to.
+    pub merchant: String,
+    /// What the route does, for a route call; none for a page in the browser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// The call's other values (`name: value`), for a route call.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
 }
 
 /// How an ask ended.
@@ -99,18 +119,25 @@ pub fn parse_ask(args: &[String]) -> Result<(String, Duration), String> {
     Ok((why.chars().take(300).collect(), Duration::from_secs(wait.clamp(ASK_LEAST, ASK_MOST))))
 }
 
-/// Waits for the owner to give `site`'s page back, up to `wait`. `told` hears the ask once it is waiting.
-pub async fn ask(site: &str, why: &str, agent: &str, wait: Duration, told: impl FnOnce(&Ask)) -> Answer {
+/// Waits for the owner to give `site`'s page back, up to `wait`, or to answer the payment `pay` asks them to approve.
+/// `told` hears the ask once it is waiting.
+pub async fn ask(site: &str, why: &str, agent: &str, wait: Duration, pay: Option<Pay>, told: impl FnOnce(&Ask)) -> Answer {
     let (tx, rx) = oneshot::channel();
     let now = store::now();
     let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs() };
-    let id = a.id.clone();
+    let a = Ask { id: format!("ask-{now}-{n}"), site: site.to_string(), why: why.to_string(), agent: agent.to_string(), asked_at: now, expires_at: now + wait.as_secs(), pay };
     ASKS.lock().unwrap().push((a.clone(), tx));
+    // The ask leaves the list however the wait ends: answered, timed out, or dropped because the agent's request went
+    // away. Left behind, it would hold the site's page for an agent that is no longer waiting.
+    struct Leaves(String);
+    impl Drop for Leaves {
+        fn drop(&mut self) {
+            ASKS.lock().unwrap().retain(|(a, _)| a.id != self.0);
+        }
+    }
+    let _leaves = Leaves(a.id.clone());
     told(&a);
-    let answer = tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer);
-    ASKS.lock().unwrap().retain(|(a, _)| a.id != id);
-    answer
+    tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer)
 }
 
 /// Answers every ask waiting on `site`; returns how many there were.
@@ -590,14 +617,25 @@ pub async fn give_back(site: &str, how: Answer, events: &Events) -> Result<Value
         held.retain(|s| s != site);
         before != held.len()
     };
-    crate::learn::end_flow(site);
+    // Approving a payment leaves the page as the agent had it: the flow it is learning carries on through the
+    // checkout. Only a turn in which the owner held the page (and may have typed into it) is cut out of the flow.
+    let paying = ASKS.lock().unwrap().iter().any(|(a, _)| a.site == site && a.pay.is_some());
+    if was_held || !paying {
+        crate::learn::end_flow(site);
+    }
     let answered = answer(site, how);
     if was_held || answered > 0 {
+        let what = match (paying, how == Answer::Declined) {
+            (true, false) => "Approved the payment",
+            (true, true) => "Declined the payment",
+            (false, false) => "Gave the page back",
+            (false, true) => "Gave the page back without doing it",
+        };
         store::log_activity(&Activity {
             at: store::now(),
             who: "You".into(),
             site: site.to_string(),
-            what: if how == Answer::Declined { "Gave the page back without doing it" } else { "Gave the page back" }.into(),
+            what: what.into(),
             kind: "hands".into(),
             result: if how == Answer::Declined { "declined" } else { "done" }.into(),
             ms: None,
@@ -617,7 +655,9 @@ pub async fn list() -> Value {
     let asks = asks();
     let mut sites = crate::browse::open_sites();
     for a in &asks {
-        if !sites.contains(&a.site) {
+        // A route call's payment has no page: the window shows the ask alone.
+        let pageless = a.pay.as_ref().is_some_and(|p| p.route.is_some());
+        if !sites.contains(&a.site) && !pageless {
             sites.push(a.site.clone());
         }
     }
@@ -690,7 +730,7 @@ mod tests {
     async fn an_ask_waits_for_the_owner_and_holds_the_page_meanwhile() {
         let told = Arc::new(Mutex::new(None));
         let t = told.clone();
-        let waiting = tokio::spawn(async move { ask("wait.example", "sign in", "agent", Duration::from_secs(30), move |a| *t.lock().unwrap() = Some(a.clone())).await });
+        let waiting = tokio::spawn(async move { ask("wait.example", "sign in", "agent", Duration::from_secs(30), None, move |a| *t.lock().unwrap() = Some(a.clone())).await });
         while told.lock().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -710,7 +750,7 @@ mod tests {
     #[tokio::test]
     async fn an_ask_nobody_answers_ends_with_no_answer() {
         let started = Instant::now();
-        let answer = ask("late.example", "pass the check", "agent", Duration::from_millis(150), |_| {}).await;
+        let answer = ask("late.example", "pass the check", "agent", Duration::from_millis(150), None, |_| {}).await;
         assert_eq!(answer, Answer::NoAnswer);
         assert!(started.elapsed() >= Duration::from_millis(150), "it waited the whole time");
         assert!(!asks().iter().any(|a| a.site == "late.example"), "a lapsed ask leaves the list");
@@ -719,12 +759,42 @@ mod tests {
 
     #[tokio::test]
     async fn the_owner_can_decline() {
-        let waiting = tokio::spawn(ask("no.example", "sign in", "agent", Duration::from_secs(30), |_| {}));
+        let waiting = tokio::spawn(ask("no.example", "sign in", "agent", Duration::from_secs(30), None, |_| {}));
         while !asks().iter().any(|a| a.site == "no.example") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         answer("no.example", Answer::Declined);
         assert_eq!(waiting.await.unwrap(), Answer::Declined);
+    }
+
+    /// An agent that stops waiting (its request went away) takes its ask with it: the page is the agents' again.
+    #[tokio::test]
+    async fn an_ask_nobody_waits_for_leaves_the_list() {
+        let waiting = tokio::spawn(ask("gone.example", "sign in", "agent", Duration::from_secs(30), None, |_| {}));
+        while !asks().iter().any(|a| a.site == "gone.example") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        waiting.abort();
+        let _ = waiting.await;
+        assert!(!asks().iter().any(|a| a.site == "gone.example"));
+        assert!(busy("gone.example").is_none());
+    }
+
+    /// A payment ask carries what the owner approves (the card, the site, and for a route what it does and sends),
+    /// and an ordinary ask carries none of it.
+    #[tokio::test]
+    async fn a_payment_ask_shows_the_owner_what_they_approve() {
+        let pay = Pay { card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()] };
+        let waiting = tokio::spawn(ask("pay.example", "approve paying", "agent", Duration::from_secs(30), Some(pay.clone()), |_| {}));
+        while !asks().iter().any(|a| a.site == "pay.example") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let shown = serde_json::to_value(asks().into_iter().find(|a| a.site == "pay.example").unwrap()).unwrap();
+        assert_eq!(shown["pay"], json!({ "card": "visa (card ending 4242)", "merchant": "pay.example", "route": "buy tickets", "inputs": ["qty: 2"] }));
+        answer("pay.example", Answer::Done);
+        assert_eq!(waiting.await.unwrap(), Answer::Done);
+        let plain = Ask { id: "a".into(), site: "s.example".into(), why: "sign in".into(), agent: "x".into(), asked_at: 0, expires_at: 1, pay: None };
+        assert!(serde_json::to_value(plain).unwrap().get("pay").is_none());
     }
 
     #[test]
