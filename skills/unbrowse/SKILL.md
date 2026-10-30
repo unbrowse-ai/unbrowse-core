@@ -47,9 +47,10 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
 The same goal words find the same route, so keep using the words you started with. If routes on two sites do the
 goal, the node asks for `url` to say which.
 
-If a call spends money on the site, pass `pays_usd`: above your key's threshold it waits for the owner (up to five
-minutes; no answer declines). A listed route costs its detail fee in UNB, charged only if the call passes. A write
-that fails is never retried for you: read `result.retry` (`as_is`, `check_first`, `never`) before sending it again.
+Nothing waits for the owner. Another contributor's route costs its fetch fee in USDC, which the node pays by itself,
+once, up to the owner's per-fetch maximum; a route over it is skipped (`network_skipped` in an `unbrowse_do` reply,
+`over_max` in a search) and calling it is refused, naming both. A write that fails is never retried for you: read
+`result.retry` (`as_is`, `check_first`, `never`) before sending it again.
 
 ## Logins
 

@@ -95,8 +95,8 @@ the node carries holds the key of the root those intermediates chain to (`tls::n
 - **Certificates.** An HTTPS client of the node accepting a certificate the operating system rejects.
 - **Egress.** A call of the node's following a public name to an address inside the owner's network while
   Reach private networks is off.
-- **The agent API.** A request on 127.0.0.1 that acts without a valid token, an agent acting beyond its key's cap,
-  expiry or approval threshold, or a page in a browser reaching the node or the web window's server.
+- **The agent API.** A request on 127.0.0.1 that acts without a valid token, an agent acting beyond its key's cap
+  or expiry, the node paying more for one route's fetch than the owner's per-fetch maximum, or a page in a browser reaching the node or the web window's server.
 - **Sessions.** Cookies or tokens from the jar leaving the node, or a route sending them to a host they weren't
   issued for.
 - **The browser.** Capture recording a secret field's value, or a browse command that escapes the site's profile.
