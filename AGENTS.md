@@ -137,6 +137,23 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
 - **Pages are the browser's job; calls are the node's.** A route is the site's
   API surface. The goal page is kept only when the goal is a page.
 
+## Review: when to ping steefpls
+
+steefpls, 29 October 2026: "If its been reviewed and doesnt need my decision, merge. If its product direction, ping
+me." Lewis, 31 October 2026: ping him only for important things, not over and over. The papers repo's `AGENTS.md` says
+the same.
+
+- **Ping him only for a decision that is still open and that Lewis hasn't made:** product direction (what Unbrowse
+  builds or sells, for whom, launch gates, customer prices), token and money rules (supply, allocation, the fee split,
+  the bond, the burn, bounties, rewards, who pays or earns what), and the constitution.
+- **Building a decision Lewis already made isn't a ping.** That covers an adopted spec section, or his word in a
+  session, carried into the node, the contracts or the SDKs. It holds even when the change moves who pays what.
+- **Questions go to Lewis.** That covers a design trade-off, a gap you found, how to build a decision, and anything
+  you're unsure about. Ask him in the session; don't ping steefpls to find out.
+- **One ping per PR.** @-mention steefpls once, in the PR's description, with every question he needs to answer listed
+  there, and request his review. Never @-mention him in a follow-up comment, a rebase note, a status update or another
+  PR about the same decision: edit the description instead. Write his name without the `@` anywhere else.
+
 ## Anti-patterns
 
 - Driving a daemon when a library call will do.
