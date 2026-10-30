@@ -64,10 +64,10 @@ the rewards reserve, **50,000 UNB** per accepted route (spec §8).
 
 ## Getting started, in the papers
 
-The rewards reserve pays the gas for a new identity's first three writes. An identity that posts a **$5.00** deposit,
-which stays its own, may receive **$0.10** of trial credit, or five times that with a proof of personhood. A call paid
-from trial credit **pays nobody**: no contributor, site, server, burn or platform share, so farming credit gains nothing
-(R9.17 to R9.23, R3.35).
+The rewards reserve pays the gas for a new identity's first three writes: registering its node, setting its metadata,
+and its first deposit, which is its own USDC (R9.17 to R9.20). There is no trial credit: the owner removed it on
+31 October 2026 (R3.35 and R9.21 to R9.23 are marked removed), so every fee is paid from a deposit and splits like any
+other.
 
 ## Supply and allocation, in the papers
 
@@ -109,7 +109,7 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 |---|---|---|
 | A failed use | costs a payer with the refund right only the serving share, burned; a payer without the right pays in full (R4.20 to R4.24) | pays **nothing**, whoever the payer: `_claim` reverts a line not marked passed (`LineFailed`), and the node's voucher counts passed lines only (`chain.rs` `running_voucher`, `cumulative`). There is no refund right and no record to earn it; contributors carry every false fail |
 | A payer's failure rate | public, from `lines` and `passedLines` on each voucher (R3.13) | not recorded: a voucher carries only `cumulative` and `receiptsRoot` |
-| Getting started | the reserve pays a new identity's first 3 writes; $0.10 of trial credit after a $5 deposit, five times with proof of personhood; a call paid from credit pays nobody (R9.20 to R9.23) | a sponsor on Unbrowse's site, reached by signing in with Privy, grants a **0.5 USDC fee credit** that pays contributors, the site and the burn like any fee (`grantCredit`, `creditOf`), and pays up to **0.25 USDC of gas** for the node's own writes through an EIP-7702 delegation to `UnbrowseAccount`, against an allowlist of selectors. One signup per Privy user, node and owner wallet. No deposit, no proof of personhood, nothing from a reserve ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start), [MONEY.md §5](../MONEY.md#5-sponsored-start)). Because credit pays out, an owner can steer it to their own listings ([MONEY.md §7](../MONEY.md#7-known-gaps)) |
+| Getting started | the reserve pays the gas of a new identity's first 3 writes (R9.20); no trial credit | a sponsor on Unbrowse's site, reached by signing in with Privy, pays the gas of the node's first three writes (its identity, its metadata, its first deposit, each at most **0.1 USDC** of gas) through an EIP-7702 delegation to `UnbrowseAccount`, against an allowlist of selectors. One signup per Privy user, node and owner wallet. No credit, nothing from a reserve: the sponsor's own wallet, under a daily cap ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start), [MONEY.md §5](../MONEY.md#5-sponsored-start)) |
 | The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | bought and burned **per claim**, once per `claim` or `claimBatch` (`_burnShare`), with a 1% price-impact guard (`MAX_IMPACT_BPS`); when the swap can't be made, the USDC goes to `0x…dEaD` instead |
 | Withholding into the bond | always 50% of a claim while short (R6.9) | skipped, and the claim paid in full, when the pool swap can't be made (`WithholdSkipped`) |
 | Clean fees for the target | only from payers an audit can't link to the wallet (R6.22) | every claim counts: there is no audit (`_earn`) |

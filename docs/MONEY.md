@@ -108,7 +108,7 @@ bond base price (§3).
 | Action | Call | Gas (measured) | ≈ USDC | Token | When | Sponsored |
 |---|---|---:|---:|---|---|---|
 | Allow Settlement to take USDC | `USDC.approve(max)` | 46,269 | 0.0012 | | Node, with the first deposit, in one batch (`chain::deposit`) | the first time |
-| Deposit | `deposit(amount)` | 83,130 first, 48,930 after | 0.0021 / 0.0012 | the amount, Settlement USDC | Owner (window Wallet, `deposit`); the node, by itself, the first time with the whole eligibility deposit (`chain::top_up`, §5) | the first time |
+| Deposit | `deposit(amount)` | 83,130 first, 48,930 after | 0.0021 / 0.0012 | the amount, Settlement USDC | Owner (window Wallet, `deposit`); the node, by itself, up to `deposit_floor_usdc` (`chain::top_up`, §5) | the first time |
 | Ask to withdraw | `requestWithdraw` | 70,363 | 0.0018 | | Owner; it waits 2 epochs (`WITHDRAW_DELAY`) | no |
 | Withdraw | `withdraw` | 47,131 | 0.0012 | the amount comes back | Owner, 2 epochs later | no |
 | Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Owner, when making a key (window, or `unbrowse-node agent new`) | no |
@@ -189,7 +189,6 @@ flowchart TB
     owner -->|authorizeAgent: cap per epoch, expiry| key["Agent key"]
     key -->|"signs a receipt line per paid fetch<br/>and a running voucher (off chain)"| line["Voucher + line<br/>(fee, entry, servers)"]
     line -->|"claim / claimBatch<br/>(sent by the payer's node once worth its gas,<br/>or just after the epoch ends)"| split{"split of the fee"}
-    credit -. "a credit line: back to the granter, nobody paid" .-> sponsor
     dep -. "a paid line" .-> split
     split -->|55%| contrib["Contributor<br/>(the entry's lister)"]
     split -->|30%| escrow["Escrow, per domain"]
@@ -314,7 +313,7 @@ The gas per line falls from 299,127 to 66,032.
 ## 5. Sponsored start
 
 A new owner on a live network holds no gas and no USDC. It is never sent USDC to spend as it likes. The protocol spec
-gives it two things (R9.17 to R9.23), and neither can leave as money:
+gives it one thing (R9.17 to R9.20), and it can't leave as money:
 
 - **Its first three writes' gas** (R9.20): registering its node (`register`), setting its on-chain metadata
   (`setMetadata` and `setAgentURI`, every key in one batch), and its first deposit (`approve` and `deposit`, one batch).
@@ -346,17 +345,15 @@ sequenceDiagram
     P->>P: owner signs in, the owner wallet signs the link
     P->>N: the signature, through the site's relay
     P->>W: POST /sponsor/v1/signup with the Privy tokens and the link signature
-    W-->>P: 3 sponsored writes, and the credit the deposit earns
+    W-->>P: 3 sponsored writes
     N->>W: GET /sponsor/v1/terms
     N->>W: POST /sponsor/v1/delegate with a 7702 authorization for the delegate
     W->>C: one type-4 transaction to the node
     N->>W: relay 1: register
     N->>W: relay 2: its metadata, one batch
-    Note over N: the owner sends the node 5 USDC of their own
+    Note over N: the owner sends the node USDC of their own
     N->>W: relay 3: approve and deposit, one batch
     W->>C: execute(calls, deadline, signature) at the node's address, each time
-    N->>W: POST /sponsor/v1/credit
-    W->>C: reads the registry and Settlement, then grantCredit(node, 0.10)
 ```
 
 1. The node is on a live chain, can't pay gas, and has a site. Linking opens
@@ -367,8 +364,7 @@ sequenceDiagram
    user, one per node address and one per owner wallet, ever**, 3 a day per caller address by default
    (`SPONSOR_SIGNUPS_PER_IP_PER_DAY`; the address is kept only as a keyed hash for the day). It sends nothing. The page
    says what the node gets. The node never sees the Privy tokens.
-3. The node reads `GET /sponsor/v1/terms` (the chain, `delegate`, `settlement`, `registry`, `usdc`, `writes`, the credit
-   and the deposit that earns it, the allowlist), signs a 7702 authorization for `delegate` at its key's current
+3. The node reads `GET /sponsor/v1/terms` (the chain, `delegate`, `settlement`, `registry`, `usdc`, `writes`, the allowlist), signs a 7702 authorization for `delegate` at its key's current
    nonce, and posts it to `POST /sponsor/v1/delegate`. The worker sends one type-4 transaction carrying it, to the
    node's address with empty data. Asked again once the node's code is `0xef0100 ‖ delegate`, it answers `already`.
 4. Each of the three writes is one batch (`rpc::batch`, `rpc::mined!`): the node signs an EIP-712
@@ -385,14 +381,9 @@ sequenceDiagram
 5. The node uses its sponsored writes for those three whether or not it could pay itself (`sponsor::offer`), and pays
    every other write itself when it can (`chain::short_of`); one it can't is refused, saying where to get gas and why
    the sponsor won't pay.
-6. The owner sends the node's address USDC of their own: the $5.00 deposit, plus a little for gas where USDC is the
-   gas (`funding` says how much in all, `fund_usdc`). While the sponsor still owes the node credit, its background pass
-   deposits the whole $5.00 at once and no less (`chain::top_up` with `whole`), as the third sponsored write.
-7. Once its deposit is posted, the node's pass asks `POST /sponsor/v1/credit` (`sponsor::credit_tick`). The worker reads
-   the chain itself: the node holds an ERC-8004 identity (`balanceOf`), and Settlement's `spendable(node)`, its deposit
-   net of pending withdrawals, is at least the eligibility deposit. Then it grants what it still owes from the
-   sponsor's wallet (`grantCredit`, having approved Settlement once). A refusal (403 with the numbers, or 503 when the
-   day's credit is given out) is asked again ten minutes later.
+6. The owner sends the node's address USDC of their own, plus a little for gas where USDC is the gas (`funding` says
+   how much in all, `fund_usdc`: what brings the deposit to `deposit_floor_usdc`, 0.5, and the gas it keeps). The
+   node's background pass deposits it (`chain::top_up`), as the third sponsored write.
 
 `UnbrowseAccount` runs a signed batch only when the account's own key signed exactly it (low-s only), on this chain,
 for this account, at its current nonce, before its deadline. It spends the nonce before the first call and reverts the
@@ -424,35 +415,27 @@ anyone else.
 | Delegation: one type-4 transaction, sponsor-sent | 46,067 |
 | 1. `register` (the account's first sponsored write) | 360,151 |
 | 2. Its metadata: four `setMetadata` and `setAgentURI`, one batch | 355,360 |
-| 3. `approve` and `deposit`, one batch | 129,409 |
-| The sponsor's `grantCredit` | 66,125 |
-| **The node's start, all of it** | **957,112** |
+| 3. `approve` and `deposit`, one batch | 129,317 |
+| **The node's start, all of it** | **890,895** |
 
-That is about 0.024 USDC at 25 gwei, plus the $0.10 of credit: about $0.124 a new identity. A sponsored write costs
+That is about 0.022 USDC at 25 gwei a new identity, all of it gas; the deposit is the owner's own. A sponsored write costs
 what it costs sent directly plus about 19,700 gas (the account's first, 38,600).
 
-**The budgets.** The spec pays onboarding from the reserve, in UNB per epoch: at most 50,000 in all, 35,000 for
-sponsored writes and 15,000 for trial credits, sold through the pool for the USDC the help is paid in (R9.17), and at
-most 20,000,000 over the network's life (R9.18). The reserve isn't built. The stand-in is a cap in USDC a day from the
-sponsor's own wallet, split the same way: `DAILY_CAP_USDC` (100) in all, of which `WRITES_DAILY_USDC` (70) in gas and
-`CREDITS_DAILY_USDC` (30) in credit, with one write at most `WRITE_CAP_USDC` (0.1). Nodes are served in the order they
-ask; a credit the day can't cover in whole is granted in part, at least a tenth of it, and the rest the next day
-(R9.19). There is no lifetime cap in the stand-in.
+**The budgets.** The spec pays onboarding from the reserve, in UNB per epoch: at most 50,000, all of it for
+sponsored first writes, sold through the pool for the USDC the help is paid in (R9.17), and at
+most 20,000,000 over the network's life (R9.18). The reserve isn't built. The stand-in is a cap in USDC a day of gas from the
+sponsor's own wallet, `DAILY_CAP_USDC` (70), with one write at most `WRITE_CAP_USDC` (0.1). Nodes are served in the
+order they ask (R9.19). There is no lifetime cap in the stand-in.
 
 **Configuration.** The worker's `vars` (`SPONSOR_CHAIN_ID`, `SPONSOR_RPC_URL`, `SPONSOR_SETTLEMENT`, `SPONSOR_DELEGATE`,
-`SPONSOR_REGISTRY`, `SPONSOR_USDC`, `CREDIT_USDC`, `DEPOSIT_USDC`, `WRITE_CAP_USDC`, `DAILY_CAP_USDC`,
-`WRITES_DAILY_USDC`, `CREDITS_DAILY_USDC`, `SPONSOR_SIGNUPS_PER_IP_PER_DAY`) and the secret `SPONSOR_KEY`, the sponsor's
-wallet, which holds native USDC for the gas and Settlement's USDC for the credit (one balance on Arc).
+`SPONSOR_REGISTRY`, `SPONSOR_USDC`, `WRITE_CAP_USDC`, `DAILY_CAP_USDC`, `SPONSOR_SIGNUPS_PER_IP_PER_DAY`) and the
+secret `SPONSOR_KEY`, the sponsor's wallet, which holds native USDC for the gas.
 `unbrowse-node chain deploy` prints the addresses to set. With no key, or a contract unnamed, the terms say
 `enabled: false` and every write answers 503. `GET /sponsor/v1/node/<address>` says whether a node signed up and is
-delegated, which writes it has left, and its credit granted and owed. The old start grant's `/faucet/*` answers 410.
+delegated, which writes it has left and the gas they took. The old start grant's `/faucet/*` answers 410.
 One site sponsors one chain: the node refuses terms that don't name its own network's chain, delegate, Settlement,
 registry and USDC (`sponsor::Terms::check`). Turning it on, funding it and the Privy setting it needs are in
 [OPERATIONS.md](OPERATIONS.md) §4.
-
-**Declining credit fetches.** A fetch paid from trial credit pays its server nothing. A node serves one anyway by
-default; with `serve_credit_fetches` off (Settings, "Serve fetches paid from trial credit") it refuses a body to any
-payer holding credit (`network::verify_body_voucher`), since it can't tell before the claim which fee the credit pays.
 
 **Topping up afterwards.**
 
@@ -514,10 +497,6 @@ Found while measuring.
   goes a little later than the share says; the write's own estimate still guards the gas (§2).
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
-- **Credit can be steered to an owner's own listings.** A fee paid from credit pays its contributor 55% like any fee,
-  so an owner who lists routes and pays for them from another of their nodes' credit turns credit into earnings. One
-  signup per Privy user, node and owner wallet caps that at one credit per account, and the earnings vest for 14
-  epochs, where a fraud proof can still reach them; nothing stronger is built.
 - **The day's gas is charged after the fact.** A relay is let through when its estimate at the current price fits the
   day's caps, and charged what its receipt says, so the last relay can take the day a little past its cap. A relay
   that reverts on chain (its state changed after the simulation) is charged, and counts as its write.
@@ -550,21 +529,19 @@ Found while measuring.
 - **Sponsored steps:** `bash unbrowse-settlement/script/gas/sponsored-gas.sh`. It starts a local Anvil at the Prague
   hardfork that forks Arc testnet, so the real ERC-8004 IdentityRegistry runs and mints to a delegated account. It
   deploys the node's embedded artifacts (Settlement on a 6-decimal test USDC, `UnbrowseAccount`), delegates a fresh key
-  that is never given gas with a sponsor-sent type-4 transaction, grants it credit, and sends each of the node's writes
+  that is never given gas with a sponsor-sent type-4 transaction, makes its first deposit, and sends each of the node's writes
   twice: relayed (`execute` signed by the key, sent by the sponsor) and directly by a second fresh key, printing both
-  receipts' `gasUsed`. Its claims spend the credit; the pool there holds no liquidity, so they swap nothing. Every
+  receipts' `gasUsed`. Its claims draw on that deposit; the pool there holds no liquidity, so they swap nothing. Every
   transaction goes to the local fork only. The first listing relayed costs more than the direct one beside it because
   it was the epoch's first join, which writes a fresh slot; the other pairs differ by the relay's own cost alone. Two
   runs on 30 October 2026 differed by up to 36 gas on a few rows (the fresh keys and signatures change the calldata).
 - **The node's own sponsored start:** `cargo test -p unbrowse-node-app a_node_with_no_gas_starts_through_the_sponsor
   -- --ignored --nocapture` in `unbrowse-node` runs a node with no gas through a stand-in sponsor on a local Anvil and
   prints what the sponsor paid; its figures are in [TESTING.md](TESTING.md) §3.
-- **The fee credit's own cost:** it adds about 44 gas to every Settlement call (one more function to dispatch past) and
-  2,175 to each claim (reading the payer's credit), and Settlement's deploy grew by 95,573 gas; the delegate's deploy
-  is 662,757 (`settlement-gas.sh`). §2's other figures were measured before the credit and are low by that much.
+- **The delegate's deploy** is 662,757 (`settlement-gas.sh`). The fee credit, added and removed again on 31 October
+  2026, is gone from Settlement, so §2's figures, measured before it, are again its cost.
 - **The forge gas report:** `forge test --match-path 'test/lean/*' --gas-report` in `unbrowse-settlement`: 263 tests
-  with the delegate's, the fee credit's and the 6-decimal runs, all passing. It gave each function's range (before the
-  credit): `listEntry` 26,570–180,219, `claim` up to 2,373,765, `claimBatch` up
+  with the delegate's and the 6-decimal runs, all passing. It gave each function's range: `listEntry` 26,570–180,219, `claim` up to 2,373,765, `claimBatch` up
   to 4,070,364, `postBond` and `requestUnbond` up to about 2.8 million after a long quiet spell. The 64-line batch is
   `test_claimBatch_64LinesWithAServerFitWellUnderABlock`, which logs 4,345,767.
 - **The gas price:** read-only `eth_gasPrice` (25 gwei) and `eth_feeHistory` (base fee 20 gwei in each of the last 20
