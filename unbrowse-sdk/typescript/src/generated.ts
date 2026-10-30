@@ -90,6 +90,8 @@ export type Deployment = {
   unb: string;
   pool: string;
   settlement: string;
+  dnssec: string;
+  escrow_wait: number;
   delegate: string;
   chain_id: number;
   block: number;
@@ -341,6 +343,7 @@ export type Wallet = {
   bond_unbonding: number;
   bond_unbond_epoch: number;
   bond_join_epoch: number;
+  bond_left: boolean;
   join_price: number;
   earned: { entries: number; holding: number; lines: number; by_day: number[][] };
   vesting: number;

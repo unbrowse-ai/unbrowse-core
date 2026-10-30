@@ -19,10 +19,11 @@ APID=$!
 trap 'kill $APID 2>/dev/null' EXIT
 until cast chain-id --rpc-url $RPC >/dev/null 2>&1; do sleep 0.2; done
 
-# Anvil's default accounts: 0 deploys (admin, platform), 1 contributes, 3 serves, 4 pays through agent key 5.
+# Anvil's default accounts: 0 deploys (the platform-share recipient, nothing more), 1 contributes, 3 serves, 4 pays
+# through agent key 5, and 6 is a sponsor granting 4 trial credit.
 MN="test test test test test test test test test test test junk"
 key() { cast wallet private-key --mnemonic "$MN" --mnemonic-index "$1"; }
-K0=$(key 0); K1=$(key 1); K3=$(key 3); K4=$(key 4); K5=$(key 5)
+K0=$(key 0); K1=$(key 1); K3=$(key 3); K4=$(key 4); K5=$(key 5); K6=$(key 6)
 addr() { cast wallet address --private-key "$1"; }
 A0=$(addr $K0); OWNER=$(addr $K1); SERVER=$(addr $K3); PAYER=$(addr $K4); PAGENT=$(addr $K5)
 
@@ -62,7 +63,10 @@ send "mint the pool's UNB (faucet)" $K0 $UNB "faucet(address,uint256)" $A0 $SEED
 send "approve the pool's USDC" $K0 $USDC "approve(address,uint256)" $POOL $SEED_USDC
 send "approve the pool's UNB" $K0 $UNB "approve(address,uint256)" $POOL $SEED
 send "seed the pool (addLiquidity, first)" $K0 $POOL "addLiquidity(uint256,uint256,uint256,address)" $SEED_USDC $SEED 0 $A0
-SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL)
+# The IANA root anchors and the 14-epoch escrow wait, as chain::ROOT_ANCHORS and chain::ESCROW_WAIT have them; the
+# constructor makes the DNSSEC verifier on them.
+ANCHORS=0x00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16
+SET=$(create "deploy LeanSettlement (and its DNSSEC verifier)" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL $ANCHORS 14)
 DELEGATE=$(create "deploy the account delegate (UnbrowseAccount)" UnbrowseAccount)
 
 row "== a new contributor's first writes (owner key) ==" ""
@@ -88,23 +92,31 @@ send "deposit (a top-up)" $K4 $SET "deposit(uint256)" 1$EU
 EXP=$(( $(cast block --rpc-url $RPC latest --field timestamp) + 30*86400 ))
 send "authorizeAgent (new key, cap 100, 30 days)" $K4 $SET "authorizeAgent(address,uint256,uint64)" $PAGENT 100$EU $EXP
 
-LINE_T="(uint256,bytes32,uint256,bool,address[])"
+LINE_T="(uint256,bytes32,uint256,bool,address[],bool)"
 V_T="(address,address,uint64,uint256,bytes32)"
-claim_one() { # label index entry amount holders cumulative
-  local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6
+claim_one() { # label index entry amount holders cumulative [credit]
+  local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6 credit=${7:-false}
   local ep; ep=$(cast call --rpc-url $RPC $SET "epoch()(uint64)" | cut -d" " -f1)
-  local line="($idx,$ent,$amt,true,$holders)"
+  local line="($idx,$ent,$amt,true,$holders,$credit)"
   local leaf; leaf=$(cast call --rpc-url $RPC $SET "lineLeaf($LINE_T)(bytes32)" "$line")
   local v="($PAYER,$PAGENT,$ep,$cum,$leaf)"
   local dig; dig=$(cast call --rpc-url $RPC $SET "voucherDigest($V_T)(bytes32)" "$v")
   local sig; sig=$(cast wallet sign --no-hash --private-key $K5 $dig)
-  send "$label" $K4 $SET "claim($V_T,bytes,$LINE_T,bytes32[])" "$v" $sig "$line" "[]"
+  # One line is a batch of one: claimBatch is the only claim.
+  send "$label" $K4 $SET "claimBatch($V_T[],bytes[],$LINE_T[],bytes32[][])" "[$v]" "[$sig]" "[$line]" "[[]]"
 }
 # Each claim is a fresh voucher with one line, its own root: the shape of a claim the node sends for one line.
 claim_one "claim: first line for a contributor, no server (bond short: withhold via pool, burn via pool)" 0 $(entry r1) $CENT "[]" $CENT
 claim_one "claim: a later line, no server" 1 $(entry r1) $CENT "[]" $((2 * CENT))
 claim_one "claim: a line naming one server (first for that server)" 2 $(entry r2) $CENT "[$SERVER]" $((3 * CENT))
 claim_one "claim: a line naming one server (later)" 3 $(entry r2) $CENT "[$SERVER]" $((4 * CENT))
+
+row "== trial credit (R9.21 to R9.23): the payer holds the 5.00 eligibility deposit ==" ""
+send "deposit 4 USDC more (past the 5.00 eligibility deposit)" $K4 $SET "deposit(uint256)" 4$EU
+send "(devnet) mint USDC to the sponsor" $K0 $USDC "faucet(address,uint256)" $(addr $K6) 1$EU
+send "approve Settlement for USDC (sponsor, once)" $K6 $USDC "approve(address,uint256)" $SET $(cast max-uint)
+send "grantCredit 0.10 (the cap, first for a payer)" $K6 $SET "grantCredit(address,uint256)" $PAYER $((10 * CENT))
+claim_one "claim: a credit line (pays nobody, returns to the sponsor)" 4 $(entry r2) $CENT "[$SERVER]" $((5 * CENT)) true
 send "requestWithdraw" $K4 $SET "requestWithdraw(uint256)" $((50 * CENT))
 warp_days 2
 send "withdraw (two epochs later)" $K4 $SET "withdraw()"
@@ -117,13 +129,14 @@ send "postBond 300,000 UNB" $K1 $SET "postBond(uint256)" 300000$E18
 send "requestUnbond 10,000 UNB (stake above target)" $K1 $SET "requestUnbond(uint256)" 10000$E18
 warp_days 30
 send "unbond (30 epochs later)" $K1 $SET "unbond()"
+send "leave (the whole bond unbonds, its entries leave the live set)" $K1 $SET "leave()"
 
 row "== earnings ==" ""
 warp_days 14
 send "withdrawVested (contributor)" $K1 $SET "withdrawVested()"
 send "withdrawVested (server)" $K3 $SET "withdrawVested()"
-send "bindDomain (admin, devnet only)" $K0 $SET "bindDomain(string,address)" "shop.example.com" $A0
-send "claimEscrow" $K0 $SET "claimEscrow(string)" "shop.example.com"
+# claimEscrow takes a DNSSEC proof signed under the root, which a local chain has no way to get: its gas, against a
+# signed test zone, is in `forge test --match-test test_escrow --gas-report`.
 
 row "== the pool ==" ""
 send "(devnet) mint USDC to an LP" $K0 $USDC "faucet(address,uint256)" $SERVER 1000$EU
@@ -133,5 +146,4 @@ send "approve the pool's UNB (LP)" $K3 $UNB "approve(address,uint256)" $POOL $(c
 send "addLiquidity (a later provider)" $K3 $POOL "addLiquidity(uint256,uint256,uint256,address)" 1000$EU 1000$E18 0 $SERVER
 SH=$(cast call --rpc-url $RPC $POOL "balanceOf(address)(uint256)" $SERVER | cut -d' ' -f1)
 send "removeLiquidity (all of it)" $K3 $POOL "removeLiquidity(uint256,uint256,uint256,address)" $SH 0 0 $SERVER
-POOL2=$(create "deploy a replacement pool" UnbPool "constructor(address,address)" $USDC $UNB)
-send "setPool (platform names the new pool)" $K0 $SET "setPool(address)" $POOL2
+# The pool is fixed at construction: nobody, the deployer included, can name another (R10.3).

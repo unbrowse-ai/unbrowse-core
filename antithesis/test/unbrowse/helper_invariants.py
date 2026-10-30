@@ -52,7 +52,7 @@ def _check():
     # settlement-unb-covers-every-bond
     bonded = 0
     for w in wallets:
-        filled, _base, _target, _joined, unbonding, _at = s.call("bondOf", w, block=at)
+        filled, _base, _target, _joined, unbonding, _at, _left = s.call("bondOf", w, block=at)
         bonded += filled + unbonding
     held_unb = unb.call("balanceOf", s.address, block=at)[0]
     always_greater_than_or_equal_to(held_unb, bonded, "Settlement's UNB covers every bond and everything unbonding", {"block": at})

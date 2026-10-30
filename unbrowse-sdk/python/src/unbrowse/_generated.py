@@ -166,6 +166,8 @@ class Deployment(TypedDict):
     unb: str
     pool: str
     settlement: str
+    dnssec: str
+    escrow_wait: int
     delegate: str
     chain_id: int
     block: int
@@ -788,6 +790,7 @@ class Wallet(TypedDict):
     bond_unbonding: float
     bond_unbond_epoch: int
     bond_join_epoch: int
+    bond_left: bool
     join_price: float
     earned: WalletEarned
     vesting: float
