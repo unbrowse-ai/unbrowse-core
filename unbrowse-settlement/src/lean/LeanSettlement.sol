@@ -8,6 +8,13 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Bond} from "./Bond.sol";
+import {IUnbPool} from "./IUnbPool.sol";
+
+/// @dev A token that can burn its holder's own balance. UNB is burned this way when it can be; one without `burn` is
+///      sent to the burn address instead.
+interface IBurnable {
+    function burn(uint256 amount) external;
+}
 
 /// @title Unbrowse Settlement, the lean design (spec §27)
 /// @notice Deposits, agent keys, one entry bond per wallet, listings, holdings and direct claims. There are no
@@ -16,6 +23,11 @@ import {Bond} from "./Bond.sol";
 /// @dev Stake gates capacity, never earnings (§24.1, §6): the bond is an anti-sybil entry fee, network-priced by the
 ///      join rate (§6.2), that earns nothing and buys no capacity. It fills from zero via withholding (§6.3), its
 ///      target follows a wallet's fee share φ̄ (R6.22), and it unbonds over a delay. The epoch is only a clock.
+///
+///      The two currencies meet only in the pool (R9.27), named here and replaceable by the platform: the withheld
+///      part of a claim buys UNB there for the bond (R6.8), and the burn share buys UNB there to burn (R4.6). A claim
+///      never waits on the pool: when a swap can't be made, the claim is paid in full, or the burn share goes to the
+///      burn address as USDC, and an event says why.
 ///
 ///      Next, not built here: relayed writes paid in UNB (§24.3), the starter pledge and
 ///      trial credits (§25.1, §26.2), the ERC-8004 identity and Reputation registries
@@ -43,7 +55,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bytes32 receiptsRoot;
     }
 
-    /// @notice One receipt line. `holders` are the nodes that served the use (§27.8 servedBy).
+    /// @notice One receipt line. `holders` are the nodes that served the use (R3.14 `server`, §27.8 servedBy).
     struct Line {
         uint256 index;
         bytes32 entryId;
@@ -67,7 +79,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 revokedAt;
     }
 
-    /// @notice An earner's claim, vesting `VEST_EPOCHS` after `epoch`.
+    /// @notice An earner's claims made in one epoch, vesting `VEST_EPOCHS` after `epoch`.
     struct Vest {
         uint64 epoch;
         uint256 amount;
@@ -98,6 +110,23 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bool live;
     }
 
+    /// @dev What one `claim` or `claimBatch` call owes, gathered over its lines and settled once at the end: each
+    ///      earner's USDC, withheld from and vested in one swap, and the burn share, bought and burned in one.
+    struct Owed {
+        address[] who;
+        uint256[] usdc;
+        uint256 n;
+        uint256 burn;
+    }
+
+    /// @notice Why a swap through the pool wasn't made.
+    enum NoSwap {
+        NoPool, // no pool is named
+        NoLiquidity, // the pool has nothing to sell, or the amount buys nothing
+        PriceImpact, // the swap would move the pool more than MAX_IMPACT_BPS
+        PoolFailed // the pool reverted, took other than the amount, or paid under its quote
+    }
+
     // ─────────────────────────────────────────────────────────────── constants
 
     bytes32 public constant VOUCHER_TYPEHASH =
@@ -112,8 +141,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint64 public constant CLAIM_WINDOW = 1;
 
     // The detail-fee split (spec §47.2, 27 Oct 2026): 55 contributor / 30 website escrow / 5 platform / 5 the
-    // holders that served / 5 bought-and-burned (the remainder). Pre-§41 the fee is UNB, so the burn share is UNB
-    // sent out of circulation; under §41 (USDC fees) it becomes buy-and-burn.
+    // holders that served / 5 bought-and-burned (the remainder). The fee is USDC (§41), so the burn share buys UNB
+    // through the pool and burns it.
     /// @notice A claim vests this many epochs after it is made (§33, proofs §4 `vested`); only then is it
     ///         withdrawable, and until then a fraud proof can claw it back.
     uint64 public constant VEST_EPOCHS = 14;
@@ -122,8 +151,20 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256 private constant SITE_PCT = 30;
     uint256 private constant PLATFORM_PCT = 5;
     uint256 private constant HOLDERS_PCT = 5;
-    /// @notice Where the burn share goes: out of circulation, no key.
+    /// @notice Where burned value goes when it can't be destroyed: out of circulation, no key.
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
+    /// @notice The most a swap's own size may cost it against the pool's price, in basis points. The guard reads no
+    ///         price feed (R10.17): it compares the swap's quote with a sliver of it quoted on the same reserves, so it
+    ///         bounds how far the swap moves the pool. With the 4% fee charged on each leg of a sandwich, a trade that
+    ///         moves the price by about twice this can't be sandwiched at a profit, wherever the price was pushed first.
+    uint256 private constant MAX_IMPACT_BPS = 100;
+    /// @notice The sliver is the swap divided by this.
+    uint256 private constant IMPACT_PROBE = 100;
+    /// @notice The most gas one swap may use, ample for any pool behind an adapter. A pool that spends more fails like
+    ///         any other, so it can cost a claim this much and no more. Starving the swap to dodge a withholding doesn't
+    ///         work either: what a claim does after a failed swap (vesting the share) costs more than the sixty-fourth
+    ///         of its gas the swap leaves behind, so a claim sent too little gas for the swap reverts whole.
+    uint256 private constant POOL_GAS = 1_000_000;
 
     // The entry bond (§33.2, §48, §49; params in protocol/params.toml [bond]). The price reacts to the join rate; it
     // never falls more than FALL_BPS an epoch and never below the floor. These are protocol constants, not knobs.
@@ -154,8 +195,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Binds domains to owners. Devnet only: the network design proves domains with
     ///         DNSSEC (§27.8), and this role goes away with that.
     address public immutable admin;
-    /// @notice The platform share's recipient (spec §47.2).
+    /// @notice The platform share's recipient (spec §47.2), and the one address that may name the pool.
     address public immutable platform;
+    /// @notice The UNB/USDC pool every swap goes through (R9.27). Held in storage so the platform can replace the
+    ///         stand-in with the real pool (`setPool`); zero means none, and then nothing is swapped. Its pair must be
+    ///         this contract's own USDC and UNB, which never change: a bond held in one UNB is never owed in another.
+    IUnbPool public pool;
 
     mapping(address => Account) private _accounts;
     mapping(address => mapping(address => AgentKey)) private _agents;
@@ -197,11 +242,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     mapping(address => uint256[VEST_EPOCHS]) private _phiRing; // its clean fees by epoch, over the window
     mapping(address => bool) private _inSet; // whether it is currently counted in the aggregates
     mapping(address => uint256) private _countedWeight; // the fillWeight currently added for it
-    /// @notice An earner's claims waiting to vest: each (epoch made, amount). Withdrawn with `withdrawVested`.
-    mapping(address => Vest[]) private _vesting;
+    /// @notice An earner's claims waiting to vest, one bucket per epoch they were made in, in a ring of VEST_EPOCHS
+    ///         slots: the slot of epoch e is e % VEST_EPOCHS. A slot is reused only VEST_EPOCHS or more epochs after its
+    ///         bucket was made, when that bucket has vested, so the ring always holds every claim still vesting, by
+    ///         epoch, for a fraud proof to forfeit (R6.16), and withdrawing or reading it walks VEST_EPOCHS slots however
+    ///         many claims the earner had.
+    mapping(address => Vest[VEST_EPOCHS]) private _vesting;
+    /// @notice Vested claims folded out of the ring when their slot was reused, waiting for `withdrawVested`.
+    mapping(address => uint256) private _matured;
 
     mapping(bytes32 => Entry) private _entries;
-    /// @notice Each node's detail fee in UNB: one price for every entry it contributes.
+    /// @notice Each node's detail fee in USDC: one price for every entry it contributes.
     mapping(address => uint256) public feeOf;
     mapping(address => mapping(bytes32 => bool)) public holding;
 
@@ -220,7 +271,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event AgentRevoked(address indexed payer, address indexed agent);
     event Joined(address indexed identity, uint64 epoch, uint256 joinPrice);
     event BondFilled(address indexed identity, uint256 amount, uint256 filled);
-    event BondWithheld(address indexed identity, uint256 withheld, uint256 filled);
+    /// @notice `usdcWithheld` of a claim bought `unbBought` UNB, now in the bond.
+    event BondWithheld(address indexed identity, uint256 usdcWithheld, uint256 unbBought, uint256 filled);
+    /// @notice A short bond was due a withholding from a claim of `usdcClaimed`, but the swap couldn't be made, so the
+    ///         claim was paid in full.
+    event WithholdSkipped(address indexed identity, uint256 usdcClaimed, NoSwap why);
+    /// @notice The burn share bought `unbBurned` UNB with `usdcIn` and destroyed it.
+    event BoughtAndBurned(uint256 usdcIn, uint256 unbBurned);
+    /// @notice The burn share couldn't be swapped, so its USDC went to the burn address instead.
+    event BurnedAsUsdc(uint256 usdc, NoSwap why);
+    event PoolSet(address indexed previous, address indexed pool);
     event UnbondRequested(address indexed identity, uint256 amount, uint64 availableAt);
     event Unbonded(address indexed identity, uint256 amount);
     event BondPriceClosed(uint64 indexed epoch, uint256 price);
@@ -274,6 +334,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error LengthMismatch();
     error BadDomain();
     error ZeroRoot();
+    error NotPlatform();
+    error WrongPool();
+    error Refused(NoSwap why);
 
     constructor(
         IERC20 usdc_,
@@ -282,7 +345,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 bondFloor_,
         uint256 bondOpen_,
         uint64 unbondEpochs_,
-        address platform_
+        address platform_,
+        IUnbPool pool_
     ) EIP712("Unbrowse Settlement", "1") {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
@@ -299,6 +363,77 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         platform = platform_;
         bondPrice = bondOpen_;
         _pricedEpoch = epoch();
+        _checkPool(pool_);
+        pool = pool_;
+        emit PoolSet(address(0), address(pool_));
+    }
+
+    // ─────────────────────────────────────────────────────────────── the pool (R9.27)
+
+    /// @notice Names the pool every swap goes through, replacing the last; zero stops swapping. Only the platform may,
+    ///         and only a pool of this contract's own USDC and UNB. The pool never holds a balance of this contract's:
+    ///         each swap approves exactly what it sells and checks what came back, so a new pool reaches no bond.
+    function setPool(IUnbPool pool_) external {
+        if (msg.sender != platform) revert NotPlatform();
+        _checkPool(pool_);
+        emit PoolSet(address(pool), address(pool_));
+        pool = pool_;
+    }
+
+    function _checkPool(IUnbPool p) private view {
+        if (address(p) == address(0)) return;
+        if (p.usdc() != address(usdc) || p.unb() != address(unb)) revert WrongPool();
+    }
+
+    /// @notice Buys UNB with at most `usdcMax` of this contract's USDC, never more than `unbCap` UNB's worth at the
+    ///         pool's quote, and returns what was sold and bought. Callable only by this contract, so that a swap that
+    ///         fails for any reason (the pool reverts, takes the wrong amount, pays under its quote) unwinds whole and
+    ///         the caller carries on without it.
+    /// @dev The cap is R6.9's shortfall: `min(usdcMax, quoteUsdcIn(unbCap))` is `Bond.withheld` with the shortfall read
+    ///      in USDC at the quote of the swap that fills it. The quote is the swap's minimum out, so the bond is filled
+    ///      by exactly the UNB the shortfall was priced at, or nothing is.
+    function poolBuy(uint256 usdcMax, uint256 unbCap) external returns (uint256 usdcIn, uint256 unbOut) {
+        if (msg.sender != address(this)) revert NotAuthorized();
+        IUnbPool p = pool;
+        if (address(p) == address(0)) revert Refused(NoSwap.NoPool);
+        usdcIn = usdcMax;
+        if (unbCap != type(uint256).max) {
+            uint256 need = p.quoteUsdcIn(unbCap);
+            if (need < usdcIn) usdcIn = need;
+        }
+        unbOut = usdcIn == 0 ? 0 : p.quoteUnbOut(usdcIn);
+        if (unbOut == 0) revert Refused(NoSwap.NoLiquidity);
+        uint256 sliver = usdcIn / IMPACT_PROBE;
+        if (sliver != 0 && unbOut * Bond.BPS < p.quoteUnbOut(sliver) * IMPACT_PROBE * (Bond.BPS - MAX_IMPACT_BPS)) {
+            revert Refused(NoSwap.PriceImpact);
+        }
+        uint256 usdcBefore = usdc.balanceOf(address(this));
+        uint256 unbBefore = unb.balanceOf(address(this));
+        usdc.forceApprove(address(p), usdcIn);
+        p.swapUsdcForUnb(usdcIn, unbOut, address(this));
+        usdc.forceApprove(address(p), 0);
+        uint256 usdcAfter = usdc.balanceOf(address(this));
+        uint256 got = unb.balanceOf(address(this)) - unbBefore;
+        if (usdcAfter + usdcIn != usdcBefore || got < unbOut) revert Refused(NoSwap.PoolFailed);
+        unbOut = got;
+    }
+
+    /// @dev Runs `poolBuy` so that its failure is an answer, not a revert: (0, 0, why) when no swap was made.
+    function _tryBuy(uint256 usdcMax, uint256 unbCap) private returns (uint256 usdcIn, uint256 unbOut, bool ok, NoSwap why) {
+        if (address(pool) == address(0)) return (0, 0, false, NoSwap.NoPool);
+        try this.poolBuy{gas: POOL_GAS}(usdcMax, unbCap) returns (uint256 i, uint256 o) {
+            return (i, o, true, NoSwap.NoPool);
+        } catch (bytes memory reason) {
+            why = NoSwap.PoolFailed;
+            if (reason.length == 36 && bytes4(reason) == Refused.selector) {
+                uint256 code;
+                assembly ("memory-safe") {
+                    code := mload(add(reason, 36))
+                }
+                if (code <= uint256(NoSwap.PoolFailed)) why = NoSwap(code);
+            }
+            return (0, 0, false, why);
+        }
     }
 
     /// @notice The current epoch. A clock only: nothing is posted per epoch.
@@ -672,10 +807,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit Joined(who, b.joinedEpoch, jp);
     }
 
-    /// @dev Credits an earner's USDC claim share, withholding part into its bond while short (R6.9). The paid part
-    ///      vests (§33); the withheld part fills the bond. On devnet the withheld USDC fills the bond at par — mainnet
-    ///      swaps it for UNB through the pool (R6.8), the same step as the burn's buy-and-burn, above this contract.
-    function _earn(address who, uint256 amount) private {
+    /// @dev Counts an earner's USDC claim share now (R6.22: a claim counts in φ when it is made, before its
+    ///      withholding) and adds it to what the call owes it; `_settle` withholds and vests it once per call.
+    function _earn(address who, uint256 amount, Owed memory o) private {
         // Fold the base to the lowest close since joining (R6.10) before it is read for the target or fillWeight.
         _foldBase(who);
         // Count the claim in φ before withholding (R6.22), joining the earner set on a wallet's first clean fee.
@@ -691,15 +825,69 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         } else {
             _totalClean += amount;
         }
-        // Withhold half into the bond while short of the target (R6.9); the rest vests. The whole share is who's.
-        uint256 w = Bond.withheld(amount, _bond[who].filled, _targetOf(who));
-        if (w != 0) {
-            _bond[who].filled += w;
-            emit BondWithheld(who, w, _bond[who].filled);
-            _syncWeight(who);
+        for (uint256 i; i < o.n; ++i) {
+            if (o.who[i] == who) {
+                o.usdc[i] += amount;
+                return;
+            }
         }
-        uint256 pay = amount - w;
-        if (pay != 0) _vest(who, pay);
+        o.who[o.n] = who;
+        o.usdc[o.n] = amount;
+        o.n += 1;
+    }
+
+    /// @dev A ledger for one call with room for `earners` distinct earners.
+    function _owed(uint256 earners) private pure returns (Owed memory o) {
+        o.who = new address[](earners);
+        o.usdc = new uint256[](earners);
+    }
+
+    /// @dev Settles what a call owes: each earner's share, withheld from and vested once, then the burn share.
+    function _settle(Owed memory o) private {
+        for (uint256 i; i < o.n; ++i) {
+            _withhold(o.who[i], o.usdc[i]);
+        }
+        if (o.burn != 0) _burnShare(o.burn);
+    }
+
+    /// @dev Withholds part of an earner's claim `c` into its bond while it is short of the target (R6.8, R6.9): up to
+    ///      half of `c`, swapped for UNB through the pool, never more USDC than the shortfall `T_a − S_a` costs at the
+    ///      swap's quote. The bond grows by the UNB bought. The rest vests (§33). Paid plus withheld is `c`, and at
+    ///      least half is paid. Summed over a call's lines, this withholds at least what claiming them one by one would
+    ///      (R6.22): the half of a sum is at least the sum of the halves, and the target read last is the highest.
+    function _withhold(address who, uint256 c) private {
+        BondState storage b = _bond[who];
+        uint256 t = _targetOf(who);
+        uint256 half = c * Bond.WITHHOLD_BPS / Bond.BPS;
+        uint256 w;
+        if (t > b.filled && half != 0) {
+            (uint256 usdcIn, uint256 got, bool ok, NoSwap why) = _tryBuy(half, t - b.filled);
+            if (ok) {
+                w = usdcIn;
+                b.filled += got;
+                emit BondWithheld(who, usdcIn, got, b.filled);
+                _syncWeight(who);
+            } else {
+                emit WithholdSkipped(who, c, why);
+            }
+        }
+        if (c > w) _vest(who, c - w);
+    }
+
+    /// @dev The burn share buys UNB through the pool and the UNB is destroyed (R4.6): burned, when the token can burn,
+    ///      else sent to the burn address. When the swap can't be made, the USDC itself goes to the burn address.
+    function _burnShare(uint256 amount) private {
+        (uint256 usdcIn, uint256 got, bool ok, NoSwap why) = _tryBuy(amount, type(uint256).max);
+        if (!ok) {
+            usdc.safeTransfer(BURN, amount);
+            emit BurnedAsUsdc(amount, why);
+            return;
+        }
+        try IBurnable(address(unb)).burn(got) {}
+        catch {
+            unb.safeTransfer(BURN, got);
+        }
+        emit BoughtAndBurned(usdcIn, got);
     }
 
     // ─────────────────────────────────────────────────────────────── listing
@@ -769,8 +957,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── holding
 
-    /// @notice Starts serving a route. Only a holder of a route shares its serving 5% (R4.3). Holding locks nothing:
-    ///         one bond per wallet stands behind all of it (R6.3).
+    /// @notice Records that the caller serves a route. The serving 5% pays the node a line names as its server,
+    ///         record or not (R4.3, R7.3: a seeder needs no record to serve), so holding decides no payout; it is a
+    ///         public note of what a node serves. Holding locks nothing: one bond per wallet stands behind all of it.
     function holdRoute(bytes32 routeId) external {
         if (holding[msg.sender][routeId]) revert AlreadyHolding();
         holding[msg.sender][routeId] = true;
@@ -885,7 +1074,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         nonReentrant
     {
         _verify(v, agentSig);
-        _claim(v, line, proof);
+        Owed memory o = _owed(1 + line.holders.length);
+        _claim(v, line, proof, o);
+        _settle(o);
     }
 
     /// @notice Claims many lines in one transaction, so a claim's write cost stays below what it
@@ -898,6 +1089,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ) external nonReentrant {
         uint256 n = vs.length;
         if (agentSigs.length != n || lines.length != n || proofs.length != n) revert LengthMismatch();
+        // Each line pays its contributor and at most each of its holders.
+        uint256 earners = n;
+        for (uint256 i; i < n; ++i) {
+            earners += lines[i].holders.length;
+        }
+        Owed memory o = _owed(earners);
         bytes32 last;
         for (uint256 i; i < n; ++i) {
             bytes32 d = voucherDigest(vs[i]);
@@ -905,8 +1102,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
                 _verify(vs[i], agentSigs[i]);
                 last = d;
             }
-            _claim(vs[i], lines[i], proofs[i]);
+            _claim(vs[i], lines[i], proofs[i], o);
         }
+        _settle(o);
     }
 
     function _verify(Voucher calldata v, bytes calldata agentSig) private view {
@@ -925,7 +1123,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (now_ < v.epoch || now_ > v.epoch + CLAIM_WINDOW) revert OutsideClaimWindow();
     }
 
-    function _claim(Voucher calldata v, Line calldata line, bytes32[] calldata proof) private {
+    function _claim(Voucher calldata v, Line calldata line, bytes32[] calldata proof, Owed memory o) private {
         _accrue();
         if (!line.passed) revert LineFailed();
         bytes32 leaf = lineLeaf(line);
@@ -957,27 +1155,33 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         escrow[e.domainHash] += site;
         uint256 platformCut = amount * PLATFORM_PCT / 100;
         if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
-        uint256 paidHolders = _payHolders(line.entryId, line.holders, amount * HOLDERS_PCT / 100);
+        uint256 paidHolders = _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, o);
         uint256 toContributor = amount * CONTRIB_PCT / 100;
-        if (toContributor != 0) _earn(contributor, toContributor);
+        if (toContributor != 0) _earn(contributor, toContributor, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
-        // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves).
-        uint256 burned = amount - site - platformCut - paidHolders - toContributor;
-        if (burned != 0) usdc.safeTransfer(BURN, burned);
+        // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves). It is bought and
+        // burned with the rest of the call's, once.
+        o.burn += amount - site - platformCut - paidHolders - toContributor;
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
     }
 
-    /// @dev Splits `pool` equally among the distinct listed holders that hold the route now.
-    ///      Returns what was paid; the remainder stays with the caller's contributor share.
-    function _payHolders(bytes32 routeId, address[] calldata holders, uint256 pool) private returns (uint256 paid) {
+    /// @dev Splits the serving share `share` equally among the distinct servers the line names (R4.3, R7.6). A seeder
+    ///      needs no hold record to be paid (R7.3). The payer chooses the line, so a server that is the payer's own
+    ///      wallet or one of its agent keys is paid nothing: naming itself never wins a payer back the share. Each
+    ///      server's part is added to the call's ledger `o`, withheld and vested once with the rest (`_settle`).
+    ///      Returns what was paid; the caller burns the rest with the burn share.
+    function _payHolders(Voucher calldata v, address[] calldata holders, uint256 share, Owed memory o)
+        private
+        returns (uint256 paid)
+    {
         uint256 n = holders.length;
-        if (pool == 0 || n == 0) return 0;
+        if (share == 0 || n == 0) return 0;
         address[] memory q = new address[](n);
         uint256 m;
         for (uint256 i; i < n; ++i) {
             address h = holders[i];
-            if (!holding[h][routeId]) continue;
+            if (h == address(0) || h == v.payer || h == v.agent || _agents[v.payer][h].capPerEpoch != 0) continue;
             bool dup;
             for (uint256 j; j < m; ++j) {
                 if (q[j] == h) {
@@ -988,34 +1192,43 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             if (!dup) q[m++] = h;
         }
         if (m == 0) return 0;
-        uint256 each = pool / m;
+        uint256 each = share / m;
         if (each == 0) return 0;
         for (uint256 j; j < m; ++j) {
-            _earn(q[j], each);
+            _earn(q[j], each, o);
         }
         return each * m;
     }
 
     // ─────────────────────────────────────────────────────────────── vesting (§33)
 
+    /// @dev Adds a claim to this epoch's bucket. A slot still holding an older epoch's bucket holds one that has
+    ///      vested (it is a multiple of VEST_EPOCHS epochs old), which moves to `_matured` before the slot is reused.
     function _vest(address who, uint256 amount) private {
-        _vesting[who].push(Vest(epoch(), amount));
-        emit Vesting(who, epoch(), amount);
+        uint64 e = epoch();
+        Vest storage b = _vesting[who][e % VEST_EPOCHS];
+        if (b.epoch != e) {
+            if (b.amount != 0) _matured[who] += b.amount;
+            b.epoch = e;
+            b.amount = amount;
+        } else {
+            b.amount += amount;
+        }
+        emit Vesting(who, e, amount);
     }
 
     /// @notice Withdraws every claim that has vested (`VEST_EPOCHS` epochs after it was made). Unvested claims stay,
-    ///         still clawable by a fraud proof.
+    ///         still clawable by a fraud proof. Walks VEST_EPOCHS buckets, however many claims the earner had.
     function withdrawVested() external nonReentrant returns (uint256 paid) {
-        Vest[] storage vs = _vesting[msg.sender];
+        Vest[VEST_EPOCHS] storage vs = _vesting[msg.sender];
         uint64 nowEpoch = epoch();
-        uint256 i;
-        while (i < vs.length) {
-            if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) {
-                paid += vs[i].amount;
-                vs[i] = vs[vs.length - 1];
-                vs.pop();
-            } else {
-                ++i;
+        paid = _matured[msg.sender];
+        _matured[msg.sender] = 0;
+        for (uint256 i; i < VEST_EPOCHS; ++i) {
+            Vest storage b = vs[i];
+            if (b.amount != 0 && b.epoch + VEST_EPOCHS <= nowEpoch) {
+                paid += b.amount;
+                b.amount = 0;
             }
         }
         if (paid == 0) revert NothingVested();
@@ -1025,18 +1238,19 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice What `who` can withdraw now: claims that have vested.
     function vestedOf(address who) external view returns (uint256 total) {
-        Vest[] storage vs = _vesting[who];
+        Vest[VEST_EPOCHS] storage vs = _vesting[who];
         uint64 nowEpoch = epoch();
-        for (uint256 i; i < vs.length; ++i) {
+        total = _matured[who];
+        for (uint256 i; i < VEST_EPOCHS; ++i) {
             if (vs[i].epoch + VEST_EPOCHS <= nowEpoch) total += vs[i].amount;
         }
     }
 
     /// @notice What `who` has still vesting: not yet withdrawable, and clawable by a fraud proof.
     function vestingOf(address who) external view returns (uint256 total) {
-        Vest[] storage vs = _vesting[who];
+        Vest[VEST_EPOCHS] storage vs = _vesting[who];
         uint64 nowEpoch = epoch();
-        for (uint256 i; i < vs.length; ++i) {
+        for (uint256 i; i < VEST_EPOCHS; ++i) {
             if (vs[i].epoch + VEST_EPOCHS > nowEpoch) total += vs[i].amount;
         }
     }

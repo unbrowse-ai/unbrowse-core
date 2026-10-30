@@ -14,7 +14,7 @@ The split stays 55/30/5/5/5; only the **currency** of the fee side moves to USDC
 
 **Contract (`LeanSettlement`):**
 - Two tokens: `usdc` (fees) and `unb` (bond). Deposits, `requestWithdraw`/`withdraw`, `spendable`, the claim split (site escrow, platform, serving holders, contributor) and `claimEscrow` all in **USDC**. `pledge`/`unpledge`/`release` stay **UNB**.
-- Burn share (5% USDC): for the devnet/pilot, sent out of circulation (a dead address); §41.1's "swap for UNB through the pool and burn" (buy-and-burn) is a treasury/mechanism step above the Settlement contract — noted, not in-contract here. The contract keeps `split_conserves`.
+- Burn share (5% USDC): bought and burned in-contract now. Settlement names a UNB/USDC pool behind `IUnbPool` (`setPool`, platform only); each claim call buys UNB with its burn share and burns it, and withheld USDC buys the bond's UNB the same way (R6.8, R6.9). With no pool, no liquidity, too much price impact or a misbehaving pool, the burn share goes to the dead address as USDC and the claim is paid in full, each with an event. `src/lean/Pool.sol` (`UnbPool`) is the stand-in pool. The contract keeps `split_conserves`.
 - Constructor gains `usdc_`.
 
 **Node (`chain.rs`, economy):** deploy a devnet `USDC` mock (6 decimals, faucet); `deposit`/`claim`/escrow read and move USDC; `faucet` funds USDC for fees and UNB for the bond; `wallet` shows the USDC deposit and earnings and the UNB bond apart. Regenerate `LeanSettlement.json` + add `USDC.json`.

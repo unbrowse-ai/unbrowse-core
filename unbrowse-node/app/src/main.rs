@@ -577,31 +577,33 @@ async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f6
     Ok(p)
 }
 
-/// Once an epoch, an auto-priced node moves its fee with the paid fetches its routes drew since the last look.
+/// Once an epoch, an auto-priced node moves its fee with the paid fetches its routes drew since the last look. The
+/// epoch is recorded before the fee is sent: a `setFee` that lands but answers an error, or a restart before the record,
+/// then never moves the fee a second time in the epoch from the fee it already moved (one step at most an epoch). A
+/// send that truly failed leaves the fee where it was until the next epoch's look.
 async fn reprice(node: &Node) -> Result<(), String> {
     let mut p = store::load_pricing();
     if !p.auto {
         return Ok(());
     }
     let epoch = chain::current_epoch(&node.chain).await?;
-    if epoch <= p.epoch {
+    if !p.due(epoch) {
         return Ok(());
     }
     let (lines, block) = chain::paid_since(&node.chain, node.key()?, p.block).await?;
     let listed = store::load_routes().iter().any(|r| r.listing.as_ref().is_some_and(|l| l.live));
     let fee = chain::fee_of(&node.chain, node.key()?).await?;
     let market = peers::market_fee(node).await;
-    let next = p.next_fee(fee, lines, market);
-    if listed && fee > 0.0 && (next - fee).abs() > 1e-9 {
-        let others = market.map(|m| format!("; others charge {m} for the same sites")).unwrap_or_default();
-        let why = format!("{lines} paid fetch{} last epoch, {} the one before{others}", if lines == 1 { "" } else { "es" }, p.lines);
+    let before = p.lines;
+    let send = p.look(epoch, block, lines, fee, market, listed);
+    store::save_pricing(&p)?;
+    if let Some(next) = send {
+        let others = market.map(|m| format!("; others charge {m} USDC for the same sites")).unwrap_or_default();
+        let why = format!("{lines} paid fetch{} last epoch, {before} the one before{others}", if lines == 1 { "" } else { "es" });
         chain::set_fee(&node.chain, node.key()?, next, Some(why)).await?;
         let _ = node.events.emit("activity", ());
     }
-    p.epoch = epoch;
-    p.block = block;
-    p.lines = lines;
-    store::save_pricing(&p)
+    Ok(())
 }
 
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
@@ -654,8 +656,9 @@ struct AgentSpend {
 
 async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
     let mut out = Vec::new();
+    let epoch = chain::current_epoch(&node.chain).await?;
     for a in agents::list() {
-        if let Ok((spent, cap)) = chain::agent_spend(&node.chain, node.key()?, a.index).await {
+        if let Ok((spent, cap)) = chain::agent_spend(&node.chain, node.key()?, a.index, epoch).await {
             out.push(AgentSpend { index: a.index, spent, cap });
         }
     }
@@ -925,7 +928,7 @@ fn chain_show() -> Result<(), String> {
             let home = chain::home_network_file(l.net);
             let from = if home.exists() { home.display().to_string() } else { format!("the built-in networks/{}.json", l.net.name) };
             match chain::network_file(l.net)?.deployment {
-                Some(d) => println!("Settlement {:#x}, UNB {:#x}, from block {} ({from})", d.settlement, d.unb, d.block),
+                Some(d) => println!("Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, from block {} ({from})", d.settlement, d.usdc, d.unb, d.pool, d.block),
                 None => println!("Settlement isn't deployed on {} yet ({from}); the owner deploys it with `unbrowse-node chain deploy`", l.net.name),
             }
         }
@@ -941,11 +944,11 @@ fn chain_deploy() -> Result<(), String> {
     };
     let keys = root_store()?;
     let owner = open_identity(keys.as_ref())?.address;
-    println!("deploying UNB and Settlement on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
+    println!("deploying Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref()))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
-    println!("deployed on {}: Settlement {:#x}, UNB {:#x}, in block {}", l.net.name, d.settlement, d.unb, d.block);
+    println!("deployed on {}: Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, in block {}", l.net.name, d.settlement, d.usdc, d.unb, d.pool, d.block);
     println!("wrote {}: this node uses it from its next start", path.display());
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
     println!("{}", serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?);
@@ -1523,27 +1526,13 @@ fn main() {
             }
         };
         let port = store::load_settings().api_port;
-        let owner_token = match api::new_owner_token() {
+        let owner_token = match api::owner_token() {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("making the owner's token: {e}");
                 std::process::exit(1);
             }
         };
-        // The window reads the token from its file. A write that fails (a full disk) doesn't stop the node: agents
-        // reach it meanwhile, and the write is tried again until the owner's window can read it.
-        if let Err(e) = api::write_owner_token(&owner_token) {
-            eprintln!("writing the owner's token, tried again shortly: {e}");
-            let token = owner_token.clone();
-            std::thread::spawn(move || {
-                let mut wait = std::time::Duration::from_secs(1);
-                while let Err(e) = api::write_owner_token(&token) {
-                    eprintln!("writing the owner's token: {e}");
-                    std::thread::sleep(wait);
-                    wait = (wait * 2).min(std::time::Duration::from_secs(60));
-                }
-            });
-        }
         let node = Arc::new(Node {
             keys,
             identity: std::sync::RwLock::new(None),

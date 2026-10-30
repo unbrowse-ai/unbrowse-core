@@ -28,9 +28,9 @@ export UNBROWSE_AGENT_TOKEN=<token>
 ```
 
 ```python
-from unbrowse import UnbrowseNode
+from unbrowse import Unbrowse  # the same class as UnbrowseNode
 
-node = UnbrowseNode()  # UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE
+node = Unbrowse()  # UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE
 print(node.whoami())   # Whoami(agent=..., address=..., node=...)
 ```
 
@@ -95,12 +95,12 @@ marked `over_max` in `search`, and refused by `call` (`payment_required`, naming
 ```python
 r = node.do("search flights", url="https://example-air.com/?from=SIN")
 if r.how == "network":
-    print(r.entry.fee, r.result.paid_unb)  # paid by the node, once
+    print(r.entry.fee, r.result.paid_usdc)  # paid by the node, once
 elif r.network_skipped:
     print(r.network_skipped.why)
 ```
 
-A listed or network route charges its fee only when the call passes (`paid_unb` on the result). `pays_usd=` and
+A listed or network route charges its fee only when the call passes (`paid_usdc` on the result, in USDC; `paid_unb` is the same amount under its old name). `pays_usd=` and
 `pays=` from older code are still accepted, ignored and warned about (`DeprecationWarning`). The owner's per-fetch
 maximum is set on the node (`unbrowse max-fetch 0.1`, or the window's Settings); this package has no owner client.
 
@@ -186,20 +186,35 @@ It carries the token: keep it out of logs. (`repr(node)` never shows it.)
 
 ## Errors
 
-A request the node refuses raises `UnbrowseError` with `status`, `code`, `body` and the node's reason as `message`:
+A request the node refuses raises an `UnbrowseError` with `status`, `code`, `body` and the node's reason as `message`.
+Each kind of failure is its own subclass, so catch the ones you handle and let the rest through:
 
-| `code` | `status` | Why |
-|---|---|---|
-| `bad_request` | 400 | The node couldn't run the call with these inputs, or a field is missing |
-| `unauthorized` | 401 | No token, or a key that's unknown, revoked or expired |
-| `payment_required` | 402 | A paid route this key isn't authorised for, or past its cap |
-| `forbidden` | 403 | The owner declined (or didn't answer in five minutes), turned learning off, or a vault login can't go where it was sent |
-| `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
-| `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
-| `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
-| `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
-| `unreachable` | 0 | The node isn't running at `base_url` |
-| `timeout` | 0 | No answer within `timeout` |
+```python
+from unbrowse import Unbrowse, AuthenticationError, NodeConnectionError
+
+try:
+    Unbrowse().do("search Hacker News stories", url="https://hn.algolia.com/?q=rust")
+except AuthenticationError:
+    print("make an agent key: Unbrowse app, Wallet, New agent key")
+except NodeConnectionError:
+    print("start the node: open the Unbrowse app")
+```
+
+`NodeTimeoutError` is also a `NodeConnectionError`; the `Node` prefix keeps them from hiding Python's own
+`ConnectionError` and `TimeoutError`. Every class is an `UnbrowseError`, and `code` reads as before.
+
+| Class | `code` | `status` | Why |
+|---|---|---|---|
+| `BadRequestError` | `bad_request` | 400 | The node couldn't run the call with these inputs, or a field is missing |
+| `AuthenticationError` | `unauthorized` | 401 | No token, or a key that's unknown, revoked or expired |
+| `PaymentRequiredError` | `payment_required` | 402 | A paid route this key isn't authorised for, or past its cap |
+| `PermissionDeniedError` | `forbidden` | 403 | The owner declined (or didn't answer in five minutes), turned learning off, or a vault login can't go where it was sent |
+| `NotFoundError` | `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
+| `ConflictError` | `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
+| `UnprocessableEntityError` | `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
+| `NodeUnavailableError` | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
+| `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `base_url` |
+| `NodeTimeoutError` | `timeout` | 0 | No answer within `timeout` |
 
 ## HTTP
 

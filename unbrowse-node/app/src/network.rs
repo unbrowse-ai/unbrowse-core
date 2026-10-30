@@ -139,7 +139,7 @@ pub struct NetworkRoute {
     pub description: String,
     /// The contributor node's on-chain address (hex, `0x` prefix).
     pub contributor: String,
-    /// The fee in UNB for one call.
+    /// The fee in USDC for one call.
     pub fee: f64,
 }
 
@@ -187,7 +187,7 @@ alloy::sol! {
 }
 
 /// What a caller presents to a body's server (R3.10, R7.5): its agent's signed word that it pays the entry's detail
-/// fee for one body. The fee itself moves later, as the receipt line of the use (`chain::add_network_receipt`); this
+/// fee for one body. The fee itself moves later, as the receipt line of the use (`chain::Reserved::network_line`); this
 /// is what the server checks against the chain before it releases the body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BodyVoucher {
@@ -290,7 +290,7 @@ pub fn check_body_voucher(v: &BodyVoucher, domain: &Eip712Domain, entry_id: Fixe
         return Err("the voucher pays for another body".into());
     }
     if v.amount < chain::unb(fee) {
-        return Err(format!("the voucher pays {} UNB, under the fee of {fee}", chain::to_f(v.amount)));
+        return Err(format!("the voucher pays {} USDC, under the fee of {fee}", chain::to_f(v.amount)));
     }
     Ok(v.agent)
 }
@@ -384,7 +384,7 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     match chain::entry_by_hash(chain, l.entryId).await? {
         Some((contributor, e)) if contributor == me && e.live => {
             if l.amount < chain::unb(e.fee) {
-                return Err(format!("the line pays {} UNB, under the fee of {}", chain::to_f(l.amount), e.fee));
+                return Err(format!("the line pays {} USDC, under the fee of {}", chain::to_f(l.amount), e.fee));
             }
         }
         _ => return Err("the line pays no live entry of this node".into()),

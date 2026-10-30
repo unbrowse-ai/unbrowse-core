@@ -33,9 +33,9 @@ export UNBROWSE_AGENT_TOKEN=<token>
 ```
 
 ```ts
-import { UnbrowseNode } from "unbrowse";
+import { Unbrowse } from "unbrowse"; // also the default export; the same class as `UnbrowseNode`
 
-const node = new UnbrowseNode(); // UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE
+const node = new Unbrowse(); // UNBROWSE_AGENT_TOKEN, UNBROWSE_NODE
 console.log(await node.whoami()); // { agent, address, node }
 ```
 
@@ -104,11 +104,11 @@ marked `overMax` in `search`, and refused by `call` (`payment_required`, naming 
 
 ```ts
 const r = await node.do("search flights", { url: "https://example-air.com/?from=SIN" });
-if (r.how === "network") console.log(r.entry.fee, r.result.paidUnb); // paid by the node, once
+if (r.how === "network") console.log(r.entry.fee, r.result.paidUsdc); // paid by the node, once
 if (r.how !== "network" && r.networkSkipped) console.log(r.networkSkipped.why);
 ```
 
-A listed or network route charges its fee only when the call passes (`paidUnb` on the result). `paysUsd` and `pays`
+A listed or network route charges its fee only when the call passes (`paidUsdc` on the result, in USDC; `paidUnb` is the same amount under its old, deprecated name). `paysUsd` and `pays`
 from older code are still accepted by the types and ignored.
 
 ## Drive the browser by hand
@@ -246,20 +246,35 @@ while learning), `call` (a call leaving and answering), `frame` (a new picture o
 
 ## Errors
 
-A request the node refuses throws `UnbrowseError` with `status`, `code` and the node's reason as `message`:
+A request the node refuses throws an `UnbrowseError` with `status`, `code` and the node's reason as `message`. Each
+kind of failure is its own subclass, so catch the ones you handle and let the rest through:
 
-| `code` | `status` | Why |
-|---|---|---|
-| `bad_request` | 400 | The node couldn't run the call with these inputs, or a field is missing |
-| `unauthorized` | 401 | No token, or a key that's unknown, revoked or expired |
-| `payment_required` | 402 | A paid route this key isn't authorised for, or past its cap |
-| `forbidden` | 403 | The owner declined (or didn't answer in five minutes), turned learning off, or a vault login can't go where it was sent |
-| `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
-| `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
-| `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
-| `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
-| `unreachable` | 0 | The node isn't running at `baseUrl` |
-| `timeout` | 0 | No answer within `timeoutMs` |
+```ts
+import { Unbrowse, AuthenticationError, NodeConnectionError } from "unbrowse";
+
+try {
+  await new Unbrowse().do("search Hacker News stories", { url: "https://hn.algolia.com/?q=rust" });
+} catch (e) {
+  if (e instanceof AuthenticationError) console.error("make an agent key: Unbrowse app, Wallet, New agent key");
+  else if (e instanceof NodeConnectionError) console.error("start the node: open the Unbrowse app");
+  else throw e;
+}
+```
+
+`NodeTimeoutError` is also a `NodeConnectionError`. Every class is an `UnbrowseError`, and `code` reads as before.
+
+| Class | `code` | `status` | Why |
+|---|---|---|---|
+| `BadRequestError` | `bad_request` | 400 | The node couldn't run the call with these inputs, or a field is missing |
+| `AuthenticationError` | `unauthorized` | 401 | No token, or a key that's unknown, revoked or expired |
+| `PaymentRequiredError` | `payment_required` | 402 | A paid route this key isn't authorised for, or past its cap |
+| `PermissionDeniedError` | `forbidden` | 403 | The owner declined (or didn't answer in five minutes), turned learning off, or a vault login can't go where it was sent |
+| `NotFoundError` | `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
+| `ConflictError` | `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
+| `UnprocessableEntityError` | `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
+| `NodeUnavailableError` | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
+| `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `baseUrl` |
+| `NodeTimeoutError` | `timeout` | 0 | No answer within `timeoutMs` |
 
 ## HTTP
 
