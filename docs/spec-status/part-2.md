@@ -1,6 +1,6 @@
 # Spec status, part 2: §6 to §11, Annex A and Annex C
 
-Where the code on unbrowse-core main stands against the protocol specification, `papers/protocol.md` (draft of
+Where the code on unbrowse-core main stands against the protocol specification, [`papers/protocol.md`](../../papers/protocol.md) (draft of
 29 October 2026), for the entry bond, serving, bounties, supply, the constitution and launch, and for every parameter
 in Annex A and every open item in Annex C. Part 1 covers §0 to §5.
 

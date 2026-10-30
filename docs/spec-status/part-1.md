@@ -1,7 +1,7 @@
 # Spec status, part 1: §0 to §5
 
 Where the code stands against every numbered rule in chapters 0 to 5 of the protocol specification
-(`papers/protocol.md`, the draft of 29 October 2026): conventions, roles and keys, routes and listing, calling and
+([`papers/protocol.md`](../../papers/protocol.md), the draft of 29 October 2026): conventions, roles and keys, routes and listing, calling and
 paying, fees and the split, and reports and ranking. Chapters 6 to 11 and the annexes are part 2.
 
 The code read is unbrowse-core `main` at `e8f59f82`. Every "built" below names a code path that was read, not a doc
