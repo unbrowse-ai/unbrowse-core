@@ -5,7 +5,10 @@ import type {
   AgentSpend,
   BoardRow,
   ChainStatus,
+  Funding,
   Identity,
+  LinkStart,
+  OwnerLink,
   KeptRoute,
   NewAgent,
   NodeInfo,
@@ -19,6 +22,7 @@ import type {
   RouteChain,
   Session,
   Settings,
+  ShareStatus,
   Site,
   Restored,
   VaultImport,
@@ -200,6 +204,21 @@ export class UnbrowseOwner {
   /** The owner's address. A node still waiting for Keychain access answers `unavailable`. */
   identity(): Promise<Identity> {
     return this.command("identity");
+  }
+
+  /** The owner's wallet this node is linked to, if any, and whether a sign-in is under way. */
+  linkStatus(): Promise<OwnerLink> {
+    return this.command("link_status");
+  }
+
+  /** Opens the website's sign-in in the owner's browser; the node links the wallet once the owner signs there. */
+  linkStart(): Promise<LinkStart> {
+    return this.command("link_start");
+  }
+
+  /** Forgets the owner's signature. The wallet itself is untouched. */
+  unlink(): Promise<Record<string, never>> {
+    return this.command("unlink");
   }
 
   nodeInfo(): Promise<NodeInfo> {
@@ -400,6 +419,26 @@ export class UnbrowseOwner {
 
   delistRoute(id: string): Promise<KeptRoute> {
     return this.command("delist_route", { id });
+  }
+
+  /** Which routes the node lists by itself, today's listings against the cap, and where each route stands. */
+  shareStatus(): Promise<ShareStatus> {
+    return this.command("share_status");
+  }
+
+  /** Shares one route (even one delisted before), or keeps it off the network, delisting it if it is listed. */
+  shareRoute(id: string, on: boolean): Promise<KeptRoute> {
+    return this.command("share_route", { id, on });
+  }
+
+  /** Delists every route this node lists, and keeps each off the network until it is shared again. The ids delisted. */
+  delistAll(): Promise<string[]> {
+    return this.command("delist_all");
+  }
+
+  /** Whether the node needs the funds to start: on a live chain, what its key lacks for gas. */
+  funding(): Promise<Funding> {
+    return this.command("funding");
   }
 
   holdRoute(id: string, on: boolean): Promise<void> {

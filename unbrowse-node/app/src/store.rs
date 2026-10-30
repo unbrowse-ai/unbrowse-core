@@ -128,6 +128,24 @@ pub struct RouteStats {
     pub last_ms: Option<u64>,
     pub last_at: Option<u64>,
     pub last_error: Option<String>,
+    /// The days (UTC, counted from the epoch) the route passed on: how many there were, and the last. Two calls that
+    /// pass on one day count one day, so a burst of calls is told apart from a route agents come back to.
+    #[serde(default)]
+    pub pass_days: u32,
+    #[serde(default)]
+    pub last_pass_day: u64,
+}
+
+impl RouteStats {
+    /// Counts a call that passed at `at` (seconds).
+    pub fn passed_at(&mut self, at: u64) {
+        self.passed += 1;
+        let day = at / 86_400;
+        if self.pass_days == 0 || day != self.last_pass_day {
+            self.pass_days += 1;
+            self.last_pass_day = day;
+        }
+    }
 }
 
 /// What became of the route on the chain, once it is listed.
@@ -176,6 +194,10 @@ pub struct Route {
     /// runs under this node's own session and is never this node's to list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched: Option<Fetched>,
+    /// The owner's say on sharing this one route: `None` follows the `share_routes` setting, `Some(false)` keeps it
+    /// off the network (delisting it sets this), `Some(true)` shares it even after an earlier delist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<bool>,
     pub graph: Graph,
 }
 
@@ -252,6 +274,7 @@ impl Route {
             yours: false,
             socket: None,
             fetched: None,
+            share: None,
             graph,
         })
     }
@@ -335,6 +358,7 @@ pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
         }
         route.stats = old.stats;
         route.yours |= old.yours;
+        route.share = route.share.or(old.share);
     }
     write_route(&route)?;
     Ok((route, true))
@@ -415,8 +439,17 @@ pub struct Settings {
     pub api_port: u16,
     pub storage_gb: f64,
     pub excluded: Vec<String>,
-    pub auto_buy: bool,
-    pub auto_buy_level: f64,
+    /// Which routes the node lists on the network by itself (`autolist.rs`). A settings file from before this
+    /// setting reads the build's default; one from when it was a switch reads `true` as `used` and `false` as `off`.
+    /// (The old `auto_buy` and `auto_buy_level`, which nothing read, are ignored when an old file has them.)
+    #[serde(default = "crate::build_config::share_default")]
+    pub share_routes: ShareMode,
+    /// Whether the owner has been told, once, that the node shares what it learns and how to stop it.
+    #[serde(default)]
+    pub share_notice_seen: bool,
+    /// The most listing writes the node makes by itself in a day; `None` is the mode's own (`ShareMode::per_day`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_per_day: Option<u32>,
     /// Whether the node's calls may follow a public name to an address inside this network (an intranet whose
     /// public names resolve privately). Off: a name pointed inside is refused (`unbrowse_learn::egress`).
     #[serde(default)]
@@ -454,6 +487,29 @@ pub struct Settings {
     /// settings file from before this setting reads the default.
     #[serde(default = "max_fetch")]
     pub max_fetch_usdc: f64,
+    /// On a live chain, the deposit the node keeps its agents' fetches paid from: while the deposit is below this,
+    /// Settlement's USDC the wallet holds is moved in, up to it (`chain::top_up`). The start grant arrives this way.
+    /// 0: the node never deposits by itself.
+    #[serde(default = "deposit_floor")]
+    pub deposit_floor_usdc: f64,
+    /// Where the deposit's USDC is also the chain's gas (`chain::gas_is_usdc`), the USDC a top-up always leaves in the
+    /// wallet so the node can still pay its writes.
+    #[serde(default = "gas_reserve")]
+    pub gas_reserve_usdc: f64,
+}
+
+/// The gas a top-up leaves in the wallet until the owner says otherwise.
+pub const GAS_RESERVE_USDC: f64 = 0.25;
+
+fn gas_reserve() -> f64 {
+    GAS_RESERVE_USDC
+}
+
+/// The deposit a node keeps topped up from its wallet until its owner says otherwise: the start grant's deposit.
+pub const DEPOSIT_FLOOR_USDC: f64 = 0.5;
+
+fn deposit_floor() -> f64 {
+    DEPOSIT_FLOOR_USDC
 }
 
 fn on() -> bool {
@@ -484,6 +540,57 @@ impl Settings {
     }
 }
 
+/// Which routes the node lists by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareMode {
+    /// The routes this node's agents keep using (`autolist::earned`): listing costs gas, so it is spent on routes that
+    /// have shown they are worth listing.
+    Used,
+    /// Every route the node learns, once it has run successfully once.
+    All,
+    /// None. What is listed stays listed until the owner delists it.
+    Off,
+}
+
+impl ShareMode {
+    /// The listing writes a day the node makes by itself when the owner sets no number: few when it lists what is
+    /// used, more when the owner opted in to listing everything.
+    pub fn per_day(self) -> u32 {
+        match self {
+            ShareMode::Used => 5,
+            ShareMode::All => 20,
+            ShareMode::Off => 0,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ShareMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Said {
+            Switch(bool),
+            Mode(String),
+        }
+        match Said::deserialize(d)? {
+            Said::Switch(true) => Ok(ShareMode::Used),
+            Said::Switch(false) => Ok(ShareMode::Off),
+            Said::Mode(m) => crate::build_config::share_mode(Some(m.trim())).ok_or_else(|| serde::de::Error::custom(format!("share_routes is used, all or off, not {m}"))),
+        }
+    }
+}
+
+impl Settings {
+    /// The listing writes a day the node makes by itself.
+    pub fn list_per_day(&self) -> u32 {
+        if self.share_routes == ShareMode::Off {
+            return 0;
+        }
+        self.list_per_day.unwrap_or(self.share_routes.per_day())
+    }
+}
+
 fn devnet() -> String {
     crate::chain::DEVNET.into()
 }
@@ -498,8 +605,9 @@ impl Default for Settings {
             api_port: 7788,
             storage_gb: 4.0,
             excluded: Vec::new(),
-            auto_buy: true,
-            auto_buy_level: 10_000.0,
+            share_routes: crate::build_config::share_default(),
+            share_notice_seen: false,
+            list_per_day: None,
             private_network: false,
             terms_accepted: None,
             peer_network: true,
@@ -507,8 +615,10 @@ impl Default for Settings {
             auto_update: true,
             passkeys: true,
             passkeys_never: Vec::new(),
-            chain: devnet(),
+            chain: crate::build_config::default_chain().into(),
             max_fetch_usdc: MAX_FETCH_USDC,
+            deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
+            gas_reserve_usdc: GAS_RESERVE_USDC,
         }
     }
 }
@@ -803,7 +913,7 @@ mod secret_tests {
 
 #[cfg(test)]
 mod settings_tests {
-    use super::Settings;
+    use super::{Settings, ShareMode};
 
     /// A settings file written before a setting existed keeps every value it has, and the new one starts off.
     #[test]
@@ -814,6 +924,37 @@ mod settings_tests {
         assert_eq!(s.api_port, 7790);
         assert!(!s.private_network);
         assert_eq!(s.chain, "devnet", "a node from before the setting stays on its devnet");
+    }
+
+    /// The dead `auto_buy` switch is gone; a file that still has it reads, and saving it again drops it.
+    #[test]
+    fn an_old_file_with_auto_buy_still_reads() {
+        let old = r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"auto_buy":true,"auto_buy_level":10000.0}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        let again = serde_json::to_string(&s).unwrap();
+        assert!(!again.contains("auto_buy"), "{again}");
+    }
+
+    /// Sharing was a switch before it had modes: on reads as `used`, off as `off`, and a file from before either reads
+    /// the build's default. A fresh install takes the build's defaults; a file the owner has keeps what it says.
+    #[test]
+    fn old_share_switches_and_fresh_installs_read_as_they_should() {
+        let with = |v: &str| -> Settings { serde_json::from_str(&format!(r#"{{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"share_routes":{v}}}"#)).unwrap() };
+        assert_eq!(with("true").share_routes, ShareMode::Used);
+        assert_eq!(with("false").share_routes, ShareMode::Off);
+        assert_eq!(with(r#""all""#).share_routes, ShareMode::All);
+        assert_eq!(with(r#""off""#).share_routes, ShareMode::Off);
+        assert!(serde_json::from_str::<Settings>(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[],"share_routes":"everything"}"#).is_err());
+        let before: Settings = serde_json::from_str(r#"{"map_while_browsing":true,"hold_routes":false,"signed_in_calls":true,"paused":false,"api_port":7788,"storage_gb":4.0,"excluded":[]}"#).unwrap();
+        assert_eq!(before.share_routes, crate::build_config::share_default());
+        assert_eq!(before.chain, "devnet", "an existing file never moves chain because the build's default did");
+        let fresh = Settings::default();
+        assert_eq!((fresh.chain.as_str(), fresh.share_routes), (crate::build_config::default_chain(), crate::build_config::share_default()));
+        assert!(!fresh.share_notice_seen);
+        // Written and read again, the mode is its name.
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&with("true")).unwrap()).unwrap();
+        assert_eq!(back.share_routes, ShareMode::Used);
+        assert!(serde_json::to_string(&with("true")).unwrap().contains(r#""share_routes":"used""#));
     }
 
     /// Joining the peer network is opt-out: a node is on it unless its owner turned it off, an older settings file
