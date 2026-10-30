@@ -9,6 +9,7 @@ use alloy::primitives::{address, Address};
 
 // USDC and the Reputation registry are read by the payments and ratings that move onto them next.
 #[allow(dead_code)]
+#[derive(Debug)]
 pub struct Network {
     pub name: &'static str,
     pub chain_id: u64,
@@ -19,6 +20,11 @@ pub struct Network {
     pub identity: Address,
     /// The ERC-8004 ReputationRegistry.
     pub reputation: Address,
+    /// Where an address gets this network's gas for free, if anywhere: a testnet's faucet.
+    pub faucet: Option<&'static str>,
+    /// The network's file as this build ships it (`app/networks/<name>.json`): the contracts every node on it shares
+    /// (`chain::NetworkFile`).
+    pub file: &'static str,
 }
 
 pub const ARC_MAINNET: Network = Network {
@@ -28,6 +34,8 @@ pub const ARC_MAINNET: Network = Network {
     usdc: address!("3600000000000000000000000000000000000000"),
     identity: address!("8004A169FB4a3325136EB29fA0ceB6D2e539a432"),
     reputation: address!("8004BAa17C55a88189AE136b182e5fdA19dE9b63"),
+    faucet: None,
+    file: include_str!("../networks/arc-mainnet.json"),
 };
 
 pub const ARC_TESTNET: Network = Network {
@@ -37,7 +45,12 @@ pub const ARC_TESTNET: Network = Network {
     usdc: address!("3600000000000000000000000000000000000000"),
     identity: address!("8004A818BFB912233c491871b3d84c89A494BD9e"),
     reputation: address!("8004B663056A597Dffe9eCcC1965A193B7388713"),
+    faucet: Some("Circle's faucet, https://faucet.circle.com"),
+    file: include_str!("../networks/arc-testnet.json"),
 };
+
+/// Every Arc network the node knows.
+pub const NETWORKS: [&Network; 2] = [&ARC_MAINNET, &ARC_TESTNET];
 
 /// The chain ID of a devnet that forks nothing: Anvil's own, on which no Arc contract exists.
 pub const LOCAL_CHAIN_ID: u64 = 31337;
@@ -48,12 +61,12 @@ pub const BASE_FEE_FLOOR: u128 = 20_000_000_000;
 
 /// The Arc network with this chain ID, if it is one.
 pub fn by_chain_id(id: u64) -> Option<&'static Network> {
-    [&ARC_MAINNET, &ARC_TESTNET].into_iter().find(|n| n.chain_id == id)
+    NETWORKS.into_iter().find(|n| n.chain_id == id)
 }
 
 /// The Arc network with this name, if it is one.
 pub fn by_name(name: &str) -> Option<&'static Network> {
-    [&ARC_MAINNET, &ARC_TESTNET].into_iter().find(|n| n.name == name)
+    NETWORKS.into_iter().find(|n| n.name == name)
 }
 
 #[cfg(test)]
@@ -82,7 +95,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the network"]
     async fn the_table_matches_the_live_chains() {
-        for n in [&ARC_MAINNET, &ARC_TESTNET] {
+        for n in NETWORKS {
             let p = ProviderBuilder::new().connect_http(n.rpc.parse().unwrap());
             assert_eq!(p.get_chain_id().await.unwrap(), n.chain_id, "{}", n.name);
             let usdc = Named::new(n.usdc, &p);

@@ -22,6 +22,9 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
   });
   assert.deepEqual(route(["terms", "accept"]), { program: "unbrowse-node", args: ["terms", "accept"] });
   assert.deepEqual(route(["network", "off"]), { program: "unbrowse-node", args: ["network", "off"] });
+  // Which chain the node runs on, and deploying the shared contracts to it, are the node's.
+  assert.deepEqual(route(["chain", "arc-testnet"]), { program: "unbrowse-node", args: ["chain", "arc-testnet"] });
+  assert.deepEqual(route(["chain", "deploy"]), { program: "unbrowse-node", args: ["chain", "deploy"] });
   assert.deepEqual(route(["passkey", "import", "bitwarden.json"]), { program: "unbrowse-node", args: ["passkey", "import", "bitwarden.json"] });
   assert.deepEqual(route(["passkey", "list"]), { program: "unbrowse-node", args: ["passkey", "list"] });
   assert.deepEqual(route(["session", "import", "github.com"]), { program: "unbrowse-node", args: ["session", "import", "github.com"] });

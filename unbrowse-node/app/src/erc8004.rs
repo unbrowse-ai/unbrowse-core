@@ -10,7 +10,7 @@
 //! it while choosing keys, and the identity can't move it.
 
 use alloy::primitives::{keccak256, Address, B256, U256};
-use alloy::providers::ProviderBuilder;
+use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::Filter;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
@@ -27,6 +27,8 @@ sol! {
         function setAgentURI(uint256 agentId, string newURI) external;
         function setMetadata(uint256 agentId, string metadataKey, bytes metadataValue) external;
         function getMetadata(uint256 agentId, string metadataKey) external view returns (bytes);
+        function tokenURI(uint256 tokenId) external view returns (string);
+        function ownerOf(uint256 tokenId) external view returns (address);
         event Registered(uint256 indexed agentId, string agentURI, address indexed owner);
         event MetadataSet(uint256 indexed agentId, string indexed indexedMetadataKey, string metadataKey, bytes metadataValue);
     }
@@ -50,25 +52,35 @@ pub struct Registration {
     pub anchor: B256,
 }
 
-fn saved_path(owner: Address) -> std::path::PathBuf {
-    store::home().join(format!("erc8004-{owner:#x}.json"))
+/// Where the owner's identity on this chain is kept. A devnet that forks Arc testnet has its chain ID and registry
+/// address, so an identity on a live network is kept apart from the devnet's: the fork's is unknown to the network.
+fn saved_path(chain: &chain::Chain, owner: Address) -> std::path::PathBuf {
+    let name = format!("erc8004-{owner:#x}.json");
+    match chain.network() {
+        Some(net) => store::home().join(net.name).join(name),
+        None => store::home().join(name),
+    }
 }
 
 /// The ERC-8004 registry of the chain the node is on, if it has one: an Arc network, or a devnet that forks one.
 pub fn registry_of(chain: &chain::Chain) -> Option<&'static arc::Network> {
-    chain.deployed().ok().and_then(|d| arc::by_chain_id(d.chain_id))
+    chain.chain_id().ok().and_then(arc::by_chain_id)
 }
 
 /// The owner's identity on this chain, registering it the first time. The registration file is filled in once the
 /// node knows its peer ID (`publish`).
 pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str) -> Result<Registration, String> {
-    let d = chain.deployed()?;
-    let net = arc::by_chain_id(d.chain_id).ok_or("this chain has no ERC-8004 registry")?;
+    let chain_id = chain.chain_id()?;
+    let net = arc::by_chain_id(chain_id).ok_or("this chain has no ERC-8004 registry")?;
     let signer = chain::owner_signer(keys)?;
     let owner = signer.address();
-    let saved: Registration = store::read_json(&saved_path(owner));
-    if saved.chain_id == d.chain_id && saved.registry == format!("{:#x}", net.identity) && !saved.agent_id.is_empty() {
+    let saved: Registration = store::read_json(&saved_path(chain, owner));
+    if saved.chain_id == chain_id && saved.registry == format!("{:#x}", net.identity) && !saved.agent_id.is_empty() {
         return Ok(saved);
+    }
+    // A chain that only says it is an Arc network (an RPC that isn't one) has no registry to register in.
+    if provider().get_code_at(net.identity).await.map_err(|e| e.to_string())?.is_empty() {
+        return Err(format!("there's no ERC-8004 registry at {:#x} on this chain", net.identity));
     }
     let p = chain::as_signer(signer).await?;
     let reg = IdentityRegistry::new(net.identity, &p);
@@ -96,14 +108,14 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     let tx = reg.setMetadata(agent_id, REGISTERED_AT.into(), block.to_string().into_bytes().into());
     tx.send().await.map_err(|e| e.to_string())?.get_receipt().await.map_err(|e| e.to_string())?;
     let r = Registration {
-        chain_id: d.chain_id,
+        chain_id,
         registry: format!("{:#x}", net.identity),
         owner: format!("{owner:#x}"),
         agent_id: agent_id.to_string(),
         block,
         anchor,
     };
-    store::write_json(&saved_path(owner), &r)?;
+    store::write_json(&saved_path(chain, owner), &r)?;
     Ok(r)
 }
 
@@ -141,9 +153,20 @@ pub async fn publish(keys: &(dyn KeyStore + Sync), r: &Registration, name: &str,
         }
     }
     let endpoint = addrs.first().map(|a| format!("{a}/p2p/{peer}"));
-    let tx = reg.setAgentURI(id, registration_file(name, endpoint.as_deref()));
-    tx.send().await.map_err(|e| e.to_string())?.get_receipt().await.map_err(|e| e.to_string())?;
+    let uri = registration_file(name, endpoint.as_deref());
+    if reg.tokenURI(id).call().await.ok().as_deref() != Some(uri.as_str()) {
+        let tx = reg.setAgentURI(id, uri);
+        tx.send().await.map_err(|e| e.to_string())?.get_receipt().await.map_err(|e| e.to_string())?;
+    }
     Ok(())
+}
+
+/// The wallet that holds an identity now: the registry is an ERC-721, so an identity's owner is its token's. A listing
+/// is signed by this wallet's key (R2.15).
+pub async fn owner_of(registry: Address, agent_id: &str) -> Result<Address, String> {
+    let id: U256 = agent_id.parse().map_err(|_| format!("{agent_id} isn't an agentId"))?;
+    let p = provider();
+    IdentityRegistry::new(registry, &p).ownerOf(id).call().await.map_err(|e| format!("reading who holds identity {agent_id}: {e}"))
 }
 
 /// The registry as the peer network reads it: an identity is its ERC-8004 metadata, and its anchor the hash of the

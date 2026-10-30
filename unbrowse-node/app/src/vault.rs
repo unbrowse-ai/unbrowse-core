@@ -365,6 +365,7 @@ pub struct Filled {
 
 impl Filled {
     /// Values a caller sent with nothing filled from the vault.
+    #[cfg(test)]
     pub fn plain(values: std::collections::HashMap<String, String>) -> Self {
         Filled { values, secrets: Vec::new() }
     }

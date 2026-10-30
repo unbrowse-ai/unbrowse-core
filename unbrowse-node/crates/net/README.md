@@ -1,14 +1,17 @@
 # unbrowse-net
 
 The node's peer network. No node holds the whole map of routes: a node stores what it holds and what it uses, and
-finds the rest through a Kademlia table keyed by site. The design is spec §53 in the papers.
+finds the rest through a Kademlia table keyed by site, and each route's body by its content id. The design is spec
+§52 and §53 in the papers (protocol R7.18 to R7.26).
 
 | Module | What it does |
 |---|---|
 | `site` | The key a site is found under: `/unbrowse/site/<registrable domain>`, so every page and subdomain of a site meets at one key |
 | `position` | Where a node sits in the table. A node's position must start with bits drawn from its identity and the hash of the block that registered it, so it can't grind keys to sit next to one site's key |
 | `admission` | Which peers count: the registry lists the peer ID under the identity it names, and the peer sits where that identity's node must |
-| `node` | The running swarm, and the handle the node uses: `provide` a site, `find` a site's listings |
+| `body` | Route bodies as opaque bytes: the key a body's providers are recorded under, `/unbrowse/body/<content id>`, and `/unbrowse/body/1`, where a caller asks a provider for one and pays for it |
+| `providers` | Which of a body's providers a caller still tries: one that failed is set aside for that body on the doubling schedule, `min(2^(k-1), 32)` epochs on its `k`-th failure |
+| `node` | The running swarm, and the handle the node uses: `provide` a site, `find` a site's listings; `provide_body`, `find_body_providers`, `fetch_body` |
 
 ## How a lookup runs
 
@@ -18,6 +21,33 @@ finds the rest through a Kademlia table keyed by site. The design is spec §53 i
 4. `Found::checked` says whether `listing_sources` distinct identities answered, enough to catch one leaving listings out.
 
 The node checks each listing against the chain before an agent sees it (`app/src/peers.rs`).
+
+## How a body is fetched
+
+A body is a route's recipe, named by its content id. This crate never reads one: it carries bytes, and the node
+checks what it is served against the content id in the signed listing, so a provider can serve a body but can't
+change it (R7.19).
+
+1. A node that holds a body announces it (`provide_body`): a provider record under the body's key, refreshed every
+   epoch and valid for two, the same as a site's. `stop_providing_body` stops the refresh; records on other peers lapse.
+2. A caller looks up the body's providers (`find_body_providers`): those that count, at most 20, each identity's first
+   node before any identity's second, so one owner running many nodes can't fill the list.
+3. It asks one over `/unbrowse/body/1` with its payment (`fetch_body`). The provider's node answers through the
+   `Bodies` trait it was started with (`Net::start_with_bodies`): it judges the payment and returns the body, or the
+   reason it won't, which reaches the caller as `FetchError::Refused`.
+4. A provider that doesn't answer, or serves bytes that don't match, goes into the caller's `Providers` and is passed
+   over for that body until its exclusion ends.
+
+The wire is bytes, not JSON. Its bounds:
+
+| | Bound |
+|---|---|
+| Content id | 256 bytes |
+| Payment | 4 KiB |
+| Body | 64 KiB. A provider's node refuses to send a larger one; a caller reads one byte past the bound and stops (`FetchError::TooLarge`) |
+| Refusal reason | 512 bytes, cut |
+| Caller's wait | 15 s; the provider's store gets 10 s of it, so a slow store is a refusal, not a silence |
+| Asks answered | 16 at once from all peers; each peer a burst of 20, then one a second, admitted or not (R7.26) |
 
 ## Who gets in
 
@@ -37,18 +67,38 @@ The saved routing table first; the registry's seeds only if none of those peers 
 node's own ID, which fills its buckets. The registry is a trait: the node implements it with ERC-8004 identities and
 their metadata (`app/src/erc8004.rs`), and with a folder of node ads on a devnet that forks nothing.
 
+## Being reached
+
+A devnet's nodes share one machine and listen on loopback (`announce_listen`). Elsewhere a node listens on every
+interface, and three protocols settle how others reach it:
+
+- AutoNAT asks connected peers to dial it back. A private address counts once a peer dials it: on a LAN or a tailnet
+  the nodes that reach it are on that network too. Under `Serve::Auto` a node serves the table while it is reachable
+  and only asks it while it isn't; `Serve::Server` and `Serve::Client` fix it.
+- Circuit relay v2. A reachable node relays for others, with a few reservations and short, small circuits. A node
+  AutoNAT finds unreachable holds reservations on up to two admitted peers that relay, and its relayed address is
+  one it publishes.
+- DCUtR turns a relayed connection into a direct one by punching through both routers.
+
+What a node publishes (`reach::published`) is what another machine could dial: the addresses its owner names
+(`announce`), those peers confirmed, and its interface addresses, never loopback, unspecified or link-local. A peer's
+own loopback addresses are dropped too, outside a devnet.
+
 ## Not built yet
 
-- AutoNAT, circuit relay v2 and DCUtR. Today a node serves the table or only asks it as configured (`Serve`), and the
-  devnet's nodes share one machine.
-- Rate limits on provider queries per peer.
+- A provider that only asks the table (one behind a router) is fetched from only if the seeker already has an
+  address for it: the addresses in its provider record last only as long as the lookup.
+- Rate limits on provider queries per peer: Kademlia answers `GET_PROVIDERS` inside its behaviour. Listings and
+  bodies are rate-limited, listings across all peers and bodies per peer as well.
 - A real anchor without ERC-8004. On a devnet that forks nothing, the folder stand-in draws each node's anchor from
   its address, so a node there is placed but nothing stops an identity from choosing its address.
 - One identity with several nodes publishing at once: the node writes index 0 of its identity's metadata.
 - Remote calls still go over the contributor's HTTP endpoint, not a libp2p protocol.
 
 ```bash
-cargo test -p unbrowse-net    # unit tests, and six nodes over TCP: one unlisted, one identity with two nodes
+cargo test -p unbrowse-net    # unit tests; six nodes over TCP, one unlisted, one identity with two nodes; two nodes
+                              # on every interface reaching each other at the addresses they publish; a body found
+                              # by content id and fetched, refused, and cut off from a provider that floods
 ```
 
 ## Licence
