@@ -136,7 +136,12 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 | `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows and other nodes' routes for the query, ranked together (BM25 over what each does, its site, path and answer's fields) |
 | `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs; a call that pays with a vault card waits for the owner |
 | `GET /v1/logins` | `unbrowse_logins` | The vault's logins and cards, by reference only |
-| `GET /v1/whoami` | | The agent's identity |
+| `GET /v1/whoami` | `unbrowse_whoami` | The agent's identity |
+
+Each row is one entry in `PRIMITIVES` (`app/src/api.rs`): the HTTP route and the MCP tool are both made from it and
+run the same code. `agent-api.json` is written from that list, and the tests of `unb` and both SDKs read it, so a
+primitive added to the node fails them until each surface has it. Rewrite the file with
+`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`.
 
 MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the owner's token from
 `~/.unbrowse/owner.token`. Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions:
