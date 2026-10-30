@@ -39,8 +39,12 @@ date; every install needs Foundry's Anvil (`foundryup`), since the node runs a l
   runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
   Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, its browser, `unb`, the
   agent skill and the client. `pip install` with the release's wheel for your machine does the same.
-- **macOS, without npm:** `Unbrowse-<version>-macos-<arch>.zip` is the app. It is signed ad hoc, not notarized: run
-  `xattr -dr com.apple.quarantine Unbrowse.app` once before the first launch.
+- **macOS, without npm:** download the disk image,
+  [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) or
+  [Intel](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-x64.dmg), open it and
+  drag Unbrowse onto Applications. It is signed ad hoc, not notarized, so open it the first time by hand: right-click
+  it and choose Open, or on macOS 15 and later, after the warning, System Settings > Privacy & Security > Open Anyway.
+  `Unbrowse-<version>-macos-<arch>.zip` is the same app in a zip.
 - **Linux or Windows, without npm:** `unbrowse-<version>-linux-<arch>.tar.gz` or `unbrowse-<version>-windows-x64.zip`
   holds the node, `unb`, the browser and the window in one folder, with a README that says how to start them. Check the
   download against the release's `SHA256SUMS`.
