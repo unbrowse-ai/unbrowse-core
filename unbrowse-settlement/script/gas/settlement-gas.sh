@@ -63,6 +63,7 @@ send "approve the pool's USDC" $K0 $USDC "approve(address,uint256)" $POOL $SEED_
 send "approve the pool's UNB" $K0 $UNB "approve(address,uint256)" $POOL $SEED
 send "seed the pool (addLiquidity, first)" $K0 $POOL "addLiquidity(uint256,uint256,uint256,address)" $SEED_USDC $SEED 0 $A0
 SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL)
+DELEGATE=$(create "deploy the account delegate (UnbrowseAccount)" UnbrowseAccount)
 
 row "== a new contributor's first writes (owner key) ==" ""
 entry() { cast keccak "unbrowse/entry/$1"; }

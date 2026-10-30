@@ -164,6 +164,13 @@ value is checked against a fixed list before it is queued, and again by the work
 other field or anything that looks like an address. The worker keeps each event and the hour it arrived; it never
 reads or keeps the caller's IP address.
 
+**Your wallet is your account.** Unbrowse uses no API keys. Once you sign in with Privy and link your wallet to the
+node, the node also sends the site three events while telemetry is on: `node_started`, `owner_linked` and
+`owner_unlinked`. Each is signed by the node's key and names the node's address and your wallet, so a count belongs
+to a node that really sent it and the wallet that owns it (`unbrowse-node/app/src/link.rs`, `link::tell`). They never
+name a site, route or input. A node you haven't linked sends none, and `telemetry off` stops them too. The usage
+counts above stay as they are: no wallet, only the random install id.
+
 Telemetry never slows the node: an event is queued without waiting, a full queue drops it, and a batch the worker
 doesn't take within a few seconds is dropped, never retried. With the worker down, everything works the same.
 

@@ -1,26 +1,15 @@
-//! The vault: where cards are kept for the payment step of a purchase route.
+//! Payment cards, for the payment step of a checkout.
 //!
-//! A card lives in the OS keystore (the macOS Keychain on this machine), one
-//! item per card, named by the last four digits. The card number, expiry and
-//! CVV are stored together as JSON so the route's `Class::Input { secret: true }`
-//! fields fill from one lookup. Nothing here ever leaves the machine (FR-4).
+//! The app keeps a card beside the root key, the way it keeps a password (`app/src/vault.rs`, `Keep`), and agents
+//! name one only by reference: `vault:card:<label>:<field>`. This module says what a card is, reads one the owner
+//! enters, and gives each field as a checkout form takes it. What may be said about a card without saying it is its
+//! label and its last four digits. Nothing here touches a keystore, and nothing here ever leaves the machine (FR-4).
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::keystore::{KeyStore, KeychainStore};
-
-#[derive(Debug, thiserror::Error)]
-pub enum VaultError {
-    #[error("vault unavailable: {0}")]
-    Unavailable(String),
-    #[error("no card stored")]
-    NoCard,
-}
-
-/// A payment card the node holds for checkout forms. The site sees these values;
-/// the vault never publishes them into a route body (the graph blanks them at
-/// `Class::Input { secret: true }`).
+/// A payment card the node holds for checkout forms. The site sees these values; an agent sees only references,
+/// and a route body keeps the reference at its `Class::Input { secret: true }`, never the value.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, zeroize::Zeroize)]
 pub struct Card {
     /// The primary account number, as digits (no spaces).
@@ -33,65 +22,121 @@ pub struct Card {
     pub name: String,
 }
 
-/// Where cards are kept. The OS keystore in the app; memory in tests.
-pub trait CardVault {
-    fn card(&self) -> Result<Option<Zeroizing<Card>>, VaultError>;
-    fn set_card(&self, card: &Card) -> Result<(), VaultError>;
+/// One field of a card, as a checkout form asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardField {
+    /// The card number, digits only.
+    Number,
+    /// MM/YY.
+    Expiry,
+    /// MM.
+    Month,
+    /// YYYY.
+    Year,
+    /// YY.
+    ShortYear,
+    Cvv,
+    Name,
 }
 
-/// Cards in the OS keystore, one item named "unbrowse.card.default".
-pub struct KeychainVault {
-    entry: KeychainStore,
+impl CardField {
+    pub fn parse(s: &str) -> Option<CardField> {
+        Some(match s {
+            "number" => CardField::Number,
+            "expiry" => CardField::Expiry,
+            "month" => CardField::Month,
+            "year" => CardField::Year,
+            "yy" => CardField::ShortYear,
+            "cvv" => CardField::Cvv,
+            "name" => CardField::Name,
+            _ => return None,
+        })
+    }
+
+    /// The field as a reference names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            CardField::Number => "number",
+            CardField::Expiry => "expiry",
+            CardField::Month => "month",
+            CardField::Year => "year",
+            CardField::ShortYear => "yy",
+            CardField::Cvv => "cvv",
+            CardField::Name => "name",
+        }
+    }
+
+    /// Whether the field's value is what makes a card spendable: the number, the verification value and the expiry
+    /// together. Anything the browser says back has these said as their reference; a month, a year or a name alone is
+    /// left as the page wrote it, since replacing every "12" or a name in a page would garble what the agent reads.
+    pub fn is_secret(self) -> bool {
+        matches!(self, CardField::Number | CardField::Cvv | CardField::Expiry)
+    }
 }
 
-impl KeychainVault {
-    pub fn new() -> Result<Self, VaultError> {
-        Ok(Self {
-            entry: KeychainStore::new("network.unbrowse.node", "card.default")
-                .map_err(|e| VaultError::Unavailable(e.to_string()))?,
+impl Card {
+    /// A card as the owner entered it: the number with any spaces or dashes, the expiry as MM/YY, MM/YYYY or MMYY.
+    /// Refuses a number that fails its check digit (ISO/IEC 7812), an expiry that isn't a month, or a verification
+    /// value that isn't three or four digits, so a typo is caught when the card is kept, not at a checkout.
+    pub fn read(number: &str, expiry: &str, cvv: &str, name: &str) -> Result<Card, String> {
+        let digits: String = number.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+        if !(12..=19).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) || !luhn(&digits) {
+            return Err("that isn't a card number: check the digits".into());
+        }
+        let e: String = expiry.chars().filter(|c| !c.is_whitespace()).collect();
+        let (mm, yy) = match e.split_once('/') {
+            Some((m, y)) => (m.to_string(), y.to_string()),
+            None if e.len() == 4 => (e[..2].to_string(), e[2..].to_string()),
+            None => return Err("enter the expiry as MM/YY".into()),
+        };
+        let yy = match yy.len() {
+            2 => yy,
+            4 if yy.starts_with("20") => yy[2..].to_string(),
+            _ => return Err("enter the expiry as MM/YY".into()),
+        };
+        let month: u8 = mm.parse().map_err(|_| "enter the expiry as MM/YY")?;
+        if !(1..=12).contains(&month) || !yy.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("enter the expiry as MM/YY".into());
+        }
+        let cvv = cvv.trim();
+        if !(3..=4).contains(&cvv.len()) || !cvv.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("the security code is the 3 or 4 digits on the card".into());
+        }
+        Ok(Card { number: digits, expiry: format!("{month:02}/{yy}"), cvv: cvv.to_string(), name: name.trim().to_string() })
+    }
+
+    /// The last four digits: what the owner is shown to tell their cards apart, and all an agent ever learns of one.
+    pub fn last4(&self) -> String {
+        self.number.chars().skip(self.number.len().saturating_sub(4)).collect()
+    }
+
+    /// One field, as the form takes it.
+    pub fn field(&self, f: CardField) -> Zeroizing<String> {
+        let (mm, yy) = self.expiry.split_once('/').unwrap_or(("", ""));
+        Zeroizing::new(match f {
+            CardField::Number => self.number.clone(),
+            CardField::Expiry => self.expiry.clone(),
+            CardField::Month => mm.to_string(),
+            CardField::Year => format!("20{yy}"),
+            CardField::ShortYear => yy.to_string(),
+            CardField::Cvv => self.cvv.clone(),
+            CardField::Name => self.name.clone(),
         })
     }
 }
 
-impl CardVault for KeychainVault {
-    fn card(&self) -> Result<Option<Zeroizing<Card>>, VaultError> {
-        let secret = self
-            .entry
-            .get()
-            .map_err(|e| VaultError::Unavailable(e.to_string()))?;
-        match secret {
-            None => Ok(None),
-            Some(bytes) => {
-                let card: Card = serde_json::from_slice(bytes.as_slice())
-                    .map_err(|e| VaultError::Unavailable(e.to_string()))?;
-                Ok(Some(Zeroizing::new(card)))
-            }
-        }
-    }
-
-    fn set_card(&self, card: &Card) -> Result<(), VaultError> {
-        let bytes = serde_json::to_vec(card).map_err(|e| VaultError::Unavailable(e.to_string()))?;
-        self.entry
-            .set(bytes.as_slice())
-            .map_err(|e| VaultError::Unavailable(e.to_string()))
-    }
-}
-
-/// In-memory vault for tests.
-#[derive(Default)]
-pub struct MemoryVault {
-    card: std::sync::Mutex<Option<Card>>,
-}
-
-impl CardVault for MemoryVault {
-    fn card(&self) -> Result<Option<Zeroizing<Card>>, VaultError> {
-        Ok(self.card.lock().unwrap().clone().map(Zeroizing::new))
-    }
-
-    fn set_card(&self, card: &Card) -> Result<(), VaultError> {
-        *self.card.lock().unwrap() = Some(card.clone());
-        Ok(())
-    }
+/// The card number's check digit (the Luhn algorithm).
+fn luhn(digits: &str) -> bool {
+    let sum: u32 = digits
+        .bytes()
+        .rev()
+        .enumerate()
+        .map(|(i, b)| {
+            let d = u32::from(b - b'0');
+            if i % 2 == 1 { if d * 2 > 9 { d * 2 - 9 } else { d * 2 } } else { d }
+        })
+        .sum();
+    sum % 10 == 0
 }
 
 #[cfg(test)]
@@ -99,30 +144,52 @@ mod tests {
     use super::*;
 
     fn test_card() -> Card {
-        Card {
-            number: "4242424242424242".into(),
-            expiry: "12/28".into(),
-            cvv: "123".into(),
-            name: "Lewis Tham".into(),
+        Card::read("4242 4242 4242 4242", "12/2028", "123", " Lewis Tham ").unwrap()
+    }
+
+    #[test]
+    fn a_card_is_read_as_the_owner_typed_it() {
+        let c = test_card();
+        assert_eq!((c.number.as_str(), c.expiry.as_str(), c.cvv.as_str(), c.name.as_str()), ("4242424242424242", "12/28", "123", "Lewis Tham"));
+        assert_eq!(Card::read("4242-4242-4242-4242", "1228", "1234", "").unwrap().expiry, "12/28");
+        assert_eq!(Card::read("4242424242424242", "3/29", "123", "").unwrap().expiry, "03/29");
+    }
+
+    #[test]
+    fn a_typo_is_caught_when_the_card_is_kept() {
+        assert!(Card::read("4242424242424241", "12/28", "123", "").is_err(), "check digit");
+        assert!(Card::read("4242", "12/28", "123", "").is_err(), "too short");
+        assert!(Card::read("4242424242424242", "13/28", "123", "").is_err(), "no 13th month");
+        assert!(Card::read("4242424242424242", "12/1928", "123", "").is_err());
+        assert!(Card::read("4242424242424242", "12-28", "123", "").is_err());
+        assert!(Card::read("4242424242424242", "12/28", "12", "").is_err(), "security code");
+        assert!(Card::read("4242424242424242", "12/28", "12a", "").is_err());
+    }
+
+    #[test]
+    fn each_field_is_given_as_a_form_takes_it() {
+        let c = test_card();
+        let f = |n: &str| c.field(CardField::parse(n).unwrap()).to_string();
+        assert_eq!([f("number"), f("expiry"), f("month"), f("year"), f("yy"), f("cvv"), f("name")], ["4242424242424242", "12/28", "12", "2028", "28", "123", "Lewis Tham"]);
+        assert_eq!(c.last4(), "4242");
+        assert_eq!(CardField::parse("pin"), None);
+        for n in ["number", "expiry", "month", "year", "yy", "cvv", "name"] {
+            assert_eq!(CardField::parse(n).unwrap().name(), n);
         }
     }
 
     #[test]
-    fn a_card_round_trips_through_the_vault() {
-        let vault = MemoryVault::default();
-        assert!(vault.card().unwrap().is_none(), "empty at first");
-        vault.set_card(&test_card()).unwrap();
-        let card = vault.card().unwrap().expect("stored");
-        assert_eq!(card.number, "4242424242424242");
-        assert_eq!(card.expiry, "12/28");
-        assert_eq!(card.cvv, "123");
+    fn only_what_makes_a_card_spendable_is_said_as_its_reference() {
+        assert!(CardField::Number.is_secret() && CardField::Cvv.is_secret() && CardField::Expiry.is_secret());
+        assert!(!CardField::Month.is_secret() && !CardField::Year.is_secret() && !CardField::Name.is_secret());
     }
 
     #[test]
-    fn a_card_serialises_without_leaving_plaintext_in_scope() {
+    fn a_card_round_trips_as_json() {
         let card = Zeroizing::new(test_card());
-        let bytes = serde_json::to_vec(&*card).unwrap();
+        let bytes = Zeroizing::new(serde_json::to_vec(&*card).unwrap());
         let back: Card = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back.number, card.number);
+        assert_eq!(back.expiry, card.expiry);
     }
 }

@@ -61,6 +61,11 @@ sol!(
     UnbPool,
     "contracts/UnbPool.json"
 );
+sol!(
+    #[sol(rpc)]
+    UnbrowseAccount,
+    "contracts/UnbrowseAccount.json"
+);
 
 /// The devnet's port; `UNBROWSE_DEVNET_PORT` moves it (tests run their own chain beside the app's).
 fn port() -> u16 {
@@ -355,9 +360,8 @@ pub struct Deployment {
     #[serde(default)]
     pub pool: Address,
     pub settlement: Address,
-    /// The EIP-7702 delegate a node's key points at so the sponsor can pay its own writes (`UnbrowseAccount`), one per
-    /// network; zero where none is deployed. The node signs an authorization for this address and no other: the
-    /// sponsor's terms must name it (`sponsor::terms`).
+    /// The EIP-7702 delegate (`UnbrowseAccount`) a node's key points at so that a sponsor can pay the gas of writes the
+    /// key signed. One per network, deployed beside Settlement; zero in a deployment made before it existed.
     #[serde(default)]
     pub delegate: Address,
     pub chain_id: u64,
@@ -406,6 +410,7 @@ fn code_hash() -> String {
     all.extend_from_slice(&UNB::BYTECODE);
     all.extend_from_slice(&USDC::BYTECODE);
     all.extend_from_slice(&UnbPool::BYTECODE);
+    all.extend_from_slice(&UnbrowseAccount::BYTECODE);
     format!("{:#x}", keccak256(&all))
 }
 
@@ -739,7 +744,7 @@ pub struct PoolSeed {
     pub unb: f64,
 }
 
-/// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, on the USDC, UNB and pool `existing`
+/// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, and the account delegate beside it, on the USDC, UNB and pool `existing`
 /// names, deploying a stand-in for each it doesn't: the test tokens (a test USDC of `test_usdc_decimals`), whose
 /// faucets the signer then owns, and a constant-product pool of the two, seeded with `seed`. The seed of a token the
 /// signer deployed is minted; of one the network has, it comes from the signer's own balance, checked before anything
@@ -819,8 +824,10 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
     let settlement = made("Settlement", &receipt)?;
     // Settlement's logs start in the block that made it.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
+    // The delegate holds no state and names no other contract, so one per network serves every node's key.
+    let delegate = made("the account delegate", &crate::rpc::mined!(UnbrowseAccount::deploy_builder(&p), "deploy the account delegate"))?;
     let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
-    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, delegate: Address::ZERO, chain_id, block, code: code_hash() })
+    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, delegate, chain_id, block, code: code_hash() })
 }
 
 /// The contracts a network names, checked before anything is sent: each is a contract, a named pool's pair fills in
@@ -2713,11 +2720,11 @@ mod tests {
         assert!(f.deployment.is_none(), "absent: no deployment recorded");
         assert_eq!(f.registry_from, Some(7));
 
-        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), delegate: Address::ZERO, chain_id: net.chain_id, block: 9, code: code_hash() };
+        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), delegate: Address::repeat_byte(5), chain_id: net.chain_id, block: 9, code: code_hash() };
         let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
         store::write_json(&home, &mine).unwrap();
         let f = read_network_file(net, &home, shipped).unwrap();
-        assert_eq!(f.deployment.map(|d| (d.settlement, d.block)), Some((d.settlement, 9)), "the owner's copy wins");
+        assert_eq!(f.deployment.map(|d| (d.settlement, d.delegate, d.block)), Some((d.settlement, d.delegate, 9)), "the owner's copy wins");
 
         std::fs::write(&home, r#"{"network":"arc-mainnet","chain_id":5042,"deployment":null}"#).unwrap();
         assert!(read_network_file(net, &home, shipped).unwrap_err().contains("not arc-testnet"));
@@ -3039,6 +3046,7 @@ mod tests {
         let d = file.deployment.clone().unwrap();
         assert_eq!((d.chain_id, file.chain_id, file.registry_from), (net.chain_id, net.chain_id, network_file(net).unwrap().registry_from));
         assert_eq!((d.usdc, d.usdc_decimals), (net.usdc, 6), "the network's own USDC, its decimals recorded");
+        assert!(!probe.get_code_at(d.delegate).await.unwrap().is_empty(), "the account delegate is deployed beside Settlement");
         println!("deployed UNB {:#x} Settlement {:#x} in block {} for {} USDC of gas", d.unb, d.settlement, d.block, gas_f(funded - probe.get_balance(owner).await.unwrap()));
         assert_eq!(network_file(net).unwrap().deployment.map(|f| f.settlement), Some(d.settlement), "the owner's file is read over the built-in one");
         assert!(deploy_shared(&l, &keys, Some(seed)).await.unwrap_err().contains("already deployed"), "never a second Settlement");
@@ -3128,7 +3136,7 @@ mod tests {
         assert!(pool.reserveUnb().call().await.unwrap() < unb_units(1_000.0), "and 1,000 UNB, some bought out");
 
         // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
-        // Settlement is deployed. One that names a token the pool doesn't trade is refused before anything is sent.
+        // Settlement and the account delegate is deployed. One that names a token the pool doesn't trade is refused before anything is sent.
         let mut named = network_file(net).unwrap();
         named.deployment = None;
         named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
@@ -3143,7 +3151,8 @@ mod tests {
         let d2 = on_pool.deployment.unwrap();
         assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
         assert_ne!(d2.settlement, d.settlement);
-        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 1, "only Settlement was deployed");
+        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 2, "only Settlement and the delegate were deployed");
+        assert!(!probe.get_code_at(d2.delegate).await.unwrap().is_empty());
         assert_eq!(on_pool.existing, named.existing, "the file keeps what it named");
 
         // An RPC that answers as another chain is never taken for the network.

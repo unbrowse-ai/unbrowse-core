@@ -134,8 +134,9 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 | `POST /v1/do` `{"goal", "url"}` | `unbrowse_do` | Calls the route for the goal, or learns one from `url` and calls it, or opens the page for the agent to drive |
 | `POST /v1/browse` `{"do": ["click", "@e3"]}` | `unbrowse_browse` | Drives the node's browser by hand; the node learns a route from the steps. `["ask_owner", "sign in"]` hands the page to the owner and waits until they give it back |
 | `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows and other nodes' routes for the query, ranked together (BM25 over what each does, its site, path and answer's fields) |
-| `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs |
-| `GET /v1/logins`, `GET /v1/whoami` | | Vault logins by reference, the agent's identity |
+| `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs; a call that pays with a vault card waits for the owner |
+| `GET /v1/logins` | `unbrowse_logins` | The vault's logins and cards, by reference only |
+| `GET /v1/whoami` | | The agent's identity |
 
 MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the owner's token from
 `~/.unbrowse/owner.token`. Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions:
@@ -170,6 +171,10 @@ The reply says `owner: done | declined | no_answer`, and the page's address.
   and frame are on that login's site. Walk records and routes keep the reference. A stored password is in the
   system's keystore, or sealed in `vault.sealed.json` on a node whose root key is in a file. See
   [`SECURITY.md`](../SECURITY.md#how-the-node-keeps-secrets).
+- **Cards.** Agents fill a card's fields as `vault:card:<label>:<field>`; the node types them itself, into a page
+  that came over https and a field whose frame is on that page's site. Every checkout asks the owner first, in the
+  window, with the page live; every call of a route that pays with a card asks too. The owner adds a card with
+  `unbrowse-node vault card add <label>` (from stdin). `cards.json` holds labels and last four digits only.
 - **Passkeys.** A website passkey's credential (its id, user handle, private key and counter) is sealed in
   `passkeys.json`; the list shows the site, the account, a short name and how it was enrolled only. It goes only to the browser's
   authenticator, never to an agent, a log, the network or a peer.

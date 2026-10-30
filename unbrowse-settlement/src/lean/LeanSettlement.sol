@@ -29,8 +29,12 @@ interface IBurnable {
 ///      never waits on the pool: when a swap can't be made, the claim is paid in full, or the burn share goes to the
 ///      burn address as USDC, and an event says why.
 ///
-///      Next, not built here: relayed writes paid in UNB (§24.3), the starter pledge and
-///      trial credits (§25.1, §26.2), the ERC-8004 identity and Reputation registries
+///      A payer's fee credit (`grantCredit`) is USDC someone else put in for it, spent only on fees: a claim draws on
+///      it before the deposit, and nothing withdraws it. It is how the platform starts a new owner off without handing
+///      them USDC they could spend on anything else.
+///
+///      Next, not built here: relayed writes paid in UNB (§24.3), the starter pledge (§25.1), the ERC-8004 identity
+///      and Reputation registries
 ///      (§25.4), and DNSSEC domain proofs (the admin binds domains by hand on devnet).
 ///      Two §6 pieces wait on that infrastructure, by design, not oversight:
 ///        - Moved identity (R6.21): leaving a wallet when its ERC-8004 ownerOf changes. Needs the identity registry
@@ -203,8 +207,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     IUnbPool public pool;
 
     mapping(address => Account) private _accounts;
-    /// @notice Fee credit per payer, funded by the platform (or anyone) for route fees only: a claim draws on it
-    ///         before the deposit, and it can never be withdrawn.
+    /// @dev payer => fee credit: USDC granted to it that only fees can spend (`grantCredit`).
     mapping(address => uint256) private _credit;
     mapping(address => mapping(address => AgentKey)) private _agents;
     /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
@@ -268,9 +271,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     // ─────────────────────────────────────────────────────────────── events
 
     event Deposited(address indexed payer, uint256 amount);
-    event CreditGranted(address indexed payer, address indexed from, uint256 amount);
     event WithdrawRequested(address indexed payer, uint256 amount, uint64 availableAt);
     event Withdrawn(address indexed payer, uint256 amount);
+    /// @notice `from` put `amount` of USDC into `payer`'s fee credit.
+    event CreditGranted(address indexed payer, address indexed from, uint256 amount);
+    /// @notice A claim paid `amount` of a fee from `payer`'s fee credit (the rest of it, if any, from the deposit).
+    event CreditSpent(address indexed payer, uint256 amount);
     event AgentAuthorized(address indexed payer, address indexed agent, uint256 capPerEpoch, uint64 expiry);
     event AgentRevoked(address indexed payer, address indexed agent);
     event Joined(address indexed identity, uint64 epoch, uint256 joinPrice);
@@ -457,20 +463,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit Deposited(msg.sender, amount);
     }
 
-    /// @notice Grants `payer` fee credit of `amount`, pulled from the sender. Anyone may; the credit pays route fees
-    ///         only (a claim spends it before the deposit), so no one can take it back out, the payer included.
-    function grantCredit(address payer, uint256 amount) external nonReentrant {
-        if (amount == 0) revert ZeroAmount();
-        _credit[payer] += amount;
-        usdc.safeTransferFrom(msg.sender, address(this), amount);
-        emit CreditGranted(payer, msg.sender, amount);
-    }
-
-    /// @notice The fee credit `payer` has left.
-    function creditOf(address payer) external view returns (uint256) {
-        return _credit[payer];
-    }
-
     /// @notice Asks to withdraw. Adds to any pending amount and restarts the delay, so every
     ///         pending unit waits the full two epochs after its last request.
     function requestWithdraw(uint256 amount) external {
@@ -502,11 +494,29 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return (a.balance, a.pending, a.availableAt);
     }
 
-    /// @notice What the payer's agents can still spend: the deposit net of pending withdrawals.
-    ///         Route servers read this before serving.
+    /// @notice The deposit net of pending withdrawals. A fee can also be paid from the payer's fee credit, so what a
+    ///         route server can count on before serving is this plus `creditOf(payer)`.
     function spendable(address payer) external view returns (uint256) {
         Account storage a = _accounts[payer];
         return a.balance - a.pending;
+    }
+
+    // ─────────────────────────────────────────────────────────────── fee credit
+
+    /// @notice Puts `amount` of the caller's USDC into `payer`'s fee credit. Anyone may: the platform starts new
+    ///         owners off this way. Credit pays fees only, before the deposit, and can never be withdrawn, by the payer
+    ///         or by whoever granted it, so it is never USDC the payer could spend on anything else.
+    function grantCredit(address payer, uint256 amount) external nonReentrant {
+        if (payer == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
+        _credit[payer] += amount;
+        usdc.safeTransferFrom(msg.sender, address(this), amount);
+        emit CreditGranted(payer, msg.sender, amount);
+    }
+
+    /// @notice The payer's fee credit still unspent.
+    function creditOf(address payer) external view returns (uint256) {
+        return _credit[payer];
     }
 
     // ─────────────────────────────────────────────────────────────── agent keys
@@ -1161,17 +1171,22 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (claimed > cap) revert OverCap();
         _claimed[v.payer][v.agent][v.epoch] = claimed;
 
-        // The whole balance backs signed vouchers, pending withdrawals included: that is what
-        // the withdrawal delay is for.
-        // The credit pays first; the rest comes from the deposit.
+        // The fee credit pays first, then the deposit. The whole deposit backs signed vouchers, pending withdrawals
+        // included: that is what the withdrawal delay is for. Spending credit first leaves a payer's own USDC where it
+        // can still be withdrawn for as long as the credit lasts.
         uint256 credit = _credit[v.payer];
-        uint256 fromCredit = amount < credit ? amount : credit;
-        _credit[v.payer] = credit - fromCredit;
-        Account storage a = _accounts[v.payer];
+        uint256 fromCredit = credit < amount ? credit : amount;
         uint256 fromDeposit = amount - fromCredit;
+        Account storage a = _accounts[v.payer];
         if (fromDeposit > a.balance) revert InsufficientDeposit();
-        a.balance -= fromDeposit;
-        if (a.pending > a.balance) a.pending = a.balance;
+        if (fromCredit != 0) {
+            _credit[v.payer] = credit - fromCredit;
+            emit CreditSpent(v.payer, fromCredit);
+        }
+        if (fromDeposit != 0) {
+            a.balance -= fromDeposit;
+            if (a.pending > a.balance) a.pending = a.balance;
+        }
 
         Entry storage e = _entries[line.entryId];
         address contributor = e.contributor;

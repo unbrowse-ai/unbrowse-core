@@ -17,6 +17,8 @@ UNB is a fixed-supply token: the 5% burn and forfeited bonds leave circulation; 
 ## What the contract enforces
 
 - Credits move only against a voucher the payer's agent signed (EIP-712). The amount is capped by the agent's lifetime cap and by the wallet's credits.
+- A payer's fee credit (`grantCredit`, lean Settlement) is USDC someone else put in for it, which only fees spend: a claim draws on it before the deposit, and no withdrawal touches it. The contract's USDC is its deposits, credits, escrow and vesting (`test/lean/Invariants.t.sol`).
+- `src/lean/UnbrowseAccount.sol` is the EIP-7702 delegate a node's key points at so a sponsor can pay for writes the key signed: an `execute` runs only calls the account's own key signed (EIP-712, low-s, this chain, this account, its nonce, before the deadline). It holds nothing but that nonce, in an ERC-7201 slot.
 - Vouchers for epoch `e` redeem only during `e + 1`. Withdrawals wait two epochs, so a payer can't leave ahead of vouchers it has signed. `spendable()` gives route servers the credits net of pending withdrawals.
 - An agent key binds to a wallet for good, and only with its own consent: the first `authorizeAgent` carries the key's EIP-712 signature naming that wallet (`agentBindingDigest`).
 - While an agent is active, its cap only rises and its expiry can't be cut inside the current epoch. `revokeAgent` takes effect from the next epoch. An expired agent can be re-authorised only after its last epoch has settled.

@@ -248,9 +248,9 @@ impl Route {
             for f in &step.fields {
                 if let Class::Input { name, secret, default } = &f.class {
                     if !inputs.iter().any(|i| &i.name == name) {
-                        // A secret's value is never kept, unless it is a login's name in the vault: then it is how
-                        // every later call signs in again.
-                        let kept = default.clone().filter(|d| !*secret || crate::vault::Ref::parse(d).is_some());
+                        // A secret's value is never kept, unless it is a login's or a card's name in the vault: then
+                        // it is how every later call signs in again, or pays (asking the owner each time).
+                        let kept = default.clone().filter(|d| !*secret || crate::vault::is_ref(d));
                         inputs.push(RouteInput { name: name.clone(), secret: *secret, default: kept });
                     }
                 }

@@ -158,7 +158,14 @@ pub const App = struct {
     /// Shows `site`'s page on the Browser screen.
     pub fn watch(a: *App, site: []const u8) void {
         a.choose(site);
+        if (a.pageless(site)) return;
         a.hands.send("hands_watch", .{ .site = a.hands_site.get() });
+    }
+
+    /// Whether `site`'s ask is a route call's payment: there is no page to watch, only the ask to answer.
+    pub fn pageless(a: *App, site: []const u8) bool {
+        for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) if (k.pay) |p| if (p.route != null) return true;
+        return false;
     }
 
     /// The Browser screen opened on `site`'s page, from anywhere.
