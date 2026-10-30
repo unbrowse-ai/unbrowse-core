@@ -99,24 +99,9 @@ pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<Cal
     call_with(route, &crate::vault::Filled::plain(inputs.clone()), who, None)
 }
 
-/// A listed route, called for another node's agent (`who`). It runs in a session of its own (`served_session`), never
-/// the owner's: not their jar for the site, the profile they browse it in or their open browser.
-pub fn call_served(route: store::Route, filled: &crate::vault::Filled, who: &str) -> Result<CallResult, String> {
-    run(route, filled, who, None, Some(served_session()))
-}
-
-/// Where calls served to other nodes keep their session: jars and browser profiles apart from the owner's, so what
-/// the owner signed into, browsed or imported never goes with a call someone else pays for.
-pub fn served_session() -> std::path::PathBuf {
-    store::home().join("served")
-}
-
-fn call_with(route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>) -> Result<CallResult, String> {
-    run(route, filled, who, frames, None)
-}
-
-/// Calls the route; `served` names the session of a call served to another node, `None` the owner's own.
-fn run(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, served: Option<std::path::PathBuf>) -> Result<CallResult, String> {
+/// Calls the route, in the owner's own session: a node runs routes for its owner's agents only. Another contributor's
+/// route runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
+fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>) -> Result<CallResult, String> {
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
     // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
     // walks it again, whoever calls and whenever the route was learned.
@@ -156,11 +141,11 @@ fn run(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames
         let client = RouteClient::new(route.graph.clone()).with_chrome_transport();
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
-        let mut client = match &served {
-            None => client.with_session_store(store::home().join("jars")).with_browser("in-process").with_cdp(crate::browse::cdp_of(&root_host)),
-            Some(dir) => client.with_session_store(dir.join("jars")).with_browser("in-process").with_profiles(dir.join("profiles")),
-        }
-        .with_root(&route.root, &target.0, &target.1);
+        let mut client = client
+            .with_session_store(store::home().join("jars"))
+            .with_browser("in-process")
+            .with_cdp(crate::browse::cdp_of(&root_host))
+            .with_root(&route.root, &target.0, &target.1);
         if let Some(sink) = frames {
             client = client.with_frames(sink);
         }
@@ -328,15 +313,6 @@ mod tests {
     }
 
     /// Calls running at once each carry their own id, the same on `start` and `end`: a window pairs them by it.
-    #[test]
-    fn a_call_served_to_another_node_never_runs_in_the_owners_session() {
-        let (served, home) = (served_session(), store::home());
-        assert!(served.starts_with(&home));
-        for owners in ["jars", "profiles"] {
-            assert!(!served.join(owners).starts_with(home.join(owners)), "{owners}");
-        }
-    }
-
     #[test]
     fn a_call_ends_under_the_id_it_started_with() {
         let r = route();

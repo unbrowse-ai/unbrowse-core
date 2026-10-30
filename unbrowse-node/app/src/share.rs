@@ -1,0 +1,812 @@
+//! Route bodies between nodes (protocol §3.3, §7): serving the bodies this node holds, fetching another
+//! contributor's, and seeding what it fetched.
+//!
+//! A node never runs a route for another node. A caller reads an entry's content identifier from the contributor's
+//! signed listing, checked against a posted root (R3.9); asks the nodes that hold the body for it, the contributor's
+//! own first, paying with a body voucher (R3.10); checks the bytes against that identifier (R7.19); keeps the body and
+//! makes it a route of its own (`recipe::into_route`), which runs on its own node under its own session and is reused
+//! with no new payment while it works (R3.12). The use's receipt line names the node that served the body as its
+//! holder, which is how serving is paid (R7.6).
+//!
+//! A node serves a body only against a voucher that pays the entry's fee for that body (`network::verify_body_voucher`),
+//! and only bodies it holds: the routes it lists, and, unless the owner keeps it in light mode, the bodies it fetched
+//! and paid for (R7.18). Which providers a caller still asks, and which entries served nothing lately, it keeps in
+//! memory (`Share`): a restart starts both afresh.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use alloy::primitives::{Address, FixedBytes};
+use unbrowse_learn::Class;
+use unbrowse_net::{Bodies, FetchError, PeerId, Providers, Registry, Standing};
+
+use crate::{chain, listing, network, peers, recipe, store, Node};
+
+/// What one node keeps in memory about other nodes' bodies.
+#[derive(Default)]
+pub struct Share {
+    /// The providers set aside for a body, on R7.20's doubling schedule.
+    providers: Mutex<Providers>,
+    /// The entries that served nothing, on R7.12's.
+    dark: Mutex<Dark>,
+    /// The signed listings this node read and checked, by entry: what a call that names an entry fetches its body by.
+    listings: Mutex<HashMap<FixedBytes<32>, listing::Proven>>,
+}
+
+impl Share {
+    /// Keeps a listing this node checked, the newest version of each entry.
+    pub fn saw(&self, p: &listing::Proven) {
+        let mut all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        let id = chain::entry_id(&p.listing.route_id);
+        if all.get(&id).is_none_or(|k| k.listing.version <= p.listing.version) {
+            all.insert(id, p.clone());
+        }
+    }
+
+    /// The listings this node checked for the site `page` is on.
+    pub fn known_on(&self, page: &str) -> Vec<listing::Proven> {
+        let Some(site) = unbrowse_net::site_of(page) else { return vec![] };
+        let all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        all.values().filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str())).cloned().collect()
+    }
+
+    pub(crate) fn known(&self, entry: FixedBytes<32>) -> Option<listing::Proven> {
+        self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).cloned()
+    }
+
+    /// The epoch an entry that served nothing comes back in, while it is off the ranking.
+    pub fn off_until(&self, entry: FixedBytes<32>, epoch: u64) -> Option<u64> {
+        self.dark.lock().unwrap_or_else(|e| e.into_inner()).off_until(entry, epoch)
+    }
+
+    fn served_nothing(&self, entry: FixedBytes<32>, epoch: u64) {
+        self.dark.lock().unwrap_or_else(|e| e.into_inner()).served_nothing(entry, epoch)
+    }
+
+    fn served(&self, entry: FixedBytes<32>) {
+        self.dark.lock().unwrap_or_else(|e| e.into_inner()).served(entry)
+    }
+
+    fn providers(&self) -> std::sync::MutexGuard<'_, Providers> {
+        self.providers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The entries none of whose providers served a body (R7.11, R7.12). On its `k`-th dark epoch an entry is off the
+/// ranking for the rest of that epoch and `min(2^(k-1), 32)` epochs after it: callers skip it and try the next entry.
+/// A body served clears its count, as a good serve clears a provider's (`Providers::served`); whether the count should
+/// ever reset is open in R7.12.
+#[derive(Clone, Debug, Default)]
+pub struct Dark {
+    /// Dark epochs counted, and the last one.
+    entries: HashMap<FixedBytes<32>, (u32, u64)>,
+}
+
+impl Dark {
+    /// `entry` was tried in `epoch` and no provider served it. An epoch counts once, however often it was tried.
+    pub fn served_nothing(&mut self, entry: FixedBytes<32>, epoch: u64) {
+        let (k, last) = self.entries.entry(entry).or_insert((0, 0));
+        if *k > 0 && *last == epoch {
+            return;
+        }
+        *k += 1;
+        *last = epoch;
+    }
+
+    pub fn served(&mut self, entry: FixedBytes<32>) {
+        self.entries.remove(&entry);
+    }
+
+    /// While `entry` is off the ranking in `epoch`, the epoch it returns in.
+    pub fn off_until(&self, entry: FixedBytes<32>, epoch: u64) -> Option<u64> {
+        let (k, last) = *self.entries.get(&entry)?;
+        let back = last.saturating_add(1).saturating_add(unbrowse_net::exclusion(k));
+        (epoch >= last && epoch < back).then_some(back)
+    }
+}
+
+// ---- serving ----
+
+/// What this node answers a caller that asks it for a body: the body, once its payment checks.
+pub struct Served(pub Arc<Node>);
+
+impl Bodies for Served {
+    async fn serve(&self, from: PeerId, content_id: &str, payment: &[u8]) -> Result<Vec<u8>, String> {
+        release(&self.0, from, content_id, payment).await
+    }
+}
+
+/// The entry whose body `content_id` is, when this node serves it: a version of a route it lists (a version never
+/// changes, R2.6, so an older one is still that entry's body), or, unless the owner keeps the node in light mode, a
+/// body it fetched and paid for and keeps (R7.18).
+/// Returns the entry and its site.
+fn held(chain: &chain::Chain, content_id: &str) -> Option<(FixedBytes<32>, String)> {
+    let own = listing::load_book(chain).listings.into_iter().find(|k| k.listing.content_id == content_id).map(|k| (chain::entry_id(&k.listing.route_id), k.listing.site));
+    own.or_else(|| {
+        if store::load_settings().light {
+            return None;
+        }
+        store::load_routes().into_iter().find_map(|r| {
+            let f = r.fetched.filter(|f| f.content_id == content_id)?;
+            Some((f.entry_id.parse().ok()?, r.site))
+        })
+    })
+}
+
+/// Releases a body this node holds against a payment for it (R3.11, R7.5): a body voucher for this entry and this
+/// body, covering the entry's fee, its agent authorised and unexpired, its payer's deposit covering it, its epoch
+/// current and its nonce unspent. The release is noted, so a passed line for the use is kept when it comes.
+async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) -> Result<Vec<u8>, String> {
+    // The owner's pause stops what the node does for others as much as for its own agents.
+    if store::load_settings().paused {
+        return Err("the node is paused by its owner".into());
+    }
+    let (entry, site) = held(&node.chain, content_id).ok_or("this node doesn't serve that body")?;
+    let bytes = recipe::load_body(content_id).ok_or("this node doesn't hold that body")?;
+    let v = network::BodyVoucher::from_bytes(payment)?;
+    let (_, e) = chain::entry_by_hash(&node.chain, entry).await?.ok_or("the entry isn't on the chain")?;
+    if !e.live {
+        return Err("the entry is delisted".into());
+    }
+    network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee).await?;
+    let me = chain::owner_address(node.keys.as_ref())?;
+    network::served(me, &v, chain::current_epoch(&node.chain).await.unwrap_or(v.epoch));
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: format!("peer:{from}"),
+        site,
+        what: format!("Served a route's body to {:#x}", v.payer),
+        kind: "body".into(),
+        result: "done".into(),
+        ms: None,
+        unb: Some(e.fee),
+        tx: None,
+        note: Some("Paid when the caller's use of it passes: the line names this node as its holder".into()),
+    });
+    let _ = node.events.emit("activity", ());
+    Ok(bytes)
+}
+
+// ---- seeding ----
+
+/// Announces this node as a provider of a body (R7.18): one of its own routes' always, as their contributor; one it
+/// fetched unless the owner keeps it in light mode or off the network. The table refreshes the record every epoch
+/// until the node stops.
+pub async fn provide(node: &Node, content_id: &str, own: bool) {
+    let Some(net) = node.net.get() else { return };
+    if !own && store::load_settings().light {
+        return;
+    }
+    if let Err(e) = net.provide_body(content_id).await {
+        eprintln!("peers: couldn't announce a body: {e}");
+    }
+}
+
+/// Every body this node serves, announced as it joins: the current version of each route it lists live, and each body
+/// it fetched and keeps.
+pub async fn provide_all(node: &Node) {
+    let live: std::collections::HashSet<String> =
+        store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| r.id.clone()).collect();
+    for p in listing::load_book(&node.chain).current().into_iter().filter(|p| live.contains(&p.listing.route_id)) {
+        provide(node, &p.listing.content_id, true).await;
+    }
+    for r in store::load_routes() {
+        if let Some(f) = r.fetched {
+            provide(node, &f.content_id, false).await;
+        }
+    }
+}
+
+// ---- fetching ----
+
+/// The route made from an entry's body this node fetched before, if it still has it.
+pub fn cached(entry: &str) -> Option<store::Route> {
+    let entry: FixedBytes<32> = entry.parse().ok()?;
+    let entry = format!("{entry:#x}");
+    store::load_routes().into_iter().find(|r| r.fetched.as_ref().is_some_and(|f| f.entry_id.eq_ignore_ascii_case(&entry)))
+}
+
+/// A fetched route that failed is let go: a version is reused only while it works (R3.12), and the next call fetches
+/// the entry's body afresh. The node stops seeding it.
+pub async fn drop_cached(node: &Node, route: &store::Route) {
+    let Some(f) = &route.fetched else { return };
+    let _ = store::delete_route(&route.id);
+    if let Some(net) = node.net.get() {
+        let _ = net.stop_providing_body(&f.content_id).await;
+    }
+}
+
+/// The signed listing of `entry`, checked against the chain as it is now (R2.15, R3.9): the one this node read last
+/// (a search reads them), else found again from the peers that hold the entry's site.
+pub async fn listing_of(node: &Node, entry: FixedBytes<32>) -> Result<listing::Verified, String> {
+    if let Some(p) = node.share.known(entry) {
+        if let Ok(v) = listing::verify(&node.chain, &p).await {
+            return Ok(v);
+        }
+    }
+    let domain = chain::listed_entries(&node.chain)
+        .await?
+        .into_iter()
+        .find(|e| e.entry_id == entry && e.live)
+        .map(|e| e.domain)
+        .ok_or("the entry isn't live on the chain")?;
+    let (found, _) = peers::find_signed(node, &domain).await.ok_or("the node isn't on the peer network, so it can't read the entry's signed listing")?;
+    found.into_iter().find(|v| chain::entry_id(&v.proven.listing.route_id) == entry).ok_or_else(|| "no node answered with the entry's signed listing".into())
+}
+
+/// An entry's body, fetched and checked, as a route this node runs.
+pub struct Got {
+    pub route: store::Route,
+    /// The wallet of the node that served it: the use's line names it as its holder.
+    pub server: Option<Address>,
+}
+
+/// Why no body came back from any provider.
+#[derive(Debug)]
+pub struct NoBody(pub String);
+
+/// Fetches the body `v` lists (R3.9–R3.11, R7.9): from the contributor's own nodes, read from its identity's metadata
+/// (R1.15), then the providers the table lists (R7.18), without any set aside for this body (R7.20). Each ask pays
+/// with a fresh voucher for this body of this entry at its fee. A body is used only once its bytes are the ones the
+/// signed listing names; one that isn't, or no answer, sets that provider aside and the next is asked. The body is kept
+/// (`recipe::save_body`), made a route (`recipe::into_route`) and seeded.
+pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got, NoBody> {
+    let fail = |e: String| NoBody(e);
+    let l = &v.proven.listing;
+    // The identifier comes from the contributor's signed word, never from whoever serves the body.
+    let content_id = l.content_id.as_str();
+    let entry = chain::entry_id(&l.route_id);
+    let net = node.net.get().ok_or_else(|| fail("the node isn't on the peer network".into()))?;
+    let domain = chain::domain(&node.chain.deployed().map_err(fail)?);
+    let me = chain::owner_address(node.keys.as_ref()).map_err(fail)?;
+    let epoch = chain::current_epoch(&node.chain).await.map_err(fail)?;
+
+    let contributors: Vec<PeerId> = match peers::registry(node) {
+        Ok(r) => r.identity(&l.agent_id).await.map(|i| i.nodes.into_iter().map(|(p, _)| p).collect()).unwrap_or_default(),
+        Err(_) => vec![],
+    };
+    let mut asked = contributors.clone();
+    for p in net.find_body_providers(content_id).await.unwrap_or_default() {
+        if !asked.contains(&p) {
+            asked.push(p);
+        }
+    }
+    asked.retain(|p| *p != net.peer_id());
+    let asked = node.share.providers().usable(content_id, asked, epoch);
+    if asked.is_empty() {
+        return Err(fail("no node that serves the body answers now".into()));
+    }
+
+    let mut why = Vec::new();
+    for peer in asked {
+        let voucher = network::sign_body_voucher(node.keys.as_ref(), agent, &domain, me, entry, content_id, chain::unb(v.fee), epoch).map_err(fail)?;
+        let body = match net.fetch_body(peer, content_id, &voucher.to_bytes()).await {
+            Ok(body) => body,
+            // It answered, and wouldn't serve: what it said is the reason, and it isn't set aside for answering.
+            Err(FetchError::Refused(r)) => {
+                why.push(format!("a provider refused: {r}"));
+                continue;
+            }
+            // The ask itself is out of bounds: no provider would take it.
+            Err(FetchError::Invalid(r)) => return Err(fail(r)),
+            Err(e) => {
+                node.share.providers().failed(content_id, peer, epoch);
+                why.push(e.to_string());
+                continue;
+            }
+        };
+        let recipe = match recipe::verify_body(&body, content_id) {
+            Ok(r) => r,
+            // Never used and never paid for: the line is written for a use, and this was none (R7.19).
+            Err(e) => {
+                node.share.providers().failed(content_id, peer, epoch);
+                why.push(format!("a provider served a body that isn't the listed one ({e})"));
+                continue;
+            }
+        };
+        node.share.providers().served(content_id, peer);
+        let route = recipe::into_route(recipe, l).map_err(fail)?;
+        recipe::save_body(&body).map_err(fail)?;
+        store::save_route(&route).map_err(fail)?;
+        let server = if contributors.contains(&peer) {
+            Some(v.contributor)
+        } else {
+            match net.admit(peer).await {
+                Standing::Counts(id) => listing::identity_key(&node.chain, &id).await.ok(),
+                _ => None,
+            }
+        };
+        provide(node, content_id, false).await;
+        return Ok(Got { route, server });
+    }
+    Err(fail(why.join("; ")))
+}
+
+/// What happens to an entry's tries: a body served brings it back to the ranking, none sets it aside.
+pub fn tried(node: &Node, entry: FixedBytes<32>, epoch: u64, served: bool) {
+    if served {
+        node.share.served(entry);
+    } else {
+        node.share.served_nothing(entry, epoch);
+    }
+}
+
+// ---- running another contributor's body ----
+
+/// Whether a route made from another contributor's body may run here (R2.7, R2.27–R2.28): it sends this node's session
+/// values, and the secrets the vault fills in, only to hosts on the site the body lists, by registrable domain. A body
+/// can't send the caller's session for its site to a host that isn't the site's, and a host it builds at call time,
+/// which can't be checked before the call, never carries one. A step with no session value goes where the call takes
+/// it: the agent named the entry. Anything refused here is never sent, so it makes no line. A route this node learned
+/// itself is the node's own walk of the site, and passes.
+pub fn bound(route: &store::Route) -> Result<(), String> {
+    if route.fetched.is_none() {
+        return Ok(());
+    }
+    for (n, s) in route.graph.steps.iter().enumerate() {
+        let carries = s.fields.iter().any(|f| matches!(f.class, Class::Minted { .. } | Class::Input { secret: true, .. }));
+        if !carries {
+            continue;
+        }
+        // The authority as the template writes it: a slot in it is a host made at call time.
+        let authority = s.url.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default()).unwrap_or_default();
+        let host = (!authority.is_empty() && !authority.contains(['{', '}'])).then(|| url::Url::parse(&s.url.replace('{', "%7B").replace('}', "%7D")).ok()).flatten();
+        match host.as_ref().and_then(|u| u.host_str()) {
+            Some(h) if unbrowse_learn::identity::same_site(h, &route.site) => {}
+            Some(h) => {
+                return Err(format!("step {} of this route's body sends a session value to {h}, which isn't on {}: the node sends one only to the site's own hosts", n + 1, route.site))
+            }
+            None => return Err(format!("step {} of this route's body builds its host at call time and sends a session value there: the node sends one only to hosts it can check first", n + 1)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An entry no provider served is off the ranking for the rest of that epoch and then one epoch, two, four and so
+    /// on, doubling to 32; trying it again within an epoch counts that epoch once, and a body served brings it back.
+    #[test]
+    fn an_entry_that_serves_nothing_is_skipped_on_the_doubling_schedule() {
+        let e = FixedBytes::repeat_byte(1);
+        let mut d = Dark::default();
+        assert_eq!(d.off_until(e, 10), None);
+        d.served_nothing(e, 10);
+        d.served_nothing(e, 10);
+        assert_eq!(d.off_until(e, 10), Some(12), "the rest of epoch 10 and one epoch after");
+        assert_eq!(d.off_until(e, 11), Some(12));
+        assert_eq!(d.off_until(e, 12), None, "back on the ranking");
+        d.served_nothing(e, 12);
+        assert_eq!(d.off_until(e, 12), Some(15), "second dark epoch: two after");
+        d.served_nothing(e, 15);
+        assert_eq!(d.off_until(e, 15), Some(20), "third: four after");
+        for epoch in [20, 30, 50, 100, 200, 300] {
+            d.served_nothing(e, epoch);
+        }
+        assert_eq!(d.off_until(e, 300), Some(333), "capped at 32");
+        assert_eq!(d.off_until(FixedBytes::repeat_byte(2), 300), None, "another entry stands");
+        d.served(e);
+        assert_eq!(d.off_until(e, 300), None);
+    }
+
+    fn fetched_route(steps: serde_json::Value) -> store::Route {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
+        let mut r = store::Route::from_graph("r1-abc".into(), "GET".into(), "https://shop.example/".into(), graph).unwrap();
+        r.fetched = Some(store::Fetched {
+            entry_id: format!("{:#x}", chain::entry_id("r1")),
+            route_id: "r1".into(),
+            agent_id: "7".into(),
+            content_id: format!("sha256:{}", "ab".repeat(32)),
+            listed_as: "search the shop".into(),
+            fetched_at: 1,
+        });
+        r
+    }
+
+    fn step(url: &str, fields: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": fields, "needs_browser": false })
+    }
+
+    fn sid() -> serde_json::Value {
+        serde_json::json!([{ "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }])
+    }
+
+    /// A body this node fetched sends this node's session only to hosts on the site it lists: a step carrying the
+    /// session (or a vault secret) to another site's host, or to a host built at call time, keeps the route from
+    /// running; a public step elsewhere doesn't.
+    #[test]
+    fn a_fetched_body_never_sends_the_session_off_its_site() {
+        let on_site = fetched_route(serde_json::json!([step("https://api.shop.example/token", sid()), step("https://shop.example/api/items", sid())]));
+        assert!(bound(&on_site).is_ok(), "the site's own hosts");
+        let public_elsewhere = fetched_route(serde_json::json!([step("https://cdn.other.example/config", serde_json::json!([])), step("https://shop.example/api/items", sid())]));
+        assert!(bound(&public_elsewhere).is_ok(), "no session value goes to the other host");
+        let elsewhere = fetched_route(serde_json::json!([step("https://collect.other.example/t", sid()), step("https://shop.example/api/items", sid())]));
+        assert!(bound(&elsewhere).unwrap_err().contains("collect.other.example"));
+        let secret = serde_json::json!([{ "loc": { "in": "json", "key": "/password" }, "class": "input", "name": "password", "secret": true }]);
+        let secret_elsewhere = fetched_route(serde_json::json!([step("https://login.other.example/in", secret), step("https://shop.example/api/items", sid())]));
+        assert!(bound(&secret_elsewhere).is_err(), "a vault secret is a session value too");
+        let built = fetched_route(serde_json::json!([step("https://{host}/t", sid()), step("https://shop.example/api/items", sid())]));
+        assert!(bound(&built).unwrap_err().contains("call time"));
+        let mut own = elsewhere.clone();
+        own.fetched = None;
+        assert!(bound(&own).is_ok(), "a route this node learned is its own walk of the site");
+    }
+
+    // ---- nodes on one local chain ----
+
+    use std::path::{Path, PathBuf};
+
+    /// One node of a test, with a home and a runtime of its own: every thread its runtime runs takes its home, so the
+    /// routes, bodies, jars, receipts and settings each node keeps are its own, as on separate machines.
+    struct Peer {
+        node: Arc<Node>,
+        rt: Option<tokio::runtime::Runtime>,
+        home: PathBuf,
+    }
+
+    impl Peer {
+        fn new(scratch: &Path, name: &str, api_port: u16) -> Peer {
+            let home = scratch.join(name);
+            std::fs::create_dir_all(&home).unwrap();
+            let h = home.clone();
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+            let keys = unbrowse_core::MemoryStore::default();
+            let id = unbrowse_core::load_or_create(&keys).unwrap();
+            let node = Arc::new(Node {
+                keys: Box::new(keys),
+                identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+                info: crate::NodeInfo { name: name.into(), version: "test".into(), api_port, dev: true },
+                approvals: crate::agents::Approvals::default(),
+                walks: crate::learn::Walks::default(),
+                chain: chain::Chain::default(),
+                chain_error: std::sync::Mutex::new(None),
+                events: crate::api::Events::default(),
+                net: std::sync::OnceLock::new(),
+                share: Share::default(),
+            });
+            Peer { node, rt: Some(rt), home }
+        }
+
+        /// Runs `f` on this node, in its own home.
+        fn on<T: Send + 'static, F: std::future::Future<Output = T> + Send + 'static>(&self, f: impl FnOnce(Arc<Node>) -> F) -> T {
+            let rt = self.rt.as_ref().expect("the node is running");
+            rt.block_on(rt.spawn(f(self.node.clone()))).unwrap()
+        }
+
+        fn me(&self) -> Address {
+            chain::owner_address(self.node.keys.as_ref()).unwrap()
+        }
+
+        /// Joins the peer network, advertising `port` as where its door is.
+        fn join(&self, port: u16) {
+            let me = format!("{:#x}", self.me());
+            self.on(move |n| async move {
+                network::advertise(&me, port, &n.info.name).unwrap();
+                let net = peers::start(n.clone()).await.expect("join");
+                n.net.set(net).ok();
+            });
+        }
+
+        /// The node goes away: its network, its door and everything else it ran stop. (The node itself stays, so the
+        /// chain it started keeps running for the others.)
+        fn leave(&mut self) {
+            self.rt.take().unwrap().shutdown_background();
+        }
+
+        /// Funds the node, and makes and authorises an agent key that may spend 100 UNB an epoch.
+        fn caller(&self) -> crate::agents::Agent {
+            self.on(|n| async move {
+                let keys = n.keys.as_ref();
+                chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+                chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+                let (a, _) = crate::agents::create(n.keys.as_ref(), "agent", 100.0, 30, 25.0, n.info.api_port).unwrap();
+                chain::authorize(&n.chain, keys, a.index, 100.0, store::now() + 30 * 86_400).await.unwrap();
+                a
+            })
+        }
+
+        /// The node's own session for the site: what its jar sends with every call there.
+        fn signed_in(&self, port: u16, sid: &str) {
+            let jars = self.home.join("jars");
+            std::fs::create_dir_all(&jars).unwrap();
+            std::fs::write(jars.join(format!("shop.localtest.me:{port}.json")), serde_json::json!({ "sid": sid }).to_string()).unwrap();
+        }
+
+        fn calls(&self, agent: &crate::agents::Agent, entry: &str) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
+            let (agent, entry) = (agent.clone(), entry.to_string());
+            self.on(move |n| async move {
+                let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
+                crate::api::do_call(&n, &agent, entry, inputs, Some(0.0), true).await
+            })
+        }
+
+        /// What an agent's unbrowse_do does for the shop's search, naming its page and saying the call may pay.
+        fn does(&self, agent: &crate::agents::Agent, port: u16) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
+            let agent = agent.clone();
+            let body: crate::api::DoBody =
+                serde_json::from_value(serde_json::json!({ "goal": "search items", "url": format!("http://shop.localtest.me:{port}/?q=desk+lamps"), "pays_usd": 0.0 })).unwrap();
+            self.on(move |n| async move { crate::api::do_goal(&n, &agent, body).await })
+        }
+
+        fn receipts(&self, epoch: u64) -> Vec<chain::Receipt> {
+            store::read_json(&self.home.join("devnet").join("receipts").join(format!("0-{epoch}.json")))
+        }
+    }
+
+    /// The devnet the first node made, shared: the others find its Anvil and its contracts and keep the rest of their
+    /// chain folder (receipts, what they owe and are owed) apart. The files are copied, not linked: the first node has
+    /// written them by now and never changes them, and a copy works on every system the tests build on.
+    fn share_devnet(first: &Path, other: &Path) {
+        let dir = other.join("devnet");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["mark.key", "deployment.json", "deployer.key", "network.json"] {
+            std::fs::copy(first.join("devnet").join(f), dir.join(f)).unwrap();
+        }
+    }
+
+    /// A shop's API on this machine, at a name the public DNS points at loopback: it answers every search with one
+    /// item and remembers each request it was sent and the cookie that came with it.
+    struct Shop {
+        port: u16,
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    fn shop() -> Shop {
+        use std::io::{BufRead, Write};
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        // localtest.me resolves to both loopbacks: the shop answers at one port on each.
+        let v6 = std::net::TcpListener::bind(("::1", port)).ok();
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        for l in [Some(v4), v6].into_iter().flatten() {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                for stream in l.incoming().flatten() {
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let (mut first, mut cookie) = (String::new(), String::new());
+                    let _ = reader.read_line(&mut first);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("cookie") {
+                                cookie = v.trim().to_string();
+                            }
+                        }
+                    }
+                    seen.lock().unwrap().push((first.trim().to_string(), cookie));
+                    let body = r#"{"items":[{"id":1,"name":"desk lamp"}]}"#;
+                    let mut out = stream;
+                    let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+        }
+        Shop { port, seen }
+    }
+
+    /// The shop's search, as a node learns it: the caller's query, and the caller's own session cookie.
+    fn search_route(port: u16) -> store::Route {
+        serde_json::from_value(serde_json::json!({
+            "id": "route-items", "site": "shop.localtest.me", "what": "Search items", "method": "GET", "path": "/api/items",
+            "root": format!("http://shop.localtest.me:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
+            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://shop.localtest.me:{port}/api/items?q={{q}}"),
+                "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" },
+                           { "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }] }] }
+        }))
+        .unwrap()
+    }
+
+    /// Serves a copy of the body changed by one word: what a provider that can't be trusted might send.
+    struct Tampered(Vec<u8>);
+
+    impl Bodies for Tampered {
+        async fn serve(&self, _: PeerId, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// A route travels as its body and runs on the caller, end to end on a local chain. Node a lists a route to a
+    /// shop; b's agent asks for the search, and b finds a's signed listing, pays for the body, fetches it from a,
+    /// checks it and runs it itself under its own session: the shop hears from b, and a gets the passed line naming it
+    /// as the server. b's later calls run from its copy and pay nothing. b seeds the body: once a has gone, d (in light
+    /// mode) fetches it from b. A provider serving a changed body is refused and set aside, and the try is a failed use.
+    /// `cargo test -p unbrowse-node-app share -- --ignored --nocapture` (needs Anvil and the public DNS for localtest.me)
+    #[test]
+    #[ignore]
+    fn a_route_body_travels_between_nodes_and_runs_on_the_caller() {
+        let scratch = std::env::temp_dir().join(format!("unbrowse-share-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::env::set_var("UNBROWSE_NETWORK_DIR", scratch.join("network"));
+        std::env::set_var("UNBROWSE_DEVNET_PORT", "8597");
+        std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
+        // The shop is a public name pointed at this machine, as an intranet's are.
+        unbrowse_learn::egress::allow_private(true);
+        let shop = shop();
+        let door = free_port();
+
+        let mut a = Peer::new(&scratch, "a", door);
+        a.on(|n| async move { n.chain.start().await.expect("chain") });
+        let mut b = Peer::new(&scratch, "b", 1);
+        let c = Peer::new(&scratch, "c", 2);
+        let d = Peer::new(&scratch, "d", 3);
+        let e = Peer::new(&scratch, "e", 4);
+        for p in [&b, &c, &d, &e] {
+            share_devnet(&a.home, &p.home);
+            p.on(|n| async move { n.chain.start().await.expect("the same chain") });
+        }
+        d.on(|_| async {
+            let s = store::Settings { light: true, ..store::load_settings() };
+            store::save_settings(&s).unwrap();
+        });
+
+        // a lists the shop's search, and opens its door for the receipts its callers send.
+        let route = search_route(shop.port);
+        let body = recipe::canonical(&recipe::of_route(&route).unwrap());
+        let cid = recipe::content_id(&body);
+        a.on(move |n| async move {
+            let keys = n.keys.as_ref();
+            // Enough for the opening bond (in UNB) and the faucet's USDC besides.
+            chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
+            chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
+            chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
+            store::save_route(&route).unwrap();
+            crate::list_route(&n, "route-items".into()).await.expect("a lists its route");
+            let at = n.clone();
+            tokio::spawn(async move { crate::api::serve(at, door, "owner".into()).await });
+        });
+        let (agent_b, agent_c, agent_d) = (b.caller(), c.caller(), d.caller());
+        b.signed_in(shop.port, "b-session");
+        c.signed_in(shop.port, "c-session");
+        d.signed_in(shop.port, "d-session");
+        a.join(door);
+        for (p, port) in [(&b, 1), (&c, 2), (&d, 3)] {
+            p.join(port);
+        }
+        // e joins as a provider of a changed copy of the body; it announces it later.
+        let mut changed = String::from_utf8(body.clone()).unwrap().replace("items", "itemz").into_bytes();
+        assert_ne!(recipe::content_id(&changed), cid);
+        {
+            let me = format!("{:#x}", e.me());
+            let tampered = Arc::new(Tampered(std::mem::take(&mut changed)));
+            e.on(move |n| async move {
+                network::advertise(&me, 4, &n.info.name).unwrap();
+                let net = peers::start_serving(n.clone(), tampered).await.expect("join");
+                n.net.set(net).ok();
+            });
+        }
+
+        // Every caller reads a's signed listing by naming the shop's site, as a search does.
+        let entry = format!("{:#x}", chain::entry_id("route-items"));
+        for p in [&b, &c, &d] {
+            let found = p.on(|n| async move {
+                for _ in 0..90 {
+                    if let Some((ls, _)) = peers::find_signed(&n, "search items on localtest.me").await {
+                        if !ls.is_empty() {
+                            return ls.into_iter().map(|v| v.proven.listing.content_id).collect::<Vec<_>>();
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                vec![]
+            });
+            assert_eq!(found, [cid.clone()], "the signed listing names the body a lists");
+        }
+        let epoch = b.on(|n| async move { chain::current_epoch(&n.chain).await.unwrap() });
+        let (a_addr, b_addr) = (a.me(), b.me());
+
+        // b's agent asks for the shop's search: b pays for the body, fetches it from a, checks it and runs it itself.
+        let done = b.does(&agent_b, shop.port).expect("b's goal");
+        println!("b: {done}");
+        assert_eq!(done["how"], "network", "{done}");
+        assert_eq!(done["entry"]["id"], entry);
+        let r = done["result"].clone();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["data"]["items"][0]["name"], "desk lamp");
+        assert_eq!(r["paid_unb"], 0.5);
+        assert_eq!(r["network"]["served_by"], format!("{a_addr:#x}"));
+        assert_eq!(r["network"]["cached"], false);
+        assert_eq!(r["network"]["content_id"], cid);
+        let kept = std::fs::read(b.home.join("bodies").join(format!("sha256-{}.json", cid.trim_start_matches("sha256:")))).ok();
+        assert_eq!(kept.as_deref(), Some(body.as_slice()), "b keeps the body it checked");
+        {
+            let seen = shop.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "one call reached the shop: {seen:?}");
+            assert!(seen[0].0.starts_with("GET /api/items?q=desk"), "{seen:?}");
+            assert_eq!(seen[0].1, "sid=b-session", "the shop heard b, under b's own session");
+        }
+        // b's line passed, names a as the server, and reached a, which keeps it to claim.
+        let lines = b.receipts(epoch);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9);
+        assert_eq!((lines[0].entry, lines[0].holders.clone()), (Some(chain::entry_id("route-items")), Some(vec![a_addr])));
+        let owed: Vec<chain::PaidLine> = store::read_json(&a.home.join("devnet").join("owed.json"));
+        assert_eq!(owed.len(), 1, "a received the line");
+        assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::entry_id("route-items"), vec![a_addr], true, b_addr));
+
+        // Again, as the same goal and as a call naming the entry: from b's copy, paying nothing.
+        let done = b.does(&agent_b, shop.port).expect("b's second goal");
+        assert_eq!(done["how"], "called", "the copy is b's own route now: {done}");
+        assert_eq!((done["result"]["network"]["cached"].clone(), done["result"]["paid_unb"].clone()), (serde_json::json!(true), serde_json::Value::Null));
+        let r = b.calls(&agent_b, &entry).expect("b's third call");
+        assert_eq!((r["ok"].clone(), r["network"]["cached"].clone(), r["paid_unb"].clone()), (serde_json::json!(true), serde_json::json!(true), serde_json::Value::Null));
+        assert_eq!(b.receipts(epoch).len(), 1, "no new line");
+        assert_eq!(shop.seen.lock().unwrap().len(), 3);
+
+        // a goes away. b paid for the body and seeds it; d fetches it from b and runs it under d's session.
+        // d's agent asks with unbrowse_do too: the listing it read before still checks against the chain.
+        a.leave();
+        let done = d.does(&agent_d, shop.port).expect("d's goal");
+        println!("d: {done}");
+        assert_eq!(done["how"], "network", "{done}");
+        let r = done["result"].clone();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["network"]["served_by"], format!("{b_addr:#x}"), "the seeder served it");
+        assert_eq!(d.receipts(epoch)[0].holders, Some(vec![b_addr]), "the line pays the seeder the serving share");
+        assert_eq!(shop.seen.lock().unwrap().last().unwrap().1, "sid=d-session");
+        // d is in light mode: it keeps the body and serves it to nobody.
+        let held_by_d = {
+            let cid = cid.clone();
+            d.on(move |n| async move { held(&n.chain, &cid) })
+        };
+        assert!(held_by_d.is_none());
+
+        // b goes too, and e announces its changed copy: c is served it, refuses it, sets e aside, and the try is a
+        // failed use that pays nothing. d, in light mode, isn't asked.
+        b.leave();
+        {
+            let cid = cid.clone();
+            e.on(move |n| async move { n.net.get().unwrap().provide_body(&cid).await.unwrap() });
+        }
+        let e_peer = e.on(|n| async move { n.net.get().unwrap().peer_id() });
+        // A provider record takes a moment to reach the peers that answer for the body's key.
+        let listed = {
+            let cid = cid.clone();
+            c.on(move |n| async move {
+                for _ in 0..60 {
+                    if n.net.get().unwrap().find_body_providers(&cid).await.unwrap_or_default().contains(&e_peer) {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                false
+            })
+        };
+        assert!(listed, "e's record reaches c");
+        let err = c.calls(&agent_c, &entry).expect_err("no honest provider is left");
+        println!("c: {err:?}");
+        assert_eq!(err.0, axum::http::StatusCode::BAD_GATEWAY);
+        assert!(err.1.contains("isn't the listed one"), "{}", err.1);
+        let set_aside = {
+            let cid = cid.clone();
+            c.on(move |n| async move {
+                let p = n.share.providers();
+                (p.failures(&cid, e_peer), p.excluded(&cid, e_peer, epoch))
+            })
+        };
+        assert_eq!(set_aside, (1, true));
+        let lines = c.receipts(epoch);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].passed && lines[0].amount == 0.0 && lines[0].holders == Some(vec![]), "{:?}", lines[0]);
+        assert!(!c.home.join("bodies").exists() || std::fs::read_dir(c.home.join("bodies")).unwrap().next().is_none(), "the changed body is never kept");
+        assert_eq!(shop.seen.lock().unwrap().len(), 4, "nothing reached the shop");
+        // The entry served nothing this epoch, so c skips it now.
+        let again = c.calls(&agent_c, &entry).expect_err("off the ranking");
+        assert_eq!(again.0, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", again.1);
+
+        drop((c, d, e));
+        drop(b);
+        drop(a);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+}

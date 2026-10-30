@@ -1,0 +1,136 @@
+//! Which of a body's providers a caller still tries (R7.20). A provider that answers nothing, or serves a body that
+//! doesn't match its content identifier, is set aside for that body on R7.12's doubling schedule: on its `k`-th
+//! failure, `min(2^(k-1), 32)` epochs. It is set aside for that body only: one stale copy says nothing about the
+//! others it serves.
+//!
+//! Pure: the caller passes the epoch in, so the schedule is the same on every node and in tests. Whether a count ever
+//! resets is open in R7.12; here a good serve clears it, and a caller that wants counts kept never calls `served`.
+
+use std::collections::HashMap;
+
+use libp2p::PeerId;
+
+/// The longest a provider is set aside for, in epochs (R7.12's `P`).
+pub const MAX_EXCLUSION: u64 = 32;
+
+/// The epochs a provider is set aside for on its `k`-th failure: one, then two, four and so on, up to 32.
+pub fn exclusion(k: u32) -> u64 {
+    if k == 0 {
+        return 0;
+    }
+    1u64.checked_shl(k - 1).unwrap_or(u64::MAX).min(MAX_EXCLUSION)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Strikes {
+    count: u32,
+    /// The first epoch it is tried again in.
+    until: u64,
+}
+
+/// Failures by (content id, provider).
+#[derive(Clone, Debug, Default)]
+pub struct Providers {
+    strikes: HashMap<(String, PeerId), Strikes>,
+}
+
+impl Providers {
+    pub fn new() -> Providers {
+        Providers::default()
+    }
+
+    /// `peer` answered nothing for `content_id`, or served a body that didn't match, in `epoch`. It is set aside from
+    /// `epoch` through the end of its exclusion, and tried again in the epoch `until` returns.
+    pub fn failed(&mut self, content_id: &str, peer: PeerId, epoch: u64) -> u64 {
+        let s = self.strikes.entry((content_id.to_string(), peer)).or_insert(Strikes { count: 0, until: 0 });
+        s.count = s.count.saturating_add(1);
+        s.until = epoch.saturating_add(exclusion(s.count));
+        s.until
+    }
+
+    /// `peer` served a body for `content_id` that matched: its count clears.
+    pub fn served(&mut self, content_id: &str, peer: PeerId) {
+        self.strikes.remove(&(content_id.to_string(), peer));
+    }
+
+    /// The failures counted against `peer` for `content_id`.
+    pub fn failures(&self, content_id: &str, peer: PeerId) -> u32 {
+        self.strikes.get(&(content_id.to_string(), peer)).map_or(0, |s| s.count)
+    }
+
+    /// Whether `peer` is set aside for `content_id` in `epoch`.
+    pub fn excluded(&self, content_id: &str, peer: PeerId, epoch: u64) -> bool {
+        self.strikes.get(&(content_id.to_string(), peer)).is_some_and(|s| epoch < s.until)
+    }
+
+    /// The providers of `content_id` to try in `epoch`, in the order given, without those set aside.
+    pub fn usable(&self, content_id: &str, providers: impl IntoIterator<Item = PeerId>, epoch: u64) -> Vec<PeerId> {
+        providers.into_iter().filter(|p| !self.excluded(content_id, *p, epoch)).collect()
+    }
+
+    /// Forgets every count for `content_id`, as when the caller no longer wants that body.
+    pub fn forget(&mut self, content_id: &str) {
+        self.strikes.retain(|(c, _), _| c != content_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusion_doubles_from_one_epoch_to_the_cap() {
+        let schedule: Vec<u64> = (1..=8).map(exclusion).collect();
+        assert_eq!(schedule, [1, 2, 4, 8, 16, 32, 32, 32]);
+        assert_eq!(exclusion(0), 0);
+        assert_eq!(exclusion(u32::MAX), MAX_EXCLUSION);
+    }
+
+    #[test]
+    fn a_failing_provider_is_set_aside_on_the_doubling_schedule() {
+        let mut p = Providers::new();
+        let (bad, good) = (PeerId::random(), PeerId::random());
+        let body = "sha256:aa";
+        // First failure in epoch 10: set aside for epoch 10 only.
+        assert_eq!(p.failed(body, bad, 10), 11);
+        assert_eq!(p.usable(body, [bad, good], 10), [good]);
+        assert_eq!(p.usable(body, [bad, good], 11), [bad, good]);
+        // Second, in epoch 11: two epochs. Third, in 13: four.
+        assert_eq!(p.failed(body, bad, 11), 13);
+        assert!(p.excluded(body, bad, 12) && !p.excluded(body, bad, 13));
+        assert_eq!(p.failed(body, bad, 13), 17);
+        assert!(p.excluded(body, bad, 16) && !p.excluded(body, bad, 17));
+        // Up to 32 epochs, never more.
+        let mut epoch = 17;
+        for _ in 0..10 {
+            epoch = p.failed(body, bad, epoch);
+        }
+        assert_eq!(p.failures(body, bad), 13);
+        assert!(p.excluded(body, bad, epoch - 1));
+        assert_eq!(p.failed(body, bad, epoch) - epoch, MAX_EXCLUSION);
+    }
+
+    #[test]
+    fn a_provider_set_aside_for_one_body_still_serves_others() {
+        let mut p = Providers::new();
+        let peer = PeerId::random();
+        p.failed("sha256:aa", peer, 5);
+        assert!(p.excluded("sha256:aa", peer, 5));
+        assert_eq!(p.usable("sha256:bb", [peer], 5), [peer]);
+    }
+
+    #[test]
+    fn a_good_serve_clears_the_count_and_forget_clears_a_body() {
+        let mut p = Providers::new();
+        let (a, b) = (PeerId::random(), PeerId::random());
+        p.failed("sha256:aa", a, 1);
+        p.failed("sha256:aa", a, 2);
+        p.served("sha256:aa", a);
+        assert_eq!(p.failures("sha256:aa", a), 0);
+        assert_eq!(p.failed("sha256:aa", a, 3), 4, "counted from one again");
+        p.failed("sha256:aa", b, 3);
+        p.failed("sha256:bb", b, 3);
+        p.forget("sha256:aa");
+        assert_eq!((p.failures("sha256:aa", a), p.failures("sha256:aa", b), p.failures("sha256:bb", b)), (0, 0, 1));
+    }
+}
