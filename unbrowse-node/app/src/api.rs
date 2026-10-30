@@ -851,6 +851,12 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
     // line. The body is kept, paid for, for a goal that asks for a change; nothing ran.
     if reads_only && got.route.write {
         let (line, note) = bill(node, a, &mut paying, true).await?;
+        sut_reachable!("a fetched route that writes was refused for a read goal, billed and kept unrun", &serde_json::json!({ "entry": entry_hex }));
+        sut_always!(
+            line.passed && line.entry == Some(paying.entry),
+            "a fetched route that writes is kept for a read goal only with a passed line for its fetch",
+            &serde_json::json!({ "entry": entry_hex, "passed": line.passed, "index": line.index })
+        );
         share::keep(node, &got.route, &paying.body).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         store::log_activity(&store::Activity {
             at: store::now(),
@@ -868,6 +874,13 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
         let paid = format!("the body was fetched and paid for ({} USDC) and is kept for a goal that asks for a change", listed.fee);
         return Err((StatusCode::CONFLICT, format!("the entry's route writes, and the goal only reads: nothing ran; {paid}{}", note.map(|n| format!(". {n}")).unwrap_or_default())));
     }
+    // The paid network write gate: a route that writes runs paid only for a goal that asks for a change.
+    sut_always_or_unreachable!(
+        !(reads_only && got.route.write),
+        "a network route that writes never runs for a goal that only reads",
+        &serde_json::json!({ "entry": entry_hex, "write": got.route.write, "reads_only": reads_only })
+    );
+    sut_sometimes!(got.route.write, "a network route that writes was fetched and run for a goal that asks for a change", &serde_json::json!({ "entry": entry_hex }));
     run_route(node, a, got.route, inputs, Some(paying)).await
 }
 
@@ -884,6 +897,13 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
     // checked live on the way in.
     if paying.is_none() {
         share::still_listed(node, &route).await.map_err(not_run)?;
+        // Delisting reaches kept copies: a kept route that writes runs only on the chain's fresh word that its entry
+        // is live, and a read one within `LIVE_FOR` of it (or while the chain can't be read).
+        sut_always_or_unreachable!(
+            route.fetched.as_ref().and_then(|f| f.entry_id.parse().ok()).is_none_or(|e| !route.write || node.share.live_lately(e, std::time::Instant::now())),
+            "a kept route that writes runs only on a fresh answer that its entry is live",
+            &serde_json::json!({ "route": route.id, "write": route.write })
+        );
     }
     // Route ids are content addressed, so anyone can list one: the entry bills only when the owner listed it.
     let me = chain::owner_address(node.keys.as_ref()).ok();
@@ -940,6 +960,11 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
         paid = Some(line.amount);
         note = said;
         if r.ok {
+            sut_always!(
+                line.passed && line.entry == Some(u.entry),
+                "a fetched body is kept only with a passed line written for its use",
+                &serde_json::json!({ "entry": format!("{:#x}", u.entry), "passed": line.passed, "index": line.index })
+            );
             if let Err(e) = share::keep(node, &route, &u.body).await {
                 note = Some(format!("The body wasn't kept ({e}); the next call fetches it again."));
             }
@@ -1388,6 +1413,8 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
             Err(e) => return Err(format!("port {port}: {e}")),
         }
     };
+    // The harness's first check that the SDK is in the build and its catalog reached Antithesis: every node gets here.
+    sut_reachable!("a node's agent API listens on its port", &serde_json::json!({ "port": port }));
     // Only now, holding the port, is this the node the window should talk to. A write that fails (a full disk) doesn't
     // stop the node: agents reach it meanwhile, and the write is tried again until the owner's window can read it.
     if let Err(e) = write_owner_token(&token) {

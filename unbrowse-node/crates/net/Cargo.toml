@@ -15,6 +15,11 @@ sha2 = "0.10"
 psl = "2"
 semver = "1"
 url = "2"
+# The Antithesis harness's assertions (`antithesis.rs`), built only with the feature below.
+antithesis_sdk = { version = "0.3", optional = true }
+
+[features]
+antithesis = ["dep:antithesis_sdk"]
 
 [dev-dependencies]
 # A provider that ignores the bounds, built from the same libp2p, in the body tests.
