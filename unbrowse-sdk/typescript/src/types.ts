@@ -55,7 +55,9 @@ export type CallResult<T = Json> = {
   /** The site's answer, cut down if it is large. */
   data: T | null;
   error: string | null;
-  /** What this call paid (listed and network routes only; a failed call, or one from a body already fetched, pays nothing). */
+  /** What this call paid, in USDC (listed and network routes only; a failed call, or one from a body already fetched, pays nothing). */
+  paidUsdc: number | null;
+  /** @deprecated The same amount as `paidUsdc`: it is USDC, despite the name. */
   paidUnb: number | null;
   /** The site may now hold something this call wrote. The node never sends a failed write twice. */
   possibleCommit: boolean;

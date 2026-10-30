@@ -104,11 +104,11 @@ marked `overMax` in `search`, and refused by `call` (`payment_required`, naming 
 
 ```ts
 const r = await node.do("search flights", { url: "https://example-air.com/?from=SIN" });
-if (r.how === "network") console.log(r.entry.fee, r.result.paidUnb); // paid by the node, once
+if (r.how === "network") console.log(r.entry.fee, r.result.paidUsdc); // paid by the node, once
 if (r.how !== "network" && r.networkSkipped) console.log(r.networkSkipped.why);
 ```
 
-A listed or network route charges its fee only when the call passes (`paidUnb` on the result). `paysUsd` and `pays`
+A listed or network route charges its fee only when the call passes (`paidUsdc` on the result, in USDC; `paidUnb` is the same amount under its old, deprecated name). `paysUsd` and `pays`
 from older code are still accepted by the types and ignored.
 
 ## Drive the browser by hand

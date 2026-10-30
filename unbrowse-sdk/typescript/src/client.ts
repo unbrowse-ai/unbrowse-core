@@ -41,12 +41,15 @@ function toSkipped(s: any): NetworkSkipped | null {
 }
 
 function toCall<T>(r: any): CallResult<T> {
+  // A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
+  const paid = typeof r.paid_usdc === "number" ? r.paid_usdc : typeof r.paid_unb === "number" ? r.paid_unb : null;
   return {
     ok: r.ok === true,
     ms: r.ms ?? 0,
     data: r.data ?? null,
     error: str(r.error),
-    paidUnb: typeof r.paid_unb === "number" ? r.paid_unb : null,
+    paidUsdc: paid,
+    paidUnb: paid,
     possibleCommit: r.possible_commit === true,
     retry: r.retry ?? null,
     remote: r.remote === true,
