@@ -8,9 +8,10 @@ node, its window, CLI and SDK (the "Software"). The unbrowse.ai website and host
 
 ## The short version
 
-The node runs on your machine. The one thing it sends us is anonymous usage telemetry (which tools ran, whether they
-worked, how long they took), on by default in a release and off with one command; it never carries what you browse,
-call or keep. Everything else that leaves your machine goes to the sites you call, to other nodes you deal with, and
+The node runs on your machine. What it sends us is usage telemetry (which tools ran, whether they worked, how long
+they took), on by default in a release and off with one command. Once you sign in with Privy and link your wallet, the
+node's events also name that wallet: the wallet is your account with us, in place of an API key. Telemetry never
+carries what you browse, call or keep. Everything else that leaves your machine goes to the sites you call, to other nodes you deal with, and
 to public blockchains, all because you or your agents asked.
 
 ## What stays on your machine
@@ -38,6 +39,11 @@ We never receive any of these. You can delete them by deleting the node's data f
   goals or inputs, cookies, passwords, passkeys, vault entries, keys, wallet addresses, user or machine names, or your
   IP address. We keep each event and the hour it arrived, and never read or keep your IP address. A build from source
   sends nothing unless you turn it on.
+- **Unbrowse, as your account.** Once you sign in with Privy and link your wallet to the node, the node also sends the
+  site three events while telemetry is on: it started, it was linked, it was unlinked. Each is signed by the node's key
+  and names the node's address and your wallet, so we know a node really sent it and which wallet owns it. The wallet
+  is how we know you, instead of an API key. These events never name a site, route or input. A node you haven't linked
+  sends none of them, and turning telemetry off stops them too.
 - **Public blockchains.** Registering your node, listing routes, and paying or being paid for calls are recorded on
   chain with your wallet address. Blockchain records are public and permanent; we can't change or delete them.
 
