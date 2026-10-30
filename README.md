@@ -25,7 +25,7 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 | Build from this repo | [Run from source](#run-from-source) |
 | Connect an agent (Claude Code, Cursor, …) | [Connect an agent](#connect-an-agent) |
 | Change the code | The [repository map](#whats-here), then the `README.md` in the directory you are touching |
-| Understand how it works | [AGENTS.md](AGENTS.md): the pipeline (mint, walk, trace, route, call) and the rules learned building it |
+| Understand how it works | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the whole system with diagrams — pipeline, keys, peer network, on-chain settlement; [AGENTS.md](AGENTS.md) for the pattern and rules |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md); report vulnerabilities privately per [SECURITY.md](SECURITY.md) |
 
 ## Install
@@ -123,7 +123,8 @@ A polyglot repository, not a single-language monorepo. Each directory is its own
 | [`unbrowse-telemetry/`](unbrowse-telemetry) | The worker that takes nodes' anonymous usage events ([what is sent](#usage-telemetry)) | JavaScript | [README](unbrowse-telemetry/README.md) |
 | [`skills/`](skills) | Agent skills that teach an agent to use the node | Markdown | [README](skills/README.md) |
 
-The two repository-wide guides sit at the root: [AGENTS.md](AGENTS.md) explains the pipeline and the rules learned
+The architecture, with diagrams of the pipeline, keys, peer network and on-chain settlement, is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The two repository-wide guides sit at the root: [AGENTS.md](AGENTS.md) explains the pipeline and the rules learned
 building it; [CLAUDE.md](CLAUDE.md) adds the one rule every change follows — fixes are general, never written for one
 site. CI runs every directory's tests ([.github/workflows/ci.yml](.github/workflows/ci.yml)); every commit on `main`
 that passes is released with a semantic version ([CONTRIBUTING.md](CONTRIBUTING.md#releases)).

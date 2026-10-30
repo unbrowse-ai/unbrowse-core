@@ -246,8 +246,11 @@ The node runs Anvil in `~/.unbrowse/devnet`, deploys the test UNB token and the 
 capped by the key's limit. No call waits for the owner: the node pays another contributor's fee for a route by itself,
 up to the owner's per-fetch maximum (`max_fetch_usdc` in Settings, 0.05 USDC by default; `unbrowse-node max-fetch
 [usdc]` shows or sets it). A route that costs more is passed over as if it weren't offered, and at 0 the node uses only
-free routes and its own. A body it has paid for is reused with no new payment. The full contracts are in
-[`unbrowse-settlement`](../unbrowse-settlement). Devnet only for now: the faucet mints test UNB.
+free routes and its own. A body it has paid for is reused with no new payment. Fees settle in USDC and the per-wallet
+entry bond in UNB (spec §41); each detail fee splits 55/30/5/5/5 — contributor, website escrow, platform, serving
+holders, buy-and-burn (spec §47.2). The full contracts, and the current economics, are in
+[`unbrowse-settlement`](../unbrowse-settlement) ([MIGRATION.md](../unbrowse-settlement/MIGRATION.md)). On a devnet the
+faucet mints test USDC and UNB.
 
 ## The peer network
 
