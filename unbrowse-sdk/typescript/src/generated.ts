@@ -123,6 +123,7 @@ export type Funding = {
   short: GasShort | null;
   funds: "waiting" | "arrived" | "timed_out" | null;
   site: string;
+  address: string;
   sponsor: SponsorStatus | null;
 };
 export type GasShort = { have: number; need: number; why: string; chain_id: number };
@@ -260,6 +261,7 @@ export type Settings = {
   deposit_floor_usdc: number;
   gas_reserve_usdc: number;
   claim_gas_share: number;
+  serve_credit_fetches: boolean;
 };
 export type ShareBlocked =
   | { kind: "locked" | "network_off" }
@@ -288,12 +290,20 @@ export type SponsorStatus = {
   site: string;
   enabled: boolean;
   delegated: boolean;
-  credit_usdc: number | null;
-  budget_usdc: number | null;
-  budget_left_usdc: number | null;
+  signed_up: boolean | null;
   writes: number;
-  pays_for: string[] | null;
+  writes_used: number;
+  writes_left: number;
+  left: ("identity" | "metadata" | "deposit")[];
+  credit_usdc: number | null;
+  credit_offer_usdc: number | null;
+  credit_owed_usdc: number | null;
+  deposit_usdc: number | null;
+  deposited_usdc: number | null;
+  fund_usdc: number | null;
+  eligible: boolean | null;
   refused: string | null;
+  credit_refused: string | null;
   error: string | null;
 };
 export type UpdateStatus = {
@@ -360,7 +370,7 @@ export interface AgentPrimitives {
       goal: string;
       /** A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs. */
       url?: string;
-      /** Values by the route's input names; they win over the url's. */
+      /** Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent. */
       inputs?: Record<string, string>;
     };
     result: DoResult;
@@ -634,6 +644,7 @@ export interface OwnerCommandTypes {
         deposit_floor_usdc?: number;
         gas_reserve_usdc?: number;
         claim_gas_share?: number;
+        serve_credit_fetches?: boolean;
       };
     };
     result: Settings;

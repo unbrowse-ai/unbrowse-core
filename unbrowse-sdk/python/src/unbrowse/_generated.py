@@ -169,7 +169,7 @@ class DoArgs(_DoArgsRequired, total=False):
     url: str
     """A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs."""
     inputs: Dict[str, str]
-    """Values by the route's input names; they win over the url's."""
+    """Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent."""
 
 
 class _DoResultBrowseRequired(TypedDict):
@@ -221,6 +221,7 @@ class Funding(TypedDict):
     short: Optional[GasShort]
     funds: Optional[Literal["waiting", "arrived", "timed_out"]]
     site: str
+    address: str
     sponsor: Optional[SponsorStatus]
 
 
@@ -567,6 +568,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     deposit_floor_usdc: float
     gas_reserve_usdc: float
     claim_gas_share: float
+    serve_credit_fetches: bool
 
 
 class SearchArgs(TypedDict, total=False):
@@ -609,6 +611,7 @@ class _SettingsRequired(TypedDict):
     deposit_floor_usdc: float
     gas_reserve_usdc: float
     claim_gas_share: float
+    serve_credit_fetches: bool
 
 
 class Settings(_SettingsRequired, total=False):
@@ -704,12 +707,20 @@ class SponsorStatus(TypedDict):
     site: str
     enabled: bool
     delegated: bool
-    credit_usdc: Optional[float]
-    budget_usdc: Optional[float]
-    budget_left_usdc: Optional[float]
+    signed_up: Optional[bool]
     writes: int
-    pays_for: Optional[List[str]]
+    writes_used: int
+    writes_left: int
+    left: List[Literal["identity", "metadata", "deposit"]]
+    credit_usdc: Optional[float]
+    credit_offer_usdc: Optional[float]
+    credit_owed_usdc: Optional[float]
+    deposit_usdc: Optional[float]
+    deposited_usdc: Optional[float]
+    fund_usdc: Optional[float]
+    eligible: Optional[bool]
     refused: Optional[str]
+    credit_refused: Optional[str]
     error: Optional[str]
 
 

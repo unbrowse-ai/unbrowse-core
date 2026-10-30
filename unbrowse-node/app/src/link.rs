@@ -6,11 +6,12 @@
 //!
 //! The same sign-in starts the node's sponsored actions. On a live chain, when the node's key can't pay its gas, the
 //! page is opened with `&sponsor=<chain id>`: once the link is signed, the page signs the owner up with the site's
-//! sponsor, with the owner's Privy tokens, which the node never sees; the sponsor grants the node a fee credit for its
-//! first route fees and a gas budget for its own Unbrowse actions. No USDC the owner could spend reaches the node. The
-//! node then reads the sponsor's terms, has its key delegated to the network's account contract (`sponsor::delegate`),
-//! waits a bounded time for the chain to show it, and carries on with what was waiting on gas: registering its
-//! identity, joining the peer network, listing, each write paid by the sponsor (`sponsor::relay`).
+//! sponsor, with the owner's Privy tokens, which the node never sees. The sponsor pays the gas of the node's first three
+//! writes (its identity, its metadata, its first deposit) and, once the owner has funded the node's own $5.00 deposit,
+//! grants $0.10 of trial credit (`sponsor::credit_tick`). No USDC the owner could spend reaches the node. The node then
+//! reads the sponsor's terms, has its key delegated to the network's account contract (`sponsor::delegate`), waits a
+//! bounded time for the chain to show it, and carries on with what was waiting on gas: registering its identity and
+//! saying where it is, each paid by the sponsor (`sponsor::relay`). Everything after its three writes it pays itself.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -162,13 +163,15 @@ pub fn status(node: St) -> Result<Value, String> {
 }
 
 /// `funding`: whether this node needs the sponsored start: on a live chain, the gas its own key has and about what a
-/// write needs, when it has less (`short`, null on the devnet and whenever the key can pay), and where it stands with
-/// the sponsor (`sponsor`): whether its key is set up for sponsored writes, its fee credit, and the gas budget left.
+/// write needs, when it has less (`short`, null on the devnet and whenever the key can pay), its address, what the
+/// owner sends USDC to, and where it stands with the sponsor (`sponsor`): whether its key is set up for sponsored
+/// writes, the writes it has left, its trial credit and the eligibility deposit that earns it.
 pub async fn funding(node: St<'_>) -> Result<Value, String> {
     let short = needs_funds(node).await?;
     let live = node.chain.network().map(|n| n.name);
     let sponsor = crate::sponsor::status(&node.chain, node.key()?).await;
-    Ok(json!({ "live": live, "short": short, "funds": waiting().funds, "site": sites()[0], "sponsor": sponsor }))
+    let address = crate::identity(node)?.address;
+    Ok(json!({ "live": live, "short": short, "funds": waiting().funds, "site": sites()[0], "address": address, "sponsor": sponsor }))
 }
 
 /// On a live chain, what the node's key lacks for gas; `None` on the devnet or when it can pay.
@@ -249,7 +252,7 @@ fn funded(node: St) {
         ms: None,
         unb: None,
         tx: None,
-        note: Some("The network pays the gas for this node's own Unbrowse actions (its identity, listing, claims) within a budget, and a fee credit pays its agents' first route fees. Anything else needs your own gas".into()),
+        note: Some("The network pays the gas of this node's first three writes: its identity, its metadata, and its first deposit. Send it 5 USDC of your own for that deposit, which stays yours as your agents' call deposit, and it gets 0.10 USDC of trial credit. Everything after the three needs your own gas".into()),
     });
     crate::autolist::retry_now();
     FUNDED.notify_waiters();

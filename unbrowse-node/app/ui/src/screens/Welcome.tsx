@@ -65,7 +65,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
               <p className="type-body text-text-2">
                 A key made on this Mac and kept in its Keychain, unlocked by Touch ID. Your wallet is{" "}
                 {id.data ? <code className="type-code-sm text-text-1">{id.data.address.slice(0, 6)}…{id.data.address.slice(-4)}</code> : "being made"}.
-                Registering it on Arc is paid for by the network.
+                Registering it on Arc is one of the three first writes the network pays for.
               </p>
             )}
           </Step>
@@ -155,8 +155,9 @@ function SignIn() {
 }
 
 /** On a live chain where the node's key can't pay its gas: the same sign-in, signing the owner up with the site's
- *  sponsor, which pays the gas of the node's own actions (its identity, listings, claims) within a budget and grants a
- *  fee credit for the first route fees. No USDC is sent to the owner. */
+ *  sponsor. The sponsor pays the gas of the node's first three writes (its identity, its metadata, its first deposit);
+ *  the owner then sends $5.00 of their own USDC, which the node deposits and keeps as its call deposit, and the node
+ *  gets $0.10 of trial credit. Everything after the three writes is the node's own gas. No USDC is sent to the owner. */
 function StartFunds() {
   const funding = useLive<Funding>("funding", undefined, 10000);
   const link = useLive<OwnerLink>("link_status");
@@ -173,28 +174,49 @@ function StartFunds() {
   };
   if (on || !f.short) {
     const s = f.sponsor;
+    const deposit = s?.deposit_usdc ?? 5;
+    const credit = s?.credit_offer_usdc ?? 0.1;
+    const granted = s != null && s.credit_owed_usdc === 0;
     return (
-      <Step n="Sponsored start" status="ok" word="On">
-        <p className="type-body text-text-2">
-          The network pays the gas of your node's own actions: it registers its identity, joins the network, lists its routes and claims by itself. Anything
-          else needs your own gas.
-        </p>
-        {s && (
-          <div className="flex flex-wrap gap-x-4 gap-y-1 type-body text-text-2">
-            <span>Fee credit {s.credit_usdc ?? 0} USDC</span>
-            <span>Gas budget left {(s.budget_left_usdc ?? 0).toFixed(4)} of {s.budget_usdc ?? 0} USDC</span>
-          </div>
-        )}
-        <NodeAddress />
-      </Step>
+      <>
+        <Step n="Sponsored start" status="ok" word="On">
+          <p className="type-body text-text-2">
+            The network pays the gas of your node's first three writes: registering its identity, setting its metadata, and its first deposit.
+            {s && <> {s.writes_left} of {s.writes} left.</>} After those your node pays its own gas, from USDC you send it.
+          </p>
+        </Step>
+        <Step n="Your deposit" status={s?.eligible ? "ok" : "waiting"} word={s?.eligible ? "Deposited" : "Needed"}>
+          {s?.eligible ? (
+            <p className="type-body text-text-2">
+              Your node holds {s.deposited_usdc ?? deposit} USDC of your own as its call deposit: what your agents' fetches are paid from. It stays yours.
+            </p>
+          ) : (
+            <p className="type-body text-text-2">
+              Send {(s?.fund_usdc ?? 0) > 0 ? `about ${s?.fund_usdc?.toFixed(2)}` : deposit} USDC of your own to this node's address on {f.live}: {deposit} USDC
+              for its deposit, the rest for its gas. The node deposits the {deposit} USDC by itself. It is your money and stays yours, kept as the deposit
+              your agents' calls are paid from; you can withdraw it.
+            </p>
+          )}
+          <NodeAddress />
+        </Step>
+        <Step n="Trial credit" status={granted ? "ok" : s?.eligible ? "running" : "idle"} word={granted ? "Granted" : s?.eligible ? "Asking" : "After the deposit"}>
+          <p className="type-body text-text-2">
+            {granted
+              ? `Your node has ${s?.credit_usdc ?? 0} USDC of trial credit left, which only route fees can spend.`
+              : `Once your deposit is in, your node gets ${credit} USDC of trial credit for other people's routes, which only route fees can spend.`}{" "}
+            A fetch paid from credit pays nobody, so the node serving it may decline.
+          </p>
+          {s?.credit_refused && !granted && <p className="type-body text-text-2">The sponsor said: {s.credit_refused}</p>}
+        </Step>
+      </>
     );
   }
   return (
     <Step n="Sponsored start" status={funds === "waiting" || link.data?.waiting ? "running" : funds === "timed_out" ? "fail" : "idle"} word={funds === "waiting" ? "Setting up" : link.data?.waiting ? "Waiting for you" : funds === "timed_out" ? "Not set up" : "Needed"}>
       <p className="type-body text-text-2">
-        Your node runs on {f.live} and needs gas to register its identity and list its routes, which it doesn't have. Sign up with Privy in your browser and the
-        network pays the gas of your node's own actions, with a fee credit for your agents' first fetches. No USDC is sent to you. One sign-up per person and
-        per node.
+        Your node runs on {f.live} and needs gas to register its identity, which it doesn't have. Sign up with Privy in your browser and the network pays the
+        gas of its first three writes: registering it, setting its metadata, and its first deposit. Then you deposit 5 USDC of your own, kept as your
+        call deposit, and your node gets 0.10 USDC of trial credit. No USDC is sent to you. One sign-up per person and per node.
       </p>
       <NodeAddress />
       {funds === "timed_out" && <p className="type-body text-fail-text">{link.data?.error ?? "Sponsored actions weren't set up in 10 minutes. The sign-in page said why."}</p>}
