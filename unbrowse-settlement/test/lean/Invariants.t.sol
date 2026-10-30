@@ -13,8 +13,8 @@ import {TestZone} from "./fixtures/TestZone.sol";
 /// its own grant fee credit, to payers with a deposit and to a new one with none, agents' lines are claimed (paid lines
 /// from the deposit, with withholding into bonds that start empty, and credit lines from the credit, paying nobody and
 /// sending its USDC to the platform), wallets top up, unbond,
-/// leave and list again, earnings vest and are withdrawn, quiet epochs pass, and third parties trade and provide
-/// liquidity in the pool between all of it.
+/// leave and list again, earnings vest and are withdrawn, quiet epochs pass, anyone runs the burn batch, and third
+/// parties trade and provide liquidity in the pool between all of it.
 contract SettlementHandler is Test {
     uint64 constant EPOCH = 1 days;
     uint256 constant AGENT_PK = 0xA11CE;
@@ -70,6 +70,12 @@ contract SettlementHandler is Test {
     mapping(address => uint64) public leftUntil;
     mapping(address => bool) public hasLeft;
     bool public leftPaidWrong;
+    /// Burn batches that swapped, and whether one ever swapped over its cap, ran twice in an epoch, or, failing,
+    /// moved the buffer.
+    uint256 public burnBatches;
+    bool public batchOverCap;
+    bool public batchTwiceInAnEpoch;
+    bool public failedBatchMoved;
 
     constructor(LeanSettlement s_, UNB unb_, USDC usdc_, UnbPool pool_) {
         (s, unb, usdc, pool) = (s_, unb_, usdc_, pool_);
@@ -370,6 +376,24 @@ contract SettlementHandler is Test {
         if (s.vestingOf(w) != vesting || s.vestedOf(w) != 0) tookVesting = true;
     }
 
+    /// Anyone runs the burn batch, at a base fee up to five times Arc's floor: at most once an epoch, at most 0.5% of the
+    /// pool's USDC.
+    function burnBatch(uint256 baseFee) external {
+        vm.fee(bound(baseFee, 0, 100 gwei));
+        uint256 buffer = s.burnBuffer();
+        uint256 cap = pool.reserveUsdc() * 50 / 10_000;
+        uint256 poolUsdc = pool.reserveUsdc();
+        bool due = s.nextBurnEpoch() <= s.epoch();
+        try s.burnBatch() {
+            if (!due) batchTwiceInAnEpoch = true;
+            burnBatches += 1;
+            if (pool.reserveUsdc() - poolUsdc > cap) batchOverCap = true;
+        } catch {
+            if (s.burnBuffer() != buffer || pool.reserveUsdc() != poolUsdc) failedBatchMoved = true;
+        }
+        vm.fee(0);
+    }
+
     /// Epochs pass with nobody claiming: prices fall, φ ages, vesting and unbonding mature.
     function quiet(uint256 epochs) external {
         vm.warp(block.timestamp + bound(epochs, 1, 20) * EPOCH);
@@ -415,6 +439,7 @@ contract SettlementHandler is Test {
     }
 
     function owedUsdc() external view returns (uint256 sum) {
+        sum = s.burnBuffer();
         for (uint256 i; i < 3; ++i) {
             (uint256 balance,,) = s.account(newcomers[i]);
             sum += balance + s.creditOf(newcomers[i]);
@@ -469,7 +494,7 @@ contract SettlementInvariants is Test {
         usdc.transferOwnership(address(h));
         h.open();
         targetContract(address(h));
-        bytes4[] memory acts = new bytes4[](18);
+        bytes4[] memory acts = new bytes4[](19);
         acts[0] = h.deposit.selector;
         acts[1] = h.requestWithdraw.selector;
         acts[2] = h.withdraw.selector;
@@ -488,6 +513,7 @@ contract SettlementInvariants is Test {
         acts[15] = h.leave.selector;
         acts[16] = h.relist.selector;
         acts[17] = h.creditClaim.selector;
+        acts[18] = h.burnBatch.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
@@ -496,9 +522,10 @@ contract SettlementInvariants is Test {
         assertGe(unb.balanceOf(address(s)), h.bonded());
     }
 
-    /// settlement-usdc-equals-its-liabilities: the contract's USDC is exactly its deposits, fee credit, escrow and vesting. A
-    /// withheld share leaves for the pool as it buys the bond, and the burn share leaves as it buys UNB to burn, so
-    /// nothing is left over. (Only a transfer nobody asked for, which no call makes, could leave it above.)
+    /// settlement-usdc-equals-its-liabilities: the contract's USDC is exactly its deposits, fee credit, escrow, vesting
+    /// and burn buffer. A withheld share leaves for the pool as it buys the bond, and the buffer leaves only as a batch
+    /// buys UNB to burn or repays the batch's caller, so nothing is left over. (Only a transfer nobody asked for, which
+    /// no call makes, could leave it above.)
     function invariant_settlementUsdcEqualsItsLiabilities() public view {
         assertEq(usdc.balanceOf(address(s)), h.owedUsdc());
     }
@@ -547,6 +574,14 @@ contract SettlementInvariants is Test {
         assertFalse(h.tookVesting());
     }
 
+    /// the-burn-batches-once-an-epoch-within-its-cap (R4.6): a batch swaps at most 0.5% of the pool's USDC reserve,
+    /// never twice in one epoch, and one that can't swap moves nothing.
+    function invariant_theBurnBatchesOnceAnEpochWithinItsCap() public view {
+        assertFalse(h.batchOverCap());
+        assertFalse(h.batchTwiceInAnEpoch());
+        assertFalse(h.failedBatchMoved());
+    }
+
     function afterInvariant() external view {
         // The run did what it is for: claims were made, and some of them swapped withheld USDC into a bond.
         assertGt(h.claims(), 0);
@@ -557,6 +592,8 @@ contract SettlementInvariants is Test {
         // And credit lines were claimed, and wallets left.
         assertGt(h.creditClaims(), 0);
         assertGt(h.leavings(), 0);
+        // And the burn buffer was swapped and burned.
+        assertGt(h.burnBatches(), 0);
     }
 }
 

@@ -105,6 +105,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 |---|---|---|---|
 | `claim_gas_is_a_call_plus_its_lines` | `app/src/chain.rs` | Anvil | free |
 | `claims_wait_until_worth_it_and_no_line_outlives_its_window` | `app/src/chain.rs` | Anvil | free |
+| `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again` | `app/src/chain.rs` | Anvil, its finalized block two behind its head (`UNBROWSE_DEVNET_EPOCH_SLOTS=1`, set by the test), forced reorgs (`anvil_reorg`) | free |
 | `pays_and_claims_on_a_local_chain` | `app/src/chain.rs` | Anvil; forks Arc testnet unless `UNBROWSE_DEVNET_FORK=none` | 8599 |
 | `pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc` | `app/src/chain.rs` | the same | 8598 |
 | `usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor` | `app/src/chain.rs` | Anvil | free |
@@ -114,6 +115,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_new_devnet_forks_arc_testnet` | `app/src/chain.rs` | Anvil and Arc testnet's RPC, read only | 8597 |
 | `a_node_starts_on_arc_testnet` | `app/src/chain.rs` | Arc testnet's RPC, read only | |
 | `the_table_matches_the_live_chains` | `app/src/arc.rs` | every Arc RPC, read only | |
+| `arc_blocks_are_final_as_they_are_made` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `a_node_with_no_gas_starts_through_the_sponsor` | `app/src/sponsor.rs` | Anvil, a stand-in registry and sponsor | free |
 | `one_erc8004_identity_per_owner` | `app/src/erc8004.rs` | Anvil and a stand-in registry | free |
 | `node_on_network_after_first_publish_fails` | `app/src/peers.rs` | the same | free |

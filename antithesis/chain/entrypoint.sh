@@ -26,7 +26,7 @@ OWNERS="${UNBROWSE_OWNERS:-0x70997970C51812dc3A010C7d01b50e0d17dc79C8 0x3C44CdDd
 mkdir -p "$STATE" "$SHARED"
 rm -f "$SHARED/chain-ready"
 
-anvil --host 0.0.0.0 --port 8545 --chain-id 5042002 --base-fee 20000000000 \
+anvil --host 0.0.0.0 --port 8545 --chain-id 5042002 --base-fee 20000000000 --slots-in-an-epoch 0 \
   --state "$STATE/anvil.json" --state-interval 1 --silent &
 ANVIL=$!
 trap 'kill $ANVIL 2>/dev/null; wait $ANVIL' TERM INT
