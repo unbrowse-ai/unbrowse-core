@@ -26,6 +26,7 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 | Connect an agent (Claude Code, Cursor, …) | [Connect an agent](#connect-an-agent) |
 | Change the code | The [repository map](#whats-here), then the `README.md` in the directory you are touching |
 | Understand how it works | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the whole system with diagrams — pipeline, keys, peer network, on-chain settlement; [AGENTS.md](AGENTS.md) for the pattern and rules |
+| Fix something that broke | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): symptom, cause, fix |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md); report vulnerabilities privately per [SECURITY.md](SECURITY.md) |
 
 ## Install

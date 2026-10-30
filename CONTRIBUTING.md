@@ -1,6 +1,8 @@
 # Contributing
 
-Read [AGENTS.md](AGENTS.md) first: the pipeline, and the rules learned building it. Then
+Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit, with diagrams, and [AGENTS.md](AGENTS.md):
+the pipeline, and the rules learned building it. When something breaks locally, start with
+[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Then
 [CLAUDE.md](CLAUDE.md), which every change follows:
 
 **Fixes are general, never written for one site.** A site that breaks is a case of a class. State the fix as a
