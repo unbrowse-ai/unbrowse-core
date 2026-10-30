@@ -85,6 +85,9 @@ jobs:
           - { platform: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2204-arm }
           - { platform: win32-x64, runner: blacksmith-4vcpu-windows-2025 }
     runs-on: ${{ matrix.runner }}
+    # A Mac build of main runs in the `release` environment, where the Developer ID and notary secrets live (when they
+    # are set), as the release key does: a pull request's dry run and every other machine's build run outside it.
+    environment: ${{ github.event_name != 'pull_request' && startsWith(matrix.platform, 'darwin') && 'release' || '' }}
     defaults:
       run:
         shell: bash
@@ -164,9 +167,48 @@ jobs:
         name: Build Unbrowse.app
         working-directory: unbrowse-node/window
         run: zig build app -Doptimize=ReleaseSafe -Dversion="$VERSION"
+      # The Developer ID Application certificate (MACOS_CERTIFICATE, a base64 .p12, and MACOS_CERTIFICATE_PASSWORD) in a
+      # keychain of this run's own, for a release of main. Without them the app is signed ad hoc, as before.
+      - if: startsWith(matrix.platform, 'darwin') && github.event_name != 'pull_request'
+        name: Load the Developer ID
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERTIFICATE" ]; then echo "No Developer ID: the app is signed ad hoc"; exit 0; fi
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          pass=$(openssl rand -hex 16)
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          printf %s "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: [^"]*"' | head -n 1 | tr -d '"')
+          if [ -z "$identity" ]; then echo "::error::MACOS_CERTIFICATE holds no Developer ID Application identity"; exit 1; fi
+          echo "MACOS_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      # Notarized when the Developer ID is loaded and the notary's three secrets are set (package-macos.sh).
       - if: startsWith(matrix.platform, 'darwin')
         name: Pack the Mac app
+        env:
+          APPLE_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name != 'pull_request' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.APPLE_APP_PASSWORD || '' }}
         run: sh .github/scripts/package-macos.sh "$VERSION" dist
+      # The disk image opens to the app, sealed, beside the link to drag it onto.
+      - if: startsWith(matrix.platform, 'darwin')
+        name: Check the disk image
+        run: |
+          dmg=$(ls dist/Unbrowse-"$VERSION"-macos-*.dmg)
+          mount=$(mktemp -d)
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          test "$(readlink "$mount/Applications")" = /Applications
+          codesign --verify --strict "$mount/Unbrowse.app"
+          for p in unbrowse-window unbrowse-node unb agent-browser; do test -x "$mount/Unbrowse.app/Contents/MacOS/$p"; done
+          ls -l dist
 
       - if: ${{ !startsWith(matrix.platform, 'darwin') }}
         name: Build the window
@@ -256,10 +298,30 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Tag and publish
+        env:
+          NOTARIZED: ${{ vars.MACOS_NOTARIZED }}
         run: |
+          # The Mac app is notarized when the repository's MACOS_NOTARIZED variable says so (set it with the Developer ID
+          # and notary secrets); until then macOS asks its owner to open it once by hand.
+          if [ "$NOTARIZED" = true ]; then
+            MAC_TRUST="It is signed with Unbrowse's Developer ID and notarized by Apple, so it opens like any app."
+          else
+            MAC_TRUST="It is signed ad hoc, not notarized by Apple, so macOS stops the first launch and says it can't check
+          the app for malware. Open it once by hand: in Applications, right-click (or Control-click) Unbrowse and choose
+          Open, then Open again. On macOS 15 (Sequoia) or later that no longer offers Open: after the warning, go to
+          System Settings > Privacy & Security, scroll to Security, click Open Anyway beside \"Unbrowse was blocked\",
+          and confirm. From a terminal, \`xattr -dr com.apple.quarantine /Applications/Unbrowse.app\` does the same."
+          fi
           cd dist
+          # The newest Mac app at a name that stays: releases/latest/download/Unbrowse-macos-<arch>.dmg.
+          for arch in arm64 x64; do cp "Unbrowse-$VERSION-macos-$arch.dmg" "Unbrowse-macos-$arch.dmg"; done
           sha256sum -- * > SHA256SUMS
           cat > "$RUNNER_TEMP/notes.md" <<EOF
+          **On a Mac, download the disk image:** [\`Unbrowse-macos-arm64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Unbrowse-macos-arm64.dmg)
+          for Apple silicon, [\`Unbrowse-macos-x64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Unbrowse-macos-x64.dmg)
+          for Intel. Open it and drag Unbrowse onto Applications: the app holds the window, the node, \`unb\` and the
+          browser. $MAC_TRUST
+
           **\`unbrowse\`**, the app, the node, its browser, the agent skill and the client in one package:
           \`npm install -g unbrowse\` (or \`pip install unbrowse-$VERSION-py3-none-<your machine>.whl\` from below), then
           \`unbrowse app\` opens the window and \`unbrowse start\` runs the node without it. npm fetches the programs for
@@ -267,10 +329,9 @@ jobs:
           Windows (x64). \`unbrowse-$VERSION-py3-none-any.whl\` is the client alone, for any other machine.
 
           **The programs alone**, for each machine:
-          - macOS: \`Unbrowse-$VERSION-macos-arm64.zip\` and \`Unbrowse-$VERSION-macos-x64.zip\` are the app, the window with
-            the node, \`unb\` and the browser inside it. They are signed ad hoc, not notarized, so clear the download's
-            quarantine before the first launch: \`xattr -dr com.apple.quarantine Unbrowse.app\`. The
-            \`unbrowse-$VERSION-macos-<arch>.tar.gz\` are the same three programs without the window.
+          - macOS: \`Unbrowse-$VERSION-macos-<arch>.dmg\` is the disk image above, \`Unbrowse-$VERSION-macos-<arch>.zip\` the
+            same app in a zip, and \`unbrowse-$VERSION-macos-<arch>.tar.gz\` the node, \`unb\` and the browser without the
+            window.
           - Linux: \`unbrowse-$VERSION-linux-<arch>.tar.gz\`, the window, the node, \`unb\` and the browser in one folder.
             The window needs GTK 4 (or 3); on a machine without a desktop the node keeps its key in
             \`~/.unbrowse/root.key\`, readable by its user alone.
