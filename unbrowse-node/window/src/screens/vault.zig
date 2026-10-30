@@ -310,7 +310,7 @@ fn importLogins(a: *App, c: *ui.Context) void {
             if (look.primary(c, "Done", .{ .size = .md })) a.close();
         } else {
             if (look.secondary(c, "Cancel", .{ .size = .md })) a.close();
-            if (look.primary(c, "Choose export file", .{ .size = .md, .loading = a.store.isBusy("import") })) pickExport(a);
+            if (look.primary(c, "Choose export file", .{ .size = .md, .loading = a.store.isBusy("import") })) nanoui.App.onMain(a, pickExportLater);
         }
     }
     _ = d.end();
@@ -340,6 +340,13 @@ fn importSession(a: *App, c: *ui.Context) void {
             a.store.actWith(.close, "importsession", "import_session", .{ .host = host });
     }
     _ = d.end();
+}
+
+/// Starts the import file chooser after the current frame, never inside it. The chooser runs a nested GTK loop; run
+/// from a view it would re-enter the draw and corrupt it, so it is scheduled onto the main loop to run once the frame
+/// has returned.
+fn pickExportLater(ctx: ?*anyopaque) callconv(.c) void {
+    pickExport(@ptrCast(@alignCast(ctx.?)));
 }
 
 fn pickExport(a: *App) void {
