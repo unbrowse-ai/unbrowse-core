@@ -4,14 +4,17 @@
 //! unbrowse-ai/unbrowse, or counts it on the issue its problem already has.
 //!
 //! What a report holds is fixed ([`FIELDS`], the relay's `schema.json` `reports`), and every value is scrubbed here
-//! before it leaves, then again by the relay: a URL keeps its scheme, host and path (ids in the path masked), never its
-//! query; emails, IP addresses, long numbers, hex, tokens and vault references become `[email]`, `[token]` and so on
-//! ([`scrub`]); the owner's home folder, user name, machine name and vault account names become `[user]`, `[node]`
-//! and `[account]`. A route is described by its shape only ([`shape`]): method, host, path template, input names, the
-//! write flag and its step count, never an input's value, a cookie, a header or a body.
+//! before it leaves, then again by the relay: text is decoded first; a URL keeps its scheme, site and path (ids in the
+//! path masked), never its query; emails, IP addresses, long numbers however spaced, hex, tokens, values of fields
+//! named as secrets and vault references become `[email]`, `[token]`, `[secret]` and so on ([`scrub`]); the owner's
+//! home folder, user name, machine name and vault account names become `[user]`, `[node]` and `[account]`. A route is
+//! described by its shape only ([`shape`]): method, site ([`public_host`]), path template ([`template_path`]), input
+//! names, the write flag and its step count, never an input's value, a cookie, a header or a body. Nothing a site said
+//! goes in a report the node makes: a failure is its variant and status ([`crate::run::failure_variant`]).
 //!
 //! Reports follow telemetry: off with telemetry, off in a dev build unless `UNBROWSE_REPORTS=1`, and off with
-//! `unbrowse-node reports off` (kept in `reports.json`) or `UNBROWSE_REPORTS=0`. A report the relay can't take now is
+//! `unbrowse-node reports off` (kept in `reports.json`, and read before each send, so a running node stops at once) or
+//! `UNBROWSE_REPORTS=0`. A report the relay can't take now is
 //! kept in `reports-queue.json` and sent later. One problem (one [`fingerprint`]) is sent at most once a day.
 
 use std::collections::{BTreeMap, HashMap};
@@ -73,14 +76,121 @@ fn count(c: &mut Counts, k: &str) {
     *c.entry(k.to_string()).or_default() += 1;
 }
 
-// ---- scrubbing: the same rules as the relay's (unbrowse-telemetry/src/report.js) ----
+// ---- scrubbing: the same rules as the relay's (unbrowse-telemetry/src/report.js), step for step ----
+//
+// 1. Characters that hide or reorder text (zero-width, bidi controls, BOM) go.
+// 2. What is encoded is decoded, so it is judged as it reads: `\/`, `\uXXXX`, `&#NN;`, and percent-encoding.
+// 3. A run of 9 digits or more is a number (a card, a phone, an id), even split by spaces, `-`, `.` or brackets.
+// 4. Each word (text between spaces, quotes, brackets and `,;|`) loses its query or fragment, then is judged: a vault
+//    reference, an address, a URL (scheme, host and path), a host, or pieces split at `/ : & = ?`, each classified,
+//    and the value after a key whose name says it's secret (`password=`, `"api_key": "…"`) masked.
 
 fn is_separator(c: char) -> bool {
-    c.is_whitespace() || "\"'<>()[]{},;`".contains(c)
+    c.is_whitespace() || "\"'<>()[]{},;`|".contains(c)
+}
+
+fn is_piece_delim(c: char) -> bool {
+    "/:&=?|".contains(c)
 }
 
 fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "_-+=.~%".contains(c)
+    c.is_ascii_alphanumeric() || "_-+.~%".contains(c)
+}
+
+/// Zero-width characters, bidi controls and the byte-order mark: they hide or reorder text.
+pub fn is_invisible(c: char) -> bool {
+    matches!(c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069 | 0xfeff)
+}
+
+fn valid_char(cp: u32) -> Option<char> {
+    if cp == 0 {
+        return None;
+    }
+    char::from_u32(cp)
+}
+
+/// One pass of decoding: `\/`, `\uXXXX`, `&#NN;` / `&#xHH;`, then runs of `%XX` that make UTF-8.
+fn decode_once(t: &str) -> String {
+    let t = t.replace("\\/", "/");
+    // \uXXXX
+    let c: Vec<char> = t.chars().collect();
+    let mut a = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '\\' && c.get(i + 1) == Some(&'u') && i + 6 <= c.len() && c[i + 2..i + 6].iter().all(char::is_ascii_hexdigit) {
+            let h: String = c[i + 2..i + 6].iter().collect();
+            if let Some(ch) = u32::from_str_radix(&h, 16).ok().and_then(valid_char) {
+                a.push(ch);
+                i += 6;
+                continue;
+            }
+        }
+        a.push(c[i]);
+        i += 1;
+    }
+    // &#NN; and &#xHH;
+    let c: Vec<char> = a.chars().collect();
+    let mut b = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '&' && c.get(i + 1) == Some(&'#') {
+            let hex = matches!(c.get(i + 2), Some('x') | Some('X'));
+            let from = if hex { i + 3 } else { i + 2 };
+            let mut j = from;
+            while j < c.len() && (if hex { c[j].is_ascii_hexdigit() } else { c[j].is_ascii_digit() }) {
+                j += 1;
+            }
+            let n = j - from;
+            if n >= 1 && n <= if hex { 6 } else { 7 } && c.get(j) == Some(&';') {
+                let digits: String = c[from..j].iter().collect();
+                if let Some(ch) = u32::from_str_radix(&digits, if hex { 16 } else { 10 }).ok().and_then(valid_char) {
+                    b.push(ch);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        b.push(c[i]);
+        i += 1;
+    }
+    // runs of %XX
+    let c: Vec<char> = b.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        let mut j = i;
+        let mut bytes = Vec::new();
+        while j + 2 < c.len() && c[j] == '%' && c[j + 1].is_ascii_hexdigit() && c[j + 2].is_ascii_hexdigit() {
+            let h: String = c[j + 1..j + 3].iter().collect();
+            bytes.push(u8::from_str_radix(&h, 16).unwrap_or(0));
+            j += 3;
+        }
+        if bytes.is_empty() {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        match String::from_utf8(bytes) {
+            Ok(s) => out.push_str(&s),
+            Err(_) => out.extend(&c[i..j]),
+        }
+        i = j;
+    }
+    out
+}
+
+/// Text with nothing hidden and nothing encoded: invisible characters out, then decoded until it stops changing (at
+/// most three times).
+pub fn prepare(text: &str) -> String {
+    let mut t: String = text.chars().filter(|c| !is_invisible(*c)).collect();
+    for _ in 0..3 {
+        let next = decode_once(&t);
+        if next == t {
+            break;
+        }
+        t = next;
+    }
+    t.chars().filter(|c| !is_invisible(*c)).collect()
 }
 
 fn is_ipv4(s: &str) -> bool {
@@ -92,10 +202,75 @@ fn is_ipv4(s: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// An IPv6 address: groups of 1 to 4 hex digits split by `:`, eight of them, or fewer with one `::`.
+fn is_ipv6(s: &str) -> bool {
+    let halves: Vec<&str> = s.split("::").collect();
+    if halves.len() > 2 {
+        return false;
+    }
+    let all: Vec<&str> = halves.iter().flat_map(|h| if h.is_empty() { Vec::new() } else { h.split(':').collect() }).collect();
+    if !all.iter().all(|g| (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return false;
+    }
+    if halves.len() == 2 { all.len() < 8 } else { all.len() == 8 }
+}
+
 /// A `.` followed by two letters or more, anywhere: what an email's domain ends with.
 fn has_tld(s: &str) -> bool {
     let b = s.as_bytes();
     b.iter().enumerate().any(|(i, c)| *c == b'.' && b.len() > i + 2 && b[i + 1].is_ascii_alphabetic() && b[i + 2].is_ascii_alphabetic())
+}
+
+fn sep_in_number(c: char) -> bool {
+    " -().".contains(c)
+}
+
+/// Step 3: every run of 9 digits or more (a card, phone or national id, written with spaces, dashes, dots or brackets
+/// between its groups) as `[number]`. A run that starts or ends inside a word, or right after a `/`, is the word's,
+/// and an IPv4 address is judged as one.
+pub fn mask_digit_runs(text: &str, c: &mut Counts) -> String {
+    let ch: Vec<char> = text.chars().collect();
+    let word = |x: Option<&char>| x.is_some_and(|x| x.is_ascii_alphanumeric() || *x == '_');
+    let mut out = String::new();
+    let mut i = 0;
+    while i < ch.len() {
+        let prev = if i > 0 { ch.get(i - 1) } else { None };
+        let prev2 = if i > 1 { ch.get(i - 2) } else { None };
+        let starts = ch[i].is_ascii_digit()
+            && !(word(prev) || prev == Some(&'/'))
+            && !(prev.is_some_and(|p| sep_in_number(*p) && *p != ' ') && word(prev2));
+        if !starts {
+            out.push(ch[i]);
+            i += 1;
+            continue;
+        }
+        let (mut k, mut digits) = (i, 0);
+        let end = loop {
+            while k < ch.len() && ch[k].is_ascii_digit() {
+                k += 1;
+                digits += 1;
+            }
+            let end = k;
+            let mut s = k;
+            while s < ch.len() && s - k < 3 && sep_in_number(ch[s]) {
+                s += 1;
+            }
+            if s > k && s < ch.len() && ch[s].is_ascii_digit() {
+                k = s;
+                continue;
+            }
+            break end;
+        };
+        let run: String = ch[i..end].iter().collect();
+        if digits >= 9 && !word(ch.get(end)) && !is_ipv4(&run) {
+            out.push_str("[number]");
+            count(c, "number");
+        } else {
+            out.push_str(&run);
+        }
+        i = end;
+    }
+    out
 }
 
 /// What a piece of text is, when it is something a report must not carry: `vault` (a vault reference), `email`,
@@ -132,6 +307,169 @@ pub fn classify(s: &str, in_path: bool) -> Option<&'static str> {
     None
 }
 
+/// A key names a secret (or a person) when a word of its name says so: part of it (`access_token`, `x-api-key`,
+/// `jsessionid`), or the whole of one of its words (`code`, `pin`, `sig`). Stated as a rule of names, never of sites.
+const SECRET_IN_NAME: &[&str] = &["token", "secret", "passw", "session", "sessid", "apikey", "auth", "cookie", "signature", "credential", "csrf", "xsrf", "bearer", "private"];
+const SECRET_NAME_WORDS: &[&str] = &["key", "code", "pwd", "pass", "sig", "sid", "otp", "jwt", "pin", "ssn", "email", "phone", "nonce", "ticket"];
+
+/// Whether a key's name says its value is a secret or a person's.
+pub fn is_secret_key(name: &str) -> bool {
+    let k = name.trim_start_matches('-');
+    if k.is_empty() || k.chars().count() > 40 || !k.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+        return false;
+    }
+    let lower = k.to_ascii_lowercase();
+    if SECRET_IN_NAME.iter().any(|w| lower.contains(w)) {
+        return true;
+    }
+    // Its words: split at `-`, `_` and `.`, and where a lower-case letter or digit meets an upper-case one.
+    let mut words = Vec::new();
+    for part in k.split(['-', '_', '.']) {
+        let mut w = String::new();
+        let mut prev: Option<char> = None;
+        for ch in part.chars() {
+            if ch.is_ascii_uppercase() && prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit()) {
+                words.push(std::mem::take(&mut w));
+            }
+            w.push(ch);
+            prev = Some(ch);
+        }
+        words.push(w);
+    }
+    words.iter().any(|w| SECRET_NAME_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+}
+
+/// A value no key makes secret: a number of three digits or fewer (a status, a count), true, false or null.
+fn is_plain_value(v: &str) -> bool {
+    ((1..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())) || ["true", "false", "null"].contains(&v.to_lowercase().as_str())
+}
+
+/// A host as a report keeps it, read from the name alone: an address is `[ip]`; a single name, or a host on a port
+/// other than the web's (80, 443), is a machine's, `[internal]`; and the labels left of the site's own name (the
+/// last two, or three under a short second level such as co.uk) are `*`, since a company's or a person's name is
+/// what goes there. Masks are kept.
+pub fn mask_host(host: &str, c: &mut Counts, with_port: bool) -> String {
+    let lower = host.to_lowercase();
+    let mut h = lower.strip_suffix('.').unwrap_or(&lower).to_string();
+    if h.is_empty() {
+        return h;
+    }
+    if h.len() > 2 && h.starts_with('[') && h.ends_with(']') && h[1..h.len() - 1].chars().all(|ch| ch.is_ascii_lowercase()) {
+        return h;
+    }
+    if h.starts_with('[') {
+        count(c, "ip");
+        return "[ip]".into();
+    }
+    let mut port = String::new();
+    if with_port {
+        if let Some(i) = h.rfind(':') {
+            if i + 1 < h.len() && h[i + 1..].bytes().all(|b| b.is_ascii_digit()) {
+                port = h[i + 1..].to_string();
+                h.truncate(i);
+            }
+        }
+    }
+    if is_ipv4(&h) || is_ipv6(&h) {
+        count(c, "ip");
+        return "[ip]".into();
+    }
+    let labels: Vec<&str> = h.split('.').collect();
+    if labels.len() == 1 || labels.iter().any(|l| l.is_empty()) || (!port.is_empty() && port != "80" && port != "443") {
+        count(c, "internal");
+        return "[internal]".into();
+    }
+    let keep = if labels.len() >= 3 && labels[labels.len() - 2].chars().count() <= 3 { 3 } else { 2 };
+    if labels.len() > keep {
+        if labels[0] != "*" || labels.len() > keep + 1 {
+            count(c, "subdomain");
+        }
+        return format!("*.{}", labels[labels.len() - keep..].join("."));
+    }
+    h
+}
+
+/// A word's query and fragment: cut from the first `?` or `#` that follows something path- or host-like, or that
+/// starts something holding `=`.
+pub fn drop_query(core: &str, c: &mut Counts) -> String {
+    for (i, ch) in core.char_indices() {
+        if ch != '?' && ch != '#' {
+            continue;
+        }
+        let (before, after) = (&core[..i], &core[i + 1..]);
+        if !before.is_empty() && !after.is_empty() && (before.contains(['/', '.']) || after.contains('=')) {
+            count(c, "query");
+            return before.to_string();
+        }
+    }
+    core.to_string()
+}
+
+/// What a word ends on, for the word after it: a secret key's name, or a secret key and its `=` or `:`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ends {
+    Key,
+    Value,
+}
+
+/// Pieces of a word, split at `/ : & = ? |`, each classified, the value after a secret key masked.
+fn scrub_pieces(core: &str, c: &mut Counts, in_path: bool) -> (String, Option<Ends>) {
+    let (mut pieces, mut delims) = (vec![String::new()], Vec::new());
+    for ch in core.chars() {
+        if is_piece_delim(ch) {
+            delims.push(ch);
+            pieces.push(String::new());
+        } else {
+            pieces.last_mut().expect("one piece").push(ch);
+        }
+    }
+    let mask = |k: &str| if in_path { format!("{{{k}}}") } else { format!("[{k}]") };
+    let (mut out, mut ends, mut k) = (String::new(), None, 0);
+    while k < pieces.len() {
+        let p = &pieces[k];
+        let kind = classify(p, in_path);
+        if let Some(kind) = kind {
+            count(c, kind);
+            out.push_str(&mask(kind));
+        } else {
+            out.push_str(p);
+        }
+        if k == pieces.len() - 1 {
+            if kind.is_none() && is_secret_key(p) {
+                ends = Some(Ends::Key);
+            }
+            break;
+        }
+        let d = delims[k];
+        out.push(d);
+        if kind.is_none() && is_secret_key(p) && (d == '=' || d == ':') {
+            let mut m = k + 1;
+            let mut value = pieces[m].clone();
+            while m < delims.len() && delims[m] != '&' {
+                value.push(delims[m]);
+                value.push_str(&pieces[m + 1]);
+                m += 1;
+            }
+            if value.is_empty() && m == pieces.len() - 1 {
+                ends = Some(Ends::Value);
+                break;
+            }
+            if !value.is_empty() && !is_plain_value(&value) {
+                count(c, "secret");
+                out.push_str(&mask("secret"));
+                if m >= delims.len() {
+                    break;
+                }
+                out.push(delims[m]);
+                k = m + 1;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    (out, ends)
+}
+
 /// A URL as a report keeps it: scheme, host and path, with ids in the path masked; never a query, fragment or login.
 pub fn reduce_url(u: &str, c: &mut Counts) -> String {
     let Some((scheme, rest)) = u.split_once("://") else {
@@ -151,64 +489,159 @@ pub fn reduce_url(u: &str, c: &mut Counts) -> String {
         auth = &auth[at + 1..];
         count(c, "login");
     }
-    let mut host = auth.to_lowercase();
-    if is_ipv4(&host) {
-        host = "[ip]".into();
-        count(c, "ip");
-    }
-    let path: Vec<String> = path
-        .split('/')
-        .map(|seg| match classify(seg, true) {
-            Some(k) => {
-                count(c, k);
-                format!("{{{k}}}")
-            }
-            None => seg.to_string(),
-        })
-        .collect();
+    let host = mask_host(auth, c, true);
+    let (path, _) = scrub_pieces(path, c, true);
     if !tail.is_empty() {
         count(c, "query");
     }
-    format!("{}://{host}{}", scheme.to_lowercase(), path.join("/"))
+    format!("{}://{host}{path}", scheme.to_lowercase())
 }
 
-fn scrub_piece(p: &str, c: &mut Counts) -> String {
-    match classify(p, false) {
-        Some(k) => {
-            count(c, k);
-            format!("[{k}]")
-        }
-        None => p.to_string(),
-    }
-}
-
-fn scrub_word(w: &str, c: &mut Counts) -> String {
-    if w.is_empty() {
-        return String::new();
-    }
+/// The core of a word and its trailing punctuation (`.,:!?`).
+fn split_tail(w: &str) -> (&str, &str) {
     let core = w.trim_end_matches(['.', ',', ':', '!', '?']);
-    let tail = &w[core.len()..];
+    (core, &w[core.len()..])
+}
+
+/// Whether `head` reads as a host of three labels or more: letters, digits and `-` (or a leading `*`), and a last
+/// label of two letters or more.
+fn host_like(head: &str) -> bool {
+    let labels: Vec<&str> = head.split('.').collect();
+    labels.len() >= 3
+        && labels.iter().enumerate().all(|(i, l)| (i == 0 && *l == "*") || (!l.is_empty() && l.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')))
+        && labels.last().is_some_and(|l| l.len() >= 2 && l.chars().all(|ch| ch.is_ascii_alphabetic()))
+}
+
+/// One word, judged. Returns its text and what it ends on.
+fn scrub_word(w: &str, c: &mut Counts) -> (String, Option<Ends>) {
+    if w.is_empty() {
+        return (String::new(), None);
+    }
+    let (raw, tail) = split_tail(w);
+    let core = drop_query(raw, c);
+    if core.is_empty() {
+        return (tail.to_string(), None);
+    }
+    if core.to_lowercase().contains("vault:") {
+        count(c, "vault");
+        return (format!("[vault]{tail}"), None);
+    }
+    if is_ipv4(&core) || is_ipv6(&core) {
+        count(c, "ip");
+        return (format!("[ip]{tail}"), None);
+    }
     let lower = core.to_ascii_lowercase();
     let at = (0..lower.len()).filter(|i| lower.is_char_boundary(*i)).find(|i| ["http://", "https://", "ws://", "wss://"].iter().any(|s| lower[*i..].starts_with(s)));
     if let Some(at) = at {
-        return format!("{}{}{tail}", scrub_word(&core[..at], c), reduce_url(&core[at..], c));
+        let before = if at > 0 { scrub_word(&core[..at], c).0 } else { String::new() };
+        return (format!("{before}{}{tail}", reduce_url(&core[at..], c)), None);
     }
-    core.split('/').map(|p| scrub_piece(p, c)).collect::<Vec<_>>().join("/") + tail
+    if let Some(k) = classify(&core, false) {
+        count(c, k);
+        return (format!("[{k}]{tail}"), None);
+    }
+    let head = core.split('/').next().unwrap_or_default();
+    let (lead, rest) = if host_like(head) { (mask_host(head, c, false), &core[head.len()..]) } else { (String::new(), core.as_str()) };
+    let (out, ends) = scrub_pieces(rest, c, false);
+    let state = match ends {
+        Some(Ends::Key) if tail.starts_with(':') => Some(Ends::Value),
+        Some(Ends::Key) if !tail.is_empty() => None,
+        e => e,
+    };
+    (format!("{lead}{out}{tail}"), state)
 }
 
-/// Text as a report keeps it: every word checked by [`classify`], every URL cut to its scheme, host and path.
+/// Whether a separator keeps a key's value coming: spaces, tabs and quotes only.
+fn carries(sep: &str) -> bool {
+    sep.chars().all(|ch| " \t\"'`".contains(ch))
+}
+
+/// Text as a report keeps it: steps 1 to 4 above.
 pub fn scrub(text: &str, c: &mut Counts) -> String {
-    let (mut out, mut word) = (String::new(), String::new());
-    for ch in text.chars() {
+    let t = mask_digit_runs(&prepare(text), c);
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    let (mut word, mut sep) = (String::new(), String::new());
+    for ch in t.chars() {
         if is_separator(ch) {
-            out.push_str(&scrub_word(&word, c));
-            word.clear();
-            out.push(ch);
+            if !word.is_empty() {
+                parts.push((std::mem::take(&mut word), false));
+            }
+            sep.push(ch);
         } else {
+            if !sep.is_empty() {
+                parts.push((std::mem::take(&mut sep), true));
+            }
             word.push(ch);
         }
     }
-    out + &scrub_word(&word, c)
+    if !word.is_empty() {
+        parts.push((word, false));
+    }
+    if !sep.is_empty() {
+        parts.push((sep, true));
+    }
+    let (mut out, mut state) = (String::new(), None);
+    for (p, is_sep) in parts {
+        if is_sep {
+            if !carries(&p) {
+                state = None;
+            }
+            out.push_str(&p);
+            continue;
+        }
+        if state == Some(Ends::Value) {
+            let (core, tail) = split_tail(&p);
+            state = None;
+            if !core.is_empty() && !is_plain_value(core) {
+                count(c, "secret");
+                out.push_str("[secret]");
+                out.push_str(tail);
+                continue;
+            }
+        }
+        if state == Some(Ends::Key) && (p.starts_with(':') || p.starts_with('=')) {
+            state = None;
+            let rest = &p[1..];
+            if rest.is_empty() {
+                out.push_str(&p);
+                state = Some(Ends::Value);
+                continue;
+            }
+            if !is_plain_value(rest) {
+                count(c, "secret");
+                out.push_str(&p[..1]);
+                out.push_str("[secret]");
+                continue;
+            }
+        }
+        let (s, ends) = scrub_word(&p, c);
+        out.push_str(&s);
+        state = ends;
+    }
+    out
+}
+
+/// A path as a report keeps a route's or a page's: each segment kept only when it is a template (`{name}`), a mask,
+/// a version (`v2`) or plain lowercase words of 32 characters or fewer; else `{number}` or `{id}`. A handle, a name
+/// with digits, an id or a file named for someone never reads through.
+pub fn template_path(path: &str, c: &mut Counts) -> String {
+    let dictionary = |seg: &str| {
+        seg.chars().count() <= 32
+            && seg.split(['-', '_', '.']).all(|w| !w.is_empty() && w.chars().all(|ch| ch.is_ascii_lowercase()))
+    };
+    path.split('/')
+        .map(|seg| {
+            let template = seg.len() > 2 && seg.starts_with('{') && seg.ends_with('}') && seg[1..seg.len() - 1].chars().all(|ch| ch.is_ascii_alphanumeric() || "_.-[]".contains(ch));
+            let masked = seg.len() > 2 && seg.starts_with('[') && seg.ends_with(']') && seg[1..seg.len() - 1].chars().all(|ch| ch.is_ascii_lowercase());
+            let version = seg.len() >= 2 && seg.len() <= 4 && seg.starts_with('v') && seg[1..].bytes().all(|b| b.is_ascii_digit());
+            if seg.is_empty() || template || masked || version || dictionary(seg) {
+                return seg.to_string();
+            }
+            count(c, "path");
+            if seg.bytes().all(|b| b.is_ascii_digit()) { "{number}".into() } else { "{id}".into() }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// At most `max` characters, cut with an ellipsis.
@@ -219,9 +652,9 @@ pub fn cap(s: &str, max: usize) -> String {
     s.chars().take(max - 1).collect::<String>() + "…"
 }
 
-/// No control characters but newlines and tabs; one line when `one_line`.
+/// No control characters but newlines and tabs, and nothing invisible; one line when `one_line`.
 fn clean(s: &str, one_line: bool) -> String {
-    let kept: String = s.chars().filter(|c| !matches!(*c as u32, 0..=8 | 0x0b..=0x1f | 0x7f)).collect();
+    let kept: String = s.chars().filter(|c| !matches!(*c as u32, 0..=8 | 0x0b..=0x1f | 0x7f) && !is_invisible(*c)).collect();
     if !one_line {
         return kept.trim().to_string();
     }
@@ -246,52 +679,29 @@ fn clean(s: &str, one_line: bool) -> String {
 
 // ---- the fingerprint: which reports are the same problem ----
 
-/// The first line, in lower case, with numbers as # and spaces collapsed, cut to 80 characters.
-pub fn norm(s: &str) -> String {
-    let first = s.split('\n').next().unwrap_or_default().to_lowercase();
-    let (mut out, mut digits, mut space) = (String::new(), false, false);
-    for ch in first.chars() {
-        if ch.is_ascii_digit() {
-            if !digits {
-                out.push('#');
-            }
-            digits = true;
-            space = false;
-        } else if ch.is_whitespace() {
-            if !space {
-                out.push(' ');
-            }
-            space = true;
-            digits = false;
-        } else {
-            out.push(ch);
-            digits = false;
-            space = false;
-        }
-    }
-    out.trim().chars().take(80).collect()
+/// The host of a report's page, or "".
+fn page_host(url: &str) -> &str {
+    url.split_once("://").map_or("", |(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default())
 }
 
-/// Reports of one kind, from one tool, on one route shape, with one error (or, with neither route nor error, one
-/// summary) are one problem: one issue. 16 hex digits of a SHA-256, as the relay makes it.
+/// Reports are one problem, one issue, when they share what the node, not the writer, says about them: the kind, the
+/// tool, the route's shape, the page's host, and the class and error of the last failed call; and, for the node's own
+/// report, its error, which the node makes from the error's variant and status alone. Never the free text an agent
+/// wrote: it differs for one problem, and anyone can vary it. 16 hex digits of a SHA-256, as the relay makes it.
 pub fn fingerprint(r: &Value) -> String {
     let s = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
     let route = r.get("route");
-    let error = s(r.get("error"));
-    let basis = if !error.is_empty() {
-        error
-    } else if route.is_some() {
-        String::new()
-    } else {
-        s(r.get("summary"))
-    };
+    let last = r.get("last_error");
     let text = [
         s(r.get("kind")),
         s(r.get("tool")),
         s(route.and_then(|t| t.get("method"))),
         s(route.and_then(|t| t.get("host"))),
         s(route.and_then(|t| t.get("path"))),
-        norm(&basis),
+        page_host(&s(r.get("url"))).to_string(),
+        s(last.and_then(|e| e.get("class"))),
+        s(last.and_then(|e| e.get("error"))),
+        if s(r.get("source")) == "node" { s(r.get("error")) } else { String::new() },
     ]
     .join("\n");
     hex::encode(&Sha256::digest(text.as_bytes())[..8])
@@ -340,18 +750,21 @@ impl Known {
     }
 }
 
-/// `text` with `needle` replaced where neither side of it continues a word (a path's own `/` is an edge).
+/// `text` with `needle` replaced, in any case, where neither side of it continues a word (a path's own `/` is an
+/// edge).
 fn replace_word(text: &str, needle: &str, with: &str, c: &mut Counts) -> String {
     let is_word = |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+    // ASCII case folding keeps every byte where it was, so an offset found in `folded` is one in `text`.
+    let (folded, needle_folded) = (text.to_ascii_lowercase(), needle.to_ascii_lowercase());
     let (mut out, mut i) = (String::new(), 0);
-    while let Some(j) = text[i..].find(needle) {
+    while let Some(j) = folded[i..].find(&needle_folded) {
         let (at, end) = (i + j, i + j + needle.len());
         out.push_str(&text[i..at]);
         if (needle.starts_with('/') || !is_word(text[..at].chars().last())) && !is_word(text[end..].chars().next()) {
             out.push_str(with);
             count(c, "personal");
         } else {
-            out.push_str(needle);
+            out.push_str(&text[at..end]);
         }
         i = end;
     }
@@ -384,7 +797,9 @@ pub struct Last {
     pub failure: Option<Failure>,
 }
 
-/// A call that failed: when, which tool, the coarse class telemetry uses, and the error the agent was told.
+/// A call that failed: when, which tool, the coarse class telemetry uses, and the error as the node describes it:
+/// the status it answered, or the failed call's variant and status ([`crate::run::failure_variant`]). Never the
+/// error the agent was told, which can carry the site's own words.
 #[derive(Clone, Debug)]
 pub struct Failure {
     pub at: u64,
@@ -412,27 +827,97 @@ fn path_chars(p: &str) -> String {
 }
 
 fn host_ok(h: &str) -> bool {
-    !h.is_empty() && h.len() <= max("host") && h.chars().all(|c| c.is_ascii_alphanumeric() || ".-[]:".contains(c))
+    !h.is_empty() && h.len() <= max("host") && h.chars().all(|c| c.is_ascii_alphanumeric() || ".-[]:*".contains(c))
 }
 
-/// A URL an agent gave, as a report keeps it, or nothing when it isn't a web address.
-fn page(u: &str, c: &mut Counts) -> Option<String> {
-    let reduced = reduce_url(u.trim(), c);
-    let (scheme, rest) = reduced.split_once("://")?;
-    if !["http", "https", "ws", "wss"].contains(&scheme) {
+/// A route's or a page's host as a report keeps it, read against the public suffix list: an address is `[ip]`; a
+/// name the public DNS doesn't answer for (`intranet.corp`, `localhost`, a single label) is `[internal]`; every label
+/// left of the registrable domain is `*`, and so is the registrable label itself under a suffix a company runs for its
+/// customers (the list's private section: `*.atlassian.net`, `*.github.io`), since a tenant's or a person's name is
+/// what goes there. Then the text rule ([`mask_host`]) as the relay applies it, so the relay changes nothing.
+pub fn public_host(raw: &str, known: &Known, c: &mut Counts) -> String {
+    let auth = raw.rsplit('@').next().unwrap_or_default().to_ascii_lowercase();
+    let auth = auth.strip_suffix('.').unwrap_or(&auth);
+    if auth.len() > 2 && auth.starts_with('[') && auth.ends_with(']') && auth[1..auth.len() - 1].chars().all(|ch| ch.is_ascii_lowercase()) {
+        return auth.to_string();
+    }
+    if auth.starts_with('[') {
+        count(c, "ip");
+        return "[ip]".into();
+    }
+    let host = match auth.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => auth,
+    };
+    if is_ipv4(host) || is_ipv6(host) {
+        count(c, "ip");
+        return "[ip]".into();
+    }
+    let suffix = psl::suffix(host.as_bytes()).filter(|_| unbrowse_learn::egress::public_name(host));
+    let Some(suffix) = suffix else {
+        count(c, "internal");
+        return "[internal]".into();
+    };
+    let kept = if suffix.typ() == Some(psl::Type::Private) {
+        format!("*.{}", String::from_utf8_lossy(suffix.as_bytes()))
+    } else {
+        match psl::domain_str(host) {
+            Some(d) if d != host => format!("*.{d}"),
+            Some(d) => d.to_string(),
+            None => {
+                count(c, "internal");
+                return "[internal]".into();
+            }
+        }
+    };
+    if kept != host {
+        count(c, "subdomain");
+    }
+    // The owner's own name left in it (their own site) names them.
+    if known.apply(&kept, &mut Counts::new()) != kept {
+        count(c, "personal");
+        return "[personal]".into();
+    }
+    mask_host(&kept, c, false)
+}
+
+/// A route's or a page's path as a report keeps it: the owner's own words out, then only its plain segments
+/// ([`template_path`]), in URL characters.
+fn public_path(path: &str, known: &Known, c: &mut Counts) -> String {
+    let named = known.apply(&prepare(path), c);
+    path_chars(&template_path(&named, c))
+}
+
+/// A URL an agent gave, as a report keeps it, or nothing when it isn't a web address: its scheme, its host
+/// ([`public_host`]) and its path ([`public_path`]); never its login, query or fragment.
+fn page(u: &str, known: &Known, c: &mut Counts) -> Option<String> {
+    let u = prepare(u.trim());
+    let (scheme, rest) = u.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !["http", "https", "ws", "wss"].contains(&scheme.as_str()) {
         return None;
     }
-    let (host, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
-    if !host_ok(host) {
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (auth, after) = rest.split_at(auth_end);
+    if auth.contains('@') {
+        count(c, "login");
+    }
+    let path_end = after.find(['?', '#']).unwrap_or(after.len());
+    if path_end < after.len() {
+        count(c, "query");
+    }
+    let host = public_host(auth, known, c);
+    if !host_ok(&host) {
         return None;
     }
-    let path = if path.is_empty() { String::new() } else { path_chars(path) };
+    let path = &after[..path_end];
+    let path = if path.is_empty() { String::new() } else { public_path(path, known, c) };
     Some(format!("{scheme}://{host}{path}").chars().take(max("url")).collect())
 }
 
-/// A route's shape: its method, host, path template (ids masked), input names, write flag and step count. Never an
-/// input's value or default, a cookie, a header or a body.
-pub fn shape(r: &store::Route, c: &mut Counts) -> Option<Value> {
+/// A route's shape: its method, host ([`public_host`]), path template ([`public_path`]), input names, write flag and
+/// step count. Never an input's value or default, a cookie, a header or a body.
+pub fn shape(r: &store::Route, known: &Known, c: &mut Counts) -> Option<Value> {
     let method = if r.socket.is_some() { "WS".to_string() } else { r.method.to_uppercase() };
     if !METHODS.contains(&method.as_str()) {
         return None;
@@ -442,9 +927,8 @@ pub fn shape(r: &store::Route, c: &mut Counts) -> Option<Value> {
     let rest = r.path.split_once("://").map_or(r.path.as_str(), |(_, rest)| rest);
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (auth, after) = rest.split_at(auth_end);
-    let auth = auth.rsplit('@').next().unwrap_or_default();
-    let host = if is_ipv4(auth) { "[ip]".to_string() } else { auth.to_lowercase() };
-    let host = if host.is_empty() { r.site.to_lowercase() } else { host };
+    let auth = if auth.is_empty() { r.site.as_str() } else { auth };
+    let host = public_host(auth, known, c);
     if !host_ok(&host) {
         return None;
     }
@@ -452,8 +936,7 @@ pub fn shape(r: &store::Route, c: &mut Counts) -> Option<Value> {
     if after.len() > path.len() {
         count(c, "query");
     }
-    let masked = reduce_url(&format!("x://h{path}"), c);
-    let path = path_chars(&masked["x://h".len()..]);
+    let path = public_path(if path.is_empty() { "/" } else { path }, known, c);
     let inputs: Vec<String> = r
         .inputs
         .iter()
@@ -471,10 +954,10 @@ fn tool_name(t: &str) -> Option<&'static str> {
     TOOLS.iter().find(|n| **n == t || n.strip_prefix("unbrowse_") == Some(t)).copied()
 }
 
-/// Free text as a report keeps it: the owner's own words out, scrubbed, cleaned and capped.
+/// Free text as a report keeps it: decoded, the owner's own words out, scrubbed, cleaned and capped.
 fn text(s: &str, field: &str, known: &Known, c: &mut Counts) -> String {
     let one_line = field == "summary" || field == "goal";
-    cap(&clean(&scrub(&known.apply(s, c), c), one_line), max(field))
+    cap(&clean(&scrub(&known.apply(&prepare(s), c), c), one_line), max(field))
 }
 
 /// Where a report comes from, and what the node adds to it.
@@ -499,7 +982,7 @@ pub fn build(asked: &Asked, cx: &Context) -> (Value, Counts) {
             r.insert(k.into(), json!(t));
         }
     }
-    if let Some(u) = (!asked.url.trim().is_empty()).then(|| page(&asked.url, &mut c)).flatten() {
+    if let Some(u) = (!asked.url.trim().is_empty()).then(|| page(&asked.url, cx.known, &mut c)).flatten() {
         r.insert("url".into(), json!(u));
     }
     let last = cx.last.clone().filter(|l| cx.now.saturating_sub(l.at) <= LAST_CALL_S);
@@ -507,13 +990,13 @@ pub fn build(asked: &Asked, cx: &Context) -> (Value, Counts) {
         r.insert("tool".into(), json!(t));
     }
     let route_id = Some(asked.route_id.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| last.as_ref().and_then(|l| l.route_id.clone()));
-    if let Some(shape) = route_id.and_then(|id| store::load_route(&id)).and_then(|route| shape(&route, &mut c)) {
+    if let Some(shape) = route_id.and_then(|id| store::load_route(&id)).and_then(|route| shape(&route, cx.known, &mut c)) {
         r.insert("route".into(), shape);
     }
     let failure = cx.last.as_ref().and_then(|l| l.failure.clone()).filter(|f| cx.now.saturating_sub(f.at) <= LAST_CALL_S && TOOLS.contains(&f.tool));
     if let Some(f) = failure {
         let mut e = json!({ "tool": f.tool, "class": f.class });
-        let t = cap(&clean(&scrub(&cx.known.apply(&f.error, &mut c), &mut c), false), max("last_error"));
+        let t = cap(&clean(&scrub(&cx.known.apply(&prepare(&f.error), &mut c), &mut c), false), max("last_error"));
         if !t.is_empty() {
             e["error"] = json!(t);
         }
@@ -597,10 +1080,23 @@ pub fn decide(env: Option<bool>, saved_on: bool, telemetry_on: bool, dev: bool) 
     telemetry_on && env.unwrap_or(saved_on && !dev)
 }
 
+/// Whether a node that started with reports on still sends: `reports off` (or `telemetry off`) saved since then
+/// stops it at once, unless the environment says on. Turning them on takes a start, which makes the sender.
+fn still_on(cfg: &Config) -> bool {
+    if !cfg.on {
+        return false;
+    }
+    let env = |k: &str| telemetry::env_choice(std::env::var(k).ok().as_deref());
+    let reports = env("UNBROWSE_REPORTS").unwrap_or_else(|| load_saved().on);
+    let telemetry = env("UNBROWSE_TELEMETRY").unwrap_or_else(telemetry::saved_on);
+    reports && telemetry
+}
+
 /// What a report holds, in one line, for `unbrowse-node reports` and the first-run notice.
-pub const WHAT: &str = "what the agent says went wrong (scrubbed: no query strings, emails, tokens, vault references or your names), \
-the route's shape (method, host, path, input names: never input values, cookies, headers or bodies), the agent's last error, \
-the node's version and OS. It becomes a public GitHub issue on unbrowse-ai/unbrowse";
+pub const WHAT: &str = "what the agent says went wrong (scrubbed: no query strings, emails, numbers, tokens, secrets, vault references \
+or your names), the route's shape (method, site, plain path words, input names: never input values, cookies, headers or bodies), \
+the status or kind of the agent's last error (never what the site said), the node's version and OS. It becomes a public GitHub \
+issue on unbrowse-ai/unbrowse";
 pub const HOW_TO_STOP: &str = "turn them off with `unbrowse-node reports off` or UNBROWSE_REPORTS=0 (telemetry off turns them off too)";
 
 /// `unbrowse-node reports [on|off]`.
@@ -621,7 +1117,7 @@ pub fn cli(args: &[String]) -> i32 {
             saved.on = c == "on";
             match store::write_json(&saved_path(), &saved) {
                 Ok(()) => {
-                    println!("bug reports {c}; a running node takes it at its next start");
+                    println!("{}", if c == "off" { "bug reports off; a running node stops sending them at once" } else { "bug reports on; a running node takes it at its next start" });
                     0
                 }
                 Err(e) => {
@@ -754,7 +1250,7 @@ pub async fn send(cfg: &Config, report: &Value) -> Outcome {
 /// Sends what waits in the queue: what goes, and what the relay refuses, leave it; what it can't take yet stays, for a
 /// week. Returns how many went.
 pub async fn flush(cfg: &Config, now: u64) -> usize {
-    if !cfg.on {
+    if !still_on(cfg) {
         return 0;
     }
     let queued: Vec<Queued> = {
@@ -808,7 +1304,7 @@ pub async fn file(cfg: &Config, report: Value, counts: Counts, source: &'static 
         out["why"] = json!(e);
         return out;
     }
-    if !cfg.on {
+    if !still_on(cfg) {
         out["report"] = json!("off");
         out["why"] = json!(format!("the owner has bug reports off; nothing was sent. {HOW_TO_STOP}"));
         return out;
@@ -875,14 +1371,14 @@ static WAKE: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
 /// A problem the node noticed itself, queued to send: at most once per problem a day, and a few a day in all.
 pub fn by_node(kind: &str, summary: &str, tool: Option<&'static str>, route: Option<&store::Route>, error: &str) {
     let Some(g) = GLOBAL.get() else { return };
-    if !g.cfg.on {
+    if !still_on(&g.cfg) {
         return;
     }
     let mut c = Counts::new();
     let asked = Asked { kind: kind.into(), summary: summary.into(), error: error.into(), tool: tool.unwrap_or_default().into(), ..Asked::default() };
     let cx = Context { source: "node", version: &g.cfg.version, install_id: &g.cfg.install_id, known: &g.known, last: None, now: store::now() };
     let (mut report, _) = build(&asked, &cx);
-    if let Some(shape) = route.and_then(|r| shape(r, &mut c)) {
+    if let Some(shape) = route.and_then(|r| shape(r, &g.known, &mut c)) {
         report["route"] = shape;
     }
     if check(&report).is_err() {
@@ -909,21 +1405,44 @@ pub fn by_node(kind: &str, summary: &str, tool: Option<&'static str>, route: Opt
     }
 }
 
-/// A primitive the node answered with its own error (500), other than a panic, which the panic hook reports.
+/// A primitive the node answered with its own error (500), other than a panic, which the panic hook reports. The
+/// report says the status, never the message, which can carry what a site said.
 pub fn internal_error(tool: &'static str, route_id: Option<&str>, error: &str) {
     if error.contains("panicked") {
         return;
     }
     let route = route_id.and_then(store::load_route);
-    by_node("failed", &format!("the node answered {tool} with an internal error"), Some(tool), route.as_ref(), error);
+    by_node("failed", &format!("the node answered {tool} with an internal error"), Some(tool), route.as_ref(), "the node answered 500");
 }
 
 // ---- agents' last calls ----
 
 static LAST: Mutex<Option<HashMap<String, Last>>> = Mutex::new(None);
 
-/// Notes an agent's call as it ends: which tool, which route, and how it failed if it did. A report the agent files
-/// soon after is read as about it.
+/// Each route's last failed call, as [`crate::run::failure_variant`] says it, and when: what a report says of the
+/// failure in place of the error the agent was told.
+static FAILED: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
+
+/// Notes a route's failed call by its variant and status alone.
+pub fn note_failure(route_id: &str, variant: &str) {
+    let now = store::now();
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = failed.get_or_insert_with(HashMap::new);
+    map.retain(|_, (at, _)| now.saturating_sub(*at) <= LAST_CALL_S);
+    map.insert(route_id.to_string(), (now, variant.to_string()));
+}
+
+fn failure_of(route_id: Option<&str>) -> String {
+    let now = store::now();
+    let failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    route_id
+        .and_then(|id| failed.as_ref()?.get(id).filter(|(at, _)| now.saturating_sub(*at) <= LAST_CALL_S).map(|(_, v)| v.clone()))
+        .unwrap_or_default()
+}
+
+/// Notes an agent's call as it ends: which tool, which route, and how it failed if it did: the status the node
+/// answered, or the failed call's variant and status. Never the words the agent was told, which can be the site's.
+/// A report the agent files soon after is read as about it.
 pub fn observe(agent: &str, tool: &'static str, args: &Value, r: &Result<Value, (StatusCode, String)>) {
     let route_id = args
         .get("route_id")
@@ -932,10 +1451,8 @@ pub fn observe(agent: &str, tool: &'static str, args: &Value, r: &Result<Value, 
         .or_else(|| r.as_ref().ok().and_then(|v| v.pointer("/route/id").or_else(|| v.pointer("/route_failed/route_id"))).and_then(Value::as_str).map(String::from));
     let now = store::now();
     let failed = match r {
-        Err((status, m)) => Some((telemetry::error_class(*status), m.clone())),
-        Ok(v) if v.get("ok").or_else(|| v.pointer("/result/ok")).and_then(Value::as_bool) == Some(false) => {
-            Some(("site", v.get("error").or_else(|| v.pointer("/result/error")).and_then(Value::as_str).unwrap_or_default().to_string()))
-        }
+        Err((status, _)) => Some((telemetry::error_class(*status), format!("the node answered {}", status.as_u16()))),
+        Ok(v) if v.get("ok").or_else(|| v.pointer("/result/ok")).and_then(Value::as_bool) == Some(false) => Some(("site", failure_of(route_id.as_deref()))),
         Ok(_) => None,
     };
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -1010,8 +1527,8 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        let msg = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
-        by_node("failed", &format!("the node panicked at {at}"), None, None, &format!("panicked at {at}: {msg}"));
+        // Where it panicked, never the message: a panic's message can hold whatever the code was handling.
+        by_node("failed", &format!("the node panicked at {at}"), None, None, &format!("panicked at {at}"));
         prev(info);
     }));
     let wake = Arc::new(tokio::sync::Notify::new());
@@ -1044,7 +1561,11 @@ mod tests {
         let s = shared();
         for e in s["scrub_examples"].as_array().unwrap() {
             let mut c = Counts::new();
-            assert_eq!(scrub(e["in"].as_str().unwrap(), &mut c), e["out"].as_str().unwrap());
+            let got = scrub(e["in"].as_str().unwrap(), &mut c);
+            assert_eq!(got, e["out"].as_str().unwrap());
+            for hidden in e["private"].as_array().into_iter().flatten() {
+                assert!(!got.contains(hidden.as_str().unwrap()), "{hidden} left in {got}");
+            }
             // Scrubbing twice is scrubbing once: the relay's second pass changes nothing the node scrubbed.
             assert_eq!(scrub(e["out"].as_str().unwrap(), &mut Counts::new()), e["out"].as_str().unwrap());
         }
@@ -1093,13 +1614,47 @@ mod tests {
     #[test]
     fn a_route_is_sent_as_its_shape_never_its_values() {
         let mut c = Counts::new();
-        let shape = shape(&route(), &mut c).unwrap();
-        assert_eq!(shape, json!({ "method": "GET", "host": "api.github.com", "path": "/repos/firecrawl/firecrawl/issues/{number}", "inputs": ["q", "password"], "write": false, "steps": 0 }));
+        let shape = shape(&route(), &Known::none(), &mut c).unwrap();
+        assert_eq!(shape, json!({ "method": "GET", "host": "*.github.com", "path": "/repos/firecrawl/firecrawl/issues/{number}", "inputs": ["q", "password"], "write": false, "steps": 0 }));
         let text = shape.to_string();
         for leak in ["lewis", "ghp_", "per_page", "vault:"] {
             assert!(!text.contains(leak), "{leak} in {text}");
         }
-        assert_eq!((c.get("query"), c.get("number")), (Some(&1), Some(&1)));
+        assert_eq!((c.get("query"), c.get("path"), c.get("subdomain")), (Some(&1), Some(&1), Some(&1)));
+    }
+
+    fn route_at(path: &str) -> store::Route {
+        let mut r = route();
+        r.path = path.into();
+        r.inputs.clear();
+        r
+    }
+
+    #[test]
+    fn a_route_or_page_names_no_tenant_machine_address_or_handle() {
+        let known = Known::of(&[("lewistham", "[user]")]);
+        let host_path = |p: &str| {
+            let s = shape(&route_at(p), &known, &mut Counts::new()).unwrap();
+            format!("{}{}", s["host"].as_str().unwrap(), s["path"].as_str().unwrap())
+        };
+        assert_eq!(host_path("https://acme-corp.atlassian.net/in/john-smith-1a2b3c/{id}"), "*.atlassian.net/in/{id}/{id}", "a tenant under a company's suffix");
+        assert_eq!(host_path("https://lewistham.github.io/blog"), "*.github.io/blog");
+        assert_eq!(host_path("https://shop.acme-corp.co.uk/basket"), "*.acme-corp.co.uk/basket");
+        assert_eq!(host_path("http://intranet.corp:8080/admin"), "[internal]/admin", "a name the public DNS doesn't answer");
+        assert_eq!(host_path("http://localhost:3000/a"), "[internal]/a");
+        assert_eq!(host_path("http://[2001:db8::1]:8080/a"), "[ip]/a");
+        assert_eq!(host_path("http://192.168.1.20/a"), "[ip]/a");
+        assert_eq!(host_path("https://github.com/lewistham/settings"), "github.com/[user]/settings", "the owner's own name");
+        assert_eq!(host_path("https://LewisTham.com/a"), "[personal]/a");
+        assert_eq!(host_path("https://github.com/repos/firecrawl/firecrawl"), "github.com/repos/firecrawl/firecrawl");
+        assert_eq!(host_path("https://api.example.com/api/v2/users/u8f3/Report.pdf"), "*.example.com/api/v2/users/{id}/{id}");
+        let mut c = Counts::new();
+        assert_eq!(page("https://www.linkedin.com/in/john-smith-1a2b3c?trk=x", &known, &mut c).as_deref(), Some("https://*.linkedin.com/in/{id}"));
+        assert_eq!(page("https://me:pw@intranet.corp:8080/x", &known, &mut c).as_deref(), Some("https://[internal]/x"));
+        // What the node sends is what the relay keeps: its text rule changes none of it.
+        for h in ["*.atlassian.net", "*.github.io", "*.acme-corp.co.uk", "[internal]", "[ip]", "[personal]", "github.com"] {
+            assert_eq!(mask_host(h, &mut Counts::new(), true), h);
+        }
     }
 
     fn cx<'a>(known: &'a Known, last: Option<Last>) -> Context<'a> {
@@ -1128,7 +1683,7 @@ mod tests {
         assert_eq!(r["url"], "https://github.com/superdesigndev/treg");
         assert_eq!(r["tool"], "unbrowse_do");
         assert_eq!(r["route"]["path"], "/repos/firecrawl/firecrawl/issues/{number}");
-        assert_eq!(r["got"], "firecrawl's, from https://api.github.com/repos/firecrawl/firecrawl on [node], file ~/out.json, login [account], mail [email]");
+        assert_eq!(r["got"], "firecrawl's, from https://*.github.com/repos/firecrawl/firecrawl on [node], file ~/out.json, login [account], mail [email]");
         assert_eq!(r["expected"], "treg's stars for [user]");
         assert_eq!(r["goal"].as_str().unwrap().chars().count(), 200, "capped");
         let all = r.to_string();
@@ -1148,7 +1703,7 @@ mod tests {
         let last = Last { at: 1_000_000 - 30, tool: "unbrowse_call", route_id: Some("r1".into()), failure: Some(failure.clone()) };
         let asked = Asked { kind: "failed".into(), summary: "blocked".into(), ..Asked::default() };
         let (r, _) = build(&asked, &cx(&known, Some(last.clone())));
-        assert_eq!((r["tool"].clone(), r["route"]["host"].clone()), (json!("unbrowse_call"), json!("api.github.com")));
+        assert_eq!((r["tool"].clone(), r["route"]["host"].clone()), (json!("unbrowse_call"), json!("*.github.com")));
         assert_eq!(r["last_error"], json!({ "tool": "unbrowse_call", "class": "site", "error": "the site answered 403: blocked for [ip]" }));
         let mut shown = r.clone();
         shown.as_object_mut().unwrap().remove("install_id");
@@ -1157,6 +1712,45 @@ mod tests {
         let stale = Last { at: 1_000_000 - 3600, failure: Some(Failure { at: 1_000_000 - 3600, ..failure }), ..last };
         let (r, _) = build(&asked, &cx(&known, Some(stale)));
         assert!(r.get("route").is_none() && r.get("last_error").is_none() && r.get("tool").is_none(), "{r}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// What the node notes of an agent's failed call, for its next report, is the node's own description: the status
+    /// it answered, or the call's variant and status. Never the error the agent was told, which says the site's words.
+    #[test]
+    fn a_last_error_carries_the_status_and_variant_never_the_sites_words() {
+        let site = "the site answered 403: Dear John Smith, your balance is 4,210";
+        note_failure("r-last", "Failed: step 1 of 1 answered 403");
+        observe("agent-a", "unbrowse_call", &json!({ "route_id": "r-last" }), &Ok(json!({ "ok": false, "error": site })));
+        let f = last_of("agent-a").unwrap().failure.unwrap();
+        assert_eq!((f.class, f.error.as_str()), ("site", "Failed: step 1 of 1 answered 403"));
+        observe("agent-b", "unbrowse_do", &json!({}), &Err((StatusCode::BAD_GATEWAY, format!("upstream: {site}"))));
+        let f = last_of("agent-b").unwrap().failure.unwrap();
+        assert_eq!((f.class, f.error.as_str()), ("internal", "the node answered 502"));
+        // A failure the node noted nothing of says its class alone.
+        observe("agent-c", "unbrowse_call", &json!({ "route_id": "r-unknown" }), &Ok(json!({ "ok": false, "error": site })));
+        assert_eq!(last_of("agent-c").unwrap().failure.unwrap().error, "");
+        let last = last_of("agent-a").unwrap();
+        let (r, _) = build(&Asked { kind: "failed".into(), summary: "blocked".into(), ..Asked::default() }, &Context { now: last.at, ..cx(&Known::none(), Some(last)) });
+        assert_eq!(r["last_error"], json!({ "tool": "unbrowse_call", "class": "site", "error": "Failed: step 1 of 1 answered 403" }));
+        assert!(!r.to_string().contains("John"));
+    }
+
+    #[test]
+    fn reports_off_stops_a_running_node_at_once() {
+        let home = store::scratch_home("report-off-live");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (url, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/9", "new": true }));
+        let on = cfg(&url);
+        store::write_json(&saved_path(), &Saved { on: false }).unwrap();
+        let (r, c) = wrong_data();
+        let reply = rt.block_on(file(&on, r.clone(), c.clone(), "agent", 1_000_000));
+        assert_eq!(reply["report"], "off", "{reply}");
+        enqueue(&r, 1_000_000);
+        assert_eq!(rt.block_on(flush(&on, 1_000_060)), 0, "nothing queued goes either");
+        assert!(got.lock().unwrap().is_empty());
+        store::write_json(&saved_path(), &Saved { on: true }).unwrap();
+        assert_eq!(rt.block_on(file(&on, r, c, "agent", 1_000_100))["report"], "sent");
         let _ = std::fs::remove_dir_all(home);
     }
 

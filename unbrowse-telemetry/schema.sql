@@ -26,7 +26,7 @@ CREATE INDEX IF NOT EXISTS events_by_install ON events (install_id, received_hou
 CREATE TABLE IF NOT EXISTS report_issues (
   fingerprint TEXT PRIMARY KEY,      -- 16 hex: kind, tool, route shape and error, hashed
   kind TEXT NOT NULL,
-  issue_number INTEGER NOT NULL,     -- 0 while the issue is being opened
+  issue_number INTEGER NOT NULL,     -- 0 while the issue is being opened, or when its number was lost
   issue_url TEXT NOT NULL,
   reports INTEGER NOT NULL,
   first_day INTEGER NOT NULL,        -- days since the epoch, UTC
@@ -35,7 +35,10 @@ CREATE TABLE IF NOT EXISTS report_issues (
 );
 
 CREATE TABLE IF NOT EXISTS report_limits (
-  key TEXT PRIMARY KEY,              -- sha256(install_id:day), or issues:<day> for the issues opened that day
+  key TEXT PRIMARY KEY,              -- sha256(install_id:day), or issues:<day> / comments:<day> for the relay's own
   day INTEGER NOT NULL,
   count INTEGER NOT NULL
 );
+
+-- Each report deletes the days before today's: by this index, not by reading the table.
+CREATE INDEX IF NOT EXISTS report_limits_by_day ON report_limits (day);
