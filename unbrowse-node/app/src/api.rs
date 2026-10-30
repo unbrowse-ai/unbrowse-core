@@ -13,9 +13,10 @@
 //!          GET  /v1/routes?q=hn+search
 //!          POST /v1/routes/{id}/call     {"inputs": {"q": "tauri"}}
 //!          GET  /v1/whoami, GET /v1/logins
+//!          POST /v1/report               {"kind": "wrong_data", "summary": "…", "expected": "…", "got": "…"}
 //!          GET  /v1/node/proof?challenge=…  the node proving it is itself, before a client sends it a token
 //!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_search,
-//!          unbrowse_call
+//!          unbrowse_call, unbrowse_report
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use serde_json::{json, Value};
 
 use crate::agents::{self, Agent};
 use crate::apischema::{list, r};
-use crate::{chain, learn, network, rank, run, share, store, telemetry, update, vault, Node};
+use crate::{chain, learn, network, rank, report, run, share, store, telemetry, update, vault, Node};
 
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
@@ -1523,6 +1524,32 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         cli: "whoami",
         run: |node, a, _| Box::pin(async move { Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name })) }),
     },
+    Primitive {
+        tool: "unbrowse_report",
+        method: "POST",
+        path: "/v1/report",
+        renamed: &[],
+        description: "Report a problem with Unbrowse itself so it gets fixed. It becomes a public GitHub issue on unbrowse-ai/unbrowse; the node scrubs it first and the reply shows what it sent. Call it once per distinct problem, then carry on with your task, when: a result is for a different thing than you asked, such as another repo, item or page (kind wrong_data); ok: true came back with a block page, captcha, login wall, error message or no data (false_success); a call failed, or you needed a workaround to get what you wanted (failed); a call was far slower than it should be (slow); the node's answer or error was wrong or confusing (confusing). Never for a site that is simply down or a page that doesn't have what you want, and never with personal data: describe the problem, not the user's content. The node adds the route's shape (method, host, path, input names: never values) and your last error; give route_id when you have it. The reply's report says sent (with the issue), queued (offline; sent later), already_sent (counted once a day), limited, or off (the owner turned reports off).",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "kind": { "type": "string", "enum": report::KINDS, "description": "wrong_data: a result for another thing than asked. false_success: ok: true with a block, captcha, error page or no data. failed: a call failed or needed a workaround. slow, confusing, other." },
+                "summary": { "type": "string", "description": "One line: what went wrong, e.g. 'unbrowse_do for github.com/superdesigndev/treg returned firecrawl/firecrawl'." },
+                "expected": { "type": "string", "description": "What you asked for or expected." },
+                "got": { "type": "string", "description": "What came back instead, trimmed. No personal data." },
+                "route_id": { "type": "string", "description": "The route the problem is with, when you have its id." },
+                "goal": { "type": "string", "description": "The goal you gave unbrowse_do, if it's part of the problem." },
+                "url": { "type": "string", "description": "The page you gave; only its scheme, host and path are kept." },
+                "tool": { "type": "string", "enum": report::TOOLS, "description": "The tool whose answer was wrong." },
+                "error": { "type": "string", "description": "The error the node gave, if there was one." }
+            },
+            "required": ["kind", "summary", "expected", "got"]
+        }),
+        returns: || r("ReportResult"),
+        sdk: &["report"],
+        cli: "report",
+        run: |node, a, args| Box::pin(async move { report::from_agent(node, &a.address, &args).await }),
+    },
 ];
 
 /// A string argument, empty when it isn't one.
@@ -1544,9 +1571,16 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
         return Err((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
     }
     let started = std::time::Instant::now();
-    let r = (p.run)(node, a, args).await;
+    let r = (p.run)(node, a, args.clone()).await;
     if let Some(t) = telemetry::tool(counted_as) {
         telemetry::tool_call(t, started.elapsed(), &r);
+    }
+    // What the agent's next report is probably about; and the node's own error, which it reports itself.
+    if p.tool != "unbrowse_report" {
+        report::observe(&a.address, p.tool, &args, &r);
+        if let Err((StatusCode::INTERNAL_SERVER_ERROR, m)) = &r {
+            report::internal_error(p.tool, args.get("route_id").and_then(Value::as_str), m);
+        }
     }
     r
 }

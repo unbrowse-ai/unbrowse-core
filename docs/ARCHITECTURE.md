@@ -56,7 +56,7 @@ flowchart TB
 
     peers["Other nodes<br/>Kademlia DHT, route bodies"]
     chain["Settlement contracts<br/>Arc / local devnet"]
-    tele["Telemetry worker<br/>anonymous usage"]
+    tele["Telemetry worker<br/>anonymous usage, bug reports"]
     sponsor["Site's sponsor<br/>pays the gas of the node's own writes"]
 
     agent --> sdk --> api
@@ -78,7 +78,7 @@ flowchart TB
 | [`unbrowse-sdk/`](../unbrowse-sdk) | `unbrowse` for npm + PyPI: the node, its browser, the skill, the client | TS, Python |
 | [`unbrowse-settlement/`](../unbrowse-settlement) | The contracts that pay contributors, sites, holders and the network | Solidity |
 | [`unbrowse-node/crates/net`](../unbrowse-node/crates/net) | The peer network: Kademlia keyed by site, route bodies by content id | Rust |
-| [`unbrowse-telemetry/`](../unbrowse-telemetry) | The worker that takes nodes' anonymous usage events | JavaScript |
+| [`unbrowse-telemetry/`](../unbrowse-telemetry) | The worker that takes nodes' anonymous usage events, and files their scrubbed bug reports as public GitHub issues | JavaScript |
 | [`skills/`](../skills) | Agent skills that teach an agent to use the node | Markdown |
 | [`antithesis/`](../antithesis) | The Antithesis harness: nodes, a chain and a site in containers, with a workload and the properties it checks | Docker, Python, shell |
 

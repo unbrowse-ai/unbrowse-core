@@ -91,7 +91,7 @@ pub fn url_like(s: &str) -> bool {
 }
 
 /// `X.Y.Z`, with an optional `-pre` of letters, digits, dots and dashes.
-fn is_version(s: &str) -> bool {
+pub fn is_version(s: &str) -> bool {
     let (core, pre) = s.split_once('-').map_or((s, None), |(c, p)| (c, Some(p)));
     let parts: Vec<&str> = core.split('.').collect();
     s.len() <= 32
@@ -217,6 +217,16 @@ pub fn load_or_create(path: &std::path::Path) -> (Saved, bool) {
             (s, true)
         }
     }
+}
+
+/// This install's random id, made on first use (bug reports use it for the relay's daily count, never to name you).
+pub fn install_id() -> String {
+    load_or_create(&path()).0.install_id
+}
+
+/// Whether the owner's saved choice is on (the file; the environment may override it).
+pub fn saved_on() -> bool {
+    load_or_create(&path()).0.on
 }
 
 /// `UNBROWSE_TELEMETRY`'s say: `0`, `false`, `off` or `no` turns it off; `1`, `true`, `on` or `yes` turns it on.
