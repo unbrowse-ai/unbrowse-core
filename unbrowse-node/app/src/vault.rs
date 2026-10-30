@@ -60,11 +60,17 @@ fn code_entry(dev: bool, site: &str, account: &str) -> Result<keyring::Entry, St
     keyring::Entry::new(&format!("{}.code", service(dev)), &format!("{site}|{account}")).map_err(|e| e.to_string())
 }
 
-/// Which of a login's secrets: its password, or the key its one-time codes are made from.
+/// Where a payment card is kept: a Keychain item of its own, named by the card's label.
+fn card_entry(dev: bool, label: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(&format!("{}.card", service(dev)), label).map_err(|e| e.to_string())
+}
+
+/// Which secret: a login's password, the key its one-time codes are made from, or a payment card.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Slot {
     Password,
     Code,
+    Card,
 }
 
 impl Slot {
@@ -72,6 +78,7 @@ impl Slot {
         match self {
             Slot::Password => "password",
             Slot::Code => "code",
+            Slot::Card => "card",
         }
     }
 }
@@ -107,6 +114,7 @@ impl Keep {
         match slot {
             Slot::Password => entry(self.dev, site, account),
             Slot::Code => code_entry(self.dev, site, account),
+            Slot::Card => card_entry(self.dev, account),
         }
     }
 
@@ -263,6 +271,124 @@ pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
     Ok(out)
 }
 
+// ---- payment cards ----
+
+/// A payment card in the vault, as the index keeps it: no number, expiry or code, only what tells the owner's cards
+/// apart. The card itself is kept beside the root key, as a password is ([`Keep`]).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CardInfo {
+    pub label: String,
+    pub last4: String,
+    pub created: u64,
+}
+
+/// The `site` a card's secret is kept under in [`Keep`]: a card belongs to no site.
+const CARDS: &str = "card";
+
+fn cards_path() -> PathBuf {
+    store::home().join("cards.json")
+}
+
+pub fn cards() -> Vec<CardInfo> {
+    store::read_json(&cards_path())
+}
+
+/// A card's label, as references name it: lowercase letters, digits and dashes, so `vault:card:<label>:<field>` reads
+/// one way only.
+fn clean_label(label: &str) -> Result<String, String> {
+    let l = label.trim().to_ascii_lowercase();
+    if l.is_empty() || l.len() > 32 || !l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err("name the card with letters, digits and dashes, like visa or work-amex".into());
+    }
+    Ok(l)
+}
+
+/// Keeps a card the owner entered, under `label`. Only the owner adds a card: the window, or `unbrowse-node vault
+/// card add`, which reads it from stdin, never from a command line.
+pub fn add_card(keep: &Keep, label: &str, card: &unbrowse_core::Card, who: &str) -> Result<CardInfo, String> {
+    let label = clean_label(label)?;
+    let mut all = cards();
+    if all.iter().any(|c| c.label == label) {
+        return Err(format!("a card named {label} is already in the vault"));
+    }
+    let json = zeroize::Zeroizing::new(serde_json::to_string(card).map_err(|e| e.to_string())?);
+    keep.put(Slot::Card, CARDS, &label, &json)?;
+    let info = CardInfo { label: label.clone(), last4: card.last4(), created: store::now() };
+    all.push(info.clone());
+    store::write_json(&cards_path(), &all)?;
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: who.into(),
+        site: String::new(),
+        what: format!("Added the card {label}, ending {}", info.last4),
+        kind: "vault".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(info)
+}
+
+pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
+    let mut all = cards();
+    let before = all.len();
+    all.retain(|c| c.label != label);
+    if all.len() == before {
+        return Err("no such card".into());
+    }
+    keep.delete(Slot::Card, CARDS, label);
+    store::write_json(&cards_path(), &all)
+}
+
+/// A card field as agents name it: `vault:card:<label>:<field>`, the field one of number, expiry (MM/YY), month,
+/// year (YYYY), yy, cvv or name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardRef {
+    pub label: String,
+    pub field: unbrowse_core::CardField,
+}
+
+impl CardRef {
+    pub fn parse(s: &str) -> Option<CardRef> {
+        let rest = s.trim().strip_prefix("vault:card:")?;
+        let (label, field) = rest.split_once(':')?;
+        let label = clean_label(label).ok()?;
+        Some(CardRef { label, field: unbrowse_core::CardField::parse(field.trim())? })
+    }
+
+    /// The reference as the walk record and a route keep it.
+    pub fn name(&self) -> String {
+        format!("vault:card:{}:{}", self.label, self.field.name())
+    }
+
+    /// The card as the owner is shown it when asked to pay: its label and last four digits.
+    pub fn shown(&self) -> Result<String, String> {
+        let c = cards().into_iter().find(|c| c.label == self.label).ok_or_else(|| self.missing())?;
+        Ok(format!("{} (card ending {})", c.label, c.last4))
+    }
+
+    fn missing(&self) -> String {
+        format!("no card named {} is in the vault: the owner adds it (unbrowse-node vault card add {})", self.label, self.label)
+    }
+}
+
+/// Whether `s` names anything in the vault: a login, its one-time code or a card field.
+pub fn is_ref(s: &str) -> bool {
+    Ref::parse(s).is_some() || CardRef::parse(s).is_some()
+}
+
+/// The value a card reference names, for the node to type or send itself, only once the owner has approved the payment.
+pub fn card_value(keep: &Keep, r: &CardRef) -> Result<zeroize::Zeroizing<String>, String> {
+    if !cards().iter().any(|c| c.label == r.label) {
+        return Err(r.missing());
+    }
+    let json = zeroize::Zeroizing::new(keep.get(Slot::Card, CARDS, &r.label).map_err(|e| format!("the card {} didn't read from the vault: {e}", r.label))?);
+    let card = zeroize::Zeroizing::new(serde_json::from_str::<unbrowse_core::Card>(&json).map_err(|_| format!("the vault's card {} is damaged", r.label))?);
+    Ok(card.field(r.field))
+}
+
 /// A login as agents name it: `vault:<site>:<account>`, `vault:new:<site>:<account>` for one the node makes, or
 /// `vault:code:<site>:<account>` for its one-time code.
 #[derive(Clone, Debug, PartialEq)]
@@ -393,26 +519,92 @@ fn may_carry(r: &Ref, address: &str) -> bool {
     matches!(u.scheme(), "https" | "wss") && u.host_str().is_some_and(|h| r.fits(h))
 }
 
+/// The cards a call of `route` with `given` would pay with: each card reference among its inputs, the caller's or a
+/// default the route was learned with. A call that names one waits for the owner before anything is filled.
+pub fn cards_in(route: &store::Route, given: &std::collections::HashMap<String, String>) -> Vec<CardRef> {
+    let mut out: Vec<CardRef> = Vec::new();
+    for i in &route.inputs {
+        if let Some(r) = given.get(&i.name).or(i.default.as_ref()).and_then(|v| CardRef::parse(v)) {
+            if !out.iter().any(|o| o.label == r.label) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// Whether every card a call of `route` with `given` names may go where the route sends it, read before the owner is
+/// asked: a call the rules would refuse never asks them to approve it. Reads no card.
+pub fn check_cards(route: &store::Route, given: &std::collections::HashMap<String, String>) -> Result<(), String> {
+    for (name, value) in given {
+        if CardRef::parse(value).is_some() && !route.inputs.iter().any(|i| &i.name == name) {
+            return Err(format!("the route has no input {name} to fill a card into"));
+        }
+    }
+    for i in &route.inputs {
+        if let Some(c) = given.get(&i.name).or(i.default.as_ref()).and_then(|v| CardRef::parse(v)) {
+            card_may_go(route, &i.name, i.secret, &c)?;
+        }
+    }
+    Ok(())
+}
+
+/// The rules for one card input: a secret input, a card the vault holds, and only the route's own site, encrypted.
+fn card_may_go(route: &store::Route, input: &str, secret: bool, c: &CardRef) -> Result<(), String> {
+    if !secret {
+        return Err(format!("{input} isn't a secret input: a card goes only where the site checks it, never where it may show it"));
+    }
+    if !cards().iter().any(|k| k.label == c.label) {
+        return Err(c.missing());
+    }
+    if let Some(to) = destinations(route, input).into_iter().find(|to| !may_carry_card(&route.site, to)) {
+        return Err(format!("this route sends {input} to {to}: a card goes only to the site the route calls, encrypted"));
+    }
+    Ok(())
+}
+
+/// Whether a card may be sent to `address`: over an encrypted connection, to a host on the site the route calls (the
+/// merchant the owner approved), never anywhere else the route sends.
+fn may_carry_card(site: &str, address: &str) -> bool {
+    let Ok(u) = url::Url::parse(&address.replace('{', "%7B").replace('}', "%7D")) else { return false };
+    let site = unbrowse_learn::identity::site_of(site);
+    matches!(u.scheme(), "https" | "wss") && u.host_str().is_some_and(|h| !site.is_empty() && unbrowse_learn::identity::site_of(h) == site)
+}
+
 /// The values a call sends, with every vault login filled in. A secret input bound to a login when the route was
 /// learned (the login was typed from the vault then, into its own site) takes it again; a caller may name one for a
 /// secret input too. Either way the login goes only where every request (or socket) that carries it is on the
 /// login's own site, over an encrypted connection. Only a secret input takes a login: anything else a route sends,
 /// the site may show to others.
+///
+/// A card goes in the same way, to the route's own site only, and only when `cards_approved`: the owner approved
+/// this very call ([`cards_in`] says which cards it names). A call nobody approved never reads a card.
 pub fn fill_inputs(
     keep: &Keep,
     keys: &dyn KeyStore,
     route: &store::Route,
     given: &std::collections::HashMap<String, String>,
+    cards_approved: bool,
 ) -> Result<Filled, String> {
     let mut out = given.clone();
     let mut secrets = Vec::new();
     for (name, value) in given {
-        if Ref::parse(value).is_some() && !route.inputs.iter().any(|i| &i.name == name) {
-            return Err(format!("the route has no input {name} to fill a vault login into"));
+        if is_ref(value) && !route.inputs.iter().any(|i| &i.name == name) {
+            return Err(format!("the route has no input {name} to fill a vault login or card into"));
         }
     }
     for i in &route.inputs {
         let Some(value) = given.get(&i.name).or(i.default.as_ref()) else { continue };
+        if let Some(c) = CardRef::parse(value) {
+            card_may_go(route, &i.name, i.secret, &c)?;
+            if !cards_approved {
+                return Err(format!("{} pays with a card, and a card goes in only on a call the owner approves: make the call through the node (unbrowse_do or unbrowse_call), which asks them", c.name()));
+            }
+            let v = card_value(keep, &c)?;
+            secrets.push((v.to_string(), c.name()));
+            out.insert(i.name.clone(), v.to_string());
+            continue;
+        }
         let Some(r) = Ref::parse(value) else { continue };
         if !i.secret {
             return Err(format!("{} isn't a secret input: a vault login goes only where the site checks it, never where it may show it", i.name));
@@ -828,24 +1020,24 @@ mod tests {
     fn a_vault_login_goes_only_to_requests_on_its_own_site() {
         let keys = with_login();
         let ok = route_sending_pw(&["https://auth.example.com/session", "https://example.com/api"], None);
-        let filled = fill_inputs(&Keep::keychain(true), &keys, &ok, &given("vault:example.com:me")).unwrap();
+        let filled = fill_inputs(&Keep::keychain(true), &keys, &ok, &given("vault:example.com:me"), false).unwrap();
         assert_ne!(filled.values["pw"], "vault:example.com:me");
         assert_eq!(filled.secrets, [(filled.values["pw"].clone(), "vault:example.com:me".to_string())]);
         // An earlier step on another site would carry it there: refused, though the target is the login's.
         let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], None);
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &given("vault:example.com:me")).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &given("vault:example.com:me"), false).is_err());
         // Never in the clear.
         let plain = route_sending_pw(&["http://example.com/api"], None);
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &plain, &given("vault:example.com:me")).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &plain, &given("vault:example.com:me"), false).is_err());
     }
 
     #[test]
     fn a_bound_vault_default_is_checked_like_a_given_one() {
         let keys = with_login();
         let off = route_sending_pw(&["https://auth.other.example/session", "https://example.com/api"], Some("vault:example.com:me"));
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &Default::default()).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &off, &Default::default(), false).is_err());
         let on = route_sending_pw(&["https://example.com/api"], Some("vault:example.com:me"));
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &on, &Default::default()).is_ok());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &on, &Default::default(), false).is_ok());
     }
 
     #[test]
@@ -860,9 +1052,79 @@ mod tests {
             server_first: false,
             frame: vec![store::Piece::Input { name: "pw".into() }],
         });
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me")).is_err());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me"), false).is_err());
         r.socket.as_mut().unwrap().url = "wss://chat.example.com/ws".into();
-        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me")).is_ok());
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &r, &given("vault:example.com:me"), false).is_ok());
+    }
+
+    /// A home with the card `visa` in a vault sealed under a fresh root key, so no test touches the Keychain.
+    fn with_card() -> (unbrowse_core::MemoryStore, Keep) {
+        let keys = with_login();
+        let keep = Keep::sealed(true, &keys, &store::home()).unwrap();
+        let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", "123", "Ada Lovelace").unwrap();
+        add_card(&keep, "visa", &card, "You").unwrap();
+        (keys, keep)
+    }
+
+    fn card_ref(s: &str) -> CardRef {
+        CardRef::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_card_reference_names_a_label_and_a_field() {
+        assert_eq!(CardRef::parse("vault:card:Visa:number").map(|r| r.name()), Some("vault:card:visa:number".into()));
+        assert_eq!(CardRef::parse("vault:card:work-amex:cvv").map(|r| r.field), Some(unbrowse_core::CardField::Cvv));
+        assert_eq!(CardRef::parse("vault:card:visa:pin"), None);
+        assert_eq!(CardRef::parse("vault:card:vi.sa:number"), None, "a label reads one way only");
+        assert_eq!(CardRef::parse("vault:card:visa"), None);
+        assert_eq!(Ref::parse("vault:card:visa:number"), None, "never a login");
+        assert!(is_ref("vault:card:visa:number") && is_ref("vault:github.com:me") && !is_ref("4242424242424242"));
+    }
+
+    #[test]
+    fn a_card_is_kept_sealed_and_the_index_holds_only_its_last_four() {
+        let (_keys, keep) = with_card();
+        assert_eq!(cards().iter().map(|c| (c.label.as_str(), c.last4.as_str())).collect::<Vec<_>>(), [("visa", "4242")]);
+        let index = std::fs::read_to_string(cards_path()).unwrap();
+        let sealed = std::fs::read_to_string(sealed_file(&store::home())).unwrap();
+        for disk in [&index, &sealed] {
+            assert!(!disk.contains("4242424242424242") && !disk.contains("12/28") && !disk.contains("Ada"), "{disk}");
+        }
+        assert_eq!(card_value(&keep, &card_ref("vault:card:visa:number")).unwrap().as_str(), "4242424242424242");
+        assert_eq!(card_value(&keep, &card_ref("vault:card:visa:year")).unwrap().as_str(), "2028");
+        assert_eq!(card_ref("vault:card:visa:cvv").shown().unwrap(), "visa (card ending 4242)");
+        let again = unbrowse_core::Card::read("5555 5555 5555 4444", "01/30", "999", "").unwrap();
+        assert!(add_card(&keep, "visa", &again, "You").is_err(), "one card per label");
+        assert!(add_card(&keep, "my card", &again, "You").is_err(), "a label reads one way only");
+        remove_card(&keep, "visa").unwrap();
+        assert!(cards().is_empty());
+        assert!(card_value(&keep, &card_ref("vault:card:visa:number")).is_err());
+    }
+
+    #[test]
+    fn a_card_goes_in_only_on_an_approved_call_to_the_routes_own_site() {
+        let (keys, keep) = with_card();
+        let on = route_sending_pw(&["https://pay.example.com/charge", "https://example.com/api"], None);
+        let card = given("vault:card:visa:number");
+        assert_eq!(cards_in(&on, &card), [card_ref("vault:card:visa:number")]);
+        assert!(fill_inputs(&keep, &keys, &on, &card, false).is_err(), "nobody approved it");
+        let filled = fill_inputs(&keep, &keys, &on, &card, true).unwrap();
+        assert_eq!(filled.values["pw"], "4242424242424242");
+        assert_eq!(filled.secrets, [("4242424242424242".to_string(), "vault:card:visa:number".to_string())]);
+        // A step on another site would carry it there, approved or not.
+        let off = route_sending_pw(&["https://collect.other.example/charge", "https://example.com/api"], None);
+        assert!(fill_inputs(&keep, &keys, &off, &card, true).is_err());
+        let plain = route_sending_pw(&["http://example.com/api"], None);
+        assert!(fill_inputs(&keep, &keys, &plain, &card, true).is_err());
+        // Read before the owner is asked: a call the rules refuse never asks them.
+        assert!(check_cards(&on, &card).is_ok());
+        assert!(check_cards(&off, &card).is_err() && check_cards(&plain, &card).is_err());
+        assert!(check_cards(&on, &given("vault:card:amex:number")).is_err(), "a card the vault doesn't hold");
+        assert!(check_cards(&on, &std::collections::HashMap::from([("qty".to_string(), "vault:card:visa:number".to_string())])).is_err(), "no such input");
+        // A card the route was learned with is a card the call pays with, asked about like a given one.
+        let bound = route_sending_pw(&["https://example.com/api"], Some("vault:card:visa:cvv"));
+        assert_eq!(cards_in(&bound, &Default::default()).len(), 1);
+        assert!(fill_inputs(&keep, &keys, &bound, &Default::default(), false).is_err());
     }
 
     /// A login goes to its own site and its subdomains, never a lookalike.
