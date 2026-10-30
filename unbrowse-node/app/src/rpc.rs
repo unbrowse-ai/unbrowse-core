@@ -201,8 +201,12 @@ mod tests {
         // Settlement is deployed while the node runs: it is taken without a restart.
         let owner = chain::owner_address(n.keys.as_ref()).unwrap();
         anvil.fund(owner).await;
+        // The network's file names its own USDC: a 6-decimal stand-in at its address, and some for the pool's seed.
+        let circle = chain::stand_in_usdc(&anvil.url(), net.usdc, 6).await;
+        chain::mint_stand_in(&anvil.url(), &circle, net.usdc, owner, 10.0).await;
         let Ok(chain::Mode::Live(l)) = chain::chosen() else { panic!("arc-testnet") };
-        let (_, file) = chain::deploy_shared(&l, n.keys.as_ref()).await.expect("deployed");
+        let seed = chain::PoolSeed { usdc: 10.0, unb: 10.0 };
+        let (_, file) = chain::deploy_shared(&l, n.keys.as_ref(), Some(seed)).await.expect("deployed");
         n.chain.find_settlement().await.expect("Settlement found");
         assert_eq!(n.chain.deployed().unwrap().settlement, file.deployment.unwrap().settlement);
 
