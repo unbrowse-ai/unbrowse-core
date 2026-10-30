@@ -13,6 +13,11 @@ gets back the nodes that hold listings for it, and fetches them from at least tw
 finds its first peers from the peers it saved last time, then from identities registered on chain; there is no
 bootstrap list (R7.24).
 
+A node that turns off stops being found, as a BitTorrent peer does. Its announcements last an hour and it renews them
+every 20 minutes, so one that crashes drops out within the hour; one that stops cleanly sends its peers a signed
+goodbye and drops out at once; and a lookup tries the providers that are up first, so it never waits long on one that
+is gone (R7.18, [NETWORK.md §4a](../NETWORK.md#4a-going-offline)).
+
 ## Who's allowed in
 
 Open peer networks have a classic problem: a malicious node can flood peers or poison the table. Unbrowse admits peers
