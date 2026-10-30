@@ -509,6 +509,9 @@ pub async fn hold_tick(node: &Arc<Node>) {
     if !RECONCILED.lock().unwrap_or_else(|e| e.into_inner()).contains(&me) {
         match reconcile(node, me, &mut held).await {
             Ok(c) => {
+                if c {
+                    sut_reachable!("a node's held routes were reconciled with the holds the chain shows");
+                }
                 changed |= c;
                 RECONCILED.lock().unwrap_or_else(|e| e.into_inner()).insert(me);
             }
@@ -545,6 +548,9 @@ pub async fn hold_tick(node: &Arc<Node>) {
             }
             // Held on the chain already (its record lost): the hold is recorded, not sent again to be refused.
             let on_chain = chain::is_holding(&node.chain, me, &r.entry_id).await.unwrap_or(false);
+            if on_chain {
+                sut_reachable!("a hold the chain already had was recorded instead of sent again", &serde_json::json!({ "entry": r.entry_id }));
+            }
             if !on_chain && chain::hold_entry(&node.chain, node.keys.as_ref(), &r.entry_id, true).await.is_err() {
                 continue;
             }
@@ -599,6 +605,7 @@ async fn release_all(node: &Node, me: Address, held: Vec<store::HeldRoute>) -> V
     for h in held {
         if let Err(e) = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await {
             if chain::is_holding(&node.chain, me, &h.entry_id).await.unwrap_or(true) {
+                sut_reachable!("a hold whose release failed stayed on record to be released again", &serde_json::json!({ "entry": h.entry_id }));
                 eprintln!("holding: couldn't release {}, tried again next tick: {e}", h.entry_id);
                 kept.push(h);
             }
