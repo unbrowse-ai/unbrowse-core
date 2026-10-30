@@ -6,7 +6,8 @@
 //! own first, paying with a body voucher (R3.10); checks the bytes against that identifier (R7.19); keeps the body and
 //! makes it a route of its own (`recipe::into_route`), which runs on its own node under its own session and is reused
 //! with no new payment while it works (R3.12). The use's receipt line names the node that served the body as its
-//! holder, which is how serving is paid (R7.6).
+//! server, which is how serving is paid (R7.6). The body is kept (`keep`) only once that line is written and passed:
+//! a body this node keeps is one its use was billed for.
 //!
 //! A node serves a body only against a voucher that pays the entry's fee for that body (`network::verify_body_voucher`),
 //! and only bodies it holds: the routes it lists, and, unless the owner keeps it in light mode, the bodies it fetched
@@ -161,7 +162,7 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
         ms: None,
         unb: Some(e.fee),
         tx: None,
-        note: Some("Paid when the caller's use of it passes: the line names this node as its holder".into()),
+        note: Some("Paid when the caller's use of it passes: the line names this node as its server, which earns it the serving share".into()),
     });
     let _ = node.events.emit("activity", ());
     Ok(bytes)
@@ -234,11 +235,14 @@ pub async fn listing_of(node: &Node, entry: FixedBytes<32>) -> Result<listing::V
     found.into_iter().find(|v| chain::entry_id(&v.proven.listing.route_id) == entry).ok_or_else(|| "no node answered with the entry's signed listing".into())
 }
 
-/// An entry's body, fetched and checked, as a route this node runs.
+/// An entry's body, fetched and checked, as a route this node runs. Nothing of it is on disk yet: `keep` keeps it once
+/// its use has a line.
 pub struct Got {
     pub route: store::Route,
-    /// The wallet of the node that served it: the use's line names it as its holder.
+    /// The wallet of the node that served it: the use's line names it as its server.
     pub server: Option<Address>,
+    /// The body's bytes, as checked against the listing's content identifier.
+    pub body: Vec<u8>,
 }
 
 /// Why no body came back. `dark` says whether that is the entry's providers serving nothing (R7.11, R7.20): some
@@ -253,8 +257,9 @@ pub struct NoBody {
 /// Fetches the body `v` lists (R3.9–R3.11, R7.9): from the contributor's own nodes, read from its identity's metadata
 /// (R1.15), then the providers the table lists (R7.18), without any set aside for this body (R7.20). Each ask pays
 /// with a fresh voucher for this body of this entry at its fee. A body is used only once its bytes are the ones the
-/// signed listing names; one that isn't, or no answer, sets that provider aside and the next is asked. The body is kept
-/// (`recipe::save_body`), made a route (`recipe::into_route`) and seeded.
+/// signed listing names; one that isn't, or no answer, sets that provider aside and the next is asked. The body is made
+/// a route (`recipe::into_route`) and handed back unsaved: the caller writes the use's line and only then keeps it
+/// (`keep`), so a crash, a refusal or a failed run between the two never leaves a body kept that no line paid for.
 pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got, NoBody> {
     // The caller's own failure, before any provider is asked or after one served the listed body.
     let fail = |e: String| NoBody { why: e, dark: false };
@@ -312,8 +317,6 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
         };
         node.share.providers().served(content_id, peer);
         let route = recipe::into_route(recipe, l).map_err(fail)?;
-        recipe::save_body(&body).map_err(fail)?;
-        store::save_route(&route).map_err(fail)?;
         let server = if contributors.contains(&peer) {
             Some(v.contributor)
         } else {
@@ -322,11 +325,20 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
                 _ => None,
             }
         };
-        provide(node, content_id, false).await;
-        return Ok(Got { route, server });
+        return Ok(Got { route, server, body });
     }
     // Every provider asked answered nothing, refused, or served another body: the entry served nothing.
     Err(NoBody { why: why.join("; "), dark: true })
+}
+
+/// Keeps a fetched body whose use has a passed line: the body and its route on disk, reused with no new payment while
+/// it works (R3.12), and seeded (R7.18).
+pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), String> {
+    let Some(f) = &route.fetched else { return Ok(()) };
+    recipe::save_body(body)?;
+    store::save_route(route)?;
+    provide(node, &f.content_id, false).await;
+    Ok(())
 }
 
 /// What happens to an entry's tries: a body served brings it back to the ranking, none sets it aside.
@@ -826,6 +838,16 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["network"]["served_by"], format!("{b_addr:#x}"), "the seeder served it");
         assert_eq!(d.receipts(epoch)[0].holders, Some(vec![b_addr]), "the line pays the seeder the serving share");
+        // A body a node keeps is one its use was billed for: every fetched route on disk has a passed line for its
+        // entry (the body is kept only after the line is written).
+        for p in [&b, &d] {
+            let lines = p.receipts(epoch);
+            let routes: Vec<store::Route> = p.on(|_| async move { store::load_routes() });
+            for f in routes.iter().filter_map(|r| r.fetched.as_ref()) {
+                let entry: FixedBytes<32> = f.entry_id.parse().unwrap();
+                assert!(lines.iter().any(|l| l.passed && l.entry == Some(entry)), "a kept body with no passed line");
+            }
+        }
         assert_eq!(shop.seen.lock().unwrap().last().unwrap().1, "sid=d-session");
         // d is in light mode: it keeps the body and serves it to nobody.
         let held_by_d = {

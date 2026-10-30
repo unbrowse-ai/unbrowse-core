@@ -1,5 +1,5 @@
 import { Browser, type BrowserOptions } from "./browser.js";
-import { DEFAULT_NODE, UnbrowseError, env, send, trimBase, type Line } from "./http.js";
+import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
 import type { BrowseReply, CallOptions, CallResult, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Route, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
@@ -41,12 +41,15 @@ function toSkipped(s: any): NetworkSkipped | null {
 }
 
 function toCall<T>(r: any): CallResult<T> {
+  // A node from before the field was named for its currency sends only `paid_unb`; the amount is USDC either way.
+  const paid = typeof r.paid_usdc === "number" ? r.paid_usdc : typeof r.paid_unb === "number" ? r.paid_unb : null;
   return {
     ok: r.ok === true,
     ms: r.ms ?? 0,
     data: r.data ?? null,
     error: str(r.error),
-    paidUnb: typeof r.paid_unb === "number" ? r.paid_unb : null,
+    paidUsdc: paid,
+    paidUnb: paid,
     possibleCommit: r.possible_commit === true,
     retry: r.retry ?? null,
     remote: r.remote === true,
@@ -81,7 +84,7 @@ export class UnbrowseNode {
   /** @internal */
   async request(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<any> {
     if (!this.line.token) {
-      throw new UnbrowseError(
+      throw errorFor(
         "no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
         401,
         "unauthorized",
@@ -172,7 +175,7 @@ export class UnbrowseNode {
    * `unbrowse_browse`, `unbrowse_search` and `unbrowse_call`. Carries the token: keep it out of logs.
    */
   mcpServer(): { type: "http"; url: string; headers: Record<string, string> } {
-    if (!this.line.token) throw new UnbrowseError("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
+    if (!this.line.token) throw errorFor("no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN", 401, "unauthorized");
     return { type: "http", url: `${this.baseUrl}/mcp`, headers: { Authorization: `Bearer ${this.line.token}` } };
   }
 }

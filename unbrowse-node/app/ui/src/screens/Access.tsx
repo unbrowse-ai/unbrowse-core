@@ -47,7 +47,7 @@ unb search hn stories`;
                     <ItemContent>
                       <ItemTitle>{a.name}</ItemTitle>
                       <ItemDescription>
-                        Cap {unb(a.cap_unb, { decimals: 0 })} UNB an epoch, key expires {date(a.expires)}
+                        Cap {unb(a.cap_unb, { decimals: 0 })} USDC an epoch, key expires {date(a.expires)}
                       </ItemDescription>
                     </ItemContent>
                   </Item>

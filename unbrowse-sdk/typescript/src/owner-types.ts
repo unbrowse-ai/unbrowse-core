@@ -143,6 +143,9 @@ export type CallEvent = {
   agent_index: number | null;
   ok: boolean | null;
   ms: number | null;
+  /** What the call paid, in USDC. */
+  paid_usdc: number | null;
+  /** @deprecated The same amount as `paid_usdc` (USDC, despite the name); kept for older readers. */
   paid_unb: number | null;
   at: number;
 };
