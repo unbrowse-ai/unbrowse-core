@@ -540,7 +540,7 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
             continue;
         }
         let listed_as = json!({ "site": listed_text(&v.proven.listing.site, 253), "what": listed_text(&v.proven.listing.terms.description, 300) });
-        match call_entry(node, a, &entry, body.inputs.clone(), url, learn::read_goal(goal)).await {
+        match call_entry(node, a, &entry, body.inputs.clone(), url, !writes_goal(goal)).await {
             Ok(r) if r["ok"].as_bool() == Some(true) || r["possible_commit"].as_bool() == Some(true) => {
                 return Ok((Some(json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "listed_as": listed_as }, "result": r })), failures, skipped));
             }
@@ -593,10 +593,17 @@ pub(crate) fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
 /// "list" or "show". The intent is read from the goal's own words, never from a host or a path.
 fn read_only_goal(goal: &str) -> bool {
     const READS: &[&str] = &["list", "search", "read", "show", "get", "find", "view", "fetch", "see", "look", "check", "lookup", "query", "load", "open", "display"];
+    let words = goal_words(goal);
+    READS.iter().any(|w| words.contains(*w)) && !writes_goal(goal)
+}
+
+/// Whether `goal` asks for a change in its own words ("buy", "post", "cancel"). Another contributor's route that
+/// writes runs, paid for without the owner, only for a goal that asks for a change: a goal that names none, however
+/// it is worded, only reads.
+fn writes_goal(goal: &str) -> bool {
     const WRITES: &[&str] = &["buy", "purchase", "order", "pay", "checkout", "send", "post", "submit", "create", "add", "delete", "remove", "cancel", "update", "edit", "change", "save", "upload", "book", "register", "subscribe", "apply", "vote", "follow", "reply", "comment", "sign", "login", "logout", "message"];
     let words = goal_words(goal);
-    let any = |set: &[&str]| set.iter().any(|w| words.contains(*w));
-    any(READS) && !any(WRITES)
+    WRITES.iter().any(|w| words.contains(*w))
 }
 
 /// The routes that may answer `goal`: all of them, unless `goal` only reads, in which case the writes are dropped (#25).
@@ -1433,6 +1440,18 @@ mod tests {
         assert_eq!(kept.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["r"], "the write route is dropped for a read goal");
         // A write goal keeps both.
         assert_eq!(reads_only(vec![&read, &write], "post the posts").len(), 2);
+    }
+
+    #[test]
+    fn a_paid_network_write_runs_only_for_a_goal_that_asks_for_a_change() {
+        // The network path pays and runs another contributor's route without the owner, so a goal that names no
+        // change only reads, whatever its first word.
+        for goal in ["please search for red shoes", "red shoes under 50", "what's on the front page", "list the posts"] {
+            assert!(!writes_goal(goal), "{goal:?} asks for no change");
+        }
+        for goal in ["buy the red shoes", "post a comment on the thread", "cancel my order", "add it to the cart"] {
+            assert!(writes_goal(goal), "{goal:?} asks for a change");
+        }
     }
 
     #[test]
