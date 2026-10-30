@@ -9,6 +9,7 @@ import {UnbPool} from "../../src/lean/Pool.sol";
 import {IUnbPool} from "../../src/lean/IUnbPool.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {TestUNB} from "../utils/TestUNB.sol";
+import {UnbrowseAccount} from "../../src/lean/UnbrowseAccount.sol";
 
 /// A pool that quotes like the real one but breaks its word in one way: it pays under its quote, takes less than it
 /// was sold, refuses every swap, or spends every unit of gas it is given.
@@ -1818,6 +1819,204 @@ contract LeanSettlementTest is Test {
         s.withdrawVested();
         vm.stopPrank();
         assertEq(usdc.balanceOf(address(s)), _usdcOwed(w));
+    }
+
+    // ─────────────────────────────────────────── fee credit
+
+    address sponsorWallet = makeAddr("sponsor");
+
+    function _grant(address to, uint256 amount) internal {
+        _fundUsdc(sponsorWallet, amount);
+        vm.prank(sponsorWallet);
+        s.grantCredit(to, amount);
+    }
+
+    /// One passed line of `amount` on ENTRY_A, claimed under a voucher of `payer_`'s agent `pk`.
+    function _claimFor(address payer_, uint256 pk, uint256 index, uint256 amount, uint256 cumulative) internal {
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(index, ENTRY_A, amount, true, _noHolders());
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = LeanSettlement.Voucher(payer_, vm.addr(pk), s.epoch(), cumulative, Merkle.root(leaves));
+        (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
+        vm.prank(relayer);
+        s.claim(v, abi.encodePacked(r, ss, sv), ls[0], Merkle.proof(leaves, 0));
+    }
+
+    function test_credit_grantPullsTheGrantersUsdcIntoThePayersCredit() public {
+        address node = makeAddr("node");
+        uint256 before = usdc.balanceOf(address(s));
+        _fundUsdc(sponsorWallet, usd(0.5 ether));
+        vm.expectEmit(true, true, false, true, address(s));
+        emit LeanSettlement.CreditGranted(node, sponsorWallet, usd(0.5 ether));
+        vm.prank(sponsorWallet);
+        s.grantCredit(node, usd(0.5 ether));
+        assertEq(s.creditOf(node), usd(0.5 ether));
+        assertEq(usdc.balanceOf(address(s)), before + usd(0.5 ether));
+        assertEq(usdc.balanceOf(sponsorWallet), 0);
+        assertEq(usdc.balanceOf(node), 0, "the payer is handed no USDC");
+        (uint256 bal,,) = s.account(node);
+        assertEq(bal, 0, "credit is not a deposit");
+        assertEq(s.spendable(node), 0);
+        // Grants add up, from anyone.
+        _grant(node, usd(0.25 ether));
+        assertEq(s.creditOf(node), usd(0.75 ether));
+    }
+
+    function test_credit_aGrantOfNothingOrToNobodyIsRefused() public {
+        _fundUsdc(sponsorWallet, usd(1 ether));
+        vm.startPrank(sponsorWallet);
+        vm.expectRevert(LeanSettlement.ZeroAmount.selector);
+        s.grantCredit(payer, 0);
+        vm.expectRevert(LeanSettlement.ZeroAddress.selector);
+        s.grantCredit(address(0), usd(1 ether));
+        vm.stopPrank();
+        // A granter that hasn't approved the USDC, or doesn't hold it, moves nothing.
+        address broke = makeAddr("broke");
+        vm.prank(broke);
+        vm.expectRevert();
+        s.grantCredit(payer, 1);
+        assertEq(s.creditOf(payer), 0);
+    }
+
+    function test_credit_aClaimDrawsOnCreditBeforeTheDeposit() public {
+        _grant(payer, usd(4 ether));
+        Signed memory x = _signed();
+        vm.expectEmit(true, false, false, true, address(s));
+        emit LeanSettlement.CreditSpent(payer, usd(4 ether));
+        _claim(x, 0); // 10: 4 from credit, 6 from the deposit
+        assertEq(s.creditOf(payer), 0);
+        (uint256 bal,,) = s.account(payer);
+        assertEq(bal, usd(994 ether));
+        // The split is the fee's, wherever it was drawn from.
+        assertEq(earned(contributor), usd(5.5 ether));
+        assertEq(s.escrow(keccak256(bytes(DOMAIN))), usd(3 ether));
+        // Once the credit is gone, the deposit pays alone.
+        _claim(x, 2); // 7
+        (bal,,) = s.account(payer);
+        assertEq(bal, usd(987 ether));
+    }
+
+    function test_credit_aPayerWithNoDepositPaysFromCreditAlone() public {
+        uint256 nodePk = 0xD0D;
+        address node = makeAddr("credited-node");
+        _authorize(node, vm.addr(nodePk), usd(100 ether), 0);
+        _grant(node, usd(0.5 ether));
+        _claimFor(node, nodePk, 0, usd(0.01 ether), usd(0.01 ether));
+        assertEq(s.creditOf(node), usd(0.49 ether));
+        assertEq(earned(contributor), usd(0.0055 ether));
+        // Fifty fees of 0.01 spend it to the last unit, and the fifty-first finds nothing to draw on.
+        for (uint256 i = 1; i < 50; ++i) {
+            _claimFor(node, nodePk, i, usd(0.01 ether), usd(0.01 ether) * (i + 1));
+        }
+        assertEq(s.creditOf(node), 0);
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(50, ENTRY_A, usd(0.01 ether), true, _noHolders());
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = LeanSettlement.Voucher(node, vm.addr(nodePk), s.epoch(), usd(0.51 ether), Merkle.root(leaves));
+        (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(nodePk, s.voucherDigest(v));
+        vm.expectRevert(LeanSettlement.InsufficientDeposit.selector);
+        s.claim(v, abi.encodePacked(r, ss, sv), ls[0], Merkle.proof(leaves, 0));
+    }
+
+    function test_credit_creditAndDepositTogetherMustCoverTheFee() public {
+        uint256 nodePk = 0xD0E;
+        address node = makeAddr("short-node");
+        _authorize(node, vm.addr(nodePk), usd(100 ether), 0);
+        _grant(node, usd(3 ether));
+        _deposit(node, usd(2 ether));
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(6 ether), true, _noHolders());
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = LeanSettlement.Voucher(node, vm.addr(nodePk), s.epoch(), usd(6 ether), Merkle.root(leaves));
+        (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(nodePk, s.voucherDigest(v));
+        bytes memory sig = abi.encodePacked(r, ss, sv);
+        bytes32[] memory proof = Merkle.proof(leaves, 0);
+        vm.expectRevert(LeanSettlement.InsufficientDeposit.selector);
+        s.claim(v, sig, ls[0], proof);
+        assertEq(s.creditOf(node), usd(3 ether), "a refused claim spends no credit");
+        // Exactly what the two hold together is paid.
+        _claimFor(node, nodePk, 1, usd(5 ether), usd(5 ether));
+        assertEq(s.creditOf(node), 0);
+        (uint256 bal,,) = s.account(node);
+        assertEq(bal, 0);
+    }
+
+    function test_credit_aWithdrawalNeverTouchesCredit() public {
+        _grant(payer, usd(50 ether));
+        assertEq(s.spendable(payer), usd(1_000 ether), "spendable is the deposit's alone");
+        vm.prank(payer);
+        vm.expectRevert(LeanSettlement.InsufficientSpendable.selector);
+        s.requestWithdraw(usd(1_000 ether) + 1);
+        vm.prank(payer);
+        s.requestWithdraw(usd(1_000 ether));
+        _warpEpochs(2);
+        vm.prank(payer);
+        s.withdraw();
+        assertEq(usdc.balanceOf(payer), usd(1_000 ether));
+        assertEq(s.creditOf(payer), usd(50 ether), "the credit stays, for fees only");
+        // And with no deposit left there is nothing to ask for: the credit can't be withdrawn.
+        vm.prank(payer);
+        vm.expectRevert(LeanSettlement.InsufficientSpendable.selector);
+        s.requestWithdraw(1);
+    }
+
+    function test_credit_aPendingWithdrawalIsLeftWholeWhileCreditPays() public {
+        _grant(payer, usd(20 ether));
+        vm.prank(payer);
+        s.requestWithdraw(usd(1_000 ether));
+        Signed memory x = _signed();
+        _claim(x, 0);
+        _claim(x, 2);
+        (uint256 bal, uint256 pending,) = s.account(payer);
+        assertEq(bal, usd(1_000 ether));
+        assertEq(pending, usd(1_000 ether));
+        assertEq(s.creditOf(payer), usd(3 ether));
+    }
+
+    function test_credit_isThePayersOwn() public {
+        address node = makeAddr("someone-else");
+        _grant(node, usd(10 ether));
+        Signed memory x = _signed();
+        _claim(x, 0);
+        assertEq(s.creditOf(node), usd(10 ether), "another payer's claim spends none of it");
+        (uint256 bal,,) = s.account(payer);
+        assertEq(bal, usd(990 ether));
+    }
+
+    /// A node with no gas of its own, delegated to UnbrowseAccount: a sponsor submits what its key signed, and every
+    /// write lands as the node's own, so it lists, prices, posts a root, authorises its agent key, and its first fee
+    /// is paid from the credit granted it.
+    function test_credit_aDelegatedNodeWritesAndPaysWithNoGasOfItsOwn() public {
+        uint256 nodePk = 0x7702;
+        uint256 agentPk2 = 0x7703;
+        address node = vm.addr(nodePk);
+        vm.signAndAttachDelegation(address(new UnbrowseAccount()), nodePk);
+        assertEq(node.balance, 0);
+        _grant(node, usd(0.5 ether));
+
+        bytes32 entry = keccak256("sponsored-entry");
+        UnbrowseAccount.Call[] memory calls = new UnbrowseAccount.Call[](4);
+        calls[0] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.setFee, (usd(0.01 ether))));
+        calls[1] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.listEntry, (entry, "sponsored.example", "a route")));
+        calls[2] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.postRoot, (keccak256("root"))));
+        calls[3] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.authorizeAgent, (vm.addr(agentPk2), usd(10 ether), 0)));
+        uint256 deadline = block.timestamp + 60;
+        UnbrowseAccount acct = UnbrowseAccount(payable(node));
+        (uint8 v, bytes32 r, bytes32 ss) = vm.sign(nodePk, acct.executeDigest(calls, acct.nonce(), deadline));
+        vm.prank(relayer);
+        acct.execute(calls, deadline, abi.encodePacked(r, ss, v));
+
+        (address contributor_,,, bool live) = s.entry(entry);
+        assertEq(contributor_, node, "the listing is the node's, not the sponsor's");
+        assertTrue(live);
+        assertEq(s.feeOf(node), usd(0.01 ether));
+        (uint256 cap,,,) = s.agentOf(node, vm.addr(agentPk2));
+        assertEq(cap, usd(10 ether));
+        assertEq(node.balance, 0, "the node spent no gas");
+
+        // Its agent pays someone else's route from the credit.
+        _claimFor(node, agentPk2, 0, usd(0.01 ether), usd(0.01 ether));
+        assertEq(s.creditOf(node), usd(0.49 ether));
     }
 
     function _usdcOwed(address w) internal view returns (uint256) {

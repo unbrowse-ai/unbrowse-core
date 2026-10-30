@@ -39,8 +39,12 @@ date; every install needs Foundry's Anvil (`foundryup`), since the node runs a l
   runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
   Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, its browser, `unb`, the
   agent skill and the client. `pip install` with the release's wheel for your machine does the same.
-- **macOS, without npm:** `Unbrowse-<version>-macos-<arch>.zip` is the app. It is signed ad hoc, not notarized: run
-  `xattr -dr com.apple.quarantine Unbrowse.app` once before the first launch.
+- **macOS, without npm:** download the disk image,
+  [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) or
+  [Intel](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-x64.dmg), open it and
+  drag Unbrowse onto Applications. It is signed ad hoc, not notarized, so open it the first time by hand: right-click
+  it and choose Open, or on macOS 15 and later, after the warning, System Settings > Privacy & Security > Open Anyway.
+  `Unbrowse-<version>-macos-<arch>.zip` is the same app in a zip.
 - **Linux or Windows, without npm:** `unbrowse-<version>-linux-<arch>.tar.gz` or `unbrowse-<version>-windows-x64.zip`
   holds the node, `unb`, the browser and the window in one folder, with a README that says how to start them. Check the
   download against the release's `SHA256SUMS`.
@@ -159,6 +163,13 @@ passwords, passkeys, vault entries, keys, wallet addresses, user or machine name
 value is checked against a fixed list before it is queued, and again by the worker, which refuses a batch with any
 other field or anything that looks like an address. The worker keeps each event and the hour it arrived; it never
 reads or keeps the caller's IP address.
+
+**Your wallet is your account.** Unbrowse uses no API keys. Once you sign in with Privy and link your wallet to the
+node, the node also sends the site three events while telemetry is on: `node_started`, `owner_linked` and
+`owner_unlinked`. Each is signed by the node's key and names the node's address and your wallet, so a count belongs
+to a node that really sent it and the wallet that owns it (`unbrowse-node/app/src/link.rs`, `link::tell`). They never
+name a site, route or input. A node you haven't linked sends none, and `telemetry off` stops them too. The usage
+counts above stay as they are: no wallet, only the random install id.
 
 Telemetry never slows the node: an event is queued without waiting, a full queue drops it, and a batch the worker
 doesn't take within a few seconds is dropped, never retried. With the worker down, everything works the same.

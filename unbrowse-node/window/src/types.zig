@@ -227,8 +227,12 @@ pub const VaultImport = struct {
 
 /// A site's browser the owner can take over (hands.rs): the page it shows, and whether the owner has it.
 pub const HandsBrowser = struct { site: []const u8 = "", url: []const u8 = "", held: bool = false, walk: []const u8 = "" };
-/// An agent asking for the owner on a site's page (`ask_owner`): what it needs, and until when it waits.
-pub const HandsAsk = struct { id: []const u8 = "", site: []const u8 = "", why: []const u8 = "", agent: []const u8 = "", asked_at: f64 = 0, expires_at: f64 = 0 };
+/// A payment with a card from the vault the owner is asked to approve (hands.rs `Pay`): the card and the site it goes
+/// to, and for a route call, which has no page, what the route does and the values it sends.
+pub const HandsPay = struct { card: []const u8 = "", merchant: []const u8 = "", route: ?[]const u8 = null, inputs: []const []const u8 = &.{} };
+/// An agent asking for the owner on a site's page (`ask_owner`): what it needs, and until when it waits. `pay` when
+/// it asks them to approve a payment.
+pub const HandsAsk = struct { id: []const u8 = "", site: []const u8 = "", why: []const u8 = "", agent: []const u8 = "", asked_at: f64 = 0, expires_at: f64 = 0, pay: ?HandsPay = null };
 pub const Hands = struct { browsers: []const HandsBrowser = &.{}, asks: []const HandsAsk = &.{}, watching: ?[]const u8 = null };
 /// What the node says happened on a site's page: an ask, the owner taking it or giving it back, the page moving on.
 pub const HandsEvent = struct { kind: []const u8 = "", site: []const u8 = "", url: []const u8 = "", ask: ?HandsAsk = null };
