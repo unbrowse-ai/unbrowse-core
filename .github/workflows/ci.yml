@@ -51,6 +51,11 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -v
+      # The SDKs' typed layers and the web window's command lists are written from unbrowse-node/agent-api.json by
+      # the generator: a stale one fails here, named, with how to rewrite it.
+      - name: Generated files match agent-api.json
+        working-directory: ${{ github.workspace }}
+        run: python unbrowse-sdk/codegen/generate.py --check
 
   ui:
     name: Web window
