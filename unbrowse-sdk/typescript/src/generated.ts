@@ -86,6 +86,8 @@ export type Deployment = {
   unb: string;
   pool: string;
   settlement: string;
+  dnssec: string;
+  escrow_wait: number;
   delegate: string;
   chain_id: number;
   block: number;
@@ -336,6 +338,7 @@ export type Wallet = {
   bond_unbonding: number;
   bond_unbond_epoch: number;
   bond_join_epoch: number;
+  bond_left: boolean;
   join_price: number;
   earned: { entries: number; holding: number; lines: number; by_day: number[][] };
   vesting: number;
@@ -360,7 +363,7 @@ export interface AgentPrimitives {
       goal: string;
       /** A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs. */
       url?: string;
-      /** Values by the route's input names; they win over the url's. */
+      /** Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent. */
       inputs?: Record<string, string>;
     };
     result: DoResult;

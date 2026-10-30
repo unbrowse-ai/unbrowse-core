@@ -154,6 +154,8 @@ class Deployment(TypedDict):
     unb: str
     pool: str
     settlement: str
+    dnssec: str
+    escrow_wait: int
     delegate: str
     chain_id: int
     block: int
@@ -169,7 +171,7 @@ class DoArgs(_DoArgsRequired, total=False):
     url: str
     """A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs."""
     inputs: Dict[str, str]
-    """Values by the route's input names; they win over the url's."""
+    """Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent."""
 
 
 class _DoResultBrowseRequired(TypedDict):
@@ -766,6 +768,7 @@ class Wallet(TypedDict):
     bond_unbonding: float
     bond_unbond_epoch: int
     bond_join_epoch: int
+    bond_left: bool
     join_price: float
     earned: WalletEarned
     vesting: float
