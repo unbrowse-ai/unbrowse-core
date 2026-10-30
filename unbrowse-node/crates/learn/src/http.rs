@@ -154,7 +154,9 @@ impl ChromeFetch {
                 _ => {
                     return Ok(Exchange {
                         method: req.method.clone(),
-                        url: req.url.clone(),
+                        // Where the request landed after the redirects it followed: a page the site sent it to
+                        // instead is told apart by its address (`answer::detour`).
+                        url: at.url.clone(),
                         request_headers: req.headers.clone(),
                         request_body: req.body.clone(),
                         status,

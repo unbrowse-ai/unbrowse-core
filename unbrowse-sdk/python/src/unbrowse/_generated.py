@@ -112,9 +112,12 @@ class _CallResultRequired(TypedDict):
     paid_unb: Optional[float]
     possible_commit: bool
     retry: Optional[Retry]
+    truncated: Optional[Truncated]
 
 
 class CallResult(_CallResultRequired, total=False):
+    ignored_inputs: List[str]
+    inputs: List[str]
     network: CallResultNetwork
 
 
@@ -148,6 +151,13 @@ class ChainStatus(TypedDict):
     deployment: Optional[Deployment]
 
 
+class Cut(TypedDict):
+    at: str
+    kept: int
+    total: int
+    unit: Literal["items", "chars"]
+
+
 class Deployment(TypedDict):
     usdc: str
     usdc_decimals: int
@@ -169,7 +179,7 @@ class DoArgs(_DoArgsRequired, total=False):
     url: str
     """A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs."""
     inputs: Dict[str, str]
-    """Values by the route's input names; they win over the url's."""
+    """Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent."""
 
 
 class _DoResultBrowseRequired(TypedDict):
@@ -711,6 +721,14 @@ class SponsorStatus(TypedDict):
     pays_for: Optional[List[str]]
     refused: Optional[str]
     error: Optional[str]
+
+
+class Truncated(TypedDict):
+    kept_bytes: int
+    total_bytes: int
+    cuts: List[Cut]
+    whole: Optional[str]
+    note: str
 
 
 class UpdateStatus(TypedDict):

@@ -2,6 +2,7 @@
 //! comes from, and build the dependency graph that reproduces the route without recorded
 //! secrets.
 
+pub mod answer;
 pub mod client;
 pub mod decision;
 pub mod egress;
