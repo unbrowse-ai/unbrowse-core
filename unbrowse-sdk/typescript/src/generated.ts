@@ -58,6 +58,9 @@ export type CallResult = {
   paid_unb: number | null;
   possible_commit: boolean;
   retry: Retry | null;
+  truncated: Truncated | null;
+  ignored_inputs?: string[];
+  inputs?: string[];
   network?: {
     entry_id: string;
     content_id: string;
@@ -80,6 +83,7 @@ export type Card = {
   name: string;
 };
 export type ChainStatus = { up: boolean; error: string | null; rpc: string; network: string; deployment: Deployment | null };
+export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };
 export type Deployment = {
   usdc: string;
   usdc_decimals: number;
@@ -296,6 +300,7 @@ export type SponsorStatus = {
   refused: string | null;
   error: string | null;
 };
+export type Truncated = { kept_bytes: number; total_bytes: number; cuts: Cut[]; whole: string | null; note: string };
 export type UpdateStatus = {
   running: string;
   enabled: boolean;
@@ -360,7 +365,7 @@ export interface AgentPrimitives {
       goal: string;
       /** A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs. */
       url?: string;
-      /** Values by the route's input names; they win over the url's. */
+      /** Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent. */
       inputs?: Record<string, string>;
     };
     result: DoResult;
