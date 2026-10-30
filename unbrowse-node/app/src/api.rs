@@ -813,7 +813,7 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
         return Err((StatusCode::PAYMENT_REQUIRED, "this agent key has no spending cap".into()));
     }
     let me = chain::owner_address(node.keys.as_ref()).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let deposit = chain::spendable(&node.chain, me).await.map(chain::to_f).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let held = chain::reserve(a.index, epoch, listed.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
 
     let got = match share::fetch(node, a.index, &listed).await {
@@ -900,7 +900,7 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
             Ok((s, c)) if c > 0.0 => (s, c),
             _ => return Err((StatusCode::PAYMENT_REQUIRED, "this agent key isn't authorised to pay on the chain yet".into())),
         };
-        let deposit = chain::spendable(&node.chain, me).await.map(chain::to_f).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
         held = Some(chain::reserve(a.index, epoch, e.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?);
     }
     let mut paying = paying;

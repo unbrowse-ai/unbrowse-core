@@ -9,11 +9,6 @@ stand-in pool `Pool.sol` and the test tokens. The node's side is [`unbrowse-node
 the network, holding) and `main.rs` (the owner commands and the background loop). The map of the whole system is
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> **Landing now.** Three pieces are being built on other branches and are described here as designed:
-> automatic sharing (§4) and the build-time defaults land with **go-live-defaults**; the start grant (§5) lands with
-> **go-live-defaults** and the landing site's **`faucet`** branch. Until they merge, a node lists a route only when the
-> owner asks, and gets its first funds by hand.
-
 - [1. Three balances](#1-three-balances)
 - [2. Every action that needs funds](#2-every-action-that-needs-funds)
 - [3. Where money flows](#3-where-money-flows)
@@ -39,8 +34,10 @@ All three sit at one address: the node's own key, the root key (`chain::owner_si
 *owner* key because it signs as the node's owner. It is not the person's Privy wallet; that wallet only signs the link
 in §5 and never pays for anything here.
 
-On a live network today, Settlement USDC is *not* Arc's USDC: it is a test token the operator deployed (§6). So gas is
-real money, and fees are test money.
+On Arc, Settlement USDC *is* Arc's own USDC (§6): its ERC-20 interface at `0x3600…0000` reads and moves the native
+balance, so the gas and the Settlement USDC in the wallet are one balance, and a deposit moves part of it into
+Settlement. Fees are the same money as gas: testnet USDC on arc-testnet, real money on arc-mainnet. On a devnet the fee
+token is a test USDC of the devnet's own, apart from the gas.
 
 ---
 
@@ -132,10 +129,11 @@ to about 2.8 million gas after a long quiet spell.
 
 | Action | Call | Gas (measured) | ≈ USDC | When |
 |---|---|---:|---:|---|
-| Deploy a network's contracts | test USDC, test UNB, the pool, mint + approve + seed it, Settlement (`chain::deploy_as`) | 7,959,304 | 0.199 | Operator, once per network, by hand (`unbrowse-node chain deploy`) |
+| Deploy a network's contracts | on Arc: test UNB, the pool, mint UNB, approve both, seed the pool from the deployer's USDC, Settlement on Arc's USDC (`chain::deploy_as`) | 7,312,341 | 0.183 | Operator, once per network, by hand (`unbrowse-node chain deploy --pool <usdc> <unb>`) |
+| Deploy a devnet's contracts | test USDC too, both tokens minted for the seed | 7,968,964 | 0.199 | The devnet, by itself, when it starts |
 | Name another pool | `setPool(pool)` | 32,656 | 0.0008 | The platform address only (the deployer) |
 | Deploy a replacement stand-in pool | `new UnbPool` | 1,241,575 | 0.031 | Operator |
-| Add liquidity (first) | `addLiquidity` | 200,046 | 0.0050 | Anyone; the deploy seeds 1,000,000 of each token when it minted both |
+| Add liquidity (first) | `addLiquidity` | 200,046 | 0.0050 | Anyone; the deploy seeds the pool with what `--pool <usdc> <unb>` names, the USDC from the deployer's own (never assumed beside Arc's USDC), and a devnet with 1,000,000 of each |
 | Add liquidity (later) | `addLiquidity` | 103,363 | 0.0026 | Anyone |
 | Remove liquidity | `removeLiquidity` | 76,223 | 0.0019 | A share holder |
 | Bind a domain to its owner | `bindDomain` | 56,647 | 0.0014 | The admin (the deployer); devnet only by design (DNSSEC replaces it) |
@@ -223,9 +221,6 @@ bond.
 
 ## 4. Sharing routes, and what a day of it costs
 
-> Landing with **go-live-defaults**. The modes, thresholds and caps below are as that branch has them now
-> (`autolist.rs`, `store::ShareMode`); check them there once it merges.
-
 Each listing costs gas (§2), so automatic sharing spends where it pays. `share_routes` has three modes:
 
 - **`used`** (the default): the node lists only routes its agents keep using. A route has to have run successfully on
@@ -254,9 +249,6 @@ The day at the cap is measured. The typical day is an assumption about how many 
 
 ## 5. The start grant
 
-> Landing with **go-live-defaults** and the landing site's **`faucet`** branch (`unbrowse-landing`). Until both
-> merge, an owner on a live network funds the node's address by hand.
-
 A new owner on a live network holds no gas, so the node can't register its identity, list, or claim. The start grant
 pays the minimum to begin, once, through the site's existing sign-in:
 
@@ -269,19 +261,18 @@ pays the minimum to begin, once, through the site's existing sign-in:
    checks the Privy access token, the identity token (the owner wallet must be one of that user's), and the link
    signature, in that order. Then it records the grant: **one per Privy user, one per node address and one per owner
    wallet, ever**, with a per-IP rate limit and a daily cap on the total paid.
-4. The worker pays the **node's address**, the key that signs the node's writes: the gas as native Arc USDC, and the
-   deposit as a transfer of Settlement's USDC token. The page shows what was sent, or why not. The node never sees the
-   Privy tokens.
+4. The worker pays the **node's address**, the key that signs the node's writes: one amount of native Arc USDC, which
+   is the node's gas and, since Settlement runs on Arc's USDC, its deposit too. The page shows what was sent, or why
+   not. The node never sees the Privy tokens.
 5. The node waits a bounded time for the gas to arrive, then carries on with whatever was waiting on it: the identity,
    then listing.
 
 The amounts, the chain, the RPC and the token are configuration in the worker (`vars`), never constants in the node.
 `GET {site}/faucet/v1/terms` says what they are. With no faucet key set, the worker answers 503 and `enabled: false`.
 
-**What it covers.** The grant's deposit arrives in the node's wallet, not in Settlement: `deposit` credits whoever
-sends it, so the owner moves it in from the window's Wallet ("Add to deposit"), an approve and a deposit counted
-below. The minimum to start, from
-the measurements in §2:
+**What it covers.** The grant arrives in the node's wallet, not in Settlement: `deposit` credits whoever sends it, so
+the node moves the deposit's share in by itself (`chain::top_up`), an approve and a deposit counted below. The minimum
+to start, from the measurements in §2:
 
 | Start | Gas |
 |---|---:|
@@ -306,9 +297,8 @@ At 25 gwei that is 0.140 USDC. On top of it the node must keep the 0.05 USDC res
   default most the node pays for one (`max_fetch_usdc`, 0.05). Each body is paid for once and then reused for free, so
   it covers the agent's first sites.
 
-**One currency.** On Arc, gas and Settlement's USDC are one balance, and Settlement moves onto Arc's own USDC (§6,
-landing with `real-usdc`). So the faucet sends the grant as one native amount, 0.75 USDC, with no separate token
-(`FAUCET_TOKEN` left empty). The node moves its deposit share into Settlement by itself (`chain::top_up`, up to
+**One currency.** On Arc, gas and Settlement's USDC are one balance: Settlement runs on Arc's own USDC (§6). So the
+faucet sends the grant as one native amount, 0.75 USDC, with no separate token (`FAUCET_TOKEN` left empty). The node moves its deposit share into Settlement by itself (`chain::top_up`, up to
 `deposit_floor_usdc`, 0.5) and always keeps `gas_reserve_usdc` (0.25) in the wallet for gas. Only on a chain whose
 Settlement USDC is a separate token does the faucet send the deposit in that token. There is no UNB in the grant: no
 start-up action needs UNB, and the bond fills from withheld claims.
@@ -322,34 +312,42 @@ Both amounts are configuration. Raise `gas_usdc` with the gas price: the cost sc
   much a write needs, and where to get more.
 - **Deposit:** the node tops its deposit up from its wallet by itself while it is below `deposit_floor_usdc`; the
   owner can also move more in (window Wallet, "Add to deposit").
-  Earnings come back to the wallet through `withdrawVested` and can be deposited again. On a live network only the
-  token's deployer can mint test USDC (`chain::faucet`); everyone else gets it from the operator, or from earnings.
+  Earnings come back to the wallet through `withdrawVested` and can be deposited again. On Arc the deposit's USDC is
+  the gas's, so it comes from the same faucet; a deposit never takes the gas the node keeps for its writes
+  (`chain::deposit`). Only a test USDC, on a devnet, is minted by its deployer (`chain::faucet`).
 - **Not paid for by the grant:** the bond. It fills from withheld claims by itself, and listing needs none up front.
 
 ---
 
 ## 6. Decimals
 
-> Landing with `real-usdc`: the node counts each token in its own decimals (USDC 6, gas 18, UNB 18) and
-> `arc-testnet.json` names Arc's USDC, `0x3600…0000`, so fees, deposits and gas are the same money. Until it merges,
-> what follows holds.
+Each token is counted in its own decimals. Settlement's USDC counts in what its deployment records
+(`Deployment.usdc_decimals`, read from the token's `decimals()` when it is deployed and again when a node takes it):
+6 for Arc's own USDC as an ERC-20, 18 for a devnet's test USDC. UNB counts in 18, and so does the native gas (Arc's gas
+is USDC, 18 decimals at the native level). The helpers name their unit: `usdc_units` and `usdc_fee_units`, `usdc_f`
+(or `Deployment::usdc_units`, `fee_units`, `usdc_f`), `unb_units` and `unb_f`, `gas_units` and `gas_f`. A sum turns
+into units from the decimal it is written as, never by multiplying a float.
 
-The node counts every token amount in 18 decimals: `chain::unb` turns a number into units as `x × 10¹⁸` (rounded to
-a millionth), and `chain::to_f` turns them back. Arc's USDC is 18 decimals as the native gas coin, but its ERC-20
-interface at `0x3600…0000` counts in 6 (`arc.rs`; `the_table_matches_the_live_chains` reads it from the chain).
+Rounding never goes past the owner's own setting. A fee rounds up, so a contributor is never paid less than it set. A
+cap, a deposit, a withdrawal or the most the node pays for a fetch rounds down, so no more moves or is allowed than
+the owner said. Receipt lines hold the fee as whole USDC as the chain said it, so a line's units are that fee's
+exactly. A voucher's total is the sum of its lines' units, and a receipt file an 18-decimal devnet kept before decimals
+were recorded makes the same lines it always did.
 
-So the node can't use Arc's USDC as Settlement's fee token yet. When a network's file names a USDC or UNB, the deploy
-reads its `decimals()` first and refuses any but 18 (`chain::named`). A network file that names none gets a test USDC
-deployed beside the test UNB, and the deployer owns both faucets (`chain::deploy_as`). Both `arc-testnet.json` and
-`arc-mainnet.json` name none today (`unbrowse-node/app/networks/`).
+Both `arc-testnet.json` and `arc-mainnet.json` name Arc's USDC, `0x3600…0000`, under `existing.usdc`
+(`unbrowse-node/app/networks/`; mainnet's address and decimals were read from its RPC). So `unbrowse-node chain
+deploy` builds Settlement on it, with the test UNB and a stand-in pool beside it. How much goes into the pool is set
+at deploy: `--pool <usdc> <unb>` seeds it with that much of each, the USDC from the deployer's own balance and the
+UNB minted. A deploy beside Arc's USDC with no seed, or a seed the deployer doesn't hold, is refused before anything
+is sent. A UNB that isn't 18 decimals is refused.
 
-What that means today:
+What that means:
 
-- On a live deploy, **fees, deposits, claims, escrow and earnings are in the operator's test USDC.** They carry no
-  outside value, and only the operator can mint them.
-- **Gas is real native USDC**, testnet USDC on arc-testnet, real money on arc-mainnet.
-- Moving fees to Arc's USDC needs the node to count each token in its own decimals, and then a **new deployment**:
-  the fee token is fixed per deployment, so the switch can't happen in place.
+- On Arc, **gas, fees, deposits, claims, escrow and earnings are all the same USDC**: testnet USDC on arc-testnet, real
+  money on arc-mainnet.
+- A devnet keeps a test USDC of 18 decimals of its own; `UNBROWSE_DEVNET_USDC_DECIMALS=6` makes a new devnet's test
+  USDC count as Arc's does.
+- The fee token is fixed per deployment. A network with a deployment on a test USDC moves to Arc's only by a new one.
 
 ---
 
@@ -378,7 +376,9 @@ Found while measuring; none is fixed here.
 - **Settlement, the pool and the tokens:** `bash unbrowse-settlement/script/gas/settlement-gas.sh`. It starts a local
   Anvil, deploys the node's own embedded artifacts (`unbrowse-node/app/contracts/*.json`) in the order `chain::deploy_as`
   sends them, and sends each write in the shape the node sends it, printing the receipt's `gasUsed`. Claims are signed
-  as the node signs them: one line, its own root, the agent key over `voucherDigest`.
+  as the node signs them: one line, its own root, the agent key over `voucherDigest`. `USDC_DECIMALS=6` runs it on a
+  test USDC of Arc's 6 decimals; every write then costs the same to within about 70 gas (shorter calldata), so the
+  figures here hold for both. The deploy on Arc's USDC is the same run without the test USDC's deploy and mint.
 - **The identity:** `bash unbrowse-settlement/script/gas/identity-gas.sh`. It starts a local Anvil that forks Arc
   testnet, so the real ERC-8004 IdentityRegistry's code runs, and sends the six writes `erc8004::ensure` and
   `erc8004::publish` make. It uses the node's registration file, percent-encoded as the node does it: 266 bytes to
