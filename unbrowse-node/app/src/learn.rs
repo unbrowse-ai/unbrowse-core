@@ -384,41 +384,84 @@ pub fn walk_inputs(url: &str, extra: &[(String, String)]) -> Vec<Input> {
 /// The caller's values that live in the URL's path rather than its query (`/search/iphone%2015/` searches for
 /// "iphone 15"). Clef, the decision model, judges each piece when a key is configured; otherwise the walk does: the
 /// page hands a value it was asked for on to its own calls as a value (`?query=iphone 15`, `{"keyword":"ipad"}`),
-/// where the site's own route words stay route words, and a piece with a space in it is never a route word. Each is
-/// named for the path word before it.
+/// where the site's own route words stay route words, and a piece with a space in it is never a route word. Either
+/// way, a piece the page hands on to a call whose answer says it back is the caller's (`said_back`). Each is named for
+/// the path word before it, or for its place when that word is a caller's value too.
 pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
     let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
     let segs: Vec<String> = u
         .path_segments()
         .map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect())
         .unwrap_or_default();
-    let named = |i: usize| -> String {
-        match i.checked_sub(1).map(|j| segs[j].to_lowercase()) {
-            Some(prev) if !prev.is_empty() && prev.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => prev.replace('-', "_"),
-            _ => format!("part{i}"),
-        }
-    };
     let pieces: Vec<(usize, &String)> = segs.iter().enumerate().filter(|(_, s)| s.len() >= 2).collect();
+    let site = u.host_str().map(site_of).unwrap_or_default();
+    let address = page_address(url).unwrap_or_default();
+    // The calls that answer the page with data: an ack (`{}`), a beacon or a call reporting the page itself (its
+    // address, and what the address holds, carried along) isn't the page asking its backend for what it was asked.
+    let answering: Vec<&Exchange> =
+        trace.exchanges.iter().filter(|e| is_candidate(e, &site) && !reports_the_page(&e.url, e.request_body.as_deref(), &address)).collect();
+    let said = said_back(&segs, &answering);
+    let named = |at: &std::collections::BTreeSet<usize>| -> Vec<(String, String)> {
+        at.iter()
+            .map(|&i| {
+                let name = match i.checked_sub(1).filter(|j| !at.contains(j)).map(|j| segs[j].to_lowercase()) {
+                    Some(prev) if !prev.is_empty() && prev.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => prev.replace('-', "_"),
+                    _ => format!("part{i}"),
+                };
+                (name, segs[i].clone())
+            })
+            .collect()
+    };
     if let Some(judge) = clef() {
         let texts: Vec<String> = pieces.iter().map(|(_, s)| s.to_string()).collect();
         if let Some(scores) = judge.ask_inputs(goal, url, &texts) {
-            let out = pieces.iter().zip(scores).filter(|(_, p)| *p >= 0.7).map(|((i, s), _)| (named(*i), s.to_string())).collect();
-            return (out, "the decision model");
+            let mut at: std::collections::BTreeSet<usize> = pieces.iter().zip(scores).filter(|(_, p)| *p >= 0.7).map(|((i, _), _)| *i).collect();
+            at.extend(&said);
+            return (named(&at), "the decision model");
         }
     }
-    // Handed on to a call that answers with data: an ack (`{}`), a beacon or a call reporting the page itself (its
-    // address, and what the address holds, carried along) isn't the page asking its backend for what it was asked.
-    let site = u.host_str().map(site_of).unwrap_or_default();
-    let address = page_address(url).unwrap_or_default();
     let handed_on = |piece: &str| {
-        trace.exchanges.iter().filter(|e| is_candidate(e, &site) && !reports_the_page(&e.url, e.request_body.as_deref(), &address)).any(|e| {
+        answering.iter().any(|e| {
             unbrowse_learn::slots::slots(e)
                 .iter()
                 .any(|s| !matches!(s.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Header(_)) && s.value.eq_ignore_ascii_case(piece))
         })
     };
-    let out = pieces.iter().filter(|(_, s)| s.contains(' ') || handed_on(s)).map(|(i, s)| (named(*i), s.to_string())).collect();
-    (out, "the rule")
+    let mut at: std::collections::BTreeSet<usize> = pieces.iter().filter(|(_, s)| s.contains(' ') || handed_on(s)).map(|(i, _)| *i).collect();
+    at.extend(&said);
+    (named(&at), "the rule")
+}
+
+/// The pieces of a page's path that a call answering it carries, in any place, and whose answer says back as one of
+/// its own values: what the page is about (a package, a repository's owner and name), which the next page of the
+/// same kind asks about in its place. A site's own route words (`repos`, `downloads`, `api`) are carried too, but an
+/// answer never says them back. A value said back whole may span pieces (`@scope/name`, `owner/repo`), and a piece may
+/// join values said back one by one (`2024-01-01:2024-06-30`).
+fn said_back(segs: &[String], answering: &[&Exchange]) -> std::collections::BTreeSet<usize> {
+    let mut out = std::collections::BTreeSet::new();
+    for e in answering {
+        let Some(answer) = e.json_body() else { continue };
+        let leaves: Vec<String> = unbrowse_learn::slots::json_leaves(&answer).into_iter().map(|(_, v)| v.to_lowercase()).filter(|v| v.len() >= 2).collect();
+        if leaves.is_empty() {
+            continue;
+        }
+        let sent: Vec<String> = unbrowse_learn::slots::slots(e).into_iter().filter(|s| !matches!(s.loc, unbrowse_learn::Loc::Header(_) | unbrowse_learn::Loc::Cookie(_))).map(|s| s.value.to_lowercase()).collect();
+        let carried = |v: &str| sent.iter().any(|s| s == v || s.split('/').any(|p| p == v));
+        let is_leaf = |v: &str| leaves.iter().any(|l| l == v);
+        for (i, seg) in segs.iter().enumerate() {
+            let piece = seg.to_lowercase();
+            if piece.len() < 2 || !carried(&piece) {
+                continue;
+            }
+            let whole = is_leaf(&piece);
+            let joined = piece.contains([':', ',']) && piece.split([':', ',']).all(|p| p.len() >= 2 && is_leaf(p));
+            let spans = (0..=i).any(|a| (i..segs.len()).any(|b| b > a && is_leaf(&segs[a..=b].join("/").to_lowercase())));
+            if whole || joined || spans {
+                out.insert(i);
+            }
+        }
+    }
+    out
 }
 
 /// The pages of `url`'s site where `goal` was learned before, other than `url` itself.
