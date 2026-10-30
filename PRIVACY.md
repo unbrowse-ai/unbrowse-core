@@ -12,8 +12,8 @@ The node runs on your machine. What it sends us is usage telemetry (which tools 
 they took), on by default in a release and off with one command. Once you sign in with Privy and link your wallet, the
 node's events also name that wallet: the wallet is your account with us, in place of an API key. Telemetry never
 carries what you browse, call or keep. Bug reports are the one exception, and they are public: when an agent reports a
-problem with Unbrowse, or the node notices one itself, a scrubbed report naming the site's host and the route's path
-becomes a GitHub issue anyone can read. They follow telemetry and turn off with one command. Everything else that leaves your machine goes to the sites you call, to other nodes you deal with, and
+problem with Unbrowse, or the node notices one itself, a scrubbed report naming the site and the route's path
+template becomes a GitHub issue anyone can read. They follow telemetry and turn off with one command. Everything else that leaves your machine goes to the sites you call, to other nodes you deal with, and
 to public blockchains, all because you or your agents asked.
 
 ## What stays on your machine
@@ -49,12 +49,19 @@ We never receive any of these. You can delete them by deleting the node's data f
   same problem already has. It holds: the kind of problem, the agent's own words (a one-line summary, what it expected,
   what it got, its goal, the error), the page's scheme, host and path (never its query), the route's shape (method,
   host, path template, input names, whether it writes, its step count; never an input's value, a cookie, a header or a
-  body), the agent's last error, and the node's version and operating system. Before it leaves, the node removes
-  query strings, emails, IP addresses, long numbers, tokens, keys, vault references, your home folder, user name,
-  machine name and vault account names, and cuts each field to a fixed length; the relay checks the shape again and
-  scrubs again. The site's host and the path stay, so a report says which site an agent was using. The random install
+  body), the agent's last failed call (its tool, class, and the HTTP status or kind of error the node saw: never what
+  the site said), and the node's version and operating system. The node's own reports carry the same: never a site's
+  words. Before it leaves, the node decodes what is encoded and removes hidden characters, query strings and
+  fragments, emails, IP addresses, numbers of nine digits or more (cards, phone numbers and national ids, however they
+  are spaced), tokens, keys, the values of fields named as secrets (passwords, tokens, keys, codes, sessions), vault
+  references, your home folder, user name, machine name and vault account names, and cuts each field to a fixed
+  length. Of a host it keeps only the site's own name: the names in front of it (often a company's or a person's, as
+  in `acme.atlassian.net`) become `*`, a machine on your network becomes `[internal]` and an address `[ip]`; of a path
+  it keeps only plain words, so a user name, an id or a file name becomes `{id}`. The relay checks the shape again
+  and scrubs again. So a report says which site an agent was using, never whose account it was. The random install
   id goes with it so the relay can limit reports per install, and is never published or kept: the relay keeps a
   day's count under a hash of the id and the day, and for each problem only its issue and how often it was reported.
+  Later reports of a problem add only a count to its issue.
   An agent is told never to put personal data in a report, and every reply shows the agent exactly what was filed.
 - **Unbrowse, as your account.** Once you sign in with Privy and link your wallet to the node, the node also sends the
   site three events while telemetry is on: it started, it was linked, it was unlinked. Each is signed by the node's key
@@ -70,7 +77,7 @@ shared. Check what you list before you list it.
 ## Your choices
 
 You can turn usage telemetry off with `unbrowse-node telemetry off` or `UNBROWSE_TELEMETRY=0` (bug reports stop with
-it), turn bug reports alone off with `unbrowse-node reports off` or `UNBROWSE_REPORTS=0`, turn passkeys off
+it), turn bug reports alone off with `unbrowse-node reports off` (a running node stops at once) or `UNBROWSE_REPORTS=0`, turn passkeys off
 with `unbrowse-node passkey off` (or never for one site with `passkey never <site>`), run the node without joining the
 network, turn off learning, keep routes unlisted, delist a route, or stop
 the node. Delisting removes a route from future searches but not from copies other nodes already hold or from the

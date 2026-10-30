@@ -4,7 +4,8 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
-export function d1({ fails = false } = {}) {
+/** `fails`: every call throws, as D1 down. `failOn(sql)`: the calls whose SQL it says yes to throw, as one write lost. */
+export function d1({ fails = false, failOn = () => false } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
   const statement = (sql, values = []) => ({
@@ -12,16 +13,16 @@ export function d1({ fails = false } = {}) {
     values,
     bind: (...v) => statement(sql, v),
     async first() {
-      if (fails) throw new Error("D1 is down");
+      if (fails || failOn(sql)) throw new Error("D1 is down");
       return db.prepare(sql).get(...values) ?? null;
     },
     async run() {
-      if (fails) throw new Error("D1 is down");
+      if (fails || failOn(sql)) throw new Error("D1 is down");
       const r = db.prepare(sql).run(...values);
       return { success: true, meta: { changes: Number(r.changes) } };
     },
     async all() {
-      if (fails) throw new Error("D1 is down");
+      if (fails || failOn(sql)) throw new Error("D1 is down");
       return { results: db.prepare(sql).all(...values) };
     },
   });
