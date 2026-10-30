@@ -90,8 +90,8 @@ the assertion messages and the deferred list are in `harness.md`.
 | `boot-failures-heal-without-restart` | H (#61) | workload `eventually_network_recovers` |
 | `claim-loop-runs-while-off-the-peer-network` | H (#61) | owner driver turns `peer_network` off; `eventually_lines_claimed` doesn't turn it back on |
 | `kept-manifest-pair-never-lowers-min-version` | H (#61) | deferred: the update path isn't in this topology |
-| `every-listed-entry-is-served-even-when-its-body-is-shared` (new, found on the deck) | **C** (local run): the second of two entries with one body is never served | deferred: fixture bodies made distinct (`properties/every-listed-entry-is-served-even-when-its-body-is-shared.md`) |
-| `a-site-listed-by-nodes-booting-together-is-found` (new, found on the deck) | **C** (local run): callers found no listing for 10+ min until they restarted | workload `eventually_network_recovers`; setup works around it (`properties/a-site-listed-by-nodes-booting-together-is-found.md`) |
+| `every-listed-entry-is-served-even-when-its-body-is-shared` (new, found on the deck) | H (fixed on `harness-defects`: a release is decided by the voucher's own entry) | workload `parallel_driver_call` (`call_lookup`: route-lookup and route-cart list one body); app test `share::every_listed_entry_is_served_even_when_its_body_is_shared` |
+| `a-site-listed-by-nodes-booting-together-is-found` (new, found on the deck) | H (fixed on `harness-defects`: "not listed" is retried on a short backoff, records held, re-announced while the table is small) | workload `eventually_network_recovers`, setup lists at once; SUT `node.rs`; net test `liveness::a_site_listed_by_nodes_booting_together_is_found` |
 
 ## A. Settlement and money
 

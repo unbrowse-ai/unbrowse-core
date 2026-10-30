@@ -56,3 +56,27 @@ routes about a minute after the nodes' APIs answered.
 
 - Should a refusal for "not registered" be shorter, or re-checked when the peer's metadata appears (a `MetadataSet`
   for its identity)? Should a node re-announce its sites when a refused peer is admitted?
+
+## Confirmed and fixed (branch `harness-defects`, from ddb3b462)
+
+Two net-crate tests in `crates/net/tests/liveness.rs` showed the mechanism on the code before the fix:
+
+- `a_site_listed_by_nodes_booting_together_is_found`: two registered nodes form a network; a third dials them
+  before it is registered (each reads it `Standing::Refused`), then registers and provides a site at once. Neither
+  caller's `find` named it within 45 s ("timed out"): the refusal for "not registered" stood its full `refusal_ttl`.
+- `what_a_node_announced_before_it_was_listed_is_found_once_it_is`: the same with `refusal_ttl` cut to 5 s and AutoNAT
+  dial-backs off (`probe` = 1 h), the site provided while refused and never again. Still not found in 45 s: once the
+  refusal lapsed nothing asked the peer again (only a new connection, a provider record or an `admit` does), and the
+  record it sent was dropped. With AutoNAT on, its dial-back's new connection is what re-judged the peer.
+
+The fix (`crates/net/src/node.rs`):
+
+- A refusal for `Unregistered` or `NotItsNode` stands `UNLISTED_RETRY` (3 s), doubling to `UNLISTED_RETRY_MAX`
+  (300 s), and the peer is asked again when it lapses while still connected. Other refusals keep `refusal_ttl`.
+- Provider records from such a peer are held (within the held bounds) and kept if it is admitted.
+- On first admitting a peer, and every `REANNOUNCE_EVERY` (300 s), a node whose table holds fewer than k peers
+  announces again every record it provides.
+- A hello that failed while the peer stays connected is asked again (`UNREAD_RETRY`) rather than left unjudged.
+
+New SUT assertion: `Sometimes` "a peer turned away as not listed was admitted once the registry listed it". The
+workload's setup no longer waits for `peer-published.json` and `refusal_ttl`; it lists as soon as the nodes answer.
