@@ -7,8 +7,7 @@
 //! The same sign-in starts the node's sponsored actions. On a live chain, when the node's key can't pay its gas, the
 //! page is opened with `&sponsor=<chain id>`: once the link is signed, the page signs the owner up with the site's
 //! sponsor, with the owner's Privy tokens, which the node never sees. The sponsor pays the gas of the node's first three
-//! writes (its identity, its metadata, its first deposit) and, once the owner has funded the node's own $5.00 deposit,
-//! grants $0.10 of trial credit (`sponsor::credit_tick`). No USDC the owner could spend reaches the node. The node then
+//! writes (its identity, its metadata, its first deposit). No USDC the owner could spend reaches the node. The node then
 //! reads the sponsor's terms, has its key delegated to the network's account contract (`sponsor::delegate`), waits a
 //! bounded time for the chain to show it, and carries on with what was waiting on gas: registering its identity and
 //! saying where it is, each paid by the sponsor (`sponsor::relay`). Everything after its three writes it pays itself.
@@ -165,7 +164,7 @@ pub fn status(node: St) -> Result<Value, String> {
 /// `funding`: whether this node needs the sponsored start: on a live chain, the gas its own key has and about what a
 /// write needs, when it has less (`short`, null on the devnet and whenever the key can pay), its address, what the
 /// owner sends USDC to, and where it stands with the sponsor (`sponsor`): whether its key is set up for sponsored
-/// writes, the writes it has left, its trial credit and the eligibility deposit that earns it.
+/// writes, the writes it has left, and its deposit against the floor it keeps.
 pub async fn funding(node: St<'_>) -> Result<Value, String> {
     let short = needs_funds(node).await?;
     let live = node.chain.network().map(|n| n.name);
@@ -252,7 +251,7 @@ fn funded(node: St) {
         ms: None,
         unb: None,
         tx: None,
-        note: Some("The network pays the gas of this node's first three writes: its identity, its metadata, and its first deposit. Send it 5 USDC of your own for that deposit, which stays yours as your agents' call deposit, and it gets 0.10 USDC of trial credit. Everything after the three needs your own gas".into()),
+        note: Some("The network pays the gas of this node's first three writes: its identity, its metadata, and its first deposit. Send it USDC of your own for that deposit, which stays yours as your agents' call deposit. Everything after the three needs your own gas".into()),
     });
     crate::autolist::retry_now();
     FUNDED.notify_waiters();

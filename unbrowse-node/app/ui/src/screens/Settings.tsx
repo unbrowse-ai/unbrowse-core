@@ -76,13 +76,7 @@ export function Settings() {
               if (!Number.isFinite(n) || n < 0) return setError("The deposit to keep is a sum of USDC, zero or more.");
               if (n !== (s.deposit_floor_usdc ?? 0.5)) save({ deposit_floor_usdc: n });
             }}
-            hint="On a live chain, USDC you send your node's wallet moves into the deposit agents pay from, up to this (the first time, the whole 5 USDC deposit that earns trial credit); 0 never moves it"
-          />
-          <ToggleRow
-            label="Serve fetches paid from trial credit"
-            hint="A newcomer's fetch paid from their trial credit pays your node nothing. On: your node serves it anyway. Off: it declines any payer holding trial credit."
-            checked={s.serve_credit_fetches ?? true}
-            onChange={(v) => save({ serve_credit_fetches: v })}
+            hint="On a live chain, USDC you send your node's wallet moves into the deposit agents pay from, up to this; 0 never moves it"
           />
         </Section>
         <WalletSection />

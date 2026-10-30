@@ -307,6 +307,28 @@
             }
           ]
         },
+        "truncated": {
+          "anyOf": [
+            {
+              "$ref": "#/types/Truncated"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ignored_inputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "network": {
           "type": "object",
           "properties": {
@@ -358,7 +380,8 @@
         "paid_usdc",
         "paid_unb",
         "possible_commit",
-        "retry"
+        "retry",
+        "truncated"
       ],
       "additionalProperties": false
     },
@@ -446,6 +469,35 @@
       ],
       "additionalProperties": false
     },
+    "Cut": {
+      "title": "Cut",
+      "type": "object",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "kept": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "unit": {
+          "type": "string",
+          "enum": [
+            "items",
+            "chars"
+          ]
+        }
+      },
+      "required": [
+        "at",
+        "kept",
+        "total",
+        "unit"
+      ],
+      "additionalProperties": false
+    },
     "Deployment": {
       "title": "Deployment",
       "type": "object",
@@ -464,6 +516,12 @@
         },
         "settlement": {
           "type": "string"
+        },
+        "dnssec": {
+          "type": "string"
+        },
+        "escrow_wait": {
+          "type": "integer"
         },
         "delegate": {
           "type": "string"
@@ -484,6 +542,8 @@
         "unb",
         "pool",
         "settlement",
+        "dnssec",
+        "escrow_wait",
         "delegate",
         "chain_id",
         "block",
@@ -1889,9 +1949,6 @@
         },
         "claim_gas_share": {
           "type": "number"
-        },
-        "serve_credit_fetches": {
-          "type": "boolean"
         }
       },
       "required": [
@@ -1915,8 +1972,7 @@
         "max_fetch_usdc",
         "deposit_floor_usdc",
         "gas_reserve_usdc",
-        "claim_gas_share",
-        "serve_credit_fetches"
+        "claim_gas_share"
       ],
       "additionalProperties": false
     },
@@ -2308,29 +2364,8 @@
             ]
           }
         },
-        "credit_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "credit_offer_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "credit_owed_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "deposit_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
+        "deposit_floor_usdc": {
+          "type": "number"
         },
         "deposited_usdc": {
           "type": [
@@ -2344,19 +2379,7 @@
             "null"
           ]
         },
-        "eligible": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
         "refused": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "credit_refused": {
           "type": [
             "string",
             "null"
@@ -2378,16 +2401,46 @@
         "writes_used",
         "writes_left",
         "left",
-        "credit_usdc",
-        "credit_offer_usdc",
-        "credit_owed_usdc",
-        "deposit_usdc",
+        "deposit_floor_usdc",
         "deposited_usdc",
         "fund_usdc",
-        "eligible",
         "refused",
-        "credit_refused",
         "error"
+      ],
+      "additionalProperties": false
+    },
+    "Truncated": {
+      "title": "Truncated",
+      "type": "object",
+      "properties": {
+        "kept_bytes": {
+          "type": "integer"
+        },
+        "total_bytes": {
+          "type": "integer"
+        },
+        "cuts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/Cut"
+          }
+        },
+        "whole": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kept_bytes",
+        "total_bytes",
+        "cuts",
+        "whole",
+        "note"
       ],
       "additionalProperties": false
     },
@@ -2559,9 +2612,6 @@
         "deposit": {
           "type": "number"
         },
-        "credit": {
-          "type": "number"
-        },
         "pending_withdrawal": {
           "type": "number"
         },
@@ -2585,6 +2635,9 @@
         },
         "bond_join_epoch": {
           "type": "integer"
+        },
+        "bond_left": {
+          "type": "boolean"
         },
         "join_price": {
           "type": "number"
@@ -2647,7 +2700,6 @@
         "held",
         "unb_held",
         "deposit",
-        "credit",
         "pending_withdrawal",
         "withdraw_epoch",
         "bond_filled",
@@ -2656,6 +2708,7 @@
         "bond_unbonding",
         "bond_unbond_epoch",
         "bond_join_epoch",
+        "bond_left",
         "join_price",
         "earned",
         "vesting",
@@ -2742,6 +2795,7 @@
       "args": [
         "goal",
         "inputs",
+        "session",
         "url"
       ],
       "required": [
@@ -2768,6 +2822,10 @@
               "type": "string"
             },
             "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent."
+          },
+          "session": {
+            "type": "string",
+            "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session."
           }
         },
         "required": [
@@ -2786,6 +2844,7 @@
       "args": [
         "do",
         "goal",
+        "session",
         "site"
       ],
       "required": [
@@ -2813,6 +2872,10 @@
           "goal": {
             "type": "string",
             "description": "What you're doing here, e.g. 'post a listing': the node names what it learns from this browsing after it."
+          },
+          "session": {
+            "type": "string",
+            "description": "Which of your browsing sessions this is: each session has its own tab in a site's browser, so agents browsing the same site at once each read and drive their own page. Over MCP your client's session is used already; name one to keep several pages apart, or (over HTTP) to keep your page apart from other agents on your key. The SDKs send one per client."
           }
         },
         "required": [
@@ -3990,9 +4053,6 @@
               },
               "claim_gas_share": {
                 "type": "number"
-              },
-              "serve_credit_fetches": {
-                "type": "boolean"
               }
             },
             "required": [

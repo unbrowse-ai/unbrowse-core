@@ -313,8 +313,7 @@ fn spend(agent: Address, nonce: FixedBytes<32>, voucher_epoch: u64, epoch: u64) 
 
 /// Checks a body voucher as a server must before it releases the body (R3.11, R7.5): what it says (`check_body_voucher`),
 /// that the payer authorised the agent and the key is neither revoked nor expired, that the payer's deposit, less any
-/// withdrawal it asked for, covers the fee, that the node serves fetches trial credit may pay
-/// (`Settings::serve_credit_fetches`), that its epoch is this one or the last, and that it hasn't paid for a body
+/// withdrawal it asked for, covers the fee, that its epoch is this one or the last, and that it hasn't paid for a body
 /// already. Then it is spent.
 pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256) -> Result<(), String> {
     let d = chain.deployed()?;
@@ -322,10 +321,6 @@ pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id
     chain::check_agent(chain, v.payer, v.agent).await?;
     if chain::spendable(chain, v.payer).await? < v.amount {
         return Err("the payer's deposit doesn't cover the fee".into());
-    }
-    // A fee paid from trial credit pays nobody (R9.22): a node set to decline those serves no payer holding credit.
-    if !crate::store::load_settings().serve_credit_fetches && chain::credit_of(chain, v.payer).await? > 0.0 {
-        return Err("this node doesn't serve fetches paid from trial credit, which pay it nothing; the payer can fetch from another server".into());
     }
     let epoch = chain::current_epoch(chain).await?;
     if !claimable(v.epoch, epoch) {
