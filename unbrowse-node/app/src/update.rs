@@ -140,9 +140,26 @@ fn kept() -> Option<Manifest> {
     kept_by(RELEASE_KEY, &versions())
 }
 
+/// The kept manifest and its signature, in one file: written whole or not at all (`keep`), so the pair is always one
+/// release's, and a node stopped mid-write still holds the newest it kept.
+#[derive(Serialize, Deserialize)]
+struct KeptManifest {
+    /// The manifest's bytes as signed, in hex.
+    manifest: String,
+    sig: String,
+}
+
+const KEPT: &str = "kept-manifest.json";
+
 fn kept_by(key: &str, dir: &Path) -> Option<Manifest> {
-    let m = std::fs::read(dir.join("manifest.json")).ok()?;
-    let sig = std::fs::read_to_string(dir.join("manifest.sig")).ok()?;
+    let (m, sig) = match std::fs::read(dir.join(KEPT)) {
+        Ok(text) => {
+            let k: KeptManifest = serde_json::from_slice(&text).ok()?;
+            (hex::decode(k.manifest).ok()?, k.sig)
+        }
+        // Kept by a release before the pair shared a file.
+        Err(_) => (std::fs::read(dir.join("manifest.json")).ok()?, std::fs::read_to_string(dir.join("manifest.sig")).ok()?),
+    };
     verify(&m, &sig, key).ok()
 }
 
@@ -361,9 +378,12 @@ fn keep(pkg: &[u8], m: &Manifest, key: &str, versions: &Path) -> Result<(), Stri
     if kept_by(key, versions).is_some_and(|k| newer(&k.version, &m.version)) {
         return Ok(());
     }
-    std::fs::create_dir_all(versions).map_err(|e| e.to_string())?;
+    let k = KeptManifest { manifest: hex::encode(read_file(pkg, "manifest.json")?), sig: String::from_utf8_lossy(&read_file(pkg, "manifest.sig")?).into_owned() };
+    store::write_json(&versions.join(KEPT), &k)?;
+    // The pair as an older release kept it goes: read in place of the file above whenever that is missing, a torn
+    // one would hold the minimum back.
     for f in ["manifest.json", "manifest.sig"] {
-        std::fs::write(versions.join(f), read_file(pkg, f)?).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(versions.join(f));
     }
     Ok(())
 }
@@ -544,6 +564,39 @@ mod tests {
         let reg = serve("13.1.5", vec![tgz(&[("package/manifest.json", &old, 0o644), ("package/manifest.sig", old_sig.as_bytes(), 0o644)])]);
         assert!(check(&reg, &public, "13.2.0", "linux-x64", &versions).unwrap().is_none());
         assert_eq!(kept_by(&public, &versions).unwrap().min_version, "13.1.0");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The kept manifest and its signature are one file, replaced whole: a write the node was stopped in (the pair as
+    /// an older release wrote it, cut short; a file left half-written beside it) leaves the newest kept release's
+    /// `min_version` standing, and an older release, signed and all, still can't lower it.
+    #[test]
+    fn kept_manifest_pair_never_lowers_min_version() {
+        let home = std::env::temp_dir().join(format!("unbrowse-update-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let versions = home.join("versions");
+        let (k, public) = key();
+        let signed = |version: &str, min: &str| {
+            let m = serde_json::to_vec(&Manifest { version: version.into(), min_version: min.into(), platforms: BTreeMap::new() }).unwrap();
+            let sig = hex::encode(k.sign(&m).to_bytes());
+            tgz(&[("package/manifest.json", &m, 0o644), ("package/manifest.sig", sig.as_bytes(), 0o644)])
+        };
+        let reg = serve("13.2.0", vec![signed("13.2.0", "13.1.0")]);
+        assert!(check(&reg, &public, "13.2.0", "linux-x64", &versions).unwrap().is_none());
+        assert_eq!(kept_by(&public, &versions).unwrap().min_version, "13.1.0");
+        // What a stop mid-write leaves: an emptied manifest beside a signature that no longer matches it, and a
+        // half-written file that never took the kept one's place.
+        std::fs::write(versions.join("manifest.json"), b"").unwrap();
+        std::fs::write(versions.join("manifest.sig"), b"00").unwrap();
+        std::fs::write(versions.join(format!("{KEPT}.1.0.tmp")), b"{\"manifest\":\"7b").unwrap();
+        assert_eq!(kept_by(&public, &versions).unwrap().min_version, "13.1.0", "the kept pair still reads whole");
+        let reg = serve("13.1.5", vec![signed("13.1.5", "13.0.0")]);
+        assert!(check(&reg, &public, "13.2.0", "linux-x64", &versions).unwrap().is_none());
+        assert_eq!(kept_by(&public, &versions).unwrap().min_version, "13.1.0", "an older release never lowers it");
+        // A newer one replaces it, whole.
+        let reg = serve("13.3.0", vec![signed("13.3.0", "13.2.0")]);
+        assert!(check(&reg, &public, "13.3.0", "linux-x64", &versions).unwrap().is_none());
+        assert_eq!(kept_by(&public, &versions).unwrap().min_version, "13.2.0");
         let _ = std::fs::remove_dir_all(&home);
     }
 
