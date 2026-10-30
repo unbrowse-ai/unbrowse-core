@@ -28,7 +28,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
-use alloy::network::EthereumWallet;
 use alloy::primitives::{keccak256, Address, Bytes, FixedBytes, U256};
 use alloy::providers::{Provider, WalletProvider};
 use alloy::signers::local::PrivateKeySigner;
@@ -888,24 +887,24 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
 }
 
 /// About what one of the node's ordinary writes takes: the gas below which the owner is told the node can't pay for
-/// its writes (`gas_short`). Each write is still checked against its own estimate as it is sent (`can_pay`), and a
+/// its writes (`gas_short`). Each write is still checked against its own estimate as it is sent (`short_of`), and a
 /// claim is sized to what the node holds (`claim_fits`).
-const WRITE_GAS: u64 = 1_000_000;
+pub(crate) const WRITE_GAS: u64 = 1_000_000;
 /// The gas deploying the tokens, the pool, seeding it and Settlement take together, with room.
 const DEPLOY_GAS: u64 = 14_000_000;
 
 /// A provider that signs as `signer`, paying its own gas. Nothing is checked ahead: each write checks its own gas as
 /// it is sent (`rpc::mined!`).
-pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + WalletProvider + Clone, String> {
+pub(crate) async fn as_signer(signer: PrivateKeySigner) -> Result<impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone, String> {
     paying(signer, 0).await
 }
 
 /// The same, once the signer can pay for `gas` ahead of the writes it is for (a deploy's several). On the devnet
 /// Anvil's own cheat tops it up when it runs low; on a live network the gas is real and the signer's own, so one that
 /// can't pay is told where to get it, and nothing is sent.
-async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + WalletProvider + Clone, String> {
+async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone, String> {
     let me = signer.address();
-    let p = ProviderBuilder::new().wallet(EthereumWallet::from(signer)).connect_http(url());
+    let p = ProviderBuilder::new().wallet(signer).connect_http(url());
     let bal = p.get_balance(me).await.map_err(|e| e.to_string())?;
     match live() {
         Some(l) => {
@@ -928,24 +927,34 @@ async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + Wa
 }
 
 /// Whether `me` can pay for the write `call` on a live network: its own estimate, at twice the gas price the node's
-/// fee estimates go up to. Checked as each write is sent (`rpc::mined!`), so a write is refused, and the owner told
-/// where to get gas, only when it is that write the node can't pay for. A write whose estimate fails is left to fail
-/// as it is sent, with the chain's own reason. Nothing is checked on the devnet, where Anvil tops the signer up.
-pub(crate) async fn can_pay<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<(), String>
+/// fee estimates go up to. Checked as each write is sent (`rpc::mined!`), so a write goes to the sponsor, or is
+/// refused and the owner told where to get gas, only when it is that write the node can't pay for. A write whose
+/// estimate fails is left to fail as it is sent, with the chain's own reason. Nothing is checked on the devnet, where
+/// Anvil tops the signer up. What the node is short of, said as the owner is told it; `None` when it can pay.
+pub(crate) async fn short_of<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<Option<String>, String>
 where
     P: Provider + Clone,
     D: alloy::contract::CallDecoder + Clone,
 {
-    let Some(l) = live() else { return Ok(()) };
-    let Ok(gas) = call.clone().from(me).estimate_gas().await else { return Ok(()) };
+    let Some(l) = live() else { return Ok(None) };
+    let Ok(gas) = call.clone().from(me).estimate_gas().await else { return Ok(None) };
     let p = &call.provider;
     let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
     let need = U256::from(price) * U256::from(gas) * U256::from(2u64);
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
-    if have < need {
-        return Err(needs_gas(l.net, me, have, need));
+    Ok((have < need).then(|| needs_gas(l.net, me, have, need)))
+}
+
+/// Whether the write `call` would go out now: the node pays for it, or the sponsor would (`sponsor::would_relay`).
+pub(crate) async fn can_send<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<(), String>
+where
+    P: Provider + Clone,
+    D: alloy::contract::CallDecoder + Clone,
+{
+    match short_of(call, me).await? {
+        None => Ok(()),
+        Some(short) => crate::sponsor::would_relay(call, me, short).await,
     }
-    Ok(())
 }
 
 /// What the node's key can't pay, on a live network: the gas it has and about what one write needs, when it has less.
@@ -973,7 +982,7 @@ pub struct GasShort {
 
 /// What an address that can't pay a write's gas on a live network is told: how much it has, about how much the write
 /// needs, and where it gets more. Arc's gas is USDC, 18 decimals at the native level.
-fn needs_gas(net: &arc::Network, who: Address, have: U256, need: U256) -> String {
+pub(crate) fn needs_gas(net: &arc::Network, who: Address, have: U256, need: U256) -> String {
     let get = match net.faucet {
         Some(f) => format!("get {} USDC (its gas) for {who:#x} from {f}", net.name),
         None => format!("send USDC (its gas) to {who:#x} on {}", net.name),
@@ -1105,6 +1114,8 @@ pub struct WalletView {
     pub held: f64,
     pub unb_held: f64,
     pub deposit: f64,
+    /// The fee credit left (`creditOf`): route fees only, spent before the deposit, never withdrawn.
+    pub credit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
     /// The wallet's one entry bond (§33.2), all in UNB: what it has posted and withheld, its target, its base (join)
@@ -1165,6 +1176,7 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         held: d.usdc_f(held),
         unb_held: unb_f(unb_held),
         deposit: d.usdc_f(acct.balance),
+        credit: d.usdc_f(s.creditOf(me).call().await.map_err(|e| e.to_string())?),
         pending_withdrawal: d.usdc_f(acct.pending),
         withdraw_epoch: acct.availableAt,
         bond_filled: unb_f(bond.filled),
@@ -1257,7 +1269,7 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
 
 /// Approves the Settlement to pull `amount` of `token` (USDC for deposits, UNB for the bond) from the owner, if it
 /// can't already. USDC and UNB share the ERC-20 allowance ABI.
-async fn approve(p: &(impl Provider + WalletProvider), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
+async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
     let t = UNB::new(token, p);
     let allowed = t.allowance(me, settlement).call().await.map_err(|e| e.to_string())?;
     if allowed < amount {
@@ -1298,11 +1310,11 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     Ok(tx)
 }
 
-/// On a live chain with Settlement, moves Settlement's USDC that the node's wallet holds into its deposit while the
-/// deposit is below `floor`: as much as brings it up to the floor, no more, so USDC the owner keeps in the wallet for
-/// something else stays there. This is how the start grant, which the faucet can only send to the wallet (a deposit
-/// credits whoever sends it), becomes what agents pay their first fetches from. One deposit a call; the devnet's
-/// owner deposits by hand. What it deposited, if anything.
+/// On a live chain with Settlement, moves Settlement's USDC that the node's wallet holds into its deposit while what
+/// agents can pay from, the fee credit and the deposit together, is below `floor`: as much as brings it up to the
+/// floor, no more, so USDC the owner keeps in the wallet for something else stays there, and an owner whose sign-up
+/// credit covers the floor deposits nothing. It moves only USDC the wallet holds: a node with none deposits nothing.
+/// One deposit a call; the devnet's owner deposits by hand. What it deposited, if anything.
 ///
 /// When the deployment's USDC is the chain's gas token (the network's own USDC interface, `arc::Network::usdc`), the
 /// wallet's USDC and its gas are one balance: `reserve` of it always stays for gas, and never less than a full claim
@@ -1316,7 +1328,8 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
-    let deposited = LeanSettlement::new(d.settlement, &p).account(me).call().await.map_err(|e| e.to_string())?.balance;
+    let s = LeanSettlement::new(d.settlement, &p);
+    let deposited = s.account(me).call().await.map_err(|e| e.to_string())?.balance.saturating_add(s.creditOf(me).call().await.map_err(|e| e.to_string())?);
     let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     // Both in the deployment's USDC units: the reserve rounded up, so at least it stays for gas, and the floor down.
     let held = if gas_is_usdc(net, &d) {
@@ -2063,7 +2076,7 @@ pub fn claim_due(lines: usize, earners: usize, pays: f64, price: u128, share: f6
 }
 
 /// The most lines one claim may carry that `have` (wei) pays for at a gas price of `price`, by `CLAIM_GAS` at twice
-/// the price, as each write is checked (`can_pay`), up to `CLAIM_BATCH`; `earners(n)` is how many wallets the first
+/// the price, as each write is checked (`short_of`), up to `CLAIM_BATCH`; `earners(n)` is how many wallets the first
 /// `n` lines pay. Zero when it can't pay for one.
 pub fn claim_fits(have: U256, price: u128, earners: impl Fn(usize) -> usize) -> usize {
     let at = U256::from(price) * U256::from(2u64);
@@ -2077,13 +2090,20 @@ pub fn claim_reserve(price: u128) -> U256 {
     U256::from(price) * U256::from(CLAIM_GAS.of(CLAIM_BATCH, 2)) * U256::from(2u64)
 }
 
-/// How many of `lines` the next claim `p` signs may carry: on a live network, what the signer's gas pays for, so a
-/// short balance sends a smaller batch rather than none; an error saying where to get gas when it can't pay for one.
-/// The devnet's Anvil tops the signer up, so a full batch there.
-async fn claim_size(p: &impl Provider, me: Address, lines: &[LeanSettlement::Line]) -> Result<usize, String> {
+/// How many of `lines` the next claim `p` signs may carry: on a live network, what the signer's gas pays for, or the
+/// sponsor's budget left for it where the sponsor pays for claims and the node's own gas is less, so a short balance
+/// sends a smaller batch rather than none; an error saying where to get gas when it can't pay for one. The devnet's
+/// Anvil tops the signer up, so a full batch there.
+async fn claim_size(p: &impl Provider, me: Address, d: &Deployment, lines: &[LeanSettlement::Line]) -> Result<usize, String> {
     let Some(l) = live() else { return Ok(CLAIM_BATCH.min(lines.len())) };
     let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
-    let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
+    let own = p.get_balance(me).await.map_err(|e| e.to_string())?;
+    use alloy::sol_types::SolCall;
+    let claim = LeanSettlement::claimBatchCall::SELECTOR;
+    let have = match crate::sponsor::budget_for(me, d.settlement, claim.into()).await {
+        Some(left) => own.max(left),
+        None => own,
+    };
     let first = |n: usize| earners(&lines[..n.min(lines.len())]);
     match claim_fits(have, price, first).min(lines.len()) {
         0 => Err(needs_gas(l.net, me, have, U256::from(price) * U256::from(CLAIM_GAS.of(1, first(1))) * U256::from(2u64))),
@@ -2136,7 +2156,9 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let open: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
     let paid = s.claimedOf(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?;
     let cap = s.termsFor(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?.capPerEpoch;
-    let mut room = s.account(v.payer).call().await.map_err(|e| e.to_string())?.balance;
+    // A claim draws on the payer's fee credit first, then its whole deposit.
+    let credit = s.creditOf(v.payer).call().await.map_err(|e| e.to_string())?;
+    let mut room = s.account(v.payer).call().await.map_err(|e| e.to_string())?.balance.saturating_add(credit);
     let mut under_cap = cap.saturating_sub(paid);
     let mut under_voucher = v.cumulative.saturating_sub(paid);
     for i in open {
@@ -2181,14 +2203,14 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         // Sized as each batch goes, from the gas left after the last: by the model, then halved while the batch's own
         // estimate is more than the node can pay.
         let ahead: Vec<_> = rest.iter().map(|&i| run.lines[i].clone()).collect();
-        let mut size = match claim_size(&p, me, &ahead).await {
+        let mut size = match claim_size(&p, me, &d, &ahead).await {
             Ok(n) => n,
             Err(e) => {
                 failed.get_or_insert(e);
                 break;
             }
         };
-        while size > 1 && can_pay(&batch_of(&rest[..size]), me).await.is_err() {
+        while size > 1 && can_send(&batch_of(&rest[..size]), me).await.is_err() {
             size /= 2;
         }
         let (batch, after) = rest.split_at(size);
@@ -2403,14 +2425,14 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
     let mut rest = &todo[..];
     while !rest.is_empty() {
         let ahead: Vec<_> = rest.iter().map(PaidLine::line).collect();
-        let mut size = match claim_size(&p, me, &ahead).await {
+        let mut size = match claim_size(&p, me, &d, &ahead).await {
             Ok(n) => n,
             Err(e) => {
                 failed = Some(e);
                 break;
             }
         };
-        while size > 1 && can_pay(&batch_of(&rest[..size]), me).await.is_err() {
+        while size > 1 && can_send(&batch_of(&rest[..size]), me).await.is_err() {
             size /= 2;
         }
         let (part, after) = rest.split_at(size);
@@ -2490,11 +2512,23 @@ pub async fn withdraw_vested(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Res
     Ok(Some(tx))
 }
 
-/// What a payer can still be drawn on for: its deposit less any withdrawal it has asked for.
+/// What a payer can still be drawn on for: its fee credit (`creditOf`), which a claim spends first, and its deposit
+/// less any withdrawal it has asked for.
 pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).spendable(payer).call().await.map_err(|e| e.to_string())
+    let s = LeanSettlement::new(d.settlement, &p);
+    let deposit = s.spendable(payer).call().await.map_err(|e| e.to_string())?;
+    let credit = s.creditOf(payer).call().await.map_err(|e| e.to_string())?;
+    Ok(deposit.saturating_add(credit))
+}
+
+/// The fee credit a payer has left: route fees only, granted by the platform at sign-up, spent before the deposit and
+/// never withdrawn.
+pub async fn credit_of(chain: &Chain, payer: Address) -> Result<f64, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).creditOf(payer).call().await.map(|c| d.usdc_f(c)).map_err(|e| e.to_string())
 }
 
 /// The same, in whole USDC.
@@ -2637,7 +2671,7 @@ pub async fn check_agent(chain: &Chain, payer: Address, agent: Address) -> Resul
 #[cfg(test)]
 pub(crate) async fn stand_in_usdc(rpc: &str, at: Address, decimals: u8) -> PrivateKeySigner {
     let owner = PrivateKeySigner::random();
-    let p = ProviderBuilder::new().wallet(EthereumWallet::from(owner.clone())).connect_http(rpc.parse().unwrap());
+    let p = ProviderBuilder::new().wallet(owner.clone()).connect_http(rpc.parse().unwrap());
     let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (owner.address(), gas_units(1.0))).await.unwrap();
     let made = USDC::deploy_builder(&p, decimals).send().await.unwrap().get_receipt().await.unwrap().contract_address.unwrap();
     let code = p.get_code_at(made).await.unwrap();
@@ -2655,7 +2689,7 @@ pub(crate) async fn stand_in_usdc(rpc: &str, at: Address, decimals: u8) -> Priva
 /// Test only: `amount` whole USDC minted to `to` by the owner of the stand-in USDC at `token`, in its own decimals.
 #[cfg(test)]
 pub(crate) async fn mint_stand_in(rpc: &str, owner: &PrivateKeySigner, token: Address, to: Address, amount: f64) {
-    let p = ProviderBuilder::new().wallet(EthereumWallet::from(owner.clone())).connect_http(rpc.parse().unwrap());
+    let p = ProviderBuilder::new().wallet(owner.clone()).connect_http(rpc.parse().unwrap());
     let t = USDC::new(token, &p);
     let units = usdc_units(amount, t.decimals().call().await.unwrap());
     assert!(t.faucet(to, units).send().await.unwrap().get_receipt().await.unwrap().status(), "minting the stand-in USDC");
@@ -2753,13 +2787,14 @@ mod tests {
         assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"), "with Settlement too");
     }
 
-    /// The start grant lands in the node's wallet (the faucet can't deposit for it); the node moves the USDC into its
-    /// deposit, up to the floor, once a call, on a live chain only. Here with a test USDC of the network's own making
-    /// (18 decimals), whose balance is apart from the gas, so none of it is held back.
-    /// `cargo test -p unbrowse-node-app the_start_grant -- --ignored` (needs Anvil).
+    /// USDC an owner sends to the node's address lands in its wallet (a deposit credits whoever sends it); the node
+    /// moves it into its deposit, up to the floor, once a call, on a live chain only, counting its fee credit toward
+    /// the floor. Here with a test USDC of the network's own making (18 decimals), whose balance is apart from the gas,
+    /// so none of it is held back.
+    /// `cargo test -p unbrowse-node-app top_up -- --ignored` (needs Anvil).
     #[tokio::test]
     #[ignore = "needs Anvil"]
-    async fn the_start_grant_landing_in_the_wallet_becomes_the_deposit() {
+    async fn usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor() {
         let _one = crate::testchain::one_at_a_time().await;
         crate::testchain::home("top-up");
         let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
@@ -2783,17 +2818,17 @@ mod tests {
         chain.start().await.expect("the node on its live chain");
         assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "nothing in the wallet, nothing to move");
 
-        // The grant: 0.25 of gas and 0.5 of Settlement's USDC, sent to the node's address.
+        // The owner sends 0.25 of gas and 0.5 of Settlement's USDC to the node's address.
         let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
         let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(0.25))).await.unwrap();
-        // The faucet's transfer, as a mint from the test USDC its key owns: the node's wallet ends up holding it.
+        // The transfer, as a mint from the test USDC the operator's key owns: the node's wallet ends up holding it.
         async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
             let p = as_signer(owner_signer(operator)?).await?;
             let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
             Ok(())
         }
         send_usdc(&operator, &d, me, 0.5).await.unwrap();
-        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "the grant becomes the deposit");
+        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "the wallet's USDC becomes the deposit");
         let s = LeanSettlement::new(d.settlement, &p);
         assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(0.5));
         assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::ZERO);
@@ -2802,20 +2837,34 @@ mod tests {
         assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "the deposit is at the floor");
         assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), Some(0.5), "up to a higher floor, and no more");
         assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), d.usdc_units(1.5));
+        // Fee credit counts toward the floor: with 1.0 deposited and 1.0 of credit, a floor of 2.0 is met, and the
+        // wallet's USDC stays the owner's.
+        async {
+            let op = as_signer(owner_signer(&operator).unwrap()).await.unwrap();
+            let _ = send_usdc(&operator, &d, owner_address(&operator).unwrap(), 1.0).await;
+            let _ = crate::rpc::mined!(USDC::new(d.usdc, &op).approve(d.settlement, U256::MAX), "approving");
+            let _ = crate::rpc::mined!(LeanSettlement::new(d.settlement, &op).grantCredit(me, d.usdc_units(1.0)), "granting credit");
+            Ok::<(), String>(())
+        }
+        .await
+        .unwrap();
+        assert_eq!(credit_of(&chain, me).await.unwrap(), 1.0);
+        assert_eq!(top_up(&chain, &node, 2.0, 0.25).await.unwrap(), None, "the credit and the deposit meet the floor");
+        assert_eq!(top_up(&chain, &node, 2.5, 0.25).await.unwrap(), Some(0.5), "only what the floor lacks past the credit");
         assert!(!gas_is_usdc(l.net, &d), "a test USDC of its own: its gas is apart, so no reserve is held back from it");
         let native = Deployment { usdc: l.net.usdc, ..d.clone() };
         assert!(gas_is_usdc(l.net, &native), "the network's own USDC is its gas");
         forget_live();
     }
 
-    /// The grant on the network's own USDC, 6 decimals at its fixed address: one native amount, 0.75, is the node's
-    /// gas and its deposit at once. The node moves 0.5 into the deposit and keeps 0.25 for gas. Anvil keeps the
-    /// native balance apart from the stand-in token, so the grant is given as 0.75 of each, standing in for the one
+    /// USDC an owner sends on the network's own USDC, 6 decimals at its fixed address: one native amount, here 0.75,
+    /// is the node's gas and its deposit at once. The node moves 0.5 into the deposit and keeps 0.25 for gas. Anvil
+    /// keeps the native balance apart from the stand-in token, so 0.75 of each is given, standing in for the one
     /// balance: the token side shows the split, and the native side that the deposit left the gas the reserve.
-    /// `cargo test -p unbrowse-node-app the_start_grant -- --ignored` (needs Anvil).
+    /// `cargo test -p unbrowse-node-app top_up -- --ignored` (needs Anvil).
     #[tokio::test]
     #[ignore = "needs Anvil"]
-    async fn the_start_grant_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest() {
+    async fn a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest() {
         let _one = crate::testchain::one_at_a_time().await;
         crate::testchain::home("top-up-native");
         let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
@@ -2838,7 +2887,7 @@ mod tests {
         let chain = Chain::default();
         chain.start().await.expect("the node on its live chain");
 
-        // One native grant of 0.75 USDC.
+        // The owner sends 0.75 USDC, one native amount.
         let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
         let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(0.75))).await.unwrap();
         mint_stand_in(&anvil.url(), &circle, net.usdc, me, 0.75).await;
@@ -2848,7 +2897,7 @@ mod tests {
         assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::from(250_000u64), "0.25 kept for gas");
         let gas = gas_f(p.get_balance(me).await.unwrap());
         assert!(gas > 0.74 && gas < 0.75, "the approve and the deposit paid their gas from it: {gas}");
-        println!("after the grant: deposit 0.5, wallet 0.25 USDC; the two writes took {} of gas", 0.75 - gas);
+        println!("after the top-up: deposit 0.5, wallet 0.25 USDC; the two writes took {} of gas", 0.75 - gas);
         // Nothing above the reserve is left to move, even toward a higher floor.
         assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), None, "the reserve stays for gas");
         forget_live();

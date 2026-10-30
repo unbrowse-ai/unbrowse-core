@@ -181,11 +181,21 @@ async fn blocked(node: &Node) -> Option<Blocked> {
         return Some(Blocked::NoSettlement { error });
     }
     match chain::gas_short(node.key().ok()?).await {
+        // A key set up for sponsored writes lists with the sponsor's gas while its budget lasts.
+        Ok(Some(_)) if sponsored(node).await => None,
         Ok(Some(g)) => Some(Blocked::NoGas { have: g.have, need: g.need, message: g.why }),
         // A chain that didn't answer: this pass lists nothing, the next asks again.
         Err(error) => Some(Blocked::NoSettlement { error }),
         Ok(None) => None,
     }
+}
+
+/// Whether the sponsor pays for this node's listings now (`sponsor::budget_for`).
+async fn sponsored(node: &Node) -> bool {
+    use alloy::sol_types::SolCall;
+    let (Ok(keys), Ok(d)) = (node.key(), node.chain.deployed()) else { return false };
+    let Ok(me) = chain::owner_address(keys) else { return false };
+    crate::sponsor::budget_for(me, d.settlement, chain::LeanSettlement::listEntryCall::SELECTOR.into()).await.is_some()
 }
 
 /// One pass of the background loop: lists the routes this pass may, most used first. What it listed.
@@ -250,7 +260,7 @@ fn said(b: &Blocked) -> String {
         Blocked::Locked => "the node's key isn't unlocked yet".into(),
         Blocked::NetworkOff => "the node is off the peer network (`unbrowse-node network on` joins)".into(),
         Blocked::NoSettlement { error } => format!("Settlement can't be used: {error}"),
-        Blocked::NoGas { message, .. } => format!("{message}; `unbrowse-node start-funds` signs you up for the funds to start"),
+        Blocked::NoGas { message, .. } => format!("{message}; `unbrowse-node start-funds` signs you up for sponsored actions"),
     }
 }
 
