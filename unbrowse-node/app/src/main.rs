@@ -922,7 +922,7 @@ fn chain_show() -> Result<(), String> {
             let home = chain::home_network_file(l.net);
             let from = if home.exists() { home.display().to_string() } else { format!("the built-in networks/{}.json", l.net.name) };
             match chain::network_file(l.net)?.deployment {
-                Some(d) => println!("Settlement {:#x}, UNB {:#x}, from block {} ({from})", d.settlement, d.unb, d.block),
+                Some(d) => println!("Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, from block {} ({from})", d.settlement, d.usdc, d.unb, d.pool, d.block),
                 None => println!("Settlement isn't deployed on {} yet ({from}); the owner deploys it with `unbrowse-node chain deploy`", l.net.name),
             }
         }
@@ -938,11 +938,11 @@ fn chain_deploy() -> Result<(), String> {
     };
     let keys = root_store()?;
     let owner = open_identity(keys.as_ref())?.address;
-    println!("deploying UNB and Settlement on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
+    println!("deploying Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref()))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
-    println!("deployed on {}: Settlement {:#x}, UNB {:#x}, in block {}", l.net.name, d.settlement, d.unb, d.block);
+    println!("deployed on {}: Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, in block {}", l.net.name, d.settlement, d.usdc, d.unb, d.pool, d.block);
     println!("wrote {}: this node uses it from its next start", path.display());
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
     println!("{}", serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?);

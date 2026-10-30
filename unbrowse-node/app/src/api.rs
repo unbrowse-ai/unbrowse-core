@@ -1371,7 +1371,6 @@ mod tests {
             keys: Box::new(unbrowse_core::MemoryStore::default()),
             identity: std::sync::RwLock::new(None),
             info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: port, dev: true },
-            approvals: crate::agents::Approvals::default(),
             walks: crate::learn::Walks::default(),
             chain: chain::Chain::default(),
             chain_error: std::sync::Mutex::new(None),
