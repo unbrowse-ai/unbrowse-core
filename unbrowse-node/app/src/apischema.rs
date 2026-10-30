@@ -83,14 +83,17 @@ pub fn types() -> Map<String, Value> {
             ] }),
         ),
         ("Retry", one_of(&["as_is", "check_first", "never"])),
+        ("Cut", all(json!({ "at": s(), "kept": int(), "total": int(), "unit": one_of(&["items", "chars"]) }))),
+        ("Truncated", all(json!({ "kept_bytes": int(), "total_bytes": int(), "cuts": list(r("Cut")), "whole": s_null(), "note": s() }))),
         (
             "CallResult",
             obj(
                 json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(), "paid_unb": num_null(),
-                    "possible_commit": yes(), "retry": or_null(r("Retry")),
+                    "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")),
+                    "ignored_inputs": list(s()), "inputs": list(s()),
                     "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
-                &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry"],
+                &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
             ),
         ),
         ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
@@ -242,7 +245,7 @@ pub fn types() -> Map<String, Value> {
         ),
         (
             "Deployment",
-            all(json!({ "usdc": s(), "usdc_decimals": int(), "unb": s(), "pool": s(), "settlement": s(), "delegate": s(), "chain_id": int(),
+            all(json!({ "usdc": s(), "usdc_decimals": int(), "unb": s(), "pool": s(), "settlement": s(), "dnssec": s(), "escrow_wait": int(), "delegate": s(), "chain_id": int(),
                 "block": int(), "code": s() })),
         ),
         ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")) }))),
@@ -251,7 +254,7 @@ pub fn types() -> Map<String, Value> {
             all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),
                 "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "credit": num(), "pending_withdrawal": num(),
                 "withdraw_epoch": int(), "bond_filled": num(), "bond_target": num(), "bond_base": num(), "bond_unbonding": num(),
-                "bond_unbond_epoch": int(), "bond_join_epoch": int(), "join_price": num(),
+                "bond_unbond_epoch": int(), "bond_join_epoch": int(), "bond_left": yes(), "join_price": num(),
                 // Each day as [day, USDC earned].
                 "earned": all(json!({ "entries": num(), "holding": num(), "lines": int(), "by_day": list(list(num())) })),
                 "vesting": num(), "vested": num(), "fee": num(), "pricing": r("Pricing"), "split": r("Split") })),

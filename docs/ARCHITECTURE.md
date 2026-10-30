@@ -160,9 +160,21 @@ later presents.
 
 The node listens on `127.0.0.1:7788` and keeps everything under `~/.unbrowse`. Two faces: the **agent API**
 (`/v1/*` + MCP `/mcp`, with an agent's token) and the **owner API** (`/owner/*`, with the owner's token — only the
-window). On Linux the window is a native Zig/GTK app that speaks to `/owner` directly; on macOS the web window uses the
-TypeScript SDK's owner client. The owner token is minted fresh on every node start and the window re-reads it per
+window). The window is native on every platform (Zig on nanoui, GTK on Linux) and speaks to `/owner` directly; on a
+Mac, `--web` shows the web window inside it instead, built on the TypeScript SDK's owner client
+(`window/src/main.zig`). The owner token is minted fresh on every node start and the window re-reads it per
 request. Every command, owner command, agent primitive and environment variable is in [CLI.md](CLI.md).
+
+**At start** (`app/src/main.rs` `main`), in order: a command (`agent`, `vault`, `chain`, …) runs and exits; otherwise
+the node runs a newer release unpacked under `~/.unbrowse/versions` instead, if there is one (`update::run_newest`);
+picks its browser, downloading Chrome for Testing when there is none; opens the root key on its own thread, since on
+macOS the first Keychain read can wait on a dialog; starts the chain, then joins the peer network and runs the claim
+loop once a minute; and serves the agent and owner APIs, without waiting for the key or the chain.
+
+**On disk**, under `~/.unbrowse`: `routes/<id>.json` (each route), `activity.jsonl` (the log), `settings.json`,
+`agents.json` and `vault.json` (small indexes, no secret in them; `store.rs`), `jars/<host>.json` (each site's session),
+`profiles/` (each site's browser profile), `devnet/` (the local chain), `versions/` (unpacked releases) and
+`owner.token` (readable only by the owner).
 
 ```mermaid
 flowchart TB
@@ -171,8 +183,8 @@ flowchart TB
         scr["script via unbrowse-sdk"]
     end
     subgraph ownerside["Owner (owner token)"]
-        zig["Window — native (Linux)"]
-        web["Window — web/SDK (macOS)"]
+        zig["Window — native"]
+        web["Window — web, --web (macOS)"]
     end
 
     cc -->|MCP /mcp| api
@@ -346,9 +358,8 @@ name:
 
 A new owner starts with no gas and no USDC, and is never sent USDC to spend as they like. Instead the site's sponsor
 (`{site}/sponsor`) pays the gas of a new identity's **first three writes** (its registration, its metadata, its first
-deposit; R9.20), and once the owner has funded the node's own $5.00 deposit, grants **$0.10 of trial credit** in
-Settlement that only route fees can spend (`grantCredit`, `creditOf`; R9.21 to R9.23). Every later write is the node's
-own gas. The owner signs up by signing in with Privy at `{site}/link`. The node's key then delegates to
+deposit; R9.20). Every later write is the node's own gas. The owner signs up by signing in with Privy at `{site}/link`.
+The node's key then delegates to
 `UnbrowseAccount` under EIP-7702: it keeps its address, its identity and its Settlement roles, and a batch it signs
 (`Execute(calls, nonce, deadline)`) runs at its own address when the sponsor submits it. There is no ERC-4337, bundler
 or paymaster. The sponsor pays only calls with no value on an allowlist (the identity's `register`, `setMetadata` and
@@ -409,7 +420,7 @@ pie showData
 | Share | Who | Notes |
 |---|---|---|
 | 55% | the contributor whose entry served the call | up to half bought as UNB into its bond while the bond is short of its target; the rest vests 14 epochs, then `withdrawVested` |
-| 30% | the website, per domain | escrow; paid by `claimEscrow` once an owner is bound to the domain |
+| 30% | the website, per domain | escrow; released by `releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`), then paid to it directly |
 | 5% | platform | sent at once |
 | 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
 | 5% | bought-and-burned | the remainder, so the five always sum to the fee; buys UNB through the pool and burns it |

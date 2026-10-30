@@ -216,14 +216,22 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     let capture_dir = std::env::temp_dir().join("unbrowse-node-walks");
     let _ = std::fs::create_dir_all(&capture_dir);
     let session = format!("learn_{id}");
+    // The site's profile opens in one browser at a time: a walk works in a browser already running in it, in a tab of
+    // its own, else waits for another walk launched in it to end before launching its own.
+    let profile = store::home().join("profiles").join(&host);
+    let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::browser_in(&host, &profile));
+    let _profile = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile));
+    if _profile.is_some() {
+        cdp_endpoint = crate::browse::browser_in(&host, &profile);
+    }
     let mut mint = BrowserMint {
         browser: "in-process".into(),
         session: session.clone(),
         capture_dir: capture_dir.clone(),
-        profile: Some(store::home().join("profiles").join(&host).to_string_lossy().into_owned()),
+        profile: Some(profile.to_string_lossy().into_owned()),
         _host: host.clone(),
         user_agent: None,
-        cdp_endpoint: std::env::var("UNBROWSE_CDP").ok().or_else(|| crate::browse::cdp_of(&host)),
+        cdp_endpoint,
         frames: None,
     };
     let log = capture_dir.join(format!("{session}.jsonl"));
@@ -346,7 +354,8 @@ fn reports_an_event(e: &Exchange, site: &str) -> bool {
 /// site asked the browser to solve, the second is about the page and not for the reader.
 fn is_candidate(e: &Exchange, site: &str) -> bool {
     let host = e.url.host_str().unwrap_or_default();
-    if e.is_asset() || e.status >= 500 || e.status == 204 {
+    // A refusal, a redirect, nothing, or an error said in the site's words answers nothing (`answer::not_an_answer`).
+    if e.is_asset() || unbrowse_learn::answer::not_an_answer(e, false).is_some() {
         return false;
     }
     let html = e.resource_type.as_deref() == Some("Document") || e.response_mime.contains("html");
@@ -535,7 +544,8 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
     let mut trace = w.trace.clone();
     trace.inputs = walk_inputs(&w.url, extra);
-    let route = route_of(&trace, index, what, &w.url)?;
+    // A walk only loads the page: every call in it the page sent by itself.
+    let route = route_of(&trace, index, what, &w.url, true)?;
     if read_goal(what) && route.write {
         return Err("the page's candidate changes state, so it cannot answer a read-only goal".into());
     }
@@ -544,8 +554,10 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
 }
 
 /// Candidate `index` of a trace, as a route rooted at `root`: the dependency graph from the page to that call, with
-/// the trace's inputs as the caller's values.
-fn route_of(trace: &Trace, index: usize, what: &str, root: &str) -> Result<Route, String> {
+/// the trace's inputs as the caller's values. `on_load` says the page sent every call in the trace by itself, as it
+/// loaded, with nothing done on it (a walk). A call that is no answer (`answer::not_an_answer`), or a page the site
+/// sent the browser to instead of `root`, naming `root` to come back to (a sign-in, a wall), is never kept.
+fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) -> Result<Route, String> {
     let picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
     // An asset is never where a value comes from, and a page's scripts can run to megabytes: the graph is built
     // without them.
@@ -558,6 +570,17 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str) -> Result<Route
     .map_err(|e| format!("couldn't build the route: {e}"))?;
     if let Some(step) = graph.steps.last_mut() {
         drop_cursors(step, &cursors);
+        // Sent by the page as it loaded, answering with data of the server's own: every visit sends it again.
+        step.on_load = on_load && (200..300).contains(&target.status) && target.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()) && !target.echoes_its_request();
+    }
+    let write = graph.steps.last().is_some_and(unbrowse_learn::ledger::writes);
+    if let Some(why) = unbrowse_learn::answer::not_an_answer(&target, write) {
+        return Err(format!("that call is no answer, so no route was kept: {why}"));
+    }
+    if let Ok(asked) = url::Url::parse(root) {
+        if target.is_main_document() && unbrowse_learn::answer::detour(&asked, &target.url) {
+            return Err(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", target.url.path()));
+        }
     }
     // The graph rides on the route to disk: a secret input keeps no value there either, only a vault login's or
     // card's name.
@@ -880,6 +903,73 @@ fn model_pick(trace: &Trace, view: &WalkView, goal: &str) -> Option<usize> {
     // Only a candidate the model was shown can be its pick: any other index names no call of this walk's.
     let offered = view.candidates.iter().any(|c| c.index == picked && c.index < trace.exchanges.len());
     (offered && a.trusted(judge.probability_bar, judge.confidence_bar)).then_some(picked)
+}
+
+/// What a plain request for the page an agent named says, before any browser opens.
+#[derive(Debug)]
+pub enum Plain {
+    /// The page answers with data itself: its own route, kept.
+    Route(Route),
+    /// The site answered the page with data saying it can't: what it said. The browser could only show the same.
+    Refused(String),
+    /// A page for the browser to walk; with what the site said, when it refused the plain request (a browser may
+    /// get past a check a plain request can't, so the walk still runs, and says this if it fails).
+    Page(Option<String>),
+}
+
+/// A page that answers with data itself (JSON, XML, a feed, plain text, Markdown) is its own route, learned without
+/// the browser: fetched once over the node's own transport, asked for the way a browser asks for a page, a 2xx answer
+/// that is data rather than a page is kept as a one-step route whose inputs are the url's query and the pieces of
+/// its path the caller chose. A page is the browser's to walk. A refusal is said in the site's words: one answered
+/// with data the browser can't change (gone, too many requests, the site's own failure) ends here; any other is
+/// left to the walk, which may pass what a plain request can't, and its words go with the walk's failure.
+pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
+    let Ok(parsed) = url::Url::parse(url.trim()) else { return Plain::Page(None) };
+    let Some(host) = parsed.host_str().filter(|_| matches!(parsed.scheme(), "http" | "https")) else { return Plain::Page(None) };
+    // The walk says why an excluded host is never walked.
+    if store::load_settings().excluded.iter().any(|e| unbrowse_learn::identity::at_or_under(host, e)) {
+        return Plain::Page(None);
+    }
+    let Ok(mut transport) = unbrowse_learn::http::ChromeFetch::new() else { return Plain::Page(None) };
+    let req = unbrowse_learn::replay::Request { method: "GET".into(), url: parsed.clone(), exchange: 0, headers: Vec::new(), body: None };
+    let Ok(got) = unbrowse_learn::replay::Fetch::fetch(&mut transport, &req) else { return Plain::Page(None) };
+    let body = got.response_body.clone().unwrap_or_default();
+    let content_type = got.response_header("content-type").unwrap_or_default().to_string();
+    let page = unbrowse_learn::page::is_html(&body) || content_type.to_ascii_lowercase().contains("html");
+    let data = !page && (serde_json::from_str::<serde_json::Value>(&body).is_ok() || unbrowse_learn::answer::text_answer(&content_type, &body).is_some());
+    let said = unbrowse_learn::answer::site_said(&body);
+    if got.status >= 400 {
+        let told = if said.is_empty() { format!("the site answered {}", got.status) } else { format!("the site answered {}: {said}", got.status) };
+        // Only a session may change a 401 or a 403, and the browser holds the site's: it walks.
+        return if data && !matches!(got.status, 401 | 403) { Plain::Refused(told) } else { Plain::Page(Some(format!("{told} (to a plain request for the page)"))) };
+    }
+    if !data || !(200..300).contains(&got.status) {
+        return Plain::Page(None);
+    }
+    let ex = Exchange {
+        method: "GET".into(),
+        // The route asks for the page as it was named; redirects are followed on every call, as here.
+        url: parsed,
+        request_headers: Vec::new(),
+        request_body: None,
+        status: got.status,
+        response_headers: got.response_headers.clone(),
+        response_body: Some(body),
+        response_mime: content_type,
+        resource_type: Some("Document".into()),
+        main_frame: Some(true),
+    };
+    if let Some(why) = unbrowse_learn::answer::not_an_answer(&ex, false) {
+        return Plain::Refused(why);
+    }
+    let mut trace = Trace { exchanges: vec![ex], inputs: Vec::new() };
+    let (in_path, _) = path_inputs(url, goal, &trace);
+    let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
+    trace.inputs = walk_inputs(url, &in_path);
+    match route_of(&trace, 0, goal, url, false).and_then(|r| save_learned(r, who)) {
+        Ok(route) => Plain::Route(route),
+        Err(e) => Plain::Page(Some(e)),
+    }
 }
 
 /// What an agent asks for: walk `url`, find the call that answers `goal`, keep it as a route. No one picks by hand.
@@ -1617,7 +1707,14 @@ fn learn_from_session(
         inputs,
     };
     let secrets = unnamed(upto.inputs.iter().filter(|i| i.secret).map(|i| i.value.clone()));
-    let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page)?;
+    // The page the browser landed on stands for the one opened only when the site didn't send it elsewhere to come
+    // back (a sign-in, a wall).
+    if let Ok(opened) = url::Url::parse(&page) {
+        if target.is_main_document() && unbrowse_learn::answer::detour(&opened, &target.url) {
+            return Ok(Outcome::Nothing(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall): nothing to learn", target.url.path())));
+        }
+    }
+    let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, false)?;
     if goal.is_none_or(|g| g.trim().is_empty()) {
         route.what = name_of(target, route.write);
     }
@@ -2139,7 +2236,7 @@ mod tests {
             main_frame: Some(true),
         };
         let trace = Trace { exchanges: vec![search(""), search("duckdb full text search")], inputs: vec![Input::new("Search stories", "duckdb full text search")] };
-        let route = route_of(&trace, 1, "search stories", "https://search.example/").unwrap();
+        let route = route_of(&trace, 1, "search stories", "https://search.example/", false).unwrap();
         assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["Search stories"]);
         let body = serde_json::to_string(&route.graph.steps.last().unwrap().body).unwrap();
         assert!(!body.contains("duckdb"), "the query is filled in at call time, not kept: {body}");
@@ -2366,5 +2463,99 @@ mod tests {
         let text = serde_json::to_string(&seen).unwrap();
         assert!(!text.contains("hunter2") && !text.contains("secret") && !text.contains("hits"));
         assert!(text.contains(r#""method":"POST""#) && text.contains(r#""sort":"data""#) && text.contains(r#""sort":"noise""#));
+    }
+
+    /// A page the walk saw refused, an answer that says it failed, a HEAD with no body, and a sign-in page the site
+    /// sent the walk to, naming the asked page to come back to, are never a route, and never offered as one.
+    #[test]
+    fn a_route_is_never_kept_from_a_refusal_an_error_or_a_detour() {
+        let mut missing = walked("GET", "https://filfox.info/en/address/f0abc", "<html><head><title>404 Not Found</title></head><body>Page not found</body></html>", true);
+        missing.status = 404;
+        let mut keyless = walked("GET", "https://min-api.cryptocompare.com/data/v2/histoday?fsym=HNT", r#"{"Response":"Error","Message":"You need a valid auth key or api key to access this endpoint","HasWarning":false,"Type":1,"RateLimit":{},"Data":{}}"#, false);
+        keyless.status = 200;
+        let mut head = walked("HEAD", "https://www.browserbase.com/pricing", "", true);
+        head.response_body = None;
+        let login = walked(
+            "GET",
+            "https://old.reddit.com/login/?reason=lor2&dest=https%3A%2F%2Fold.reddit.com%2Fsearch%3Fq%3Dbrowserbase%26sort%3Dtop",
+            &format!("<html><head><title>reddit.com: Log in</title></head><body><a href='/'>Skip to main content</a>{}</body></html>", "<a href='/r/a'>a</a>".repeat(10)),
+            true,
+        );
+        for (n, (root, e)) in [
+            ("https://filfox.info/en/address/f0abc", missing),
+            ("https://min-api.cryptocompare.com/data/v2/histoday?fsym=HNT", keyless),
+            ("https://www.browserbase.com/pricing", head),
+            ("https://old.reddit.com/search?q=browserbase&sort=top", login),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let trace = Trace { exchanges: vec![e.clone()], inputs: Vec::new() };
+            assert!(route_of(&trace, 0, "read it", root, true).is_err(), "{} {}", e.method, e.url);
+            // The sign-in page is a page like any other until it is weighed against the page that was asked for.
+            if n != 3 {
+                let site = site_of(e.url.host_str().unwrap());
+                assert!(view_of("t", root, &site, &trace, 0).candidates.is_empty(), "{} is offered", e.url);
+            }
+        }
+        // The answer itself is kept.
+        let ok = walked("GET", "https://api.example.com/items?q=lamps", r#"{"items":[{"id":1,"name":"desk lamp"}]}"#, false);
+        assert!(route_of(&Trace { exchanges: vec![ok], inputs: Vec::new() }, 0, "search items", "https://api.example.com/items?q=lamps", true).is_ok());
+    }
+
+    /// A search the page sends as a POST by itself while it loads, nothing done on it, answering with data, is kept
+    /// as a read; the same call sent after the agent acted is held to the write rules.
+    #[test]
+    fn a_post_the_page_sent_as_it_loaded_is_kept_as_a_read() {
+        let root = "https://adstransparency.google.com/?region=anywhere&domain=browserbase.com";
+        let page = walked("GET", root, "<html><body>Ads Transparency Center</body></html>", true);
+        let mut search = walked("POST", "https://adstransparency.google.com/anji/_/rpc/SearchService/SearchCreatives?authuser=0", r#"{"1":[{"1":"AR0123","2":"CR0456","3":{"4":"browserbase.com"}}]}"#, false);
+        search.request_body = Some(r#"f.req={"2":40,"3":{"12":{"1":"browserbase.com"}}}"#.into());
+        let trace = Trace { exchanges: vec![page, search], inputs: walk_inputs(root, &[]) };
+        let loaded = route_of(&trace, 1, "search Google Ads Transparency Center by advertiser domain", root, true).unwrap();
+        assert!(!loaded.write, "sent by the page as it loaded, so a visit sends it again");
+        let acted = route_of(&trace, 1, "search Google Ads Transparency Center by advertiser domain", root, false).unwrap();
+        assert!(acted.write);
+        // As it is read back from disk, too.
+        store::scratch_home("on-load-read");
+        store::save_route(&loaded).unwrap();
+        assert!(!store::load_route(&loaded.id).unwrap().write);
+    }
+
+    /// A url that answers with data itself (JSON, a text file) is its own route with no browser, and is called as one;
+    /// one the site refuses says what the site said: data the browser can't change ends there, a 403 goes on to the
+    /// walk with the site's words; a page is the browser's.
+    #[test]
+    fn a_url_that_answers_with_data_is_its_own_route() {
+        store::scratch_home("plain-data");
+        let port = crate::run::test_site(vec![
+            ("/llms.txt", 200, "text/plain; charset=utf-8", "# Example\n> The docs, for agents.\n- [Intro](https://example.com/intro)".into()),
+            ("/api/v1/overview", 200, "application/json", r#"{"height":5123456,"miners":3801,"q":"x"}"#.into()),
+            ("/repos/a/b", 403, "application/json", r#"{"message":"API rate limit exceeded for 127.0.0.1. (But here's the good news: Authenticated requests get a higher rate limit.)","documentation_url":"https://docs.example.com/rate-limit"}"#.into()),
+            ("/gone", 404, "application/json", r#"{"message":"Not Found"}"#.into()),
+            ("/history", 200, "application/json", r#"{"error":{"status":{"error_code":10012,"error_message":"limited to the past 365 days"}}}"#.into()),
+            ("/", 200, "text/html", "<!doctype html><html><body>a page</body></html>".into()),
+        ]);
+        let at = |p: &str| format!("http://127.0.0.1:{port}{p}");
+        let Plain::Route(text) = learn_plain(&at("/llms.txt"), "read the site's llms.txt", "You") else { panic!("a text file is its own route") };
+        let r = crate::run::call(&text.id, &HashMap::new(), "You").unwrap();
+        assert!(r.ok && r.data.as_ref().unwrap()["text"].as_str().unwrap().contains("for agents"), "{:?} {:?}", r.error, r.data);
+        let Plain::Route(api) = learn_plain(&at("/api/v1/overview?q=network"), "get the network overview", "You") else { panic!("a JSON url is its own route") };
+        assert!(api.inputs.iter().any(|i| i.name == "q"), "its query is its input");
+        let r = crate::run::call(&api.id, &HashMap::from([("q".to_string(), "other".to_string())]), "You").unwrap();
+        assert_eq!(r.data.as_ref().unwrap()["height"], 5123456, "{:?}", r.error);
+        match learn_plain(&at("/repos/a/b"), "get a repository", "You") {
+            Plain::Page(Some(said)) => assert!(said.contains("403") && said.contains("API rate limit exceeded"), "{said}"),
+            other => panic!("a 403 goes on to the walk, with the site's words: {other:?}"),
+        }
+        match learn_plain(&at("/gone"), "get a thing", "You") {
+            Plain::Refused(said) => assert!(said.contains("404") && said.contains("Not Found"), "{said}"),
+            other => panic!("{other:?}"),
+        }
+        match learn_plain(&at("/history"), "get a price on a past date", "You") {
+            Plain::Refused(said) => assert!(said.contains("365 days"), "{said}"),
+            other => panic!("an error said with 200 is no route: {other:?}"),
+        }
+        assert!(matches!(learn_plain(&at("/"), "read the page", "You"), Plain::Page(None)));
     }
 }

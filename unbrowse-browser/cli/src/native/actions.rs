@@ -685,6 +685,10 @@ pub struct DaemonState {
     pub pin_tab: bool,
     /// Last binding written to disk, so persistence is write-on-change.
     last_persisted_binding: Option<tab_binding::TabBinding>,
+    /// Unbrowse fork: what each labelled tab's last snapshot named (its `@e` refs) and the frame it
+    /// worked in, kept while another tab's command runs, so a session's refs survive another
+    /// session's commands in the same browser ([`enter_tab`]).
+    parked_tabs: HashMap<String, (RefMap, Option<String>)>,
 }
 
 fn default_idle_shutdown_is_blocked(
@@ -800,6 +804,7 @@ impl DaemonState {
             confirmed_policy_actions: HashSet::new(),
             pin_tab,
             last_persisted_binding: None,
+            parked_tabs: HashMap::new(),
         }
     }
 
@@ -1983,8 +1988,17 @@ impl DaemonState {
                         _ => {}
                     }
 
+                    // Unbrowse fork: while capture is on, a request any of this browser's own tabs
+                    // makes is recorded, not only the active tab's: tabs that sessions share a
+                    // browser through keep loading while another session's command runs.
                     let session_matches = if let Some(ref browser) = self.browser {
                         event.session_id.as_deref() == browser.active_session_id().ok()
+                            || (self.capture.is_some()
+                                && event.method.starts_with("Network.")
+                                && event
+                                    .session_id
+                                    .as_deref()
+                                    .is_some_and(|sid| browser.has_page_session(sid)))
                     } else {
                         false
                     };
@@ -3254,6 +3268,15 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
                     let _ = mgr.ensure_page().await;
                 }
             }
+        }
+    }
+
+    // Unbrowse fork: a command that names its tab (`tab`, from AGENT_BROWSER_TAB) runs in that tab, made
+    // the first time it is named. Switching happens here, under the daemon's state lock, so two sessions
+    // sharing one browser never act on each other's page between a switch and the command.
+    if let Some(label) = command_tab(cmd, action, skip_launch) {
+        if let Err(e) = enter_tab(state, label).await {
+            return error_response(&id, &super::browser::to_ai_friendly_error(&e));
         }
     }
 
@@ -6035,9 +6058,32 @@ async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
         .and_then(|v| v.as_str())
         .ok_or("Missing 'script' parameter")?;
 
-    let result = mgr.evaluate(script, None).await?;
+    // Unbrowse fork: a script may take as long as its command's `timeout` says (eval --timeout), up to
+    // EVAL_TIMEOUT_MOST; one that runs past it is answered as such, while the CLI is still listening.
+    let within = cmd
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .map(|ms| std::time::Duration::from_millis(ms.clamp(1, EVAL_TIMEOUT_MOST_MS)))
+        .unwrap_or(super::cdp::client::COMMAND_TIMEOUT);
+    let result = mgr.evaluate_within(script, within).await.map_err(|e| eval_timed_out(&e, within))?;
     let url = mgr.get_url().await.unwrap_or_default();
     Ok(json!({ "result": result, "origin": url }))
+}
+
+/// Unbrowse fork: the longest an `eval --timeout` may wait for its script, in milliseconds.
+pub const EVAL_TIMEOUT_MOST_MS: u64 = 300_000;
+
+/// Unbrowse fork: a script that ran past its time, said plainly, with what to do about it.
+fn eval_timed_out(error: &str, within: std::time::Duration) -> String {
+    if !error.starts_with("CDP command timed out") {
+        return error.to_string();
+    }
+    format!(
+        "the script didn't finish within {} s, so its answer was given up on (it may still be running in the page): \
+         return sooner, or give eval --timeout <ms> (up to {})",
+        within.as_secs_f64(),
+        EVAL_TIMEOUT_MOST_MS
+    )
 }
 
 async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
@@ -7995,6 +8041,49 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
     }
 
     Ok(result)
+}
+
+/// Unbrowse fork: the tab a command names for itself, when it acts on a page. Tab management, browser
+/// lifecycle and commands that touch no page run where they always did.
+fn command_tab<'a>(cmd: &'a Value, action: &str, skip_launch: bool) -> Option<&'a str> {
+    let label = cmd.get("tab").and_then(Value::as_str).filter(|l| !l.is_empty())?;
+    let own_tab = matches!(action, "tab_list" | "tab_new" | "tab_switch" | "tab_close" | "window_new" | "capture_forget");
+    (!skip_launch && !own_tab).then_some(label)
+}
+
+/// Unbrowse fork: makes the tab labelled `label` the active one: the one it names, else the browser's
+/// lone blank page, else a new tab. What the tab being left had snapshotted (its `@e` refs) and the frame
+/// it was in are parked under its label and come back with it.
+async fn enter_tab(state: &mut DaemonState, label: &str) -> Result<(), String> {
+    if !super::browser::is_valid_label(label) {
+        return Err(format!("Invalid tab label `{}`", label));
+    }
+    let (current, known) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        (mgr.active_label().map(String::from), mgr.has_label(label))
+    };
+    if current.as_deref() == Some(label) {
+        return Ok(());
+    }
+    let leaving = (state.ref_map.clone(), state.active_frame_id.clone());
+    let adopted = !known && state.browser.as_mut().is_some_and(|mgr| mgr.adopt_blank_active(label));
+    if known {
+        handle_tab_switch(&json!({ "tabId": label }), state).await?;
+    } else if !adopted {
+        handle_tab_new(&json!({ "label": label }), state).await?;
+    }
+    if let Some(current) = current {
+        state.parked_tabs.insert(current, leaving);
+    }
+    let (refs, frame) = state.parked_tabs.remove(label).unwrap_or_else(|| (RefMap::new(), None));
+    state.ref_map = refs;
+    state.active_frame_id = frame;
+    super::element::set_active_frame(state.active_frame_id.as_deref());
+    // A tab that has closed takes what was parked for it.
+    if let Some(mgr) = state.browser.as_ref() {
+        state.parked_tabs.retain(|l, _| mgr.has_label(l));
+    }
+    Ok(())
 }
 
 async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -14154,6 +14243,32 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+    /// Unbrowse fork: a command that acts on a page runs in the tab it names; managing tabs, the
+    /// browser's own lifecycle and commands that touch no page run where they always did.
+    #[test]
+    fn a_page_command_runs_in_the_tab_it_names() {
+        let named = |action: &str| {
+            super::command_tab(&json!({ "action": action, "tab": "ua" }), action, super::skip_launch_action(action)).map(String::from)
+        };
+        for action in ["navigate", "snapshot", "click", "evaluate", "url", "title", "gettext", "cookies_get"] {
+            assert_eq!(named(action).as_deref(), Some("ua"), "{action}");
+        }
+        for action in ["tab_list", "tab_new", "tab_switch", "tab_close", "close", "launch", "capture_forget"] {
+            assert_eq!(named(action), None, "{action}");
+        }
+        assert_eq!(super::command_tab(&json!({ "action": "click" }), "click", false), None);
+        assert_eq!(super::command_tab(&json!({ "action": "click", "tab": "" }), "click", false), None);
+    }
+
+    /// Unbrowse fork: a script that runs past its time says so and what to do, while any other failure
+    /// is told as it was.
+    #[test]
+    fn a_script_past_its_time_says_so() {
+        let said = super::eval_timed_out("CDP command timed out: Runtime.evaluate", std::time::Duration::from_secs(30));
+        assert!(said.contains("didn't finish within 30 s") && said.contains("--timeout"), "{said}");
+        assert_eq!(super::eval_timed_out("Evaluation error: x", std::time::Duration::from_secs(30)), "Evaluation error: x");
+    }
+
     #[tokio::test]
     async fn test_auth_login_releases_remote_objects_after_failures() {
         use futures_util::{SinkExt, StreamExt};
