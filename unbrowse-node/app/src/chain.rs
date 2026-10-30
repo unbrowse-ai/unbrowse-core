@@ -1092,6 +1092,26 @@ async fn settlement_logs(
     logs(p, alloy::rpc::types::Filter::new().address(d.settlement).event_signature(event), from, to).await
 }
 
+/// Each line claimed from block `from` to `to` (the head when `None`), and whether it was paid from fee credit. A credit
+/// line pays nobody (R3.35): its USDC goes to the platform, so it is no one's earnings and no route's paid demand.
+/// Settlement emits `CreditSpent` just before a credit line's `Claimed`, in the same transaction, for the same payer.
+async fn claimed_lines(p: &impl Provider, d: &Deployment, from: u64, to: Option<u64>) -> Result<Vec<(LeanSettlement::Claimed, bool)>, String> {
+    use alloy::sol_types::SolEvent;
+    let both = vec![LeanSettlement::Claimed::SIGNATURE_HASH, LeanSettlement::CreditSpent::SIGNATURE_HASH];
+    let mut found = logs(p, alloy::rpc::types::Filter::new().address(d.settlement).event_signature(both), from, to).await?;
+    found.sort_by_key(|l| (l.block_number, l.log_index));
+    let (mut out, mut credit) = (Vec::new(), None);
+    for l in found {
+        if let Ok(ev) = LeanSettlement::CreditSpent::decode_log(&l.inner) {
+            credit = Some((l.transaction_hash, ev.payer));
+        } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
+            let paid_from_credit = credit.take() == Some((l.transaction_hash, ev.payer));
+            out.push((ev.data, paid_from_credit));
+        }
+    }
+    Ok(out)
+}
+
 /// Every log `filter` matches from block `from` to `to` (the head when `None`), read in windows the RPC accepts. A
 /// window refused because the RPC hasn't caught up with the head is retried after a backoff.
 pub(crate) async fn logs(
@@ -1185,8 +1205,8 @@ pub struct WalletView {
     pub held: f64,
     pub unb_held: f64,
     pub deposit: f64,
-    /// The trial credit left (`creditOf`): spent only by lines marked as paid from credit, which pay nobody, and never
-    /// withdrawn.
+    /// The fee credit left (`creditOf`): spent only by lines marked as paid from credit, which pay nobody and send its
+    /// USDC to the platform, and never withdrawn.
     pub credit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
@@ -1219,7 +1239,7 @@ pub struct Earned {
     pub entries: f64,
     /// The serving share of the lines that named this node as their server.
     pub holding: f64,
-    /// Lines claimed for this identity's entries, all time.
+    /// Paid lines claimed for this identity's entries, all time. A credit line paid it nothing, so it isn't counted.
     pub lines: u64,
     pub by_day: Vec<(u64, f64)>,
 }
@@ -1271,9 +1291,10 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     })
 }
 
-/// What this identity earned, read back from the chain's events: the contributor's share of each claimed line of its
-/// entries (Claimed), and everything claims credited it (Vesting, and BondWithheld while its bond was short), whose
-/// rest is the serving share of the lines that named it as their server, whatever it holds on chain.
+/// What this identity earned, read back from the chain's events: the contributor's share of each paid line of its
+/// entries claimed (Claimed; a credit line paid nobody, `claimed_lines`), and everything claims credited it (Vesting,
+/// and BondWithheld while its bond was short), whose rest is the serving share of the lines that named it as their
+/// server, whatever it holds on chain.
 async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
     use alloy::sol_types::SolEvent;
     let s = LeanSettlement::new(d.settlement, p);
@@ -1283,10 +1304,11 @@ async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned
             None => 0,
         }
     };
-    let claimed = settlement_logs(p, d, LeanSettlement::Claimed::SIGNATURE_HASH, d.block, None).await?;
     let mut out = Earned::default();
-    for l in claimed {
-        let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
+    for (ev, credit) in claimed_lines(p, d, d.block, None).await? {
+        if credit {
+            continue;
+        }
         if s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?.contributor == me {
             out.entries += d.usdc_f(ev.amount) * SPLIT.contributor_share();
             out.lines += 1;
@@ -1388,7 +1410,7 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
 
 /// On a live chain with Settlement, moves Settlement's USDC that the node's wallet holds into its deposit while what
 /// agents' paid lines can be drawn on, the deposit, is below `floor`: as much as brings it up to the floor, no more,
-/// so USDC the owner keeps in the wallet for something else stays there. Trial credit doesn't count: it pays only
+/// so USDC the owner keeps in the wallet for something else stays there. Fee credit doesn't count: it pays only
 /// credit lines. It moves only USDC the wallet holds: a node with none deposits nothing.
 /// One deposit a call; the devnet's owner deposits by hand. What it deposited, if anything.
 ///
@@ -1514,7 +1536,8 @@ pub async fn latest_block(chain: &Chain) -> Result<u64, String> {
     ProviderBuilder::new().connect_http(url()).get_block_number().await.map_err(|e| e.to_string())
 }
 
-/// The paid fetches of this node's entries claimed after `from_block`, and the block the count ends on.
+/// The paid fetches of this node's entries claimed after `from_block`, and the block the count ends on. A credit line
+/// paid nobody, so it isn't one.
 pub async fn paid_since(chain: &Chain, keys: &(dyn KeyStore + Sync), from_block: u64) -> Result<(u64, u64), String> {
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
@@ -1526,11 +1549,12 @@ pub async fn paid_since(chain: &Chain, keys: &(dyn KeyStore + Sync), from_block:
     if from > latest {
         return Ok((0, latest));
     }
-    let logs = settlement_logs(&p, &d, LeanSettlement::Claimed::SIGNATURE_HASH, from, Some(latest)).await?;
     let mut mine: std::collections::HashMap<FixedBytes<32>, bool> = Default::default();
     let mut lines = 0;
-    for l in logs {
-        let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
+    for (ev, credit) in claimed_lines(&p, &d, from, Some(latest)).await? {
+        if credit {
+            continue;
+        }
         let is_mine = match mine.get(&ev.entryId) {
             Some(m) => *m,
             None => {
@@ -1719,7 +1743,7 @@ pub struct Receipt {
     /// none.
     #[serde(default)]
     pub holders: Option<Vec<Address>>,
-    /// Whether the line is paid from the payer's trial credit (`Line.credit`): it draws on the credit alone and pays
+    /// Whether the line is paid from the payer's fee credit (`Line.credit`): it draws on the credit alone and pays
     /// nobody (R3.35). Every line the node writes today is a paid line.
     #[serde(default)]
     pub credit: bool,
@@ -2225,7 +2249,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let open: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
     let paid = s.claimedOf(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?;
     let cap = s.termsFor(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?.capPerEpoch;
-    // A paid line draws on the payer's whole deposit, a credit line on its trial credit alone.
+    // A paid line draws on the payer's whole deposit, a credit line on its fee credit alone.
     let mut credit = s.creditOf(v.payer).call().await.map_err(|e| e.to_string())?;
     let mut room = s.account(v.payer).call().await.map_err(|e| e.to_string())?.balance;
     let mut under_cap = cap.saturating_sub(paid);
@@ -2372,7 +2396,7 @@ pub struct PaidLine {
     pub passed: bool,
     pub holders: Vec<Address>,
     pub proof: Vec<FixedBytes<32>>,
-    /// Paid from the payer's trial credit, so it pays nobody (R3.35): a server knows before it serves.
+    /// Paid from the payer's fee credit, so it pays nobody (R3.35): a server knows before it serves.
     #[serde(default)]
     pub credit: bool,
 }
@@ -2585,7 +2609,7 @@ pub async fn withdraw_vested(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Res
     Ok(Some(tx))
 }
 
-/// What a payer's paid lines can still be drawn on for: its deposit less any withdrawal it has asked for. Its trial
+/// What a payer's paid lines can still be drawn on for: its deposit less any withdrawal it has asked for. Its fee
 /// credit (`credit_of`) pays only credit lines, so it isn't in this.
 pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
     let d = chain.deployed()?;
@@ -2593,8 +2617,8 @@ pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
     LeanSettlement::new(d.settlement, &p).spendable(payer).call().await.map_err(|e| e.to_string())
 }
 
-/// The trial credit a payer has left: granted once it holds the eligibility deposit, at most $0.10 for life, spent only
-/// by credit lines, which pay nobody and return its USDC to the granter, and never withdrawn.
+/// The fee credit a payer has left: granted at sign-up with no deposit asked, at most 0.50 USDC for life, spent only
+/// by credit lines, which pay nobody and send its USDC to the platform, and never withdrawn.
 pub async fn credit_of(chain: &Chain, payer: Address) -> Result<f64, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
@@ -2616,7 +2640,9 @@ pub struct BoardRow {
     pub sites: u64,
 }
 
-/// The leaderboard, from the chain's own logs: who listed entries and what their claimed lines paid them.
+/// The leaderboard, from the chain's own logs: who listed entries and what their claimed lines paid them. A credit line
+/// paid nobody, so it counts neither as a line nor as earnings: sign-up credit steered to one's own listings doesn't
+/// climb the board.
 pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
@@ -2632,15 +2658,15 @@ pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
             r.3.insert(ev.domain.clone());
         }
     }
-    let claimed = settlement_logs(&p, &d, LeanSettlement::Claimed::SIGNATURE_HASH, d.block, Some(head)).await?;
-    for l in claimed {
-        if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
-            let e = s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?;
-            let r = rows.entry(e.contributor).or_default();
-            r.1 += 1;
-            // The contributor's share; the serving share goes to whichever node served each line.
-            r.2 += d.usdc_f(ev.amount) * SPLIT.contributor_share();
+    for (ev, credit) in claimed_lines(&p, &d, d.block, Some(head)).await? {
+        if credit {
+            continue;
         }
+        let e = s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?;
+        let r = rows.entry(e.contributor).or_default();
+        r.1 += 1;
+        // The contributor's share; the serving share goes to whichever node served each line.
+        r.2 += d.usdc_f(ev.amount) * SPLIT.contributor_share();
     }
     let mut out: Vec<BoardRow> = rows
         .into_iter()
@@ -2867,7 +2893,7 @@ mod tests {
     }
 
     /// USDC an owner sends to the node's address lands in its wallet (a deposit credits whoever sends it); the node
-    /// moves it into its deposit, up to the floor, once a call, on a live chain only, never counting its trial credit
+    /// moves it into its deposit, up to the floor, once a call, on a live chain only, never counting its fee credit
     /// toward the floor. Here with a test USDC of the network's own making (18 decimals), whose balance is apart from the gas,
     /// so none of it is held back.
     /// `cargo test -p unbrowse-node-app top_up -- --ignored` (needs Anvil).
@@ -2916,22 +2942,22 @@ mod tests {
         assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "the deposit is at the floor");
         assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), Some(0.5), "up to a higher floor, and no more");
         assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), d.usdc_units(1.5));
-        // Trial credit doesn't count toward the floor: it pays only credit lines. With the 5.00 eligibility deposit
-        // in, a sponsor may grant 0.10 of it (and no more), and a floor of 5.5 still moves 0.5 from the wallet.
+        // Fee credit doesn't count toward the floor: it pays only credit lines. A sponsor may grant 0.50 of it (and no
+        // more), whatever the deposit, and a floor of 5.5 still moves 0.5 from the wallet.
         send_usdc(&operator, &d, me, 4.0).await.unwrap();
-        assert_eq!(top_up(&chain, &node, 5.0, 0.25).await.unwrap(), Some(4.0), "up to the eligibility deposit");
+        assert_eq!(top_up(&chain, &node, 5.0, 0.25).await.unwrap(), Some(4.0), "up to a floor of 5");
         async {
             let op = as_signer(owner_signer(&operator).unwrap()).await.unwrap();
             let _ = send_usdc(&operator, &d, owner_address(&operator).unwrap(), 1.0).await;
             let _ = crate::rpc::mined!(USDC::new(d.usdc, &op).approve(d.settlement, U256::MAX), "approving");
             let s = LeanSettlement::new(d.settlement, &op);
-            assert!(s.grantCredit(me, d.usdc_units(0.11)).call().await.is_err(), "past the cap");
-            let _ = crate::rpc::mined!(s.grantCredit(me, d.usdc_units(0.1)), "granting credit");
+            assert!(s.grantCredit(me, d.usdc_units(0.51)).call().await.is_err(), "past the cap");
+            let _ = crate::rpc::mined!(s.grantCredit(me, d.usdc_units(0.5)), "granting credit");
             Ok::<(), String>(())
         }
         .await
         .unwrap();
-        assert_eq!(credit_of(&chain, me).await.unwrap(), 0.1);
+        assert_eq!(credit_of(&chain, me).await.unwrap(), 0.5);
         assert_eq!(top_up(&chain, &node, 5.0, 0.25).await.unwrap(), None, "the deposit meets the floor");
         assert_eq!(top_up(&chain, &node, 5.5, 0.25).await.unwrap(), Some(0.5), "the credit counts for nothing toward it");
         assert!(!gas_is_usdc(l.net, &d), "a test USDC of its own: its gas is apart, so no reserve is held back from it");
@@ -3709,6 +3735,42 @@ mod tests {
             assert_eq!(LeanSettlement::new(d.settlement, &p).pool().call().await.unwrap(), d.pool);
             let reserve = UnbPool::new(d.pool, &p).reserveUsdc().call().await.unwrap();
             assert_eq!(d.usdc_f(reserve - d.usdc_units(POOL_SEED as f64)), 0.1, "the burn share bought UNB in the pool");
+        }
+
+        // A line paid from fee credit pays nobody (R3.35): the node grants itself the cap's 0.50, as any wallet may, and
+        // a credit line of 0.5 on its own route sends all of it to the platform. Its earnings, its paid demand and the
+        // board read the same as before: the credit line is none of them.
+        {
+            let p = as_signer(owner_signer(&keys).unwrap()).await.unwrap();
+            let s = LeanSettlement::new(d.settlement, &p);
+            let platform = s.platform().call().await.unwrap();
+            let platform_had = USDC::new(d.usdc, &p).balanceOf(platform).call().await.unwrap();
+            async {
+                let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).approve(d.settlement, U256::MAX), "approving");
+                let _ = crate::rpc::mined!(s.grantCredit(owner_address(&keys)?, d.usdc_units(0.5)), "granting credit");
+                Ok::<(), String>(())
+            }
+            .await
+            .unwrap();
+            let board_before = board(&chain).await.unwrap();
+            {
+                let _one = ledger();
+                let mut all = receipts(0, epoch).unwrap();
+                let index = all.len() as u64;
+                all.push(Receipt { index, route_id: "route-a".into(), amount: 0.5, passed: true, claimed: false, at: 0, entry: Some(entry_id("route-a")), holders: Some(vec![]), credit: true });
+                store::write_json(&receipts_path(0, epoch), &all).unwrap();
+            }
+            claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("the credit line is claimed");
+            let w = wallet(&chain, &keys).await.unwrap();
+            assert_eq!(w.credit, 0.0, "all of the credit spent");
+            assert!((w.deposit - 19_999.0).abs() < 1e-9, "the deposit paid nothing for it");
+            assert!((w.vesting - 0.55).abs() < 1e-9, "and nobody earned from it: {}", w.vesting);
+            assert!((w.earned.entries - 0.55).abs() < 1e-9 && w.earned.lines == 2, "earnings read back without it: {} over {}", w.earned.entries, w.earned.lines);
+            assert_eq!(paid_since(&chain, &keys, 0).await.unwrap().0, 2, "a credit line is no paid demand");
+            let board_after = board(&chain).await.unwrap();
+            assert_eq!((board_after[0].lines, board_after[0].earned), (board_before[0].lines, board_before[0].earned), "nor does it climb the board");
+            let platform_has = USDC::new(d.usdc, &p).balanceOf(platform).call().await.unwrap();
+            assert_eq!(platform_has - platform_had, d.usdc_units(0.5), "its USDC went to the platform, whole");
         }
 
         // A use of another node's entry, whose body that node served, is paid from this node's deposit, to that node,
