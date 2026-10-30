@@ -120,6 +120,7 @@ export function App() {
                   : "Open this window from the link its server printed (Window: …#key=…). The key in it is what lets this page reach your node."}
               </p>
             )}
+            <ShareNotice go={go} />
             {area === "node" && <Overview go={go} />}
             {area === "routes" && <Routes />}
             {area === "wallet" && <Wallet />}
@@ -145,6 +146,28 @@ export function App() {
           <NodeCard mood={mood} state={state} />
         </div>
       )}
+    </div>
+  );
+}
+
+/** Once, on the first run with sharing on: the node shares what it learns, and where to turn that off. */
+function ShareNotice({ go }: { go: (a: AreaId) => void }) {
+  const node = useNode();
+  const s = node.settings.data;
+  if (!s || s.share_notice_seen || (s.share_routes ?? "used") === "off") return null;
+  const seen = () => node.saveSettings({ ...s, share_notice_seen: true }).catch(() => {});
+  return (
+    <div className="flex flex-col gap-3 rounded-xl bg-well p-4 sm:flex-row sm:items-center">
+      <p className="type-body text-text-1">
+        {s.share_routes === "all"
+          ? "Sharing is on for every route: each route your node learns is listed on the network once it has run, so other agents can fetch it and you earn its fee."
+          : "Sharing is on: once your agents keep using a route, your node lists it on the network, so other agents can fetch it and you earn its fee."}{" "}
+        <span className="text-text-2">Nothing of your session goes with it. Turn it off, or keep one route off, in Settings and Routes.</span>
+      </p>
+      <div className="flex shrink-0 gap-2">
+        <Button size="sm" variant="secondary" onClick={() => { seen(); go("settings"); }}>Settings</Button>
+        <Button size="sm" onClick={seen}>Got it</Button>
+      </div>
     </div>
   );
 }

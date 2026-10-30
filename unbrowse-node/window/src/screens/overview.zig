@@ -32,6 +32,8 @@ pub fn view(a: *App, c: *ui.Context) void {
         defer h.end();
         if (look.secondary(c, if (a.paused()) "Resume node" else "Pause node", .{ .disabled = s == null, .size = .md })) a.setPaused(!a.paused());
     }
+    notice(a, c);
+    startFunds(a, c);
     // The web window's grid of three: the city and what it earned across two, the agent's eye beside them; then
     // what the node does, and what it learned across two; then what needs a look.
     {
@@ -166,6 +168,54 @@ fn needs(a: *App, c: *ui.Context) void {
         it.end();
     }
     if (total == 0) look.empty(c, "Nothing needs you right now.");
+}
+
+/// Once, on the first run with sharing on: the node shares what it learns, and where to turn that off.
+fn notice(a: *App, c: *ui.Context) void {
+    const s = a.store.get(.settings) orelse return;
+    if (s.share_notice_seen or std.mem.eql(u8, s.share_routes, "off")) return;
+    const p = look.panel(c, "Sharing is on", "");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    ui.text(c, if (std.mem.eql(u8, s.share_routes, "all"))
+        "Each route your node learns is listed on the network once it has run, so other agents can fetch it and you earn its fee. Nothing of your session goes with it."
+    else
+        "Once your agents keep using a route, your node lists it on the network, so other agents can fetch it and you earn its fee. Nothing of your session goes with it.", .{ .size = 13.5, .wrap = true });
+    look.small(c, "Turn it off, or keep one route off, in Settings and Routes.");
+    const r = ui.div(c).row().gap(8);
+    defer r.end();
+    if (look.secondary(c, "Settings", .{})) {
+        a.saveSetting("share_notice_seen", .{ .bool = true });
+        a.go(.settings);
+    }
+    if (look.primary(c, "Got it", .{})) a.saveSetting("share_notice_seen", .{ .bool = true });
+}
+
+/// On a live chain where the node's key can't pay its gas: the sign-in that brings the minimum to start.
+fn startFunds(a: *App, c: *ui.Context) void {
+    const f = a.store.get(.funding) orelse return;
+    const net = f.live orelse return;
+    const link = a.store.get(.link_status);
+    const funds = if (link) |l| l.funds else null;
+    const arrived = funds != null and std.mem.eql(u8, funds.?, "arrived");
+    if (f.short == null and !arrived) return;
+    const p = look.panel(c, "Funds to start", if (arrived) "Arrived" else "Needed");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    if (arrived or f.short == null) {
+        look.status(c, .ok, "The gas and a small deposit arrived: the node registers its identity, joins the network and lists its first routes by itself.");
+        return;
+    }
+    ui.text(c, c.print("Your node runs on {s} and needs a little gas to register its identity and list its routes. Sign up with Privy in your browser and the network sends the minimum to start: the gas, and a small deposit for your agents' first fetches.", .{net}), .{ .size = 13.5, .wrap = true });
+    if (funds) |w| {
+        if (std.mem.eql(u8, w, "waiting")) look.status(c, .running, "Linked; waiting for the funds") //
+        else if (std.mem.eql(u8, w, "timed_out")) look.status(c, .fail, "Nothing arrived in 10 minutes. The sign-in page said why.");
+    } else if (link != null and link.?.waiting) look.status(c, .running, "Finish signing up in your browser");
+    if (look.primary(c, "Get started: sign up to receive the funds to start", .{ .loading = a.store.isBusy("funds") })) a.store.act(.generic, "funds", "link_start", "{}");
 }
 
 fn does(a: *App, c: *ui.Context) void {
