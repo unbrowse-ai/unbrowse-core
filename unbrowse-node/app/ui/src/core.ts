@@ -166,7 +166,6 @@ export type {
   Eye,
   Identity,
   NodeInfo,
-  Pending,
   RouteChain,
   Scored,
   Session,
