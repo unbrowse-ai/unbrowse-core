@@ -463,6 +463,12 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
     let found: Vec<&store::Route> =
         reads_only(routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect(), &goal);
+    // Without a url, the names of the agent's inputs say which of the routes for the goal it means: those that take
+    // every one of them.
+    let found = match url.is_empty() && !body.inputs.is_empty() {
+        true => takes_all(found, &body.inputs),
+        false => found,
+    };
     let sites: std::collections::BTreeSet<String> = found.iter().map(|r| route_origin_site(r)).collect();
     if sites.len() > 1 {
         let sites: Vec<String> = sites.into_iter().collect();
@@ -716,33 +722,98 @@ fn reads_only<'a>(found: Vec<&'a store::Route>, goal: &str) -> Vec<&'a store::Ro
 
 /// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`), the url's path
 /// segments where a step of the route takes an input from its own path (`/c/shoes/` gives the input that step reads
-/// there), then the agent's own, which win.
+/// there), the values a url that is one of the route's own calls sets where that call takes inputs, then the agent's
+/// own, which win.
 fn inputs_for(route: &store::Route, url: &str, given: HashMap<String, String>) -> HashMap<String, String> {
     let Ok(u) = url::Url::parse(url) else { return given };
     let mut inputs: HashMap<String, String> =
         u.query_pairs().filter(|(k, _)| route.inputs.iter().any(|i| i.name == *k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
     inputs.extend(path_inputs(route, &u));
+    if let Some(read) = route.graph.steps.iter().rev().find_map(|s| call_inputs(s, &u)) {
+        inputs.extend(read);
+    }
     inputs.extend(given);
     inputs
 }
 
-/// Whether `route` does `url`'s page: the page it was learned on, or one that differs from it only where a step of
-/// the route takes an input from its path.
+/// Whether `route` does `url`'s page: the page it was learned on, or the address of one of the route's own calls,
+/// differing from it only where the route takes an input. Whatever the hosts: a route learned on one page holds that
+/// page's item wherever its call goes, so a page that differs from it in a value the route doesn't take is another
+/// page, and the route would answer it with the first page's data.
 fn fits(route: &store::Route, url: &str) -> bool {
     let (Ok(u), Ok(root)) = (url::Url::parse(url), url::Url::parse(&route.root)) else { return true };
     let same_path = |a: &url::Url, b: &url::Url| a.path().trim_end_matches('/') == b.path().trim_end_matches('/');
-    // A route learned from a page with a query value (`?search=planet`) that it never bound as an input answers only
-    // that value; a goal url with a different value for that key is a new query the fixed route can't do (#23).
-    let fixed_to_other_query = u.query_pairs().any(|(k, v)| {
-        !v.is_empty()
-            && !route.inputs.iter().any(|i| i.name == k)
-            && root.query_pairs().any(|(rk, rv)| rk == k && rv != v)
-    });
-    !fixed_to_other_query && (u.host_str() != root.host_str() || same_path(&u, &root) || !path_inputs(route, &u).is_empty())
+    let takes = |k: &str| route.inputs.iter().any(|i| i.name == k);
+    // Every value the url's query sets is the page's own, or one the route takes: a route learned from `?search=planet`
+    // that never bound it answers only planet (#23), and one that never sends `hitsPerPage` can't do a page that asks
+    // for it.
+    let query_fits = u.query_pairs().all(|(k, v)| v.is_empty() || takes(&k) || root.query_pairs().any(|(rk, rv)| rk == k && rv == v));
+    let the_page = u.host_str() == root.host_str()
+        && u.port_or_known_default() == root.port_or_known_default()
+        && query_fits
+        && (same_path(&u, &root) || !path_inputs(route, &u).is_empty());
+    the_page || route.graph.steps.iter().any(|s| call_inputs(s, &u).is_some())
+}
+
+/// The inputs `url` sets when it is the address of `step`, one of the route's own calls: the same host and path, each
+/// piece and query value the one the call sends wherever it takes no input, and no query key the call never sends. A
+/// value the call fills from the session or an earlier answer is the call's own. None when it isn't that call's
+/// address, or when it would set one input to two values.
+fn call_inputs(step: &unbrowse_learn::Step, u: &url::Url) -> Option<HashMap<String, String>> {
+    use unbrowse_learn::{slots::Loc, Class};
+    let at = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).ok()?;
+    if at.host_str() != u.host_str() || at.port_or_known_default() != u.port_or_known_default() {
+        return None;
+    }
+    let class = |loc: &Loc| step.fields.iter().find(|f| &f.loc == loc).map(|f| &f.class);
+    let pieces = |x: &url::Url| -> Vec<String> {
+        let mut v: Vec<String> =
+            x.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+        if v.last().is_some_and(|l| l.is_empty()) {
+            v.pop();
+        }
+        v
+    };
+    let (want, got) = (pieces(&at), pieces(u));
+    if want.len() != got.len() {
+        return None;
+    }
+    let mut read: HashMap<String, String> = HashMap::new();
+    let mut take = |name: &String, v: String| match read.get(name) {
+        Some(was) if *was != v => false,
+        _ => {
+            read.insert(name.clone(), v);
+            true
+        }
+    };
+    for (k, (w, g)) in want.iter().zip(&got).enumerate() {
+        let fits = match class(&Loc::Path(k)) {
+            Some(Class::Input { name, .. }) => take(name, g.clone()),
+            Some(Class::Constant { value, .. } | Class::Unconfirmed { value }) => value == g,
+            None => w == g,
+            Some(_) => false,
+        };
+        if !fits {
+            return None;
+        }
+    }
+    for (k, v) in u.query_pairs() {
+        let fits = match class(&Loc::Query(k.to_string())) {
+            Some(Class::Input { name, .. }) => take(name, v.to_string()),
+            Some(Class::Constant { value, .. } | Class::Unconfirmed { value }) => *value == v,
+            Some(Class::Derived { .. } | Class::Minted { .. } | Class::Computed) => true,
+            None => at.query_pairs().any(|(ak, av)| ak == k && av == v),
+        };
+        if !fits {
+            return None;
+        }
+    }
+    Some(read)
 }
 
 /// The inputs a route's step takes from its path, read from `url`'s path: a step on the url's host whose path has as
-/// many segments, the same as the route's own page wherever the step takes no input.
+/// many segments, the same as the route's own page wherever the step takes no input. Else, when the route's calls go
+/// to another host, the route's own page read the same way: its pieces that hold an input's value (`page_inputs`).
 fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<String, String> {
     use unbrowse_learn::{slots::Loc, Class};
     let pieces = |u: &url::Url| -> Vec<String> {
@@ -782,7 +853,80 @@ fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<String, String> 
             return read;
         }
     }
-    HashMap::new()
+    page_inputs(route, url, &segments)
+}
+
+/// The inputs `url`'s path sets on the route's own page: the same host, as many pieces, and every piece the page's
+/// own wherever the page's piece isn't an input's value. Inputs named for the page's query are its query's, never
+/// its path's. The k-th piece holding a value is the k-th input holding it, so `/firecrawl/firecrawl` reads two.
+fn page_inputs(route: &store::Route, url: &url::Url, segments: &[String]) -> HashMap<String, String> {
+    let Some(root) = url::Url::parse(&route.root).ok().filter(|r| r.host_str() == url.host_str()) else { return HashMap::new() };
+    let mine: Vec<String> =
+        root.path_segments().map(|s| s.filter(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+    if mine.len() != segments.len() || mine == segments {
+        return HashMap::new();
+    }
+    let asked_by_query: Vec<String> = root.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    let holding = |v: &str| route.inputs.iter().filter(|i| !asked_by_query.contains(&i.name) && i.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(v))).collect::<Vec<_>>();
+    let mut read: HashMap<String, String> = HashMap::new();
+    for (k, (was, now)) in mine.iter().zip(segments).enumerate() {
+        let before = mine[..k].iter().filter(|p| p.eq_ignore_ascii_case(was)).count();
+        match holding(was).get(before) {
+            Some(i) => match read.get(&i.name) {
+                Some(v) if v != now => return HashMap::new(),
+                _ => {
+                    read.insert(i.name.clone(), now.clone());
+                }
+            },
+            None if was != now => return HashMap::new(),
+            None => {}
+        }
+    }
+    read
+}
+
+/// The agent's inputs by the route's own names. A name the route doesn't take, but under which one of its calls sends
+/// an input (`query`, for a route whose input `q` goes out as `?query=`), is that input. Any other name is ignored,
+/// and comes back to be said in the reply: a value the call never sends must never look as if it were used.
+fn bind_inputs(route: &store::Route, given: HashMap<String, String>) -> (HashMap<String, String>, Vec<String>) {
+    use unbrowse_learn::{slots::Loc, Class};
+    let takes = |n: &str| route.inputs.iter().any(|i| i.name == n);
+    let sent_as = |key: &str| {
+        route.graph.steps.iter().flat_map(|s| &s.fields).find_map(|f| match (&f.loc, &f.class) {
+            (Loc::Query(k) | Loc::Form(k), Class::Input { name, .. }) if k == key => Some(name.clone()),
+            (Loc::Json(p) | Loc::Part(_, p), Class::Input { name, .. }) if !p.is_empty() && p.rsplit('/').next() == Some(key) => Some(name.clone()),
+            (Loc::Part(k, p), Class::Input { name, .. }) if p.is_empty() && k == key => Some(name.clone()),
+            _ => None,
+        })
+    };
+    let mut bound: HashMap<String, String> = given.iter().filter(|(k, _)| takes(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut ignored = Vec::new();
+    for (k, v) in given.into_iter().filter(|(k, _)| !takes(k)) {
+        match sent_as(&k).filter(|name| !bound.contains_key(name)) {
+            Some(name) => {
+                bound.insert(name, v);
+            }
+            // Kept beside the route's own, where nothing reads it, so a vault login named for no input is still
+            // refused by name.
+            None => {
+                bound.insert(k.clone(), v);
+                ignored.push(k);
+            }
+        }
+    }
+    ignored.sort();
+    (bound, ignored)
+}
+
+/// The routes in `found` that take every input in `given`, by name or by the name one of their calls sends it under;
+/// all of `found` when none does.
+fn takes_all<'a>(found: Vec<&'a store::Route>, given: &HashMap<String, String>) -> Vec<&'a store::Route> {
+    let taking: Vec<&store::Route> = found.iter().copied().filter(|r| bind_inputs(r, given.clone()).1.is_empty()).collect();
+    if taking.is_empty() {
+        found
+    } else {
+        taking
+    }
 }
 
 fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
@@ -895,6 +1039,11 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
     if reads_only && share::cached(entry_hex).is_some_and(|r| r.write) {
         return Err((StatusCode::CONFLICT, "the entry's route writes, and the goal only reads: nothing ran (its body is already kept here, for a goal that asks for a change)".into()));
     }
+    // A route learned on another page holds that page's item, and never answers this one (`fits`): a kept copy says
+    // so before anything is paid.
+    if !page.is_empty() && share::cached(entry_hex).is_some_and(|r| !fits(&r, page)) {
+        return Err((StatusCode::CONFLICT, "the entry's route does another page than this one: nothing ran (its body is already kept here, for the page it does)".into()));
+    }
     if let Some(back) = node.share.off_until(entry, epoch) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("no node served this entry's body lately, so it is off the ranking until epoch {back}: use another route for the site, or learn one with unbrowse_do")));
     }
@@ -976,6 +1125,17 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
         let paid = format!("the body was fetched and paid for ({} USDC) and is kept for a goal that asks for a change", listed.fee);
         return Err((StatusCode::CONFLICT, format!("the entry's route writes, and the goal only reads: nothing ran; {paid}{}", note.map(|n| format!(". {n}")).unwrap_or_default())));
     }
+    // Nor does a route that does another page answer this one: the listing doesn't say which page a route does, so
+    // that too is known only from the body. It was served, so the fetch is paid, and it is kept for the page it does.
+    if !page.is_empty() && !fits(&got.route, page) {
+        let (_, note) = bill(node, a, &mut paying, true).await?;
+        share::keep(node, &got.route, &paying.body).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let paid = format!("the body was fetched and paid for ({} USDC) and is kept for the page it does", listed.fee);
+        return Err((
+            StatusCode::CONFLICT,
+            format!("the entry's route does another page ({}), not this one: nothing ran; {paid}{}", listed_text(&got.route.root, 200), note.map(|n| format!(". {n}")).unwrap_or_default()),
+        ));
+    }
     // The paid network write gate: a route that writes runs paid only for a goal that asks for a change.
     sut_always_or_unreachable!(
         !(reads_only && got.route.write),
@@ -995,6 +1155,7 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
 /// go, so the next call fetches the entry afresh.
 async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>) -> Result<Value, Fail> {
     let id = route.id.clone();
+    let (inputs, ignored) = bind_inputs(&route, inputs);
     // A body run from the copy this node keeps runs only while its contributor still lists it; one just fetched was
     // checked live on the way in.
     if paying.is_none() {
@@ -1096,6 +1257,10 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
     node.events.tell("call", &started.end(&r, paid));
     let _ = node.events.emit("activity", ());
     let mut out = json!({ "ok": r.ok, "ms": r.ms, "data": r.data, "error": r.error, "paid_usdc": paid, "paid_unb": paid, "possible_commit": r.possible_commit, "retry": r.retry, "truncated": r.truncated });
+    if !ignored.is_empty() {
+        out["ignored_inputs"] = json!(ignored);
+        out["inputs"] = json!(route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>());
+    }
     if let Some(f) = &route.fetched {
         out["network"] = json!({
             "entry_id": f.entry_id,
@@ -1231,13 +1396,13 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/do",
         renamed: &[],
-        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse).",
+        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs.",
         schema: || json!({
             "type": "object",
             "properties": {
                 "goal": { "type": "string", "description": "What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time." },
                 "url": { "type": "string", "description": "A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs." },
-                "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values by the route's input names; they win over the url's." }
+                "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent." }
             },
             "required": ["goal"]
         }),
@@ -1294,7 +1459,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/routes/{id}/call",
         renamed: &[("id", "route_id")],
-        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again.",
+        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. Inputs go by the route's input names; a name the route doesn't take, and none of its calls sends, isn't sent, and comes back in ignored_inputs beside the route's inputs. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -1992,6 +2157,177 @@ mod tests {
         let got = inputs_for(&r, "https://hn.algolia.com/?q=rust", HashMap::from([("q".to_string(), "zig".to_string())]));
         assert_eq!(got["q"], "zig");
         assert!(inputs_for(&r, "", HashMap::new()).is_empty());
+    }
+
+    /// One exchange of a walk, as the capture records it: the walked page itself when `page`, else a call it made.
+    fn walked(method: &str, url: &str, body: Option<&str>, answer: &str, page: bool) -> unbrowse_learn::Exchange {
+        unbrowse_learn::Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: body.map(|_| ("content-type".to_string(), "application/json".to_string())).into_iter().collect(),
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(answer.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some(if page { "Document" } else { "Fetch" }.into()),
+            main_frame: Some(true),
+        }
+    }
+
+    /// The route the learner keeps from a walk of `page` whose call `target` answered: the page's query and the path
+    /// pieces the walk shows are the caller's become inputs, as `pick_and_keep` makes them.
+    fn learned_from(page: &str, exchanges: Vec<unbrowse_learn::Exchange>, target: &str) -> store::Route {
+        let mut trace = unbrowse_learn::Trace { exchanges, inputs: Vec::new() };
+        let (in_path, _) = learn::path_inputs(page, "the goal", &trace);
+        trace.inputs = learn::walk_inputs(page, &in_path);
+        let graph = unbrowse_learn::build(&[trace], |e| e.url.as_str() == target).unwrap();
+        store::Route::from_graph("r".into(), "the goal".into(), page.into(), graph).unwrap()
+    }
+
+    /// A stored route answers a url only where the url's page is the route's own page, or its own call's address,
+    /// differing just where the route takes an input: whatever the hosts. From the walks that exposed it: a route
+    /// learned on api.github.com/repos/firecrawl/firecrawl with no inputs answered github.com/superdesigndev/treg
+    /// with firecrawl's repository, because the page's host differed from the route's.
+    #[test]
+    fn a_stored_route_never_answers_a_page_that_differs_where_it_takes_no_input() {
+        let mut held = route("gh", "api.github.com", "get GitHub repository details", &[]);
+        held.root = "https://api.github.com/repos/firecrawl/firecrawl".into();
+        held.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://api.github.com/repos/firecrawl/firecrawl", "fields": [
+                { "loc": { "in": "path", "key": 0 }, "class": "constant", "value": "repos", "origin": null },
+                { "loc": { "in": "path", "key": 1 }, "class": "constant", "value": "firecrawl", "origin": null },
+                { "loc": { "in": "path", "key": 2 }, "class": "constant", "value": "firecrawl", "origin": null }
+            ], "needs_browser": false, "sets_cookie": false }
+        ]}))
+        .unwrap();
+        assert!(fits(&held, "https://api.github.com/repos/firecrawl/firecrawl"), "its own page");
+        assert!(!fits(&held, "https://api.github.com/repos/superdesigndev/treg"), "another repo on the call's host");
+        assert!(!fits(&held, "https://github.com/superdesigndev/treg"), "another repo's page on another host");
+        assert!(!fits(&held, "https://github.com/firecrawl/firecrawl"), "another host's page is another page");
+        // Learned on a page whose call goes to another host, with the item fixed in the call: the same.
+        let mut paged = held.clone();
+        paged.root = "https://github.com/firecrawl/firecrawl".into();
+        assert!(fits(&paged, "https://github.com/firecrawl/firecrawl"));
+        assert!(!fits(&paged, "https://github.com/browser-use/browser-use"), "another repo's page");
+        assert!(fits(&paged, "https://api.github.com/repos/firecrawl/firecrawl"), "its own call's address");
+        // A call's fixed query value is the call's: another one asks for what it never fetches.
+        let mut fixed = route("ff", "filfox.info", "get network power over time", &[]);
+        fixed.root = "https://filfox.info/en/stats/miner".into();
+        fixed.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://filfox.info/api/v1/stats/power?duration=30d&samples=30", "fields": [
+                { "loc": { "in": "query", "key": "duration" }, "class": "constant", "value": "30d", "origin": null },
+                { "loc": { "in": "query", "key": "samples" }, "class": "constant", "value": "30", "origin": null }
+            ], "needs_browser": false, "sets_cookie": false }
+        ]}))
+        .unwrap();
+        assert!(fits(&fixed, "https://filfox.info/api/v1/stats/power?duration=30d&samples=30"));
+        assert!(!fits(&fixed, "https://filfox.info/api/v1/stats/power?duration=1y&samples=30"));
+        // A query key the route never sends asks for what it can't say; one it takes is any value.
+        let mut hn = route("hn", "hn.algolia.com", "search Hacker News stories", &["query", "tags"]);
+        hn.root = "https://hn.algolia.com/api/v1/search?query=monid&tags=story".into();
+        assert!(fits(&hn, "https://hn.algolia.com/api/v1/search?query=apify&tags=story"));
+        assert!(!fits(&hn, "https://hn.algolia.com/api/v1/search?query=apify&tags=story&hitsPerPage=25"));
+        assert!(!fits(&hn, "https://hn.algolia.com/?q=apify"), "the page is another page, with its own input");
+    }
+
+    /// The other side: a route whose call is on another host than its page still answers the call's own address,
+    /// reading the call's inputs from it, and a page whose item is an input answers any item.
+    #[test]
+    fn a_route_answers_its_own_calls_address_reading_the_inputs_it_takes() {
+        let mut hn = route("hn", "uj5wyc0l7x-dsn.algolia.net", "search Hacker News stories", &["q"]);
+        hn.root = "https://hn.algolia.com/?q=rust".into();
+        hn.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query?query={query}&x-algolia-api-key={x-algolia-api-key}", "fields": [
+                { "loc": { "in": "path", "key": 0 }, "class": "constant", "value": "1", "origin": null },
+                { "loc": { "in": "path", "key": 1 }, "class": "constant", "value": "indexes", "origin": null },
+                { "loc": { "in": "path", "key": 2 }, "class": "constant", "value": "Item_dev", "origin": null },
+                { "loc": { "in": "path", "key": 3 }, "class": "constant", "value": "query", "origin": null },
+                { "loc": { "in": "query", "key": "query" }, "class": "input", "name": "q", "secret": false, "default": "rust" },
+                { "loc": { "in": "query", "key": "x-algolia-api-key" }, "class": "minted", "name": "x-algolia-api-key" }
+            ], "needs_browser": false, "sets_cookie": false }
+        ]}))
+        .unwrap();
+        let call = "https://uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query?query=zig&x-algolia-api-key=k";
+        assert!(fits(&hn, call));
+        assert_eq!(inputs_for(&hn, call, HashMap::new()), HashMap::from([("q".to_string(), "zig".to_string())]));
+        assert!(fits(&hn, "https://hn.algolia.com/?q=zig"));
+        assert!(!fits(&hn, "https://uj5wyc0l7x-dsn.algolia.net/1/indexes/Comment_dev/query?query=zig"), "another index is another call");
+    }
+
+    /// The page's own values that its call carries are the route's inputs, so one route serves every item: learned
+    /// from the walk of one repository (or package), it answers another's address with that one's call. From the
+    /// walks that left five near-duplicate routes, each fixed to one repository, and package routes fixed to one name.
+    #[test]
+    fn values_of_the_page_its_call_carries_are_learned_as_inputs() {
+        if std::env::var("TYPESAFE_API_KEY").is_ok() {
+            return;
+        }
+        let page = "https://api.github.com/repos/firecrawl/firecrawl";
+        let answer = r#"{"id":787076358,"name":"firecrawl","full_name":"firecrawl/firecrawl","owner":{"login":"firecrawl","type":"Organization"},"stargazers_count":41000,"url":"https://api.github.com/repos/firecrawl/firecrawl"}"#;
+        let gh = learned_from(page, vec![walked("GET", page, None, answer, true)], page);
+        assert_eq!(gh.inputs.len(), 2, "owner and name, never the route word: {:?}", gh.inputs);
+        let other = "https://api.github.com/repos/superdesigndev/treg";
+        assert!(fits(&gh, other));
+        let got = inputs_for(&gh, other, HashMap::new());
+        let mut values: Vec<&str> = got.values().map(String::as_str).collect();
+        values.sort();
+        assert_eq!(values, ["superdesigndev", "treg"]);
+        assert!(!fits(&gh, "https://api.github.com/orgs/superdesigndev/treg"), "a route word is still the route's");
+
+        let page = "https://pypistats.org/api/packages/tools-registry/recent";
+        let answer = r#"{"data":{"last_day":12,"last_month":3410,"last_week":702},"package":"tools-registry","type":"recent_downloads"}"#;
+        let py = learned_from(page, vec![walked("GET", page, None, answer, true)], page);
+        let other = "https://pypistats.org/api/packages/arcade-mcp/recent";
+        assert!(fits(&py, other));
+        assert_eq!(inputs_for(&py, other, HashMap::new()).values().cloned().collect::<Vec<_>>(), ["arcade-mcp"]);
+        assert!(!fits(&py, "https://pypistats.org/api/packages/arcade-mcp/overall"), "a route word is still the route's");
+
+        let page = "https://api.npmjs.org/downloads/range/2023-01-01:2024-06-30/@mendable/firecrawl-js";
+        let answer = r#"{"start":"2023-01-01","end":"2024-06-30","package":"@mendable/firecrawl-js","downloads":[{"downloads":3,"day":"2023-01-01"}]}"#;
+        let npm = learned_from(page, vec![walked("GET", page, None, answer, true)], page);
+        let other = "https://api.npmjs.org/downloads/range/2025-01-01:2025-06-30/@arcadeai/arcadejs";
+        assert!(fits(&npm, other), "{:?}", npm.inputs);
+        let mut values: Vec<String> = inputs_for(&npm, other, HashMap::new()).into_values().collect();
+        values.sort();
+        assert_eq!(values, ["2025-01-01:2025-06-30", "@arcadeai", "arcadejs"]);
+    }
+
+    /// An input binds by its name to its own slot: learned from `?limit=25&offset=25`, the call's offset is the
+    /// `offset` input, so a page asking for offset 48 gets offset 48 and not the limit.
+    #[test]
+    fn inputs_bind_by_name_to_their_own_slot() {
+        let page = "https://api.apify.com/v2/store?limit=25&offset=25&sortBy=popularity";
+        let answer = r#"{"data":{"total":5000,"offset":25,"limit":25,"items":[{"name":"web-scraper","title":"Web Scraper"}]}}"#;
+        let r = learned_from(page, vec![walked("GET", page, None, answer, true)], page);
+        let offset = r.graph.steps[0].fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query("offset".into())).unwrap();
+        assert!(matches!(&offset.class, unbrowse_learn::Class::Input { name, .. } if name == "offset"), "{:?}", offset.class);
+        let got = inputs_for(&r, "https://api.apify.com/v2/store?limit=20&offset=48&sortBy=popularity", HashMap::new());
+        assert_eq!((got["limit"].as_str(), got["offset"].as_str()), ("20", "48"));
+    }
+
+    /// An input the route doesn't take is never dropped without a word: one a call of the route sends under that name
+    /// is that input, and any other comes back as ignored.
+    #[test]
+    fn an_input_the_route_does_not_take_is_said_never_silently_dropped() {
+        let mut hn = route("hn", "hn.algolia.com", "search Hacker News stories", &["q"]);
+        hn.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://hn.algolia.com/api/v1/search?query={query}", "fields": [
+                { "loc": { "in": "query", "key": "query" }, "class": "input", "name": "q", "secret": false, "default": "monid" }
+            ], "needs_browser": false, "sets_cookie": false }
+        ]}))
+        .unwrap();
+        let given = HashMap::from([("query".to_string(), "browser-use".to_string()), ("hitsPerPage".to_string(), "50".to_string())]);
+        let (bound, ignored) = bind_inputs(&hn, given);
+        assert_eq!(bound["q"], "browser-use", "sent as ?query=, so query is q");
+        assert_eq!(ignored, ["hitsPerPage"]);
+        // The route's own name wins over one its call sends.
+        let (bound, ignored) = bind_inputs(&hn, HashMap::from([("q".to_string(), "zig".to_string()), ("query".to_string(), "rust".to_string())]));
+        assert_eq!((bound["q"].as_str(), ignored), ("zig", vec!["query".to_string()]));
+        // Without a url, the names the agent gives pick the routes that take them.
+        let other = route("net", "algolia.net", "search Hacker News stories", &["filters"]);
+        let found = takes_all(vec![&hn, &other], &HashMap::from([("query".to_string(), "rust".to_string())]));
+        assert_eq!(found.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["hn"]);
     }
 
     #[test]

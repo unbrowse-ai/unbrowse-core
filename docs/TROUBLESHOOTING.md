@@ -122,10 +122,15 @@ Anvil in `~/.unbrowse/devnet` and deploys the contracts itself.
 
 ## "couldn't join the peer network ... 0 USDC for gas"
 
-**Why.** On a live Arc network every signer pays its own gas, in USDC, and registering the node's identity is a write.
+**Why.** On a live Arc network registering the node's identity is a write, and the node's key holds no gas to pay for
+it and isn't set up for sponsored writes yet.
 
-**Fix.** Fund the address the message names with testnet USDC from Circle's faucet (https://faucet.circle.com), then
-restart the node. The node works without the peer network; it only won't find other nodes' routes.
+**Fix.** Sign up for sponsored actions: "Get started" on the window's overview or Welcome, or
+`unbrowse-node start-funds`. The sponsor then pays the gas of the node's own Unbrowse writes, and the node joins by
+itself as soon as its key is set up, with no restart ([ONBOARDING.md](ONBOARDING.md#3-the-sponsored-start)). Or send
+gas to the node's address (`unbrowse-node wallet address --copy`): on Arc testnet it is free from Circle's faucet,
+https://faucet.circle.com. The node keeps trying to join meanwhile, and works without the peer network; it only won't
+find other nodes' routes.
 
 ## `npm install -g unbrowse` installs an old version
 
