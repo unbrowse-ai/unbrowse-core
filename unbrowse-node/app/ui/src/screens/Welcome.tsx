@@ -5,6 +5,7 @@ import { Status } from "@/components/quartz/ui/status";
 import { PRIVACY_URL, TERMS_URL, TERMS_VERSION, type Funding, type LinkStart, type OwnerLink } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { cityMap } from "../parts/art";
+import { Address } from "../parts/Address";
 import { Mark, Uni } from "../parts/Uni";
 
 /**
@@ -117,16 +118,16 @@ function SignIn() {
     if (r) setStarted(r);
     link.reload();
   };
-  const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
   const error = act.error ?? l?.error;
 
   if (l?.owner) {
     return (
       <Step n="Your wallet" status="ok" word="Signed in">
         <p className="type-body text-text-2">
-          Signed in with Privy. Your wallet is <code className="type-code-sm text-text-1">{short(l.owner)}</code>; it owns this node, and what the node
-          reports names it. You can export it from Privy, or swap in your own, at any time.
+          Signed in with Privy. Your wallet owns this node, and what the node reports names it. You can export it from Privy, or swap in your own, at
+          any time.
         </p>
+        <Address address={l.owner} label="owner wallet" full />
       </Step>
     );
   }
@@ -178,7 +179,13 @@ function StartFunds() {
           The network pays the gas of your node's own actions: it registers its identity, joins the network, lists its routes and claims by itself. Anything
           else needs your own gas.
         </p>
-        {s && <p className="type-body text-text-2">Fee credit {s.credit_usdc ?? 0} USDC · gas budget left {(s.budget_left_usdc ?? 0).toFixed(4)} of {s.budget_usdc ?? 0} USDC</p>}
+        {s && (
+          <div className="flex flex-wrap gap-x-4 gap-y-1 type-body text-text-2">
+            <span>Fee credit {s.credit_usdc ?? 0} USDC</span>
+            <span>Gas budget left {(s.budget_left_usdc ?? 0).toFixed(4)} of {s.budget_usdc ?? 0} USDC</span>
+          </div>
+        )}
+        <NodeAddress />
       </Step>
     );
   }
@@ -189,6 +196,7 @@ function StartFunds() {
         network pays the gas of your node's own actions, with a fee credit for your agents' first fetches. No USDC is sent to you. One sign-up per person and
         per node.
       </p>
+      <NodeAddress />
       {funds === "timed_out" && <p className="type-body text-fail-text">{link.data?.error ?? "Sponsored actions weren't set up in 10 minutes. The sign-in page said why."}</p>}
       {started && !started.opened && <p className="type-body text-text-2">The browser didn't open: go to <code className="type-code-sm break-all text-text-1">{started.url}</code></p>}
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
@@ -196,6 +204,17 @@ function StartFunds() {
         <Button variant="secondary" onClick={start} pending={act.busy !== null}>Get started: sign up for sponsored actions</Button>
       </div>
     </Step>
+  );
+}
+
+/** The node's own address, the one that signs and pays gas: what to send gas to, or name to the sponsor. */
+function NodeAddress() {
+  const node = useNode();
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <span className="type-label text-text-1">This node's address</span>
+      <Address address={node.identity.data?.address} label="node address" full />
+    </div>
   );
 }
 
