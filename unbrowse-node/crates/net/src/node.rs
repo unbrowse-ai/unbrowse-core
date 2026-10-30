@@ -1,9 +1,10 @@
 //! The running network: one libp2p swarm per node, and a handle the node talks to it through.
 //!
-//! The swarm speaks five protocols on every connection: Kademlia under Unbrowse's own name, so it never joins the
+//! The swarm speaks six protocols on every connection: Kademlia under Unbrowse's own name, so it never joins the
 //! public IPFS table; Identify, which swaps listen addresses and says whether a peer serves the table; `hello`, where
-//! each side names the identity it runs under; `listings`, where a seeker asks a provider for a site's listings; and
-//! `body`, where a caller asks a provider for a route's body by content id, paying for it (see `body`).
+//! each side names the identity it runs under; `listings`, where a seeker asks a provider for a site's listings;
+//! `body`, where a caller asks a provider for a route's body by content id, paying for it (see `body`); and `tower`,
+//! where a node hands a peer the lines it would have claimed, for the peer to claim if it doesn't (see `tower`).
 //! The routing table takes peers only by hand (`BucketInserts::Manual`) and provider records only through the node
 //! (`StoreInserts::FilterBoth`), so both pass the admission check first.
 //!
@@ -34,6 +35,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::admission::{self, Claim, Refusal, Registry, Rules};
 use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, PerPeer, BODY_PROTOCOL, BODY_RATE, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
+use crate::tower::{self, Desk, HandError, NoTowers, TowerAnswer, TowerCodec, Towers, TOWER_PROTOCOL, TOWER_TIMEOUT};
 use crate::{reach, site};
 
 /// The table's protocol name. A private name keeps Unbrowse peers in their own table.
@@ -217,6 +219,7 @@ struct Behaviour {
     hello: request_response::json::Behaviour<Hello, Claim>,
     listings: request_response::json::Behaviour<ListingsAsk, ListingsAnswer>,
     body: request_response::Behaviour<BodyCodec>,
+    tower: request_response::Behaviour<TowerCodec>,
     autonat: autonat::Behaviour,
     relay: relay::Behaviour,
     relay_client: relay::client::Behaviour,
@@ -270,6 +273,7 @@ enum Cmd {
     Admit(PeerId, Vec<Multiaddr>, oneshot::Sender<Standing>),
     Fetch(PeerId, String, oneshot::Sender<Result<Vec<Listing>, String>>),
     FetchBody(PeerId, Vec<Multiaddr>, BodyAsk, oneshot::Sender<Result<BodyAnswer, request_response::OutboundFailure>>),
+    HandOver(PeerId, Vec<Multiaddr>, Vec<u8>, tower::Handing),
     Dial(Option<PeerId>, Vec<Multiaddr>),
     Table(oneshot::Sender<Vec<(PeerId, Vec<Multiaddr>)>>),
     Listening(oneshot::Sender<Vec<Multiaddr>>),
@@ -289,6 +293,7 @@ enum Inner {
     /// A listings answer, or none when it couldn't be made in time: the asker then hears nothing.
     Answer(ResponseChannel<ListingsAnswer>, Option<Vec<Listing>>),
     Body(ResponseChannel<BodyAnswer>, BodyAnswer),
+    Tower(ResponseChannel<TowerAnswer>, TowerAnswer),
 }
 
 /// A listings answer being made. However making it ends (an answer, the timeout, a panic), the slot it holds among
@@ -329,13 +334,26 @@ impl Net {
         Net::start_with_bodies(key, cfg, registry, listings, Arc::new(NoBodies)).await
     }
 
-    /// Starts the network as `start` does, answering asks for bodies from `bodies`.
+    /// Starts the network as `start` does, answering asks for bodies from `bodies`. It watches for no one: every
+    /// hand-over of lines is refused.
     pub async fn start_with_bodies<R: Registry, L: Listings, B: Bodies>(
         key: Keypair,
         cfg: Config,
         registry: Arc<R>,
         listings: Arc<L>,
         bodies: Arc<B>,
+    ) -> Result<Net, String> {
+        Net::start_with(key, cfg, registry, listings, bodies, Arc::new(NoTowers)).await
+    }
+
+    /// Starts the network as `start_with_bodies` does, keeping the lines peers hand it in `towers`.
+    pub async fn start_with<R: Registry, L: Listings, B: Bodies, T: Towers>(
+        key: Keypair,
+        cfg: Config,
+        registry: Arc<R>,
+        listings: Arc<L>,
+        bodies: Arc<B>,
+        towers: Arc<T>,
     ) -> Result<Net, String> {
         let peer_id = key.public().to_peer_id();
         let kad_proto = StreamProtocol::new(KAD_PROTOCOL);
@@ -373,6 +391,11 @@ impl Net {
                     [(StreamProtocol::new(BODY_PROTOCOL), ProtocolSupport::Full)],
                     request_response::Config::default().with_request_timeout(BODY_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
                 ),
+                tower: request_response::Behaviour::with_codec(
+                    TowerCodec,
+                    [(StreamProtocol::new(TOWER_PROTOCOL), ProtocolSupport::Full)],
+                    request_response::Config::default().with_request_timeout(TOWER_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
+                ),
                 autonat: autonat::Behaviour::new(peer_id, autonat_config(cfg.probe)),
                 relay: relay::Behaviour::new(peer_id, relay_config()),
                 relay_client,
@@ -399,7 +422,7 @@ impl Net {
         let (itx, irx) = mpsc::unbounded_channel();
         let state = State::new(&cfg, kad_proto);
         serve_as(&mut swarm, &state);
-        tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, rx, itx, irx));
+        tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, towers, rx, itx, irx));
         let net = Net { tx, peer_id, sources: cfg.listing_sources };
         tokio::spawn(join(net.clone(), registry, cfg.saved.clone()));
         Ok(net)
@@ -525,6 +548,33 @@ impl Net {
             Ok(Err(_)) => Err(request_response::OutboundFailure::ConnectionClosed),
             Err(_) => Err(request_response::OutboundFailure::Timeout),
         }
+    }
+
+    /// Hands `peer` the bytes of the lines this node would have claimed, for it to claim them if this node doesn't
+    /// (see `tower`). The peer's node checks and keeps them; what it says back is its answer.
+    pub async fn hand_over(&self, peer: PeerId, handed: Vec<u8>) -> Result<(), HandError> {
+        if handed.len() > tower::MAX_HANDED_BYTES {
+            return Err(HandError::TooLarge);
+        }
+        if peer == self.peer_id {
+            return Err(HandError::Refused("a node doesn't hand lines to itself".into()));
+        }
+        let ask = |addrs: Vec<Multiaddr>, handed: Vec<u8>| async move {
+            match tokio::time::timeout(TOWER_TIMEOUT + Duration::from_secs(5), self.ask(|r| Cmd::HandOver(peer, addrs, handed, r))).await {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(_)) => Err(request_response::OutboundFailure::ConnectionClosed),
+                Err(_) => Err(request_response::OutboundFailure::Timeout),
+            }
+        };
+        let mut answer = ask(vec![], handed.clone()).await;
+        // Not connected and no address for it: ask the table where it is, then try once more.
+        if matches!(answer, Err(request_response::OutboundFailure::DialFailure)) {
+            let addrs = self.ask(|r| Cmd::Locate(peer, r)).await.unwrap_or_default();
+            if !addrs.is_empty() {
+                answer = ask(addrs, handed).await;
+            }
+        }
+        tower::heard(answer)
     }
 
     /// Where a peer stands, meeting it first if need be.
@@ -766,6 +816,7 @@ struct State {
     /// Body asks being answered now, and how often each peer may ask.
     answering_bodies: usize,
     body_rate: PerPeer,
+    tower: Desk,
 }
 
 impl State {
@@ -804,6 +855,7 @@ impl State {
             answering: 0,
             answering_bodies: 0,
             body_rate: PerPeer::new(BODY_RATE),
+            tower: Desk::new(),
         }
     }
 
@@ -900,12 +952,13 @@ fn into_table(swarm: &mut Swarm<Behaviour>, st: &State, peer: &PeerId) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run<R: Registry, L: Listings, B: Bodies>(
+async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
     mut swarm: Swarm<Behaviour>,
     mut st: State,
     registry: Arc<R>,
     listings: Arc<L>,
     bodies: Arc<B>,
+    towers: Arc<T>,
     mut rx: mpsc::Receiver<Cmd>,
     itx: mpsc::UnboundedSender<Inner>,
     mut irx: mpsc::UnboundedReceiver<Inner>,
@@ -962,8 +1015,18 @@ async fn run<R: Registry, L: Listings, B: Bodies>(
                     st.answering_bodies = st.answering_bodies.saturating_sub(1);
                     let _ = swarm.behaviour_mut().body.send_response(channel, answer);
                 }
+                Inner::Tower(channel, answer) => {
+                    st.tower.answered();
+                    let _ = swarm.behaviour_mut().tower.send_response(channel, answer);
+                }
             },
-            event = swarm.select_next_some() => event_of(&mut swarm, &mut st, &registry, &listings, &bodies, &itx, event),
+            event = swarm.select_next_some() => match event {
+                SwarmEvent::Behaviour(BehaviourEvent::Tower(e)) => {
+                    let itx = itx.clone();
+                    tower::event(&mut swarm.behaviour_mut().tower, &mut st.tower, &towers, move |c, a| { let _ = itx.send(Inner::Tower(c, a)); }, e);
+                }
+                event => event_of(&mut swarm, &mut st, &registry, &listings, &bodies, &itx, event),
+            },
         }
     }
 }
@@ -1010,6 +1073,13 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) {
             }
             let id = swarm.behaviour_mut().body.send_request(&peer, ask);
             st.fetching_bodies.insert(id, reply);
+        }
+        Cmd::HandOver(peer, addrs, handed, reply) => {
+            for a in addrs {
+                swarm.add_peer_address(peer, a);
+            }
+            let id = swarm.behaviour_mut().tower.send_request(&peer, handed);
+            st.tower.handing.insert(id, reply);
         }
         Cmd::Dial(peer, addrs) => {
             let _ = match peer {

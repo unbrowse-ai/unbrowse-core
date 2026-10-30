@@ -8,6 +8,8 @@
 //! - `body`: route bodies by content id: the key their providers are recorded under, and `/unbrowse/body/1`, where a
 //!   caller asks a provider for one, paying for it. Bodies are opaque bytes here.
 //! - `providers`: which of a body's providers a caller still tries, on R7.20's doubling schedule.
+//! - `tower`: `/unbrowse/tower/1`, where a node hands a peer the signed vouchers and lines it would have claimed, so
+//!   the peer can claim what is still unclaimed as the window closes. The lines are opaque bytes here.
 //! - `node`: the running swarm and the handle the node uses: provide a site, find a site's listings; provide, find
 //!   and fetch a body.
 
@@ -20,6 +22,7 @@ pub mod position;
 pub mod providers;
 pub mod reach;
 pub mod site;
+pub mod tower;
 
 pub use admission::{admit, Claim, Identity, Refusal, Registry, Rules};
 pub use body::{body_key, Bodies, FetchError, NoBodies, BODY_PROTOCOL, MAX_BODY_BYTES, MAX_BODY_PROVIDERS, MAX_CONTENT_ID_BYTES, MAX_PAYMENT_BYTES};
@@ -31,3 +34,4 @@ pub use position::{grind, placed, position, target};
 pub use providers::{exclusion, Providers, MAX_EXCLUSION};
 pub use reach::{dialable, listen_all, published};
 pub use site::{site_key, site_of};
+pub use tower::{HandError, NoTowers, Towers, MAX_HANDED_BYTES, TOWER_PROTOCOL};
