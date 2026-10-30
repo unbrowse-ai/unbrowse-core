@@ -387,7 +387,9 @@ systemctl --user status unbrowse-node
   activity log, receipts, sponsor state, the devnet's chain, browser profiles, jars, kept bodies, and `versions/`
   (updates). On the Deck it was 65 MB (browser profiles 34 MB, browse records 30 MB), and the releases under
   `~/.local/opt` 2.0 GB. What fills a small disk is a source build's `target/` (26 GB there), not the node.
-  `storage_gb` (default 4) bounds only how many other nodes' routes it holds (one per 64 KB), not the data directory.
+  `storage_gb` (default 4) bounds the route bodies the node keeps (`~/.unbrowse/bodies` and the routes made from
+  fetched ones: the least recently used unpinned go first, its own and those used within a week never) and how many
+  other nodes' routes it holds (one per 64 KB). It doesn't bound the rest of the data directory.
 - **Updates.** A release build updates itself when npm serves it (§2), but that path is broken today (§10). Until it
   works, update by hand from the GitHub release: download `unbrowse-<version>-linux-<arch>.tar.gz` and `SHA256SUMS`,
   check the sum, unpack beside the others, point `current` at it, and `systemctl --user restart unbrowse-node`.

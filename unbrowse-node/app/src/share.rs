@@ -12,7 +12,8 @@
 //! A node serves a body only against a voucher that pays the entry's fee for that body (`network::verify_body_voucher`),
 //! and only bodies it holds: the routes it lists, and, unless the owner keeps it in light mode, the bodies it fetched
 //! and paid for (R7.18). Which providers a caller still asks, and which entries served nothing lately, it keeps in
-//! memory (`Share`): a restart starts both afresh.
+//! `Share`, saved under the node's home on every change (`Share::kept`): a restart still skips them, rather than
+//! learning again, one timeout each, which providers are gone.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -43,7 +44,21 @@ pub struct Share {
     refused: Mutex<HashMap<String, String>>,
 }
 
+/// The files the two schedules are kept in, under the node's home.
+pub const SET_ASIDE_FILE: &str = "set-aside.json";
+pub const DARK_FILE: &str = "dark-entries.json";
+
 impl Share {
+    /// The node's share state with the providers set aside (R7.20) and the entries that served nothing (R7.12) as
+    /// they were last saved under `home`, and saved there again on every change. A file that doesn't read is empty.
+    pub fn kept(home: &std::path::Path) -> Share {
+        Share {
+            providers: Mutex::new(Providers::open(home.join(SET_ASIDE_FILE))),
+            dark: Mutex::new(Dark::open(home.join(DARK_FILE))),
+            ..Share::default()
+        }
+    }
+
     /// Keeps a listing this node checked, the newest version of each entry.
     pub fn saw(&self, p: &listing::Proven) {
         let mut all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,9 +213,26 @@ pub async fn check_kept(node: &Node) {
 pub struct Dark {
     /// Dark epochs counted, and the last one.
     entries: HashMap<FixedBytes<32>, (u32, u64)>,
+    /// The file the schedule is kept in, if any.
+    kept: Option<std::path::PathBuf>,
+}
+
+/// One dark entry, as the file keeps it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptDark {
+    entry: FixedBytes<32>,
+    count: u32,
+    last: u64,
 }
 
 impl Dark {
+    /// The schedule kept at `path` (`unbrowse_net::load_kept`: small, versioned, bounded, and empty when it doesn't
+    /// read), saved there on every change.
+    pub fn open(path: std::path::PathBuf) -> Dark {
+        let entries = unbrowse_net::load_kept::<KeptDark>(&path).into_iter().filter(|k| k.count > 0).map(|k| (k.entry, (k.count, k.last))).collect();
+        Dark { entries, kept: Some(path) }
+    }
+
     /// `entry` was tried in `epoch` and no provider served it. An epoch counts once, however often it was tried.
     pub fn served_nothing(&mut self, entry: FixedBytes<32>, epoch: u64) {
         let (k, last) = self.entries.entry(entry).or_insert((0, 0));
@@ -209,10 +241,24 @@ impl Dark {
         }
         *k += 1;
         *last = epoch;
+        // Past the bound, the entries dark longest ago are forgotten first.
+        while self.entries.len() > unbrowse_net::MAX_KEPT {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, last))| *last).map(|(e, _)| *e) else { break };
+            self.entries.remove(&oldest);
+        }
+        self.save();
     }
 
     pub fn served(&mut self, entry: FixedBytes<32>) {
-        self.entries.remove(&entry);
+        if self.entries.remove(&entry).is_some() {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.kept else { return };
+        let items: Vec<KeptDark> = self.entries.iter().map(|(e, (count, last))| KeptDark { entry: *e, count: *count, last: *last }).collect();
+        unbrowse_net::save_kept(path, &items);
     }
 
     /// While `entry` is off the ranking in `epoch`, the epoch it returns in.
@@ -311,6 +357,8 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
         return Err("the entry is another contributor's".into());
     }
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units).await?;
+    // A body callers pay for is one the store keeps longest.
+    recipe::used_body(content_id, std::time::SystemTime::now());
     let me = chain::owner_address(node.keys.as_ref())?;
     network::served(me, &v, chain::current_epoch(&node.chain).await.unwrap_or(v.epoch));
     store::log_activity(&store::Activity {
@@ -331,12 +379,16 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
 
 // ---- seeding ----
 
-/// Announces this node as a provider of a body (R7.18): one of its own routes' always, as their contributor; one it
-/// fetched unless the owner keeps it in light mode or off the network. The table refreshes the record every epoch
-/// until the node stops.
+/// Announces this node as a provider of a body (R7.18), only when it would serve it: one of its own routes' always, as
+/// their contributor; one it fetched unless the owner keeps it in light mode or off the network. Never a body set
+/// aside (`Share::set_aside`), which this node won't run and so doesn't hand on. The table refreshes the record every
+/// epoch until the node stops, or lets the body go (`trim`).
 pub async fn provide(node: &Node, content_id: &str, own: bool) {
     let Some(net) = node.net.get() else { return };
     if !own && store::load_settings().light {
+        return;
+    }
+    if node.share.refused(content_id).is_some() {
         return;
     }
     if let Err(e) = net.provide_body(content_id).await {
@@ -345,22 +397,122 @@ pub async fn provide(node: &Node, content_id: &str, own: bool) {
 }
 
 /// Every body this node serves, announced as it joins: the current version of each route it lists live, and each body
-/// it fetched and keeps. A body is announced once by its content id, which every entry it serves is fetched by.
+/// it fetched and keeps, once the store is within its bound (`trim`). Only a body whose bytes are on disk is announced:
+/// a caller sent to a node that has let a body go pays for nothing and sets the node aside. A body is announced once by
+/// its content id, which every entry it serves is fetched by.
 pub async fn provide_all(node: &Node) {
+    trim(node).await;
+    let on_disk: std::collections::HashSet<String> = recipe::kept_bodies().into_iter().map(|(c, _, _)| c).collect();
     let live: std::collections::HashSet<String> =
         store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| r.id.clone()).collect();
     let mut said = std::collections::HashSet::new();
     for p in listing::load_book(&node.chain).current().into_iter().filter(|p| live.contains(&p.listing.route_id)) {
-        if said.insert(p.listing.content_id.clone()) {
+        if on_disk.contains(&p.listing.content_id) && said.insert(p.listing.content_id.clone()) {
             provide(node, &p.listing.content_id, true).await;
         }
     }
     for r in store::load_routes() {
         if let Some(f) = r.fetched {
-            if said.insert(f.content_id.clone()) {
+            if on_disk.contains(&f.content_id) && said.insert(f.content_id.clone()) {
                 provide(node, &f.content_id, false).await;
             }
         }
+    }
+}
+
+// ---- the body store ----
+
+/// How long a body this node's agents used stays pinned after its last use (or its fetch): a week, so a task an agent
+/// comes back to weekly never pays for the same body twice, while a body nobody here has used for longer is the first
+/// the store lets go once it is full. Its route runs from the copy until then, as before.
+pub const PINNED_FOR: u64 = 7 * 86_400;
+
+/// How long a body file that no listing or route names yet is pinned: whatever kept it (a publish, a fetch's `keep`)
+/// names it in the next moment, and the store must not let it go in between.
+pub const JUST_KEPT: u64 = 10 * 60;
+
+/// The node's store of route bodies as it stands on disk at `now` (seconds), each body with its footprint (its file and
+/// the route records made from it), when it was last used, and whether it is pinned (IPFS's pinning, R7.18 note):
+///
+/// - a body the node lists itself, any version of it (`listing::load_book`), is pinned: it is the node's own route,
+///   and its callers fetch it from here;
+/// - a body a route made from it was used within `PINNED_FOR` is pinned: this node's agents use it;
+/// - anything else is a cache, let go least recently used first once the store is over its bound (`trim`).
+///
+/// A body's last use is the latest of its file's time (when it was kept or last served to a paying caller,
+/// `recipe::used_body`), and the last call and the fetch of each route made from it. All of it is read from disk, so
+/// a restart accounts for the store exactly as before it.
+pub fn body_store(chain: &chain::Chain, now: u64) -> Vec<store::Stored> {
+    let own: std::collections::HashSet<String> = listing::load_book(chain).listings.into_iter().map(|k| k.listing.content_id).collect();
+    let mut by: HashMap<String, (store::Stored, bool)> = HashMap::new();
+    for (content_id, bytes, at) in recipe::kept_bodies() {
+        let pinned = own.contains(&content_id);
+        by.insert(content_id.clone(), (store::Stored { content_id, bytes, used_at: at, pinned }, false));
+    }
+    // A route made from a body counts toward it, even when the body's file is gone: it is the same body, kept to run.
+    for r in store::load_routes() {
+        let Some(f) = &r.fetched else { continue };
+        let used = r.stats.last_at.unwrap_or(0).max(f.fetched_at);
+        let (s, named) = by.entry(f.content_id.clone()).or_insert_with(|| (store::Stored { content_id: f.content_id.clone(), bytes: 0, used_at: 0, pinned: own.contains(&f.content_id) }, false));
+        s.bytes += store::route_bytes(&r.id);
+        s.used_at = s.used_at.max(used);
+        s.pinned |= now.saturating_sub(used) < PINNED_FOR;
+        *named = true;
+    }
+    by.into_values()
+        .map(|(mut s, named)| {
+            // A body no listing and no route names, kept a moment ago: what kept it is about to name it.
+            if !named && !own.contains(&s.content_id) && now.saturating_sub(s.used_at) < JUST_KEPT {
+                s.pinned = true;
+            }
+            s
+        })
+        .collect()
+}
+
+/// Keeps the store within `storage_gb` (`store::body_bound`): every body `store::over_bound` chooses, unpinned and least
+/// recently used first, is let go (`evict`). Run after each body kept, as the node joins, and on the background pass,
+/// so a lowered setting or a pin that lapsed takes effect within a minute. Returns the bodies let go.
+pub async fn trim(node: &Node) -> Vec<String> {
+    let bound = store::body_bound(store::load_settings().storage_gb);
+    let stored = body_store(&node.chain, store::now());
+    let out = store::over_bound(&stored, bound);
+    if out.is_empty() {
+        return out;
+    }
+    sut_reachable!("the body store let go of its least recently used bodies to stay within storage_gb", &serde_json::json!({ "bodies": out.len() }));
+    for content_id in &out {
+        evict(node, content_id).await;
+    }
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: String::new(),
+        what: format!("Let go of {} route bod{} nobody here used lately, to stay within storage", out.len(), if out.len() == 1 { "y" } else { "ies" }),
+        kind: "body".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some("A route made from one is fetched again, and paid for, the next time an agent asks for it".into()),
+    });
+    let _ = node.events.emit("activity", ());
+    out
+}
+
+/// Lets a body go: the routes made from it, its bytes, and the node's provider record for it, so the table stops
+/// sending callers here for a body this node no longer holds (R7.18). A route made from it is fetched again, and paid
+/// for, the next time an agent asks for it.
+async fn evict(node: &Node, content_id: &str) {
+    for r in store::load_routes().into_iter().filter(|r| r.fetched.as_ref().is_some_and(|f| f.content_id == content_id)) {
+        let _ = store::delete_route(&r.id);
+        if let Some(entry) = r.fetched.as_ref().and_then(|f| f.entry_id.parse::<FixedBytes<32>>().ok()) {
+            node.share.forget_live(entry);
+        }
+    }
+    recipe::drop_body(content_id);
+    if let Some(net) = node.net.get() {
+        let _ = net.stop_providing_body(content_id).await;
     }
 }
 
@@ -511,12 +663,14 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
 }
 
 /// Keeps a fetched body whose use has a passed line: the body and its route on disk, reused with no new payment while
-/// it works (R3.12), and seeded (R7.18).
+/// it works (R3.12), and seeded (R7.18). It is pinned, having just been used, and the store lets go of what no longer
+/// fits beside it (`trim`).
 pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), String> {
     let Some(f) = &route.fetched else { return Ok(()) };
     recipe::save_body(body)?;
     store::save_route(route)?;
     provide(node, &f.content_id, false).await;
+    trim(node).await;
     Ok(())
 }
 
@@ -629,6 +783,28 @@ mod tests {
         assert_eq!(d.off_until(FixedBytes::repeat_byte(2), 300), None, "another entry stands");
         d.served(e);
         assert_eq!(d.off_until(e, 300), None);
+    }
+
+    /// The schedules are kept under the node's home: a node that restarts still skips the entry that served nothing
+    /// and the provider it set aside, on the same schedule; a file that doesn't read is an empty schedule.
+    #[test]
+    fn a_restart_keeps_what_was_set_aside() {
+        let home = std::env::temp_dir().join(format!("unbrowse-share-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (e, peer) = (FixedBytes::repeat_byte(7), PeerId::random());
+        {
+            let share = Share::kept(&home);
+            share.served_nothing(e, 10);
+            share.providers().failed("sha256:aa", peer, 10);
+        }
+        let share = Share::kept(&home);
+        assert_eq!(share.off_until(e, 10), Some(12));
+        assert_eq!(share.providers().usable("sha256:aa", [peer], 10), Vec::<PeerId>::new());
+        share.served(e);
+        assert_eq!(Share::kept(&home).off_until(e, 10), None, "a body served clears it on disk too");
+        std::fs::write(home.join(DARK_FILE), b"{\"v\":1,\"items\":[{\"entry\":").unwrap();
+        assert_eq!(Share::kept(&home).off_until(e, 10), None, "a torn file is an empty schedule");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A fetch that fails for the caller's own reasons (here, it isn't on the peer network, and has no chain) asked no
@@ -753,6 +929,200 @@ mod tests {
         assert!(!share.live_lately(other, at), "one entry's answer is its own");
         share.forget_live(e);
         assert!(!share.live_lately(e, at));
+    }
+
+    // ---- the body store ----
+
+    /// A node of a test with a deployment to keep its book under, and no chain or network.
+    fn store_node() -> Arc<Node> {
+        let n = crate::testchain::node("store");
+        *n.chain.deployment.lock().unwrap() = Some(chain::Deployment::default());
+        n
+    }
+
+    /// A body of a call to the shop's `path`, kept as `keep` keeps one `ago` seconds before `now`: its bytes, and, when
+    /// `routed`, the route made from it, fetched and last called then. Its content id.
+    fn body_kept(path: &str, ago: u64, routed: bool, now: u64) -> String {
+        let at = now - ago;
+        let mut r = fetched_route(serde_json::json!([step(&format!("https://shop.example/api/{path}"), serde_json::json!([]))]));
+        let body = recipe::canonical(&recipe::of_route(&store::Route { fetched: None, ..r.clone() }).unwrap());
+        let content_id = recipe::save_body(&body).unwrap();
+        recipe::used_body(&content_id, std::time::UNIX_EPOCH + Duration::from_secs(at));
+        if routed {
+            r.id = format!("{path}-kept");
+            let f = r.fetched.as_mut().unwrap();
+            (f.content_id, f.entry_id, f.route_id, f.fetched_at) = (content_id.clone(), format!("{:#x}", chain::entry_id(path)), path.into(), at);
+            r.stats.last_at = Some(at);
+            store::save_route(&r).unwrap();
+        }
+        content_id
+    }
+
+    /// The node lists `content_id` itself, as `listing::publish` leaves its book.
+    fn listed_own(n: &Node, content_id: &str) {
+        let listing: listing::SignedListing = serde_json::from_value(serde_json::json!({
+            "route_id": "own", "site": "shop.example", "content_id": content_id, "agent_id": "7", "version": 1, "supersedes": null,
+            "terms": { "description": "search the shop", "response": null, "price": listing::Price::default() }, "sig": ""
+        }))
+        .unwrap();
+        listing::keep_book(&n.chain, &listing::Book { listings: vec![listing::Kept { listing, leaf: FixedBytes::ZERO, root: None }], roots: vec![] });
+    }
+
+    /// The bound that holds the store as it is less the footprint of `without`, as a `storage_gb` setting.
+    fn fits_without(n: &Node, without: &[&str]) -> f64 {
+        let s = body_store(&n.chain, store::now());
+        let bytes = |c: &str| s.iter().find(|x| x.content_id == c).map(|x| x.bytes).unwrap();
+        let bound = s.iter().map(|x| x.bytes).sum::<u64>() - without.iter().map(|c| bytes(c)).sum::<u64>();
+        (bound as f64 + 0.5) / 1e9
+    }
+
+    struct Nobody;
+
+    impl Registry for Nobody {
+        async fn identity(&self, _: &str) -> Result<Option<unbrowse_net::Identity>, String> {
+            Ok(None)
+        }
+        async fn seeds(&self) -> Vec<(PeerId, unbrowse_net::Multiaddr)> {
+            vec![]
+        }
+    }
+
+    struct NoListings;
+
+    impl unbrowse_net::Listings for NoListings {
+        async fn site(&self, _: &str) -> Vec<unbrowse_net::Listing> {
+            vec![]
+        }
+    }
+
+    /// Puts the node on a peer network of its own, on loopback, so what it provides can be read back from its table.
+    async fn alone(n: &Node) -> unbrowse_net::Net {
+        let rules = unbrowse_net::Rules { position_bits: 8, nodes_per_identity: 4 };
+        let key = unbrowse_net::grind("store", &[0; 32], 0, rules.position_bits);
+        let mut cfg = unbrowse_net::Config::new(unbrowse_net::Claim { identity: "store".into(), index: 0 });
+        cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        cfg.announce_listen = true;
+        cfg.serve = unbrowse_net::Serve::Server;
+        cfg.rules = rules;
+        let net = unbrowse_net::Net::start(key, cfg, Arc::new(Nobody), Arc::new(NoListings)).await.unwrap();
+        n.net.set(net.clone()).ok();
+        net
+    }
+
+    async fn provides(net: &unbrowse_net::Net, content_id: &str) -> bool {
+        net.recorded_body_providers(content_id).await.contains(&net.peer_id())
+    }
+
+    /// Filling the store past `storage_gb` lets go of the least recently used unpinned bodies, just enough of them,
+    /// and each one let go is no longer provided, its route made from it gone with it. A body the node lists itself and
+    /// one its agents used within `PINNED_FOR` stay, though the first is the oldest of all.
+    #[tokio::test]
+    async fn a_full_store_lets_go_of_the_least_recently_used_unpinned_body_and_stops_providing_it() {
+        let _home = store::scratch_home("body-store");
+        let n = store_node();
+        let (now, day) = (store::now(), 86_400);
+        let own = body_kept("own", 60 * day, false, now);
+        listed_own(&n, &own);
+        let orphan = body_kept("orphan", 50 * day, false, now);
+        let old = body_kept("old", 40 * day, true, now);
+        let mid = body_kept("mid", 20 * day, true, now);
+        let recent = body_kept("recent", day, true, now);
+        let pinned: Vec<(String, bool)> = {
+            let mut s: Vec<_> = body_store(&n.chain, now).into_iter().map(|s| (s.content_id, s.pinned)).collect();
+            s.sort();
+            s
+        };
+        let mut want = vec![(own.clone(), true), (orphan.clone(), false), (old.clone(), false), (mid.clone(), false), (recent.clone(), true)];
+        want.sort();
+        assert_eq!(pinned, want, "the node's own and the one used within the window are pinned");
+
+        let net = alone(&n).await;
+        for c in [&old, &mid, &recent] {
+            provide(&n, c, false).await;
+            assert!(provides(&net, c).await, "provided before");
+        }
+        // Within the bound, nothing goes.
+        assert!(trim(&n).await.is_empty());
+
+        // The bound holds everything but the two used longest ago that aren't pinned.
+        let gb = fits_without(&n, &[&orphan, &old]);
+        let mut s = store::load_settings();
+        s.storage_gb = gb;
+        store::save_settings(&s).unwrap();
+        assert_eq!(trim(&n).await, [orphan.clone(), old.clone()], "least recently used first, and no more than fits");
+        assert!(!provides(&net, &old).await, "a body let go is no longer provided");
+        assert!(recipe::load_body(&old).is_none() && recipe::load_body(&orphan).is_none());
+        assert!(store::load_route("old-kept").is_none(), "the route made from it goes with it");
+        for c in [&own, &mid, &recent] {
+            assert!(recipe::load_body(c).is_some(), "kept");
+        }
+        assert!(provides(&net, &mid).await && provides(&net, &recent).await, "what is kept is still provided");
+        assert!(store::load_route("mid-kept").is_some());
+        assert!(store::read_activity(5).iter().any(|a| a.what.contains("Let go of 2 route bodies")));
+
+        // At no room at all only what is pinned stays, the node's own body however old.
+        s.storage_gb = 0.0;
+        store::save_settings(&s).unwrap();
+        assert_eq!(trim(&n).await, [mid.clone()]);
+        assert!(recipe::load_body(&own).is_some() && recipe::load_body(&recent).is_some(), "pinned bodies survive");
+        assert!(provides(&net, &recent).await && !provides(&net, &mid).await);
+        net.stop().await;
+    }
+
+    /// The store's accounting is read from disk: a node that restarts finds the same bodies, the same footprints and
+    /// the same last uses, a serve to a paying caller among them, and lets go of the same body it would have.
+    #[tokio::test]
+    async fn a_restart_keeps_the_store_accounting_right() {
+        let home = store::scratch_home("body-store-restart");
+        let (now, day) = (store::now(), 86_400);
+        let sorted = |mut s: Vec<store::Stored>| {
+            s.sort_by(|a, b| a.content_id.cmp(&b.content_id));
+            s
+        };
+        let (before, a, b, gb) = {
+            let n = store_node();
+            let a = body_kept("a", 40 * day, true, now);
+            let b = body_kept("b", 30 * day, true, now);
+            // a was served a moment ago: it is the one used last now.
+            recipe::used_body(&a, std::time::SystemTime::now());
+            (sorted(body_store(&n.chain, now)), a.clone(), b.clone(), fits_without(&n, &[&b]))
+        };
+        assert!(before.iter().find(|s| s.content_id == a).unwrap().used_at >= now, "{before:?}");
+        store::use_home(&home);
+        let n = store_node();
+        assert_eq!(sorted(body_store(&n.chain, now)), before, "the same accounting after a restart");
+        let mut s = store::load_settings();
+        s.storage_gb = gb;
+        store::save_settings(&s).unwrap();
+        assert_eq!(trim(&n).await, [b.clone()], "the body served last stays");
+        assert!(recipe::load_body(&a).is_some());
+        assert_eq!(body_store(&n.chain, now).len(), 1);
+    }
+
+    /// A node announces only the bodies it would serve: one whose bytes it holds, never one it set aside, and none it
+    /// fetched while in light mode.
+    #[tokio::test]
+    async fn a_node_announces_only_bodies_it_would_serve() {
+        let _home = store::scratch_home("body-store-announce");
+        let n = store_node();
+        let now = store::now();
+        let held = body_kept("held", 60, true, now);
+        let gone = body_kept("gone", 60, true, now);
+        recipe::drop_body(&gone);
+        let bad = body_kept("bad", 60, true, now);
+        n.share.set_aside(&bad, "it goes over plain HTTP");
+        let net = alone(&n).await;
+        provide_all(&n).await;
+        assert!(provides(&net, &held).await);
+        assert!(!provides(&net, &gone).await, "a route whose body isn't on disk");
+        assert!(!provides(&net, &bad).await, "a body set aside");
+        let mut s = store::load_settings();
+        s.light = true;
+        store::save_settings(&s).unwrap();
+        let later = body_kept("later", 60, true, now);
+        provide_all(&n).await;
+        assert!(!provides(&net, &later).await, "light mode seeds nothing it fetched");
+        net.stop().await;
     }
 
     // ---- a kept body whose entry is delisted ----

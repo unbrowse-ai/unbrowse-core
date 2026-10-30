@@ -33,6 +33,7 @@ code is what runs, and these docs describe the code.
 | | [Decentralised from launch](concepts/decentralised.md) | Admission by identity, changing a network nobody runs, and the chain |
 | | [The papers](concepts/papers.md) | The papers, and where the code differs from each concept |
 | | [Spec status](SPEC-STATUS.md) | All 300 numbered rules of the protocol, and Annex A's parameters, against the code |
+| | [Roadmap](ROADMAP.md) | Ten designs borrowed from systems that work (watchtowers, TUF updates, choking, finality, gossip, GC, reputation, ACME, versioning, rollouts), in build order |
 | **Start** | [Install and run](start/install.md) | Installing on each platform, what the node needs, running and pausing it |
 | | [Your first call](start/your-first-call.md) | An agent key, then `unbrowse do`, from a shell, an agent or code |
 | | [The app](start/the-app.md) | The window's screens, and what asks the owner |
@@ -72,7 +73,7 @@ code is what runs, and these docs describe the code.
 | [unbrowse-settlement/README.md](../unbrowse-settlement/README.md), [MIGRATION.md](../unbrowse-settlement/MIGRATION.md) | The contracts, and how they came to be as they are |
 | [unbrowse-browser/README.md](../unbrowse-browser/README.md), [FORK.md](../unbrowse-browser/FORK.md) | The browser engine the node links, and what the fork changes |
 | [unbrowse-sdk/README.md](../unbrowse-sdk/README.md) | The TypeScript and Python clients and the `unbrowse` command |
-| [unbrowse-telemetry/README.md](../unbrowse-telemetry/README.md) | The worker that takes nodes' anonymous usage events |
+| [unbrowse-telemetry/README.md](../unbrowse-telemetry/README.md) | The worker that takes nodes' anonymous usage events, and files their scrubbed bug reports as public GitHub issues |
 | [skills/README.md](../skills/README.md) | The agent skills |
 | [antithesis/](../antithesis) | The Antithesis harness: [antithesis/AGENTS.md](../antithesis/AGENTS.md) for its layout, `antithesis/scratchbook/` for the system analysis and the property catalog |
 
