@@ -208,7 +208,25 @@ pub fn home_network_file(net: &arc::Network) -> PathBuf {
 /// The network's file: the owner's copy when there is one, else the build's. One that doesn't read, or names
 /// another chain, is an error, never read as empty: it says which contracts hold the money.
 pub fn network_file(net: &arc::Network) -> Result<NetworkFile, String> {
-    read_network_file(net, &home_network_file(net), net.file)
+    named_by_env(read_network_file(net, &home_network_file(net), net.file)?, net, |k| std::env::var(k).ok())
+}
+
+/// The variable on the owner's machine that names a network's own token or pool, over its file: for `arc-mainnet` and
+/// `unb`, `UNBROWSE_ARC_MAINNET_UNB`. A deploy can build on an address that isn't written in the repo.
+pub fn existing_var(net: &arc::Network, what: &str) -> String {
+    format!("UNBROWSE_{}_{}", net.name.to_uppercase().replace('-', "_"), what.to_uppercase())
+}
+
+/// `f` with its `existing` USDC, UNB and pool taken from the owner's variables where they are set (`existing_var`).
+/// A value that isn't an address is refused, so a typo never deploys a test token in its place.
+fn named_by_env(mut f: NetworkFile, net: &arc::Network, var: impl Fn(&str) -> Option<String>) -> Result<NetworkFile, String> {
+    for (what, slot) in [("usdc", &mut f.existing.usdc), ("unb", &mut f.existing.unb), ("pool", &mut f.existing.pool)] {
+        let name = existing_var(net, what);
+        if let Some(v) = var(&name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            *slot = Some(v.parse::<Address>().map_err(|_| format!("{name} is set to {v:?}, which isn't an address"))?);
+        }
+    }
+    Ok(f)
 }
 
 fn read_network_file(net: &arc::Network, home: &Path, shipped: &str) -> Result<NetworkFile, String> {
@@ -2720,6 +2738,21 @@ mod tests {
         let e = choose(Some("another-chain"), "devnet", None).unwrap_err();
         assert!(e.contains("devnet, arc-mainnet, arc-testnet"), "{e}");
         assert!(choose(None, "arc-testnet", Some("not a url")).is_err());
+    }
+
+    #[test]
+    fn a_networks_own_token_can_be_named_on_the_owners_machine_not_in_the_repo() {
+        let net = &arc::ARC_MAINNET;
+        let shipped = read_network_file(net, Path::new("/nonexistent/unbrowse/network.json"), net.file).unwrap();
+        assert_eq!(existing_var(net, "unb"), "UNBROWSE_ARC_MAINNET_UNB");
+        let token = Address::repeat_byte(7);
+        let named = named_by_env(shipped.clone(), net, |k| (k == "UNBROWSE_ARC_MAINNET_UNB").then(|| format!("{token:#x}"))).unwrap();
+        assert_eq!(named.existing.unb, Some(token), "the variable names the UNB");
+        assert_eq!(named.existing.usdc, shipped.existing.usdc, "what it doesn't name stays as the file says");
+        let unset = named_by_env(shipped.clone(), net, |_| None).unwrap();
+        assert_eq!(unset.existing, shipped.existing, "with nothing set the file stands");
+        let typo = named_by_env(shipped, net, |k| (k == "UNBROWSE_ARC_MAINNET_UNB").then(|| "0x12".to_string()));
+        assert!(typo.unwrap_err().contains("UNBROWSE_ARC_MAINNET_UNB"), "a value that isn't an address is refused, never deployed past");
     }
 
     #[test]
