@@ -75,7 +75,7 @@ A read route that fails, even after the node walks its page again, is learned af
 names the route that broke. A write that fails is answered as it failed, never tried another way.
 
 `search(query)` and `call(routeId, inputs)` are there when you already hold a route id. `search` returns this node's
-routes first; when it has none, routes other nodes serve on the network, marked `remote: true` with a `fee` in UNB.
+routes first; when it has none, routes other nodes serve on the network, marked `remote: true` with a `fee` in USDC.
 
 ### Writes and retries
 
@@ -207,7 +207,7 @@ import { ownerToken } from "unbrowse/local"; // Node.js only
 
 const owner = new UnbrowseOwner({ token: ownerToken() });
 
-const { agent, setup } = await owner.createAgent({ name: "claude", capUnb: 5, days: 30 });
+const { agent, setup } = await owner.createAgent({ name: "claude", capUsdc: 5, days: 30 }); // spends up to 5 USDC an epoch
 // setup carries the agent's token and is shown once: hand it to the agent.
 await owner.setMaxFetch(0.1); // the most the node pays to fetch one route, in USDC; agents spend up to it on their own
 
@@ -221,25 +221,30 @@ The owner's token can do anything on the node, the vault included. The node writ
 at startup. A page in a browser can't read it: serve the page beside a proxy that signs `/owner` requests and pass
 `baseUrl: ""` with no token. The node's own window does this (`unbrowse-node/app/ui`).
 
-Records come back in the node's own snake case (`cap_unb`, `map_while_browsing`), so a record goes back as it came:
+Records come back in the node's own snake case (`map_while_browsing`), so a record goes back as it came:
 `saveSettings({ ...await owner.settings(), paused: true })`. Method arguments are camel case.
+
+Fees, deposits, caps and earnings are USDC; the bond is UNB. Two field names are older than that and say UNB for a USDC
+amount: an agent key's `cap_unb` and an activity line's `unb` (USDC on every line but a `bond` one, which is UNB).
 
 | Area | Methods |
 |---|---|
-| Node | `identity()`, `nodeInfo()`, `settings()`, `saveSettings(s)`, `setMaxFetch(usdc)`: the most the node pays to fetch one route (0: only free routes and its own), `activity(limit?)` |
+| Node | `identity()`, `nodeInfo()`, `settings()`, `saveSettings(s)`, `setMaxFetch(usdc)`: the most the node pays to fetch one route (0: only free routes and its own), `activity(limit?)`, `updateStatus()` |
 | Browser | `browsers()`: the one in use and the Chromium browsers on this Mac; `chooseBrowser(path \| null)`; `downloadBrowser()`: Chrome for Testing, ending with a `browser` event |
-| Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)` |
-| Agents | `agents()`, `createAgent({ name, capUnb, days })`, `revokeAgent(index)`, `agentsSpend()` |
+| Routes and sites | `routes()`, `deleteRoute(id)`, `callRoute(id, inputs)`, `sites()`, `sessions()`, `forgetSession(host)`, `importSession(host)`: the site's cookies from the node's browser |
+| Agents | `agents()`, `createAgent({ name, capUsdc, days })`, `revokeAgent(index)`, `agentsSpend()` |
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
-| Chain and wallet | `chainStatus()`, `wallet()`, `deposit(n)`, `requestWithdraw(n)`, `withdraw()`, `pledge(n)`, `requestUnpledge(n)`, `unpledge()`, `claimNow()`, `board()` |
-| The network | `listRoute(id)`, `delistRoute(id)`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`, `routesOnChain()` |
+| Passkeys | `passkeys()`, `passkeyNever(site, never?)`, `passkeyRemove(id)`, `passkeyEnrol(site, { cdp?, minutes? })`, `passkeyUse(site, cdp)` |
+| Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings: `claimNow()`, `withdrawVested()`; the entry bond, in UNB: `postBond(n)`, `requestUnbond(n)`, `unbond()`; `board()`, `funding()` |
+| The network | `listRoute(id)`, `delistRoute(id)`, `shareStatus()`, `shareRoute(id, on)`, `delistAll()`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`: the node's one fee in USDC, `routesOnChain()` |
+| The owner's hands | `hands()`, `handsWatch(site)`, `handsInput(site, input)`, `handsGiveBack(site, done?)`, `handsStop()` |
 | Devnet | `faucet(n)`, `advanceDay()` |
 | Anything | `command(name, args)`: any owner command by the node's name for it |
 | Live | `events({ onError? })`: one connection, back by itself after a restart; `frame(walk?)`: a walk's latest picture as a JPEG `Blob` |
 
 Events: `activity` (something changed: refetch), `chain`, `identity`, `eye` (what the node's browser sees
-while learning), `call` (a call leaving and answering), `frame` (a new picture of a walk), and the stream's own
-`open`. A listener that throws is reported and the stream carries on.
+while learning), `call` (a call leaving and answering), `frame` (a new picture of a walk), `browser`, `hands` and
+`hands_frame` (a site's page changing hands, and its new picture), and the stream's own `open`. A listener that throws is reported and the stream carries on.
 
 `unbrowse/local` (Node.js only) reads what the node keeps on this machine: `nodeHome()` (`UNBROWSE_HOME`, else
 `~/.unbrowse`), `ownerToken()`, `nodePort()`, `nodeAddress()`.
