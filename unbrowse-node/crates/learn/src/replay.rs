@@ -35,6 +35,10 @@ pub enum ReplayError {
     Failed { step: usize, url: String, status: u16, body: String },
     #[error("the target answered, but not in the recorded shape")]
     ShapeMismatch { expected: Value, got: Value },
+    /// The target answered, but with no answer: a refusal, an error said in the site's words, a challenge, nothing,
+    /// or a detour to another page (`answer::replayed_not_an_answer`).
+    #[error("the site answered {status}, but not with an answer: {why}")]
+    NotAnAnswer { status: u16, why: String },
     #[error("request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("the request did not complete: {0}")]
@@ -314,6 +318,13 @@ pub fn replay_ledgered(
 
     let last = graph.steps.last().expect("a graph has its target");
     let target = responses.remove(&last.exchange).expect("the target ran");
+    // A read's target that came back with no answer (a refusal, an error in the site's words, a challenge, nothing,
+    // a detour) fails the call, saying what the site said, before its shape is weighed.
+    if let Some(asked) = steps.last().and_then(|(u, _)| url::Url::parse(u).ok()) {
+        if let Some(why) = crate::answer::replayed_not_an_answer(last, &asked, &target) {
+            return Err(ReplayError::NotAnAnswer { status: target.status, why });
+        }
+    }
     if let Some(expected) = &last.response_shape {
         // Read as the recording was: a page's answer is the data embedded in its HTML.
         let got = target.json_body().map(|v| shape(&v));

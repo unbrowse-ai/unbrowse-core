@@ -83,13 +83,52 @@ class Route:
 
 
 @dataclass
+class Cut:
+    """A list or a text a reply cut: at its JSON pointer in ``data``, ``kept`` of its ``total`` items or characters."""
+
+    at: str
+    kept: int
+    total: int
+    unit: str
+    """``items`` for a list, ``chars`` for a text."""
+
+    @classmethod
+    def of(cls, d: Dict[str, Any]) -> "Cut":
+        return cls(at=str(d.get("at") or ""), kept=int(d.get("kept") or 0), total=int(d.get("total") or 0), unit="chars" if d.get("unit") == "chars" else "items")
+
+
+@dataclass
+class Truncated:
+    """An answer too big for a reply, cut down: where, how much, and where the whole of it is."""
+
+    kept_bytes: int
+    total_bytes: int
+    cuts: List[Cut]
+    whole: Optional[str]
+    """The whole answer, as a file on the node's machine, when the node could keep it."""
+    note: str
+
+    @classmethod
+    def of(cls, d: Any) -> Optional["Truncated"]:
+        if not isinstance(d, dict):
+            return None
+        return cls(
+            kept_bytes=int(d.get("kept_bytes") or 0),
+            total_bytes=int(d.get("total_bytes") or 0),
+            cuts=[Cut.of(c) for c in d.get("cuts") or [] if isinstance(c, dict)],
+            whole=d.get("whole") if isinstance(d.get("whole"), str) else None,
+            note=d.get("note") if isinstance(d.get("note"), str) else "",
+        )
+
+
+@dataclass
 class CallResult:
     """A call's answer. A call that did not pass is still a result, not a raised error: read ``retry``."""
 
     ok: bool
     ms: int
     data: Any
-    """The site's answer, cut down if it is large."""
+    """The site's answer: whole, unless ``truncated`` says what was cut."""
     error: Optional[str]
     paid_usdc: Optional[float]
     """What this call paid, in USDC (listed and network routes only; a failed call, or one from a body already
@@ -98,6 +137,8 @@ class CallResult:
     """The site may now hold something this call wrote. The node never sends a failed write twice."""
     retry: Optional[Retry]
     remote: bool = False
+    truncated: Optional[Truncated] = None
+    """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -118,6 +159,7 @@ class CallResult:
             possible_commit=d.get("possible_commit") is True,
             retry=d.get("retry"),
             remote=d.get("remote") is True,
+            truncated=Truncated.of(d.get("truncated")),
         )
 
 
