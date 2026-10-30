@@ -31,6 +31,8 @@ class Cli(unittest.TestCase):
         self.assertEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), ("unbrowse-node", ["session", "import", "github.com", "--from", "cookies.txt"]))
         self.assertEqual(route(["terms", "accept"]), ("unbrowse-node", ["terms", "accept"]))
         self.assertEqual(route(["network", "off"]), ("unbrowse-node", ["network", "off"]))
+        self.assertEqual(route(["share", "all"]), ("unbrowse-node", ["share", "all"]))
+        self.assertEqual(route(["start-funds"]), ("unbrowse-node", ["start-funds"]))
         # The most the node pays to fetch one route is the owner's setting, shown or set on the node.
         self.assertEqual(route(["max-fetch"]), ("unbrowse-node", ["max-fetch"]))
         self.assertEqual(route(["max-fetch", "0.1"]), ("unbrowse-node", ["max-fetch", "0.1"]))

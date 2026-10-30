@@ -16,8 +16,12 @@ pub const Settings = struct {
     api_port: u16 = 7788,
     storage_gb: f64 = 0,
     excluded: []const []const u8 = &.{},
-    auto_buy: bool = false,
-    auto_buy_level: f64 = 0,
+    /// Which routes the node lists by itself: "used" (those agents keep using), "all" or "off".
+    share_routes: []const u8 = "used",
+    /// The owner has seen, once, that the node shares what it learns and how to stop it.
+    share_notice_seen: bool = false,
+    /// The most routes listed by itself in a day; null is the mode's own.
+    list_per_day: ?f64 = null,
     /// Calls may follow a public name to an address inside this network.
     private_network: bool = false,
     /// The node fetches newer releases and restarts into them.
@@ -67,6 +71,8 @@ pub const Route = struct {
     listing: ?Listing = null,
     /// Learned from the owner's own browsing: it acts as them, so it is never listed.
     yours: bool = false,
+    /// The owner's say on sharing it: null follows the setting, false keeps it off, true shares it.
+    share: ?bool = null,
 
     pub fn broken(r: Route) bool {
         return r.stats.calls > 0 and r.stats.last_error != null;
@@ -221,6 +227,30 @@ pub const Hands = struct { browsers: []const HandsBrowser = &.{}, asks: []const 
 /// What the node says happened on a site's page: an ask, the owner taking it or giving it back, the page moving on.
 pub const HandsEvent = struct { kind: []const u8 = "", site: []const u8 = "", url: []const u8 = "", ask: ?HandsAsk = null };
 
+/// Where one route stands for sharing (autolist.rs), flattened as the node sends it: `why` names the standing, and
+/// the fields it carries are filled.
+pub const ShareRoute = struct {
+    id: []const u8 = "",
+    why: []const u8 = "",
+    share: ?bool = null,
+    passed: f64 = 0,
+    days: f64 = 0,
+    runs: f64 = 0,
+    days_needed: f64 = 0,
+    runs_needed: f64 = 0,
+    per_day: f64 = 0,
+    host: []const u8 = "",
+    reason: std.json.Value = .null,
+    @"error": []const u8 = "",
+};
+pub const ShareStatus = struct { mode: []const u8 = "used", per_day: f64 = 0, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
+/// What the node's key lacks for gas on a live chain.
+pub const GasShort = struct { have: f64 = 0, need: f64 = 0, why: []const u8 = "", chain_id: f64 = 0 };
+/// Whether the node needs the funds to start: `short` is null on the devnet and whenever its key can pay.
+pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, funds: ?[]const u8 = null };
+/// The owner's wallet linked to this node, a sign-in waited on, and the start funds it asked for.
+pub const OwnerLink = struct { owner: ?[]const u8 = null, waiting: bool = false, @"error": ?[]const u8 = null, funds: ?[]const u8 = null };
+
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).
 pub const Res = enum {
@@ -241,6 +271,9 @@ pub const Res = enum {
     browsers,
     update_status,
     hands,
+    share_status,
+    funding,
+    link_status,
 
     pub fn Type(comptime r: Res) type {
         return switch (r) {
@@ -261,6 +294,9 @@ pub const Res = enum {
             .browsers => Browsers,
             .update_status => UpdateStatus,
             .hands => Hands,
+            .share_status => ShareStatus,
+            .funding => Funding,
+            .link_status => OwnerLink,
         };
     }
 
