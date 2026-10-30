@@ -31,6 +31,37 @@ pub struct CallResult {
     /// made, so it makes no line. Said to the caller in `error`; this is the node's own mark of it.
     #[serde(skip)]
     pub refused: Option<String>,
+    /// When the answer was over the reply's size and was cut down: where, how much, and where the whole of it is.
+    /// None when `data` is the whole answer.
+    #[serde(default)]
+    pub truncated: Option<Truncated>,
+}
+
+/// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
+/// which lists and texts were cut, how many of each were kept, and where the whole answer was kept.
+pub const REPLY_BUDGET: usize = 64 * 1024;
+
+/// A list or a text the reply cut: at its JSON pointer in `data`, `kept` of its `total` items or characters.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Cut {
+    pub at: String,
+    pub kept: usize,
+    pub total: usize,
+    /// `items` for a list, `chars` for a text.
+    pub unit: &'static str,
+}
+
+/// An answer the reply cut down to `REPLY_BUDGET`.
+#[derive(Clone, Debug, Serialize)]
+pub struct Truncated {
+    /// The answer's size as the reply carries it, and whole, as JSON bytes.
+    pub kept_bytes: usize,
+    pub total_bytes: usize,
+    /// The lists and texts cut, outermost first (the first 20).
+    pub cuts: Vec<Cut>,
+    /// The whole answer, as a file on the node's machine, when it could be kept.
+    pub whole: Option<String>,
+    pub note: String,
 }
 
 /// Numbers each call, so a window can pair a call's `end` with its `start` when many run at once.
@@ -177,8 +208,22 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let retry = Some(ledger.retry(writes));
     // Nothing the call hands back, or keeps, says a secret the vault filled in: it says the reference.
     let scrub = Scrub(&filled.secrets);
+    let mut truncated = None;
     let (ok, data, error, whole) = match answer {
-        Ok(v) => (true, Some(scrub.json(trim(v))), None, None),
+        Ok(v) => {
+            let (v, cut) = fit_reply(scrub.json(v), REPLY_BUDGET);
+            truncated = cut.map(|(kept_bytes, total_bytes, cuts, all)| {
+                let whole = keep_whole(&route.id, &all);
+                let note = format!(
+                    "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{} Or ask the route for less: a smaller page or a narrower query.",
+                    total_bytes / 1024,
+                    REPLY_BUDGET / 1024,
+                    whole.as_ref().map(|p| format!(" The whole answer is in {p} on the node's machine.")).unwrap_or_default()
+                );
+                Truncated { kept_bytes, total_bytes, cuts, whole, note }
+            });
+            (true, Some(v), None, None)
+        }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
     record(&route, socket_before, ok, ms, whole.clone());
@@ -194,7 +239,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, refused })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused })
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -246,6 +291,8 @@ fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
         E::UnsupportedBody { step, .. } => format!("step {step} of {steps} has a body that can't be replayed yet"),
         E::BreaksBody { step, part, .. } => format!("step {step} of {steps}: the value for `{part}` would break the request's body, so it wasn't sent"),
         E::ShapeMismatch { .. } => "the target answered, but not in the recorded shape".into(),
+        // What the site said is the target's own answer, as a passing call's would be: said, cut short.
+        E::NotAnAnswer { why, .. } => why.clone(),
         E::Http(_) | E::Transport(_) => "a request did not complete".into(),
         E::BadUrl(_) => "a request of the route couldn't be made".into(),
         E::Refused(why) => format!("the call wasn't made: {why}"),
@@ -307,14 +354,127 @@ fn fragment(url: &str) -> String {
         .to_string()
 }
 
-/// Keeps an answer small enough to show and to hand to an agent: long arrays keep their first 25 items.
-fn trim(v: serde_json::Value) -> serde_json::Value {
+/// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut. The
+/// cut answer, its size, the whole answer's size, the cuts, and the whole answer, when it was cut.
+#[allow(clippy::type_complexity)]
+fn fit_reply(v: serde_json::Value, budget: usize) -> (serde_json::Value, Option<(usize, usize, Vec<Cut>, serde_json::Value)>) {
+    let total = size(&v);
+    if total <= budget {
+        return (v, None);
+    }
+    let mut cuts = Vec::new();
+    let kept = fit(v.clone(), budget, "", &mut cuts);
+    cuts.truncate(20);
+    (kept.clone(), Some((size(&kept), total, cuts, v)))
+}
+
+fn size(v: &serde_json::Value) -> usize {
+    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
+}
+
+/// A text shorter than this is never cut: it is a value, not a body.
+const SHORT_TEXT: usize = 1000;
+
+/// `v` cut to about `budget` bytes: a list keeps its first items that fit, an object gives each member a fair share
+/// (members smaller than their share stay whole, and the rest split what is left), and a long text keeps its start.
+/// Each list or text cut is noted in `cuts` at its JSON pointer.
+fn fit(v: serde_json::Value, budget: usize, at: &str, cuts: &mut Vec<Cut>) -> serde_json::Value {
+    use serde_json::Value;
+    let whole = size(&v);
+    if whole <= budget {
+        return v;
+    }
     match v {
-        serde_json::Value::Array(a) if a.len() > 25 => serde_json::Value::Array(a.into_iter().take(25).map(trim).collect()),
-        serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(trim).collect()),
-        serde_json::Value::Object(m) => serde_json::Value::Object(m.into_iter().map(|(k, v)| (k, trim(v))).collect()),
+        Value::Array(a) => {
+            let total = a.len();
+            let mut out = Vec::new();
+            let mut used = 2;
+            for (i, item) in a.into_iter().enumerate() {
+                let s = size(&item) + 1;
+                if used + s <= budget {
+                    used += s;
+                    out.push(item);
+                    continue;
+                }
+                // The first item alone is over: it is cut down to fit, so the list still shows one.
+                if out.is_empty() {
+                    out.push(fit(item, budget.saturating_sub(used), &format!("{at}/{i}"), cuts));
+                }
+                break;
+            }
+            cuts.insert(cuts.iter().position(|c| c.at.starts_with(&format!("{at}/"))).unwrap_or(cuts.len()), Cut { at: at.to_string(), kept: out.len(), total, unit: "items" });
+            Value::Array(out)
+        }
+        Value::Object(m) => {
+            let members: Vec<(String, Value, usize)> = m.into_iter().map(|(k, v)| { let s = size(&v); (k, v, s) }).collect();
+            let overhead = whole.saturating_sub(members.iter().map(|(_, _, s)| s).sum::<usize>());
+            let mut room = budget.saturating_sub(overhead);
+            // Max-min fair shares: the smallest members first, each kept whole while it fits its share.
+            let mut order: Vec<usize> = (0..members.len()).collect();
+            order.sort_by_key(|&i| members[i].2);
+            let mut share = vec![0usize; members.len()];
+            for (n, &i) in order.iter().enumerate() {
+                let fair = room / (members.len() - n);
+                share[i] = members[i].2.min(fair);
+                room = room.saturating_sub(share[i]);
+            }
+            let mut out = serde_json::Map::new();
+            for (i, (k, v, _)) in members.into_iter().enumerate() {
+                let path = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
+                out.insert(k, fit(v, share[i], &path, cuts));
+            }
+            Value::Object(out)
+        }
+        Value::String(s) if s.chars().count() > SHORT_TEXT => {
+            let total = s.chars().count();
+            let kept = budget.saturating_sub(2).max(SHORT_TEXT / 5).min(total);
+            cuts.push(Cut { at: at.to_string(), kept, total, unit: "chars" });
+            Value::String(s.chars().take(kept).collect())
+        }
         other => other,
     }
+}
+
+/// Keeps a whole answer a reply was cut from, for its caller to read on the node's machine: the newest few only.
+fn keep_whole(route: &str, v: &serde_json::Value) -> Option<String> {
+    const KEPT: usize = 20;
+    let dir = store::home().join("answers");
+    unbrowse_learn::client::private_dir(&dir).ok()?;
+    let name: String = route.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
+    let path = dir.join(format!("{}-{name}.json", now_ms()));
+    unbrowse_learn::client::write_private(&path, &serde_json::to_vec(v).ok()?).ok()?;
+    let mut old: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    old.sort();
+    for p in old.iter().take(old.len().saturating_sub(KEPT)) {
+        let _ = std::fs::remove_file(p);
+    }
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// A site for tests: answers each path it knows with its status, type and body, on 127.0.0.1. Its port.
+#[cfg(test)]
+pub(crate) fn test_site(pages: Vec<(&'static str, u16, &'static str, String)>) -> u16 {
+    use std::io::{BufRead, Write};
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in site.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+            let (status, kind, body) = pages.iter().find(|(p, ..)| *p == path).map(|(_, s, k, b)| (*s, *k, b.clone())).unwrap_or((404, "text/plain", "no such page".into()));
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    port
 }
 
 #[cfg(test)]
@@ -337,7 +497,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), refused: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -393,6 +553,52 @@ mod tests {
         assert_eq!(ledger.retry(writes(&r)), unbrowse_learn::Retry::CheckFirst);
         ledger.answered(1, 201);
         assert_eq!(ledger.retry(writes(&r)), unbrowse_learn::Retry::Never);
+    }
+
+    /// A one-step read of `url` on the test site, saved.
+    fn read_route(id: &str, url: &str) -> store::Route {
+        let r: store::Route = serde_json::from_value(serde_json::json!({
+            "id": id, "site": "127.0.0.1", "what": "list rows", "method": "GET", "path": "/rows",
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
+        }))
+        .unwrap();
+        store::save_route(&r).unwrap();
+        r
+    }
+
+    /// A list longer than 25 comes back whole when the answer fits a reply (183 rows of a day's numbers); one too big
+    /// for a reply is cut down, and the reply says where, how much of how much, and where the whole of it is.
+    #[test]
+    fn an_answer_is_whole_or_says_what_was_cut() {
+        store::scratch_home("run-truncated");
+        let rows: Vec<serde_json::Value> = (0..183).map(|i| serde_json::json!({ "day": format!("2026-04-{i:03}"), "subscribers": 1000 + i })).collect();
+        let items: Vec<serde_json::Value> = (0..3000).map(|i| serde_json::json!({ "id": i, "title": "x".repeat(900) })).collect();
+        let port = test_site(vec![
+            ("/rows", 200, "application/json", serde_json::json!({ "count": 183, "historical_daily": rows }).to_string()),
+            ("/big", 200, "application/json", serde_json::json!({ "count": 3000, "items": items }).to_string()),
+        ]);
+        read_route("rows", &format!("http://127.0.0.1:{port}/rows"));
+        let r = call("rows", &HashMap::new(), "You").unwrap();
+        assert!(r.ok, "{:?}", r.error);
+        assert_eq!(r.data.as_ref().unwrap()["historical_daily"].as_array().unwrap().len(), 183, "no list is cut while the answer fits");
+        assert!(r.truncated.is_none());
+
+        read_route("big", &format!("http://127.0.0.1:{port}/big"));
+        let r = call("big", &HashMap::new(), "You").unwrap();
+        assert!(r.ok, "{:?}", r.error);
+        let t = r.truncated.expect("a cut answer says so");
+        let kept = r.data.as_ref().unwrap()["items"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 3000);
+        assert_eq!(t.cuts.first(), Some(&Cut { at: "/items".into(), kept, total: 3000, unit: "items" }), "{:?}", t.cuts);
+        assert!(t.kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10 && t.total_bytes > 2_000_000, "{} of {}", t.kept_bytes, t.total_bytes);
+        let whole: serde_json::Value = serde_json::from_slice(&std::fs::read(t.whole.as_ref().expect("the whole answer is kept")).unwrap()).unwrap();
+        assert_eq!(whole["items"].as_array().unwrap().len(), 3000);
+        assert!(t.note.contains("3000") || t.note.contains("KB"), "{}", t.note);
+        // A long text is cut to its start, and said.
+        let (v, cut) = fit_reply(serde_json::json!({ "title": "post", "text": "y".repeat(300_000) }), REPLY_BUDGET);
+        let (_, _, cuts, _) = cut.expect("cut");
+        assert_eq!((v["title"].as_str(), cuts[0].at.as_str(), cuts[0].unit, cuts[0].total), (Some("post"), "/text", "chars", 300_000));
     }
 
     #[test]

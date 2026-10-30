@@ -386,6 +386,11 @@ impl RouteClient {
         if crate::page::is_html(body) {
             return (Ok(crate::page::read(body, &run.target.url)), ledger);
         }
+        // A target that serves its data as text (a feed, XML, Markdown, plain text): the text is the answer.
+        let content_type = run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string();
+        if let Some(v) = crate::answer::text_answer(&content_type, body) {
+            return (Ok(v), ledger);
+        }
         let answer = serde_json::from_str(body).map_err(|_| {
             eprintln!("   [debug] target body not JSON: {} bytes, head: {}", body.len(), body.chars().take(100).collect::<String>());
             ReplayError::ShapeMismatch {
@@ -1126,5 +1131,64 @@ mod tests {
             Err(ReplayError::SourceMissing { .. }) => panic!("full chain must realize every field"),
             other => assert!(other.is_err(), "shop.example must not resolve: {other:?}"),
         }
+    }
+
+    /// A site on 127.0.0.1 answering each path with its status, type and body.
+    fn site(pages: Vec<(&'static str, u16, &'static str, &'static str)>) -> u16 {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+                let (status, kind, body) = pages.iter().find(|(p, ..)| *p == path).map(|(_, s, k, b)| (*s, *k, *b)).unwrap_or((404, "text/plain", ""));
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        port
+    }
+
+    fn one_read(url: &str) -> Graph {
+        serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }
+        ]}))
+        .unwrap()
+    }
+
+    /// A read that comes back as a challenge served with 202 where the walk saw 200, or as an error the site said in
+    /// its own words with 200, is a failed call that says what the site said; a feed or a text file the site serves as
+    /// data is the answer, as text.
+    #[test]
+    fn a_read_gets_its_answer_or_fails_saying_what_the_site_said() {
+        let port = site(vec![
+            ("/html/", 202, "text/html", "<html><body><p>Unfortunately, bots use this site too.</p><p>Select all squares containing a duck</p></body></html>"),
+            ("/data/v2/histoday", 200, "application/json", r#"{"Response":"Error","Message":"You need a valid auth key or api key to access this endpoint","HasWarning":false,"Type":1,"RateLimit":{},"Data":{}}"#),
+            ("/rss/search", 200, "application/rss+xml; charset=utf-8", "<?xml version=\"1.0\"?><rss><channel><item><title>Seed round</title></item></channel></rss>"),
+            ("/llms.txt", 200, "text/plain", "# Example\n> The docs, for agents.\n- [Intro](https://example.com/intro)"),
+        ]);
+        let call = |path: &str| RouteClient::new(one_read(&format!("http://127.0.0.1:{port}{path}"))).with_chrome_transport().call(&HashMap::new());
+        match call("/html/") {
+            Err(ReplayError::NotAnAnswer { status: 202, why }) => assert!(why.contains("202") && why.contains("200"), "{why}"),
+            other => panic!("a challenge is no answer: {other:?}"),
+        }
+        match call("/data/v2/histoday") {
+            Err(ReplayError::NotAnAnswer { status: 200, why }) => assert!(why.contains("valid auth key"), "{why}"),
+            other => panic!("an error in the site's words is no answer: {other:?}"),
+        }
+        let feed = call("/rss/search").expect("a feed is an answer");
+        assert_eq!(feed["content_type"], "application/rss+xml");
+        assert!(feed["text"].as_str().unwrap().contains("Seed round"));
+        let text = call("/llms.txt").expect("a text file is an answer");
+        assert!(text["text"].as_str().unwrap().contains("for agents"));
     }
 }
