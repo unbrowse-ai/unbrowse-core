@@ -10,6 +10,11 @@ on:
     paths:
       - unbrowse-node/agent-api.json
   workflow_dispatch:
+    inputs:
+      before:
+        description: "The commit to compare agent-api.json with (empty: the commit before this one)"
+        required: false
+        default: ""
 
 # One draft at a time: a second change to the API waits for the first run to finish.
 concurrency:
@@ -17,7 +22,22 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # claude-code-action runs only on events it knows (workflow_dispatch, not push), so a push that changes the spec
+  # hands over to a dispatch of this workflow. A dispatch made with the workflow's own token still starts a run.
+  hand-over:
+    if: github.event_name == 'push'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      actions: write # to dispatch this workflow
+    steps:
+      - name: Dispatch the polish run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: gh workflow run sdk-polish.yml --repo "$GITHUB_REPOSITORY" --ref main -f before="$BEFORE"
+
   polish:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write # to push the pull request's branch
@@ -63,7 +83,7 @@ jobs:
             Read AGENTS.md and CLAUDE.md first and follow them. Then:
 
             1. Compare the spec change:
-               `git diff ${{ github.event.before || 'HEAD~1' }} ${{ github.sha }} -- unbrowse-node/agent-api.json`.
+               `git diff ${{ inputs.before || 'HEAD~1' }} ${{ github.sha }} -- unbrowse-node/agent-api.json`.
                List the primitives, owner commands and types that were added, removed or changed.
             2. Where a new or changed agent primitive or owner command deserves a friendlier form than the generated
                method, add it in the hand-written layer: unbrowse-sdk/typescript/src/client.ts, owner.ts, types.ts,
