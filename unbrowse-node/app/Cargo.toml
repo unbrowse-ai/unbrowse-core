@@ -41,6 +41,18 @@ base64 = "0.22"
 semver = "1"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
+# The Antithesis harness only (antithesis/): its SDK's assertions, and the runtime its coverage links against. Neither
+# is built unless a feature below asks for it.
+antithesis_sdk = { version = "0.3", optional = true }
+antithesis-instrumentation = { version = "0.1", optional = true }
+
+[features]
+# The SDK's assertions at the places the harness can't see from outside (`antithesis.rs`). Off by default: a build
+# without it has no SDK and no assertion in it.
+antithesis = ["dep:antithesis_sdk", "unbrowse-net/antithesis"]
+# Coverage for Antithesis as well: the instrumentation runtime, which only works beside the sanitizer-coverage
+# rustflags antithesis/Dockerfile builds with.
+antithesis-coverage = ["antithesis", "dep:antithesis-instrumentation"]
 
 # The OS's own store for keys: the Keychain, Windows' Credential Manager, the Secret Service on Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
