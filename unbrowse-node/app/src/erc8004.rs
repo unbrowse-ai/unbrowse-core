@@ -10,7 +10,7 @@
 //! it while choosing keys, and the identity can't move it.
 
 use alloy::primitives::{keccak256, Address, B256, U256};
-use alloy::providers::{Provider, ProviderBuilder};
+use alloy::providers::Provider;
 use alloy::rpc::types::Filter;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use unbrowse_core::KeyStore;
 use unbrowse_net::{Identity, Multiaddr, PeerId, Registry};
 
+use crate::rpc::{mined, ProviderBuilder};
 use crate::{arc, chain, store};
 
 sol! {
@@ -29,6 +30,7 @@ sol! {
         function getMetadata(uint256 agentId, string metadataKey) external view returns (bytes);
         function tokenURI(uint256 tokenId) external view returns (string);
         function ownerOf(uint256 tokenId) external view returns (address);
+        function balanceOf(address owner) external view returns (uint256);
         event Registered(uint256 indexed agentId, string agentURI, address indexed owner);
         event MetadataSet(uint256 indexed agentId, string indexed indexedMetadataKey, string metadataKey, bytes metadataValue);
     }
@@ -67,9 +69,16 @@ pub fn registry_of(chain: &chain::Chain) -> Option<&'static arc::Network> {
     chain.chain_id().ok().and_then(arc::by_chain_id)
 }
 
-/// The owner's identity on this chain, registering it the first time. The registration file is filled in once the
-/// node knows its peer ID (`publish`).
+/// Held while the owner's identity is found or registered: two callers at once (the node joining the network, the
+/// owner listing a route) would each find none and each register one.
+static ENSURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The owner's identity on this chain, registering it the first time: one identity per owner, ever. The registration
+/// file is a copy of what the chain says; when it is missing (a crash after registering, a write that failed, a disk
+/// that filled), the chain is asked whether the owner already holds an identity before another is registered. The
+/// file is filled in once the node knows its peer ID (`publish`).
 pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str) -> Result<Registration, String> {
+    let _one = ENSURING.lock().await;
     let chain_id = chain.chain_id()?;
     let net = arc::by_chain_id(chain_id).ok_or("this chain has no ERC-8004 registry")?;
     let signer = chain::owner_signer(keys)?;
@@ -84,29 +93,31 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     }
     let p = chain::as_signer(signer).await?;
     let reg = IdentityRegistry::new(net.identity, &p);
-    let uri = registration_file(name, None);
-    let receipt = reg
-        .register(uri)
-        .send()
-        .await
-        .map_err(|e| format!("registering the identity: {e}"))?
-        .get_receipt()
-        .await
-        .map_err(|e| format!("registering the identity: {e}"))?;
-    if !receipt.status() {
-        return Err("registering the identity was reverted".into());
+    let (agent_id, block, anchor) = match held_by(net.identity, owner, chain.registry_from()?).await? {
+        Some(found) => found,
+        None => {
+            let uri = registration_file(name, None);
+            let receipt = mined!(reg.register(uri), "registering the identity");
+            if !receipt.status() {
+                return Err("registering the identity was reverted".into());
+            }
+            let event = receipt
+                .inner
+                .logs()
+                .iter()
+                .find_map(|l| IdentityRegistry::Registered::decode_log(&l.inner).ok())
+                .ok_or("the registry didn't say which identity it made")?;
+            let block = receipt.block_number.ok_or("no block for the registration")?;
+            let anchor = receipt.block_hash.ok_or("no block hash for the registration")?;
+            (event.agentId, block, anchor)
+        }
+    };
+    // The pointer to the registering block, written once; an identity found on the chain may have been left without
+    // it by a write that failed.
+    let at = block.to_string().into_bytes();
+    if reg.getMetadata(agent_id, REGISTERED_AT.into()).call().await.map_err(|e| e.to_string())?.as_ref() != at.as_slice() {
+        mined!(reg.setMetadata(agent_id, REGISTERED_AT.into(), at.into()), "saying where the identity was registered");
     }
-    let event = receipt
-        .inner
-        .logs()
-        .iter()
-        .find_map(|l| IdentityRegistry::Registered::decode_log(&l.inner).ok())
-        .ok_or("the registry didn't say which identity it made")?;
-    let block = receipt.block_number.ok_or("no block for the registration")?;
-    let anchor = receipt.block_hash.ok_or("no block hash for the registration")?;
-    let agent_id = event.agentId;
-    let tx = reg.setMetadata(agent_id, REGISTERED_AT.into(), block.to_string().into_bytes().into());
-    tx.send().await.map_err(|e| e.to_string())?.get_receipt().await.map_err(|e| e.to_string())?;
     let r = Registration {
         chain_id,
         registry: format!("{:#x}", net.identity),
@@ -117,6 +128,26 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     };
     store::write_json(&saved_path(chain, owner), &r)?;
     Ok(r)
+}
+
+/// The identity `owner` registered and still holds, with the block it was registered in and that block's hash, if
+/// there is one: the first such, from its `Registered` event. The registry is an ERC-721, so an owner holding none is
+/// told by its balance without reading any events.
+async fn held_by(registry: Address, owner: Address, from: u64) -> Result<Option<(U256, u64, B256)>, String> {
+    let p = provider();
+    let reg = IdentityRegistry::new(registry, &p);
+    if reg.balanceOf(owner).call().await.is_ok_and(|n| n.is_zero()) {
+        return Ok(None);
+    }
+    let filter = Filter::new().address(registry).event_signature(IdentityRegistry::Registered::SIGNATURE_HASH).topic2(owner.into_word());
+    for log in chain::logs(&p, filter, from, None).await? {
+        let Ok(event) = IdentityRegistry::Registered::decode_log(&log.inner) else { continue };
+        let (Some(block), Some(hash)) = (log.block_number, log.block_hash) else { continue };
+        if reg.ownerOf(event.agentId).call().await.map_err(|e| e.to_string())? == owner {
+            return Ok(Some((event.agentId, block, hash)));
+        }
+    }
+    Ok(None)
 }
 
 /// The ERC-8004 registration file, as a data URI: the identity's name, its node's libp2p endpoint once it has one,
@@ -148,15 +179,13 @@ pub async fn publish(keys: &(dyn KeyStore + Sync), r: &Registration, name: &str,
     for (key, value) in want {
         let now = reg.getMetadata(id, key.into()).call().await.map_err(|e| e.to_string())?;
         if now.as_ref() != value.as_slice() {
-            let tx = reg.setMetadata(id, key.into(), value.into());
-            tx.send().await.map_err(|e| e.to_string())?.get_receipt().await.map_err(|e| e.to_string())?;
+            mined!(reg.setMetadata(id, key.into(), value.into()), format!("saying the identity's {key}"));
         }
     }
     let endpoint = addrs.first().map(|a| format!("{a}/p2p/{peer}"));
     let uri = registration_file(name, endpoint.as_deref());
     if reg.tokenURI(id).call().await.ok().as_deref() != Some(uri.as_str()) {
-        let tx = reg.setAgentURI(id, uri);
-        tx.send().await.map_err(|e| e.to_string())?.get_receipt().await.map_err(|e| e.to_string())?;
+        mined!(reg.setAgentURI(id, uri), "saying where the identity's node is");
     }
     Ok(())
 }
@@ -181,22 +210,39 @@ fn provider() -> impl alloy::providers::Provider + Clone {
     ProviderBuilder::new().connect_http(chain::url())
 }
 
+/// Whether a call failed because the chain couldn't be reached, rather than because it answered: an RPC that answers
+/// with an error (a revert, an id that isn't one) has said something about the identity; one that never answers has
+/// said nothing.
+fn unreachable(e: &alloy::contract::Error) -> bool {
+    matches!(e, alloy::contract::Error::TransportError(t) if !t.is_error_resp())
+}
+
 impl Erc8004Registry {
-    async fn read(&self, id: U256) -> Option<Identity> {
+    /// The identity `id`, `None` when the registry holds no node of it there, an error when the chain couldn't be read.
+    async fn read(&self, id: U256) -> Result<Option<Identity>, String> {
         let p = provider();
         let reg = IdentityRegistry::new(self.registry, &p);
         let text = |b: alloy::primitives::Bytes| String::from_utf8(b.to_vec()).ok();
-        let at: u64 = text(reg.getMetadata(id, REGISTERED_AT.into()).call().await.ok()?)?.parse().ok()?;
-        let peers: Vec<String> = serde_json::from_str(&text(reg.getMetadata(id, PEER_ID.into()).call().await.ok()?)?).ok()?;
-        let addrs: Vec<Vec<String>> =
-            serde_json::from_str(&text(reg.getMetadata(id, ADDRS.into()).call().await.ok()?)?).unwrap_or_default();
+        let meta = |key: &'static str| {
+            let reg = &reg;
+            async move {
+                match reg.getMetadata(id, key.into()).call().await {
+                    Ok(b) => Ok(text(b)),
+                    Err(e) if unreachable(&e) => Err(e.to_string()),
+                    Err(_) => Ok(None),
+                }
+            }
+        };
+        let Some(at) = meta(REGISTERED_AT).await?.and_then(|t| t.parse::<u64>().ok()) else { return Ok(None) };
+        let Some(peers) = meta(PEER_ID).await?.and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()) else { return Ok(None) };
+        let addrs: Vec<Vec<String>> = meta(ADDRS).await?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         // The pointer is checked, never trusted: the identity's own registration must be in that block.
         let filter = Filter::new()
             .address(self.registry)
             .event_signature(IdentityRegistry::Registered::SIGNATURE_HASH)
             .topic1(B256::from(id));
-        let found = chain::logs(&p, filter, at, Some(at)).await.ok()?;
-        let anchor = found.first()?.block_hash?;
+        let found = chain::logs(&p, filter, at, Some(at)).await?;
+        let Some(anchor) = found.first().and_then(|l| l.block_hash) else { return Ok(None) };
         let nodes = peers
             .iter()
             .enumerate()
@@ -205,16 +251,18 @@ impl Erc8004Registry {
                 Some((peer.parse().ok()?, addrs))
             })
             .collect();
-        Some(Identity { id: id.to_string(), anchor: anchor.0, nodes })
+        Ok(Some(Identity { id: id.to_string(), anchor: anchor.0, nodes }))
     }
 }
 
 impl Registry for Erc8004Registry {
-    async fn identity(&self, id: &str) -> Option<Identity> {
-        self.read(id.parse().ok()?).await
+    async fn identity(&self, id: &str) -> Result<Option<Identity>, String> {
+        let Ok(id) = id.parse() else { return Ok(None) };
+        self.read(id).await
     }
 
-    /// Every identity that said where a node of its is, since `from_block`.
+    /// Every identity that said where a node of its is, since `from_block`. One that can't be read now is left out:
+    /// a node that finds nobody reads the seeds again.
     async fn seeds(&self) -> Vec<(PeerId, Multiaddr)> {
         let p = provider();
         let filter = Filter::new()
@@ -227,7 +275,7 @@ impl Registry for Erc8004Registry {
         ids.dedup();
         let mut out = Vec::new();
         for id in ids {
-            if let Some(identity) = self.read(id).await {
+            if let Ok(Some(identity)) = self.read(id).await {
                 for (peer, addrs) in identity.nodes {
                     out.extend(addrs.into_iter().map(|a| (peer, a)));
                 }
@@ -240,6 +288,54 @@ impl Registry for Erc8004Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testchain;
+
+    /// The `Registered` events the registry holds for `owner`.
+    async fn registrations(registry: Address, owner: Address) -> usize {
+        let f = Filter::new().address(registry).event_signature(IdentityRegistry::Registered::SIGNATURE_HASH).topic2(owner.into_word()).from_block(0);
+        provider().get_logs(&f).await.unwrap().len()
+    }
+
+    /// The owner's identity is registered once, whoever asks for it at once (the node joining the network, the owner
+    /// listing a route), and however its registration file is lost (a crash after registering, a write that failed):
+    /// the chain is asked before another is registered. An identity left without its registering block's pointer gets
+    /// it. `cargo test -p unbrowse-node-app erc8004 -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn one_erc8004_identity_per_owner() {
+        let _one = testchain::one_at_a_time().await;
+        let home = testchain::home("erc8004-once");
+        let anvil = testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+        anvil.with_registry().await;
+        let n = testchain::node("a");
+        testchain::on_arc_devnet(&n, anvil.port);
+        let keys = n.keys.as_ref();
+        let owner = chain::owner_address(keys).unwrap();
+        let registry = arc::ARC_TESTNET.identity;
+
+        let (a, b) = futures_util::future::join(ensure(&n.chain, keys, "a"), ensure(&n.chain, keys, "a")).await;
+        let (a, b) = (a.expect("the first caller"), b.expect("the second caller"));
+        assert_eq!(a.agent_id, b.agent_id);
+        assert_eq!(registrations(registry, owner).await, 1);
+
+        std::fs::remove_file(saved_path(&n.chain, owner)).unwrap();
+        let again = ensure(&n.chain, keys, "a").await.unwrap();
+        assert_eq!((again.agent_id.as_str(), again.block, again.anchor), (a.agent_id.as_str(), a.block, a.anchor), "the same identity, read from the chain");
+        assert_eq!(registrations(registry, owner).await, 1);
+
+        // Registered, and stopped before saying where: the pointer is written when the identity is found.
+        let other = testchain::node("b");
+        let them = chain::owner_address(other.keys.as_ref()).unwrap();
+        let p = chain::as_signer(chain::owner_signer(other.keys.as_ref()).unwrap()).await.unwrap();
+        let receipt = IdentityRegistry::new(registry, &p).register("data:,".into()).send().await.unwrap().get_receipt().await.unwrap();
+        let found = ensure(&n.chain, other.keys.as_ref(), "b").await.unwrap();
+        assert_eq!(found.block, receipt.block_number.unwrap());
+        assert_eq!(registrations(registry, them).await, 1);
+        let at = IdentityRegistry::new(registry, &provider()).getMetadata(found.agent_id.parse().unwrap(), REGISTERED_AT.into()).call().await.unwrap();
+        assert_eq!(at.as_ref(), found.block.to_string().as_bytes());
+        drop(anvil);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn the_registration_file_names_the_libp2p_endpoint_once_there_is_one() {

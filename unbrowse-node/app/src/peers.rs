@@ -49,11 +49,11 @@ pub fn anchor(identity: &str) -> [u8; 32] {
 pub struct DevnetRegistry;
 
 impl Registry for DevnetRegistry {
-    async fn identity(&self, id: &str) -> Option<Identity> {
-        let ad = network::ad_of(id)?;
-        let peer: PeerId = ad.peer_id.parse().ok()?;
+    async fn identity(&self, id: &str) -> Result<Option<Identity>, String> {
+        let Some(ad) = network::ad_of(id) else { return Ok(None) };
+        let Ok(peer) = ad.peer_id.parse::<PeerId>() else { return Ok(None) };
         let addrs = ad.addrs.iter().filter_map(|a| a.parse().ok()).collect();
-        Some(Identity { id: ad.address.clone(), anchor: anchor(&ad.address), nodes: vec![(peer, addrs)] })
+        Ok(Some(Identity { id: ad.address.clone(), anchor: anchor(&ad.address), nodes: vec![(peer, addrs)] }))
     }
 
     async fn seeds(&self) -> Vec<(PeerId, Multiaddr)> {
@@ -72,7 +72,7 @@ pub enum Registries {
 }
 
 impl Registry for Registries {
-    async fn identity(&self, id: &str) -> Option<Identity> {
+    async fn identity(&self, id: &str) -> Result<Option<Identity>, String> {
         match self {
             Registries::Erc8004(r) => r.identity(id).await,
             Registries::Devnet(r) => r.identity(id).await,
@@ -89,7 +89,9 @@ impl Registry for Registries {
 
 /// What this node answers when a seeker asks for a site's listings: its own signed listings for that site, each with
 /// its leaf, root and proof, whose entries are live on the chain; and, when the owner has turned on holding (§6 serving
-/// role), the signed listings of the other contributors' routes it holds for that site.
+/// role) and the node isn't in light mode, the signed listings of the other contributors' routes it holds for that
+/// site. A light node serves nothing for others (R1.11). Its own come first, then those it holds, each newest first:
+/// an answer carries what fits of them in that order (`unbrowse_net` bounds it).
 struct ServedListings(Arc<Node>);
 
 /// How long this node's own listings, as read from the chain, answer seekers before the chain is read again.
@@ -97,12 +99,23 @@ const OWN_LISTINGS_FOR: std::time::Duration = std::time::Duration::from_secs(60)
 
 /// Each node's own live listings, every site's, as last read from the chain, by its owner's wallet. Any connected peer
 /// may ask, admitted or not, so asking reads this: the chain is read at most once a while, however many ask, one
-/// reading at a time. (One process runs one node; a test runs several, and each answers with its own.)
-static OWN: tokio::sync::Mutex<Option<std::collections::HashMap<Address, (std::time::Instant, Vec<Listing>)>>> = tokio::sync::Mutex::const_new(None);
+/// reading at a time (`READING`), and a reading never holds up an answer that can be made from what was read before.
+/// (One process runs one node; a test runs several, and each answers with its own.)
+static OWN: std::sync::Mutex<Option<std::collections::HashMap<Address, (std::time::Instant, Vec<Listing>)>>> = std::sync::Mutex::new(None);
+
+/// Held while the chain is read for `OWN`.
+static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Counts the node's listings changing (`listings_changed`): a reading that began before a change doesn't land after it.
+static OWN_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The most bytes one signed listing may take in an answer: a provider's answer carries many, within the network's
 /// bound on an answer.
 const MAX_SIGNED_BYTES: usize = 7 * 1024;
+
+fn own_cached(me: Address) -> Option<(std::time::Instant, Vec<Listing>)> {
+    OWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(&me).cloned()
+}
 
 impl ServedListings {
     async fn read(&self) -> Option<Vec<Listing>> {
@@ -115,9 +128,12 @@ impl ServedListings {
             .map(|e| (e.entry_id, e.fee))
             .collect();
         // Only what is signed and under a posted root spreads (R2.19); a delisted entry's listing no longer does.
+        let book = listing::load_book(&self.0.chain);
+        let posted_at = |root: FixedBytes<32>| book.roots.iter().find(|r| r.root == root).map(|r| r.block).unwrap_or(0);
+        let mut current = book.current();
+        current.sort_by_key(|p| std::cmp::Reverse(posted_at(p.root)));
         Some(
-            listing::load_book(&self.0.chain)
-                .current()
+            current
                 .into_iter()
                 .filter_map(|p| {
                     let id = chain::entry_id(&p.listing.route_id);
@@ -135,24 +151,56 @@ impl ServedListings {
                 .collect(),
         )
     }
+
+    /// Reads the node's own listings from the chain into `OWN`, unless the node's listings changed meanwhile.
+    async fn refresh(&self, me: Address) {
+        let changes = OWN_CHANGES.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(read) = self.read().await {
+            let mut all = OWN.lock().unwrap_or_else(|e| e.into_inner());
+            if OWN_CHANGES.load(std::sync::atomic::Ordering::SeqCst) == changes {
+                all.get_or_insert_with(Default::default).insert(me, (std::time::Instant::now(), read));
+            }
+        }
+    }
+
+    /// The node's own listings: what was read last, read again in the background once it is stale; read now, one
+    /// reading at a time, only when nothing has been read yet.
+    async fn own(&self, me: Address) -> Vec<Listing> {
+        match own_cached(me) {
+            Some((at, ls)) if at.elapsed() < OWN_LISTINGS_FOR => ls,
+            Some((_, ls)) => {
+                if let Ok(reading) = READING.try_lock() {
+                    let served = ServedListings(self.0.clone());
+                    tokio::spawn(async move {
+                        served.refresh(me).await;
+                        drop(reading);
+                    });
+                }
+                ls
+            }
+            None => {
+                let _reading = READING.lock().await;
+                if own_cached(me).is_none() {
+                    self.refresh(me).await;
+                }
+                own_cached(me).map(|(_, ls)| ls).unwrap_or_default()
+            }
+        }
+    }
 }
 
 impl Listings for ServedListings {
     async fn site(&self, site: &str) -> Vec<Listing> {
         let Ok(me) = chain::owner_address(self.0.keys.as_ref()) else { return vec![] };
-        let mut all = OWN.lock().await;
-        let own = all.get_or_insert_with(Default::default);
-        if own.get(&me).is_none_or(|(at, _)| at.elapsed() >= OWN_LISTINGS_FOR) {
-            if let Some(read) = self.read().await {
-                own.insert(me, (std::time::Instant::now(), read));
-            }
-        }
-        let mut out: Vec<Listing> = own.get(&me).map(|(_, ls)| ls.iter().filter(|l| l.site == site).cloned().collect()).unwrap_or_default();
+        let mut out: Vec<Listing> = self.own(me).await.into_iter().filter(|l| l.site == site).collect();
         // When holding is on, also serve the routes this node holds for others (§6 serving role), each as its
         // contributor signed it: a seeker keeps only signed listings, so a held route whose listing this node hasn't
         // checked itself isn't offered.
-        if store::load_settings().hold_routes {
-            for h in store::load_held().into_iter().filter(|h| h.site == site) {
+        let settings = store::load_settings();
+        if settings.hold_routes && !settings.light {
+            let mut held: Vec<store::HeldRoute> = store::load_held().into_iter().filter(|h| h.site == site).collect();
+            held.sort_by_key(|h| std::cmp::Reverse(h.held_at));
+            for h in held {
                 if out.iter().any(|l| l.entry_id == h.entry_id) {
                     continue;
                 }
@@ -350,10 +398,16 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     let mut last = if saved.identity == identity_name && saved.peer_id == peer.to_string() { saved.addrs } else { vec![] };
     let started = std::time::Instant::now();
     let target = to_publish(&last, &settled_addresses(&net).await, !live);
+    // Whether `last` is on the chain now. The network is running from here on, so a first write that fails is no
+    // reason to stop: it is tried again at the next check, as any later one is.
+    let mut said = false;
     if target.is_empty() {
         eprintln!("peers: no address another machine could dial yet; the node publishes once it has one");
     } else {
-        publish(&node, &me, registration.as_ref(), &peer, &target).await?;
+        match publish(&node, &me, registration.as_ref(), &peer, &target).await {
+            Ok(()) => said = true,
+            Err(e) => eprintln!("peers: couldn't publish where the node is yet, tried again in {}s: {e}", RECHECK.as_secs()),
+        }
         last = target;
     }
     {
@@ -363,14 +417,18 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
                 tokio::time::sleep(RECHECK).await;
                 let now: Vec<String> = net.published().await.iter().map(|a| a.to_string()).collect();
                 let target = to_publish(&last, &now, !live || started.elapsed() >= SETTLE);
-                if target.is_empty() || target == last {
+                if target.is_empty() || (said && target == last) {
                     continue;
                 }
                 // A write that fails is tried again at the next check.
                 match publish(&node, &me, registration.as_ref(), &peer, &target).await {
-                    Ok(()) => last = target,
-                    Err(e) => eprintln!("peers: couldn't publish where the node is: {e}"),
+                    Ok(()) => said = true,
+                    Err(e) => {
+                        said = false;
+                        eprintln!("peers: couldn't publish where the node is: {e}");
+                    }
                 }
+                last = target;
             }
         });
     }
@@ -408,7 +466,8 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
 
 /// The node listed or delisted an entry: the next seeker is answered from the chain as it is now.
 pub async fn listings_changed() {
-    *OWN.lock().await = None;
+    OWN_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *OWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Announces a site the node has just listed a route for.
@@ -430,20 +489,37 @@ fn max_held(storage_gb: f64) -> usize {
 
 /// The §6 serving role, run on a tick: when the owner has turned on holding, the node finds other contributors' routes
 /// for the sites it already touches, registers as a holder on-chain and stores each so it serves them (earning the
-/// serving share when a seeker names it). Over the `storage_gb` bound it drops the oldest; turned off, it releases all.
+/// serving share when a seeker names it). Over the `storage_gb` bound it drops the oldest; turned off, or in light mode
+/// (which serves nothing for others, R1.11), it releases all.
+///
+/// `held.json` follows the chain: a hold is kept on record until its release is seen on the chain, so a release that
+/// failed is tried again next tick, and a route the chain already shows held (a hold whose record a crash lost) is
+/// recorded rather than sent again. The first tick after the node starts reconciles the record with the chain.
 ///
 /// The pilot discovers routes for the sites the node already engages — its own routes and what it already holds —
 /// rather than by its exact DHT position; holding by position is a follow-up (§26, §53).
 pub async fn hold_tick(node: &Arc<Node>) {
     use std::collections::BTreeSet;
+    /// The owners whose holds this process has reconciled with the chain.
+    static RECONCILED: std::sync::Mutex<BTreeSet<Address>> = std::sync::Mutex::new(BTreeSet::new());
     let s = store::load_settings();
+    let Ok(me) = chain::owner_address(node.keys.as_ref()) else { return };
     let mut held = store::load_held();
-    if !s.hold_routes {
-        for h in &held {
-            let _ = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await;
+    let mut changed = false;
+    if !RECONCILED.lock().unwrap_or_else(|e| e.into_inner()).contains(&me) {
+        match reconcile(node, me, &mut held).await {
+            Ok(c) => {
+                changed |= c;
+                RECONCILED.lock().unwrap_or_else(|e| e.into_inner()).insert(me);
+            }
+            Err(e) => eprintln!("holding: couldn't read the holds on the chain yet: {e}"),
         }
-        if !held.is_empty() {
-            let _ = store::save_held(&[]);
+    }
+    if !s.hold_routes || s.light {
+        let before = held.len();
+        held = release_all(node, me, held).await;
+        if held.len() != before || changed {
+            let _ = store::save_held(&held);
         }
         return;
     }
@@ -455,7 +531,6 @@ pub async fn hold_tick(node: &Arc<Node>) {
         .chain(store::walked_hosts().iter().filter_map(|h| unbrowse_net::site_of(h)))
         .chain(held.iter().filter_map(|h| unbrowse_net::site_of(&h.site)))
         .collect();
-    let mut changed = false;
     for site in &sites {
         if held.len() >= cap {
             break;
@@ -468,38 +543,42 @@ pub async fn hold_tick(node: &Arc<Node>) {
             if held.iter().any(|h| h.entry_id == r.entry_id) {
                 continue;
             }
-            if chain::hold_entry(&node.chain, node.keys.as_ref(), &r.entry_id, true).await.is_ok() {
-                held.push(store::HeldRoute {
-                    entry_id: r.entry_id,
-                    site: site.clone(),
-                    contributor: r.contributor,
-                    description: r.description,
-                    fee: r.fee,
-                    held_at: store::now(),
-                });
-                changed = true;
-                store::log_activity(&store::Activity {
-                    at: store::now(),
-                    who: "Node".into(),
-                    site: site.clone(),
-                    what: "Held a route to serve for others".into(),
-                    kind: "bond".into(),
-                    result: "done".into(),
-                    ms: None,
-                    unb: None,
-                    tx: None,
-                    note: Some("Earns the 5% serving share when a seeker routes through this node".into()),
-                });
+            // Held on the chain already (its record lost): the hold is recorded, not sent again to be refused.
+            let on_chain = chain::is_holding(&node.chain, me, &r.entry_id).await.unwrap_or(false);
+            if !on_chain && chain::hold_entry(&node.chain, node.keys.as_ref(), &r.entry_id, true).await.is_err() {
+                continue;
             }
+            held.push(store::HeldRoute {
+                entry_id: r.entry_id,
+                site: site.clone(),
+                contributor: r.contributor,
+                description: r.description,
+                fee: r.fee,
+                held_at: store::now(),
+            });
+            // Kept at once: a hold on the chain is never left without its record by a later step of the tick.
+            let _ = store::save_held(&held);
+            changed = true;
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "Node".into(),
+                site: site.clone(),
+                what: "Held a route to serve for others".into(),
+                kind: "bond".into(),
+                result: "done".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some("Earns the 5% serving share when a seeker routes through this node".into()),
+            });
         }
     }
-    // Over the bound: drop the oldest, releasing each on-chain.
+    // Over the bound: drop the oldest, releasing each on-chain; one whose release fails stays held and on record.
     if held.len() > cap {
         held.sort_by(|a, b| a.held_at.cmp(&b.held_at));
         let drop = held.len() - cap;
-        for h in held.drain(0..drop) {
-            let _ = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await;
-        }
+        let over: Vec<store::HeldRoute> = held.drain(0..drop).collect();
+        held.extend(release_all(node, me, over).await);
         changed = true;
     }
     if changed {
@@ -511,6 +590,49 @@ pub async fn hold_tick(node: &Arc<Node>) {
             let _ = net.provide(&site).await;
         }
     }
+}
+
+/// Releases each hold on the chain. Returns those still held: a release that failed while the chain still shows the
+/// hold. One the chain no longer shows held is gone whether or not this release was the one that ended it.
+async fn release_all(node: &Node, me: Address, held: Vec<store::HeldRoute>) -> Vec<store::HeldRoute> {
+    let mut kept = Vec::new();
+    for h in held {
+        if let Err(e) = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await {
+            if chain::is_holding(&node.chain, me, &h.entry_id).await.unwrap_or(true) {
+                eprintln!("holding: couldn't release {}, tried again next tick: {e}", h.entry_id);
+                kept.push(h);
+            }
+        }
+    }
+    kept
+}
+
+/// Makes `held` what the chain holds for this node: a record the chain doesn't show held is dropped, and a hold the
+/// chain shows with no record (a crash between the hold and its record) is recorded, from the entry as listed, so it
+/// is served, or released when holding is off. Returns whether `held` changed.
+async fn reconcile(node: &Node, me: Address, held: &mut Vec<store::HeldRoute>) -> Result<bool, String> {
+    let on_chain = chain::holds_of(&node.chain, me).await?;
+    let before = held.len();
+    held.retain(|h| h.entry_id.parse::<FixedBytes<32>>().is_ok_and(|id| on_chain.contains(&id)));
+    let mut changed = held.len() != before;
+    let missing: Vec<FixedBytes<32>> =
+        on_chain.iter().filter(|id| !held.iter().any(|h| h.entry_id.parse::<FixedBytes<32>>().ok().as_ref() == Some(*id))).copied().collect();
+    if !missing.is_empty() {
+        let listed = chain::listed_entries(&node.chain).await?;
+        for id in missing {
+            let e = listed.iter().find(|e| e.entry_id == id);
+            held.push(store::HeldRoute {
+                entry_id: format!("{id:#x}"),
+                site: e.map(|e| e.domain.clone()).unwrap_or_default(),
+                contributor: e.map(|e| format!("{:#x}", e.contributor)).unwrap_or_default(),
+                description: e.map(|e| e.description.clone()).unwrap_or_default(),
+                fee: e.map(|e| e.fee).unwrap_or_default(),
+                held_at: store::now(),
+            });
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 /// What other contributors charge for routes to the sites this node lists: the median of their fees, as the peer
@@ -658,6 +780,111 @@ mod tests {
             net: std::sync::OnceLock::new(),
             share: crate::share::Share::default(),
         })
+    }
+
+    /// A node in light mode serves nothing for others (R1.11): asked for a site's listings, it never answers with a
+    /// route it holds for another contributor, as it does with holding on and light mode off.
+    #[tokio::test]
+    async fn light_mode_answers_no_queries_on_any_protocol() {
+        let _home = store::scratch_home("light");
+        let n = node(unbrowse_core::MemoryStore::default(), "l");
+        let entry = format!("{:#x}", chain::entry_id("held-route"));
+        let held: listing::SignedListing = serde_json::from_value(serde_json::json!({
+            "route_id": "held-route", "site": "shop.example", "content_id": format!("sha256:{}", "ab".repeat(32)), "agent_id": "7",
+            "version": 1, "supersedes": null, "terms": { "description": "search the shop", "response": null, "price": listing::Price::default() }, "sig": ""
+        }))
+        .unwrap();
+        n.share.saw(&listing::Proven { listing: held, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, proof: vec![] });
+        let record = store::HeldRoute { entry_id: entry.clone(), site: "shop.example".into(), contributor: "0xc".into(), description: "search the shop".into(), fee: 0.1, held_at: 1 };
+        store::save_held(&[record]).unwrap();
+        let mut set = store::load_settings();
+        set.hold_routes = true;
+        store::save_settings(&set).unwrap();
+        let served = |n: Arc<Node>| async move { ServedListings(n).site("shop.example").await.into_iter().map(|l| l.entry_id).collect::<Vec<_>>() };
+        assert_eq!(served(n.clone()).await, [entry.clone()], "a full node serves the route it holds");
+        set.light = true;
+        store::save_settings(&set).unwrap();
+        assert!(served(n.clone()).await.is_empty(), "a light node doesn't");
+    }
+
+    /// A node whose first write saying where it is fails (its chain cut off just then) is on the peer network all the
+    /// same, and says where it is once the chain answers. `cargo test -p unbrowse-node-app peers -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn node_on_network_after_first_publish_fails() {
+        use crate::testchain;
+        let _one = testchain::one_at_a_time().await;
+        let home = testchain::home("first-publish");
+        let anvil = testchain::Anvil::start(crate::arc::ARC_TESTNET.chain_id).await;
+        anvil.with_registry().await;
+        let cut = testchain::Cut::to(anvil.port);
+        let n = testchain::node("a");
+        testchain::on_arc_devnet(&n, cut.port);
+        let r = erc8004::ensure(&n.chain, n.keys.as_ref(), "a").await.unwrap();
+        network::advertise(&format!("{:#x}", chain::owner_address(n.keys.as_ref()).unwrap()), 1, "a").unwrap();
+
+        cut.set(false);
+        let net = start(n.clone()).await.expect("on the network though its first publish failed");
+        let reg = registry(&n).unwrap();
+        cut.set(true);
+        assert!(reg.identity(&r.agent_id).await.unwrap().is_none(), "nothing said yet");
+        let mut said = None;
+        for _ in 0..90 {
+            if let Ok(Some(i)) = reg.identity(&r.agent_id).await {
+                said = Some(i);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        let said = said.expect("the node says where it is once the chain answers");
+        assert_eq!(said.nodes.first().map(|(p, _)| *p), Some(net.peer_id()));
+        drop(anvil);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// What `held.json` records is what the chain holds once a tick has run: a hold whose record a crash lost is found
+    /// and released with holding off, a record of a hold the chain doesn't show is dropped, and a release that failed
+    /// is kept on record and done at a later tick. `cargo test -p unbrowse-node-app peers -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn holding_on_chain_converges_to_held_json() {
+        use crate::testchain;
+        let _one = testchain::one_at_a_time().await;
+        let home = testchain::home("holding");
+        std::env::set_var("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string());
+        std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
+        let n = testchain::node("h");
+        n.chain.start().await.expect("the devnet");
+        let cut = testchain::Cut::to(chain::url().port().unwrap());
+        std::env::set_var("UNBROWSE_DEVNET_PORT", cut.port.to_string());
+        let me = chain::owner_address(n.keys.as_ref()).unwrap();
+        let entry = |i: u8| format!("{:#x}", FixedBytes::<32>::repeat_byte(i));
+        let record = |id: String| store::HeldRoute { entry_id: id, site: "example.com".into(), contributor: String::new(), description: String::new(), fee: 0.0, held_at: 1 };
+        let holds = |id: String| {
+            let n = n.clone();
+            async move { chain::is_holding(&n.chain, me, &id).await.unwrap() }
+        };
+
+        // Held on the chain with no record (a crash between the hold and its record), and a record of a hold the chain
+        // doesn't show. Holding is off.
+        chain::hold_entry(&n.chain, n.keys.as_ref(), &entry(1), true).await.unwrap();
+        store::save_held(&[record(entry(2))]).unwrap();
+        hold_tick(&n).await;
+        assert!(store::load_held().is_empty());
+        assert!(!holds(entry(1)).await, "the lost hold is released");
+
+        // A release that fails while the chain is cut off stays on record, and is done once it answers.
+        chain::hold_entry(&n.chain, n.keys.as_ref(), &entry(3), true).await.unwrap();
+        store::save_held(&[record(entry(3))]).unwrap();
+        cut.set(false);
+        hold_tick(&n).await;
+        assert_eq!(store::load_held().iter().map(|h| h.entry_id.clone()).collect::<Vec<_>>(), [entry(3)], "kept until it is released");
+        cut.set(true);
+        hold_tick(&n).await;
+        assert!(store::load_held().is_empty());
+        assert!(!holds(entry(3)).await);
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Two nodes on one Anvil chain, in a scratch folder: one lists a route for a site, the other names the site and

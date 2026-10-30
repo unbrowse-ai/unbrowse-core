@@ -15,11 +15,14 @@ mod passkey;
 mod peers;
 mod rank;
 mod recipe;
+mod rpc;
 mod run;
 mod share;
 mod socket;
 mod store;
 mod telemetry;
+#[cfg(test)]
+mod testchain;
 mod update;
 mod vault;
 
@@ -1354,6 +1357,124 @@ pub async fn owner(node: &Arc<Node>, cmd: &str, a: serde_json::Value) -> Result<
     }
 }
 
+/// How long a boot step that failed waits before it is tried again, at first and at most.
+const BOOT_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+const BOOT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn backoff(wait: &mut std::time::Duration) -> std::time::Duration {
+    let now = *wait;
+    *wait = (*wait * 2).min(BOOT_RETRY_MAX);
+    now
+}
+
+/// Starts the chain, trying again until it starts: an RPC that doesn't answer yet, or a devnet that can't start yet,
+/// is said in the chain's status meanwhile.
+async fn start_chain(n: &Arc<Node>) {
+    let mut wait = BOOT_RETRY;
+    loop {
+        match n.chain.start().await {
+            Ok(d) => {
+                *n.chain_error.lock().unwrap() = None;
+                if let Some(net) = n.chain.network() {
+                    let settlement = d.map(|d| format!("Settlement {:#x}", d.settlement)).or_else(|| n.chain.deployed().err()).unwrap_or_default();
+                    eprintln!("chain: {} at {}; {settlement}", net.name, chain::url());
+                }
+                n.events.emit("chain", ());
+                return;
+            }
+            Err(e) => {
+                eprintln!("chain: {e}; trying again in {}s", wait.as_secs());
+                *n.chain_error.lock().unwrap() = Some(e);
+                n.events.emit("chain", ());
+                tokio::time::sleep(backoff(&mut wait)).await;
+            }
+        }
+    }
+}
+
+/// Joins the peer network once the identity is unlocked and the owner keeps the node on it (joined as soon as they
+/// turn it back on), trying again until it has joined.
+async fn join_peers(n: Arc<Node>, port: u16) {
+    let mut said_off = false;
+    let mut said_old = false;
+    let mut wait = BOOT_RETRY;
+    loop {
+        if !n.unlocked() || !network_on() {
+            if !network_on() && !said_off {
+                eprintln!("peers: off, the owner keeps this node off the peer network (`unbrowse-node network on` joins)");
+                said_off = true;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            continue;
+        }
+        if update::below_minimum() {
+            if !said_old {
+                eprintln!("peers: this node is older than the network takes ({}); it joins once it has updated", update::min_version().unwrap_or_default());
+                said_old = true;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            continue;
+        }
+        let Ok(addr) = chain::owner_address(n.keys.as_ref()) else {
+            tokio::time::sleep(backoff(&mut wait)).await;
+            continue;
+        };
+        if let Err(e) = network::advertise(&format!("{addr:#x}"), port, &n.info.name) {
+            eprintln!("network: couldn't advertise: {e}");
+        }
+        match peers::start(n.clone()).await {
+            Ok(net) => {
+                let _ = n.net.set(net);
+                return;
+            }
+            Err(e) => {
+                eprintln!("peers: couldn't join the peer network yet, trying again in {}s: {e}", wait.as_secs());
+                tokio::time::sleep(backoff(&mut wait)).await;
+            }
+        }
+    }
+}
+
+/// Claims, reprices and holds once a minute, whenever the identity is unlocked and Settlement can be used: on the
+/// peer network or off it, since what agents paid for is claimed either way (holding does nothing off it, finding no
+/// routes to hold). Where Settlement couldn't be used at start, it is looked for again: soon after the RPC didn't
+/// answer, rarely after it said there's none.
+async fn claim_loop(n: &Arc<Node>) {
+    const NONE_DEPLOYED_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
+    let mut wait = BOOT_RETRY;
+    loop {
+        if !n.unlocked() {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            continue;
+        }
+        if n.chain.deployed().is_err() {
+            match n.chain.find_settlement().await {
+                Ok(()) => {
+                    wait = BOOT_RETRY;
+                    n.events.emit("chain", ());
+                }
+                Err(chain::Missing::Unreachable(_)) => {
+                    tokio::time::sleep(backoff(&mut wait)).await;
+                    continue;
+                }
+                // On a live network with no Settlement deployed there is nothing to claim or price.
+                Err(chain::Missing::Absent(_)) => {
+                    tokio::time::sleep(NONE_DEPLOYED_RETRY).await;
+                    continue;
+                }
+            }
+        }
+        if let Err(e) = claim_all(n).await {
+            eprintln!("claims: {e}");
+        }
+        if let Err(e) = reprice(n).await {
+            eprintln!("pricing: {e}");
+        }
+        peers::hold_tick(n).await;
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
 /// The node runs on its own, with no window: agents reach it on 127.0.0.1, and the owner's window (a separate,
 /// native app) watches it over the same port with the owner's token. Closing the window leaves the node working.
 fn main() {
@@ -1402,13 +1523,27 @@ fn main() {
             }
         };
         let port = store::load_settings().api_port;
-        let owner_token = match api::owner_token() {
+        let owner_token = match api::new_owner_token() {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("writing the owner's token: {e}");
+                eprintln!("making the owner's token: {e}");
                 std::process::exit(1);
             }
         };
+        // The window reads the token from its file. A write that fails (a full disk) doesn't stop the node: agents
+        // reach it meanwhile, and the write is tried again until the owner's window can read it.
+        if let Err(e) = api::write_owner_token(&owner_token) {
+            eprintln!("writing the owner's token, tried again shortly: {e}");
+            let token = owner_token.clone();
+            std::thread::spawn(move || {
+                let mut wait = std::time::Duration::from_secs(1);
+                while let Err(e) = api::write_owner_token(&token) {
+                    eprintln!("writing the owner's token: {e}");
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(std::time::Duration::from_secs(60));
+                }
+            });
+        }
         let node = Arc::new(Node {
             keys,
             identity: std::sync::RwLock::new(None),
@@ -1435,59 +1570,13 @@ fn main() {
             n.events.emit("identity", ());
         });
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,
-        // batched, always inside the payer's window).
+        // batched, always inside the payer's window). Each step that can fail at boot is tried again until it
+        // works, so a node that booted while its chain didn't answer comes all the way up once it does.
         let n = node.clone();
         tokio::spawn(async move {
-            match n.chain.start().await {
-                Ok(d) => {
-                    if let Some(net) = n.chain.network() {
-                        let settlement = d.map(|d| format!("Settlement {:#x}", d.settlement)).or_else(|| n.chain.deployed().err()).unwrap_or_default();
-                        eprintln!("chain: {} at {}; {settlement}", net.name, chain::url());
-                    }
-                    n.events.emit("chain", ());
-                    // Wait for identity, then advertise this node so others on the network can reach it: on unless
-                    // the owner opted out, and joined as soon as they turn it back on.
-                    if !network_on() {
-                        eprintln!("peers: off, the owner keeps this node off the peer network (`unbrowse-node network on` joins)");
-                    }
-                    while !n.unlocked() || !network_on() {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    }
-                    if update::below_minimum() {
-                        eprintln!("peers: this node is older than the network takes ({}); it joins once it has updated", update::min_version().unwrap_or_default());
-                    } else if let Ok(addr) = chain::owner_address(n.keys.as_ref()) {
-                        if let Err(e) = network::advertise(&format!("{addr:#x}"), port, &n.info.name) {
-                            eprintln!("network: couldn't advertise: {e}");
-                        }
-                        match peers::start(n.clone()).await {
-                            Ok(net) => {
-                                let _ = n.net.set(net);
-                            }
-                            Err(e) => eprintln!("peers: couldn't join the peer network: {e}"),
-                        }
-                    }
-                }
-                Err(e) => {
-                    *n.chain_error.lock().unwrap() = Some(e);
-                    n.events.emit("chain", ());
-                    return;
-                }
-            }
-            loop {
-                // On a live network with no Settlement deployed there is nothing to claim or price.
-                if !n.unlocked() || n.chain.deployed().is_err() {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    continue;
-                }
-                if let Err(e) = claim_all(&n).await {
-                    eprintln!("claims: {e}");
-                }
-                if let Err(e) = reprice(&n).await {
-                    eprintln!("pricing: {e}");
-                }
-                peers::hold_tick(&n).await;
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            }
+            start_chain(&n).await;
+            tokio::spawn(join_peers(n.clone(), port));
+            claim_loop(&n).await;
         });
         eprintln!("unbrowse-node: agents and the window reach this node at 127.0.0.1:{port}");
         telemetry::start(&node.info.version, DEV);
