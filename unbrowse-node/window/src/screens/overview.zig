@@ -195,7 +195,7 @@ fn notice(a: *App, c: *ui.Context) void {
 }
 
 /// On a live chain where the node's key can't pay its gas: the sign-in that starts its sponsored actions, and once
-/// they are on, the sponsored writes left, and the deposit that earns the trial credit.
+/// they are on, the sponsored writes left and the USDC to send for the node's first deposit.
 fn startFunds(a: *App, c: *ui.Context) void {
     const f = a.store.get(.funding) orelse return;
     const net = f.live orelse return;
@@ -212,16 +212,15 @@ fn startFunds(a: *App, c: *ui.Context) void {
         look.status(c, .ok, "The network pays the gas of your node's first three writes: its identity, its metadata and its first deposit. After those it pays its own gas.");
         if (f.sponsor) |s| {
             ui.text(c, c.print("{d} of {d} sponsored writes left", .{ s.writes_left, s.writes }), .{ .size = 12.5, .wrap = true, .color = look.x(c).text2 });
-            if (s.eligible orelse false) {
-                ui.text(c, c.print("Trial credit {d:.4} USDC; your deposit stays yours", .{s.credit_usdc orelse 0}), .{ .size = 12.5, .wrap = true, .color = look.x(c).text2 });
-            } else {
-                ui.text(c, c.print("Send {d:.2} USDC of your own to this node for its deposit, kept as your call deposit; then it gets {d:.2} USDC of trial credit", .{ s.deposit_usdc orelse 5, s.credit_offer_usdc orelse 0.1 }), .{ .size = 12.5, .wrap = true, .color = look.x(c).text2 });
+            const send = s.fund_usdc orelse 0;
+            if (send > 0) {
+                ui.text(c, c.print("Send about {d:.2} USDC of your own to this node: it deposits {d:.2} of it as your call deposit, which stays yours, and keeps the rest for gas", .{ send, s.deposit_floor_usdc }), .{ .size = 12.5, .wrap = true, .color = look.x(c).text2 });
             }
         }
         nodeAddress(a, c);
         return;
     }
-    ui.text(c, c.print("Your node runs on {s} and needs gas to register its identity and list its routes. Sign up with Privy in your browser and the network pays the gas of your node's first three writes; deposit 5 USDC of your own, kept as your call deposit, and it gets 0.10 USDC of trial credit. No USDC is sent to you.", .{net}), .{ .size = 13.5, .wrap = true });
+    ui.text(c, c.print("Your node runs on {s} and needs gas to register its identity and list its routes. Sign up with Privy in your browser and the network pays the gas of your node's first three writes: its identity, its metadata and its first deposit, made from USDC of your own and kept as your call deposit. No USDC is sent to you.", .{net}), .{ .size = 13.5, .wrap = true });
     if (funds) |w| {
         if (std.mem.eql(u8, w, "waiting")) look.status(c, .running, "Linked; setting up sponsored actions") //
         else if (std.mem.eql(u8, w, "timed_out")) look.status(c, .fail, (if (link) |l| l.@"error" else null) orelse "Sponsored actions weren't set up in 10 minutes. The sign-in page said why.");

@@ -1185,9 +1185,6 @@ pub struct WalletView {
     pub held: f64,
     pub unb_held: f64,
     pub deposit: f64,
-    /// The trial credit left (`creditOf`): spent only by lines marked as paid from credit, which pay nobody, and never
-    /// withdrawn.
-    pub credit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
     /// The wallet's one entry bond (§33.2), all in UNB: what it has posted and withheld, its target, its base (join)
@@ -1251,7 +1248,6 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         held: d.usdc_f(held),
         unb_held: unb_f(unb_held),
         deposit: d.usdc_f(acct.balance),
-        credit: d.usdc_f(s.creditOf(me).call().await.map_err(|e| e.to_string())?),
         pending_withdrawal: d.usdc_f(acct.pending),
         withdraw_epoch: acct.availableAt,
         bond_filled: unb_f(bond.filled),
@@ -1400,18 +1396,15 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
 
 /// On a live chain with Settlement, moves Settlement's USDC that the node's wallet holds into its deposit while what
 /// agents' paid lines can be drawn on, the deposit, is below `floor`: as much as brings it up to the floor, no more,
-/// so USDC the owner keeps in the wallet for something else stays there. Trial credit doesn't count: it pays only
-/// credit lines. It moves only USDC the wallet holds: a node with none deposits nothing.
+/// so USDC the owner keeps in the wallet for something else stays there. It moves only USDC the wallet holds: a node
+/// with none deposits nothing.
 /// One deposit a call; the devnet's owner deposits by hand. What it deposited, if anything.
 ///
 /// When the deployment's USDC is the chain's gas token (the network's own USDC interface, `arc::Network::usdc`), the
 /// wallet's USDC and its gas are one balance: `reserve` of it always stays for gas, and never less than a full claim
 /// batch takes at the gas price now (`claim_reserve`), and only what is above it moves. With a token of its own (a
 /// test USDC), the gas is apart and the whole token balance can move.
-///
-/// `whole` holds a deposit back until the wallet can bring it up to `floor` in one: a first deposit short of the
-/// eligibility deposit for trial credit earns nothing (R9.23), so the node waits for the owner's whole sum.
-pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, reserve: f64, whole: bool) -> Result<Option<f64>, String> {
+pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, reserve: f64) -> Result<Option<f64>, String> {
     let Some(net) = chain.network() else { return Ok(None) };
     if !(floor > 0.0) {
         return Ok(None);
@@ -1430,7 +1423,7 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
         held
     };
     let floor = d.usdc_units(floor);
-    if deposited >= floor || held.is_zero() || (whole && held < floor - deposited) {
+    if deposited >= floor || held.is_zero() {
         return Ok(None);
     }
     // A whole number of the token's units, so the deposit turns back into exactly them and never asks for more than
@@ -1734,10 +1727,6 @@ pub struct Receipt {
     /// none.
     #[serde(default)]
     pub holders: Option<Vec<Address>>,
-    /// Whether the line is paid from the payer's trial credit (`Line.credit`): it draws on the credit alone and pays
-    /// nobody (R3.35). Every line the node writes today is a paid line.
-    #[serde(default)]
-    pub credit: bool,
 }
 
 fn receipts_path(agent: u32, epoch: u64) -> PathBuf {
@@ -1961,7 +1950,6 @@ fn write_line(
         at: store::now(),
         entry: Some(entry),
         holders: Some(holders),
-        credit: false,
     };
     all.push(r.clone());
     // A passed line is written only within the cap as it stands now (a failed one adds nothing, and an owner may
@@ -1988,16 +1976,15 @@ fn line_of(r: &Receipt, decimals: u8) -> LeanSettlement::Line {
         amount: usdc_fee_units(r.amount, decimals),
         passed: r.passed,
         holders: r.holders.clone().unwrap_or_default(),
-        credit: r.credit,
     }
 }
 
 /// The Merkle leaf the contract computes for a line (`lineLeaf`): OpenZeppelin's double hash over the line, with
-/// the holders packed as 32-byte words, and whether it is paid from credit last.
+/// the holders packed as 32-byte words.
 pub fn line_leaf(l: &LeanSettlement::Line) -> FixedBytes<32> {
     use alloy::sol_types::SolValue;
     let packed: Vec<u8> = l.holders.iter().flat_map(|h| h.into_word().0).collect();
-    keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed), l.credit).abi_encode_params()))
+    keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed)).abi_encode_params()))
 }
 
 /// One line as a batch of one, the one way Settlement takes a single line (`claimBatch`).
@@ -2233,8 +2220,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let open: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
     let paid = s.claimedOf(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?;
     let cap = s.termsFor(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?.capPerEpoch;
-    // A paid line draws on the payer's whole deposit, a credit line on its trial credit alone.
-    let mut credit = s.creditOf(v.payer).call().await.map_err(|e| e.to_string())?;
+    // A line draws on the payer's whole deposit.
     let mut room = s.account(v.payer).call().await.map_err(|e| e.to_string())?.balance;
     let mut under_cap = cap.saturating_sub(paid);
     let mut under_voucher = v.cumulative.saturating_sub(paid);
@@ -2242,14 +2228,10 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         let l = &run.lines[i];
         if s.spentLine(spent_key(v, line_leaf(l))).call().await.map_err(|e| e.to_string())? {
             spent.push(i);
-        } else if l.amount > if l.credit { credit } else { room } {
+        } else if l.amount > room {
             // The deposit may grow again before the window closes: left for a later try.
         } else if l.amount <= under_cap && l.amount <= under_voucher && one_line!(s, v, run.sig, l, run.proofs[i]).call().await.is_ok() {
-            if l.credit {
-                credit -= l.amount;
-            } else {
-                room -= l.amount;
-            }
+            room -= l.amount;
             under_cap -= l.amount;
             under_voucher -= l.amount;
             todo.push(i);
@@ -2380,9 +2362,6 @@ pub struct PaidLine {
     pub passed: bool,
     pub holders: Vec<Address>,
     pub proof: Vec<FixedBytes<32>>,
-    /// Paid from the payer's trial credit, so it pays nobody (R3.35): a server knows before it serves.
-    #[serde(default)]
-    pub credit: bool,
 }
 
 impl PaidLine {
@@ -2402,7 +2381,6 @@ impl PaidLine {
             passed: l.passed,
             holders: l.holders.clone(),
             proof: proof.clone(),
-            credit: l.credit,
         })
     }
 
@@ -2411,7 +2389,7 @@ impl PaidLine {
     }
 
     pub fn line(&self) -> LeanSettlement::Line {
-        LeanSettlement::Line { index: self.index, entryId: self.entry_id, amount: self.amount, passed: self.passed, holders: self.holders.clone(), credit: self.credit }
+        LeanSettlement::Line { index: self.index, entryId: self.entry_id, amount: self.amount, passed: self.passed, holders: self.holders.clone() }
     }
 }
 
@@ -2593,28 +2571,11 @@ pub async fn withdraw_vested(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Res
     Ok(Some(tx))
 }
 
-/// What a payer's paid lines can still be drawn on for: its deposit less any withdrawal it has asked for. Its trial
-/// credit (`credit_of`) pays only credit lines, so it isn't in this.
+/// What a payer's lines can still be drawn on for: its deposit less any withdrawal it has asked for.
 pub async fn spendable(chain: &Chain, payer: Address) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     LeanSettlement::new(d.settlement, &p).spendable(payer).call().await.map_err(|e| e.to_string())
-}
-
-/// A payer's own deposit, less any withdrawal it has asked for, in whole USDC: what the sponsor reads against the
-/// eligibility deposit for trial credit (R9.23), never counting the credit.
-pub async fn deposit_of(chain: &Chain, payer: Address) -> Result<f64, String> {
-    let d = chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).spendable(payer).call().await.map(|u| d.usdc_f(u)).map_err(|e| e.to_string())
-}
-
-/// The trial credit a payer has left: route fees only, granted once its eligibility deposit is posted (R9.21), and
-/// never withdrawn.
-pub async fn credit_of(chain: &Chain, payer: Address) -> Result<f64, String> {
-    let d = chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).creditOf(payer).call().await.map(|c| d.usdc_f(c)).map_err(|e| e.to_string())
 }
 
 /// The same, in whole USDC.
@@ -2883,8 +2844,7 @@ mod tests {
     }
 
     /// USDC an owner sends to the node's address lands in its wallet (a deposit credits whoever sends it); the node
-    /// moves it into its deposit, up to the floor, once a call, on a live chain only, never counting its trial credit
-    /// toward the floor. Here with a test USDC of the network's own making (18 decimals), whose balance is apart from the gas,
+    /// moves it into its deposit, up to the floor, once a call, on a live chain only. Here with a test USDC of the network's own making (18 decimals), whose balance is apart from the gas,
     /// so none of it is held back.
     /// `cargo test -p unbrowse-node-app top_up -- --ignored` (needs Anvil).
     #[tokio::test]
@@ -2911,7 +2871,7 @@ mod tests {
         let me = owner_address(&node).unwrap();
         let chain = Chain::default();
         chain.start().await.expect("the node on its live chain");
-        assert_eq!(top_up(&chain, &node, 0.5, 0.25, false).await.unwrap(), None, "nothing in the wallet, nothing to move");
+        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "nothing in the wallet, nothing to move");
 
         // The owner sends 0.25 of gas and 0.5 of Settlement's USDC to the node's address.
         let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
@@ -2923,35 +2883,15 @@ mod tests {
             Ok(())
         }
         send_usdc(&operator, &d, me, 0.5).await.unwrap();
-        // A deposit that must go in whole (the eligibility deposit for trial credit) waits for all of it.
-        assert_eq!(top_up(&chain, &node, 1.0, 0.25, true).await.unwrap(), None, "half of a whole deposit stays in the wallet");
-        assert_eq!(top_up(&chain, &node, 0.5, 0.25, false).await.unwrap(), Some(0.5), "the wallet's USDC becomes the deposit");
+        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "the wallet's USDC becomes the deposit");
         let s = LeanSettlement::new(d.settlement, &p);
         assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(0.5));
         assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::ZERO);
         // At the floor, more USDC in the wallet stays the owner's.
         send_usdc(&operator, &d, me, 2.0).await.unwrap();
-        assert_eq!(top_up(&chain, &node, 0.5, 0.25, false).await.unwrap(), None, "the deposit is at the floor");
-        assert_eq!(top_up(&chain, &node, 1.0, 0.25, false).await.unwrap(), Some(0.5), "up to a higher floor, and no more");
+        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "the deposit is at the floor");
+        assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), Some(0.5), "up to a higher floor, and no more");
         assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), d.usdc_units(1.5));
-        // Trial credit doesn't count toward the floor: it pays only credit lines. With the 5.00 eligibility deposit
-        // in, a sponsor may grant 0.10 of it (and no more), and a floor of 5.5 still moves 0.5 from the wallet.
-        send_usdc(&operator, &d, me, 4.0).await.unwrap();
-        assert_eq!(top_up(&chain, &node, 5.0, 0.25).await.unwrap(), Some(4.0), "up to the eligibility deposit");
-        async {
-            let op = as_signer(owner_signer(&operator).unwrap()).await.unwrap();
-            let _ = send_usdc(&operator, &d, owner_address(&operator).unwrap(), 1.0).await;
-            let _ = crate::rpc::mined!(USDC::new(d.usdc, &op).approve(d.settlement, U256::MAX), "approving");
-            let s = LeanSettlement::new(d.settlement, &op);
-            assert!(s.grantCredit(me, d.usdc_units(0.11)).call().await.is_err(), "past the cap");
-            let _ = crate::rpc::mined!(s.grantCredit(me, d.usdc_units(0.1)), "granting credit");
-            Ok::<(), String>(())
-        }
-        .await
-        .unwrap();
-        assert_eq!(credit_of(&chain, me).await.unwrap(), 1.0);
-        assert_eq!(top_up(&chain, &node, 2.0, 0.25, false).await.unwrap(), None, "the credit and the deposit meet the floor");
-        assert_eq!(top_up(&chain, &node, 2.5, 0.25, false).await.unwrap(), Some(0.5), "only what the floor lacks past the credit");
         assert!(!gas_is_usdc(l.net, &d), "a test USDC of its own: its gas is apart, so no reserve is held back from it");
         let native = Deployment { usdc: l.net.usdc, ..d.clone() };
         assert!(gas_is_usdc(l.net, &native), "the network's own USDC is its gas");
@@ -2992,7 +2932,7 @@ mod tests {
         let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
         let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(0.75))).await.unwrap();
         mint_stand_in(&anvil.url(), &circle, net.usdc, me, 0.75).await;
-        assert_eq!(top_up(&chain, &node, 0.5, 0.25, false).await.unwrap(), Some(0.5), "0.5 deposited");
+        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "0.5 deposited");
         let s = LeanSettlement::new(d.settlement, &p);
         assert_eq!(s.account(me).call().await.unwrap().balance, U256::from(500_000u64), "0.5 USDC, in 6 decimals");
         assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::from(250_000u64), "0.25 kept for gas");
@@ -3000,7 +2940,7 @@ mod tests {
         assert!(gas > 0.74 && gas < 0.75, "the approve and the deposit paid their gas from it: {gas}");
         println!("after the top-up: deposit 0.5, wallet 0.25 USDC; the two writes took {} of gas", 0.75 - gas);
         // Nothing above the reserve is left to move, even toward a higher floor.
-        assert_eq!(top_up(&chain, &node, 1.0, 0.25, false).await.unwrap(), None, "the reserve stays for gas");
+        assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), None, "the reserve stays for gas");
         forget_live();
     }
 
@@ -3058,7 +2998,7 @@ mod tests {
     #[test]
     fn a_batch_counts_each_wallet_it_pays_once() {
         let (a, b) = (FixedBytes::repeat_byte(1), FixedBytes::repeat_byte(2));
-        let line = |entry, holders: Vec<Address>| LeanSettlement::Line { index: U256::ZERO, entryId: entry, amount: U256::ZERO, passed: true, holders, credit: false };
+        let line = |entry, holders: Vec<Address>| LeanSettlement::Line { index: U256::ZERO, entryId: entry, amount: U256::ZERO, passed: true, holders };
         let server = Address::repeat_byte(9);
         assert_eq!(earners(&[line(a, vec![]), line(a, vec![])]), 1, "the payer's own lines pay their contributor");
         assert_eq!(earners(&[line(a, vec![server]), line(a, vec![server]), line(b, vec![server])]), 3);
@@ -3388,7 +3328,6 @@ mod tests {
             at: 0,
             entry: None,
             holders: None,
-            credit: false,
         };
         store::write_json(&folder.join("0-9.json"), &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
         store::write_json(&folder.join("1-10.json"), &vec![line(3.0, true, false)]).unwrap();
@@ -3410,7 +3349,28 @@ mod tests {
     }
 
     fn line(amount: f64, passed: bool, claimed: bool) -> Receipt {
-        Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]), credit: false }
+        Receipt { index: 0, route_id: "r".into(), amount, passed, claimed, at: 0, entry: None, holders: Some(vec![]) }
+    }
+
+    /// A receipt file written while lines carried a trial-credit flag still reads, and makes the line it always made:
+    /// every line it wrote was a paid one. So does a line a peer sends with the flag.
+    #[test]
+    fn a_receipt_or_line_that_names_credit_still_reads() {
+        let old: Vec<Receipt> = serde_json::from_value(serde_json::json!([{ "index": 2, "route_id": "r", "amount": 0.01, "passed": true,
+            "claimed": false, "at": 7, "holders": [], "credit": false }])).unwrap();
+        assert_eq!((old[0].index, old[0].amount, old[0].passed), (2, 0.01, true));
+        let l = line_of(&old[0], 6);
+        assert_eq!((l.index, l.amount, l.holders.len()), (U256::from(2), U256::from(10_000u64), 0));
+        let run = Running {
+            voucher: LeanSettlement::Voucher { payer: Address::ZERO, agent: Address::ZERO, epoch: 1, cumulative: l.amount, receiptsRoot: line_leaf(&l) },
+            sig: Bytes::new(),
+            lines: vec![l],
+            proofs: vec![vec![]],
+        };
+        let mut sent = serde_json::to_value(PaidLine::of(&run, 0).unwrap()).unwrap();
+        sent.as_object_mut().unwrap().insert("credit".into(), serde_json::json!(false));
+        let read: PaidLine = serde_json::from_value(sent).unwrap();
+        assert_eq!(line_leaf(&read.line()), line_leaf(&line_of(&old[0], 6)));
     }
 
     /// The cap counts every passed line signed for the epoch, claimed or not, and every place a call in flight holds,
@@ -3690,7 +3650,7 @@ mod tests {
             let v = LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: d.fee_units(1.5), receiptsRoot: keccak256(b"receipts") };
             assert_eq!(voucher_digest(&d, &v), s.voucherDigest(v.clone()).call().await.unwrap(), "voucher digest");
             for holders in [vec![], vec![me], vec![me, agent]] {
-                let l = LeanSettlement::Line { index: U256::from(3), entryId: entry_id("route-a"), amount: d.fee_units(0.5), passed: true, holders, credit: false };
+                let l = LeanSettlement::Line { index: U256::from(3), entryId: entry_id("route-a"), amount: d.fee_units(0.5), passed: true, holders };
                 assert_eq!(line_leaf(&l), s.lineLeaf(l.clone()).call().await.unwrap(), "line leaf with {} holder(s)", l.holders.len());
             }
         }
@@ -3800,7 +3760,7 @@ mod tests {
         let now = current_epoch(&chain).await.unwrap();
         let written = |agent: u32, n: usize, amount: f64| {
             let lines: Vec<Receipt> = (0..n)
-                .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None, credit: false })
+                .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None })
                 .collect();
             store::write_json(&receipts_path(agent, now), &lines).unwrap();
         };

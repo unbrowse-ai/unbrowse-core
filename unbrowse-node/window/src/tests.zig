@@ -644,7 +644,7 @@ test "a node set up for sponsored actions shows its writes left and its deposit 
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\",\"sponsor\":{\"enabled\":true,\"delegated\":true,\"writes\":3,\"writes_left\":1,\"credit_usdc\":0,\"credit_offer_usdc\":0.1,\"deposit_usdc\":5,\"eligible\":false}}");
+    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\",\"sponsor\":{\"enabled\":true,\"delegated\":true,\"writes\":3,\"writes_left\":1,\"deposit_floor_usdc\":0.5,\"deposited_usdc\":0,\"fund_usdc\":0.75}}");
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null,\"funds\":null}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
@@ -652,7 +652,7 @@ test "a node set up for sponsored actions shows its writes left and its deposit 
     t.settle(1);
     try std.testing.expect(t.hasText("Sponsored start"));
     try std.testing.expect(t.hasText("1 of 3 sponsored writes left"));
-    try std.testing.expect(t.hasText("Send 5.00 USDC of your own to this node for its deposit, kept as your call deposit; then it gets 0.10 USDC of trial credit"));
+    try std.testing.expect(t.hasText("Send about 0.75 USDC of your own to this node: it deposits 0.50 of it as your call deposit, which stays yours, and keeps the rest for gas"));
     try std.testing.expect(!t.hasText("Get started: sign up for sponsored actions"));
 }
 

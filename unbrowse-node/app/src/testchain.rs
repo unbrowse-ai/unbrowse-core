@@ -203,9 +203,7 @@ pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
 /// (`sponsor`), each acting on the test's Anvil for real with a sponsor key of its own. Sign-up sends nothing;
 /// `delegate` sends the type-4 transaction carrying the node's authorization; `relay` checks the calls against its
 /// list, takes them as one of the three writes (`sponsor::kind_of`), each paid once, simulates them, submits `execute`
-/// to the node's address and counts the write; `credit` grants the trial credit through Settlement (`grantCredit`,
-/// from USDC the key holds) once the chain shows the node registered with the eligibility deposit posted. Its terms
-/// write sums as strings, as the worker's do. It also serves the sign-in page and the link relay, and signs the owner
+/// to the node's address and counts the write. Its terms write sums as strings, as the worker's do. It also serves the sign-in page and the link relay, and signs the owner
 /// up a moment after the link is collected, as the page does.
 pub struct Sponsor {
     pub site: String,
@@ -213,11 +211,10 @@ pub struct Sponsor {
     pub state: Arc<std::sync::Mutex<SponsorState>>,
 }
 
-/// What the stand-in holds of one signed-up node: the writes it paid, by kind, and the credit it granted.
+/// What the stand-in holds of one signed-up node: the writes it paid, by kind.
 #[derive(Clone, Default)]
 pub struct SignedUp {
     pub used: Vec<crate::sponsor::Write>,
-    pub granted: f64,
 }
 
 #[derive(Default)]
@@ -230,8 +227,6 @@ pub struct SponsorState {
     pub spent: Vec<(String, u64)>,
     /// Every relay request it was asked, allowed or not.
     pub asked: usize,
-    /// Every credit request it was asked.
-    pub credit_asked: usize,
     /// The node whose link the relay answers for, and the owner who signs it.
     pub node: Option<String>,
     pub owner: Option<alloy::signers::local::PrivateKeySigner>,
@@ -239,9 +234,8 @@ pub struct SponsorState {
 
 impl Sponsor {
     /// Starts the stand-in for the chain at `rpc`, paying for `allowlist` (to, selector, name) on the network's
-    /// `delegate`, `settlement` and `usdc`, with `credit_usdc` of trial credit for a node that has posted
-    /// `deposit_usdc`.
-    pub async fn start(rpc: String, delegate: Address, settlement: Address, usdc: Address, credit_usdc: f64, deposit_usdc: f64, allowlist: Vec<(Address, [u8; 4], &str)>) -> Sponsor {
+    /// `delegate`, `settlement` and `usdc`.
+    pub async fn start(rpc: String, delegate: Address, settlement: Address, usdc: Address, allowlist: Vec<(Address, [u8; 4], &str)>) -> Sponsor {
         use axum::extract::{Path, State};
         use axum::routing::{get, post};
         use axum::Json;
@@ -250,7 +244,7 @@ impl Sponsor {
         let terms = serde_json::json!({
             "chain_id": net.chain_id, "delegate": format!("{delegate:#x}"), "settlement": format!("{settlement:#x}"),
             "registry": format!("{:#x}", net.identity), "usdc": format!("{usdc:#x}"), "writes": 3, "kinds": ["identity", "metadata", "deposit"],
-            "credit_usdc": credit_usdc.to_string(), "deposit_usdc": deposit_usdc.to_string(), "write_cap_usdc": "0.1", "enabled": true,
+            "write_cap_usdc": "0.1", "enabled": true,
             "allowlist": allowlist.iter().map(|(to, sel, name)| serde_json::json!({ "to": format!("{to:#x}"), "selector": format!("0x{}", hex::encode(sel)), "name": name })).collect::<Vec<_>>(),
         });
         let state = Arc::new(std::sync::Mutex::new(SponsorState { terms, ..Default::default() }));
@@ -259,11 +253,8 @@ impl Sponsor {
             rpc: String,
             key: alloy::signers::local::PrivateKeySigner,
             state: Arc<std::sync::Mutex<SponsorState>>,
-            settlement: Address,
-            credit: f64,
-            deposit: f64,
         }
-        let ctx = Ctx { rpc, key: key.clone(), state: state.clone(), settlement, credit: credit_usdc, deposit: deposit_usdc };
+        let ctx = Ctx { rpc, key: key.clone(), state: state.clone() };
         type Answer = (axum::http::StatusCode, Json<serde_json::Value>);
         fn no(code: u16, why: impl Into<String>) -> Answer {
             (axum::http::StatusCode::from_u16(code).unwrap(), Json(serde_json::json!({ "error": why.into() })))
@@ -274,10 +265,10 @@ impl Sponsor {
         fn standing(c: &Ctx, node: Address) -> serde_json::Value {
             let st = c.state.lock().unwrap();
             match st.signed.get(&node) {
-                None => serde_json::json!({ "signed_up": false, "left": [], "writes_left": 0, "granted_usdc": "0", "owed_usdc": "0" }),
+                None => serde_json::json!({ "signed_up": false, "left": [], "writes_left": 0 }),
                 Some(s) => {
                     let left: Vec<_> = crate::sponsor::Write::ALL.into_iter().filter(|w| !s.used.contains(w)).collect();
-                    serde_json::json!({ "signed_up": true, "writes_left": left.len(), "left": left, "granted_usdc": s.granted.to_string(), "owed_usdc": (c.credit - s.granted).max(0.0).to_string() })
+                    serde_json::json!({ "signed_up": true, "writes_left": left.len(), "left": left })
                 }
             }
         }
@@ -287,7 +278,7 @@ impl Sponsor {
                 return no(409, "already signed up");
             }
             st.signed.insert(node, SignedUp::default());
-            yes(serde_json::json!({ "writes": 3, "credit_usdc": c.credit.to_string(), "deposit_usdc": c.deposit.to_string() }))
+            yes(serde_json::json!({ "writes": 3 }))
         }
         let app = axum::Router::new()
             .route("/link/", get(|| async { "the sign-in page" }))
@@ -407,41 +398,6 @@ impl Sponsor {
                     st.signed.get_mut(&node).unwrap().used.push(kind);
                     st.spent.push((names.join("+"), r.gas_used));
                     yes(serde_json::json!({ "tx": format!("{:#x}", r.transaction_hash), "status": "success", "write": kind }))
-                }),
-            )
-            .route(
-                "/sponsor/v1/credit",
-                post(|State(c): State<Ctx>, Json(b): Json<serde_json::Value>| async move {
-                    let node: Address = b["node"].as_str().unwrap().parse().unwrap();
-                    let signed = {
-                        let mut st = c.state.lock().unwrap();
-                        st.credit_asked += 1;
-                        st.signed.get(&node).cloned()
-                    };
-                    let Some(signed) = signed else { return no(403, "not signed up") };
-                    if signed.granted >= c.credit {
-                        return no(409, "this node has its trial credit already");
-                    }
-                    let p = ProviderBuilder::new().wallet(c.key.clone()).connect_http(c.rpc.parse().unwrap());
-                    let d = chain::Deployment { settlement: c.settlement, usdc_decimals: 6, ..Default::default() };
-                    let s = chain::LeanSettlement::new(c.settlement, &p);
-                    // Read from the chain, never from the node: a registered identity with its own deposit posted.
-                    let registered = crate::erc8004::IdentityRegistry::new(arc::ARC_TESTNET.identity, &p).balanceOf(node).call().await.unwrap();
-                    if registered.is_zero() {
-                        return no(403, "trial credit is for a registered identity");
-                    }
-                    if s.spendable(node).call().await.unwrap() < d.usdc_units(c.deposit) {
-                        return no(403, "trial credit needs the eligibility deposit posted first");
-                    }
-                    let usdc = chain::USDC::new(arc::ARC_TESTNET.usdc, &p);
-                    let _ = usdc.approve(c.settlement, alloy::primitives::U256::MAX).send().await.unwrap().get_receipt().await.unwrap();
-                    let give = c.credit - signed.granted;
-                    let r = s.grantCredit(node, d.usdc_units(give)).send().await.unwrap().get_receipt().await.unwrap();
-                    assert!(r.status(), "grantCredit");
-                    let mut st = c.state.lock().unwrap();
-                    st.signed.get_mut(&node).unwrap().granted = c.credit;
-                    st.spent.push(("grantCredit (the sponsor's own)".into(), r.gas_used));
-                    yes(serde_json::json!({ "credit_tx": format!("{:#x}", r.transaction_hash), "granted_usdc": c.credit.to_string(), "credit_usdc": c.credit.to_string(), "owed_usdc": "0" }))
                 }),
             )
             .with_state(ctx);

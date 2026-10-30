@@ -1148,8 +1148,8 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
 }
 
 /// `unbrowse-node start-funds`: on a live chain where the node's key can't pay its gas, the sign-in that starts its
-/// sponsored actions. It says where the node stands (its fee credit, the sponsor's gas budget left, whether its key is
-/// set up), and when it isn't set up yet, prints the page to open (and opens it), waits for the owner to sign in and
+/// sponsored actions. It says where the node stands (the sponsored writes it has left, whether its key is set up, its
+/// deposit), and when it isn't set up yet, prints the page to open (and opens it), waits for the owner to sign in and
 /// link this node, then for its key to be set up for sponsored writes; the node carries on by itself from there.
 fn start_funds_cli(args: &[String]) -> i32 {
     if !args.is_empty() {
@@ -1170,16 +1170,13 @@ fn start_funds_cli(args: &[String]) -> i32 {
                 s["writes_left"].as_u64().unwrap_or(0),
                 s["writes"].as_u64().unwrap_or(3)
             );
-            match (s["eligible"].as_bool(), s["credit_owed_usdc"].as_f64()) {
-                (_, Some(owed)) if owed <= 0.0 => println!("trial credit: {} left, which only route fees can spend", usdc(&s["credit_usdc"])),
-                (Some(true), _) => println!("trial credit: your deposit is posted; the node asks for its {} of credit by itself", usdc(&s["credit_offer_usdc"])),
-                _ => println!(
-                    "trial credit: send {} of your own USDC to {} and the node deposits it (it stays yours, as your agents' call deposit); then it gets {} of trial credit{}",
-                    usdc(&s["deposit_usdc"]),
+            match s["fund_usdc"].as_f64() {
+                Some(x) if x > 0.0 => println!(
+                    "deposit: send about {x} USDC of your own to {} and the node deposits up to {} of it (it stays yours, as your agents' call deposit), keeping the rest for gas",
                     f["address"].as_str().unwrap_or("this node's address"),
-                    usdc(&s["credit_offer_usdc"]),
-                    s["fund_usdc"].as_f64().filter(|x| *x > 0.0).map(|x| format!(" (send about {x} USDC in all: the deposit and a little gas)")).unwrap_or_default()
+                    usdc(&s["deposit_floor_usdc"])
                 ),
+                _ => println!("deposit: {} of your own, what your agents' fetches are paid from", usdc(&s["deposited_usdc"])),
             }
             return Ok(());
         }
@@ -1192,7 +1189,7 @@ fn start_funds_cli(args: &[String]) -> i32 {
             println!("the sponsor: {e}");
         }
         let started = owner_call("link_start", serde_json::json!({}))?;
-        println!("sign up to start sponsored actions (the network pays the gas of your node's first three writes, and trial credit once you fund its own $5 deposit): open {}", started["url"].as_str().unwrap_or_default());
+        println!("sign up to start sponsored actions (the network pays the gas of your node's first three writes): open {}", started["url"].as_str().unwrap_or_default());
         if started["opened"] == true {
             println!("(opened in your browser)");
         }
@@ -1210,7 +1207,7 @@ fn start_funds_cli(args: &[String]) -> i32 {
             }
             match st["funds"].as_str() {
                 Some("arrived") => {
-                    println!("sponsored actions are on: the node registers its identity and says where it is on the sponsor's gas; send it 5 USDC of your own for its deposit, and it gets its trial credit");
+                    println!("sponsored actions are on: the node registers its identity and says where it is on the sponsor's gas; send it USDC of your own for its deposit, and that deposit is the third");
                     return Ok(());
                 }
                 Some("timed_out") => return Err("the node wasn't set up for sponsored writes in 10 minutes: the sign-in page said why (each owner and node signs up once)".into()),
@@ -1805,12 +1802,6 @@ async fn claim_loop(n: &Arc<Node>) {
         share::check_kept(n).await;
         autolist::tick(n).await;
         top_up(n).await;
-        // Once its own deposit is posted, the node asks for the trial credit it earned.
-        if let Ok(keys) = n.key() {
-            if sponsor::credit_tick(&n.chain, keys).await.is_some() {
-                let _ = n.events.emit("activity", ());
-            }
-        }
         // Every chain call it makes is bounded (rpc.rs), so a pass ends even while the chain doesn't answer.
         sut_reachable!("a node's background pass of claims, pricing and holding completed");
         sut_sometimes!(
@@ -1822,23 +1813,12 @@ async fn claim_loop(n: &Arc<Node>) {
     }
 }
 
-/// Moves Settlement's USDC the wallet holds into the deposit while the trial credit and the deposit together are below
-/// the owner's floor, at most once a pass, for an owner who holds USDC of their own. While the sponsor still owes the
-/// node trial credit, the floor is the eligibility deposit and it goes in whole, once the owner has sent all of it
-/// (R9.23). Whether it deposited.
+/// Moves Settlement's USDC the wallet holds into the deposit while the deposit is below the owner's floor, at most once
+/// a pass, for an owner who holds USDC of their own. Whether it deposited.
 pub async fn top_up(n: &Node) -> bool {
     let Ok(keys) = n.key() else { return false };
     let s = store::load_settings();
-    let mut floor = (s.deposit_floor_usdc, false);
-    if let Ok(me) = chain::owner_address(keys) {
-        if let Some(d) = sponsor::eligibility(me).await {
-            if chain::deposit_of(&n.chain, me).await.is_ok_and(|have| have + 1e-9 < d) {
-                floor = (s.deposit_floor_usdc.max(d), true);
-            }
-        }
-    }
-    let (floor, whole) = floor;
-    match chain::top_up(&n.chain, keys, floor, s.gas_reserve_usdc, whole).await {
+    match chain::top_up(&n.chain, keys, s.deposit_floor_usdc, s.gas_reserve_usdc).await {
         Ok(Some(_)) => {
             let _ = n.events.emit("activity", ());
             true

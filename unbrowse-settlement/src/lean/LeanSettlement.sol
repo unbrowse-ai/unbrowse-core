@@ -2,7 +2,6 @@
 pragma solidity 0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
@@ -37,10 +36,6 @@ interface IBurnable {
 ///      wallet (R4.14). The proof is checked by a verifier this contract makes in its own constructor, ENS's DNSSEC
 ///      oracle with its algorithms fixed and no owner (`FixedDNSSEC`), and the record is read here.
 ///
-///      A payer's trial credit (`grantCredit`, R9.21 to R9.23) is at most $0.10 of USDC someone else put in for it,
-///      only once it holds the $5.00 eligibility deposit. A line marked as paid from credit draws on that credit alone
-///      and pays nobody (R3.35): its USDC goes back to whoever granted it. Credit never leaves any other way.
-///
 ///      Next, not built here: relayed writes paid in UNB (§24.3), the ERC-8004 identity and Reputation registries
 ///      (§25.4), and proof of personhood (R1.34, OPEN). Two §6 pieces wait on that infrastructure, by design, not
 ///      oversight:
@@ -69,15 +64,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice One receipt line. `holders` are the nodes that served the use (R3.14 `server`, §27.8 servedBy).
-    ///         `credit` marks a line paid from the payer's trial credit (R3.14 `credit`): it draws on the credit alone and
-    ///         pays nobody (R3.35), so a server knows when it serves whether it will be paid, and MAY decline (R9.22).
     struct Line {
         uint256 index;
         bytes32 entryId;
         uint256 amount;
         bool passed;
         address[] holders;
-        bool credit;
     }
 
     struct Account {
@@ -131,13 +123,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bool live;
         uint32 tenure;
         bytes32 domainHash;
-    }
-
-    /// @notice Part of a payer's trial credit and who put it in. A line paid from credit spends the oldest part first
-    ///         and returns its USDC to that part's granter.
-    struct Grant {
-        address from;
-        uint256 left;
     }
 
     /// @notice A domain's proven wallet (R4.14): the wallet its `_unbrowse` TXT record named, the epoch that proof
@@ -249,21 +234,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice How many epochs after a domain's wallet is proven its escrow is released to it and its later shares are
     ///         paid to it directly (R4.14, `escrow.wait`, OPEN in the spec; the node deploys with 14).
     uint64 public immutable escrowWait;
-    /// @notice The most trial credit one payer may be granted over its life (R9.21, `onboarding.credit`): $0.10, in
-    ///         this deployment's USDC.
-    uint256 public immutable creditCap;
-    /// @notice The deposit a payer must hold, net of pending withdrawals, before it may be granted credit (R9.23,
-    ///         `onboarding.eligibility_deposit`): $5.00. It stays the payer's own, as its call deposit.
-    uint256 public immutable eligibilityDeposit;
 
     mapping(address => Account) private _accounts;
-    /// @dev payer => trial credit unspent: USDC granted to it that only credit lines can spend (`grantCredit`).
-    mapping(address => uint256) private _credit;
-    /// @dev payer => all the credit it was ever granted, which the cap bounds.
-    mapping(address => uint256) private _granted;
-    /// @dev payer => its credit by granter, oldest first; `_grantHead` is the first part not yet spent.
-    mapping(address => Grant[]) private _grants;
-    mapping(address => uint256) private _grantHead;
     mapping(address => mapping(address => AgentKey)) private _agents;
     /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
     mapping(address => mapping(address => mapping(uint64 => Terms))) private _kept;
@@ -329,12 +301,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Deposited(address indexed payer, uint256 amount);
     event WithdrawRequested(address indexed payer, uint256 amount, uint64 availableAt);
     event Withdrawn(address indexed payer, uint256 amount);
-    /// @notice `from` put `amount` of USDC into `payer`'s trial credit.
-    event CreditGranted(address indexed payer, address indexed from, uint256 amount);
-    /// @notice A line paid from credit spent `amount` of `payer`'s credit.
-    event CreditSpent(address indexed payer, uint256 amount);
-    /// @notice `amount` of `payer`'s spent credit went back to `granter`, who put it in.
-    event CreditReturned(address indexed payer, address indexed granter, uint256 amount);
     event AgentAuthorized(address indexed payer, address indexed agent, uint256 capPerEpoch, uint64 expiry);
     event AgentRevoked(address indexed payer, address indexed agent);
     event Joined(address indexed identity, uint64 epoch, uint256 joinPrice);
@@ -393,10 +359,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error ZeroAddress();
     error DomainUnproven();
     error NotJoined();
-    error NotEligible();
-    error OverCreditCap();
-    error GrantTooSmall();
-    error InsufficientCredit();
     error NotTheDomainsRecord();
     error NoWalletInRecord();
     error TwoWalletsInRecord();
@@ -451,10 +413,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         pool = pool_;
         dnssec = address(new FixedDNSSEC(anchors_));
         escrowWait = escrowWait_;
-        // $0.10 and $5.00 in the USDC's own units (Annex A `onboarding.credit`, `onboarding.eligibility_deposit`).
-        uint256 dollar = 10 ** IERC20Metadata(address(usdc_)).decimals();
-        creditCap = dollar / 10;
-        eligibilityDeposit = 5 * dollar;
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -563,77 +521,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return (a.balance, a.pending, a.availableAt);
     }
 
-    /// @notice The deposit net of pending withdrawals: what a line that isn't paid from credit can be drawn on. A credit
-    ///         line draws on `creditOf(payer)` alone.
+    /// @notice The deposit net of pending withdrawals: what a line can be drawn on.
     function spendable(address payer) external view returns (uint256) {
         Account storage a = _accounts[payer];
         return a.balance - a.pending;
-    }
-
-    // ─────────────────────────────────────────────────────────────── trial credit (R9.21 to R9.23, R3.35)
-
-    /// @notice Puts `amount` of the caller's USDC into `payer`'s trial credit. Anyone may, for a payer that holds the
-    ///         eligibility deposit net of pending withdrawals (R9.23), up to the cap less all the credit it was ever
-    ///         granted (R9.21). A grant is at least a tenth of the cap, or whatever room is left, so a payer's credit has
-    ///         few granters and spending it stays cheap. Credit pays only credit lines, which pay nobody; their USDC goes
-    ///         back to the granter, oldest grant first. Nothing else withdraws it and it can't be moved to another payer.
-    function grantCredit(address payer, uint256 amount) external nonReentrant {
-        if (payer == address(0)) revert ZeroAddress();
-        if (amount == 0) revert ZeroAmount();
-        Account storage a = _accounts[payer];
-        if (a.balance - a.pending < eligibilityDeposit) revert NotEligible();
-        uint256 room = _creditCapOf(payer) - _granted[payer];
-        if (amount > room) revert OverCreditCap();
-        if (amount < creditCap / 10 && amount != room) revert GrantTooSmall();
-        _granted[payer] += amount;
-        _credit[payer] += amount;
-        Grant[] storage g = _grants[payer];
-        uint256 n = g.length;
-        if (n > _grantHead[payer] && g[n - 1].from == msg.sender) g[n - 1].left += amount;
-        else g.push(Grant(msg.sender, amount));
-        usdc.safeTransferFrom(msg.sender, address(this), amount);
-        emit CreditGranted(payer, msg.sender, amount);
-    }
-
-    /// @dev The most credit `payer` may be granted over its life. Five times the cap with a proof of personhood (R9.21,
-    ///      R1.33), once the spec settles which proofs count (R1.34, OPEN); until then, the cap for everyone.
-    function _creditCapOf(address) private view returns (uint256) {
-        return creditCap;
-    }
-
-    /// @notice The payer's trial credit still unspent.
-    function creditOf(address payer) external view returns (uint256) {
-        return _credit[payer];
-    }
-
-    /// @notice How much more credit `payer` may be granted: zero until it holds the eligibility deposit, then the cap
-    ///         less all it was ever granted.
-    function creditRoomOf(address payer) external view returns (uint256) {
-        Account storage a = _accounts[payer];
-        if (a.balance - a.pending < eligibilityDeposit) return 0;
-        return _creditCapOf(payer) - _granted[payer];
-    }
-
-    /// @dev Spends `amount` of `payer`'s credit for a credit line, oldest grant first, and sends each part back to its
-    ///      granter. A granter the USDC can't reach makes its credit lines unclaimable, which costs nobody anything: they
-    ///      pay nobody.
-    function _spendCredit(address payer, uint256 amount) private {
-        uint256 c = _credit[payer];
-        if (amount > c) revert InsufficientCredit();
-        _credit[payer] = c - amount;
-        emit CreditSpent(payer, amount);
-        Grant[] storage g = _grants[payer];
-        uint256 i = _grantHead[payer];
-        while (amount != 0) {
-            Grant storage x = g[i];
-            uint256 take = x.left < amount ? x.left : amount;
-            x.left -= take;
-            amount -= take;
-            if (x.left == 0) ++i;
-            usdc.safeTransfer(x.from, take);
-            emit CreditReturned(payer, x.from, take);
-        }
-        _grantHead[payer] = i;
     }
 
     // ─────────────────────────────────────────────────────────────── agent keys
@@ -1348,12 +1239,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             bytes.concat(
                 keccak256(
                     abi.encode(
-                        line.index,
-                        line.entryId,
-                        line.amount,
-                        line.passed,
-                        keccak256(abi.encodePacked(line.holders)),
-                        line.credit
+                        line.index, line.entryId, line.amount, line.passed, keccak256(abi.encodePacked(line.holders))
                     )
                 )
             )
@@ -1428,15 +1314,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         address contributor = e.contributor;
         if (contributor == address(0)) revert UnknownEntry();
 
-        // A line paid from trial credit draws on the credit alone and pays nobody (R3.35, R9.22): no contributor,
-        // website, server, burn or platform share. Its USDC goes back to whoever granted the credit.
-        if (line.credit) {
-            _spendCredit(v.payer, amount);
-            emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
-            return;
-        }
-        // Any other line draws on the deposit. The whole deposit backs signed vouchers, pending withdrawals included:
-        // that is what the withdrawal delay is for.
+        // The whole deposit backs signed vouchers, pending withdrawals included: that is what the withdrawal delay is
+        // for.
         Account storage a = _accounts[v.payer];
         if (amount > a.balance) revert InsufficientDeposit();
         a.balance -= amount;

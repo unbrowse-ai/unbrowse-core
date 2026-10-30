@@ -134,9 +134,7 @@ pub fn types() -> Map<String, Value> {
             "SponsorStatus",
             all(json!({ "site": s(), "enabled": yes(), "delegated": yes(), "signed_up": { "type": ["boolean", "null"] }, "writes": int(),
                 "writes_used": int(), "writes_left": int(), "left": { "type": "array", "items": one_of(&["identity", "metadata", "deposit"]) },
-                "credit_usdc": num_null(), "credit_offer_usdc": num_null(), "credit_owed_usdc": num_null(), "deposit_usdc": num_null(),
-                "deposited_usdc": num_null(), "fund_usdc": num_null(), "eligible": { "type": ["boolean", "null"] }, "refused": s_null(),
-                "credit_refused": s_null(), "error": s_null() })),
+                "deposit_floor_usdc": num(), "deposited_usdc": num_null(), "fund_usdc": num_null(), "refused": s_null(), "error": s_null() })),
         ),
         (
             "Funding",
@@ -252,7 +250,7 @@ pub fn types() -> Map<String, Value> {
         (
             "Wallet",
             all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),
-                "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "credit": num(), "pending_withdrawal": num(),
+                "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "pending_withdrawal": num(),
                 "withdraw_epoch": int(), "bond_filled": num(), "bond_target": num(), "bond_base": num(), "bond_unbonding": num(),
                 "bond_unbond_epoch": int(), "bond_join_epoch": int(), "bond_left": yes(), "join_price": num(),
                 // Each day as [day, USDC earned].
@@ -315,7 +313,7 @@ pub fn settings(taking: bool) -> Value {
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes,
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num,
-        "gas_reserve_usdc": num, "claim_gas_share": num, "serve_credit_fetches": yes
+        "gas_reserve_usdc": num, "claim_gas_share": num
     });
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);
