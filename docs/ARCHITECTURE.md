@@ -345,14 +345,15 @@ name:
 ### The sponsor and `UnbrowseAccount`
 
 A new owner starts with no gas and no USDC, and is never sent USDC to spend as they like. Instead the site's sponsor
-(`{site}/sponsor`) grants the node a **fee credit** in Settlement that only route fees can spend (`grantCredit`,
-`creditOf`, spent before the deposit, never withdrawn), and pays the gas of the node's own Unbrowse writes within a
-**budget** per signup. The owner signs up by signing in with Privy at `{site}/link`. The node's key then delegates to
+(`{site}/sponsor`) pays the gas of a new identity's **first three writes** (its registration, its metadata, its first
+deposit; R9.20), and once the owner has funded the node's own $5.00 deposit, grants **$0.10 of trial credit** in
+Settlement that only route fees can spend (`grantCredit`, `creditOf`; R9.21 to R9.23). Every later write is the node's
+own gas. The owner signs up by signing in with Privy at `{site}/link`. The node's key then delegates to
 `UnbrowseAccount` under EIP-7702: it keeps its address, its identity and its Settlement roles, and a batch it signs
 (`Execute(calls, nonce, deadline)`) runs at its own address when the sponsor submits it. There is no ERC-4337, bundler
-or paymaster. The sponsor pays only calls with no value to the identity registry and Settlement on an allowlist (the
-identity's writes, listing, the fee, roots, holds, agent keys, claims, vested withdrawals), never one that moves the
-node's money in or out (`app/src/sponsor.rs`, `link.rs`). The owner's side: [ONBOARDING.md](ONBOARDING.md); the
+or paymaster. The sponsor pays only calls with no value on an allowlist (the identity's `register`, `setMetadata` and
+`setAgentURI`, and the deposit with its approval of Settlement), each of the three kinds of write once
+(`app/src/sponsor.rs`, `link.rs`). The owner's side: [ONBOARDING.md](ONBOARDING.md); the
 numbers: [MONEY.md §5](MONEY.md#5-sponsored-start).
 
 ### Decimals and claim timing

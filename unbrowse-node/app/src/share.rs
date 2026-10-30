@@ -808,6 +808,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A contributor may decline a fetch trial credit may pay, since such a line pays it nothing (R9.22): with
+    /// `serve_credit_fetches` off, a payer holding credit is refused its body and the voucher isn't spent; on, the
+    /// default, it is served. `cargo test -p unbrowse-node-app share -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_node_set_to_decline_credit_fetches_serves_no_payer_holding_credit() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("decline-credit");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let n = crate::testchain::node("decliner");
+        n.chain.start().await.expect("the devnet");
+        let keys = n.keys.as_ref();
+        chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
+        chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
+        chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 30 * 86_400).await.unwrap();
+        let body = recipe::of_route(&search_route(1)).unwrap();
+        chain::list_entry(&n.chain, keys, "route-items", "shop.localtest.me", "Search items").await.unwrap();
+        let cid = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &body).await.unwrap().listing.content_id;
+        let d = n.chain.deployed().unwrap();
+        let me = chain::owner_address(keys).unwrap();
+        let epoch = chain::current_epoch(&n.chain).await.unwrap();
+        let pay = || network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, chain::entry_id("route-items"), &cid, d.fee_units(0.01), epoch).unwrap().to_bytes();
+        let peer = PeerId::random();
+
+        // The payer holds no credit: served whatever the setting.
+        store::save_settings(&store::Settings { serve_credit_fetches: false, ..store::load_settings() }).unwrap();
+        release(&n, peer, &cid, &pay()).await.expect("no credit, nothing to decline");
+        // It is granted trial credit (its deposit is far past the eligibility deposit).
+        async {
+            let p = chain::as_signer(chain::owner_signer(keys)?).await?;
+            let _ = crate::rpc::mined!(chain::USDC::new(d.usdc, &p).approve(d.settlement, alloy::primitives::U256::MAX), "approving");
+            let _ = crate::rpc::mined!(chain::LeanSettlement::new(d.settlement, &p).grantCredit(me, d.usdc_units(0.05)), "granting credit");
+            Ok::<(), String>(())
+        }
+        .await
+        .unwrap();
+        let declined = pay();
+        let why = release(&n, peer, &cid, &declined).await.expect_err("declined");
+        assert!(why.contains("doesn't serve fetches paid from trial credit"), "{why}");
+        // On again, the default: the same voucher is served, so declining never spent it.
+        assert!(store::Settings::default().serve_credit_fetches, "serving is the default");
+        store::save_settings(&store::Settings { serve_credit_fetches: true, ..store::load_settings() }).unwrap();
+        release(&n, peer, &cid, &declined).await.expect("served unpaid");
+        drop(n);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// While the chain can't be read, a kept route that only reads keeps running from its copy, even past the bound,
     /// and one that writes never runs: whether its contributor still lists it is unknown. Its copy is kept for when
     /// the chain answers again. `cargo test -p unbrowse-node-app share -- --ignored`
