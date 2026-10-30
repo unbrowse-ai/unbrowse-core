@@ -130,6 +130,14 @@ Already done in the same spirit:
   - On Anvil with a forced reorg, a claim whose block was dropped is claimed again, and isn't marked paid.
   - A finalized write is never re-sent.
 - **Spec:** an informative note under R3.22 or wherever claims are settled.
+- **Status: built** (branch `finality`). Arc's finality is deterministic and instant: its docs say a block is final
+  once more than two thirds of its validators sign it, with no reorgs, and on 31 October 2026 both Arc RPCs served
+  `finalized` and `safe` at the head or one block behind it. So every write the node sends counts once its block is
+  final (`rpc::finalized`, run inside `mined!`), which on Arc is a read or two after the receipt. Reads that decide a
+  write already happened (a spent line, a hold) are made at the final block (`rpc::SETTLED`). The devnet's Anvil
+  finalizes each block as it makes it, as Arc does. Tests: `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again`
+  (`app/src/chain.rs`, Anvil with a forced reorg) and `arc_blocks_are_final_as_they_are_made` (`app/src/arc.rs`, Arc's
+  RPCs, read only). The note is under R3.24.
 
 ## 5. Delists and reprices spread by gossip
 
