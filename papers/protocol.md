@@ -277,6 +277,8 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 **R3.24** A claim is final when it is made. *(contract)* (whitepaper §10)
 
+*Informative.* A claim is made when the block holding it is final, not when its receipt arrives. A node counts a claim, and marks its lines claimed, only once the chain's finalized block has reached the claim's block and that block is still the one at its height; a claim whose block a reorg drops before then counts for nothing and is claimed again. Arc finalizes each block as it commits it (Malachite BFT), so there the two moments are a block apart at most. The node does the same for every write that moves money or that its records follow: a deposit, a withdrawal, a bond, a hold, a listing (`rpc::finalized`).
+
 **R3.25** Each claim updates the payer's record (lines, failed lines, sites, first epoch) and the entry's served and unanswered counts (R7.11). *(contract)* (whitepaper §10, §17)
 
 **R3.26** Lines MAY be claimed in batches through a relayer. The relayer's fee comes out of the batch's payout, so a payee with an empty deposit can claim, and its first batch pays its first write fees. *(contract)* (whitepaper §10, §17; `Unb.fee_from_payout_conserves`)

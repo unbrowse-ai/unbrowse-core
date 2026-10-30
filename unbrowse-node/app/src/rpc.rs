@@ -43,7 +43,7 @@ pub const FINALITY_TIMEOUT: Duration = Duration::from_secs(60);
 const FINALITY_POLL: Duration = Duration::from_millis(250);
 /// The block a read is made at when what it reads decides that a write already happened: the chain's finalized block,
 /// so nothing the node marks done is in a block that can still be dropped.
-pub const SETTLED: alloy::eips::BlockId = alloy::eips::BlockId::Number(alloy::eips::BlockNumberOrTag::Finalized);
+pub const SETTLED: alloy::eips::BlockId = alloy::eips::BlockId::Number(BlockNumberOrTag::Finalized);
 
 /// One HTTP client for every provider: the bounds above, and its connections kept for the next request.
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -200,13 +200,12 @@ pub async fn finalized<P: Provider>(p: &P, mined: TransactionReceipt) -> Result<
         match now.as_ref().and_then(|r| Some((r.block_number?, r.block_hash?))) {
             Some((n, hash)) if n <= last && canonical(n).await? == Some(hash) => {
                 if n != at {
-                    sut_reachable!("a write a reorg moved to another block counted once that block was final", &serde_json::json!({ "tx": tx, "mined": at, "final": n }));
+                    eprintln!("chain: a reorg moved {tx:#x} from block {at} to block {n}, which is final");
                 }
                 return Ok(now.expect("matched above"));
             }
             Some(_) => {}
             None if at <= last && canonical(at).await? != mined.block_hash && p.get_transaction_by_hash(tx).await.map_err(|e| e.to_string())?.is_none() => {
-                sut_reachable!("a write whose block a reorg dropped was reported failed, not counted", &serde_json::json!({ "tx": tx, "block": at }));
                 return Err(format!("it was mined in block {at}, but a reorg dropped that block and the write with it ({tx:#x})"));
             }
             None => {}

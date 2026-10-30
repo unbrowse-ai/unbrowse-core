@@ -336,6 +336,7 @@ setting where both exist.
 | `UNBROWSE_DEVNET_PORT` | The devnet's Anvil port (8546) |
 | `UNBROWSE_DEVNET_FORK` | What a new devnet forks: `arc-testnet` by default, another network's name, or `none` |
 | `UNBROWSE_DEVNET_USDC_DECIMALS` | A new devnet's test USDC decimals (18 by default; 6 counts as Arc's does) |
+| `UNBROWSE_DEVNET_EPOCH_SLOTS` | Slots in an epoch of the devnet's Anvil as the node starts it (0 by default, so each block is final as it is made, as Arc's are; more puts the finalized block two epochs behind the head, for tests of reorgs) |
 | `UNBROWSE_NETWORK_DIR` | The folder of node ads, instead of `~/.unbrowse-network` |
 | `UNBROWSE_PEER_PORT` | The peer port, instead of the saved one ([NETWORK.md §9](NETWORK.md#9-being-reached-nat-relays-addresses-the-peer-port)) |
 | `UNBROWSE_ANNOUNCE` | Comma-separated multiaddrs the node is reached at, published first |

@@ -97,16 +97,6 @@ pub const ROOT_ANCHORS: [u8; 94] = alloy::hex!(
     "00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d"
     "00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16"
 );
-/// The slots in an epoch of the devnet's Anvil: 0, so its blocks are final as they are made, as Arc's are, unless
-/// `UNBROWSE_DEVNET_EPOCH_SLOTS` names more, as a test of a chain whose blocks become final later does (Anvil's
-/// finalized block is then two epochs behind its head). Read when the devnet's Anvil starts.
-fn devnet_epoch_slots() -> Result<u64, String> {
-    match std::env::var("UNBROWSE_DEVNET_EPOCH_SLOTS").ok().filter(|v| !v.trim().is_empty()) {
-        None => Ok(0),
-        Some(v) => v.trim().parse().map_err(|_| format!("UNBROWSE_DEVNET_EPOCH_SLOTS={v} isn't a number of slots")),
-    }
-}
-
 /// What a stand-in pool is seeded with when its deployer mints both tokens, in whole tokens of each: one USDC a UNB,
 /// deep enough that a day of a devnet's claims barely moves it (Settlement refuses a swap that would move it 1%).
 const POOL_SEED: u64 = 1_000_000;
@@ -801,6 +791,16 @@ fn devnet_usdc_decimals() -> Result<u8, String> {
     match std::env::var("UNBROWSE_DEVNET_USDC_DECIMALS").ok().filter(|v| !v.trim().is_empty()) {
         None => Ok(18),
         Some(v) => v.trim().parse().ok().filter(|d| *d <= 36).ok_or_else(|| format!("UNBROWSE_DEVNET_USDC_DECIMALS={v} isn't a number of decimals")),
+    }
+}
+
+/// The slots in an epoch of the devnet's Anvil: 0, so its blocks are final as they are made, as Arc's are, unless
+/// `UNBROWSE_DEVNET_EPOCH_SLOTS` names more, as a test of a chain whose blocks become final later does (Anvil's
+/// finalized block is then two epochs behind its head). Read when the devnet's Anvil starts.
+fn devnet_epoch_slots() -> Result<u64, String> {
+    match std::env::var("UNBROWSE_DEVNET_EPOCH_SLOTS").ok().filter(|v| !v.trim().is_empty()) {
+        None => Ok(0),
+        Some(v) => v.trim().parse().map_err(|_| format!("UNBROWSE_DEVNET_EPOCH_SLOTS={v} isn't a number of slots")),
     }
 }
 
@@ -3929,6 +3929,149 @@ mod tests {
         add_receipt(2, now, "route-a", dear, true, 0.0, 100.0, 1_000.0).unwrap();
         loop_pass(&chain, &keys, 2).await;
         assert_eq!(open(2, now), 0, "a dear line doesn't wait");
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A chain whose blocks become final two blocks after they are made (Anvil with one slot an epoch), and a task
+    /// that makes a block every 100ms while `mining` is set: blocks are made only when the test lets them, so a block
+    /// is held short of final for as long as the test needs.
+    fn mined_while(mining: std::sync::Arc<std::sync::atomic::AtomicBool>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let p = ProviderBuilder::new().connect_http(url());
+            loop {
+                if mining.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = p.raw_request::<_, serde_json::Value>("evm_mine".into(), ()).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    }
+
+    /// Finality before a claim counts, on a chain whose blocks become final two blocks after they are made. A claim
+    /// whose block a reorg drops before it is final fails rather than counting: its lines aren't marked claimed, the
+    /// chain paid nothing, and the next pass claims them again. A claim spent on the chain in a block that isn't final
+    /// yet, sent by anyone, isn't marked by a pass either, nor sent again; once a reorg drops it, it is claimed again.
+    /// A claim whose block is final is never sent again. `cargo test -p unbrowse-node-app reorg -- --ignored
+    /// --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _one = crate::testchain::one_at_a_time().await;
+        let home = crate::testchain::home("reorg");
+        let _env = crate::testchain::Env::set(&[
+            ("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()),
+            ("UNBROWSE_DEVNET_FORK", "none".into()),
+            ("UNBROWSE_DEVNET_EPOCH_SLOTS", "1".into()),
+        ]);
+        let mining = std::sync::Arc::new(AtomicBool::new(true));
+        let miner = mined_while(mining.clone());
+        let keys = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let chain = Chain::default();
+        let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+        faucet(&chain, &keys, 10_000.0).await.unwrap();
+        deposit(&chain, &keys, 1_000.0).await.unwrap();
+        set_fee(&chain, &keys, 0.5, None).await.unwrap();
+        list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
+        authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
+        authorize(&chain, &keys, 1, 100.0, 0).await.unwrap();
+        let p = ProviderBuilder::new().connect_http(url());
+        let me = owner_address(&keys).unwrap();
+        let s = LeanSettlement::new(d.settlement, &p);
+        let epoch = current_epoch(&chain).await.unwrap();
+        let paid = |agent: u32| {
+            let (d, s, a) = (&d, &s, agent_signer(&keys, agent).unwrap().address());
+            async move { d.usdc_f(s.claimedOf(me, a, epoch).call().await.unwrap()) }
+        };
+        let marked = |agent: u32| receipts(agent, epoch).unwrap().iter().filter(|r| r.claimed).count();
+        // The chain makes no block of its own until `mining` is set again; the claim's write makes one.
+        let hold = || async {
+            mining.store(false, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            p.get_block_number().await.unwrap()
+        };
+        let made_after = |before: u64| {
+            let p = &p;
+            async move {
+                for _ in 0..600 {
+                    let now = p.get_block_number().await.unwrap();
+                    if now > before {
+                        return now;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("no block made after {before}");
+            }
+        };
+        let reorg = || async {
+            let _: serde_json::Value = p.raw_request("anvil_reorg".into(), (1u64, Vec::<serde_json::Value>::new())).await.unwrap();
+        };
+
+        // The node's own claim is mined, and a reorg drops its block before it is final.
+        for _ in 0..2 {
+            add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1_000.0).unwrap();
+        }
+        let before = hold().await;
+        let (claimed, ()) = tokio::join!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now), async {
+            let at = made_after(before).await;
+            let block = p.get_block_by_number(at.into()).await.unwrap().unwrap();
+            assert_eq!(block.transactions.len(), 1, "the claim's block");
+            // The node has its receipt by now (a local RPC is polled every 250ms) and waits for the block to be final,
+            // which it can't be while no block follows it.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await.unwrap().unwrap().header.number < at, "and not final");
+            reorg().await;
+            mining.store(true, Ordering::SeqCst);
+        });
+        let err = claimed.expect_err("a claim whose block was dropped doesn't count");
+        assert!(err.contains("reorg"), "{err}");
+        assert_eq!(marked(0), 0, "its lines aren't marked claimed");
+        assert_eq!(paid(0).await, 0.0, "and the chain paid nothing");
+        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed again");
+        assert_eq!(marked(0), 2);
+        assert_eq!(paid(0).await, 1.0);
+
+        // Lines spent by a claim whose block isn't final yet, sent past the node: a pass neither marks them nor sends
+        // them again; once a reorg drops that block, the next pass claims them.
+        for _ in 0..2 {
+            add_receipt(1, epoch, "route-a", 0.5, true, 0.0, 100.0, 1_000.0).unwrap();
+        }
+        let run = running_voucher(&chain, &keys, 1, epoch).await.unwrap().unwrap();
+        let signer = as_signer(owner_signer(&keys).unwrap()).await.unwrap();
+        let mine = LeanSettlement::new(d.settlement, &signer);
+        let batch = mine.claimBatch(
+            run.lines.iter().map(|_| run.voucher.clone()).collect(),
+            run.lines.iter().map(|_| run.sig.clone()).collect(),
+            run.lines.clone(),
+            run.proofs.clone(),
+        );
+        hold().await;
+        assert!(batch.send().await.unwrap().get_receipt().await.unwrap().status(), "mined, not final");
+        assert_eq!(paid(1).await, 1.0, "spent on the chain's head");
+        let nonce = p.get_transaction_count(me).await.unwrap();
+        assert!(claim(&chain, &keys, 1, epoch, ClaimWhen::Now).await.unwrap().is_none(), "nothing sent");
+        assert_eq!(p.get_transaction_count(me).await.unwrap(), nonce);
+        assert_eq!(marked(1), 0, "and nothing marked while its block may still be dropped");
+        reorg().await;
+        mining.store(true, Ordering::SeqCst);
+        assert_eq!(paid(1).await, 0.0, "the reorg dropped it");
+        claim(&chain, &keys, 1, epoch, ClaimWhen::Now).await.unwrap().expect("claimed again");
+        assert_eq!((marked(1), paid(1).await), (2, 1.0));
+
+        // A final claim is never sent again, however many blocks follow it.
+        let nonce = p.get_transaction_count(me).await.unwrap();
+        for agent in [0, 1] {
+            assert!(claim(&chain, &keys, agent, epoch, ClaimWhen::Now).await.unwrap().is_none());
+        }
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), ("0x10",)).await.unwrap();
+        for agent in [0, 1] {
+            assert!(claim(&chain, &keys, agent, epoch, ClaimWhen::Now).await.unwrap().is_none());
+        }
+        assert_eq!(p.get_transaction_count(me).await.unwrap(), nonce, "no claim sent again");
+        assert_eq!((paid(0).await, paid(1).await), (1.0, 1.0));
+        miner.abort();
         drop(chain);
         let _ = std::fs::remove_dir_all(&home);
     }

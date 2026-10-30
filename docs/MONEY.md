@@ -144,6 +144,12 @@ owner's "Claim now" sends every line at once. A serving node holds the lines nam
 claim pays them, and it claims them itself only once their window is half over (`chain::claim_owed`, `SERVED_WAIT`),
 dropping each one the payer's claim already paid.
 
+**When a claim counts.** A claim's lines are marked claimed once the block holding the claim is final, not when its
+receipt arrives (`rpc::finalized`). A claim whose block a reorg drops first fails, its lines stay open, and the next
+pass claims them again. A line the chain shows spent in a block that isn't final yet is neither marked nor sent again
+until it is (`rpc::SETTLED`). On Arc a block is final as it is committed, so this adds a read or two to each claim.
+The same holds for deposits, withdrawals, the bond, holds and listings: each counts once final.
+
 Claims count toward an earner's bond target when they are made (R6.22), and earnings vest for 14 epochs from the
 claim. Waiting moves both: a line is claimed up to one epoch after it is signed (a served line the payer left, up to
 an epoch and a half), so it starts vesting, counts toward its earner's target and shows in its contributor's demand
