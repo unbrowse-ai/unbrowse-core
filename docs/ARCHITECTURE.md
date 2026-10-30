@@ -160,9 +160,21 @@ later presents.
 
 The node listens on `127.0.0.1:7788` and keeps everything under `~/.unbrowse`. Two faces: the **agent API**
 (`/v1/*` + MCP `/mcp`, with an agent's token) and the **owner API** (`/owner/*`, with the owner's token — only the
-window). On Linux the window is a native Zig/GTK app that speaks to `/owner` directly; on macOS the web window uses the
-TypeScript SDK's owner client. The owner token is minted fresh on every node start and the window re-reads it per
+window). The window is native on every platform (Zig on nanoui, GTK on Linux) and speaks to `/owner` directly; on a
+Mac, `--web` shows the web window inside it instead, built on the TypeScript SDK's owner client
+(`window/src/main.zig`). The owner token is minted fresh on every node start and the window re-reads it per
 request. Every command, owner command, agent primitive and environment variable is in [CLI.md](CLI.md).
+
+**At start** (`app/src/main.rs` `main`), in order: a command (`agent`, `vault`, `chain`, …) runs and exits; otherwise
+the node runs a newer release unpacked under `~/.unbrowse/versions` instead, if there is one (`update::run_newest`);
+picks its browser, downloading Chrome for Testing when there is none; opens the root key on its own thread, since on
+macOS the first Keychain read can wait on a dialog; starts the chain, then joins the peer network and runs the claim
+loop once a minute; and serves the agent and owner APIs, without waiting for the key or the chain.
+
+**On disk**, under `~/.unbrowse`: `routes/<id>.json` (each route), `activity.jsonl` (the log), `settings.json`,
+`agents.json` and `vault.json` (small indexes, no secret in them; `store.rs`), `jars/<host>.json` (each site's session),
+`profiles/` (each site's browser profile), `devnet/` (the local chain), `versions/` (unpacked releases) and
+`owner.token` (readable only by the owner).
 
 ```mermaid
 flowchart TB
@@ -171,8 +183,8 @@ flowchart TB
         scr["script via unbrowse-sdk"]
     end
     subgraph ownerside["Owner (owner token)"]
-        zig["Window — native (Linux)"]
-        web["Window — web/SDK (macOS)"]
+        zig["Window — native"]
+        web["Window — web, --web (macOS)"]
     end
 
     cc -->|MCP /mcp| api
