@@ -109,6 +109,11 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
 
 ## Operating rules
 
+- **An agent primitive is one entry.** Add or change one in `PRIMITIVES` (`unbrowse-node/app/src/api.rs`), never as
+  a hand-made `/v1` route or MCP tool: both are made from that list. Then rewrite `unbrowse-node/agent-api.json`
+  (`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`) and give `unb` and
+  both SDKs what it adds; their tests read that file and fail until they have it.
+
 - **One identity end to end.** The browser mints under the same user agent the
   browserless client presents, so a clearance is bound to a name the stack
   owns and can honestly carry.

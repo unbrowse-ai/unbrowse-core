@@ -1,0 +1,108 @@
+{
+  "about": "The node's agent API, written from PRIMITIVES in app/src/api.rs: rewrite it with UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current. The tests of unb and of both SDKs read it, so a primitive added there fails them until each has it.",
+  "primitives": [
+    {
+      "tool": "unbrowse_search",
+      "method": "GET",
+      "path": "/v1/routes",
+      "renamed": [
+        {
+          "http": "q",
+          "tool": "query"
+        }
+      ],
+      "args": [
+        "query"
+      ],
+      "required": [],
+      "sdk": [
+        "search"
+      ],
+      "cli": "search"
+    },
+    {
+      "tool": "unbrowse_do",
+      "method": "POST",
+      "path": "/v1/do",
+      "renamed": [],
+      "args": [
+        "goal",
+        "inputs",
+        "url"
+      ],
+      "required": [
+        "goal"
+      ],
+      "sdk": [
+        "do"
+      ],
+      "cli": "do"
+    },
+    {
+      "tool": "unbrowse_browse",
+      "method": "POST",
+      "path": "/v1/browse",
+      "renamed": [],
+      "args": [
+        "do",
+        "goal",
+        "site"
+      ],
+      "required": [
+        "do"
+      ],
+      "sdk": [
+        "browser",
+        "browse"
+      ],
+      "cli": "browse"
+    },
+    {
+      "tool": "unbrowse_logins",
+      "method": "GET",
+      "path": "/v1/logins",
+      "renamed": [],
+      "args": [],
+      "required": [],
+      "sdk": [
+        "logins",
+        "cards"
+      ],
+      "cli": "logins"
+    },
+    {
+      "tool": "unbrowse_call",
+      "method": "POST",
+      "path": "/v1/routes/{id}/call",
+      "renamed": [
+        {
+          "http": "id",
+          "tool": "route_id"
+        }
+      ],
+      "args": [
+        "inputs",
+        "route_id"
+      ],
+      "required": [
+        "route_id"
+      ],
+      "sdk": [
+        "call"
+      ],
+      "cli": "call"
+    },
+    {
+      "tool": "unbrowse_whoami",
+      "method": "GET",
+      "path": "/v1/whoami",
+      "renamed": [],
+      "args": [],
+      "required": [],
+      "sdk": [
+        "whoami"
+      ],
+      "cli": "whoami"
+    }
+  ]
+}

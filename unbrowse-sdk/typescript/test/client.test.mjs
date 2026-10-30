@@ -61,7 +61,11 @@ function answer(req, body) {
     case "POST /v1/routes/paused/call":
       return [503, { error: "the node is paused by its owner" }];
     case "GET /v1/logins":
-      return [200, { logins: [{ ref: "vault:example.com:me", site: "example.com" }] }];
+      return [200, {
+        logins: [{ ref: "vault:example.com:me", site: "example.com" }],
+        cards: [{ label: "visa", last4: "4242", number: "vault:card:visa:number", expiry: "vault:card:visa:expiry", month: "vault:card:visa:month",
+          year: "vault:card:visa:year", yy: "vault:card:visa:yy", cvv: "vault:card:visa:cvv", name: "vault:card:visa:name" }],
+      }];
     case "POST /v1/browse": {
       const [verb, arg] = body.do;
       const site = verb === "open" ? new URL(arg).hostname : body.site || "last.example";
@@ -299,4 +303,39 @@ test("a browser keeps to its site and goal, and gathers what it learned", async 
 
 test("the MCP server config points at /mcp with the token", () => {
   assert.deepEqual(node().mcpServer(), { type: "http", url: `${base}/mcp`, headers: { Authorization: `Bearer ${TOKEN}` } });
+});
+
+test("cards come from the vault as references, never numbers", async () => {
+  const cards = await new UnbrowseNode({ token: TOKEN, baseUrl: base }).cards();
+  assert.equal(last().url, "/v1/logins");
+  assert.deepEqual(cards.map((c) => [c.label, c.last4, c.number, c.cvv]), [["visa", "4242", "vault:card:visa:number", "vault:card:visa:cvv"]]);
+});
+
+// The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and reach its
+// route: a primitive added to the node fails this until the SDK has it, and says how to call it here.
+test("every primitive the node has is reachable from the SDK", async () => {
+  const { readFileSync } = await import("node:fs");
+  const manifest = JSON.parse(readFileSync(new URL("../../../unbrowse-node/agent-api.json", import.meta.url), "utf8"));
+  const node = new UnbrowseNode({ token: TOKEN, baseUrl: base });
+  // How to call each SDK method once; browser() opens nothing until it's used, so it's reached through browse().
+  const calls = {
+    search: () => node.search("x"),
+    do: () => node.do("search HN stories", { url: "https://hn.algolia.com/?q=x" }),
+    browse: () => node.browse(["snapshot"]),
+    browser: () => node.browser().snapshot(),
+    logins: () => node.logins(),
+    cards: () => node.cards(),
+    call: () => node.call("hn-search", { q: "x" }),
+    whoami: () => node.whoami(),
+  };
+  for (const p of manifest.primitives) {
+    for (const m of p.sdk) {
+      assert.equal(typeof node[m], "function", `the SDK has no ${m}() for ${p.tool}`);
+      assert.ok(calls[m], `add how to call ${m}() to this test (${p.tool})`);
+      const before = seen.length;
+      await calls[m]().catch(() => {});
+      const want = p.path.replace("{id}", "hn-search");
+      assert.ok(seen.slice(before).some((r) => r.method === p.method && new URL(r.url, "http://x").pathname === want), `${m}() reaches ${p.method} ${want}`);
+    }
+  }
 });
