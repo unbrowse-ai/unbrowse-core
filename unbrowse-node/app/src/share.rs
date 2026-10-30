@@ -82,7 +82,7 @@ impl Share {
     }
 
     /// Whether the chain showed `entry` live within `LIVE_FOR` of `now`.
-    fn live_lately(&self, entry: FixedBytes<32>, now: Instant) -> bool {
+    pub(crate) fn live_lately(&self, entry: FixedBytes<32>, now: Instant) -> bool {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).is_some_and(|at| now.saturating_duration_since(*at) < LIVE_FOR)
     }
 
@@ -141,6 +141,7 @@ pub async fn still_listed(node: &Node, route: &store::Route) -> Result<(), NotRu
             Ok(())
         }
         Ok(_) => {
+            sut_reachable!("a kept copy of a delisted route was dropped instead of run", &serde_json::json!({ "entry": f.entry_id, "write": route.write }));
             node.share.forget_live(entry);
             drop_cached(node, route).await;
             // The bytes go too, unless they are a body this node lists itself.
@@ -149,7 +150,10 @@ pub async fn still_listed(node: &Node, route: &store::Route) -> Result<(), NotRu
             }
             Err(NotRun::Delisted)
         }
-        Err(e) if route.write => Err(NotRun::Unchecked(e)),
+        Err(e) if route.write => {
+            sut_reachable!("a kept route that writes didn't run while the chain couldn't say it is listed", &serde_json::json!({ "entry": f.entry_id }));
+            Err(NotRun::Unchecked(e))
+        }
         Err(_) => Ok(()),
     }
 }
