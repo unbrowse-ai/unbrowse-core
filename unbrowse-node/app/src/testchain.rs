@@ -75,7 +75,7 @@ impl Anvil {
     /// Gives `who` gas.
     pub async fn fund(&self, who: Address) {
         let p = ProviderBuilder::new().connect_http(self.url().parse().unwrap());
-        let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (who, chain::unb(10.0))).await.unwrap();
+        let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (who, chain::gas_units(10.0))).await.unwrap();
     }
 
     /// Puts the stand-in ERC-8004 registry (`tests/fixtures/erc8004`) at Arc testnet's registry address.

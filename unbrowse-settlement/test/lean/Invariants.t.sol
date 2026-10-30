@@ -20,6 +20,8 @@ contract SettlementHandler is Test {
     USDC public usdc;
     UnbPool public pool;
     address public agent;
+    /// One USDC in the test USDC's own units: amounts below are written in whole USDC and scaled by it.
+    uint256 immutable ONE;
 
     address public payer = makeAddr("inv-payer");
     address public trader = makeAddr("inv-trader");
@@ -43,6 +45,7 @@ contract SettlementHandler is Test {
 
     constructor(LeanSettlement s_, UNB unb_, USDC usdc_, UnbPool pool_) {
         (s, unb, usdc, pool) = (s_, unb_, usdc_, pool_);
+        ONE = 10 ** usdc_.decimals();
         agent = vm.addr(AGENT_PK);
         string[6] memory names = ["inv-c0", "inv-c1", "inv-c2", "inv-h0", "inv-h1", "inv-seeder"];
         for (uint256 i; i < 6; ++i) {
@@ -68,7 +71,7 @@ contract SettlementHandler is Test {
         for (uint256 i; i < 3; ++i) {
             entries[i] = keccak256(abi.encode("inv-entry", i));
             vm.startPrank(wallets[i]);
-            s.setFee(1 ether);
+            s.setFee(ONE);
             s.listEntry(entries[i], domains[i], "a route");
             vm.stopPrank();
             for (uint256 h = 3; h < 5; ++h) {
@@ -80,9 +83,9 @@ contract SettlementHandler is Test {
         unb.faucet(wallets[0], target);
         vm.prank(wallets[0]);
         s.postBond(target);
-        usdc.faucet(payer, 10_000 ether);
+        usdc.faucet(payer, 10_000 * ONE);
         vm.prank(payer);
-        s.deposit(10_000 ether);
+        s.deposit(10_000 * ONE);
         vm.prank(payer);
         s.authorizeAgent(agent, type(uint128).max, 0);
     }
@@ -90,7 +93,7 @@ contract SettlementHandler is Test {
     // ─────────────────────────────────────────── actions
 
     function deposit(uint256 amount) external {
-        amount = bound(amount, 1, 5_000 ether);
+        amount = bound(amount, 1, 5_000 * ONE);
         usdc.faucet(payer, amount);
         vm.prank(payer);
         s.deposit(amount);
@@ -122,7 +125,7 @@ contract SettlementHandler is Test {
         uint256 k;
         for (uint256 i; i < n; ++i) {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
-            uint256 amount = bound(r >> 128, 1, 200 ether);
+            uint256 amount = bound(r >> 128, 1, 200 * ONE);
             if (total + amount > balance) break;
             address[] memory hs = new address[]((r >> 8) % 3);
             for (uint256 h; h < hs.length; ++h) {
@@ -222,7 +225,7 @@ contract SettlementHandler is Test {
     }
 
     function addLiquidity(uint256 amount) external {
-        amount = bound(amount, 1 ether, 100_000 ether);
+        amount = bound(amount, ONE, 100_000 * ONE);
         usdc.faucet(lp, amount);
         unb.faucet(lp, amount * pool.reserveUnb() / pool.reserveUsdc() + 1);
         vm.prank(lp);
@@ -262,6 +265,11 @@ contract SettlementHandler is Test {
 }
 
 contract SettlementInvariants is Test {
+    /// The test USDC's decimals; `SettlementInvariantsSixDecimals` runs every invariant on Arc's 6.
+    function _usdcDecimals() internal pure virtual returns (uint8) {
+        return 18;
+    }
+
     UNB unb;
     USDC usdc;
     UnbPool pool;
@@ -271,14 +279,15 @@ contract SettlementInvariants is Test {
     function setUp() public {
         vm.warp(1_790_000_000);
         unb = new UNB();
-        usdc = new USDC();
+        usdc = new USDC(_usdcDecimals());
         pool = new UnbPool(usdc, unb);
         // A pool a few thousand USDC deep, so claims and trades move it and some swaps are refused.
-        usdc.faucet(address(this), 5_000 ether);
+        uint256 one = 10 ** _usdcDecimals();
+        usdc.faucet(address(this), 5_000 * one);
         unb.faucet(address(this), 5_000 ether);
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
-        pool.addLiquidity(5_000 ether, 5_000 ether, 0, address(this));
+        pool.addLiquidity(5_000 * one, 5_000 ether, 0, address(this));
         s = new LeanSettlement(usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("inv-platform"), pool);
         h = new SettlementHandler(s, unb, usdc, pool);
         unb.transferOwnership(address(h));
@@ -346,5 +355,12 @@ contract SettlementInvariants is Test {
         // And lines named the seeder that holds nothing, and the payer or its agent naming themselves.
         assertGt(h.seeded(), 0);
         assertGt(h.selfNamed(), 0);
+    }
+}
+
+/// Every invariant again, on a USDC of 6 decimals (Arc's own, as an ERC-20) beside UNB's 18.
+contract SettlementInvariantsSixDecimals is SettlementInvariants {
+    function _usdcDecimals() internal pure override returns (uint8) {
+        return 6;
     }
 }

@@ -1,11 +1,11 @@
 {
-  "about": "The contracts every node on arc-testnet shares. `deployment` is null until the owner runs `unbrowse-node chain deploy` on arc-testnet and copies what it prints here; until then a node on arc-testnet runs its identity and the peer network, and Settlement calls say it isn't deployed. `existing` names the network's own USDC, UNB and UNB/USDC pool for that deploy to build on instead of deploying test ones; a token left null is read from a named pool, else deployed as the test one. `registry_from` is the block nodes start reading ERC-8004 registrations from: no Unbrowse identity was registered before it. A node reads ~/.unbrowse/networks/arc-testnet.json instead of this file when that one exists.",
+  "about": "The contracts every node on arc-testnet shares. `deployment` is null until the owner runs `unbrowse-node chain deploy` on arc-testnet and copies what it prints here; until then a node on arc-testnet runs its identity and the peer network, and Settlement calls say it isn't deployed. `existing` names the network's own USDC, UNB and UNB/USDC pool for that deploy to build on instead of deploying test ones; a token left null is read from a named pool, else deployed as the test one. `usdc` is the network's own: the ERC-20 interface to its native gas, 6 decimals, so Settlement's fees, deposits and claims are in the same USDC that pays the gas, and a stand-in pool beside it is seeded at deploy (`chain deploy --pool <usdc> <unb>`). `registry_from` is the block nodes start reading ERC-8004 registrations from: no Unbrowse identity was registered before it. A node reads ~/.unbrowse/networks/arc-testnet.json instead of this file when that one exists.",
   "network": "arc-testnet",
   "chain_id": 5042002,
   "registry_from": 69700000,
   "deployment": null,
   "existing": {
-    "usdc": null,
+    "usdc": "0x3600000000000000000000000000000000000000",
     "unb": null,
     "pool": null
   }
