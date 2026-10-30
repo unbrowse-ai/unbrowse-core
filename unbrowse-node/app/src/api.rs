@@ -515,6 +515,11 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
             }
         }
     }
+    // Every goal with a page asks here now, with nothing for the agent to say first: a node that knows no listing for
+    // the site goes straight on to its browser, without asking the chain anything.
+    if found.is_empty() {
+        return Ok((None, Vec::new(), Skipped::default()));
+    }
     let said = goal_words(goal);
     let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
     let mut candidates: Vec<_> = found
