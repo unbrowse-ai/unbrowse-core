@@ -62,7 +62,7 @@ each from the repository variable of the same name, so going live is setting the
 | Flag | What it sets | Unset |
 |---|---|---|
 | `UNBROWSE_DEFAULT_CHAIN` | the chain a fresh install runs on, by its network file's name: `devnet`, `arc-testnet`, `arc-mainnet` | `devnet` |
-| `UNBROWSE_SITE` | the website tried first for the owner's sign-in, its relay, the start grant and the linked owner's events (`https://…`, no path) | the public sites, `https://unbrowse.ai` then `https://unbrowse.si` |
+| `UNBROWSE_SITE` | the website tried first for the owner's sign-in, its relay, its sponsor (`{site}/sponsor`) and the linked owner's events (`https://…`, no path) | the public sites, `https://unbrowse.ai` then `https://unbrowse.si` |
 | `UNBROWSE_SHARE_DEFAULT` | which routes a fresh install lists by itself: `used`, `all` or `off` | `used` |
 
 They are defaults only. A settings file the owner already has keeps what it says: a node that has run before stays on
@@ -136,7 +136,12 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 | `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows and other nodes' routes for the query, ranked together (BM25 over what each does, its site, path and answer's fields) |
 | `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs; a call that pays with a vault card waits for the owner |
 | `GET /v1/logins` | `unbrowse_logins` | The vault's logins and cards, by reference only |
-| `GET /v1/whoami` | | The agent's identity |
+| `GET /v1/whoami` | `unbrowse_whoami` | The agent's identity |
+
+Each row is one entry in `PRIMITIVES` (`app/src/api.rs`): the HTTP route and the MCP tool are both made from it and
+run the same code. `agent-api.json` is written from that list, and the tests of `unb` and both SDKs read it, so a
+primitive added to the node fails them until each surface has it. Rewrite the file with
+`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`.
 
 MCP is at `POST /mcp` (Streamable HTTP). The window uses `/owner/*` with the owner's token from
 `~/.unbrowse/owner.token`. Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions:
@@ -281,10 +286,20 @@ faucet mints test USDC and UNB. On Arc, Settlement is built on the network's own
 decimals, and the node counts each token in its own (the deployment records USDC's; UNB and the gas are 18).
 `unbrowse-node chain deploy --pool <usdc> <unb>` seeds the stand-in pool beside it from the deployer's own USDC.
 
-On a live network every write costs real gas, paid by the node's own key, and the node sends nothing while it holds
-less than about 0.05 USDC of it. [docs/MONEY.md](../docs/MONEY.md) lists every action that needs gas or tokens, what
-each costs (measured), which the node does by itself and which wait for the owner, where a fee goes, and the start
-grant a new owner gets by signing in.
+On a live network every write costs real gas, paid by the node's own key unless the sponsor pays it (below), and a
+write the node can't pay for is never sent from its key. [docs/MONEY.md](../docs/MONEY.md) lists every action that
+needs gas or tokens, what each costs (measured), which the node does by itself and which wait for the owner, where a
+fee goes, and the sponsored start a new owner gets by signing in.
+
+The node's own address, the key that signs its writes and pays their gas, is what to send gas to:
+
+```bash
+unbrowse-node wallet                     # the address, the linked owner wallet, the network and the gas held there
+unbrowse-node wallet address --copy      # the address alone, to pipe, and on the clipboard
+```
+
+Both read the root key store, so they work with no node running, and print nothing secret. The window shows the same
+address with a copy button in the sidebar, the Wallet's Identity panel and the sponsored start.
 
 ### Sharing the routes it learns
 
@@ -316,25 +331,38 @@ The window shows the same in Settings ("Share routes I learn") and on Routes, wh
 shared, why it waits if it isn't (below the threshold, today's cap reached, no gas), and has a toggle. The first run
 with sharing on says so once, on the node's log and in the window.
 
-### Funds to start
+### Sponsored start
 
-On a live chain a new node's key has no gas to register its identity or list a route. The owner signs in with Privy on
-the website (`app/src/link.rs`), the same sign-in that links their wallet to the node. When the key can't pay gas, the
-page the node opens carries `&grant=<chain id>` in its fragment. After the link is signed, the page asks the site's
-faucet for the start grant for this node's key. The node never sees the Privy tokens. It waits up to 10 minutes for the
-gas, then carries on with what was waiting on it: registering the identity, joining the network, listing.
+On a live chain a new node's key has no gas to register its identity or list a route, and a new owner is never sent
+USDC to spend as they like. Instead the site's sponsor (`{site}/sponsor`) pays the gas of the node's own Unbrowse
+actions, and Settlement holds a fee credit for its first route fees (`app/src/sponsor.rs`). The owner signs in with
+Privy on the website (`app/src/link.rs`), the same sign-in that links their wallet to the node. When the key can't pay
+gas, the page the node opens carries `&sponsor=<chain id>` in its fragment, and after the link is signed it signs the
+owner up with the sponsor, which grants the credit. The node never sees the Privy tokens. It then signs an EIP-7702
+authorization pointing its key at the network's `UnbrowseAccount` (the delegate its network file names, and no other),
+the sponsor submits it, and the node waits up to 10 minutes for the chain to show it. Its key keeps its address, so
+its identity, Settlement roles and receipts are unchanged.
 
-The grant's deposit share then becomes the deposit agents pay their first fetches from. While the deposit is below
-`deposit_floor_usdc` (0.5 USDC), the node moves Settlement's USDC from its wallet into the deposit, once a pass, on a
-live chain only (`chain::top_up`). Where the deployment's USDC is the chain's own gas token, it always leaves
-`gas_reserve_usdc` (0.25 USDC) in the wallet for gas. On the devnet nothing changes.
+From then on, every write the key can't pay for is signed as an `UnbrowseAccount` batch and sent through the sponsor,
+inside the write layer (`rpc::mined!`, `sponsor::relay`), when it is one the sponsor's terms list: the identity's
+writes, listing, the fee, roots, claims, holds, agent keys and vested withdrawals. Deposits, withdrawals, the bond,
+transfers and approvals are never sponsored; they still need the node's own gas, and the node says so without asking
+the sponsor. The sponsor pays within a gas budget per sign-up, and says when it's spent.
+
+The credit is spent on route fees before the deposit and can't be withdrawn. The node counts it with the deposit
+wherever it checks what agents can spend (`chain::spendable`). An owner who holds USDC of their own can still send it to
+the node: while the credit and the deposit together are below `deposit_floor_usdc` (0.5 USDC), the node moves
+Settlement's USDC from its wallet into the deposit, once a pass, on a live chain only (`chain::top_up`), and where the
+deployment's USDC is the chain's own gas token, it always leaves `gas_reserve_usdc` (0.25 USDC) in the wallet for gas.
+On the devnet nothing changes.
 
 ```bash
-unbrowse-node start-funds                # prints the sign-up page, opens it, and waits for the funds
+unbrowse-node start-funds                # where the node stands with the sponsor; signs up if it isn't set up yet
 ```
 
-The window offers the same where the node needs it: "Get started: sign up to receive the funds to start", on the
-welcome screen and the overview.
+`funding` (the owner command) shows the fee credit, the gas budget left and whether the key is set up. The window
+offers the sign-up where the node needs it: "Get started: sign up for sponsored actions", on the welcome screen and the
+overview.
 
 ## The peer network
 

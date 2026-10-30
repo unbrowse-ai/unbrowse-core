@@ -616,7 +616,7 @@ test "routes say whether each is shared and why one waits; a route can be kept o
     try std.testing.expectEqualStrings("share_route {\"id\":\"r1\",\"on\":false}", a.store.lastLog());
 }
 
-test "a node that can't pay its gas offers the sign-up for the funds to start; sharing is announced once" {
+test "a node that can't pay its gas offers the sign-up for sponsored actions; sharing is announced once" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -630,12 +630,64 @@ test "a node that can't pay its gas offers the sign-up for the funds to start; s
     defer t.deinit();
     t.settle(1);
     try std.testing.expect(t.hasText("Sharing is on"));
-    try std.testing.expect(t.hasText("Funds to start"));
-    try t.clickText("Get started: sign up to receive the funds to start");
+    try std.testing.expect(t.hasText("Sponsored start"));
+    try t.clickText("Get started: sign up for sponsored actions");
     try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
     a.store.busy_len = 0;
     try t.clickText("Got it");
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"share_notice_seen\":true") != null);
+}
+
+test "a node set up for sponsored actions shows its credit and budget, and offers no sign-up" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\",\"sponsor\":{\"enabled\":true,\"delegated\":true,\"credit_usdc\":0.49,\"budget_usdc\":0.25,\"budget_left_usdc\":0.2}}");
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null,\"funds\":null}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
+    defer t.deinit();
+    t.settle(1);
+    try std.testing.expect(t.hasText("Sponsored start"));
+    try std.testing.expect(t.hasText("Fee credit 0.4900 USDC, gas budget left 0.2000 of 0.25 USDC"));
+    try std.testing.expect(!t.hasText("Get started: sign up for sponsored actions"));
+}
+
+test "the node's address shows and copies with no Settlement deployed, from the wallet, the sidebar and the sponsored start" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    const me = "0x1234567890abcdef1234567890abcdef12345678";
+    a.store.put(.identity, "{\"address\":\"" ++ me ++ "\",\"created\":false}");
+    // A live network with no Settlement: the chain's wallet reply has nothing, and the funding step asks for gas.
+    a.store.put(.wallet, "{}");
+    a.store.put(.chain_status, "{\"up\":true,\"error\":null,\"rpc\":\"https://rpc.testnet.arc.io\",\"network\":\"arc-testnet\",\"deployment\":null}");
+    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\",\"sponsor\":null}");
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null,\"funds\":null}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
+    defer t.deinit();
+    t.settle(1);
+    // The sponsored start on the overview names the address to fund, and the sidebar shows it shortened.
+    try std.testing.expect(t.hasText(me));
+    try std.testing.expect(t.hasText("0x1234…5678"));
+    try t.clickText("Copy address");
+    t.settle(0.5);
+    try std.testing.expectEqualStrings(me, t.clipboard.items);
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.hasText("This node's address"));
+    try std.testing.expect(t.hasText(me));
+    try std.testing.expect(t.hasText("0xfeedfacefeedfacefeedfacefeedfacefeedface"));
+    // With the chain down the identity still shows.
+    a.store.put(.chain_status, "{\"up\":false,\"error\":\"no answer\",\"rpc\":\"https://rpc.testnet.arc.io\",\"deployment\":null}");
+    t.settle(1);
+    try std.testing.expect(t.hasText(me));
+    try std.testing.expect(t.hasText("This node's address"));
 }
 
 test "the price dialog quotes the split the node states, fees in USDC" {
