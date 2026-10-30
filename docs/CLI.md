@@ -1,0 +1,423 @@
+# Commands and interfaces
+
+Every way to tell the node something: the `unbrowse-node` commands, the owner commands the windows and the SDK send,
+the agent API and its MCP tools, `unb`, the environment variables and the build flags. Written for owners scripting a
+node and engineers adding a command. Each line is read from the code it names; [§9](#9-how-this-list-was-made) says
+how the list was checked against it.
+
+The programs: `unbrowse-node` is the node (`unbrowse-node/app/src/main.rs`); `unb` is the agents' shell client
+(`app/src/bin/unb.rs`); `unbrowse`, which npm and PyPI install, opens the window and passes everything else on to
+those two (`unbrowse-sdk/typescript/src/cli.ts`).
+
+- [1. Running the node](#1-running-the-node)
+- [2. `unbrowse-node` commands](#2-unbrowse-node-commands)
+- [3. `unbrowse`, the installed command](#3-unbrowse-the-installed-command)
+- [4. `unb`, the agents' shell client](#4-unb-the-agents-shell-client)
+- [5. The agent API and MCP tools](#5-the-agent-api-and-mcp-tools)
+- [6. Owner commands](#6-owner-commands)
+- [7. Environment variables](#7-environment-variables)
+- [8. Build flags](#8-build-flags)
+- [9. How this list was made](#9-how-this-list-was-made)
+
+---
+
+## 1. Running the node
+
+`unbrowse-node` with no command starts the node: it runs a newer release unpacked under `~/.unbrowse/versions` instead
+if there is one, says on stderr whether passkeys, sharing, telemetry and bug reports are on, starts the chain, joins the peer
+network once its key is unlocked, runs the background pass once a minute, and serves the agent and owner APIs on
+`127.0.0.1:<api_port>` (7788 by default, Settings). It keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves
+it). It prints, among its log lines:
+
+```
+unbrowse-node: agents and the window reach this node at 127.0.0.1:7788
+```
+
+To restart it, stop it and run it again. Several commands below say "`unbrowse restart` now"; there is no such
+command yet in `unbrowse` (§3), so stop the node (or quit the app) and start it.
+
+Every command below except the node itself runs and exits. Those that change a setting write
+`~/.unbrowse/settings.json`; a running node reads most settings again on every pass, and the command says when one
+takes effect only at the next start. Those marked **running node** send an owner command (§6) to the node over
+`/owner/<cmd>` with the token in `~/.unbrowse/owner.token` (`main.rs` `owner_call`), and say "start the node first"
+when it isn't running.
+
+Exit codes: 0 done, 1 failed (the reason on stderr), 2 a usage error (the usage line on stderr). A first word the node
+doesn't know is not a usage error: `main()` falls through to starting the node, so a typo, or `agent` without `new`,
+starts a node rather than printing usage. Within a command, a subcommand it doesn't know prints the usage line.
+
+---
+
+## 2. `unbrowse-node` commands
+
+### agent
+
+| Command | What it does and prints |
+|---|---|
+| `agent new <name> [cap] [days]` | Makes an agent key derived from the root key, with a spending cap per epoch in USDC (default 10) and an expiry in days (default 30), and authorises it to pay on the chain (`authorizeAgent`, `chain::authorize`). Prints the key's setup once: the `claude mcp add … /mcp --header "Authorization: Bearer <token>"` line, and `export UNBROWSE_NODE=…` and `export UNBROWSE_AGENT_TOKEN=…` for any other agent or `unb`. If authorising fails it says the key works for free routes. The window's "New agent key" starts at 100 an epoch |
+
+### chain
+
+| Command | What it does and prints |
+|---|---|
+| `chain` | The chain the node runs on and why (`UNBROWSE_CHAIN` or the setting), its chain ID and RPC, and the deployment from its network file: Settlement, USDC, UNB, pool, account delegate and block, or that Settlement isn't deployed. Reads no chain |
+| `chain devnet` \| `chain arc-testnet` \| `chain arc-mainnet` | Sets the chain from the next start. Warns when `UNBROWSE_CHAIN` in this shell names another |
+| `chain deploy [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, the tokens and pool the network file doesn't name, and `UnbrowseAccount`, signed and paid by the node's key (`chain::deploy_shared`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet, `UNBROWSE_ARC_MAINNET_UNB` names the UNB to build on (§7). Prints the addresses, the sponsor's wrangler vars (`SPONSOR_CHAIN_ID`, `SPONSOR_SETTLEMENT`, `SPONSOR_DELEGATE`, `SPONSOR_REGISTRY`), writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
+
+### max-fetch
+
+| Command | What it does and prints |
+|---|---|
+| `max-fetch` | The most the node pays to fetch one route another contributor lists (`max_fetch_usdc`, 0.05 USDC by default) |
+| `max-fetch <usdc>` | Sets it, zero or more; at once. 0 uses only free routes and the node's own, which are always free to its own agents |
+
+### network
+
+| Command | What it does and prints |
+|---|---|
+| `network` | `off`, `on`, or `on, light`, with what each means |
+| `network on` | Joins the peer network as soon as the running node sees it |
+| `network off` | Stays off the peer network from the next start ([NETWORK.md §10](NETWORK.md#10-opting-out)) |
+| `network light` \| `network full` | Light mode on or off from the next start: only asks the network, seeds no fetched body ([NETWORK.md §8](NETWORK.md#8-seeding-light-mode-and-the-dark-set)) |
+
+### passkey
+
+Website passkeys, on by default; see the node [README](../unbrowse-node/README.md#website-passkeys-on-by-default) for
+the risk. Enrolling and using need the running node; the rest reads and writes the vault directly.
+
+| Command | What it does and prints |
+|---|---|
+| `passkey on` \| `passkey off` | Turns passkeys on or off. `UNBROWSE_PASSKEYS=0` or `=1` wins over the setting |
+| `passkey never <site>` \| `passkey allow <site>` | Never enrol or sign in with one on that site and its subdomains, or allow it again |
+| `passkey list` | One line each: id, site, account, `auto` or `manual`, last used. Never the credential |
+| `passkey import <export \| ->` | Passkeys from a Bitwarden JSON, a CXF file or KeePassXC `.passkey`, sealed in the vault; says to delete the export |
+| `passkey remove <id>` | Deletes it from the node; delete it on the site's account page too |
+| `passkey enrol <site> [--cdp <address>] [--wait <seconds>]` | **Running node.** Attaches an authenticator to the site's pages and waits (600 s by default) for the site's own "add a passkey" flow; prints `enrolled passkey <id> on <site> for <account>` |
+| `passkey use <site> --cdp <address>` | **Running node.** Loads the site's passkeys into a browser the node doesn't run, while it runs |
+
+### session
+
+| Command | What it does and prints |
+|---|---|
+| `session list` | Each host the node holds a session for, and its cookie count |
+| `session import <host>` | Copies the browser chosen in Settings' cookies for one host into the node's session and its browser profile (`import.rs`); prints the count and how many profiles took them |
+| `session import <host> --from <file \| ->` | The same from a cookie file: a cookie extension's JSON, `cookies.txt`, a Playwright or Puppeteer storage state, a `Cookie:` header; says to delete the file |
+| `session forget <host>` | Drops the host's session |
+
+### reports
+
+| Command | What it does and prints |
+|---|---|
+| `reports` | Bug reports on or off, and whether telemetry or `UNBROWSE_REPORTS` set it, what a report holds, and how to stop them |
+| `reports on` \| `reports off` | Sets the choice in `~/.unbrowse/reports.json`, from the next start. Reports are off whenever telemetry is |
+
+### share
+
+Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
+
+| Command | What it does and prints |
+|---|---|
+| `share` \| `share status` | The mode, today's listings against the cap, what stops listing now, and each route's standing (`shared`, `not yet: used on 1 of 3 days, 2 of 5 runs`, `kept off by you` and so on). From the running node, or from the files when it isn't running |
+| `share used` \| `share all` \| `share off` | Sets the mode; at once. `off` delists nothing |
+| `share route <id> on\|off` | Shares one route (even before it has earned it) or keeps it off the network, delisting it if listed (delisting needs the running node) |
+| `share per-day <n>` | The most routes the node lists by itself in a day |
+| `share delist` | **Running node.** Delists every route this node lists, each kept off until shared again |
+
+### start-funds
+
+| Command | What it does and prints |
+|---|---|
+| `start-funds` | **Running node.** On a live chain where the node's key can't pay gas: says where it stands with the sponsor (fee credit, gas budget left, whether its key is set up); when it isn't set up, opens the sign-in page, prints it, and waits up to 30 minutes for the link and the delegation. On a devnet, or with gas, says there's nothing to get ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)) |
+
+### telemetry
+
+| Command | What it does and prints |
+|---|---|
+| `telemetry` | On or off, and whether `UNBROWSE_TELEMETRY` set it, what it sends, the install id, and how to stop it |
+| `telemetry on` \| `telemetry off` | Sets the choice in `~/.unbrowse/telemetry.json`, from the next start |
+
+### terms
+
+| Command | What it does and prints |
+|---|---|
+| `terms` | The terms version (`TERMS_VERSION`, 2026-10-29), whether it is acknowledged, and whether the node joins the peer network |
+| `terms accept` | Records the acknowledgement. Joining the network is `network`, not this |
+
+### vault
+
+Logins and cards, with no node running. What it prints is references and counts, never a secret; revealing a
+password is the window's alone.
+
+| Command | What it does and prints |
+|---|---|
+| `vault list` | `vault:<site>:<account>` and its kind for each login (with `vault:code:…` when it has a one-time code key), and `vault:card:<label>:<field>` for each card |
+| `vault add <site> <account>` | A derived password, made from the root key and never stored |
+| `vault add <site> <account> --stored` | A stored password, read from stdin |
+| `vault remove <site> <account>` | Removes the login |
+| `vault rotate <site> <account>` | A new derived password; the old one is gone |
+| `vault code <site> <account>` | The one-time code key from stdin (`otpauth://` or the secret) |
+| `vault import <export \| ->` | A browser's or password manager's export: passwords from a CSV or JSON, passkeys from a JSON that holds them. Prints counts and what it left out; says to delete the export |
+| `vault card add <label>` | A card from stdin, one line each: number, expiry (MM/YY), security code, name. Never from the command line |
+| `vault card remove <label>` | Removes the card |
+
+### wallet
+
+| Command | What it does and prints |
+|---|---|
+| `wallet [--copy]` | The node's address; the linked owner wallet or that it isn't linked; the network; the gas the address holds there (read with a 5 s bound) and, on a live chain when it's short of one write at twice the gas price, where to get gas. With no node running. `--copy` puts the address on the clipboard and says which tool did it |
+| `wallet address [--copy]` | The address alone, to pipe |
+| `wallet restore` | The root key from its 24 words on stdin, for a machine where no one opens the window. Run it with the node stopped. Prints `restored <address>` and where the old key was kept |
+
+---
+
+## 3. `unbrowse`, the installed command
+
+`unbrowse-sdk/typescript/src/cli.ts`; the Python package installs the same.
+
+| Command | What it does |
+|---|---|
+| `unbrowse app` | Opens the window, which starts the node when none is running |
+| `unbrowse start` | `unbrowse-node`: runs the node without the window |
+| `unbrowse agent`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
+| `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
+| `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
+| `unbrowse <anything else>` | `unb <the same>` (§4) |
+
+---
+
+## 4. `unb`, the agents' shell client
+
+`unb` talks to the node's agent API with an agent's token: `UNBROWSE_AGENT_TOKEN`, and `UNBROWSE_NODE` for the node
+(default `http://127.0.0.1:7788`). Before it sends the token, it asks the node to prove it is the node the token is for
+(`GET /v1/node/proof`), so a process that took the port never sees the token. It prints the node's JSON reply, and
+exits 1 when the reply has an `error`.
+
+| Command | Sends |
+|---|---|
+| `unb do <goal words…> [--url <page>] [name=value …]` | `POST /v1/do` |
+| `unb search [words]` | `GET /v1/routes?q=` |
+| `unb call <route id> [name=value …]` | `POST /v1/routes/{id}/call` |
+| `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
+| `unb logins` | `GET /v1/logins` |
+| `unb whoami` | `GET /v1/whoami` |
+| `unb report <kind> <summary…> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]` | `POST /v1/report` |
+| `unb connect [agent index]` | Derives agent `index`'s token (default 0) from the root key, checks the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it, so the token never passes through a terminal |
+
+An older script's `--pays-usd` is read past: the node pays a route's fee itself, up to the owner's per-fetch maximum.
+
+`unb browse` takes the page-driving commands only (`app/src/browse.rs` `COMMANDS`): `open`, `goto`, `snapshot`,
+`click`, `dblclick`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `hover`, `focus`, `scroll`,
+`scrollintoview`, `upload`, `get`, `is`, `find`, `wait`, `back`, `forward`, `reload`, `eval`, `screenshot`, `close`,
+and `ask_owner <what you need> [--timeout <seconds>]`; none picks another browser, profile or session. A vault value
+goes in by reference: `fill <ref> vault:<site>:<account>`, `vault:code:<site>:<account>` for its one-time code,
+`vault:new:<site>:<account>` for a fresh derived password, `vault:card:<label>:<field>` for a card.
+
+The same surface is a library: `Unbrowse` (also `UnbrowseNode`) in the `unbrowse` package for TypeScript and Python
+has `do`, `call`, `search`, `browser()`, `logins`, `cards`, `whoami` and `report`, reads the same two variables, and is tested
+against the same `agent-api.json` ([unbrowse-sdk/README.md](../unbrowse-sdk/README.md)).
+
+---
+
+## 5. The agent API and MCP tools
+
+On `127.0.0.1` only, each request with an agent's token as `Authorization: Bearer`. Each primitive is one entry in
+`PRIMITIVES` (`app/src/api.rs`); the HTTP route and the MCP tool are both made from it and run the same code, and
+[`agent-api.json`](../unbrowse-node/agent-api.json) is written from that list
+(`UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`). The tests of `unb`
+and both SDKs read that file, so a primitive added fails them until each surface has it.
+
+| HTTP | MCP tool | `unb` | What it does |
+|---|---|---|---|
+| `POST /v1/do` `{goal, url?, inputs?, session?}` | `unbrowse_do` | `do` | Calls the route for the goal; else tries other contributors' listings for the page's site; else walks the page and learns one; else opens it for the agent to drive. The reply's `how` is `called`, `network`, `learned` or `browse` |
+| `POST /v1/browse` `{do, site?, goal?, session?}` | `unbrowse_browse` | `browse` | Drives the node's browser by hand, learning from each step. `["ask_owner", "<what>"]` hands the page to the owner and waits (5 minutes, `--timeout` up to 1800 s). Each session (the MCP client's, else `session`) has its own tab in a site's browser |
+| `GET /v1/routes?q=` | `unbrowse_search` | `search` | This node's routes and other nodes' for the query, ranked together; a network route is `remote: true` with its fee, `over_max` when over the per-fetch maximum, and `checked` when more than one owner answered |
+| `POST /v1/routes/{id}/call` `{inputs}` | `unbrowse_call` | `call` | Calls a route, or another contributor's entry by id, with inputs |
+| `GET /v1/logins` | `unbrowse_logins` | `logins` | The vault's logins and cards, by reference only |
+| `GET /v1/whoami` | `unbrowse_whoami` | `whoami` | The agent's identity |
+| `POST /v1/report` `{kind, summary, expected, got, route_id?, goal?, url?, tool?, error?}` | `unbrowse_report` | `report` | Reports a problem with Unbrowse itself (`kind`: `wrong_data`, `false_success`, `failed`, `slow`, `confusing`, `other`). The node scrubs it, adds the route's shape and the agent's last error, and sends it to the relay, which files it as a public issue on unbrowse-ai/unbrowse (`app/src/report.rs`; the root README's [Bug reports](../README.md#bug-reports)). The reply's `report` is `sent`, `queued`, `already_sent`, `limited`, `off` or `refused`, with what was scrubbed and the report as filed |
+
+MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and
+`tools/call`.
+
+Three routes are not primitives:
+
+| Route | What it is |
+|---|---|
+| `GET /v1/node/proof?challenge=<32 bytes, hex>` | The node proving it is the node a client means: the owner's key signs the challenge with the port, and each live agent's token answers it. No token needed |
+| `POST /v1/remote/receipt` | A payer's node sends a passed line for a body this node served, to keep and claim (`network::accept_receipt`) |
+| `POST /v1/remote/call/{id}` | Retired: answers an older node with the reason. A caller fetches the body and runs it itself now |
+
+Every request must name this node's own host and port (`own_host_only`).
+
+---
+
+## 6. Owner commands
+
+The window, the web window and the SDK's owner client send these as `POST /owner/<cmd>` (the route `/owner/{cmd}`) with a JSON body, using the
+owner's token from `~/.unbrowse/owner.token`, minted fresh on every node start (`main.rs` `owner`). `GET /owner/events`
+is a server-sent event stream of what happens on the node; `GET /owner/frame?walk=` is a walk's latest picture, as a
+JPEG. An unknown command is refused.
+
+| Command | Body | What it does |
+|---|---|---|
+| `identity` | | The node's address, and whether its key was just created |
+| `link_status` | | The linked owner, whether a sign-in is waited on, and the sponsored start it asked for |
+| `link_start` | | Opens the `/link` sign-in in the owner's browser ([ONBOARDING.md §2](ONBOARDING.md#2-sign-in-and-link-your-wallet)) |
+| `unlink` | | Forgets the owner's signature |
+| `funding` | | On a live chain: what the key lacks for gas, and where it stands with the sponsor |
+| `share_status` | | What `share` prints, as JSON (`autolist::view`) |
+| `share_route` | `{id, on}` | One route shared or kept off, delisting it if listed |
+| `delist_all` | | Delists every route this node lists |
+| `node_info` | | Name, version, API port, whether a dev build |
+| `sites` | | Sites the node has a browser profile or session for |
+| `sessions` | | Hosts with a session, and cookie counts |
+| `forget_session` | `{host}` | Drops a host's session |
+| `settings` | | The settings |
+| `save_settings` | `{settings}` | Saves them |
+| `routes` | | Every route |
+| `delete_route` | `{id}` | Deletes one |
+| `call_route` | `{id, inputs?}` | Calls a route as the owner |
+| `activity` | `{limit?}` | The newest activity lines |
+| `agents_list` | | Agent keys |
+| `agent_create` | `{name, cap_unb, days}` | Makes and authorises an agent key; `cap_unb` is the cap in USDC (its old name) |
+| `agent_revoke` | `{index}` | Revokes one on the chain |
+| `vault_list` | | Logins, by reference |
+| `vault_add` | `{site, account, kind, password?}` | Adds a login |
+| `vault_remove` | `{site, account}` | Removes one |
+| `vault_reveal` | `{site, account}` | A stored login's password, for the window only |
+| `vault_rotate` | `{site, account}` | A new derived password |
+| `vault_code` | `{site, account, key}` | A one-time code key |
+| `vault_import` | `{csv}` | An export's text |
+| `passkeys` | | Whether passkeys are on, the never list, and the passkeys |
+| `passkey_never` | `{site, never?}` | Never, or allowed again |
+| `passkey_remove` | `{id}` | Deletes one |
+| `passkey_enrol` | `{site, cdp?, minutes?}` | Arms enrolment for `minutes` (10 by default) |
+| `passkey_use` | `{site, cdp}` | Loads a site's passkeys into another browser |
+| `wallet_phrase` | | The 24-word recovery phrase |
+| `wallet_restore` | `{words}` | Restores the root key from them |
+| `chain_status` | | Whether the chain is up, its error, RPC, network and deployment |
+| `wallet` | | Balances, deposit, credit, bond, vesting |
+| `faucet` | `{amount}` | Mints test tokens: only the token's owner, so a devnet's |
+| `deposit` | `{amount}` | Deposits Settlement USDC |
+| `request_withdraw` | `{amount}` | Asks to withdraw; it waits 2 epochs |
+| `withdraw` | | Withdraws what is due |
+| `withdraw_vested` | | Withdraws vested earnings |
+| `post_bond` | `{amount}` | Posts UNB to the bond |
+| `request_unbond` | `{amount}` | Asks to unbond bond above the target |
+| `unbond` | | Unbonds what is due, 30 epochs later |
+| `advance_day` | | Devnet only: moves its clock an epoch |
+| `list_route` | `{id}` | Lists a route ([SHARING.md §2](SHARING.md#2-signed-listings-under-posted-roots)) |
+| `set_pricing` | `{fee, auto, floor, ceiling}` | The node's fee, and auto pricing |
+| `delist_route` | `{id}` | Delists one, and keeps it off |
+| `hold_route` | `{id, on}` | Holds or releases a route on chain |
+| `routes_on_chain` | | Each route's listing, fee and hold as the chain has them |
+| `agents_spend` | | Each agent's spend this epoch against its cap |
+| `claim_now` | | Claims every line at once |
+| `board` | | The leaderboard |
+| `hands` | | Pages the owner can take |
+| `hands_watch` | `{site}` | Starts the live picture of a site's page |
+| `hands_stop` | | Stops it |
+| `hands_input` | `{site, …}` | A click or key on the page |
+| `hands_give_back` | `{site, done?}` | Gives the page back: done, or can't do it |
+| `browsers` | | The browsers found and the one in use |
+| `choose_browser` | `{path}` | Picks one |
+| `download_browser` | | Downloads Chrome for Testing |
+| `import_session` | `{host}` | `session import <host>` |
+| `update_status` | | The running and newest versions |
+
+The native window's bridge (`unbrowse-node/window/src/door.zig`) passes on only commands in this list;
+`every_command_the_bridge_passes_on_is_one_the_node_answers` in `main.rs` checks it.
+
+---
+
+## 7. Environment variables
+
+Read by the node and `unb` at run time. Settings live in `~/.unbrowse/settings.json`; a variable wins over its
+setting where both exist.
+
+| Variable | What it does |
+|---|---|
+| `UNBROWSE_HOME` | Where the node keeps everything, instead of `~/.unbrowse` |
+| `UNBROWSE_CHAIN` | The chain, over the `chain` setting: `devnet`, `arc-testnet`, `arc-mainnet` |
+| `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/arc.rs` names |
+| `UNBROWSE_<NETWORK>_<USDC\|UNB\|POOL>` | A token or pool for `chain deploy` to build on, over the network file's `existing` (`UNBROWSE_ARC_MAINNET_UNB` names mainnet's UNB, which the repository's `arc-mainnet.json` doesn't; `chain::network_file`) |
+| `UNBROWSE_SITE` | The site tried first for sign-in, its relay, the sponsor and the linked owner's events (`https://…`, no path) |
+| `UNBROWSE_DEVNET_PORT` | The devnet's Anvil port (8546) |
+| `UNBROWSE_DEVNET_FORK` | What a new devnet forks: `arc-testnet` by default, another network's name, or `none` |
+| `UNBROWSE_DEVNET_USDC_DECIMALS` | A new devnet's test USDC decimals (18 by default; 6 counts as Arc's does) |
+| `UNBROWSE_NETWORK_DIR` | The folder of node ads, instead of `~/.unbrowse-network` |
+| `UNBROWSE_PEER_PORT` | The peer port, instead of the saved one ([NETWORK.md §9](NETWORK.md#9-being-reached-nat-relays-addresses-the-peer-port)) |
+| `UNBROWSE_ANNOUNCE` | Comma-separated multiaddrs the node is reached at, published first |
+| `UNBROWSE_PASSKEYS` | `0` or `1`, over the passkeys setting |
+| `UNBROWSE_TELEMETRY` | `0` or `1`, over the telemetry file; a dev build sends only with `1` |
+| `UNBROWSE_TELEMETRY_URL` | Where telemetry goes |
+| `UNBROWSE_REPORTS` | `0` or `1`, over `reports.json`; reports are off whenever telemetry is, and a dev build sends only with `1` |
+| `UNBROWSE_REPORTS_URL` | Where bug reports go (the relay's `/v1/reports`) |
+| `UNBROWSE_REGISTRY` | The npm registry updates are read from (`https://registry.npmjs.org`) |
+| `UNBROWSE_BROWSER` | The browser to walk and browse in |
+| `UNBROWSE_CDP` | A DevTools address for walks to use instead of launching a browser |
+| `UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN` | `unb`'s node and agent token (§4) |
+| `UNBROWSE_WRITE_AGENT_API` | `1` makes the manifest test rewrite `agent-api.json` |
+| `TYPESAFE_API_KEY`, `TYPESAFE_API_BASE`, `TYPESAFE_MODEL` | The key, endpoint and model of the decision model the learner may ask (`learn.rs` `clef`, `crates/learn/src/judge.rs`); else the Keychain item `network.unbrowse.clef` |
+| `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL` | A test: learn from a recorded walk log (`learn.rs`) |
+| `UNBROWSE_MINT_DEBUG`, `UNBROWSE_TLS_DEBUG`, `UNBROWSE_WIRE_DEBUG` | Debug output from the mint, the TLS stack and the wire (`crates/learn`) |
+| `UNBROWSE_ALPS_OLD` | Sends ALPS under its old codepoint (`crates/learn/src/http.rs`) |
+
+`unbrowse` reads `UNBROWSE_APP` and `UNBROWSE_BIN` to find the app and the programs (§3).
+
+---
+
+## 8. Build flags
+
+Read with `option_env!` when the node is built (`app/src/build_config.rs`, `update.rs`). A plain `cargo build` sets
+none of them. The release workflow passes the first three from the repository variables of the same name; an empty
+value counts as unset, and a value the node wouldn't take fails the build.
+
+| Flag | What it sets | Unset |
+|---|---|---|
+| `UNBROWSE_DEFAULT_CHAIN` | the chain a fresh install runs on | `devnet` |
+| `UNBROWSE_SITE` | the site tried first, after `UNBROWSE_SITE` at run time | `https://unbrowse.ai`, then `https://unbrowse.si` |
+| `UNBROWSE_SHARE_DEFAULT` | the sharing mode a fresh install starts in: `used`, `all`, `off` | `used` |
+| `UNBROWSE_RELEASE` | a release build: it updates itself and holds peers to the network's `min_version` | a dev build: neither |
+
+They are defaults only: a settings file the owner already has keeps what it says. How a release sets them is
+[OPERATIONS.md](OPERATIONS.md).
+
+**Cargo features** (`unbrowse-node/app/Cargo.toml`), off by default:
+
+| Feature | What it adds |
+|---|---|
+| `antithesis` | the Antithesis SDK's assertions at the places the harness can't see from outside (`app/src/antithesis.rs`, `crates/net/src/antithesis.rs`); without it each assertion is nothing |
+| `antithesis-coverage` | the above, and the coverage runtime the harness's sanitizer-coverage build links against (`antithesis/Dockerfile`) |
+
+---
+
+## 9. How this list was made
+
+The lists above were read from the code, then checked against it with a script that pulls each surface out of the
+source and fails if this page doesn't name it:
+
+| Surface | Read from |
+|---|---|
+| top-level commands | the `Some("<command>")` checks in `main()` before the node starts |
+| subcommands | every `usage: unbrowse-node …` line in `main.rs`, `telemetry.rs` and `report.rs`, `WALLET_USAGE`, and `chain::names` |
+| owner commands | the match arms of `pub async fn owner` in `main.rs` |
+| agent API | `agent-api.json`, and every `.route("…")` in `api.rs` |
+| `unb` | the `Some("<command>")` arms in `bin/unb.rs` |
+| environment | every `env::var("…")`, `var_os("…")` and `env("…")` in `app/src` and `crates/*/src` |
+| build flags and features | every `option_env!("…")`, and the `[features]` table of `app/Cargo.toml` |
+
+It found 187 names, every one on this page. The script was kept outside the repository; the same reading by hand is:
+
+```bash
+cd unbrowse-node/app/src
+grep -o 'Some("[a-z-]*")' main.rs | sort -u          # commands, with the match arms of each *_cli
+grep -o '"usage: unbrowse-node[^"]*"' main.rs         # every usage line
+sed -n '/pub async fn owner(/,/OwnerError::Unknown/p' main.rs | grep -o '^        "[a-z_]*"'
+grep -o '\.route("[^"]*"' api.rs; cat ../../agent-api.json
+grep -rhoE '(env::var|var_os|env)\("[A-Z_0-9]+"' . ../../crates | sort -u
+grep -rhoE 'option_env!\("[A-Z_]+"' . | sort -u
+```
+
+The commands in §2 were run against a scratch `UNBROWSE_HOME` on the devnet, and their output read back into the
+descriptions.
