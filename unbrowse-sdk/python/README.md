@@ -188,6 +188,39 @@ node.mcp_server()  # {"type": "http", "url": "http://127.0.0.1:7788/mcp", "heade
 
 It carries the token: keep it out of logs. (`repr(node)` never shows it.)
 
+## The owner
+
+`UnbrowseOwner` is the node as its owner sees it: everything the Unbrowse window does, over `POST /owner/{command}`.
+Routes, agent keys, the vault, settings (the per-fetch maximum among them), the wallet and the chain, and the node's
+live events.
+
+```python
+from unbrowse import UnbrowseOwner
+from unbrowse.local import owner_token
+
+owner = UnbrowseOwner(token=owner_token())  # or UNBROWSE_OWNER_TOKEN
+
+new = owner.agent_create("claude", cap_unb=5, days=30)  # spends up to 5 USDC an epoch
+# new["setup"] carries the agent's token and is shown once: hand it to the agent.
+owner.set_max_fetch(0.1)  # the most the node pays to fetch one route, in USDC
+
+for name, payload in owner.events():  # ("open", None) first; ends when the node restarts
+    print(name, payload)
+```
+
+The owner's token can do anything on the node, the vault included. The node writes a fresh one to
+`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `owner_token()` when you need it.
+
+There is one method per owner command, named as the node names it (`agents_list()`, `vault_add(site, account, kind,
+password=None)`, `wallet()`, ...), generated from the node's `agent-api.json`: every command the node answers is here,
+with its arguments in order, required ones first. An optional argument left as None isn't sent. Records come back as
+the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a record goes back as it came:
+`owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
+`address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
+
+`unbrowse.local` reads what the node keeps on this machine: `node_home()` (`UNBROWSE_HOME`, else `~/.unbrowse`),
+`owner_token()`, `node_port()`, `node_address()`.
+
 ## Errors
 
 A request the node refuses raises an `UnbrowseError` with `status`, `code`, `body` and the node's reason as `message`.
@@ -233,12 +266,16 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal", "session"}`) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `mcp_server()` | `POST /mcp` |
+| `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop
 
 ```bash
-python3 -m unittest discover -s tests   # against a fake node that answers in the API's shapes
+python3 -m unittest discover -s tests   # against fake nodes that answer in the API's shapes
 ```
+
+`src/unbrowse/_generated.py` is written from the node's `agent-api.json` by `../codegen/generate.py`: never edit it by
+hand, rerun the generator.
 
 ## Licence
 

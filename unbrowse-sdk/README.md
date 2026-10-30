@@ -24,15 +24,22 @@ node = Unbrowse()
 r = node.do("search Hacker News stories", url="https://hn.algolia.com/?q=rust")
 ```
 
-The TypeScript package also has the owner's client (`UnbrowseOwner`): everything the Unbrowse window does, with the
-owner's token. The node's web window (`unbrowse-node/app/ui`) is built on it. Python has the agent client only.
+Both also have the owner's client (`UnbrowseOwner`): everything the Unbrowse window does, with the owner's token.
+The node's web window (`unbrowse-node/app/ui`) is built on the TypeScript one.
 
 For the hosted API at unbrowse.ai, use [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk) instead.
 
 ## Changing the API
 
-When the node's agent API changes, change both clients and both fake nodes in their tests together. The fakes
-answer in the API's own shapes, so a test that still passes against a stale fake proves nothing.
+Each SDK's typed layer is generated from the node's `agent-api.json` (`codegen/generate.py`): the wire types, the agent
+primitives' requests and one method per owner command, in `typescript/src/generated.ts` and
+`python/src/unbrowse/_generated.py`. Those files are never edited by hand: change the node, rewrite its
+`agent-api.json`, then run `python3 unbrowse-sdk/codegen/generate.py` (`npm run gen`); CI fails while one is stale.
+See [codegen/](codegen) for what it writes and the workflow that drafts the hand-written follow-ups.
+
+The friendlier layer on top is hand-written: when the node's API changes, change both clients and both fake nodes in
+their tests together. The fakes answer in the API's own shapes, so a test that still passes against a stale fake
+proves nothing.
 
 ## Licence
 
