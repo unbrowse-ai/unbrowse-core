@@ -25,6 +25,12 @@ export type Settings = {
   /** The version of TERMS.md and PRIVACY.md the owner accepted; the node joins the peer network only on the current one. */
   terms_accepted?: string | null;
   peer_network?: boolean;
+  /**
+   * The most the node pays, in USDC, to fetch one route another contributor lists. Agents spend up to it on their own,
+   * with nothing to approve; a route that costs more is passed over. 0: only free routes and the node's own. The node
+   * reads 0.05 when it isn't set.
+   */
+  max_fetch_usdc?: number;
 };
 
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
@@ -63,12 +69,10 @@ export type Activity = {
   note: string | null;
 };
 
-export type Agent = { index: number; name: string; address: string; cap_unb: number; expires: number; approval_usd: number; created: number; revoked: boolean; tx: string | null };
+export type Agent = { index: number; name: string; address: string; cap_unb: number; expires: number; created: number; revoked: boolean; tx: string | null };
 /** A new agent key, and its setup: shown once, carries the agent's token. */
 export type NewAgent = { agent: Agent; setup: string };
 export type AgentSpend = { index: number; spent: number; cap: number };
-/** A payment waiting for the owner's word. */
-export type Pending = { id: string; agent: string; site: string; what: string; amount_usd: number | null; threshold_usd: number; asked_at: number; expires_at: number };
 
 /**
  * A login in the vault. The password stays in the Keychain; `vaultReveal` is the one way to read it. `code` says the
@@ -161,7 +165,6 @@ export type HandsInput =
 export type OwnerEvents = {
   /** Something changed: a learn, a call, a setting. Refetch what you show. */
   activity: null;
-  approval: Pending;
   /** The chain came up or went down: refetch `chainStatus`. */
   chain: null;
   /** The Keychain handed over the root key: refetch `identity`. */

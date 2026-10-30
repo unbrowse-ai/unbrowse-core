@@ -12,7 +12,8 @@ export type RouteInput = {
 
 /**
  * A route: a website's own API call, learned once and replayed without a browser.
- * Local routes are this node's; network routes (`remote: true`) are served by another node and cost UNB.
+ * Local routes are this node's; network routes (`remote: true`) are other contributors', fetched once for a fee the
+ * node pays itself, up to its owner's per-fetch maximum.
  */
 export type Route = {
   /** Pass this to `call`. A local route's name, or a network entry's 0x… hash. */
@@ -20,7 +21,7 @@ export type Route = {
   site: string;
   /** What the route does, in the words of the goal it was learned for. */
   what: string;
-  /** True for a route another node serves: calling it costs `fee` UNB and needs `pays: true`. */
+  /** True for another contributor's route: the node fetches it once for `fee` and runs it here. Nothing to approve. */
   remote: boolean;
   method?: string;
   path?: string;
@@ -31,9 +32,11 @@ export type Route = {
   /** Learned by this node's owner. */
   yours?: boolean;
   inputs?: RouteInput[];
-  /** Network routes: the contributing node's address and the fee per call, in UNB. */
+  /** Network routes: the contributing node's address and the fee to fetch it, in USDC. */
   contributor?: string;
   fee?: number;
+  /** Network routes: set when `fee` is over the owner's per-fetch maximum, saying so. The node won't pay for it. */
+  overMax?: string;
 };
 
 /** What the caller may do with a call that did not pass. */
@@ -52,7 +55,7 @@ export type CallResult<T = Json> = {
   /** The site's answer, cut down if it is large. */
   data: T | null;
   error: string | null;
-  /** UNB charged for this call (listed and network routes only; a failed call is never charged). */
+  /** What this call paid (listed and network routes only; a failed call, or one from a body already fetched, pays nothing). */
   paidUnb: number | null;
   /** The site may now hold something this call wrote. The node never sends a failed write twice. */
   possibleCommit: boolean;
@@ -62,11 +65,12 @@ export type CallResult<T = Json> = {
 };
 
 export type CallOptions = {
-  /** What the call spends on the site, in dollars. Above the key's threshold it waits for the owner's approval. */
-  paysUsd?: number;
-  /** The call spends money and you can't say how much; or, for a network route, you accept its UNB fee. */
-  pays?: boolean;
   signal?: AbortSignal;
+  /** @deprecated Ignored and not sent: no call waits for the owner, and the node pays a route's fee itself, up to its
+   * owner's per-fetch maximum. Kept so code written for older nodes still compiles. */
+  paysUsd?: number;
+  /** @deprecated Ignored and not sent, as `paysUsd`. */
+  pays?: boolean;
 };
 
 export type DoOptions = CallOptions & {
@@ -82,6 +86,15 @@ export type DoOptions = CallOptions & {
 /** A route that was tried for the goal and failed, before the node learned from the page afresh. */
 export type RouteFailure = { routeId: string; error: string | null };
 
+/**
+ * Other contributors' routes that do the goal but cost more to fetch than the owner's per-fetch maximum: the node
+ * passed them over and paid nothing. `why` says so in a sentence, with both numbers.
+ */
+export type NetworkSkipped = { entries: { entryId: string; feeUsdc: number }[]; maxFetchUsdc: number; why: string };
+
+/** The other contributor's entry a `network` answer used: its words are the lister's, unchecked. */
+export type NetworkEntry = { id: string; contributor: string; fee: number; listedAs: { site: string; what: string } };
+
 export type DoResult<T = Json> =
   /**
    * A route did it: one the node already had (`called`), or one it learned from the page just now (`learned`).
@@ -93,6 +106,17 @@ export type DoResult<T = Json> =
       result: CallResult<T>;
       /** For `learned`: how the node chose the call that answers the goal. */
       pickedBy: string | null;
+      routeFailed: RouteFailure | null;
+      networkSkipped: NetworkSkipped | null;
+    }
+  /**
+   * Another contributor's route did it: the node fetched its body, paid its fee itself (up to the owner's per-fetch
+   * maximum) and ran it here, under the owner's session. The next `do` with this goal runs the kept copy, free.
+   */
+  | {
+      how: "network";
+      entry: NetworkEntry;
+      result: CallResult<T>;
       routeFailed: RouteFailure | null;
     }
   /**
@@ -107,6 +131,7 @@ export type DoResult<T = Json> =
       /** Why the node couldn't learn it from loading the page. */
       why: string;
       routeFailed: RouteFailure | null;
+      networkSkipped: NetworkSkipped | null;
     };
 
 /** A route that browsing has learned, as a browse reply names it. */

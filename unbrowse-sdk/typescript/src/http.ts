@@ -5,7 +5,7 @@ export const DEFAULT_NODE = "http://127.0.0.1:7788";
  *
  * - `bad_request` (400): a call the node couldn't run with these inputs; an owner command that failed
  * - `unauthorized` (401): no token, or a key that is unknown, revoked or expired
- * - `payment_required` (402): a paid route this key isn't authorised for, or past its cap
+ * - `payment_required` (402): a paid route this key isn't authorised for, past its cap, or over the owner's per-fetch maximum
  * - `forbidden` (403): the owner declined (or didn't answer in five minutes), or turned learning off
  * - `not_found` (404): no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given
  * - `conflict` (409): routes on more than one site do the goal: give `url` to say which
