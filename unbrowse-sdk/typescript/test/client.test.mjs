@@ -20,6 +20,8 @@ const seen = [];
 let server;
 let base;
 
+const lastSite = new Map();
+
 function answer(req, body) {
   const url = new URL(req.url, "http://x");
   if (req.headers.authorization !== `Bearer ${TOKEN}`) return [401, { error: "unknown, revoked or expired agent key" }];
@@ -68,7 +70,9 @@ function answer(req, body) {
       }];
     case "POST /v1/browse": {
       const [verb, arg] = body.do;
-      const site = verb === "open" ? new URL(arg).hostname : body.site || "last.example";
+      // Like the node, a command naming no site acts on the site its own session browsed last.
+      const site = verb === "open" ? new URL(arg).hostname : body.site || lastSite.get(body.session) || "last.example";
+      lastSite.set(body.session, site);
       const reply = { site, output: `${verb} done` };
       if (verb === "click") {
         reply.learned = [{ route_id: "send-message", what: "send a message", inputs: ["text"], write: true }];
@@ -140,8 +144,9 @@ test("search returns network routes with their fee, and says which are over the 
 
 test("do calls the route that does the goal, sending nothing about payment", async () => {
   // An older caller's paysUsd still compiles and is dropped: the node pays a route's fee itself.
-  const r = await node().do("search HN stories", { url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: 2 }, paysUsd: 3 });
-  assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" } });
+  const n = node();
+  const r = await n.do("search HN stories", { url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: 2 }, paysUsd: 3 });
+  assert.deepEqual(last().body, { goal: "search HN stories", url: "https://hn.algolia.com/?q=rust", inputs: { q: "tauri", page: "2" }, session: n.session });
   assert.equal(r.how, "called");
   assert.equal(r.route.id, "hn-search");
   assert.deepEqual(r.result, { ok: true, ms: 212, data: { hits: [{ title: "tauri" }] }, error: null, paidUsdc: null, paidUnb: null, possibleCommit: false, retry: "as_is", remote: false });
@@ -258,7 +263,7 @@ test("logins are references only", async () => {
 test("a browser asks the owner for what only they can do, and hears how it went", async () => {
   const b = node().browser({ site: "chat.example.com" });
   const r = await b.askOwner("sign in to the chat", { timeoutS: 600 });
-  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "" });
+  assert.deepEqual(last().body, { do: ["ask_owner", "sign in to the chat", "--timeout", "600"], site: "chat.example.com", goal: "", session: b.session });
   assert.equal(r.owner, "done");
   assert.equal(r.url, "https://chat.example.com/inbox");
   await b.askOwner("pass the check");
@@ -269,13 +274,13 @@ test("a browser asks the owner for what only they can do, and hears how it went"
 test("a browser keeps to its site and goal, and gathers what it learned", async () => {
   const b = node().browser({ goal: "send a message" });
   const opened = await b.open("https://chat.example.com/inbox");
-  assert.deepEqual(last().body, { do: ["open", "https://chat.example.com/inbox"], site: "", goal: "send a message" });
+  assert.deepEqual(last().body, { do: ["open", "https://chat.example.com/inbox"], site: "", goal: "send a message", session: b.session });
   assert.equal(b.site, "chat.example.com");
   assert.equal(opened.routeForGoal.routeId, "send-message");
   assert.equal(b.routeForGoal.routeId, "send-message");
 
   await b.snapshot({ interactive: true, depth: 3, selector: "#main" });
-  assert.deepEqual(last().body, { do: ["snapshot", "-i", "-d", "3", "-s", "#main"], site: "chat.example.com", goal: "send a message" });
+  assert.deepEqual(last().body, { do: ["snapshot", "-i", "-d", "3", "-s", "#main"], site: "chat.example.com", goal: "send a message", session: b.session });
 
   await b.fill("@e4", "hello there");
   const clicked = await b.click("@e5");
@@ -299,6 +304,29 @@ test("a browser keeps to its site and goal, and gathers what it learned", async 
 
   await b.close();
   assert.deepEqual(last().body.do, ["close"]);
+});
+
+test("each client browses in its own session, so two agents on one site each drive their own page", async () => {
+  const [a, b] = [node(), node()];
+  assert.ok(a.session && b.session && a.session !== b.session, "a session drawn fresh per client");
+  await a.browser().open("https://shop.example/a");
+  await b.browser().open("https://news.example/b");
+  assert.equal((await a.browse(["get", "url"])).site, "shop.example", "a's next command acts on a's page");
+  assert.equal(last().body.session, a.session);
+  await a.do("search HN stories");
+  assert.equal(last().body.session, a.session, "a page do opens is the client's session's too");
+  const named = new UnbrowseNode({ token: TOKEN, baseUrl: base, session: "checkout" });
+  assert.equal(named.session, "checkout");
+  await named.browser({ session: "other" }).snapshot();
+  assert.equal(last().body.session, "other", "a browser can name its own");
+});
+
+test("eval gives a long script its time", async () => {
+  const b = node().browser({ site: "shop.example" });
+  await b.eval("document.title");
+  assert.deepEqual(last().body.do, ["eval", "document.title"]);
+  await b.eval("await slow()", { timeoutMs: 120000 });
+  assert.deepEqual(last().body.do, ["eval", "--timeout", "120000", "await slow()"]);
 });
 
 test("the MCP server config points at /mcp with the token", () => {

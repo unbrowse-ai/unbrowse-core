@@ -6,6 +6,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import warnings
 from typing import Any, Dict, List, Mapping, Optional, Union
 
@@ -128,12 +129,23 @@ class UnbrowseNode:
 
     ``token`` defaults to ``UNBROWSE_AGENT_TOKEN``; ``base_url`` to ``UNBROWSE_NODE``, then http://127.0.0.1:7788;
     ``timeout`` (seconds) to 330.
+
+    ``session`` is the browsing session this client's pages belong to: each session has its own tab in a site's
+    browser on the node, so agents browsing the same site at once each read and drive their own page, even on one key.
+    It defaults to one drawn fresh for this client; pass the same name to pick up a page another client of yours opened.
     """
 
-    def __init__(self, token: Optional[str] = None, base_url: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT):
+    def __init__(
+        self,
+        token: Optional[str] = None,
+        base_url: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        session: Optional[str] = None,
+    ):
         self.base_url = (base_url or os.environ.get("UNBROWSE_NODE") or DEFAULT_NODE).rstrip("/")
         self._token = token or os.environ.get("UNBROWSE_AGENT_TOKEN")
         self.timeout = timeout
+        self.session = session or uuid.uuid4().hex
 
     def __repr__(self) -> str:
         # Never the token.
@@ -209,7 +221,12 @@ class UnbrowseNode:
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _ignored(pays_usd, pays)
-        body: Dict[str, Any] = {"goal": goal, "url": url or "", "inputs": {k: _str(v) for k, v in (inputs or {}).items()}}
+        body: Dict[str, Any] = {
+            "goal": goal,
+            "url": url or "",
+            "inputs": {k: _str(v) for k, v in (inputs or {}).items()},
+            "session": self.session,
+        }
         return DoResult.of(self._request("POST", "/v1/do", body))
 
     def call(
@@ -246,16 +263,25 @@ class UnbrowseNode:
         r = self._request("GET", "/v1/logins")
         return [Card.of(x) for x in (r or {}).get("cards") or []]
 
-    def browser(self, goal: str = "", site: str = "") -> Browser:
+    def browser(self, goal: str = "", site: str = "", session: Optional[str] = None) -> Browser:
         """The node's browser, driven by hand, for a page that needs it (``do`` says so with ``how == "browse"``).
 
         Every step is recorded, and the node learns routes from it as you go: each reply names them in ``learned``.
+        It drives this client's session's own tab of the site's browser; ``session`` names another.
         """
-        return Browser(self, goal=goal, site=site)
+        return Browser(self, goal=goal, site=site, session=session)
 
-    def browse(self, args: List[str], site: str = "", goal: str = "", timeout: Optional[float] = None) -> BrowseReply:
+    def browse(
+        self,
+        args: List[str],
+        site: str = "",
+        goal: str = "",
+        timeout: Optional[float] = None,
+        session: Optional[str] = None,
+    ) -> BrowseReply:
         """One raw browse command, as ``POST /v1/browse`` takes it. ``browser()`` is the usual way in."""
-        return BrowseReply.of(self._request("POST", "/v1/browse", {"do": list(args), "site": site, "goal": goal}, timeout=timeout))
+        body = {"do": list(args), "site": site, "goal": goal, "session": session or self.session}
+        return BrowseReply.of(self._request("POST", "/v1/browse", body, timeout=timeout))
 
     def mcp_server(self) -> Dict[str, Any]:
         """The node as an MCP server (Streamable HTTP), for agent frameworks that take one.

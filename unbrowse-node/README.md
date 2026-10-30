@@ -132,7 +132,7 @@ On 127.0.0.1 only. Every request carries the agent's token from its setup.
 | HTTP | MCP tool | What it does |
 |---|---|---|
 | `POST /v1/do` `{"goal", "url"}` | `unbrowse_do` | Calls the route for the goal, or learns one from `url` and calls it, or opens the page for the agent to drive |
-| `POST /v1/browse` `{"do": ["click", "@e3"]}` | `unbrowse_browse` | Drives the node's browser by hand; the node learns a route from the steps. `["ask_owner", "sign in"]` hands the page to the owner and waits until they give it back |
+| `POST /v1/browse` `{"do": ["click", "@e3"]}` | `unbrowse_browse` | Drives the node's browser by hand; the node learns a route from the steps. `["ask_owner", "sign in"]` hands the page to the owner and waits until they give it back. Each session (the MCP client's, else `session`) has its own tab in a site's browser |
 | `GET /v1/routes?q=` | `unbrowse_search` | Routes this node knows and other nodes' routes for the query, ranked together (BM25 over what each does, its site, path and answer's fields) |
 | `POST /v1/routes/{id}/call` | `unbrowse_call` | Calls a route with inputs; a call that pays with a vault card waits for the owner |
 | `GET /v1/logins` | `unbrowse_logins` | The vault's logins and cards, by reference only |

@@ -161,6 +161,10 @@ never comes back). The `Browser` also keeps `site`, `goal`, every route it has
 
 The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.
 
+Each client browses in its own session (`node.session`, drawn fresh unless you pass `{ session }`): its own tab in a
+site's browser on the node, so two agents on the same site at once each read and drive their own page. Tabs share the
+site's profile, so a login holds across them.
+
 ## Logins
 
 ```ts
@@ -292,7 +296,7 @@ bodies use the API's snake case; results come back camel-cased.
 | `search(query)` | `GET /v1/routes?q=` |
 | `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
-| `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
+| `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal, session }`) |
 | `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
 | `mcpServer()` | `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |

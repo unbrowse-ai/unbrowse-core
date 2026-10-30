@@ -1178,16 +1178,32 @@ fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> 
 
     let stream = connect(session).map_err(SendError::NotSent)?;
 
-    stream.set_read_timeout(Some(read_timeout_for(cmd))).ok();
+    let waits = read_timeout_for(cmd);
+    stream.set_read_timeout(Some(waits)).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
-    exchange(stream, json_str.as_bytes())
+    exchange(stream, json_str.as_bytes(), waits)
+}
+
+/// Unbrowse fork: why reading the daemon's answer failed. A read that ran out of time comes back from
+/// the socket as EAGAIN on macOS ("Resource temporarily unavailable", os error 35), which reads like a
+/// fault; it is a daemon that was still working (a long command of its own, or another session's ahead
+/// of it), and is said so.
+fn read_failed(e: &std::io::Error, waits: Duration) -> String {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => format!(
+            "Failed to read: the browser gave no answer within {} s: it is still busy with this command or one \
+             ahead of it, or the page has hung",
+            waits.as_secs()
+        ),
+        _ => format!("Failed to read: {}", e),
+    }
 }
 
 /// Write one request line and read one response line. Unlike write_all, the
 /// write loop tracks whether any byte was accepted, which decides whether a
 /// failure is safe to retry.
-fn exchange<S: Read + Write>(mut stream: S, request: &[u8]) -> Result<Response, SendError> {
+fn exchange<S: Read + Write>(mut stream: S, request: &[u8], waits: Duration) -> Result<Response, SendError> {
     let mut written = 0;
     while written < request.len() {
         let err = match stream.write(&request[written..]) {
@@ -1211,7 +1227,7 @@ fn exchange<S: Read + Write>(mut stream: S, request: &[u8]) -> Result<Response, 
     let mut response_line = String::new();
     reader
         .read_line(&mut response_line)
-        .map_err(|e| SendError::OutcomeUnknown(format!("Failed to read: {}", e)))?;
+        .map_err(|e| SendError::OutcomeUnknown(read_failed(&e, waits)))?;
 
     serde_json::from_str(&response_line)
         .map_err(|e| SendError::OutcomeUnknown(format!("Invalid response: {}", e)))
@@ -1313,25 +1329,50 @@ mod tests {
 
     #[test]
     fn exchange_classifies_failures_by_whether_bytes_were_written() {
-        let eof = exchange(MockStream::new(""), b"{}\n");
+        let eof = exchange(MockStream::new(""), b"{}\n", Duration::from_secs(1));
         assert!(matches!(eof, Err(SendError::OutcomeUnknown(_))));
 
-        let garbage = exchange(MockStream::new("garbage\n"), b"{}\n");
+        let garbage = exchange(MockStream::new("garbage\n"), b"{}\n", Duration::from_secs(1));
         assert!(matches!(garbage, Err(SendError::OutcomeUnknown(_))));
 
         let mut partial = MockStream::new("");
         partial.accept = 1;
-        let partial = exchange(partial, b"{}\n");
+        let partial = exchange(partial, b"{}\n", Duration::from_secs(1));
         assert!(matches!(partial, Err(SendError::OutcomeUnknown(_))));
 
         let mut blocked = MockStream::new("");
         blocked.accept = 0;
         blocked.write_err = std::io::ErrorKind::WouldBlock;
-        let blocked = exchange(blocked, b"{}\n");
+        let blocked = exchange(blocked, b"{}\n", Duration::from_secs(1));
         assert!(matches!(blocked, Err(SendError::NotSent(_))));
 
-        let ok = exchange(MockStream::new("{\"success\":true}\n"), b"{}\n");
+        let ok = exchange(MockStream::new("{\"success\":true}\n"), b"{}\n", Duration::from_secs(1));
         assert!(ok.unwrap().success);
+    }
+
+    /// Unbrowse fork: a read that runs out of time is a browser still working, said so with how long the
+    /// client waited, never as "Resource temporarily unavailable (os error 35)".
+    #[test]
+    fn a_read_that_runs_out_of_time_says_the_browser_is_busy() {
+        struct Busy;
+        impl Read for Busy {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for Busy {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let Err(SendError::OutcomeUnknown(e)) = exchange(Busy, b"{}\n", Duration::from_secs(40)) else {
+            panic!("a timed-out read is an unknown outcome");
+        };
+        assert!(e.contains("no answer within 40 s"), "{e}");
+        assert!(!e.contains("temporarily unavailable"), "{e}");
     }
 
     fn ok_response() -> Response {

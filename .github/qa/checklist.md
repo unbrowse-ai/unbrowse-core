@@ -35,6 +35,17 @@ with what you saw. Anything else that doesn't work is `fail`, with the reply tha
    `no_answer`, with the page's `url`; it is not an error and not a hang. Then `["snapshot", "-i"]` works again.
 8. **an unknown goal without a page.** `unbrowse_do` with goal `qa check a goal no route has` and no url: a clear
    error that says what's missing, not a crash or a hang.
+9. **two agents browse the same site at once and each reads its own page.** Two sessions stand in for two agents:
+   `unbrowse_browse` with `session` `qa-a` and `["open", "https://the-internet.herokuapp.com/checkboxes"]`, then with
+   `session` `qa-b` and `["open", "https://the-internet.herokuapp.com/dropdown"]`. Then, alternating, `["get", "url"]`
+   and `["snapshot", "-i"]` in `qa-a`, then in `qa-b`, then in `qa-a` again: `qa-a` always reads the checkboxes page
+   (checkboxes in its snapshot) and `qa-b` the dropdown page, never each other's. Neither reply's `learned` names a
+   route the other session's steps made. `["close"]` in `qa-b`, then `["get", "url"]` in `qa-a` still answers the
+   checkboxes page.
+10. **a long script returns or times out clearly.** In session `qa-a`, `["eval", "--timeout", "45000",
+   "new Promise(r => setTimeout(() => r('waited'), 35000))"]` answers `waited`. `["eval", "new Promise(r =>
+   setTimeout(r, 40000))"]` answers an error saying the script didn't finish within 30 s, not "Resource temporarily
+   unavailable" or a hang; the next `["get", "url"]` works.
 
 ## Report
 
