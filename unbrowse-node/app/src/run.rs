@@ -199,7 +199,7 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
     let _ = store::update_route(&route.id, |now| {
         now.stats.calls += 1;
         if ok {
-            now.stats.passed += 1;
+            now.stats.passed_at(store::now());
         }
         now.stats.last_ms = Some(ms);
         now.stats.last_at = Some(store::now());

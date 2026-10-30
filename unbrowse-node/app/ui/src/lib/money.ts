@@ -1,9 +1,11 @@
-// Figures as the screens show them. Amounts are UNB: the devnet has no pool, so no dollar estimate is shown rather
-// than one made up (PRD FR-5b asks for the pool's time-weighted price, which arrives with the pool).
+// Figures as the screens show them. An amount is shown in its own currency, named beside it: fees, deposits, caps and
+// earnings are USDC, the bond is UNB. No dollar estimate of UNB is shown rather than one made up (PRD FR-5b asks for
+// the pool's time-weighted price).
 
 const fixed = (n: number, d: number) => n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 
-export function unb(n: number, { sign = false, decimals = 2 } = {}) {
+/** An amount, without its currency: the label beside it says which. */
+export function amount(n: number, { sign = false, decimals = 2 } = {}) {
   const s = fixed(Math.abs(n), decimals);
   return `${sign ? (n < 0 ? "-" : "+") : n < 0 ? "-" : ""}${s}`;
 }

@@ -142,6 +142,12 @@ fn set_live(l: Option<Live>) {
     *LIVE.write().unwrap_or_else(|e| e.into_inner()) = l;
 }
 
+/// Back to the devnet, for a test that started a live chain.
+#[cfg(test)]
+pub fn forget_live() {
+    set_live(None);
+}
+
 /// Whether a live network's RPC answers as the chain it is named for. Nothing goes on before it does: a node that
 /// signed on the wrong chain would pay there.
 async fn check_rpc(l: &Live) -> Result<(), String> {
@@ -905,6 +911,29 @@ async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + Cl
     Ok(p)
 }
 
+/// What the node's key can't pay, on a live network: the gas it has and about what one write needs, when it has less.
+/// `None` on the devnet, where Anvil tops the key up, and whenever it can pay. The same test `paying` makes before a
+/// write, asked ahead so the node can say it once and wait rather than fail write after write.
+pub async fn gas_short(keys: &(dyn KeyStore + Sync)) -> Result<Option<GasShort>, String> {
+    let Some(l) = live() else { return Ok(None) };
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
+    let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+    let need = U256::from(price) * U256::from(WRITE_GAS) * U256::from(2u64);
+    Ok((have < need).then(|| GasShort { have: gas_f(have), need: gas_f(need), why: needs_gas(l.net, me, have, need), chain_id: l.net.chain_id }))
+}
+
+/// A key that can't pay a write on a live network.
+#[derive(Clone, Debug, Serialize)]
+pub struct GasShort {
+    pub have: f64,
+    pub need: f64,
+    /// What the owner is told: how much, and where to get more.
+    pub why: String,
+    pub chain_id: u64,
+}
+
 /// What an address that can't pay a write's gas on a live network is told: how much it has, about how much the write
 /// needs, and where it gets more. Arc's gas is USDC, 18 decimals at the native level.
 fn needs_gas(net: &arc::Network, who: Address, have: U256, need: U256) -> String {
@@ -1194,6 +1223,41 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let tx = send!(LeanSettlement::new(d.settlement, &p).deposit(units), "the deposit");
     log("Moved USDC into your agents' deposit", "deposit", Some(amount), &tx, None);
     Ok(tx)
+}
+
+/// On a live chain with Settlement, moves Settlement's USDC that the node's wallet holds into its deposit while the
+/// deposit is below `floor`: as much as brings it up to the floor, no more, so USDC the owner keeps in the wallet for
+/// something else stays there. This is how the start grant, which the faucet can only send to the wallet (a deposit
+/// credits whoever sends it), becomes what agents pay their first fetches from. One deposit a call; the devnet's
+/// owner deposits by hand. What it deposited, if anything.
+///
+/// When the deployment's USDC is the chain's gas token (the network's own USDC interface, `arc::Network::usdc`), the
+/// wallet's USDC and its gas are one balance: `reserve` of it always stays for gas, and only what is above it moves.
+/// With a token of its own (a test USDC), the gas is apart and the whole token balance can move.
+pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, reserve: f64) -> Result<Option<f64>, String> {
+    let Some(net) = chain.network() else { return Ok(None) };
+    if !(floor > 0.0) {
+        return Ok(None);
+    }
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let deposited = LeanSettlement::new(d.settlement, &p).account(me).call().await.map_err(|e| e.to_string())?.balance;
+    let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    // Both in the deployment's USDC units: the reserve rounded up, so at least it stays for gas, and the floor down.
+    let held = if gas_is_usdc(net, &d) { held.saturating_sub(units(reserve, d.usdc_decimals, Round::Up)) } else { held };
+    let floor = d.usdc_units(floor);
+    if deposited >= floor || held.is_zero() {
+        return Ok(None);
+    }
+    // A whole number of the token's units, so the deposit turns back into exactly them and never asks for more than
+    // the wallet holds.
+    let amount = d.usdc_f((floor - deposited).min(held));
+    if amount <= 0.0 {
+        return Ok(None);
+    }
+    deposit(chain, keys, amount).await?;
+    Ok(Some(amount))
 }
 
 /// Whether the deployment's USDC is the chain's gas token: the network's own USDC interface, whose balance is the
@@ -2413,6 +2477,107 @@ mod tests {
         assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
         *chain.deployment.lock().unwrap() = Some(Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
         assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"), "with Settlement too");
+    }
+
+    /// The start grant lands in the node's wallet (the faucet can't deposit for it); the node moves the USDC into its
+    /// deposit, up to the floor, once a call, on a live chain only. Here with a test USDC of the network's own making
+    /// (18 decimals), whose balance is apart from the gas, so none of it is held back.
+    /// `cargo test -p unbrowse-node-app the_start_grant -- --ignored` (needs Anvil).
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn the_start_grant_landing_in_the_wallet_becomes_the_deposit() {
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("top-up");
+        let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+        // A network file that names no USDC of its own: the deploy stands up a test one, and its gas is apart.
+        let net = &arc::ARC_TESTNET;
+        store::write_json(&home_network_file(net), &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+        // Whoever runs the network deploys it; the faucet's key is theirs, and holds the test USDC's faucet.
+        let operator = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&operator).unwrap();
+        anvil.fund(owner_address(&operator).unwrap()).await;
+        let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+        let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed");
+        let d = file.deployment.unwrap();
+        assert_eq!(d.usdc_decimals, 18);
+
+        let node = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&node).unwrap();
+        let me = owner_address(&node).unwrap();
+        let chain = Chain::default();
+        chain.start().await.expect("the node on its live chain");
+        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "nothing in the wallet, nothing to move");
+
+        // The grant: 0.25 of gas and 0.5 of Settlement's USDC, sent to the node's address.
+        let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+        let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(0.25))).await.unwrap();
+        // The faucet's transfer, as a mint from the test USDC its key owns: the node's wallet ends up holding it.
+        async fn send_usdc(operator: &unbrowse_core::MemoryStore, d: &Deployment, to: Address, amount: f64) -> Result<(), String> {
+            let p = as_signer(owner_signer(operator)?).await?;
+            let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).faucet(to, d.usdc_units(amount)), "the faucet's USDC");
+            Ok(())
+        }
+        send_usdc(&operator, &d, me, 0.5).await.unwrap();
+        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "the grant becomes the deposit");
+        let s = LeanSettlement::new(d.settlement, &p);
+        assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(0.5));
+        assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::ZERO);
+        // At the floor, more USDC in the wallet stays the owner's.
+        send_usdc(&operator, &d, me, 2.0).await.unwrap();
+        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), None, "the deposit is at the floor");
+        assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), Some(0.5), "up to a higher floor, and no more");
+        assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), d.usdc_units(1.5));
+        assert!(!gas_is_usdc(l.net, &d), "a test USDC of its own: its gas is apart, so no reserve is held back from it");
+        let native = Deployment { usdc: l.net.usdc, ..d.clone() };
+        assert!(gas_is_usdc(l.net, &native), "the network's own USDC is its gas");
+        forget_live();
+    }
+
+    /// The grant on the network's own USDC, 6 decimals at its fixed address: one native amount, 0.75, is the node's
+    /// gas and its deposit at once. The node moves 0.5 into the deposit and keeps 0.25 for gas. Anvil keeps the
+    /// native balance apart from the stand-in token, so the grant is given as 0.75 of each, standing in for the one
+    /// balance: the token side shows the split, and the native side that the deposit left the gas the reserve.
+    /// `cargo test -p unbrowse-node-app the_start_grant -- --ignored` (needs Anvil).
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn the_start_grant_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest() {
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("top-up-native");
+        let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+        let net = &arc::ARC_TESTNET;
+        let circle = stand_in_usdc(&anvil.url(), net.usdc, 6).await;
+        let operator = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&operator).unwrap();
+        anvil.fund(owner_address(&operator).unwrap()).await;
+        mint_stand_in(&anvil.url(), &circle, net.usdc, owner_address(&operator).unwrap(), 1_000.0).await;
+        let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+        let (_, file) = deploy_shared(&l, &operator, Some(PoolSeed { usdc: 1_000.0, unb: 1_000.0 })).await.expect("deployed");
+        let d = file.deployment.unwrap();
+        assert_eq!((d.usdc, d.usdc_decimals), (net.usdc, 6));
+        assert!(gas_is_usdc(net, &d));
+
+        let node = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&node).unwrap();
+        let me = owner_address(&node).unwrap();
+        let chain = Chain::default();
+        chain.start().await.expect("the node on its live chain");
+
+        // One native grant of 0.75 USDC.
+        let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+        let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(0.75))).await.unwrap();
+        mint_stand_in(&anvil.url(), &circle, net.usdc, me, 0.75).await;
+        assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "0.5 deposited");
+        let s = LeanSettlement::new(d.settlement, &p);
+        assert_eq!(s.account(me).call().await.unwrap().balance, U256::from(500_000u64), "0.5 USDC, in 6 decimals");
+        assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::from(250_000u64), "0.25 kept for gas");
+        let gas = gas_f(p.get_balance(me).await.unwrap());
+        assert!(gas > 0.74 && gas < 0.75, "the approve and the deposit paid their gas from it: {gas}");
+        println!("after the grant: deposit 0.5, wallet 0.25 USDC; the two writes took {} of gas", 0.75 - gas);
+        // Nothing above the reserve is left to move, even toward a higher floor.
+        assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), None, "the reserve stays for gas");
+        forget_live();
     }
 
     #[test]

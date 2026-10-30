@@ -2,8 +2,8 @@ import { useState } from "react";
 import { Button } from "@/components/quartz/ui/button";
 import { Checkbox } from "@/components/quartz/ui/checkbox";
 import { Status } from "@/components/quartz/ui/status";
-import { PRIVACY_URL, TERMS_URL, TERMS_VERSION } from "../core";
-import { useNode } from "../node";
+import { PRIVACY_URL, TERMS_URL, TERMS_VERSION, type Funding, type LinkStart, type OwnerLink } from "../core";
+import { useAction, useLive, useNode } from "../node";
 import { cityMap } from "../parts/art";
 import { Mark, Uni } from "../parts/Uni";
 
@@ -68,6 +68,8 @@ export function Welcome({ onDone }: { onDone: () => void }) {
               </p>
             )}
           </Step>
+          <SignIn />
+          <StartFunds />
           <Step n="Backup key" status="idle" word="Not built yet">
             <p className="type-body text-text-2">Your root key lives in this Mac's Keychain. Exporting it as a backup key, shown once in a system dialog, comes next; until then, keep this Mac's Keychain backed up.</p>
           </Step>
@@ -75,7 +77,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
             <p className="type-body text-text-2">
               {node.chain.data?.error
                 ? `The test chain didn't start: ${node.chain.data.error}`
-                : "A test chain on this Mac with the Settlement contract deployed. Get test UNB from its faucet on Wallet; Arc testnet is the same contracts at another address."}
+                : "A test chain on this Mac with the Settlement contract deployed. Get test USDC and UNB from its faucets on Wallet; Arc testnet is the same contracts at another address."}
             </p>
           </Step>
         </ol>
@@ -101,6 +103,91 @@ export function Welcome({ onDone }: { onDone: () => void }) {
         </div>
       </main>
     </div>
+  );
+}
+
+/** The owner signs in with Privy in their own browser; the wallet Privy keeps for them signs once to say this node is theirs. */
+function SignIn() {
+  const link = useLive<OwnerLink>("link_status");
+  const act = useAction();
+  const [started, setStarted] = useState<LinkStart | null>(null);
+  const l = link.data;
+  const start = async () => {
+    const r = await act.run<LinkStart>("start", "link_start");
+    if (r) setStarted(r);
+    link.reload();
+  };
+  const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+  const error = act.error ?? l?.error;
+
+  if (l?.owner) {
+    return (
+      <Step n="Your wallet" status="ok" word="Signed in">
+        <p className="type-body text-text-2">
+          Signed in with Privy. Your wallet is <code className="type-code-sm text-text-1">{short(l.owner)}</code>; it owns this node, and what the node
+          reports names it. You can export it from Privy, or swap in your own, at any time.
+        </p>
+      </Step>
+    );
+  }
+  return (
+    <Step n="Your wallet" status={l?.waiting ? "running" : error ? "fail" : "idle"} word={l?.waiting ? "Waiting for you" : error ? "Failed" : "Not signed in"}>
+      {l?.waiting ? (
+        <p className="type-body text-text-2">
+          Finish signing in in your browser, then sign the message that names this node.
+          {started && !started.opened && <> The browser didn't open: go to <code className="type-code-sm break-all text-text-1">{started.url}</code></>}
+        </p>
+      ) : (
+        <p className="type-body text-text-2">
+          Sign in with email or Google through Privy, in your browser. Privy makes you a wallet that only you control, and it signs once to say this node is
+          yours. Usage reports from this node name that wallet, never a cookie or a machine id.
+        </p>
+      )}
+      {error && <p className="type-body text-fail-text">{error}</p>}
+      <div>
+        <Button variant="secondary" onClick={start} pending={act.busy !== null}>
+          {l?.waiting ? "Open the sign-in again" : "Sign in with Privy"}
+        </Button>
+      </div>
+    </Step>
+  );
+}
+
+/** On a live chain where the node's key can't pay its gas: the same sign-in, asking the site's faucet for the minimum
+ *  to start (gas for the identity, the first listings and claims, and a small deposit for the first fetches). */
+function StartFunds() {
+  const funding = useLive<Funding>("funding", undefined, 10000);
+  const link = useLive<OwnerLink>("link_status");
+  const act = useAction();
+  const [started, setStarted] = useState<LinkStart | null>(null);
+  const f = funding.data;
+  const funds = link.data?.funds;
+  if (!f?.live || (!f.short && funds !== "arrived")) return null;
+  const start = async () => {
+    const r = await act.run<LinkStart>("funds", "link_start");
+    if (r) setStarted(r);
+    link.reload();
+  };
+  if (funds === "arrived" || !f.short) {
+    return (
+      <Step n="Funds to start" status="ok" word="Arrived">
+        <p className="type-body text-text-2">The gas and the small deposit arrived. Your node registers its identity, joins the network and lists its first routes by itself.</p>
+      </Step>
+    );
+  }
+  return (
+    <Step n="Funds to start" status={funds === "waiting" || link.data?.waiting ? "running" : funds === "timed_out" ? "fail" : "idle"} word={funds === "waiting" ? "Waiting for the funds" : link.data?.waiting ? "Waiting for you" : funds === "timed_out" ? "Didn't arrive" : "Needed"}>
+      <p className="type-body text-text-2">
+        Your node runs on {f.live} and needs a little gas to register its identity and list its routes, which it doesn't have yet. Sign up with Privy in your
+        browser and the network sends the minimum to start: the gas, and a small deposit for your agents' first fetches. One grant per person and per node.
+      </p>
+      {funds === "timed_out" && <p className="type-body text-fail-text">Nothing arrived in 10 minutes. The sign-in page said why.</p>}
+      {started && !started.opened && <p className="type-body text-text-2">The browser didn't open: go to <code className="type-code-sm break-all text-text-1">{started.url}</code></p>}
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+      <div>
+        <Button variant="secondary" onClick={start} pending={act.busy !== null}>Get started: sign up to receive the funds to start</Button>
+      </div>
+    </Step>
   );
 }
 
