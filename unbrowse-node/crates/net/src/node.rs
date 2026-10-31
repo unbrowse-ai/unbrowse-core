@@ -10,6 +10,13 @@
 //! The routing table takes peers only by hand (`BucketInserts::Manual`) and provider records only through the node
 //! (`StoreInserts::FilterBoth`), so both pass the admission check first.
 //!
+//! Every dial the node makes to meet a peer opens a port of its own (`allocate_new_port`). libp2p otherwise dials from
+//! the port the node listens on, and two nodes that dial each other at the same moment then open one TCP connection
+//! from both ends at once, which both sides take as theirs to secure and neither can: the dials fail on both sides.
+//! Nodes that boot together read the registry on the same schedule and dial each other at the same moment on every
+//! retry, so they would never meet. With ports of their own, the two dials are two connections, and both succeed.
+//! Identify still learns the address a peer sees the node at: it puts the listening port in place of the new one.
+//!
 //! A node that goes offline stops being found, the way BitTorrent's peers do (BEP 5): its provider records live an
 //! hour and it announces them again every 20 minutes, so a node that crashed drops out within the hour; one that stops
 //! cleanly withdraws at once (`Net::stop`); lookups try the providers connected now first and dial the rest together
@@ -1331,7 +1338,7 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             st.waiting.entry(peer).or_default().push(reply);
             if swarm.is_connected(&peer) {
                 ask_who(swarm, st, peer);
-            } else if swarm.dial(DialOpts::peer_id(peer).addresses(addrs).extend_addresses_through_behaviour().build()).is_err() {
+            } else if swarm.dial(DialOpts::peer_id(peer).addresses(addrs).extend_addresses_through_behaviour().allocate_new_port().build()).is_err() {
                 st.tell(&peer, Standing::Unreachable);
             }
         }
@@ -1358,8 +1365,8 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
                 // A connected peer isn't dialled again: AutoNAT takes any failed dial to a peer it is dialling back,
                 // a refused one included, as the dial-back failing.
                 Some(p) if swarm.is_connected(&p) => Ok(()),
-                Some(p) => swarm.dial(DialOpts::peer_id(p).condition(PeerCondition::Disconnected).addresses(addrs).build()),
-                None => addrs.into_iter().try_for_each(|a| swarm.dial(a)),
+                Some(p) => swarm.dial(DialOpts::peer_id(p).condition(PeerCondition::Disconnected).addresses(addrs).allocate_new_port().build()),
+                None => addrs.into_iter().try_for_each(|a| swarm.dial(DialOpts::unknown_peer_id().address(a).allocate_new_port().build())),
             };
         }
         Cmd::Table(reply) => {
@@ -1402,7 +1409,7 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             let waiting = st.connecting.entry(peer).or_default();
             waiting.retain(|w| !w.is_closed());
             waiting.push(reply);
-            let dial = DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).addresses(addrs).extend_addresses_through_behaviour().build();
+            let dial = DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).addresses(addrs).extend_addresses_through_behaviour().allocate_new_port().build();
             match swarm.dial(dial) {
                 // Already being dialled: the dial under way answers.
                 Ok(()) | Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {}
@@ -1551,7 +1558,7 @@ fn check_table(swarm: &mut Swarm<Behaviour>, st: &mut State) {
         st.probing.insert(peer, now);
         // A connected peer's ping comes round on its connection; one not connected is pinged as the dial opens.
         if !swarm.is_connected(&peer) {
-            let _ = swarm.dial(DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).build());
+            let _ = swarm.dial(DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).allocate_new_port().build());
         }
     }
     let ttl = st.provider_ttl;
