@@ -1,7 +1,7 @@
 """The settlement invariants, read from the chain (and, for what a line was, from the payers' own receipt files):
 
   settlement-unb-covers-every-bond              UNB held >= every wallet's filled bond + unbonding
-  settlement-usdc-equals-its-liabilities        USDC held == deposits + escrow + vesting
+  settlement-usdc-equals-its-liabilities        USDC held == deposits + escrow + vesting + burn buffer
   each-line-is-paid-at-most-once                no line claimed more often than it was signed; claimed <= cap, <= signed
   serving-share-pays-the-node-that-served       a claimed line's serving share reaches the server it names, and a
                                                 payer never earns from its own line
@@ -62,9 +62,10 @@ def _check():
     domains = {l["domain"] for l in listed}
     escrow = sum(s.call("escrow", "0x" + C.keccak256(d.encode()).hex(), block=at)[0] for d in domains)
     vesting = {w: s.call("vestingOf", w, block=at)[0] + s.call("vestedOf", w, block=at)[0] for w in wallets}
+    burn_buffer = s.call("burnBuffer", block=at)[0]
     held_usdc = usdc.call("balanceOf", s.address, block=at)[0]
-    owed = deposits + escrow + sum(vesting.values())
-    always(held_usdc == owed, "Settlement's USDC equals its deposits, escrow and vesting", {"block": at, "held": held_usdc, "deposits": deposits, "escrow": escrow, "vesting": sum(vesting.values())})
+    owed = deposits + escrow + sum(vesting.values()) + burn_buffer
+    always(held_usdc == owed, "Settlement's USDC equals its deposits, escrow, vesting and burn buffer", {"block": at, "held": held_usdc, "deposits": deposits, "escrow": escrow, "vesting": sum(vesting.values()), "burn_buffer": burn_buffer})
     withheld = s.logs("BondWithheld", at)
     sometimes(len(withheld) > 0, "a server's or contributor's earnings were withheld into its bond through the pool", {"withheld": len(withheld)})
 

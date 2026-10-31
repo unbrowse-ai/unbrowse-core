@@ -761,6 +761,31 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |_, _| Box::pin(async move { out(update::status()) }),
     },
     OwnerCommand {
+        name: "update_now",
+        description: "Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way.",
+        input: none,
+        returns: || r("UpdateStatus"),
+        web: Web::Sent,
+        sdk_ts: "updateNow",
+        sdk_py: "update_now",
+        run: |node, _| {
+            Box::pin(async move {
+                let n = node.clone();
+                out(tokio::task::spawn_blocking(move || update::update_now(&n)).await.map_err(|e| e.to_string())??)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "restart",
+        description: "Restarts the node once no call is under way: into the newest release unpacked here, else the same one.",
+        input: none,
+        returns: || json!({ "type": "object", "properties": { "into": { "type": "string" } }, "required": ["into"], "additionalProperties": false }),
+        web: Web::Sent,
+        sdk_ts: "restart",
+        sdk_py: "restart",
+        run: |node, _| Box::pin(async move { out(serde_json::json!({ "into": update::restart(node)? })) }),
+    },
+    OwnerCommand {
         name: "choose_browser",
         description: "Uses one of the browsers found, by its path, or with null lets the node pick again.",
         input: || args(json!({ "path": { "type": ["string", "null"] } }), &[]),
@@ -956,6 +981,8 @@ mod tests {
             ("claim_now", "reads and writes the chain"),
             ("board", "reads the chain"),
             ("hands_watch", "drives a browser"),
+            ("update_now", "reads the package registry"),
+            ("restart", "replaces the process it runs in"),
             ("hands_input", "drives a browser"),
             ("import_session", "reads the cookies of the browser on this machine"),
             ("choose_browser", "changes the browser every test on this machine launches"),
