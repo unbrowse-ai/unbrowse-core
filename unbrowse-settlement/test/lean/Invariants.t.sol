@@ -10,7 +10,8 @@ import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
 import {Merkle} from "../utils/Merkle.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
-import {IIdentityRegistry} from "../../src/lean/Listings.sol";
+import {IIdentityRegistry, Listings} from "../../src/lean/Listings.sol";
+import {FraudCourt} from "../../src/lean/FraudCourt.sol";
 
 /// Drives Settlement and its pool the ways the network does: payers deposit and withdraw, agents' lines are claimed
 /// from the deposit, with withholding into bonds that start empty, wallets top up, unbond, leave and list again,
@@ -40,6 +41,12 @@ contract SettlementHandler is Test {
     address[6] public wallets;
     bytes32[3] public entries;
     string[3] public domains = ["a.example", "b.example", "c.example"];
+    /// The routes the entries are listed for: each entry is listEntry's, under its route's key, so its contributor's
+    /// signed listing of the route prices it (R6.29).
+    string[3] public routeIds = ["inv-route-0", "inv-route-1", "inv-route-2"];
+    /// The contributors' owner keys, and the listed price in their listings: half a USDC, so some of the verifier's lines
+    /// are under it.
+    uint256[3] internal _contribPks;
 
     /// The next unused line index under the current epoch's vouchers.
     mapping(uint64 => uint256) private _nextIndex;
@@ -90,6 +97,7 @@ contract SettlementHandler is Test {
         string[6] memory names = ["inv-c0", "inv-c1", "inv-c2", "inv-h0", "inv-h1", "inv-seeder"];
         for (uint256 i; i < 6; ++i) {
             wallets[i] = makeAddr(names[i]);
+            if (i < 3) _contribPks[i] = uint256(keccak256(bytes(names[i])));
             _approveAll(wallets[i]);
         }
         _approveAll(payer);
@@ -122,7 +130,7 @@ contract SettlementHandler is Test {
     /// Called once by the test: lists the three entries, has the holders hold them, and fills one contributor's bond.
     function open() external {
         for (uint256 i; i < 3; ++i) {
-            entries[i] = keccak256(abi.encode("inv-entry", i));
+            entries[i] = keccak256(bytes(string.concat("unbrowse/entry/", routeIds[i])));
             vm.startPrank(wallets[i]);
             s.setFee(ONE);
             s.listEntry(entries[i], domains[i], "a route");
@@ -454,24 +462,73 @@ contract SettlementHandler is Test {
         }
     }
 
-    /// The verifier pays for one line on a route and claims it itself: its check (R6.29).
+    /// The verifier pays for one line on a route and claims it itself: through the court, carrying the entry's signed
+    /// listing and its terms, its check when it paid at least the listed price (R6.29); under it, a plain claim.
     function verify(uint256 route, uint256 amount) external {
         uint64 e = s.epoch();
         amount = bound(amount, 1, 5 * ONE);
         (uint256 balance,,) = s.account(verifier);
         if (balance < amount) return;
-        _check(e, LeanSettlement.Line(1_000_000 + _nextIndex[e]++, entries[route % 3], amount, true, new address[](0)));
-        checks += 1;
+        uint256 i = route % 3;
+        LeanSettlement.Line memory l =
+            LeanSettlement.Line(1_000_000 + _nextIndex[e]++, entries[i], amount, true, new address[](0));
+        if (amount >= ONE / 2) {
+            _courtCheck(e, i, l);
+            checks += 1;
+        } else {
+            _check(e, l);
+        }
     }
 
-    /// One line alone under its voucher (its leaf is the root), submitted by the verifier that paid it.
-    function _check(uint64 e, LeanSettlement.Line memory l) private {
+    /// One line alone under its voucher (its leaf is the root).
+    function _voucher(uint64 e, LeanSettlement.Line memory l)
+        private
+        view
+        returns (LeanSettlement.Voucher memory v, bytes memory sig)
+    {
         address a = vm.addr(VERIFIER_PK);
+        v = LeanSettlement.Voucher(verifier, a, e, s.claimedOf(verifier, a, e) + l.amount, s.lineLeaf(l));
+        sig = _signed(VERIFIER_PK, s.voucherDigest(v));
+    }
+
+    function _signed(uint256 pk, bytes32 d) private pure returns (bytes memory) {
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(pk, d);
+        return abi.encodePacked(sr, ss, sv);
+    }
+
+    /// The listing's terms in full, listing half a USDC.
+    function _terms() private view returns (bytes memory) {
+        return bytes(
+            string.concat(
+                '{"description":"a route","price":{"amount":"',
+                vm.toString(ONE / 2),
+                '","currency":"USDC","kind":"detail_fee"},"response":null}'
+            )
+        );
+    }
+
+    /// The line, submitted through the court's `check` by the verifier that paid it, with entry `i`'s signed listing.
+    function _courtCheck(uint64 e, uint256 i, LeanSettlement.Line memory l) private {
+        (LeanSettlement.Voucher memory v, bytes memory sig) = _voucher(e, l);
+        bytes memory terms = _terms();
+        Listings.Listing memory listing = Listings.Listing(
+            routeIds[i], domains[i], "sha256:inv-body", vm.toLowercase(vm.toString(wallets[i])), 1, "", keccak256(terms)
+        );
+        bytes memory lsig = _signed(_contribPks[i], s.listings().digest(listing));
+        RouteStakes st = s.stakes();
+        bytes memory stakerSig = _signed(uint256(keccak256("inv-verifier")), st.payerDigest(verifier, verifier));
+        FraudCourt court = st.court();
+        vm.prank(verifier);
+        court.check(v, sig, l, new bytes32[](0), verifier, stakerSig, listing, lsig, terms);
+    }
+
+    /// The line, claimed by the verifier that paid it with no listing: a claim, not a check.
+    function _check(uint64 e, LeanSettlement.Line memory l) private {
+        (LeanSettlement.Voucher memory v, bytes memory sig) = _voucher(e, l);
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
-        vs[0] = LeanSettlement.Voucher(verifier, a, e, s.claimedOf(verifier, a, e) + l.amount, s.lineLeaf(l));
-        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(VERIFIER_PK, s.voucherDigest(vs[0]));
+        vs[0] = v;
         bytes[] memory sigs = new bytes[](1);
-        sigs[0] = abi.encodePacked(sr, ss, sv);
+        sigs[0] = sig;
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
         ls[0] = l;
         vm.prank(verifier);

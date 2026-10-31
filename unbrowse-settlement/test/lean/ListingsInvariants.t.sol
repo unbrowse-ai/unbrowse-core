@@ -139,7 +139,7 @@ contract ListingsHandler is Test {
         sigs[0] = _sig(AGENT_PK, s.voucherDigest(vs[0]));
         bytes32[][] memory proofs = new bytes32[][](1);
         proofs[0] = Merkle.proof(leaves, 0);
-        try ls.showAndClaim(shown, vs, sigs, lines, proofs) {
+        try ls.showAndClaim(shown, new bytes[](shown.length), vs, sigs, lines, proofs) {
             nextIndex += 1;
             if (shown.length == 1) _saw(shown[0]);
             (address paid,,,) = s.entry(_id(c));

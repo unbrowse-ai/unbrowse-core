@@ -125,9 +125,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bool joined;
         bool left;
         uint32 tenure;
+        uint64 atBase; // the epoch since which S_a, own and delegated, has been at least `base`, plus one; zero: below
         uint256 unbonding;
         uint64 unbondAt;
     }
+
 
     /// @notice A listed entry. It is live while `live` holds and its contributor hasn't left since it was listed
     ///         (`tenure` is the contributor's tenure then), so leaving takes every entry out at once, however many.
@@ -232,10 +234,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // Domain proofs (R4.14). A site names its wallet in a TXT record at `_unbrowse.<domain>`, one of whose strings is
     // `wallet=0x` and the wallet's 40 hex digits.
-    bytes4 private constant VERIFY_RRSET = bytes4(keccak256("verifyRRSet((bytes,bytes)[])"));
-    bytes private constant RECORD_LABEL = "\x09_unbrowse";
-    bytes9 private constant WALLET_KEY = "wallet=0x";
-    uint256 private constant TXT_IN = 0x00100001; // a record's type, TXT (16), and class, IN (1)
 
     // ─────────────────────────────────────────────────────────────── state
 
@@ -315,6 +313,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     mapping(address => uint256) private _matured;
 
     mapping(bytes32 => Entry) private _entries;
+    /// @dev keccak256(wallet, route, tenure) => the wallet's live entries on the route listed in that tenure (R6.34: a
+    ///      juror has none on the route). Leaving or a proof starts a new tenure, so its entries all end at once.
+    mapping(bytes32 => uint256) private _onRoute;
     /// @notice Each node's detail fee in USDC: one price for every entry it contributes.
     mapping(address => uint256) public feeOf;
     mapping(address => mapping(bytes32 => bool)) public holding;
@@ -731,6 +732,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _accrue();
         _foldBase(msg.sender);
         _bond[msg.sender].filled += amount;
+        _track(msg.sender);
         unb.safeTransferFrom(msg.sender, address(this), amount);
         emit BondFilled(msg.sender, amount, _bond[msg.sender].filled);
     }
@@ -778,6 +780,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         b.base = 0;
         b.joinedEpoch = 0;
         b.baseEpoch = 0;
+        b.atBase = 0;
         emit Left(msg.sender, out, b.unbondAt);
     }
 
@@ -849,20 +852,74 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @dev Folds a joined wallet's base price down to the lowest close since it joined (R6.10): a price rise leaves it,
     ///      a fall lowers it, so a wave's price lands on the wave and never raises what an existing wallet fills. Run
     ///      after `_accrue`, so the closes are stored and `_pricedEpoch` is current.
+    ///      A fall that brings the base to the wallet's filled bond or under starts its time at base from the epoch
+    ///      that close opened (R6.34), however late the fold; past MAX_CATCHUP, whose closes aren't kept, from now.
     function _foldBase(address a) private {
         BondState storage b = _bond[a];
         if (!b.joined || b.baseEpoch >= _pricedEpoch) return;
-        if (_pricedEpoch - b.baseEpoch > MAX_CATCHUP) {
-            b.base = bondFloor; // a long span of closes has reached the floor
-        } else {
-            uint256 base = b.base;
+        uint256 base = bondFloor; // a long span of closes has reached the floor
+        if (_pricedEpoch - b.baseEpoch <= MAX_CATCHUP) {
+            base = b.base;
+            uint256 sa; // S_a, read once, at the first fall that needs it
             for (uint64 ep = b.baseEpoch; ep < _pricedEpoch; ++ep) {
                 uint256 c = _closeAt[ep];
-                if (c != 0 && c < base) base = c;
+                if (c != 0 && c < base) {
+                    base = c;
+                    // At base from the epoch after this close.
+                    if (b.atBase == 0) {
+                        if (sa == 0) sa = _sOf(a, b) + 1;
+                        if (sa > c) b.atBase = ep + 2;
+                    }
+                }
             }
-            b.base = base;
+        } else if (b.atBase == 0 && _sOf(a, b) >= base) {
+            b.atBase = _pricedEpoch + 1;
         }
+        b.base = base;
         b.baseEpoch = _pricedEpoch;
+    }
+
+    /// @dev S_a: the wallet's filled bond, own and delegated (R6.30).
+    function _sOf(address a, BondState storage b) private view returns (uint256) {
+        return b.filled + stakes.delegated(a);
+    }
+
+    /// @dev Starts or ends the wallet's time at base when S_a crosses B_a (R6.34). Run after every write that moves its
+    ///      filled bond, its delegated UNB or its base, so `atBase` is exact.
+    function _track(address a) private {
+        BondState storage b = _bond[a];
+        if (b.joined && _sOf(a, b) >= b.base) {
+            if (b.atBase == 0) b.atBase = epoch() + 1;
+        } else if (b.atBase != 0) {
+            b.atBase = 0;
+        }
+    }
+
+    /// @notice Brings `wallet`'s base and its time at base up to now. Anyone may; the route stakes call it when the UNB
+    ///         delegated to the wallet moves.
+    function track(address wallet) external {
+        _accrue();
+        _foldBase(wallet);
+        _track(wallet);
+    }
+
+    /// @notice For R6.34's juror rule: the epoch since which `wallet`'s filled bond, own and delegated, has been at
+    ///         least its base price, plus one, as of its last write (zero: it isn't), and how many of its live entries
+    ///         serve `route`.
+    function jurorOf(address wallet, bytes32 route) external view returns (uint64 atBase, uint256 entriesOn) {
+        BondState storage b = _bond[wallet];
+        return (b.atBase, _onRoute[_routeKey(wallet, route)]);
+    }
+
+    function _routeKey(address who, bytes32 route) private view returns (bytes32) {
+        return keccak256(abi.encode(who, route, _bond[who].tenure));
+    }
+
+    /// @dev Counts an entry of `who`'s on `route` coming live (`up`) or ending, in its tenure now.
+    function _count(address who, bytes32 route, bool up) private {
+        bytes32 k = _routeKey(who, route);
+        if (up) ++_onRoute[k];
+        else --_onRoute[k];
     }
 
     /// @dev Records a wallet's join the first time it lists (R6.10), and again the first time after it left (R6.14): its
@@ -879,6 +936,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         b.left = false;
         b.joinedEpoch = epoch();
         b.baseEpoch = epoch(); // fold from this epoch's close onward (R6.10)
+        _track(who);
         emit Joined(who, b.joinedEpoch, jp);
     }
 
@@ -934,6 +992,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             if (ok) {
                 w = usdcIn;
                 b.filled += got;
+                _track(who);
                 emit BondWithheld(who, usdcIn, got, b.filled);
             } else {
                 emit WithholdSkipped(who, c, why);
@@ -986,8 +1045,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (msg.sender != address(listings)) revert NotAuthorized();
         Entry storage e = _entries[entryId];
         if (e.contributor != contributor) {
+            if (_isLive(e)) _count(e.contributor, _routeOf(e, entryId), false);
             _list(e, contributor);
             e.route = route;
+            _count(contributor, route, true);
         }
         e.domainHash = domainHash;
     }
@@ -1012,8 +1073,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         Entry storage e = _entries[entryId];
         if (_isLive(e)) revert EntryTaken();
         if (e.contributor != address(0) && e.contributor != msg.sender) revert EntryTaken();
-        bytes memory name = canonicalDomain(domain);
+        bytes memory name = _canon(domain);
         _list(e, msg.sender);
+        _count(msg.sender, _routeOf(e, entryId), true);
         e.domainHash = keccak256(name);
         emit EntryListed(entryId, msg.sender, string(name), description);
     }
@@ -1032,6 +1094,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (e.contributor != msg.sender) revert NotContributor();
         if (!_isLive(e)) revert EntryNotLive();
         e.live = false;
+        _count(msg.sender, _routeOf(e, entryId), false);
         emit EntryDelisted(entryId, msg.sender, 0);
     }
 
@@ -1050,8 +1113,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice The route an entry serves, whose pool its lines feed and whose verifiers they check (R6.25, R6.27).
-    function entryRoute(bytes32 entryId) external view returns (bytes32 route) {
-        route = _entries[entryId].route;
+    function entryRoute(bytes32 entryId) external view returns (bytes32) {
+        return _routeOf(_entries[entryId], entryId);
+    }
+
+    function _routeOf(Entry storage e, bytes32 entryId) private view returns (bytes32 route) {
+        route = e.route;
         if (route == 0) route = entryId;
     }
 
@@ -1105,6 +1172,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 rest = amount - f;
         if (!waiting || rest > u) rest = waiting ? u : 0;
         b.unbonding = u - rest;
+        _track(who);
         amount = f + rest;
         uint256 paid = reporter == address(0) ? 0 : amount * REPORTER_BPS / Bond.BPS;
         if (paid != 0) unb.safeTransfer(reporter, paid);
@@ -1160,29 +1228,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── domains
 
-    /// @notice A domain name in the one form escrow is keyed by: ASCII lowercase, without a
-    ///         trailing dot. Names must already be ASCII (an internationalised name in its
-    ///         punycode form): letters, digits, '-' and '_' in non-empty labels between dots.
-    function canonicalDomain(string calldata domain) public pure returns (bytes memory name) {
-        bytes calldata d = bytes(domain);
-        uint256 n = d.length;
-        if (n != 0 && d[n - 1] == ".") --n;
-        if (n == 0 || n > 253) revert BadDomain();
-        name = new bytes(n);
-        bool labelStart = true;
-        for (uint256 i; i < n; ++i) {
-            bytes1 c = d[i];
-            if (c == ".") {
-                if (labelStart) revert BadDomain();
-                labelStart = true;
-            } else {
-                if (c >= "A" && c <= "Z") c = bytes1(uint8(c) + 32);
-                else if (!((c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c == "-" || c == "_")) revert BadDomain();
-                labelStart = false;
-            }
-            name[i] = c;
-        }
-        if (labelStart) revert BadDomain();
+    /// @dev A domain's canonical form, as every spelling of one host is kept: the verifier's `canonicalDomain` (lowercase
+    ///      ASCII, no trailing dot), which lives there only for room under EIP-170.
+    function _canon(string calldata domain) private view returns (bytes memory) {
+        return FixedDNSSEC(dnssec).canonicalDomain(domain);
     }
 
     /// @notice Proves the wallet a domain's escrow is paid to (R4.14). Anyone may submit the proof: a DNSSEC chain, in
@@ -1194,7 +1243,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         that never proves keeps accruing (R4.16, OPEN). The name proven is the one claimed, exactly: a proof for
     ///         a domain says nothing about the hosts under it, each of which proves its own.
     function claimEscrow(string calldata domain, bytes calldata proof) external {
-        bytes memory name = canonicalDomain(domain);
+        bytes memory name = _canon(domain);
         bytes32 h = keccak256(name);
         (address wallet, uint32 inception) = _proven(name, proof);
         Site storage st = _sites[h];
@@ -1216,7 +1265,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Pays a domain's accrued escrow to its proven wallet, once `escrowWait` epochs have passed since that
     ///         wallet was proven. Anyone may.
     function releaseEscrow(string calldata domain) external nonReentrant {
-        bytes32 h = keccak256(canonicalDomain(domain));
+        bytes32 h = keccak256(_canon(domain));
         Site storage st = _sites[h];
         if (st.wallet == address(0)) revert DomainUnproven();
         if (epoch() < st.since + escrowWait) revert TooEarly();
@@ -1230,93 +1279,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice A domain's proven wallet, the epoch its escrow is released to it from, and the proof's inception; all
     ///         zero for a domain never proven.
     function siteOf(string calldata domain) external view returns (address wallet, uint64 releaseAt, uint32 inception) {
-        Site storage st = _sites[keccak256(canonicalDomain(domain))];
+        Site storage st = _sites[keccak256(_canon(domain))];
         if (st.wallet == address(0)) return (address(0), 0, 0);
         return (st.wallet, st.since + escrowWait, st.inception);
     }
 
-    /// @dev Checks a DNSSEC proof with the verifier and reads the wallet the proven record names for `name` (canonical,
-    ///      without the trailing dot), with the inception of the record's signature. The verifier's own reason is
-    ///      passed on when it refuses.
+    /// @dev Checks a DNSSEC proof with the verifier, which reads the wallet the proven record names for `name`
+    ///      (`FixedDNSSEC.walletOf`), with the inception of the record's signature. Its reasons are passed on.
     function _proven(bytes memory name, bytes calldata proof) private view returns (address wallet, uint32 inception) {
-        (bool ok, bytes memory ret) = dnssec.staticcall(bytes.concat(VERIFY_RRSET, proof));
-        bytes memory rrs;
-        assembly ("memory-safe") {
-            if iszero(ok) { revert(add(ret, 32), mload(ret)) }
-            // `(bytes rrs, uint32 inception)`, as the verifier encodes it.
-            rrs := add(add(ret, 32), mload(add(ret, 32)))
-            inception := mload(add(ret, 64))
-        }
-        bytes32 owner = keccak256(_recordName(name));
-        uint256 ownerLen = name.length + 12;
-        // Every record in the proven set must be a TXT record of class IN at the domain's own `_unbrowse` name: the
-        // verifier has already checked they share one name and one type, signed by the zone above it.
-        uint256 o;
-        uint256 n = rrs.length;
-        while (o < n) {
-            if (o + ownerLen + 10 > n || _hash(rrs, o, ownerLen) != owner) revert NotTheDomainsRecord();
-            o += ownerLen;
-            // type, class, TTL and RDATA length, then the record's character strings, each a length byte and its bytes.
-            if (_word(rrs, o) >> 224 != TXT_IN) revert NotTheDomainsRecord();
-            uint256 end = o + 10 + (_word(rrs, o + 8) >> 240);
-            if (end > n) revert NotTheDomainsRecord();
-            for (o += 10; o < end;) {
-                uint256 len = _word(rrs, o) >> 248;
-                ++o;
-                if (o + len > end) revert NotTheDomainsRecord();
-                if (len == 49 && bytes9(bytes32(_word(rrs, o))) == WALLET_KEY) {
-                    address w = _hexAddress(rrs, o + 9);
-                    if (wallet != address(0) && w != wallet) revert TwoWalletsInRecord();
-                    wallet = w;
-                }
-                o += len;
-            }
-        }
-        if (wallet == address(0)) revert NoWalletInRecord();
-    }
-
-    /// @dev The DNS wire form of `_unbrowse.<name>.`: each label after its length, ending in the root's empty label.
-    function _recordName(bytes memory name) private pure returns (bytes memory w) {
-        uint256 n = name.length;
-        w = bytes.concat(RECORD_LABEL, new bytes(1), name, new bytes(1));
-        uint256 at = 10; // where the current label's length goes
-        for (uint256 i; i <= n; ++i) {
-            if (i == n || name[i] == ".") {
-                if (11 + i - at > 64) revert BadDomain();
-                w[at] = bytes1(uint8(10 + i - at));
-                at = 11 + i;
-            }
-        }
-    }
-
-    /// @dev The 32 bytes of `b` from `at` (past its end, whatever memory follows; callers check lengths first).
-    function _word(bytes memory b, uint256 at) private pure returns (uint256 v) {
-        assembly ("memory-safe") {
-            v := mload(add(add(b, 32), at))
-        }
-    }
-
-    function _hash(bytes memory b, uint256 at, uint256 len) private pure returns (bytes32 h) {
-        assembly ("memory-safe") {
-            h := keccak256(add(add(b, 32), at), len)
-        }
-    }
-
-    /// @dev 40 hex digits, either case, as an address; anything else is no wallet.
-    function _hexAddress(bytes memory b, uint256 at) private pure returns (address) {
-        uint256 v;
-        for (uint256 i; i < 40; ++i) {
-            uint256 c = _word(b, at + i) >> 248;
-            unchecked {
-                uint256 d = c - 48; // a digit, or else past 9 (wrapping below '0')
-                if (d > 9) {
-                    d = (c | 32) - 87; // a letter of either case, a to f as 10 to 15
-                    if (d < 10 || d > 15) revert NoWalletInRecord();
-                }
-                v = v << 4 | d;
-            }
-        }
-        return address(uint160(v));
+        return FixedDNSSEC(dnssec).walletOf(name, proof);
     }
 
     // ─────────────────────────────────────────────────────────────── claims
@@ -1432,9 +1403,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         // only while stake counts on the route, and otherwise the entry is paid it too. The line may be a check on the
         // route for the entry's contributor and for the payer (R6.27, R6.29), whoever submits it; the route stakes judge.
         uint256 toContributor = amount * CONTRIB_PCT / 100;
-        bytes32 route = e.route;
-        if (route == 0) route = line.entryId;
-        uint256 pooled = stakes.line(route, Bond.poolPart(toContributor), contributor, v.payer, line.entryId, amount);
+        bytes32 route = _routeOf(e, line.entryId);
+        uint256 pooled = stakes.line(route, Bond.poolPart(toContributor), contributor, v.payer);
         if (toContributor > pooled) _earn(contributor, toContributor - pooled, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves). It joins the burn

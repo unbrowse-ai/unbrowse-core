@@ -28,15 +28,13 @@ interface IBurnableToken {
 ///         were revealed and a majority found it accidental; otherwise the burn stands. A vote never convicts, never
 ///         forfeits and never marks anyone a proof didn't.
 ///
-///         **Who may vote.** A wallet whose filled bond is at least its base price and which joined at least
-///         `JUROR_EPOCHS` ago, with no mark, no stake on the route (staked, cooling or frozen), not the fraudster, and
-///         whose entries served passed lines claimed from at least `JUROR_PAYERS` distinct payers. One vote per wallet,
-///         which on a chain with an identity registry is one per identity owner (R6.21).
+///         **Who may vote.** A wallet whose filled bond, own and delegated, has been at least its base price for
+///         `JUROR_EPOCHS` (Settlement starts and ends that time whenever `S_a` crosses `B_a`), with no mark, no stake on
+///         the route (staked, cooling or frozen), no live entry on it (Settlement counts each wallet's entries per route
+///         as they are listed and end), not the fraudster, and whose entries served passed lines claimed from at least
+///         `JUROR_PAYERS` distinct payers. One vote per wallet, which on a chain with an identity registry is one per
+///         identity owner (R6.21).
 /// @dev   Made by RouteStakes in its constructor. Only RouteStakes may be told to convict or decide, and only by this.
-///         What isn't checked of the juror rule (README §12): that the bond stayed at its base for the whole
-///         `JUROR_EPOCHS` (the chain keeps no history of it; joining that long ago and being filled now is read
-///         instead), and that the juror has no entry on the route (Settlement keeps no index of entries by wallet and
-///         route; its stake there is checked).
 contract FraudCourt {
     using SafeERC20 for IERC20;
 
@@ -95,6 +93,8 @@ contract FraudCourt {
     error BadVote();
     error NotThePayer();
     error NotACheck();
+    error NotThisEntry();
+    error BadTerms();
 
     constructor(RouteStakes stakes_) {
         stakes = stakes_;
@@ -194,26 +194,31 @@ contract FraudCourt {
 
     // ─────────────────────────────────────────────────────────────── checks from a fresh payer (§73.5 item 5)
 
-    /// @notice A check from a fresh payer wallet: the payer, the caller, claims its own passed line, which pays the
-    ///         payees exactly as any claim does, and the line checks the line's route for `staker`, whose signature over
-    ///         the payer (`stakes.payerDigest`) links the two only now. It counts under the rules any check does: it pays
-    ///         another identity's entry, at least at that contributor's published price. This lives here, not in
-    ///         RouteStakes, only because RouteStakes has no room left under EIP-170.
+    /// @notice A check (R6.29): the payer, the caller, claims its own passed line, which pays the payees exactly as any
+    ///         claim does, and the line checks the line's route for `staker`, whose signature over the payer
+    ///         (`stakes.payerDigest`) links the two only now, so the payer may be a fresh wallet (§73.5 item 5). The
+    ///         claim carries the entry's signed listing `listing`, its contributor's signature and its terms in full:
+    ///         the line counts only if it pays another identity's entry at least the price those terms list
+    ///         (`Listings.listedPrice`, §73.5 item 2). This lives here, not in RouteStakes, only for room under EIP-170.
     function check(
         LeanSettlement.Voucher calldata v,
         bytes calldata agentSig,
         LeanSettlement.Line calldata l,
         bytes32[] calldata proof,
         address staker,
-        bytes calldata stakerSig
+        bytes calldata stakerSig,
+        Listings.Listing calldata listing,
+        bytes calldata listingSig,
+        bytes calldata terms
     ) external {
         if (msg.sender != v.payer) revert NotThePayer();
         if (!SignatureChecker.isValidSignatureNow(staker, stakes.payerDigest(staker, v.payer), stakerSig)) {
             revert BadSignature();
         }
         LeanSettlement s = stakes.settlement();
-        (address contributor,, uint256 fee,) = s.entry(l.entryId);
-        if (contributor == staker || contributor == v.payer || l.amount < fee) revert NotACheck();
+        (address contributor,,,) = s.entry(l.entryId);
+        uint256 price = listedPrice(l.entryId, listing, listingSig, terms);
+        if (contributor == staker || contributor == v.payer || l.amount < price || l.amount == 0) revert NotACheck();
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
         bytes[] memory sigs = new bytes[](1);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
@@ -223,19 +228,126 @@ contract FraudCourt {
         stakes.checkFor(s.entryRoute(l.entryId), staker, l.entryId, v.payer);
     }
 
+    /// @notice The checks of a `Listings.showAndClaim` that has just claimed `lines` (R6.27, R6.29), called by Listings
+    ///         alone with that call's own arguments. A line on the entry a listing shown is for, whose terms are given
+    ///         and list a price, paid by another identity at least that price, checks the line's route for its payer.
+    ///         Terms that aren't the entry's signed listing's, or list no price, check nothing.
+    function showChecks(
+        Listings.Shown[] calldata shown,
+        bytes[] calldata terms,
+        LeanSettlement.Voucher[] calldata vs,
+        bytes[] calldata,
+        LeanSettlement.Line[] calldata lines,
+        bytes32[][] calldata
+    ) external {
+        LeanSettlement s = stakes.settlement();
+        Listings L = s.listings();
+        if (msg.sender != address(L)) revert NotThePayer();
+        for (uint256 i; i < shown.length; ++i) {
+            if (terms[i].length == 0) continue;
+            Listings.Listing calldata l = shown[i].listing;
+            bytes32 id = L.entryIdOf(l.contentId);
+            if (_priced(id, l, shown[i].sig, terms[i]) != 3) continue;
+            (bool ok, uint256 price) = _price(terms[i]);
+            if (!ok) continue;
+            (address c,,,) = s.entry(id);
+            bytes32 route = s.entryRoute(id);
+            for (uint256 j; j < lines.length; ++j) {
+                address p = vs[j].payer;
+                if (lines[j].entryId == id && p != c && lines[j].amount >= price && lines[j].amount != 0) {
+                    stakes.checkFor(route, p, id, p);
+                }
+            }
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────── the listed price (R6.29, §73.5 item 2)
+
+    /// @notice The price `entryId`'s signed listing `l` lists, read from its terms in full, `terms`: the canonical bytes
+    ///         the listing's `terms` hash commits to (`unbrowse-node/app/src/listing.rs`, `SignedListing::terms_hash`).
+    ///         The listing must be the entry's: of its content (an entry credited from a listing), or of the route an
+    ///         entry `listEntry` made is for, and signed by the entry's contributor. A copy signed by anyone else, or
+    ///         terms that aren't the ones signed, are refused, so a check can't name a cheaper price than the listed one.
+    function listedPrice(bytes32 entryId, Listings.Listing calldata l, bytes calldata sig, bytes calldata terms)
+        public
+        view
+        returns (uint256)
+    {
+        uint256 kind = _priced(entryId, l, sig, terms);
+        if (kind == 0) revert NotThisEntry();
+        if (kind == 1) revert BadTerms();
+        if (kind == 2) revert BadSignature();
+        return priceOf(terms);
+    }
+
+    /// @dev 3 when `l` is `entryId`'s listing, signed by its contributor, with `terms` its terms; else why not: 0 the
+    ///      listing is for another entry, 1 the terms aren't the ones signed, 2 the signature isn't the contributor's.
+    function _priced(bytes32 entryId, Listings.Listing calldata l, bytes calldata sig, bytes calldata terms)
+        private
+        view
+        returns (uint256)
+    {
+        LeanSettlement s = stakes.settlement();
+        Listings L = s.listings();
+        if (L.entryIdOf(l.contentId) != entryId && L.routeKeyOf(l.routeId) != entryId) return 0;
+        if (keccak256(terms) != l.terms) return 1;
+        (address c,,,) = s.entry(entryId);
+        if (c == address(0) || L.walletOf(l.agentId) != c || !SignatureChecker.isValidSignatureNow(c, L.digest(l), sig)) {
+            return 2;
+        }
+        return 3;
+    }
+
+    /// @notice The price a listing's terms list, in USDC's smallest unit. Terms are canonical JSON: keys sorted, no space,
+    ///         strings escaped as serde_json writes them. So they start with the description, a string, and the price
+    ///         object comes next, its first key `amount`, a decimal string, then `currency`, which must be USDC:
+    ///         `{"description":"…","price":{"amount":"1000","currency":"USDC",…},…}`. A listing whose terms name no
+    ///         amount lists no price a check can be held to, and is refused.
+    function priceOf(bytes calldata t) public pure returns (uint256 p) {
+        bool ok;
+        (ok, p) = _price(t);
+        if (!ok) revert BadTerms();
+    }
+
+    function _price(bytes calldata t) private pure returns (bool, uint256 p) {
+        uint256 n = t.length;
+        if (n < 16 || bytes16(t[:16]) != bytes16('{"description":"')) return (false, 0);
+        // The description's closing quote: inside a string every quote and backslash is escaped by a backslash.
+        uint256 i = 16;
+        while (true) {
+            if (i >= n) return (false, 0);
+            bytes1 c = t[i];
+            if (c == '"') break;
+            i += c == "\\" ? 2 : 1;
+        }
+        if (i + 21 > n || bytes21(t[i:i + 21]) != bytes21('","price":{"amount":"')) return (false, 0);
+        i += 21;
+        uint256 j = i;
+        while (j < n && t[j] >= "0" && t[j] <= "9" && j - i < 39) {
+            p = p * 10 + (uint8(t[j]) - 48);
+            ++j;
+        }
+        // One written form: digits only, no leading zero, small enough not to overflow.
+        if (j == i || j - i > 38 || (t[i] == "0" && j - i > 1)) return (false, 0);
+        if (j + 19 > n || bytes19(t[j:j + 19]) != bytes19('","currency":"USDC"')) return (false, 0);
+        return (true, p);
+    }
+
     // ─────────────────────────────────────────────────────────────── the vote (R6.34)
 
     /// @notice Whether `juror` may vote on case `pair` now.
     function isJuror(bytes32 pair, address juror) public view returns (bool) {
         Case storage C = cases[pair];
         if (C.fraudster == address(0) || juror == C.fraudster) return false;
-        (uint256 filled, uint256 base,, uint64 joinedEpoch,,, bool left) = stakes.settlement().bondOf(juror);
-        if (left || base == 0 || filled < base || joinedEpoch + JUROR_EPOCHS > _epoch()) return false;
+        LeanSettlement s = stakes.settlement();
+        (,,,,,, bool left) = s.bondOf(juror);
+        (uint64 atBase, uint256 entries) = s.jurorOf(juror, C.route);
+        if (left || atBase == 0 || atBase - 1 + JUROR_EPOCHS > _epoch() || entries != 0) return false;
         if (stakes.marked(juror) || stakes.payersOf(juror) < JUROR_PAYERS) return false;
         (uint256 staked,,) = stakes.stakeOf(C.route, juror);
-        (,,, uint256 cool,) = stakes.checkOf(C.route, juror);
-        (uint256 frozen,) = stakes.frozenOf(C.route, C.proof, juror);
-        return staked == 0 && cool == 0 && frozen == 0;
+        (,, uint256 cool,) = stakes.checkOf(C.route, juror);
+        (uint256 frozen,, bool pending) = stakes.frozenOf(C.route, C.proof, juror);
+        return staked == 0 && cool == 0 && frozen == 0 && !pending;
     }
 
     /// @notice What a juror commits to: its vote, a salt, and itself.

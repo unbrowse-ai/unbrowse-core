@@ -3,6 +3,8 @@ pragma solidity 0.8.28;
 
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
+import {FraudCourt} from "./FraudCourt.sol";
+import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 
 /// @dev The one call this contract makes of an ERC-8004 IdentityRegistry: who holds an identity now.
 interface IIdentityRegistry {
@@ -92,6 +94,7 @@ contract Listings {
     error BadIdentity();
     error NotEarlier();
     error NotCredited();
+    error LengthMismatch();
 
     constructor(LeanSettlement settlement_, IIdentityRegistry identity_) {
         settlement = settlement_;
@@ -117,18 +120,33 @@ contract Listings {
     }
 
     /// @notice A first claim: credits the listings shown, then claims the lines (`LeanSettlement.claimBatch`), in one
-    ///         transaction. Lines on contents already credited need no listing.
+    ///         transaction. Lines on contents already credited need no listing. Each listing shown carries its terms in
+    ///         full (`terms[i]`, the bytes its `terms` hash commits to), so the claim carries the listed price (R6.29): a
+    ///         line on the entry a listing shown is for, paid by another identity at least that price, checks the
+    ///         line's route for its payer (R6.27). Empty terms, or terms that aren't the entry's signed listing's or list
+    ///         no price (`FraudCourt.listedPrice`), check nothing, and the lines are claimed all the same.
     function showAndClaim(
         Shown[] calldata shown,
+        bytes[] calldata terms,
         LeanSettlement.Voucher[] calldata vs,
         bytes[] calldata agentSigs,
         LeanSettlement.Line[] calldata lines,
         bytes32[][] calldata proofs
     ) external {
+        if (terms.length != shown.length) revert LengthMismatch();
         for (uint256 i; i < shown.length; ++i) {
             _offer(shown[i], false);
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
+        // The court reads the listed prices and records the checks (`FraudCourt.showChecks`), from this call's own
+        // arguments: forwarded as they came, for room under the initcode limit of Settlement, which deploys this.
+        (bool ok, bytes memory why) =
+            address(settlement.stakes().court()).call(bytes.concat(FraudCourt.showChecks.selector, msg.data[4:]));
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(why, 32), mload(why))
+            }
+        }
     }
 
     function _offer(Shown calldata x, bool correcting) private {
@@ -153,7 +171,7 @@ contract Listings {
         address wallet = walletOf(l.agentId);
         if (!SignatureChecker.isValidSignatureNow(wallet, d, x.sig)) revert BadSignature();
         _place[id] = Place(at, leaf);
-        settlement.creditEntry(id, wallet, keccak256(settlement.canonicalDomain(l.site)), routeKeyOf(l.routeId));
+        settlement.creditEntry(id, wallet, keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site)), routeKeyOf(l.routeId));
         emit Credited(id, wallet, x.root, at, leaf, previous);
     }
 

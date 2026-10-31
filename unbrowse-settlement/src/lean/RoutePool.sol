@@ -39,13 +39,20 @@ import {Bond} from "./Bond.sol";
 ///
 ///         **Backers answer for what they reviewed (R6.31, §73.5 item 1).** A proof about entry `e` on route `r` opens
 ///         proof `k` on the route (`openProof`), with the fraud's epoch `F`. It reaches a wallet's stake on `r` only if
-///         the wallet's last check on `r` went through `e` and was in the `CHECK_EVERY` epochs up to `F` (its lapse is
-///         past `F`), and it takes the stake the wallet had on `r` at `F`: its stake, and what it took off and was still
-///         cooling at `F`. A record keeps that state until it is next touched, so the first touch after the proof, or
-///         `register`, which anyone may call, judges it then and freezes what the proof reaches (`frozen`). Nothing
-///         loops: each record is judged once, against the proof on the entry its last check went through
-///         (`proofOf`). Freezing ends when the vote does (`Proof.until`); the court then decides the proof, and
-///         `unfreeze` returns each backer's frozen stake to be burned, up to the cap pro rata, or released.
+///         one of the wallet's checks through `e` was in the `CHECK_EVERY` epochs up to `F`, whatever entries its later
+///         checks went through, and it takes the stake the wallet had on `r` at `F`: its stake, and what it took off and
+///         was still cooling at `F`. Each check is kept per wallet, route and entry (`checks`, one slot): the first and
+///         last epoch of the run of checks through the entry the last one ends (each within `CHECK_EVERY` of the one
+///         before), and of the run before it. A check in the window up to `F` is then read exactly while the wallet's
+///         checks through `e` after it broke off for longer than `CHECK_EVERY` at most once, which a wallet that later
+///         checks only other entries never does.
+///
+///         A proof judges a record once (`frozen[r][k][w]`), in O(1): `register(r, w, k)`, which anyone may call, judges
+///         it against proof `k`; a wallet's own write judges it against the route's latest proof, and a check through
+///         `e` against the proof about `e` before it is recorded. What the proof reaches is frozen with what it had
+///         earned on the route and not taken (§73.5 item 6: held, not burned). Freezing ends when the vote does
+///         (`Proof.until`); the court then decides the proof, and `unfreeze` returns each backer's frozen stake to be
+///         burned, up to the cap pro rata, or released, and its held earnings burned or paid back to its record.
 library RoutePool {
     /// @notice A check keeps stake counting for this many epochs (R6.27, `route_pool.check_every`).
     uint64 internal constant CHECK_EVERY = 4;
@@ -68,12 +75,26 @@ library RoutePool {
         uint64 warmEpoch;
         uint64 lapse; // the epoch the stake leaves Σ_r at; zero means never checked. The last check was `lapse − 4`.
         uint32 gen; // the wallet's generation this record belongs to
-        uint32 seen; // the route's proofs this record has been judged against
         uint64 coolUntil; // the epoch the cooling stake is free from
         uint128 cool; // stake taken off the route and still cooling: assigned, earning nothing, still forfeitable
         uint128 owed; // earned and not yet taken
         uint256 debt; // the route's running sum at this record's last checkpoint
-        bytes32 via; // the entry the wallet's last check on the route went through (§73 review: a narrower scope)
+    }
+
+    /// @notice One wallet's checks through one entry on one route (R6.31), in one slot, each kept as
+    ///         `epoch + CHECK_EVERY`, so zero is none: the first and last of the run of checks the last one ends (each
+    ///         within CHECK_EVERY of the one before), and the first and last of the run before it.
+    struct Seen {
+        uint64 first;
+        uint64 last;
+        uint64 prevFirst;
+        uint64 prevLast;
+    }
+
+    /// @notice What a proof froze of one wallet's: its stake, and what it had earned on the route and not taken.
+    struct Frozen {
+        uint128 stake;
+        uint128 usdc;
     }
 
     /// @notice A fraud proof about an entry on a route (R6.31).
@@ -98,11 +119,13 @@ library RoutePool {
         mapping(bytes32 => mapping(uint32 => Proof)) proofs;
         /// @dev route => entry => the proof about it (zero: none).
         mapping(bytes32 => mapping(bytes32 => uint32)) proofOf;
-        /// @dev route => proof => wallet => its stake the proof froze.
-        mapping(bytes32 => mapping(uint32 => mapping(address => uint256))) frozen;
+        /// @dev route => proof => wallet => its stake the proof froze, and its earnings there, held.
+        mapping(bytes32 => mapping(uint32 => mapping(address => Frozen))) frozen;
+        /// @dev route => wallet => entry => its checks through the entry (R6.31).
+        mapping(bytes32 => mapping(address => mapping(bytes32 => Seen))) checks;
         /// @dev Σ frozen per wallet: part of `assigned`, neither counting nor free.
         mapping(address => uint256) frozenTotal;
-        /// @dev USDC the books took to burn (a frozen backer's earnings on the route), for the owner to hand on.
+        /// @dev USDC the books took to burn (a burned backer's held earnings), for the owner to hand on.
         uint256 burnUsdc;
         /// @dev Σ_r (σ_{a,r} + cooling_{a,r}): what the wallet has locked on routes. At most its bond when assigned.
         mapping(address => uint256) assigned;
@@ -124,21 +147,15 @@ library RoutePool {
 
     // ─────────────────────────────────────────────────────────────── claims
 
-    /// @notice A claimed passed line on route `r` that `via` served for `contributor`, paid for by `payer`: adds its
+    /// @notice A claimed passed line on route `r` served by an entry of `contributor`'s, paid for by `payer`: adds its
     ///         pool part `p` to the pool and returns what went there, `p` when stake counts on the route, else zero, and
-    ///         then the entry is paid it (R6.25). Then the line is a check on `r` for both wallets (R6.27, R6.29).
-    ///         The line is a check for the contributor only when another identity paid for it, and for the payer only
-    ///         when the caller found it paid another identity's entry at its listed price (`payerChecks`, §73.5 item 2).
-    function line(
-        Book storage bk,
-        bytes32 r,
-        uint256 p,
-        address contributor,
-        address payer,
-        bytes32 via,
-        bool payerChecks,
-        uint64 now_
-    ) internal returns (uint256 took) {
+    ///         then the entry is paid it (R6.25). When another identity paid, the line is a check on `r` for the
+    ///         contributor, by serving (R6.27). It is a check for its payer only through `check`, from a claim that
+    ///         carried the entry's signed listing and paid its listed price (R6.29).
+    function line(Book storage bk, bytes32 r, uint256 p, address contributor, address payer, uint64 now_)
+        internal
+        returns (uint256 took)
+    {
         Route storage R = _fold(bk, r, now_);
         uint256 total = R.total;
         if (total != 0 && p != 0) {
@@ -147,13 +164,29 @@ library RoutePool {
             took = p;
         }
         if (payer == contributor) return took;
-        _check(bk, r, R, contributor, via, now_);
-        if (payerChecks) _check(bk, r, R, payer, via, now_);
+        Stake storage s = bk.stakes[r][contributor];
+        if ((s.amount != 0 || s.warm != 0) && s.gen == bk.gen[contributor]) _renew(bk, r, R, s, now_);
     }
 
-    /// @notice A check on `r` for `who` through `via`, made by a payer wallet `who` linked to itself (§73.5 item 5).
+    /// @notice A check on `r` through entry `via` for `who` (R6.27, R6.29): a passed line it paid, or a payer wallet it
+    ///         linked to itself paid (§73.5 item 5), another identity's entry at its listed price. Recorded per entry
+    ///         (R6.31), after the proof about `via`, if any, has judged the record as it stood.
     function check(Book storage bk, bytes32 r, address who, bytes32 via, uint64 now_) internal {
-        _check(bk, r, _fold(bk, r, now_), who, via, now_);
+        Route storage R = _fold(bk, r, now_);
+        Stake storage s = bk.stakes[r][who];
+        // A check for a wallet with no stake on the route changes nothing.
+        if ((s.amount == 0 && s.warm == 0) || s.gen != bk.gen[who]) return;
+        uint32 k = bk.proofOf[r][via];
+        if (k != 0 && _judge(bk, r, R, s, who, k, now_)) return;
+        Seen storage c = bk.checks[r][who][via];
+        uint64 u = now_ + CHECK_EVERY;
+        uint64 last = c.last;
+        if (last != u) {
+            // A check more than CHECK_EVERY after the last through the entry starts a new run.
+            if (last == 0 || u - last > CHECK_EVERY) (c.prevFirst, c.prevLast, c.first) = (c.first, last, u);
+            c.last = u;
+        }
+        _renew(bk, r, R, s, now_);
     }
 
     /// @notice Whether `who` has stake on `r`: a check for a wallet with none changes nothing.
@@ -162,16 +195,10 @@ library RoutePool {
         return s.amount != 0 || s.warm != 0;
     }
 
-    /// @dev A check on `r` for `who`: its stake there counts through `now + CHECK_EVERY − 1`; stake that wasn't counting
-    ///      warms, counting from this epoch's close. Costs one read for a wallet with no stake on the route.
-    function _check(Book storage bk, bytes32 r, Route storage R, address who, bytes32 via, uint64 now_) private {
-        Stake storage s = bk.stakes[r][who];
-        if (s.amount == 0 && s.warm == 0) return;
-        if (s.gen != bk.gen[who]) return;
-        // A proof since the record was last touched judges it first, on its state before this check.
-        if (s.seen != R.proofs && _judge(bk, r, R, s, who, now_)) return;
+    /// @dev A check on `r` for the record `s`: its stake there counts through `now + CHECK_EVERY − 1`; stake that wasn't
+    ///      counting warms, counting from this epoch's close.
+    function _renew(Book storage bk, bytes32 r, Route storage R, Stake storage s, uint64 now_) private {
         uint64 to = now_ + CHECK_EVERY;
-        if (s.via != via) s.via = via;
         uint64 L = s.lapse;
         if (L == to) return; // checked already this epoch
         _sync(bk, r, R, s, now_);
@@ -277,39 +304,56 @@ library RoutePool {
         bk.proofs[r][k] = Proof(epoch, until, 0, entry, 0, uint128(cap));
     }
 
-    /// @notice Judges `who`'s record on `r` against the proofs opened since it was last touched (anyone may).
-    function register(Book storage bk, bytes32 r, address who, uint64 now_) internal {
+    /// @notice Judges `who`'s record on `r` against proof `k` (anyone may): freezes what the proof reaches, once.
+    function register(Book storage bk, bytes32 r, address who, uint32 k, uint64 now_) internal {
         Route storage R = _fold(bk, r, now_);
         Stake storage s = bk.stakes[r][who];
-        if (s.seen != R.proofs && s.gen == bk.gen[who]) _judge(bk, r, R, s, who, now_);
+        if (s.gen == bk.gen[who]) _judge(bk, r, R, s, who, k, now_);
     }
 
-    /// @dev Judges an untouched record against the proof about the entry its last check went through. When that proof
-    ///      is still freezing, the check was within `CHECK_EVERY` epochs up to the fraud and the record had stake then,
-    ///      the stake leaves the route and is frozen, with what was still cooling at the fraud, and what it had earned on
-    ///      the route is burned. Returns whether it froze anything.
-    function _judge(Book storage bk, bytes32 r, Route storage R, Stake storage s, address who, uint64 now_)
+    /// @dev Whether one of the checks `c` through an entry fell in the `CHECK_EVERY` epochs up to the fraud's epoch `F`,
+    ///      exactly as far as the two runs kept go: a run holds such a check if and only if it began by `F` and its last
+    ///      check is after `F − CHECK_EVERY` (each check in a run is within CHECK_EVERY of the one before, so its last
+    ///      check by `F` is in the window).
+    function _reached(Seen storage c, uint64 F) private view returns (bool) {
+        uint64 top = F + CHECK_EVERY;
+        (uint64 first, uint64 last, uint64 pf, uint64 pl) = (c.first, c.last, c.prevFirst, c.prevLast);
+        return (first <= top && last > F) || (pf <= top && pl > F);
+    }
+
+    /// @dev What proof `k` would freeze of `who`'s record `s` on `r` now: nothing once judged, after the vote, or when no
+    ///      check of the wallet's through the proof's entry fell in the window up to the fraud; else its stake on the
+    ///      route and what was still cooling at the fraud.
+    function _reach(Book storage bk, bytes32 r, Stake storage s, address who, uint32 k, uint64 now_)
+        private
+        view
+        returns (uint256)
+    {
+        Proof storage P = bk.proofs[r][k];
+        uint64 F = P.epoch;
+        if (now_ >= P.until || bk.frozen[r][k][who].stake != 0 || !_reached(bk.checks[r][who][P.entry], F)) return 0;
+        return uint256(s.amount) + s.warm + (s.coolUntil > F ? s.cool : 0);
+    }
+
+    /// @dev Judges the record against proof `k`: what the proof reaches leaves the route and is frozen, with what was
+    ///      still cooling at the fraud, and what it had earned on the route is held with it (§73.5 item 6). Returns
+    ///      whether it froze anything.
+    function _judge(Book storage bk, bytes32 r, Route storage R, Stake storage s, address who, uint32 k, uint64 now_)
         private
         returns (bool)
     {
-        uint32 seen = s.seen;
-        s.seen = R.proofs;
-        uint32 k = bk.proofOf[r][s.via];
-        if (k <= seen) return false;
-        Proof storage P = bk.proofs[r][k];
-        if (now_ >= P.until || s.lapse <= P.epoch) return false;
+        if (k == 0 || _reach(bk, r, s, who, k, now_) == 0) return false;
         _sync(bk, r, R, s, now_);
         uint256 live = uint256(s.amount) + s.warm;
-        uint256 coolIn = s.coolUntil > P.epoch ? s.cool : 0;
+        uint256 coolIn = s.coolUntil > bk.proofs[r][k].epoch ? s.cool : 0;
         uint256 x = live + coolIn;
-        if (x == 0) return false;
         if (s.lapse > now_) {
             R.total -= s.amount;
             R.warming -= s.warm;
             bk.lapsing[r][s.lapse] -= live;
         }
-        bk.burnUsdc += s.owed;
-        R.held -= uint96(s.owed);
+        uint128 owed = s.owed;
+        R.held -= uint96(owed);
         s.owed = 0;
         if (coolIn != 0) {
             s.cool = 0;
@@ -318,9 +362,9 @@ library RoutePool {
         s.amount = 0;
         s.warm = 0;
         s.lapse = 0;
-        bk.frozen[r][k][who] = x;
+        bk.frozen[r][k][who] = Frozen(uint128(x), owed);
         bk.frozenTotal[who] += x;
-        P.frozen += uint128(x);
+        bk.proofs[r][k].frozen += uint128(x);
         return true;
     }
 
@@ -331,16 +375,33 @@ library RoutePool {
 
     /// @notice Unfreezes `who`'s stake frozen by proof `k` of `r` once the proof is decided. It leaves the wallet's
     ///         assignment; returns what of it is burned: none when the backers are spared, else its share of the cap,
-    ///         pro rata over all the proof froze (§73.5 item 1).
-    function unfreeze(Book storage bk, bytes32 r, uint32 k, address who) internal returns (uint256 burn, uint64 until) {
+    ///         pro rata over all the proof froze (§73.5 item 1). Its held earnings are paid back to its record on the
+    ///         route when spared, to be taken as any earnings are, and burned otherwise (R6.34).
+    function unfreeze(Book storage bk, bytes32 r, uint32 k, address who, uint64 now_)
+        internal
+        returns (uint256 burn, uint64 until)
+    {
         Proof storage P = bk.proofs[r][k];
-        uint256 x = bk.frozen[r][k][who];
+        Frozen memory f = bk.frozen[r][k][who];
+        uint256 x = f.stake;
         if (P.state == 0 || x == 0) revert NotDecided();
-        bk.frozen[r][k][who] = 0;
+        delete bk.frozen[r][k][who];
         bk.frozenTotal[who] -= x;
         bk.assigned[who] -= x;
-        if (P.state == 1) burn = P.frozen <= P.cap ? x : x * P.cap / P.frozen;
         until = P.until;
+        if (P.state == 1) {
+            burn = P.frozen <= P.cap ? x : x * P.cap / P.frozen;
+            bk.burnUsdc += f.usdc;
+        } else if (f.usdc != 0) {
+            Route storage R = _fold(bk, r, now_);
+            Stake storage s = bk.stakes[r][who];
+            if (s.gen == bk.gen[who]) {
+                s.owed += f.usdc;
+                R.held += uint96(f.usdc);
+            } else {
+                bk.burnUsdc += f.usdc; // the backer was itself convicted since: its earnings go with its bond
+            }
+        }
     }
 
     /// @notice Takes the fraudster's void record on `r` out of the route's books, anyone may; returns what it had
@@ -364,7 +425,6 @@ library RoutePool {
         s.coolUntil = 0;
         s.owed = 0;
         s.gen = bk.gen[who];
-        s.seen = R.proofs;
     }
 
     // ─────────────────────────────────────────────────────────────── reading
@@ -378,7 +438,7 @@ library RoutePool {
     {
         Route storage R = bk.routes[r];
         Stake storage s = bk.stakes[r][who];
-        if (s.gen != bk.gen[who] || frozenNext(bk, r, who, now_)) return (0, false, 0);
+        if (s.gen != bk.gen[who]) return (0, false, 0);
         staked = uint256(s.amount) + s.warm;
         uint64 L = s.lapse;
         uint256 acc = R.acc;
@@ -393,17 +453,12 @@ library RoutePool {
         counted = L > now_ && (s.amount != 0 || (s.warm != 0 && s.warmEpoch < now_));
     }
 
-    /// @notice Whether `who`'s stake on `r` is reached by a proof opened since it was last touched, and so is frozen at
-    ///         its next touch: it reads as staked nowhere meanwhile.
-    function frozenNext(Book storage bk, bytes32 r, address who, uint64 now_) internal view returns (bool) {
-        Route storage R = bk.routes[r];
+    /// @notice What proof `k` on `r` would freeze of `who`'s stake if it were judged now: zero once it was judged, when
+    ///         the vote is over, or when no check of the wallet's through the proof's entry fell in the window.
+    function reach(Book storage bk, bytes32 r, address who, uint32 k, uint64 now_) internal view returns (uint256) {
         Stake storage s = bk.stakes[r][who];
-        if (s.seen == R.proofs) return false;
-        uint32 k = bk.proofOf[r][s.via];
-        if (k <= s.seen) return false;
-        Proof storage P = bk.proofs[r][k];
-        return now_ < P.until && s.lapse > P.epoch
-            && (s.amount != 0 || s.warm != 0 || (s.cool != 0 && s.coolUntil > P.epoch));
+        if (k == 0 || s.gen != bk.gen[who]) return 0;
+        return _reach(bk, r, s, who, k, now_);
     }
 
     /// @notice Route `r`'s counted stake as of `now_` (warmed stake in, lapsed stake out), stake still warming, its
@@ -495,7 +550,8 @@ library RoutePool {
             s.lapse = 0;
             s.debt = R.acc;
         }
-        if (s.seen != R.proofs) _judge(bk, r, R, s, who, now_);
+        // A write of the wallet's own is judged against the route's latest proof first (`register` judges any other).
+        _judge(bk, r, R, s, who, R.proofs, now_);
         _sync(bk, r, R, s, now_);
     }
 }

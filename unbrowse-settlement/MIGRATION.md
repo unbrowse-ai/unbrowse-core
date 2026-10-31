@@ -101,10 +101,11 @@ Adopted by the owner on 31 October 2026, with the red-team amendments of §73.5.
 - **Anyone stakes on any route (R6.24).** The 20-line gate (`POOL_GATE`, the entry's `passed` count, `qualify`,
   `disqualify`, `gatesOf`) is gone. `entryRoute` answers the route alone.
 - **Checks and lapses (R6.27, R6.29).** Stake counts while the wallet checks the route: within 4 epochs, its entry served
-  a claimed passed line another identity paid, or it paid another identity's entry there at least at that contributor's
-  `feeOf` and the line was claimed. Lapses are exact and O(1): stake bucketed by lapse epoch, the running sum recorded
-  per bucket, at most four buckets folded per touch however long a route sat idle. Settlement passes the payer, entry
-  and amount through the existing per-line call (`RouteStakes.line`).
+  a claimed passed line another identity paid, or it paid another identity's entry there at least the price in that
+  entry's signed listing, and the claim carried the listing and its terms (`FraudCourt.check`, `Listings.showAndClaim`).
+  Lapses are exact and O(1): stake bucketed by lapse epoch, the running sum recorded per bucket, at most four buckets
+  folded per touch however long a route sat idle. Settlement passes the route, contributor and payer through the
+  existing per-line call (`RouteStakes.line`). `showAndClaim` gains a `terms` argument beside the listings shown.
 - **Cooling (§73.5 item 7).** Stake taken off a route cools, assigned and earning nothing, for `claims.unbond` before
   `release` frees it; `leave` waits for it.
 - **Delegation (R6.30).** Vaults in RouteStakes: shares, a running sum per share for the delegators' `(1 − κ)·D/B`, a
@@ -112,10 +113,12 @@ Adopted by the owner on 31 October 2026, with the red-team amendments of §73.5.
   Delegated UNB counts in the bond for withholding, staking and `requestUnbond`.
 - **FraudCourt (R6.15 (a), R6.16, R6.34).** New, made by RouteStakes's constructor. Committed proofs revealed after an
   epoch; conviction forfeits the whole bond, delegated UNB, vesting claims and pool earnings; 25% of the own bond to the
-  earliest commitment revealed, or burned. Backers whose last check went through the fraudulent entry are frozen for
-  the 7-epoch vote, then burned up to 10× the fraudster's own bond pro rata and marked for 90 epochs, or spared by
+  earliest commitment revealed, or burned. Backers with a check through the fraudulent entry in the window before the
+  fraud (kept per wallet, route and entry) are frozen for the 7-epoch vote with their earnings on the route held, then
+  burned up to 10× the fraudster's own bond pro rata, earnings too, and marked for 90 epochs, or spared, earnings paid, by
   `markBroken` before the commitment or a quorum of 20 jurors finding it accidental. Checks from a fresh payer wallet
-  (`check`). Settlement gains `forfeit`, callable by the route stakes alone.
+  (`check`). Jurors are at base for 90 epochs, tracked exactly, with no live entry on the route (`jurorOf`). Settlement
+  gains `forfeit`, callable by the route stakes alone, and `track`; its DNSSEC record parsing moves into `FixedDNSSEC`.
 - **Retired.** Partner bonds and the "lent UNB can't be staked" clause (R9.24 to R9.26) were never built here and
   aren't now.
 
