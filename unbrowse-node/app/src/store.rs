@@ -57,25 +57,54 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-}
+pub use unbrowse_files::Format;
 
-/// The same, for a file whose contents decide who may do what: a file that is missing is empty, but one that is
-/// there and doesn't read is an error, never read as empty.
-pub fn read_json_strict<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
-    match fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{} doesn't read ({e}); fix or restore it first", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(format!("{} doesn't read ({e})", path.display())),
+/// The file at `path` in `format`, or the default when it is missing or doesn't read. One a newer node wrote reads as
+/// the default too, and the owner is told once (it is never written over: [`write_json`]).
+pub fn read_json<T: DeserializeOwned + Default>(path: &Path, format: &Format) -> T {
+    match format.read_at(path) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(r) => {
+            if r.is_newer() {
+                refused(path, &r);
+            }
+            T::default()
+        }
     }
 }
 
-/// Writes `value` as JSON, readable by the owner alone: the node's files hold its sessions (jars), its routes and what
-/// it did, so each is 0600, and every folder of the node's own under its home is 0700, a folder kept from before
-/// included.
-pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+/// The same, for a file whose contents decide who may do what: a file that is missing is empty, but one that is
+/// there and doesn't read, or that a newer node wrote, is an error, never read as empty.
+pub fn read_json_strict<T: DeserializeOwned + Default>(path: &Path, format: &Format) -> Result<T, String> {
+    match format.read_at(path) {
+        Ok(v) => Ok(v.unwrap_or_default()),
+        Err(r @ unbrowse_files::Refusal::Newer { .. }) => Err(r.message(path)),
+        Err(r) => Err(format!("{}; fix or restore it first", r.message(path))),
+    }
+}
+
+/// The file at `path` in `format`, if there is one that reads: none when it is missing, doesn't read or a newer node
+/// wrote it (the owner is told once).
+pub fn read_json_opt<T: DeserializeOwned>(path: &Path, format: &Format) -> Option<T> {
+    format.read_at(path).map_err(|r| if r.is_newer() { refused(path, &r) }).ok().flatten()
+}
+
+/// Tells the owner, once a run, that a file a newer node wrote was left unread.
+fn refused(path: &Path, r: &unbrowse_files::Refusal) {
+    static TOLD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if !told.iter().any(|p| p == path) {
+        told.push(path.to_path_buf());
+        eprintln!("{}", r.message(path));
+    }
+}
+
+/// Writes `value` as JSON in `format`, carrying its version, readable by the owner alone: the node's files hold its
+/// sessions (jars), its routes and what it did, so each is 0600, and every folder of the node's own under its home is
+/// 0700, a folder kept from before included. A file a newer node wrote is never written over: that is an error.
+pub fn write_json<T: Serialize + ?Sized>(path: &Path, format: &Format, value: &T) -> Result<(), String> {
+    format.writable(path).map_err(|r| r.message(path))?;
+    let bytes = format.to_vec_pretty(value)?;
     unbrowse_learn::client::write_private(path, &bytes).map_err(|e| e.to_string())?;
     narrow_to(path);
     Ok(())
@@ -314,7 +343,7 @@ pub fn load_routes() -> Vec<Route> {
     let mut out: Vec<Route> = dir
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_str(&fs::read_to_string(e.path()).ok()?).ok())
+        .filter_map(|e| read_json_opt(&e.path(), &unbrowse_files::ROUTE))
         .map(relabel)
         .collect();
     out.sort_by(|a: &Route, b| b.learned_at.cmp(&a.learned_at));
@@ -325,7 +354,7 @@ pub fn load_route(id: &str) -> Option<Route> {
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
-    serde_json::from_str(&fs::read_to_string(routes_dir().join(format!("{id}.json"))).ok()?).ok().map(relabel)
+    read_json_opt(&routes_dir().join(format!("{id}.json")), &unbrowse_files::ROUTE).map(relabel)
 }
 
 /// Whether a step changes state on the site: the ledger's own rule, so a route is labelled a write exactly when a
@@ -351,7 +380,7 @@ fn routes_held() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn write_route(route: &Route) -> Result<(), String> {
-    write_json(&routes_dir().join(format!("{}.json", route.id)), route)
+    write_json(&routes_dir().join(format!("{}.json", route.id)), &unbrowse_files::ROUTE, route)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -487,8 +516,8 @@ pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
     let _ = unbrowse_learn::client::narrow(dir);
     // Who called what on which site, for the owner alone.
     if let Ok(mut f) = unbrowse_learn::client::private_file(&path, true) {
-        if let Ok(line) = serde_json::to_string(a) {
-            let _ = writeln!(f, "{line}");
+        if let Ok(line) = unbrowse_files::ACTIVITY.to_vec(a) {
+            let _ = writeln!(f, "{}", String::from_utf8_lossy(&line));
         }
     }
 }
@@ -496,7 +525,9 @@ pub fn log_activity_in(dir: &std::path::Path, a: &Activity) {
 /// The newest `limit` lines, newest first.
 pub fn read_activity(limit: usize) -> Vec<Activity> {
     let Ok(s) = fs::read_to_string(home().join("activity.jsonl")) else { return Vec::new() };
-    let mut out: Vec<Activity> = s.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(limit).collect();
+    // A line a newer node appended is left out: this node can't say what it means.
+    let line = |l: &str| serde_json::from_value(unbrowse_files::ACTIVITY.decode(l.as_bytes()).ok()?).ok();
+    let mut out: Vec<Activity> = s.lines().rev().filter_map(line).take(limit).collect();
     out.truncate(limit);
     out
 }
@@ -787,11 +818,11 @@ impl Pricing {
 }
 
 pub fn load_pricing() -> Pricing {
-    read_json(&home().join("pricing.json"))
+    read_json(&home().join("pricing.json"), &unbrowse_files::PRICING)
 }
 
 pub fn save_pricing(p: &Pricing) -> Result<(), String> {
-    write_json(&home().join("pricing.json"), p)
+    write_json(&home().join("pricing.json"), &unbrowse_files::PRICING, p)
 }
 
 /// A route this node holds for another contributor (§6 serving role, R4.3): the node stores its listing and serves
@@ -815,19 +846,32 @@ pub fn walked_hosts() -> Vec<String> {
 }
 
 pub fn load_held() -> Vec<HeldRoute> {
-    read_json(&home().join("held.json"))
+    read_json(&home().join("held.json"), &unbrowse_files::HELD)
 }
 
 pub fn save_held(held: &[HeldRoute]) -> Result<(), String> {
-    write_json(&home().join("held.json"), &held.to_vec())
+    write_json(&home().join("held.json"), &unbrowse_files::HELD, held)
+}
+
+pub fn settings_path() -> PathBuf {
+    home().join("settings.json")
 }
 
 pub fn load_settings() -> Settings {
-    read_json(&home().join("settings.json"))
+    read_json(&settings_path(), &unbrowse_files::SETTINGS)
+}
+
+/// Whether the settings file reads: a node never runs on the defaults in place of a file a newer node wrote, since
+/// those could turn back on what the owner turned off there.
+pub fn settings_readable() -> Result<(), String> {
+    match unbrowse_files::SETTINGS.read_at::<serde_json::Value>(&settings_path()) {
+        Err(r) if r.is_newer() => Err(r.message(&settings_path())),
+        _ => Ok(()),
+    }
 }
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {
-    write_json(&home().join("settings.json"), s)
+    write_json(&settings_path(), &unbrowse_files::SETTINGS, s)
 }
 
 #[cfg(test)]
@@ -969,13 +1013,13 @@ mod private_tests {
         let dir = std::env::temp_dir().join(format!("unbrowse-store-private-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("jars").join("127.0.0.1.json");
-        write_json(&path, &serde_json::json!({ "sid": "dummy_cookie_123" })).unwrap();
+        write_json(&path, &unbrowse_files::JAR, &serde_json::json!({ "sid": "dummy_cookie_123" })).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&dir.join("jars")), 0o700);
         // Written again over a file kept before with a wider mode, it is narrowed.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_json(&path, &serde_json::json!({ "sid": "dummy_cookie_456" })).unwrap();
+        write_json(&path, &unbrowse_files::JAR, &serde_json::json!({ "sid": "dummy_cookie_456" })).unwrap();
         assert_eq!(mode(&path), 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1187,13 +1231,13 @@ mod route_record_tests {
                     for i in 0..200 {
                         let mut r = route("t1");
                         r.stats.last_error = Some("x".repeat(if w == 0 { 10 } else { 4000 } + i));
-                        write_json(&routes_dir().join("t1.json"), &r).unwrap();
+                        write_json(&routes_dir().join("t1.json"), &unbrowse_files::ROUTE, &r).unwrap();
                     }
                 })
             })
             .collect();
         for _ in 0..200 {
-            assert!(fs::read_to_string(routes_dir().join("t1.json")).ok().and_then(|s| serde_json::from_str::<Route>(&s).ok()).is_some());
+            assert!(read_json_opt::<Route>(&routes_dir().join("t1.json"), &unbrowse_files::ROUTE).is_some());
         }
         for w in writers {
             w.join().unwrap();
@@ -1205,9 +1249,9 @@ mod route_record_tests {
     fn a_file_that_doesnt_read_is_never_read_as_empty() {
         let home = scratch_home("strict");
         let path = home.join("agents.json");
-        assert_eq!(read_json_strict::<Vec<u32>>(&path).unwrap(), Vec::<u32>::new(), "missing is empty");
+        assert_eq!(read_json_strict::<Vec<u32>>(&path, &unbrowse_files::AGENTS).unwrap(), Vec::<u32>::new(), "missing is empty");
         fs::write(&path, "{").unwrap();
-        assert!(read_json_strict::<Vec<u32>>(&path).is_err());
+        assert!(read_json_strict::<Vec<u32>>(&path, &unbrowse_files::AGENTS).is_err());
     }
 }
 
