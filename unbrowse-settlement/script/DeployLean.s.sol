@@ -7,6 +7,7 @@ import {USDC} from "../src/lean/USDC.sol";
 import {UnbPool} from "../src/lean/Pool.sol";
 import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../src/lean/RouteStakes.sol";
+import {ISP1Verifier, SP1MockVerifier} from "../src/lean/ISP1Verifier.sol";
 import {IIdentityRegistry} from "../src/lean/Listings.sol";
 import {UnbrowseAccount} from "../src/lean/UnbrowseAccount.sol";
 
@@ -50,9 +51,22 @@ contract DeployLean is Script {
         usdc.approve(address(pool), SEED);
         unb.approve(address(pool), SEED);
         pool.addLiquidity(SEED, SEED, 0, msg.sender);
+        // The leak proof's verifier (`fraud.proof_system`) and the pinned leak program's key: SP1's Groth16 verifier and
+        // `unbrowse-leak-prover vkey`. A local devnet named neither gets SP1's mock shape, which takes only empty proofs;
+        // any other chain must name both.
+        address verifier = vm.envOr("LEAK_VERIFIER", address(0));
+        bytes32 program = vm.envOr("LEAK_PROGRAM", bytes32(0));
+        if (verifier == address(0)) {
+            require(block.chainid == 31337, "name LEAK_VERIFIER and LEAK_PROGRAM");
+            verifier = address(new SP1MockVerifier());
+        }
         // The books name the deployer's next contract, which Settlement must be (its constructor checks).
-        RouteStakes stakes =
-            new RouteStakes(LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 1)), EPOCH_LENGTH);
+        RouteStakes stakes = new RouteStakes(
+            LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 1)),
+            EPOCH_LENGTH,
+            ISP1Verifier(verifier),
+            program
+        );
         settlement = new LeanSettlement(
             usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool, ROOT_ANCHORS, ESCROW_WAIT,
             IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes
