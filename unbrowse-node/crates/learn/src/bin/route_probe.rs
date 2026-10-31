@@ -247,8 +247,11 @@ impl Fetch for Runner {
         }
         let ex = self.http.fetch(req)?;
         println!("   step {} {} {} -> {}", req.exchange, req.method, req.url, ex.status);
-        if let Some(body) = &req.body {
-            println!("      body: {}", &body[..body.len().min(220)]);
+        // A text body is shown as its start; a file's bytes only by their length.
+        match (req.text(), &req.body) {
+            (Some(text), _) => println!("      body: {}", text.chars().take(220).collect::<String>()),
+            (None, Some(bytes)) => println!("      body: {} bytes", bytes.len()),
+            (None, None) => {}
         }
         Ok(ex)
     }
