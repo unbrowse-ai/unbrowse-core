@@ -177,6 +177,16 @@ Already done in the same spirit:
   - In the five-node test, a delist stops a kept copy on another node within seconds, not 10 minutes.
   - A forged or unadmitted message changes nothing.
 - **Spec:** R7.x gains a rule for change notices, which are advisory, with the chain authoritative.
+- **Status: built** (branch `net-budgets`). `crates/net/src/changes.rs` (`Change`, a topic a site, gossipsub on
+  `/unbrowse/changes/1.1.0` with strict signing and validation, and its peer scoring), `Net::watch`,
+  `Net::publish_change` and `Net::changes`; `share::watched_sites`, `share::watch`, `share::announce` (from
+  `delist_route`, `set_pricing` and `reprice`) and `share::on_change`. The scoring keeps gossipsub's own peer scoring
+  and tunes it for a quiet topic: the mesh delivery rate (P3, P3b) and IP colocation (P6) are off, one invalid notice
+  (P4, −100) or a refusal by the registry (P5, −1000) is below the graylist, and time in the mesh and first deliveries
+  (P1, P2) earn at most +10 each; [NETWORK.md §15](NETWORK.md#15-change-notices) gives every value and why. The rule
+  is R7.28. Tests: `a_change_notice_reaches_a_node_watching_the_site_within_seconds` and
+  `a_forged_or_unadmitted_notice_never_reaches_the_node` (`crates/net/tests/changes.rs`), and the five-node test,
+  where a notice for an entry still live leaves the kept copy running and the delist drops it within a second.
 
 ## 6. A bounded body store
 

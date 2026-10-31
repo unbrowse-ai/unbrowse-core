@@ -723,6 +723,7 @@ async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f6
     }
     if (chain::fee_of(&node.chain, node.key()?).await? - fee).abs() > 1e-9 {
         done(&node, chain::set_fee(&node.chain, node.key()?, fee, None).await).await?;
+        share::announce_reprice(node);
     }
     store::save_pricing(&p)?;
     let _ = node.events.emit("activity", ());
@@ -753,6 +754,7 @@ async fn reprice(node: &Node) -> Result<(), String> {
         let others = market.map(|m| format!("; others charge {m} USDC for the same sites")).unwrap_or_default();
         let why = format!("{lines} paid fetch{} last epoch, {before} the one before{others}", if lines == 1 { "" } else { "es" });
         chain::set_fee(&node.chain, node.key()?, next, Some(why)).await?;
+        share::announce_reprice(node);
         let _ = node.events.emit("activity", ());
     }
     Ok(())
@@ -772,6 +774,8 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
     })?
     .ok_or("the entry is delisted; the route was deleted meanwhile")?;
     peers::listings_changed().await;
+    // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.
+    share::announce(node, unbrowse_net::ChangeKind::Delisted, vec![(route.site.clone(), chain::entry_id(&id))]);
     let _ = node.events.emit("activity", ());
     Ok(route)
 }
@@ -1931,6 +1935,7 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         peers::hold_tick(n).await;
         share::check_kept(n).await;
+        share::watch(n).await;
         share::trim(n).await;
         autolist::tick(n).await;
         top_up(n).await;
