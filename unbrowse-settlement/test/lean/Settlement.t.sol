@@ -18,6 +18,7 @@ import {Algorithm} from "@ensdomains/dnssec-oracle/algorithms/Algorithm.sol";
 import {Digest} from "@ensdomains/dnssec-oracle/digests/Digest.sol";
 import {DNSSEC} from "@ensdomains/dnssec-oracle/DNSSEC.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
+import {IIdentityRegistry} from "../../src/lean/Listings.sol";
 import {RealDnssec} from "./fixtures/RealDnssec.sol";
 
 /// A pool that quotes like the real one but breaks its word in one way: it pays under its quote, takes less than it
@@ -133,7 +134,7 @@ contract LeanSettlementTest is Test {
     /// A Settlement on `p`, set up as the tests expect: the payer's deposit and agent, two contributors' entries with
     /// their bonds filled, two holders of the first.
     function _deploy(IUnbPool p) internal {
-        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, TestZone.anchors(), ESCROW_WAIT);
+        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)));
         dnssec = FixedDNSSEC(s.dnssec());
         agent = vm.addr(agentPk);
         other = vm.addr(otherPk);
@@ -1330,7 +1331,7 @@ contract LeanSettlementTest is Test {
     /// deploys with. That chain ends in an `_ens` record, which proves nothing to Settlement.
     function test_dnssec_theVerifierAcceptsRecordsSignedUnderTheIanaRoot() public {
         LeanSettlement onReal = new LeanSettlement(
-            usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, RealDnssec.rootAnchors(), ESCROW_WAIT
+            usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, RealDnssec.rootAnchors(), ESCROW_WAIT, IIdentityRegistry(address(0))
         );
         FixedDNSSEC real = FixedDNSSEC(onReal.dnssec());
         vm.warp(RealDnssec.AT);
@@ -1997,10 +1998,10 @@ contract LeanSettlementTest is Test {
         UNB another = new UNB();
         UnbPool elsewhere = new UnbPool(usdc, another);
         vm.expectRevert(LeanSettlement.WrongPool.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, elsewhere, TestZone.anchors(), ESCROW_WAIT);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, elsewhere, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)));
         UnbPool flipped = new UnbPool(IERC20(address(unb)), IERC20(address(usdc)));
         vm.expectRevert(LeanSettlement.WrongPool.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, flipped, TestZone.anchors(), ESCROW_WAIT);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, flipped, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)));
     }
 
     /// The verifier is Settlement's own, made by its constructor: ENS's RSA/SHA-256 and P-256 algorithms and SHA-256
@@ -2276,7 +2277,7 @@ contract LeanSettlementTest is Test {
         plain.approve(address(p), SEED);
         p.addLiquidity(usd(SEED), SEED, 0, address(this));
         s = new LeanSettlement(
-            usdc, IERC20(address(plain)), EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, TestZone.anchors(), ESCROW_WAIT
+            usdc, IERC20(address(plain)), EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0))
         );
         _deposit(payer, usd(100 ether));
         _authorize(payer, agent, usd(100 ether), 0);
