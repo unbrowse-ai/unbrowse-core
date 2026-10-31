@@ -60,7 +60,7 @@ cargo test -p unbrowse-node-app <filter> # one crate, a name filter
 | `crates/core` | `unbrowse-core` | 21 | `keychain.rs` (1, ignored) | 20 passed, 1 ignored |
 | `crates/learn` | `unbrowse-learn` | 162 | `learn_shop.rs` (3), `replay_shop.rs` (4) | 161 passed, 1 ignored; the shop tests 3 and 4 |
 | `crates/net` | `unbrowse-net` | 26 | `bodies.rs` (3), `liveness.rs` (6), `network.rs` (2) | all passed |
-| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 333 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 299 passed and 31 ignored in `unbrowse-node`, 3 in `unb`, and the 8 CLI tests (31 October, with the body store's 3) |
+| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 371 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 335 passed and 33 ignored in `unbrowse-node`, 3 in `unb`, and the 8 CLI tests (31 October, after roadmap item 7 and the merge of `main` at `1521e731`) |
 
 `learn_shop` and `replay_shop` drive the real browser. They find it at `UNBROWSE_BROWSER`, else
 `unbrowse-browser/cli/target/debug/agent-browser` (`crates/learn/tests/common/agent.rs`), and fail without it rather
@@ -109,6 +109,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `pays_and_claims_on_a_local_chain` | `app/src/chain.rs` | Anvil; forks Arc testnet unless `UNBROWSE_DEVNET_FORK=none` | 8599 |
 | `pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc` | `app/src/chain.rs` | the same | 8598 |
 | `usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor` | `app/src/chain.rs` | Anvil | free |
+| `the_chain_shows_each_use_key_and_send_reputation_reads` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test) | free |
 | `a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest` | `app/src/chain.rs` | Anvil | free |
 | `a_live_network_runs_on_the_contracts_its_file_records` | `app/src/chain.rs` | two Anvils | 8594, 8595 |
 | `a_chain_the_node_did_not_start_is_never_taken_for_its_devnet` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` | 8597 |
