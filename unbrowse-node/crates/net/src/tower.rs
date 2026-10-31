@@ -19,7 +19,8 @@ use libp2p::request_response::{self, OutboundRequestId, ResponseChannel};
 use libp2p::{PeerId, StreamProtocol};
 use tokio::sync::oneshot;
 
-use crate::body::{read_bounded, PerPeer, Rate};
+use crate::body::read_bounded;
+use crate::budget::{PerPeer, Rate};
 
 pub const TOWER_PROTOCOL: &str = "/unbrowse/tower/1";
 /// One hand-over is one stream's lines, each with its voucher and proof: about a kilobyte a line, so 256 KiB holds a
