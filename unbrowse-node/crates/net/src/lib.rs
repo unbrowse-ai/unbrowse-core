@@ -31,7 +31,7 @@ pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use node::{Config, Found, Listing, Listings, Load, Net, Serve, Standing, KAD_PROTOCOL};
 pub use position::{grind, placed, position, target};
-pub use providers::{exclusion, load_kept, save_kept, Providers, KEPT_VERSION, MAX_EXCLUSION, MAX_KEPT, MAX_KEPT_BYTES};
+pub use providers::{exclusion, load_kept, save_kept, Providers, MAX_EXCLUSION, MAX_KEPT, MAX_KEPT_BYTES};
 pub use reach::{dialable, listen_all, published};
 pub use site::{site_key, site_of};
 pub use tower::{HandError, NoTowers, Towers, MAX_HANDED_BYTES, TOWER_PROTOCOL};

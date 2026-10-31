@@ -933,9 +933,10 @@ struct SavedPeer {
     addrs: Vec<String>,
 }
 
+/// The table saved at `path` (`unbrowse_files::PEER_TABLE`): none when it is missing, doesn't read or a newer node
+/// wrote it.
 fn load_table(path: &std::path::Path) -> Vec<(PeerId, Vec<Multiaddr>)> {
-    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
-    let saved: Vec<SavedPeer> = serde_json::from_str(&text).unwrap_or_default();
+    let saved: Vec<SavedPeer> = unbrowse_files::PEER_TABLE.read_at(path).ok().flatten().unwrap_or_default();
     saved
         .into_iter()
         .filter_map(|s| Some((s.peer.parse().ok()?, s.addrs.iter().filter_map(|a| a.parse().ok()).collect())))
@@ -943,13 +944,14 @@ fn load_table(path: &std::path::Path) -> Vec<(PeerId, Vec<Multiaddr>)> {
 }
 
 /// Saves the routing table whole or not at all: written beside it and renamed over it, so a node stopped mid-write
-/// starts from the last table it saved. An empty table isn't saved: the peers known last time are a better start.
+/// starts from the last table it saved. An empty table isn't saved: the peers known last time are a better start. A
+/// table a newer node saved is never written over.
 fn save_table(path: &std::path::Path, table: &[(PeerId, Vec<Multiaddr>)]) {
-    if table.is_empty() {
+    if table.is_empty() || unbrowse_files::PEER_TABLE.writable(path).is_err() {
         return;
     }
     let saved: Vec<SavedPeer> = table.iter().map(|(p, a)| SavedPeer { peer: p.to_string(), addrs: a.iter().map(|a| a.to_string()).collect() }).collect();
-    let Ok(text) = serde_json::to_string_pretty(&saved) else { return };
+    let Ok(text) = unbrowse_files::PEER_TABLE.to_vec_pretty(&saved) else { return };
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -2102,5 +2104,30 @@ mod tests {
         assert!(too_old("unbrowse/13.1.9", Some(&min)));
         assert!(too_old("rust-libp2p/0.47.0", Some(&min)));
         assert!(!too_old("rust-libp2p/0.47.0", None));
+    }
+
+    /// A peer table saved before files carried versions still seeds a restart; one saved again carries its version,
+    /// and one a newer node saved is read as no table and never written over.
+    #[test]
+    fn a_peer_table_from_before_reads_and_a_newer_one_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-peer-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peer-table.json");
+        std::fs::copy(unbrowse_files::fixture(&unbrowse_files::PEER_TABLE), &path).unwrap();
+        let table = load_table(&path);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].1, ["/ip4/127.0.0.1/tcp/47123".parse::<Multiaddr>().unwrap()]);
+        save_table(&path, &table);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["v"], unbrowse_files::PEER_TABLE.version());
+        assert_eq!(load_table(&path), table);
+
+        let newer = format!(r#"{{"v":{},"items":[]}}"#, unbrowse_files::PEER_TABLE.version() + 1);
+        std::fs::write(&path, &newer).unwrap();
+        assert!(load_table(&path).is_empty());
+        save_table(&path, &table);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer, "never written over");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
