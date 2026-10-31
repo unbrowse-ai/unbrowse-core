@@ -221,6 +221,19 @@ class _DoResultNetworkRequired(TypedDict):
 
 class DoResultNetwork(_DoResultNetworkRequired, total=False):
     route_failed: RouteFailure
+    explored: bool
+
+
+class EntryStanding(TypedDict):
+    id: str
+    contributor: str
+    fee: float
+    yours: bool
+    default: bool
+    unverified: bool
+    unavailable: bool
+    counted_uses: int
+    pass_rate: float
 
 
 class FetchedFrom(TypedDict):
@@ -418,6 +431,7 @@ class NetworkEntry(TypedDict):
     contributor: str
     fee: float
     listed_as: NetworkEntryListedAs
+    reputation: Reputation
 
 
 class NetworkEntryListedAs(TypedDict):
@@ -571,6 +585,15 @@ class ReportRoute(TypedDict):
     steps: int
 
 
+class Reputation(TypedDict):
+    default: bool
+    unverified: bool
+    counted_uses: int
+    pass_rate: float
+    unavailable: bool
+    version: int
+
+
 class RestartResult(TypedDict):
     into: str
 
@@ -599,6 +622,7 @@ class _Route2Required(TypedDict):
     fee: float
     listed_as: Route2ListedAs
     unverified: str
+    reputation: Reputation
 
 
 class Route2(_Route2Required, total=False):
@@ -616,6 +640,13 @@ class RouteChain(TypedDict):
     live: bool
     fee: float
     held: bool
+
+
+class RouteEntries(TypedDict):
+    site: str
+    what: str
+    default: Optional[str]
+    entries: List[EntryStanding]
 
 
 class RouteFailure1(TypedDict):
@@ -976,6 +1007,7 @@ OWNER_WEB: Dict[str, str] = {
     "delist_route": "sent",
     "deposit": "sent",
     "download_browser": "sent",
+    "entries": "sent",
     "faucet": "sent",
     "forget_session": "sent",
     "funding": "sent",
@@ -1109,6 +1141,10 @@ class OwnerCommands:
     def download_browser(self) -> Browsers:
         """Starts downloading Chrome for Testing for the node; a browser event says when it ends."""
         return self.command("download_browser")
+
+    def entries(self, site: Optional[str] = None) -> List[RouteEntries]:
+        """Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's."""
+        return self.command("entries", _args({}, site=site))
 
     def faucet(self, amount: float) -> str:
         """Mints test USDC and test UNB to the owner, answering the transaction."""
