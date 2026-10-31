@@ -125,14 +125,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice A listed entry. It is live while `live` holds and its contributor hasn't left since it was listed
     ///         (`tenure` is the contributor's tenure then), so leaving takes every entry out at once, however many.
-    ///         `passed` counts the passed lines claimed on it since its contributor took it, for the pool's gate (R6.27);
     ///         `route` is the route it serves, whose pool its lines feed (R6.25); zero means the entry's own id, as for an
     ///         entry `listEntry` made, so listing that way writes no slot for it.
     struct Entry {
         address contributor;
         bool live;
         uint32 tenure;
-        uint56 passed;
         bytes32 domainHash;
         bytes32 route;
     }
@@ -219,9 +217,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256 private constant MIN_MEAN_JOINS = 20; // J̄ is at least this
     uint64 private constant JOIN_WINDOW = 30; // epochs in the mean join rate J̄
     uint256 private constant WITHHELD_BPS = 5000; // share of each USDC claim withheld into the bond while short
-    /// @notice Passed lines an entry must have claimed before its contributor's stake on its route counts and earns
-    ///         from the route's pool (R6.27, `route_pool.gate`). The entry's share is `Bond.ENTRY_SHARE_BPS`.
-    uint256 private constant POOL_GATE = 20;
+    /// @notice The reporter's share of a fraudster's own forfeited bond, never of UNB delegated to it (R6.32,
+    ///         `fraud.reporter_share`).
+    uint256 private constant REPORTER_BPS = 2500;
     /// @notice A prolonged-quiet price catch-up closes at most this many epochs in one write; past it the price has
     ///         long since decayed to the floor, so it snaps there (§6 informative: quiet sits at the floor).
     uint64 private constant MAX_CATCHUP = 120;
@@ -368,6 +366,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Vesting(address indexed who, uint64 epoch, uint256 amount);
     /// @notice `wallet` collected `amount` of its earnings from `route`'s pool, now a claim like any other (R6.26).
     event PoolCollected(address indexed wallet, bytes32 indexed route, uint256 amount);
+    /// @notice `amount` UNB of `who`'s bond was forfeited (R6.16, R6.31): `paid` of it to `reporter`, the rest burned.
+    event Forfeited(address indexed who, uint256 amount, address indexed reporter, uint256 paid);
     event VestedWithdrawn(address indexed who, uint256 amount);
 
     // ─────────────────────────────────────────────────────────────── errors
@@ -728,8 +728,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 keep = b.base;
         uint256 assigned = stakes.assigned(msg.sender);
         if (assigned > keep) keep = assigned;
-        uint256 excess = b.filled > keep ? b.filled - keep : 0;
-        if (amount == 0 || amount > excess) revert AboveFilled();
+        // Delegated UNB counts toward what stays (R6.30); only the wallet's own UNB unbonds.
+        uint256 all = b.filled + stakes.delegated(msg.sender);
+        uint256 excess = all > keep ? all - keep : 0;
+        if (amount == 0 || amount > excess || amount > b.filled) revert AboveFilled();
         b.filled -= amount;
         b.unbonding += amount;
         b.unbondAt = epoch() + unbondEpochs;
@@ -907,8 +909,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 t = b.base;
         uint256 half = c * Bond.WITHHOLD_BPS / Bond.BPS;
         uint256 w;
-        if (t > b.filled && half != 0) {
-            (uint256 usdcIn, uint256 got, bool ok, NoSwap why) = _tryBuy(half, t - b.filled);
+        // Delegated UNB counts in S_a (R6.30), read only while the wallet's own bond is short.
+        uint256 s = b.filled;
+        if (t > s) s += stakes.delegated(who);
+        if (t > s && half != 0) {
+            (uint256 usdcIn, uint256 got, bool ok, NoSwap why) = _tryBuy(half, t - s);
             if (ok) {
                 w = usdcIn;
                 b.filled += got;
@@ -945,10 +950,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             buffer -= usdcIn + reimbursed;
         }
         burnBuffer = buffer;
-        try IBurnable(address(unb)).burn(unbBurned) {}
-        catch {
-            unb.safeTransfer(BURN, unbBurned);
-        }
+        _burnUnb(unbBurned);
         if (reimbursed != 0) usdc.safeTransfer(msg.sender, reimbursed);
         emit BurnBatched(e, msg.sender, usdcIn, unbBurned, reimbursed, buffer);
     }
@@ -967,9 +969,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (msg.sender != address(listings)) revert NotAuthorized();
         Entry storage e = _entries[entryId];
         if (e.contributor != contributor) {
-            // An entry listEntry made serves its own id (a zero route): name it, so the wallet it leaves loses the gate
-            // on the right route, then the entry serves the listing's.
-            if (e.route == 0) e.route = entryId;
             _list(e, contributor);
             e.route = route;
         }
@@ -977,18 +976,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @dev Makes `who` an entry's contributor and the entry live under its tenure now, joining it if it hasn't. An entry
-    ///      that moves to another contributor has its passed lines start again from zero: the gate counts lines claimed
-    ///      for the wallet that holds it. If it had passed the gate, the wallet it leaves has one entry fewer past the
-    ///      gate on its route (R6.27). Only `creditEntry` moves an entry from one contributor to another; it names the
-    ///      route the entry serves from then on.
+    ///      that moves to another contributor serves the route `creditEntry` names from then on.
     function _list(Entry storage e, address who) private {
         _accrue();
         _join(who);
-        address was = e.contributor;
-        if (was != who) {
-            if (e.passed >= POOL_GATE) stakes.disqualify(e.route, was, epoch());
-            e.passed = 0;
-        }
         e.contributor = who;
         e.live = true;
         e.tenure = _bond[who].tenure;
@@ -1041,11 +1032,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return (e.contributor, e.domainHash, feeOf[e.contributor], _isLive(e));
     }
 
-    /// @notice The route an entry serves, and the passed lines claimed on it for its contributor (R6.27).
-    function entryRoute(bytes32 entryId) external view returns (bytes32 route, uint256 passed) {
-        Entry storage e = _entries[entryId];
-        bytes32 r = e.route;
-        return (r == 0 ? entryId : r, e.passed);
+    /// @notice The route an entry serves, whose pool its lines feed and whose verifiers they check (R6.25, R6.27).
+    function entryRoute(bytes32 entryId) external view returns (bytes32 route) {
+        route = _entries[entryId].route;
+        if (route == 0) route = entryId;
     }
 
 
@@ -1055,13 +1045,62 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         its bond while short of its base price, like any claim, and the rest vesting over VEST_EPOCHS, where a
     ///         fraud proof could still take it. Pool earnings are not detail fees: no payer record or capacity counts
     ///         them.
+    ///         A key that is a wallet's address collects the caller's earnings as a delegator to that wallet (R6.30).
+    ///         While the caller is marked (R6.33) its pool earnings are burned instead: they join the burn buffer.
     function collectPool(bytes32 route) external nonReentrant returns (uint256 amount) {
-        amount = stakes.collect(route, msg.sender, epoch());
-        if (amount == 0) revert ZeroAmount();
+        uint256 burn;
+        (amount, burn) = stakes.collect(route, msg.sender);
+        burnBuffer += burn;
         _accrue();
         _foldBase(msg.sender);
         _withhold(msg.sender, amount);
         emit PoolCollected(msg.sender, route, amount);
+    }
+
+    /// @notice A forfeit (R6.16, R6.31), only from the route stakes, which judge it. With a `reporter`, a fraud proof
+    ///         against `who`: its whole bond, filled and still unbonding, and every claim still vesting are forfeited;
+    ///         its entries stop being live; the reporter is paid `REPORTER_BPS` of the bond in UNB (R6.32) and the rest
+    ///         is burned. Without one, `amount` of `who`'s bond backed a route proven fraudulent and is burned. `usdcBurn`
+    ///         more joins the burn buffer: pool earnings the forfeit took.
+    function forfeit(address who, uint256 amount, address reporter, uint256 usdcBurn) external {
+        if (msg.sender != address(stakes)) revert NotAuthorized();
+        BondState storage b = _bond[who];
+        uint256 u = b.unbonding;
+        bool waiting = epoch() < b.unbondAt;
+        if (reporter != address(0)) {
+            _accrue();
+            _fraudsThisEpoch += 1;
+            amount = b.filled + (waiting ? u : 0);
+            b.joined = false;
+            b.left = true;
+            b.tenure += 1;
+            b.base = 0;
+            Vest[VEST_EPOCHS] storage vs = _vesting[who];
+            for (uint256 i; i < VEST_EPOCHS; ++i) {
+                if (vs[i].epoch + VEST_EPOCHS > epoch()) {
+                    usdcBurn += vs[i].amount;
+                    vs[i].amount = 0;
+                }
+            }
+        }
+        uint256 f = amount < b.filled ? amount : b.filled;
+        b.filled -= f;
+        uint256 rest = amount - f;
+        if (!waiting || rest > u) rest = waiting ? u : 0;
+        b.unbonding = u - rest;
+        amount = f + rest;
+        uint256 paid = reporter == address(0) ? 0 : amount * REPORTER_BPS / Bond.BPS;
+        if (paid != 0) unb.safeTransfer(reporter, paid);
+        _burnUnb(amount - paid);
+        burnBuffer += usdcBurn;
+        emit Forfeited(who, amount, reporter, paid);
+    }
+
+    function _burnUnb(uint256 amount) private {
+        try IBurnable(address(unb)).burn(amount) {}
+        catch {
+            unb.safeTransfer(BURN, amount);
+        }
     }
 
     // ─────────────────────────────────────────────────────────────── listing roots
@@ -1373,17 +1412,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
         uint256 paidHolders = _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, o);
         // The contributor share splits between the serving entry and its route's pool (R6.25): the pool takes its 30%
-        // only while stake counts on the route, and otherwise the entry is paid it too. Then the line counts toward the
-        // entry's gate (R6.27): the contributor's stake on the route shares the lines claimed after the one that reaches it.
+        // only while stake counts on the route, and otherwise the entry is paid it too. The line may be a check on the
+        // route for the entry's contributor and for the payer (R6.27, R6.29), whoever submits it; the route stakes judge.
         uint256 toContributor = amount * CONTRIB_PCT / 100;
         bytes32 route = e.route;
         if (route == 0) route = line.entryId;
-        uint64 now_ = epoch();
-        uint256 pooled = stakes.pool(route, Bond.poolPart(toContributor), now_);
+        uint256 pooled = stakes.line(route, Bond.poolPart(toContributor), contributor, v.payer, line.entryId, amount);
         if (toContributor > pooled) _earn(contributor, toContributor - pooled, o);
-        uint56 passed = e.passed + 1;
-        e.passed = passed;
-        if (passed == POOL_GATE) stakes.qualify(route, contributor, now_);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves). It joins the burn
         // buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.

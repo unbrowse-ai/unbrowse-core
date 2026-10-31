@@ -2403,43 +2403,64 @@ contract LeanSettlementTest is Test {
         st.stakeOn(route, amount);
     }
 
-    /// The contributor past the gate on ENTRY_A's route with `amount` staked there, warm.
-    function _gatedStake(uint256 amount) internal {
+    /// The contributor with `amount` staked on ENTRY_A's route, checked by its entry serving a line, and warm.
+    function _checkedStake(uint256 amount) internal {
         _stakeOn(contributor, ENTRY_A, amount);
-        _lines(ENTRY_A, 20, usd(1 ether));
+        _lines(ENTRY_A, 1, usd(1 ether));
         _warpEpochs(1);
     }
 
-    function test_pool_anEntrysRouteIsItsOwnIdAndItCountsPassedLines() public {
-        (bytes32 route, uint256 passed) = s.entryRoute(ENTRY_A);
-        assertEq(route, ENTRY_A, "listEntry's route is the id the node lists the route under");
-        assertEq(passed, 0);
-        _lines(ENTRY_A, 3, usd(1 ether));
-        (, passed) = s.entryRoute(ENTRY_A);
-        assertEq(passed, 3);
+    /// A verifier with no entry: a bond, a deposit and an agent key of its own.
+    function _verifier(string memory name, uint256 bond) internal returns (address v, uint256 pk) {
+        pk = uint256(keccak256(bytes(name)));
+        v = makeAddr(name);
+        if (bond != 0) _postBond(v, bond);
+        _deposit(v, usd(100 ether));
+        _authorize(v, vm.addr(pk), usd(1_000_000 ether), 0);
+    }
+
+    uint256 private _checkIx = 900_000;
+
+    /// `p` pays for one passed line of `amount` on `entryId` through agent key `pk`, and submits the claim itself: a
+    /// check (R6.29). It is claimed for the payees exactly as anyone's claim would be.
+    function _check(address p, uint256 pk, bytes32 entryId, uint256 amount) internal {
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(_checkIx++, entryId, amount, true, _noHolders());
+        bytes32[] memory leaves = _tree(ls);
+        uint64 e = s.epoch();
+        address a = vm.addr(pk);
+        LeanSettlement.Voucher memory v =
+            LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + amount, Merkle.root(leaves));
+        vm.prank(p);
+        _claimLine(v, _sign(pk, v), ls[0], Merkle.proof(leaves, 0));
+    }
+
+    function test_pool_anEntrysRouteIsItsOwnId() public view {
+        assertEq(s.entryRoute(ENTRY_A), ENTRY_A, "listEntry's route is the id the node lists the route under");
     }
 
     /// With no counted stake on the route, the serving entry is paid all of c (R6.25, `UnbPool.no_stake_all_to_entry`),
-    /// even with stake recorded there that hasn't passed the gate (R6.27, `ungated_earns_nothing`).
+    /// even with stake recorded there that no check has made count (R6.27).
     function test_pool_noCountedStakeAllToTheEntry() public {
-        _stakeOn(contributor, ENTRY_A, 5 ether);
+        (address v,) = _verifier("idle-staker", 5 ether);
+        _stakeOn(v, ENTRY_A, 5 ether);
         _warpEpochs(1);
-        _lines(ENTRY_A, 19, usd(1 ether)); // one short of the gate
+        _lines(ENTRY_A, 19, usd(1 ether));
         assertEq(earned(contributor), 19 * usd(0.55 ether), "all of c, every line");
         (uint256 counted,,, uint256 held) = s.stakes().routePool(ENTRY_A);
         assertEq(counted, 0);
         assertEq(held, 0);
-        (uint256 staked, bool counts, uint256 owed) = s.stakes().stakeOf(ENTRY_A, contributor);
+        (uint256 staked, bool counts, uint256 owed) = s.stakes().stakeOf(ENTRY_A, v);
         assertEq(staked, 5 ether, "recorded");
         assertFalse(counts);
         assertEq(owed, 0);
     }
 
-    /// Past the gate and the warm-up, a line's contributor share c splits: 70% to the entry at once, 30% to the pool,
+    /// Past a check and the warm-up, a line's contributor share c splits: 70% to the entry at once, 30% to the pool,
     /// and the two parts are c (R6.25, `UnbPool.pool_split_conserves`).
     function testFuzz_pool_theSplitConservesTheContributorShare(uint256 amount) public {
         amount = bound(amount, 2, usd(50 ether)); // at least a unit of contributor share, so the pool takes some
-        _gatedStake(5 ether);
+        _checkedStake(5 ether);
         uint256 before = earned(contributor);
         uint256 burnBefore = s.burnBuffer();
         uint256 c = amount * 55 / 100;
@@ -2465,25 +2486,12 @@ contract LeanSettlementTest is Test {
         assertLe(entryPart + owed, c);
     }
 
-    /// The line that reaches the gate is paid to the entry whole; the stake counts from the next.
-    function test_pool_theGateCountsFromTheTwentiethLine() public {
-        _stakeOn(contributor, ENTRY_A, 5 ether);
-        _warpEpochs(1); // the stake is warm, but the wallet isn't past the gate
-        _lines(ENTRY_A, 20, usd(1 ether));
-        assertEq(earned(contributor), 20 * usd(0.55 ether), "the twentieth line too");
-        assertEq(s.stakes().gatesOf(ENTRY_A, contributor), 1);
-        _lines(ENTRY_A, 1, usd(1 ether));
-        (,,, uint256 held) = s.stakes().routePool(ENTRY_A);
-        assertEq(held, usd(0.55 ether) - usd(0.55 ether) * 7000 / 10_000, "the twenty-first line feeds the pool");
-    }
-
     /// Stake added in an epoch counts from that epoch's close: a wallet that stakes just before a batch of claims takes
     /// none of the batch (R6.27).
     function test_pool_stakeAddedThisEpochTakesNothingFromThisEpochsClaims() public {
-        _lines(ENTRY_A, 20, usd(1 ether)); // past the gate, nothing staked
         _stakeOn(contributor, ENTRY_A, 5 ether);
         uint256 before = earned(contributor);
-        _lines(ENTRY_A, 5, usd(10 ether));
+        _lines(ENTRY_A, 5, usd(10 ether)); // the first is its check
         assertEq(earned(contributor) - before, 5 * usd(5.5 ether), "the batch pays the entry all of c");
         (uint256 counted, uint256 warming,, uint256 held) = s.stakes().routePool(ENTRY_A);
         assertEq(counted, 0);
@@ -2495,9 +2503,10 @@ contract LeanSettlementTest is Test {
         assertEq(warming, 0);
     }
 
-    /// Stake taken off stops counting at once, needs no unbonding, and keeps what it earned.
-    function test_pool_unstakingStopsAtOnceAndKeepsWhatItEarned() public {
-        _gatedStake(5 ether);
+    /// Stake taken off stops counting at once and keeps what it earned; it cools, assigned, for `claims.unbond` epochs
+    /// before it is free (R6.31).
+    function test_pool_unstakingStopsAtOnceCoolsAndKeepsWhatItEarned() public {
+        _checkedStake(5 ether);
         _lines(ENTRY_A, 1, usd(10 ether));
         (,, uint256 owed) = s.stakes().stakeOf(ENTRY_A, contributor);
         assertGt(owed, 0);
@@ -2505,17 +2514,23 @@ contract LeanSettlementTest is Test {
         vm.prank(contributor);
         st.unstakeFrom(ENTRY_A, 5 ether);
         (,, uint256 assigned,,,,) = s.bondOf(contributor);
-        assertEq(assigned, 0);
+        assertEq(assigned, 5 ether, "still locked while it cools");
+        assertEq(st.cooling(contributor), 5 ether);
         uint256 before = earned(contributor);
         _lines(ENTRY_A, 1, usd(10 ether));
         assertEq(earned(contributor) - before, usd(5.5 ether), "the entry takes all of c again");
         (,, uint256 still) = s.stakes().stakeOf(ENTRY_A, contributor);
         assertEq(still, owed, "what it earned stays to collect");
+        _warpEpochs(UNBOND);
+        vm.prank(contributor);
+        st.release(ENTRY_A);
+        (,, assigned,,,,) = s.bondOf(contributor);
+        assertEq(assigned, 0, "free once cooled");
     }
 
     /// Collecting pays the pool earnings as a claim: it vests over VEST_EPOCHS, and the pool holds it no longer.
     function test_pool_collectingIsAClaimThatVests() public {
-        _gatedStake(5 ether);
+        _checkedStake(5 ether);
         _lines(ENTRY_A, 4, usd(10 ether));
         (,, uint256 owed) = s.stakes().stakeOf(ENTRY_A, contributor);
         uint256 vesting = s.vestingOf(contributor);
@@ -2527,7 +2542,7 @@ contract LeanSettlementTest is Test {
         (,,, uint256 held) = s.stakes().routePool(ENTRY_A);
         assertLe(held, 1, "only rounding dust stays in the pool");
         vm.prank(contributor);
-        vm.expectRevert(LeanSettlement.ZeroAmount.selector);
+        vm.expectRevert(RouteStakes.ZeroAmount.selector);
         s.collectPool(ENTRY_A);
         // Settlement still holds exactly what it owes, the pool included.
         assertEq(usdc.balanceOf(address(s)), _usdcOwed(address(0)) + held);
@@ -2536,11 +2551,12 @@ contract LeanSettlementTest is Test {
     /// A short bond withholds from pool earnings as from any claim (R6.8, R6.26).
     function test_pool_collectingFillsAShortBond() public {
         (address w, bytes32 fe) = _freshWallet("short-staker", 0);
-        _lines(fe, 20, usd(1 ether)); // fills part of the bond by withholding, and passes the gate
+        _lines(fe, 20, usd(1 ether)); // fills part of the bond by withholding
         uint256 filled = _filled(w);
         assertGt(filled, 0);
         assertLt(filled, BOND_OPEN);
         _stakeOn(w, fe, filled);
+        _lines(fe, 1, usd(1 ether)); // its check
         _warpEpochs(1);
         _lines(fe, 2, usd(1 ether)); // small lines, so the bond stays short of its (folded) base
         (, uint256 base,,,,,) = s.bondOf(w);
@@ -2568,8 +2584,9 @@ contract LeanSettlementTest is Test {
         vm.stopPrank();
     }
 
-    /// Assigned bond can't be unbonded or taken out by leaving until it is taken off its routes (R6.24, R6.14).
-    function test_pool_assignedBondStaysUntilTakenOff() public {
+    /// Assigned bond, cooling included, can't be unbonded or taken out by leaving until it is taken off its routes and
+    /// has cooled (R6.24, R6.14, R6.31).
+    function test_pool_assignedBondStaysUntilTakenOffAndCooled() public {
         _postBond(contributor, 5 ether); // 5 above the base
         _stakeOn(contributor, ENTRY_A, 12 ether);
         RouteStakes st = s.stakes();
@@ -2580,25 +2597,26 @@ contract LeanSettlementTest is Test {
         vm.expectRevert(LeanSettlement.StakeAssigned.selector);
         s.leave();
         st.unstakeFrom(ENTRY_A, 12 ether);
+        vm.expectRevert(LeanSettlement.StakeAssigned.selector);
+        s.leave();
+        vm.warp(block.timestamp + UNBOND * EPOCH);
+        st.release(ENTRY_A);
         s.leave();
         vm.expectRevert(RouteStakes.Left.selector);
         st.stakeOn(ENTRY_A, 1);
         vm.stopPrank();
     }
 
-    /// Only Settlement feeds the pools and moves the gate; nobody can bind other books to it.
+    /// Only Settlement feeds the pools and pays from them; nobody can bind other books to it.
     function test_pool_onlySettlementFeedsThePools() public {
         RouteStakes st = s.stakes();
         assertEq(address(st.settlement()), address(s));
-        uint64 e = s.epoch();
         vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.pool(ENTRY_A, 1, e);
+        st.line(ENTRY_A, 1, contributor, payer, ENTRY_A, 1);
         vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.qualify(ENTRY_A, contributor, e);
-        vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.disqualify(ENTRY_A, contributor, e);
-        vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.collect(ENTRY_A, contributor, e);
+        st.collect(ENTRY_A, contributor);
+        vm.expectRevert(LeanSettlement.NotAuthorized.selector);
+        s.forfeit(contributor, 1, address(0), 0);
     }
 
     function test_pool_settlementRefusesBooksThatNameAnother() public {
@@ -2608,6 +2626,184 @@ contract LeanSettlementTest is Test {
         RouteStakes otherClock = stakesFor(address(this), EPOCH + 1);
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
         new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)), otherClock);
+    }
+
+    // ─────────────────────────────────────────── verifiers (R6.27, R6.29)
+
+    /// A wallet with no entry stakes on another's route, checks it by paying for a line and claiming it itself, and
+    /// earns from the route's pool; the builder keeps its 70% and shares the pool with it (§73.1 items 1 to 4).
+    function test_check_aWalletWithNoEntryStakesChecksAndEarns() public {
+        (address v, uint256 vpk) = _verifier("verifier", 6 ether);
+        _stakeOn(contributor, ENTRY_A, 2 ether);
+        _stakeOn(v, ENTRY_A, 6 ether);
+        _lines(ENTRY_A, 1, usd(1 ether)); // the builder's check, by serving
+        uint256 cBefore = earned(contributor);
+        _check(v, vpk, ENTRY_A, usd(1 ether)); // the verifier's: it paid, and it submitted the claim itself
+        assertEq(earned(contributor) - cBefore, usd(0.55 ether), "a check pays the route like any line");
+        (uint64 lapse, uint64 last, bytes32 via,,) = s.stakes().checkOf(ENTRY_A, v);
+        assertEq(last, s.epoch());
+        assertEq(lapse, s.epoch() + 4);
+        assertEq(via, ENTRY_A, "the entry the check went through");
+        _warpEpochs(1);
+        (uint256 counted,,,) = s.stakes().routePool(ENTRY_A);
+        assertEq(counted, 8 ether);
+        cBefore = earned(contributor);
+        _lines(ENTRY_A, 1, usd(100 ether)); // c = 55: 38.5 to the entry, 16.5 to the pool
+        assertEq(earned(contributor) - cBefore, usd(38.5 ether), "the builder keeps 70%");
+        (,, uint256 vOwed) = s.stakes().stakeOf(ENTRY_A, v);
+        (,, uint256 cOwed) = s.stakes().stakeOf(ENTRY_A, contributor);
+        assertApproxEqAbs(vOwed, usd(16.5 ether) * 6 / 8, 1, "three quarters of the pool");
+        assertApproxEqAbs(cOwed, usd(16.5 ether) * 2 / 8, 1);
+        vm.prank(v);
+        assertEq(s.collectPool(ENTRY_A), vOwed);
+        assertEq(s.vestingOf(v), vOwed, "it vests like any claim");
+    }
+
+    /// A verifier that stops checking lapses: its stake leaves the route's total at the close of `check + 3`, earns
+    /// nothing after, and the pool goes to the wallets still checking (R6.27, `UnbVerify.lapsed_earns_nothing`).
+    function test_check_aVerifierThatStopsCheckingLapses() public {
+        (address v, uint256 vpk) = _verifier("lapsing", 6 ether);
+        _stakeOn(v, ENTRY_A, 6 ether);
+        _check(v, vpk, ENTRY_A, usd(1 ether));
+        _warpEpochs(3);
+        _lines(ENTRY_A, 1, usd(10 ether));
+        (,, uint256 owed) = s.stakes().stakeOf(ENTRY_A, v);
+        assertEq(owed, usd(5.5 ether) - usd(5.5 ether) * 7000 / 10_000, "counted in the third epoch after its check");
+        _warpEpochs(1);
+        (uint256 counted,,,) = s.stakes().routePool(ENTRY_A);
+        assertEq(counted, 0, "lapsed");
+        uint256 before = earned(contributor);
+        _lines(ENTRY_A, 1, usd(10 ether));
+        assertEq(earned(contributor) - before, usd(5.5 ether), "nobody verifying: the entry is paid all of c");
+        (,, uint256 still) = s.stakes().stakeOf(ENTRY_A, v);
+        assertEq(still, owed, "earned nothing after it lapsed");
+        // A check brings it back, from that epoch's close.
+        _check(v, vpk, ENTRY_A, usd(1 ether));
+        _warpEpochs(1);
+        (counted,,,) = s.stakes().routePool(ENTRY_A);
+        assertEq(counted, 6 ether);
+    }
+
+    /// A check counts only if it pays another identity's entry at least at that contributor's published price; a
+    /// contributor paying its own entry checks nothing, as payer or as server (§73.5 item 2).
+    function test_check_onlyAPricedLineToAnotherIdentityCounts() public {
+        (address v, uint256 vpk) = _verifier("cheap", 6 ether);
+        _stakeOn(v, ENTRY_A, 6 ether);
+        _check(v, vpk, ENTRY_A, usd(0.5 ether)); // under the contributor's fee of 1
+        _warpEpochs(1);
+        (uint256 counted,,,) = s.stakes().routePool(ENTRY_A);
+        assertEq(counted, 0, "under the listed price: no check");
+        // The contributor pays its own entry: neither its payment nor its serving is a check.
+        _deposit(contributor, usd(10 ether));
+        uint256 cpk = 0xC0FFEE;
+        _authorize(contributor, vm.addr(cpk), usd(100 ether), 0);
+        _stakeOn(contributor, ENTRY_A, 5 ether);
+        _check(contributor, cpk, ENTRY_A, usd(1 ether));
+        _warpEpochs(1);
+        (counted,,,) = s.stakes().routePool(ENTRY_A);
+        assertEq(counted, 0, "a self-paid line checks nobody");
+        _check(v, vpk, ENTRY_A, usd(1 ether)); // at the price, to another identity
+        _warpEpochs(1);
+        (counted,,,) = s.stakes().routePool(ENTRY_A);
+        assertEq(counted, 11 ether, "the payer's check, and the contributor's by serving another's line");
+    }
+
+    // ─────────────────────────────────────────── delegation (R6.30)
+
+    function _delegate(address d, address w, uint256 amount) internal {
+        unb.faucet(d, amount);
+        RouteStakes st = s.stakes();
+        vm.startPrank(d);
+        unb.approve(address(st), amount);
+        st.delegate(w, amount);
+        vm.stopPrank();
+    }
+
+    /// Delegated UNB counts in the wallet's bond, may be staked, and earns its delegators `(1 − κ)` of the wallet's
+    /// pool earnings in proportion of delegated to total bond; the wallet keeps the rest, and the entry share is its
+    /// alone. A commission set now takes effect `claims.unbond` epochs later.
+    function testFuzz_delegation_delegatorsEarnOneMinusKappa(uint16 kappa, uint96 delegated) public {
+        kappa = uint16(bound(kappa, 0, 10_000));
+        uint256 dAmt = bound(delegated, 1 ether, 1_000 ether);
+        (address w, uint256 wpk) = _verifier("delegated-verifier", 4 ether);
+        address d = makeAddr("delegator");
+        RouteStakes st = s.stakes();
+        vm.prank(w);
+        st.setCommission(kappa);
+        (,, uint256 k0,,) = st.vaultOf(w);
+        assertEq(k0, 0, "not yet in force");
+        _warpEpochs(UNBOND);
+        assertEq(st.kappaOf(w), kappa);
+        _delegate(d, w, dAmt);
+        assertEq(st.delegated(w), dAmt);
+        _stakeOn(w, ENTRY_A, 4 ether + dAmt); // own and delegated, all of it
+        _check(w, wpk, ENTRY_A, usd(1 ether));
+        _warpEpochs(1);
+        uint256 cBefore = earned(contributor);
+        _lines(ENTRY_A, 1, usd(100 ether));
+        assertEq(earned(contributor) - cBefore, usd(38.5 ether), "the builder staked nothing: its entry's 70% alone");
+        (,, uint256 e) = st.stakeOf(ENTRY_A, w);
+        vm.prank(w);
+        uint256 wPaid = s.collectPool(ENTRY_A);
+        uint256 toVault = e * (10_000 - kappa) / 10_000 * dAmt / (4 ether + dAmt);
+        assertEq(wPaid, e - toVault, "the wallet keeps its part and the commission");
+        (,, uint256 dEarned,,) = st.positionOf(w, d);
+        assertApproxEqAbs(dEarned, toVault, 1, "the delegator's part");
+        if (dEarned != 0) {
+            vm.prank(d);
+            assertEq(s.collectPool(bytes32(uint256(uint160(w)))), dEarned);
+            assertEq(s.vestingOf(d), dEarned, "a delegator's earnings vest too");
+        }
+        assertEq(s.vestingOf(d) + s.vestingOf(w) - wPaid, dEarned, "nothing from the entry share");
+    }
+
+    /// Undelegating takes the UNB out of the wallet's bond at once, trims the wallet's stake to fit, and pays it back
+    /// `claims.unbond` epochs later. Delegated UNB is conserved: in the vault, on its way out, or paid back.
+    function testFuzz_delegation_undelegateConservesUnb(uint96 a, uint96 b2, uint96 out) public {
+        uint256 x = bound(a, 1 ether, 1_000 ether);
+        uint256 y = bound(b2, 1 ether, 1_000 ether);
+        (address w,) = _verifier("vault", 2 ether);
+        address d1 = makeAddr("d1");
+        address d2 = makeAddr("d2");
+        _delegate(d1, w, x);
+        _delegate(d2, w, y);
+        RouteStakes st = s.stakes();
+        assertEq(unb.balanceOf(address(st)), x + y);
+        _stakeOn(w, ENTRY_A, 2 ether + x + y);
+        (uint256 sh,,,,) = st.positionOf(w, d1);
+        uint256 part = bound(out, 1, sh);
+        bytes32[] memory routes = new bytes32[](1);
+        routes[0] = ENTRY_A;
+        vm.prank(d1);
+        st.undelegate(w, part, routes);
+        uint256 u = part * x / sh;
+        assertEq(st.delegated(w), x + y - u);
+        (uint256 staked,,) = st.stakeOf(ENTRY_A, w);
+        assertLe(staked, 2 ether + x + y - u, "the wallet's stake fits its bond");
+        (,,, uint256 exit, uint64 at) = st.positionOf(w, d1);
+        assertEq(exit, u);
+        assertEq(at, s.epoch() + UNBOND);
+        assertEq(unb.balanceOf(address(st)), st.delegated(w) + exit, "in the vault or on its way out");
+        vm.prank(d1);
+        vm.expectRevert(RouteStakes.NotYet.selector);
+        st.withdrawExit(w);
+        _warpEpochs(UNBOND);
+        vm.prank(d1);
+        assertEq(st.withdrawExit(w), u);
+        assertEq(unb.balanceOf(d1), u);
+        assertEq(unb.balanceOf(address(st)), st.delegated(w));
+    }
+
+    /// Delegated UNB counts toward the wallet's base and stake, and the wallet unbonds only its own (R6.30).
+    function test_delegation_countsInTheBondButOnlyOwnUnbonds() public {
+        _postBond(contributor, 5 ether); // 15 own, the base 10
+        _delegate(makeAddr("backer"), contributor, 20 ether);
+        _stakeOn(contributor, ENTRY_A, 30 ether);
+        vm.startPrank(contributor);
+        vm.expectRevert(LeanSettlement.AboveFilled.selector);
+        s.requestUnbond(5 ether + 1); // 35 in all, 30 assigned
+        s.requestUnbond(5 ether);
+        vm.stopPrank();
     }
 
     function _usdcOwed(address w) internal view returns (uint256) {
