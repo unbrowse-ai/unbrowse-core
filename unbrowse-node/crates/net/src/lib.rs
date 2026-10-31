@@ -11,6 +11,7 @@
 //!   that go to the peers that pay for bodies first, with one kept for a newcomer.
 //! - `changes`: change notices over gossipsub, one topic a site: a contributor's node says it delisted or repriced
 //!   entries, and the nodes that keep or serve them read the chain again at once. Advisory: the chain stays the truth.
+//! - `dial`: every dial a behaviour asks for by peer opens a port of its own, so dials that cross are two connections.
 //! - `providers`: which of a body's providers a caller still tries, on R7.20's doubling schedule, kept across restarts.
 //! - `tower`: `/unbrowse/tower/1`, where a node hands a peer the signed vouchers and lines it would have claimed, so
 //!   the peer can claim what is still unclaimed as the window closes. The lines are opaque bytes here.
@@ -22,6 +23,7 @@ mod antithesis;
 pub mod admission;
 pub mod body;
 mod budget;
+mod dial;
 pub mod changes;
 pub mod node;
 pub mod position;

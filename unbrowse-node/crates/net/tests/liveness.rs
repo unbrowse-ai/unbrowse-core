@@ -156,6 +156,31 @@ async fn nodes_dialling_each_other_at_once_meet() {
     }
 }
 
+/// Two nodes that know only a third look the same site up at the same moment, as nodes that booted together and met
+/// only the node that dialled them do when they bootstrap on one schedule. Each lookup asks the third, hears of the
+/// other, and dials it, so the table's own dials cross. They meet all the same: a dial the table makes opens a port of
+/// its own, as the node's do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_that_meet_through_the_table_at_once_meet() {
+    for _ in 0..5 {
+        let reg = Arc::new(Reg::default());
+        let (s, s_addrs) = node(&reg, "0xs", true, vec![]).await;
+        let (a, _) = node(&reg, "0xa", true, vec![]).await;
+        let (b, _) = node(&reg, "0xb", true, vec![]).await;
+        let (ra, rb) = tokio::join!(a.dial(s_addrs[0].clone()), b.dial(s_addrs[0].clone()));
+        ra.unwrap();
+        rb.unwrap();
+        until(|| async { (knows(&a, s.peer_id()).await && knows(&b, s.peer_id()).await && knows(&s, a.peer_id()).await && knows(&s, b.peer_id()).await).then_some(()) }).await;
+        let t = Instant::now();
+        let _ = tokio::join!(a.find(SITE), b.find(SITE));
+        until(|| async { (knows(&a, b.peer_id()).await && knows(&b, a.peer_id()).await).then_some(()) }).await;
+        assert!(t.elapsed() < Duration::from_secs(10), "they meet on the lookups' own dials: {:?}", t.elapsed());
+        for n in [&s, &a, &b] {
+            n.vanish().await;
+        }
+    }
+}
+
 /// The registry hangs while a peer is met, then answers again. The peer counts once it does, though the read that hung
 /// never returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
