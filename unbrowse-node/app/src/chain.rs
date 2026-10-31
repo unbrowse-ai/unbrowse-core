@@ -886,6 +886,10 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
             pool
         }
     };
+    // Listings checks a listing's signer against its ERC-8004 identity in the chain's registry (R2.14); a chain with
+    // none known (a plain devnet) gives none, and an identity then speaks for itself.
+    let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
+    let identity = arc::by_chain_id(chain_id).map(|n| n.identity).unwrap_or(Address::ZERO);
     let receipt = crate::rpc::mined!(
         LeanSettlement::deploy_builder(
             &p,
@@ -898,7 +902,8 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
             platform,
             pool,
             Bytes::from_static(&ROOT_ANCHORS),
-            ESCROW_WAIT
+            ESCROW_WAIT,
+            identity
         ),
         "deploy Settlement"
     );
