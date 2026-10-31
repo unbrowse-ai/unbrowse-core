@@ -138,11 +138,19 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 | `share per-day <n>` | The most routes the node lists by itself in a day |
 | `share delist` | **Running node.** Delists every route this node lists, each kept off until shared again |
 
+### sign-in
+
+| Command | What it does and prints |
+|---|---|
+| `sign-in` | **Running node.** Signs the owner in to the network (R1.35): opens the website's sign-in (email or Google through Privy), waits up to 15 minutes for it, then says what signing in does and shows which routes the node will share (the first listing waits for that). Until the owner signs in the node is local: it learns and calls routes, joins no network, writes nothing to the chain and lists nothing |
+| `sign-in --wallet <address>` | **Running node.** Starts a sign-in with a wallet of the owner's own: prints the message that wallet signs (EIP-191, `personal_sign`, on any chain) and the nonce the node drew for it |
+| `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` | **Running node.** Signs in with what the wallet signed, then the same as `sign-in` |
+
 ### start-funds
 
 | Command | What it does and prints |
 |---|---|
-| `start-funds` | **Running node.** On a live chain where the node's key can't pay gas: says where it stands with the sponsor (whether its key is set up, its sponsored writes left, and the USDC to send for its first deposit); when it isn't set up, opens the sign-in page, prints it, and waits up to 30 minutes for the link and the delegation. On a devnet, or with gas, says there's nothing to get ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)) |
+| `start-funds` | **Running node.** With the sponsor on (`UNBROWSE_SPONSOR=1`, off by default), on a live chain where the node's key can't pay gas: says where it stands with the sponsor (whether its key is set up, its sponsored writes left, and the USDC to send for its first deposit); when it isn't set up, opens the sign-in page, prints it, and waits up to 30 minutes for the link and the delegation. On a devnet, or with gas, says there's nothing to get ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)) |
 
 ### telemetry
 
@@ -381,6 +389,7 @@ setting where both exist.
 | `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/arc.rs` names |
 | `UNBROWSE_<NETWORK>_<USDC\|UNB\|POOL>` | A token or pool for `chain deploy` to build on, over the network file's `existing` (`UNBROWSE_ARC_MAINNET_UNB` names mainnet's UNB, which the repository's `arc-mainnet.json` doesn't; `chain::network_file`) |
 | `UNBROWSE_SITE` | The site tried first for sign-in, its relay, the sponsor and the linked owner's events (`https://…`, no path) |
+| `UNBROWSE_SPONSOR` | `1` turns the sponsored start on: the sign-in signs the owner up with the site's sponsor and the node's first three writes are offered to it. Off by default: the site runs no sponsor, and the owner is deciding whether to keep it |
 | `UNBROWSE_DEVNET_PORT` | The devnet's Anvil port (8546) |
 | `UNBROWSE_DEVNET_FORK` | What a new devnet forks: `arc-testnet` by default, another network's name, or `none` |
 | `UNBROWSE_DEVNET_USDC_DECIMALS` | A new devnet's test USDC decimals (18 by default; 6 counts as Arc's does) |

@@ -247,18 +247,26 @@ the deployer owns its faucet.
 
 ### Arc mainnet
 
-The repository names no UNB for mainnet. Before `chain deploy`, set `UNBROWSE_ARC_MAINNET_UNB` to Unbrowse's UNB
-on the deploying machine; it overrides the network file's `existing.unb` (generally `UNBROWSE_<NETWORK>_<USDC|UNB|POOL>`
-overrides `existing.<usdc|unb|pool>`, `chain::network_file`). Without it the deploy would make a test UNB on mainnet.
+The repository names no UNB or pool for mainnet, on purpose. A mainnet deploy builds on UNB's live token and its
+existing public pool, and refuses to deploy its own, to seed a pool, or to stand up a test USDC
+(`chain::mainnet_guard`, spec §75.4). Name the pool on the deploying machine, never in the repository:
+`UNBROWSE_ARC_MAINNET_POOL` (and `UNBROWSE_ARC_MAINNET_UNB`, else UNB is read from the pool), or `existing` in
+`~/.unbrowse/networks/arc-mainnet.json`. Generally `UNBROWSE_<NETWORK>_<USDC|UNB|POOL>` overrides
+`existing.<usdc|unb|pool>` (`chain::network_file`). The deploy refuses while the shipped `arc-mainnet.json` names
+either.
 
 ```sh
-export UNBROWSE_ARC_MAINNET_UNB=<Unbrowse's UNB on Arc mainnet>
+export UNBROWSE_ARC_MAINNET_POOL=<UNB's existing pool on Arc mainnet>
 unbrowse-node chain arc-mainnet
-unbrowse-node chain deploy --pool <usdc> <unb>
+unbrowse-node chain deploy
 ```
 
-The deployer needs real USDC for the gas and the seed, and the seed's UNB in Unbrowse's UNB. Nothing is minted.
-Mainnet is not deployed yet.
+The deployer needs real USDC for the gas. Nothing is minted or seeded. Mainnet is not deployed yet.
+
+The account delegate, `UnbrowseAccount`, is made through Arc's CREATE2 factory (`0x4e59…956C`) under a fixed salt,
+so it has one address on every network, Anvil included (`chain::delegate_address`); a deploy takes the one already
+there. Settlement and its route stakes name each other in their constructors, so their addresses follow the
+deployer's nonce, not the factory.
 
 ### What to copy where afterwards
 
