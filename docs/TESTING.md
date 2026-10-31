@@ -60,7 +60,7 @@ cargo test -p unbrowse-node-app <filter> # one crate, a name filter
 | `crates/core` | `unbrowse-core` | 21 | `keychain.rs` (1, ignored) | 20 passed, 1 ignored |
 | `crates/learn` | `unbrowse-learn` | 162 | `learn_shop.rs` (3), `replay_shop.rs` (4) | 161 passed, 1 ignored; the shop tests 3 and 4 |
 | `crates/net` | `unbrowse-net` | 26 | `bodies.rs` (3), `liveness.rs` (6), `network.rs` (2) | all passed |
-| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 333 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 299 passed and 31 ignored in `unbrowse-node`, 3 in `unb`, and the 8 CLI tests (31 October, with the body store's 3) |
+| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 371 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 335 passed and 33 ignored in `unbrowse-node`, 3 in `unb`, and the 8 CLI tests (31 October, after roadmap item 7 and the merge of `main` at `1521e731`) |
 
 `learn_shop` and `replay_shop` drive the real browser. They find it at `UNBROWSE_BROWSER`, else
 `unbrowse-browser/cli/target/debug/agent-browser` (`crates/learn/tests/common/agent.rs`), and fail without it rather
