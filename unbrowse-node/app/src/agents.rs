@@ -30,7 +30,19 @@ pub struct Agent {
     /// with one made before it. None for a key made before salts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub salt: Option<String>,
+    /// Made by the node itself (`ensure_first`), not by the owner: the node renews its expiry (`keep_granted`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
 }
+
+/// The first agent key's name, made by the node itself on its first run (`ensure_first`).
+pub const FIRST: &str = "Your agents";
+/// What a key the node makes for itself may spend, in USDC a voucher epoch, and how long it lasts before the node renews
+/// it: the window's own defaults for a new key. What the node pays for one fetch is still bounded by `max_fetch_usdc`.
+pub const AUTO_CAP_USDC: f64 = 100.0;
+pub const AUTO_DAYS: u64 = 30;
+/// A key's grant is renewed when it has less than this left.
+pub const RENEW_BEFORE_SECS: u64 = 7 * 86_400;
 
 fn path() -> std::path::PathBuf {
     store::home().join("agents.json")
@@ -97,6 +109,7 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_unb: f64, days: u64, port: u1
         revoked: false,
         tx: None,
         salt: Some(hex::encode(salt)),
+        auto: false,
     };
     all.push(agent.clone());
     save(&all)?;
@@ -118,6 +131,89 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_unb: f64, days: u64, port: u1
         "# Claude Code (MCP):\nclaude mcp add --transport http unbrowse http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {token}\"\n\n# Any other agent, or the unb CLI:\nexport UNBROWSE_NODE=http://127.0.0.1:{port}\nexport UNBROWSE_AGENT_TOKEN={token}"
     );
     Ok((agent, setup))
+}
+
+/// On the node's first run, its first agent key, so `unb connect`, the MCP server and the SDK work at once, with no key
+/// for the owner to make (R1.20, R1.35). It is local: nothing is written to the chain, and a node that never signs in
+/// never grants it there. Made only when no key was ever made: a node whose owner revoked every key gets none back.
+pub fn ensure_first(keys: &dyn KeyStore, port: u16) -> Result<Option<Agent>, String> {
+    if !list_strict()?.is_empty() {
+        return Ok(None);
+    }
+    let (agent, _) = create(keys, FIRST, AUTO_CAP_USDC, AUTO_DAYS, port)?;
+    let _held = Held::take()?;
+    let mut all = list_strict()?;
+    if let Some(a) = all.iter_mut().find(|a| a.index == agent.index) {
+        a.auto = true;
+    }
+    save(&all)?;
+    Ok(Some(Agent { auto: true, ..agent }))
+}
+
+/// What `keep_granted` does for each live key, given its grant as the chain has it (`chain`, `(cap, expiry)` in USDC and
+/// unix seconds, `None` where it has none): the key, the expiry it now has (a key the node made itself is renewed
+/// before it runs out), and whether that grant must be written to the chain (it has none, or a lower cap or an
+/// earlier expiry). A key past its expiry that the node didn't make is left to lapse.
+pub fn to_grant(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<(f64, u64)>, now: u64) -> Vec<(Agent, u64, bool)> {
+    let mut out = Vec::new();
+    for a in all.iter().filter(|a| !a.revoked) {
+        let expires = if a.auto && a.expires < now + RENEW_BEFORE_SECS { now + AUTO_DAYS * 86_400 } else { a.expires };
+        if expires <= now {
+            continue;
+        }
+        let write = match chain(a) {
+            None => true,
+            Some((cap, exp)) => cap + 1e-9 < a.cap_unb || (exp != 0 && exp < expires),
+        };
+        if write || expires != a.expires {
+            out.push((a.clone(), expires, write));
+        }
+    }
+    out
+}
+
+/// Keeps the agents' spending keys current (R1.20), never shown and never asked about: a key the node made itself is
+/// renewed here before it runs out, and once the owner has signed in, every live key's cap and expiry are granted on
+/// the chain (`authorizeAgent`) where the chain has none or an older one. A local node writes nothing to the chain.
+pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
+    let Ok(keys) = node.key() else { return };
+    let online = crate::link::signed_in(node).is_some() && node.chain.deployed().is_ok();
+    let all = list();
+    let mut grants = std::collections::HashMap::new();
+    if online {
+        for a in all.iter().filter(|a| !a.revoked) {
+            match crate::chain::agent_grant(&node.chain, keys, a.index).await {
+                Ok(g) => {
+                    grants.insert(a.index, g);
+                }
+                // A chain that didn't answer: this key is looked at again on the next pass.
+                Err(_) => {
+                    grants.insert(a.index, Some((f64::MAX, 0)));
+                }
+            }
+        }
+    }
+    let chain = |a: &Agent| if online { grants.get(&a.index).copied().flatten() } else { Some((a.cap_unb, 0)) };
+    for (a, expires, write) in to_grant(&all, &chain, store::now()) {
+        if expires != a.expires {
+            set_expiry(a.index, expires);
+        }
+        if online && write {
+            match crate::chain::authorize(&node.chain, keys, a.index, a.cap_unb, expires).await {
+                Ok(tx) => set_tx(a.index, &tx),
+                Err(e) => eprintln!("agent keys: granting {}'s on the chain: {e}", a.name),
+            }
+        }
+    }
+}
+
+fn set_expiry(index: u32, expires: u64) {
+    let Ok(_held) = Held::take() else { return };
+    let Ok(mut all) = list_strict() else { return };
+    for a in all.iter_mut().filter(|a| a.index == index && !a.revoked) {
+        a.expires = expires;
+    }
+    let _ = save(&all);
 }
 
 pub fn set_tx(index: u32, tx: &str) {
@@ -177,6 +273,50 @@ mod tests {
 
     fn token(keys: &dyn KeyStore, a: &Agent) -> String {
         token_of(&RootKey::load(keys).unwrap(), a)
+    }
+
+    /// A node's first run makes its first agent key itself, with no chain write, and never again once any key was made:
+    /// a node whose owner revoked every key gets none back.
+    #[test]
+    fn the_first_run_makes_the_first_agent_key_once() {
+        let _home = store::scratch_home("agents-first");
+        let keys = keys();
+        let a = ensure_first(&keys, 7788).unwrap().expect("the first key");
+        assert_eq!((a.index, a.auto, a.tx.clone(), a.name.as_str()), (0, true, None, FIRST), "agent 0, the node's own, nothing on the chain");
+        assert!(by_token(&keys, &token(&keys, &a)).is_some(), "its token opens the API at once");
+        assert!(ensure_first(&keys, 7788).unwrap().is_none(), "made once");
+        revoke(0).unwrap();
+        assert!(ensure_first(&keys, 7788).unwrap().is_none(), "a revoked first key isn't made again");
+    }
+
+    /// Which grants are written: a local node renews its own key's expiry and writes nothing; signed in, every live
+    /// key the chain has no grant for, or an older one, is granted, and one the owner let lapse is left.
+    #[test]
+    fn grants_are_written_where_the_chain_lacks_them_and_the_nodes_own_key_is_renewed() {
+        let now = 1_000_000;
+        let day = 86_400;
+        let mine = Agent { index: 0, name: "mine".into(), address: String::new(), cap_unb: 100.0, expires: now + 2 * day, created: 0, revoked: false, tx: None, salt: None, auto: true };
+        let theirs = Agent { index: 1, name: "theirs".into(), expires: now + 20 * day, auto: false, ..mine.clone() };
+        let lapsed = Agent { index: 2, name: "lapsed".into(), expires: now - 1, auto: false, ..mine.clone() };
+        let gone = Agent { index: 3, name: "gone".into(), revoked: true, ..theirs.clone() };
+        let all = [mine.clone(), theirs.clone(), lapsed, gone];
+
+        // Local: the chain is the record itself, so nothing is written; the node's own key is renewed.
+        let local = |a: &Agent| Some((a.cap_unb, 0));
+        let out = to_grant(&all, &local, now);
+        assert_eq!(out.iter().map(|(a, e, w)| (a.index, *e, *w)).collect::<Vec<_>>(), [(0, now + AUTO_DAYS * day, false)]);
+
+        // Signed in, the chain holding no grant: both live keys are granted, at the expiry each has here.
+        let none = |_: &Agent| None;
+        let out = to_grant(&all, &none, now);
+        assert_eq!(out.iter().map(|(a, e, w)| (a.index, *e, *w)).collect::<Vec<_>>(), [(0, now + AUTO_DAYS * day, true), (1, now + 20 * day, true)]);
+
+        // The chain current: nothing to write but the renewal, which the chain then lacks.
+        let current = |a: &Agent| Some((a.cap_unb, a.expires));
+        let out = to_grant(&[theirs.clone()], &current, now);
+        assert!(out.is_empty(), "the owner's key is current");
+        let lower = |a: &Agent| Some((a.cap_unb / 2.0, a.expires));
+        assert_eq!(to_grant(&[theirs], &lower, now).len(), 1, "a lower cap on the chain is raised");
     }
 
     /// A revoked key's token never passes again, even once its index is handed out a second time (its record lost).

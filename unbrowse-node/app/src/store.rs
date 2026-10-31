@@ -197,6 +197,10 @@ pub struct Route {
     /// is theirs alone and never listed.
     #[serde(default)]
     pub yours: bool,
+    /// Learned while the owner hadn't signed in (R1.35): it stays on this node and is never listed (R2.8). `None` for a
+    /// record from before this mark, read by when it was learned against the sign-in (`Route::local`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<bool>,
     /// For a route whose target is a frame sent over a socket rather than a request: how to open the socket and
     /// what to send. Its `graph` is then empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +253,12 @@ pub enum Piece {
 }
 
 impl Route {
+    /// Whether this route stays on the node for good, learned before the owner signed in at `since` (or with no
+    /// sign-in yet): its own mark, or for a record from before the mark, when it was learned (R2.8).
+    pub fn local_since(&self, since: Option<u64>) -> bool {
+        self.local.unwrap_or_else(|| since.is_none_or(|t| self.learned_at < t))
+    }
+
     pub fn from_graph(id: String, what: String, root: String, graph: Graph) -> Option<Self> {
         let target = graph.steps.last()?;
         let url: url::Url = target.url.replace('{', "%7B").replace('}', "%7D").parse().ok()?;
@@ -297,6 +307,7 @@ impl Route {
             stats: RouteStats::default(),
             listing: None,
             yours: false,
+            local: None,
             socket: None,
             fetched: None,
             share: None,
@@ -377,10 +388,14 @@ pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<
 /// stats, and whose it is).
 pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     let _held = routes_held();
+    // Learned before the owner signed in, it stays on the node for good (R2.8); learned again after, it still does.
+    let since = crate::link::signed_in_now().map(|l| l.linked);
+    route.local = Some(route.local.unwrap_or(false) || since.is_none());
     if let Some(old) = load_route(&route.id) {
         if old.listing.is_some() || (old.yours && !route.yours) {
             return Ok((old, false));
         }
+        route.local = Some(route.local == Some(true) || old.local_since(since));
         route.stats = old.stats;
         route.yours |= old.yours;
         route.share = route.share.or(old.share);
@@ -520,6 +535,10 @@ pub struct Settings {
     /// Whether the owner has been told, once, that the node shares what it learns and how to stop it.
     #[serde(default)]
     pub share_notice_seen: bool,
+    /// Whether the owner has been shown which routes the node will share (`share_status`), which the first listing
+    /// after sign-in waits for (R2.8).
+    #[serde(default)]
+    pub share_previewed: bool,
     /// The most listing writes the node makes by itself in a day; `None` is the mode's own (`ShareMode::per_day`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_per_day: Option<u32>,
@@ -747,6 +766,7 @@ impl Default for Settings {
             excluded: Vec::new(),
             share_routes: crate::build_config::share_default(),
             share_notice_seen: false,
+            share_previewed: false,
             list_per_day: None,
             private_network: false,
             terms_accepted: None,
