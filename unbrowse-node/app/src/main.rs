@@ -893,9 +893,6 @@ const STARTING_FEE: f64 = 0.01;
 /// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
-    if route.yours {
-        return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
-    }
     // Listing needs the owner's sign-in, and a route learned before it stays on this node for good (R1.35, R2.8).
     let Some(link) = link::signed_in(node) else {
         return Err("sign in first: until you do, routes stay on this node (`unbrowse-node sign-in`)".into());
