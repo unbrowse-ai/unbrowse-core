@@ -28,7 +28,7 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 | Understand the idea | [docs/concepts/](docs/concepts/why-unbrowse.md): the concepts in plain words, from the papers, each ending with what the code does today and where it differs |
 | Read the design | [papers/](papers/README.md): the whitepaper, the economy, selection and the protocol specification, which is normative for the design |
 | Understand how it works | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the whole system with diagrams — pipeline, keys, peer network, on-chain settlement; [AGENTS.md](AGENTS.md) for the pattern and rules |
-| Know what it costs, and where fees go | [docs/MONEY.md](docs/MONEY.md): every action that needs gas or tokens, measured; the fee split; the sponsored start |
+| Know what it costs, and where fees go | [docs/MONEY.md](docs/MONEY.md): every action that needs gas or tokens, measured; the fee split; paying your own way |
 | Start as a new owner, from install to first earnings | [docs/ONBOARDING.md](docs/ONBOARDING.md); every command in [docs/CLI.md](docs/CLI.md); all the docs, and the order to read them, in [docs/README.md](docs/README.md) |
 | Fix something that broke | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): symptom, cause, fix |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md); report vulnerabilities privately per [SECURITY.md](SECURITY.md) |

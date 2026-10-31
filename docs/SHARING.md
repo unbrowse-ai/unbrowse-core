@@ -201,7 +201,7 @@ Another contributor's route that writes runs, paid for without the owner, only f
 change (`writes_goal`: buy, post, send, cancel and the like). For a goal that only reads, a fetched body that turns out
 to write is billed as a passed fetch (the server did its work) and kept for a goal that asks for a change, and nothing
 runs (`call_entry`, `reads_only`). A kept body that writes never answers a read. A route that pays with a vault card
-asks the owner every time, as any card checkout does.
+runs with no confirmation from the node (R1.31): what to ask its user is the agent's call.
 
 ---
 
@@ -222,14 +222,17 @@ A release can change the default for fresh installs with `UNBROWSE_SHARE_DEFAULT
 
 A route is listed only when all of these hold (`autolist::plan`, `blocked`):
 
+- the owner has signed in, and the route was learned after (a route learned before stays on the node, `Route::local`),
+  and the owner has been shown which routes the node will share (`share_status`, `share_previewed`);
 - it has run successfully through this node: a recording that never worked is never published;
 - in `used` mode it has earned it, unless the owner shared it by hand;
 - the mode isn't `off`, its own `share` isn't `false`, no host it reaches is excluded, and it isn't one the owner
   delisted before (a delisted route comes back only when they share it again);
-- it can be shared at all: not the owner's own, not another contributor's body, and `of_route` takes its body;
+- it can be shared at all: not another contributor's body, and `of_route` takes its body (a route from the owner's own
+  browsing is shared as its recipe, with placeholders);
 - the node can list: its key is unlocked, it is on the peer network, Settlement is deployed, and its key can pay the
-  gas or the sponsor pays it ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)). When it can't, it says so once
-  on the log and waits; the start funds arriving wake it (`retry_now`).
+  gas ([ONBOARDING.md §3](ONBOARDING.md#3-paying-your-own-way)). When it can't, it says so once on the log and tries
+  again each pass; a sign-in wakes it at once (`retry_now`).
 
 Each minute's pass lists at most 2 (`PER_TICK`) and no more than the day's cap leaves; the day's count is kept in
 `~/.unbrowse/autolist.json`, so a restart never resets it, and a listing is counted before its write. A listing that
