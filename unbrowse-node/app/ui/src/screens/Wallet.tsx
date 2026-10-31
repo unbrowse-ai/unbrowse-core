@@ -16,6 +16,7 @@ import { call } from "../core";
 import { useAction, useLive, useNode } from "../node";
 import { Dialog } from "../parts/Dialog";
 import { Field } from "../parts/Input";
+import { Advanced } from "../parts/Advanced";
 import { amount, count, date, duration, short } from "../lib/money";
 
 type Move = "faucet" | "deposit" | "withdraw" | "bond" | "unbond" | null;
@@ -82,8 +83,10 @@ export function Wallet() {
       <>
         <Header />
         <p className="type-body text-text-2">{node.chain.data?.error ? `The local chain didn't start: ${node.chain.data.error}` : "Starting the local chain…"}</p>
-        <IdentityPanel settlement={null} meta={null} />
-        <RecoveryPhrase onRestored={() => w.reload()} />
+        <Advanced description="Your node's key, identity and recovery phrase">
+          <IdentityPanel settlement={null} meta={null} />
+          <RecoveryPhrase onRestored={() => w.reload()} />
+        </Advanced>
       </>
     );
   }
@@ -153,7 +156,10 @@ export function Wallet() {
             {days.length ? (
               <Chart type="bar" frame="none" label="USDC earned per day from claimed receipts" data={days} xKey="day" config={{ earned: { label: "Earned (USDC)", kind: "run" } }} height={140} />
             ) : (
-              <p className="type-body text-text-2">Nothing earned yet. List a route on My routes; each paid fetch an agent makes pays you 55% of its fee.</p>
+              <>
+                <p className="type-body text-text-2">Nothing earned yet. Once you're signed in, the routes your node learns are shared by themselves; each paid fetch of one pays you 55% of its fee.</p>
+                <p className="type-body text-text-2">Earning needs nothing up front: until your bond is full, up to half of each payout fills it in UNB, and the rest is paid in USDC.</p>
+              </>
             )}
             <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1.5 type-label">
               <dt className="text-text-2">As contributor (55% of each fee)</dt>
@@ -176,29 +182,6 @@ export function Wallet() {
           </PanelBody>
         </Panel>
 
-        <Panel>
-          <PanelHeader>
-            <PanelTitle>Entry bond</PanelTitle>
-            <PanelMeta>Join price now {amount(d?.join_price ?? 0, { decimals: 0 })} UNB</PanelMeta>
-          </PanelHeader>
-          <PanelBody className="gap-3 p-4">
-            <Progress mode="meter" value={d?.bond_filled ?? 0} max={Math.max(d?.bond_target ?? 0, 1)} warnAt={null} failAt={null} aria-label="UNB bonded against the bond's target" />
-            <p className="type-body text-text-1 data">
-              {amount(d?.bond_filled ?? 0, { decimals: 0 })} of {amount(d?.bond_target ?? 0, { decimals: 0 })} UNB bonded. Until the bond reaches its target, up to half of each claim is withheld into it.
-            </p>
-            {d && d.bond_unbonding > 0 && (
-              <p className="type-body-sm text-text-2">
-                {amount(d.bond_unbonding)} UNB unbonding{unbondReady ? ", ready now." : `, free from epoch ${d.bond_unbond_epoch}.`}
-              </p>
-            )}
-            <p className="type-body-sm text-text-2">One bond per wallet stands behind every entry you list and every route you serve. It never raises what you earn or where you rank; calling routes needs none.</p>
-            <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="secondary" onClick={() => setMove("bond")}>Post bond</Button>
-              <Button size="sm" variant="secondary" onClick={() => setMove("unbond")} disabled={!(above > 0)}>Unbond</Button>
-              {unbondReady && <Button size="sm" pending={act.busy === "unbonded"} onClick={() => act.run("unbonded", "unbond")}>Withdraw unbonded UNB</Button>}
-            </div>
-          </PanelBody>
-        </Panel>
       </div>
 
       <Panel>
@@ -221,50 +204,13 @@ export function Wallet() {
         </PanelBody>
       </Panel>
 
-      <Table
-        title="Agent keys"
-        count={count((agents.data ?? []).filter((a) => !a.revoked).length)}
-        actions={<Button size="xs" variant="secondary" onClick={() => setNewKey(true)}>New agent key</Button>}
-      >
-        <TableHeader>
-          <TableRow>
-            <TableHead className="w-[30%]">Agent</TableHead>
-            <TableHead className="text-end">Spent this epoch</TableHead>
-            <TableHead className="text-end">Cap an epoch</TableHead>
-            <TableHead className="text-end">Expires</TableHead>
-            <TableHead className="text-end"><span className="sr-only">Revoke</span></TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {(agents.data ?? []).length === 0 ? (
-            <TableRow><TableCell colSpan={5} className="type-body text-text-2">No agent keys yet. Give each agent its own, with a cap and an expiry.</TableCell></TableRow>
-          ) : (
-            (agents.data ?? []).map((a) => {
-              const s = spend.data?.find((x) => x.index === a.index);
-              return (
-                <TableRow key={a.index}>
-                  <TableCell>
-                    <div className="type-label text-text-1">{a.name}</div>
-                    <div className="type-code-sm text-text-3">{short(a.address)}</div>
-                  </TableCell>
-                  <TableCell className="text-end data">{s ? `${amount(s.spent)} USDC` : <span className="text-text-3">None</span>}</TableCell>
-                  <TableCell className="text-end data">{amount(a.cap_unb, { decimals: 0 })} USDC</TableCell>
-                  <TableCell className="text-end data">{a.revoked ? <Badge status="warn">Revoked</Badge> : date(a.expires)}</TableCell>
-                  <TableCell className="text-end">{!a.revoked && <Button size="xs" variant="ghost" onClick={() => setRevoking(a)}>Revoke</Button>}</TableCell>
-                </TableRow>
-              );
-            })
-          )}
-        </TableBody>
-      </Table>
-
       <div className="grid gap-4 lg:grid-cols-2">
         <Panel>
           <PanelHeader>
             <PanelTitle>Withdraw from the deposit</PanelTitle>
           </PanelHeader>
           <PanelBody className="gap-3 p-4">
-            <p className="type-body text-text-2">A withdrawal completes two epochs after you ask, so no agent's payment can be left without funds.</p>
+            <p className="type-body text-text-2">A withdrawal completes two epochs after you ask, so no agent's payment can be left without funds. Once you're signed in, it and your vested earnings go straight to your wallet.</p>
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="secondary" onClick={() => setMove("withdraw")} disabled={!d?.deposit}>Ask to withdraw</Button>
               {withdrawReady && <Button size="sm" pending={act.busy === "withdraw"} onClick={() => act.run("withdraw", "withdraw")}>Complete withdrawal</Button>}
@@ -272,9 +218,73 @@ export function Wallet() {
             </div>
           </PanelBody>
         </Panel>
-        <IdentityPanel settlement={d?.settlement ?? null} meta={d ? `Chain ${d.chain_id}, block ${count(d.block)}` : null} />
       </div>
-      <RecoveryPhrase onRestored={() => w.reload()} />
+      <Advanced description="Your node's key and identity, agent keys, the bond and the recovery phrase">
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Panel>
+            <PanelHeader>
+              <PanelTitle>Entry bond</PanelTitle>
+              <PanelMeta>Join price now {amount(d?.join_price ?? 0, { decimals: 0 })} UNB</PanelMeta>
+            </PanelHeader>
+            <PanelBody className="gap-3 p-4">
+              <Progress mode="meter" value={d?.bond_filled ?? 0} max={Math.max(d?.bond_target ?? 0, 1)} warnAt={null} failAt={null} aria-label="UNB bonded against the bond's target" />
+              <p className="type-body text-text-1 data">
+                {amount(d?.bond_filled ?? 0, { decimals: 0 })} of {amount(d?.bond_target ?? 0, { decimals: 0 })} UNB bonded. Until the bond reaches its target, up to half of each claim is withheld into it.
+              </p>
+              {d && d.bond_unbonding > 0 && (
+                <p className="type-body-sm text-text-2">
+                  {amount(d.bond_unbonding)} UNB unbonding{unbondReady ? ", ready now." : `, free from epoch ${d.bond_unbond_epoch}.`}
+                </p>
+              )}
+              <p className="type-body-sm text-text-2">One bond per wallet stands behind every entry you list and every route you serve. It never raises what you earn or where you rank; calling routes needs none.</p>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="secondary" onClick={() => setMove("bond")}>Post bond</Button>
+                <Button size="sm" variant="secondary" onClick={() => setMove("unbond")} disabled={!(above > 0)}>Unbond</Button>
+                {unbondReady && <Button size="sm" pending={act.busy === "unbonded"} onClick={() => act.run("unbonded", "unbond")}>Withdraw unbonded UNB</Button>}
+              </div>
+            </PanelBody>
+          </Panel>
+          <IdentityPanel settlement={d?.settlement ?? null} meta={d ? `Chain ${d.chain_id}, block ${count(d.block)}` : null} />
+        </div>
+      <Table
+          title="Agent keys"
+          count={count((agents.data ?? []).filter((a) => !a.revoked).length)}
+          actions={<Button size="xs" variant="secondary" onClick={() => setNewKey(true)}>New agent key</Button>}
+        >
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-[30%]">Agent</TableHead>
+              <TableHead className="text-end">Spent this epoch</TableHead>
+              <TableHead className="text-end">Cap an epoch</TableHead>
+              <TableHead className="text-end">Expires</TableHead>
+              <TableHead className="text-end"><span className="sr-only">Revoke</span></TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {(agents.data ?? []).length === 0 ? (
+              <TableRow><TableCell colSpan={5} className="type-body text-text-2">No agent keys yet. Give each agent its own, with a cap and an expiry.</TableCell></TableRow>
+            ) : (
+              (agents.data ?? []).map((a) => {
+                const s = spend.data?.find((x) => x.index === a.index);
+                return (
+                  <TableRow key={a.index}>
+                    <TableCell>
+                      <div className="type-label text-text-1">{a.name}</div>
+                      <div className="type-code-sm text-text-3">{short(a.address)}</div>
+                    </TableCell>
+                    <TableCell className="text-end data">{s ? `${amount(s.spent)} USDC` : <span className="text-text-3">None</span>}</TableCell>
+                    <TableCell className="text-end data">{amount(a.cap_unb, { decimals: 0 })} USDC</TableCell>
+                    <TableCell className="text-end data">{a.revoked ? <Badge status="warn">Revoked</Badge> : date(a.expires)}</TableCell>
+                    <TableCell className="text-end">{!a.revoked && <Button size="xs" variant="ghost" onClick={() => setRevoking(a)}>Revoke</Button>}</TableCell>
+                  </TableRow>
+                );
+              })
+            )}
+          </TableBody>
+        </Table>
+
+        <RecoveryPhrase onRestored={() => w.reload()} />
+      </Advanced>
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
 
       {move && <MoveDialog move={move} wallet={d} onClose={() => setMove(null)} />}
