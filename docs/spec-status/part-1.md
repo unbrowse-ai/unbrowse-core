@@ -91,6 +91,12 @@ and fetching are [SHARING.md](../SHARING.md).
 | R0.6 | Payments in USDC; bonds, bounties, burns and onboarding budgets in UNB; no conversion, no price feed | — | **partly** | Fees, deposits, caps and claims are USDC and the bond is UNB (`LeanSettlement.sol` `usdc`, `unb`); no price feed is read (`poolBuy` compares two quotes of the same pool). Gap: the onboarding gas is paid in USDC from the sponsor's own wallet, and the contract does convert, through the pool, for withholding and the burn |
 | R0.7 | An epoch is 24 hours, counted in blocks | — | **differs** | `LeanSettlement.sol` `epoch()` is `block.timestamp / epochLength`, with `epochLength` 86,400 s (`chain.rs` `EPOCH`) |
 
+The informative note on versions after R0.7 adds no rule and isn't counted. It is built: every file the node writes
+carries its format's version and a newer one is refused and never written over (`unbrowse-files`, `ALL`; tests in
+`app/src/formats.rs`), and each wire protocol is offered under every version the node speaks, newest first, with change
+notices versioned by topic (`crates/net/src/wire.rs`; tests in `crates/net/tests/versions.rs`). The table's Kademlia
+protocol takes one name in libp2p and isn't run side by side.
+
 ---
 
 ## §1 Roles, accounts and keys

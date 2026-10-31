@@ -11,6 +11,8 @@ mod build_config;
 mod chain;
 mod commands;
 mod erc8004;
+#[cfg(test)]
+mod formats;
 mod frames;
 mod hands;
 mod health;
@@ -217,8 +219,7 @@ fn sessions() -> Vec<SessionView> {
             if !is_host(&host) {
                 return None;
             }
-            let jar: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            let jar: serde_json::Map<String, serde_json::Value> = store::read_json_opt(&e.path(), &unbrowse_files::JAR)?;
             Some(SessionView { host, cookies: jar.len(), updated: modified_secs(&e.path()) })
         })
         .collect();
@@ -2035,6 +2036,12 @@ fn main() {
     }
     // A newer release unpacked here runs instead of this one.
     update::run_newest();
+    // Settings a newer node wrote stop this one from starting: run on the defaults instead, it could turn back on
+    // what the owner turned off there.
+    if let Err(e) = store::settings_readable() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     passkey::announce();
     autolist::announce();
     unbrowse_learn::egress::allow_private(store::load_settings().private_network);

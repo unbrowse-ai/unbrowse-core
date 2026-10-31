@@ -182,7 +182,7 @@ impl Terms {
 /// paid for it and their gas, read from the receipts of what it sent. A state file from when the sponsor also granted
 /// trial credit reads the same, its credit's fields left out.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct State {
+pub(crate) struct State {
     #[serde(default)]
     site: Option<String>,
     #[serde(default)]
@@ -210,14 +210,14 @@ static STATE: Mutex<()> = Mutex::new(());
 
 fn load(net: &arc::Network) -> State {
     let _one = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    store::read_json(&state_path(net))
+    store::read_json(&state_path(net), &unbrowse_files::SPONSOR)
 }
 
 fn change(net: &arc::Network, f: impl FnOnce(&mut State)) {
     let _one = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut s: State = store::read_json(&state_path(net));
+    let mut s: State = store::read_json(&state_path(net), &unbrowse_files::SPONSOR);
     f(&mut s);
-    if let Err(e) = store::write_json(&state_path(net), &s) {
+    if let Err(e) = store::write_json(&state_path(net), &unbrowse_files::SPONSOR, &s) {
         eprintln!("sponsor: {e}");
     }
 }
