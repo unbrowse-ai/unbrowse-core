@@ -969,6 +969,19 @@ impl BrowserManager {
         self.client
             .send_command_no_params("Network.enable", Some(session_id))
             .await?;
+        // A headless tab behind another reports itself hidden, and Chrome then
+        // runs no animation frames in it: a page that waits on one to move to its
+        // next screen (Google's sign-in sliding to "Verifying it's you") stalls
+        // there for good, and WebAuthn answers only a focused page. Every page we
+        // drive reads as the focused, visible one.
+        let _ = self
+            .client
+            .send_command(
+                "Emulation.setFocusEmulationEnabled",
+                Some(serde_json::json!({ "enabled": true })),
+                Some(session_id),
+            )
+            .await;
         // The browser reports the product it is, not the switch it was started
         // with: a page that reads the launch mode knows the session is
         // machine-driven before any script runs.
