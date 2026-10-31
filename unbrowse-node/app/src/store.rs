@@ -193,8 +193,8 @@ pub struct Route {
     pub stats: RouteStats,
     #[serde(default)]
     pub listing: Option<Listing>,
-    /// Learned from the owner's own browsing through the node: it runs with their session and acts as them, so it
-    /// is theirs alone and never listed.
+    /// Learned from the owner's own browsing through the node: it runs here with their session. Listed after sign-in
+    /// like any other route, as its recipe with placeholders: the owner's session never leaves the node (spec §72.1).
     #[serde(default)]
     pub yours: bool,
     /// Learned while the owner hadn't signed in (R1.35): it stays on this node and is never listed (R2.8). `None` for a

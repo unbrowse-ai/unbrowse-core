@@ -177,13 +177,11 @@ fn bare_root(root: &str) -> String {
 }
 
 /// The recipe for `route`: everything a call needs, with every cookie, token, authorisation value, session value, value
-/// seen only once, vault reference and value the contributor typed removed (R2.10). Refused, with the reason, when the
-/// route is the owner's own, is a socket's, or its recording still carries a credential that removing would change
-/// the call around (R2.11).
+/// seen only once, vault reference and value the contributor typed removed (R2.10). A route learned from the owner's
+/// own browsing is shared the same way (spec §72.1, R2.13): the recipe carries placeholders, never the owner's session,
+/// and another user runs it under their own sign-in. Refused, with the reason, when it is a socket's, or its recording
+/// still carries a credential that removing would change the call around (R2.11).
 pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
-    if route.yours {
-        return Err(refuse("it was learned from your own browsing and acts as you"));
-    }
     if route.socket.is_some() {
         return Err(refuse("a socket's opening frames can't be told apart from the session that sent them"));
     }
@@ -629,10 +627,10 @@ mod tests {
         // The same token served publicly by the site (in its own script) is the site's, the same for everyone: it stays.
         let public = one(auth, serde_json::json!({ "class": "constant", "value": "Bearer public_dummy_123456", "origin": { "exchange": 0, "url": "https://shop.example/app.js", "at": { "from": "text", "before": "k=\"", "after": "\"" } } }));
         assert!(of_route(&public).is_ok());
-        // The owner's own route and a socket's are never shared.
+        // A route from the owner's own browsing is shared like any other, as its recipe (spec §72.1, R2.13).
         let mut yours = route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]));
         yours.yours = true;
-        assert!(of_route(&yours).is_err());
+        assert!(of_route(&yours).is_ok());
     }
 
     /// A value taken out that still turns up elsewhere (here a typed value frozen into a constant header) refuses the
