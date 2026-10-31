@@ -20,8 +20,8 @@ Chosen on 1 November 2026 between SP1 (v6.10.0) and RISC Zero (3.0.6), on this M
   RISC Zero 3.0's Groth16 step (`risc0-groth16`, `shrink_wrap`) runs only in Docker or on CUDA. Without Groth16, a
   RISC Zero proof can't be verified on chain from a node's own machine, and handing the body to a proving service
   would hand over the credential.
-- **On-chain verify gas.** See the measurements below; both systems' Groth16 verifiers are a pairing check of a few
-  hundred thousand gas.
+- **On-chain verify gas.** SP1's Groth16 verifier measured 226,192 gas for a leak proof (below). RISC Zero's is the
+  same kind of pairing check, but couldn't be measured here without its Groth16 proof.
 - **The Solidity verifier.** SP1's `SP1VerifierGroth16` is generated from the same circuit artifacts the prover uses,
   and its interface (`ISP1Verifier.verifyProof(vkey, publicValues, proof)`) takes the program key and public values
   directly, which is all the court needs.
@@ -42,4 +42,21 @@ A real proof fetches SP1's Groth16 circuit artifacts into `~/.sp1/circuits/groth
 
 ## Measurements (1 November 2026, Apple M5, 10 cores, 16 GB)
 
-MEASUREMENTS
+One real proof, of a made-up 249-byte recipe-shaped body holding a made-up credential of pattern 5, alone on the
+machine:
+
+| What | Measured |
+|---|---|
+| Program | 852,942 cycles (pattern 5; compiling the one pattern's regex is most of it) |
+| `--mock` (execute, set up, no proof) | 14 s |
+| Real Groth16 proof | 694 s proving (11.6 min), 728 s wall in all |
+| Memory | 8.2 GB resident at most; 27.3 GB peak footprint (macOS compression and swap) on 16 GB of RAM |
+| Proof | 356 bytes; public values 96 bytes |
+| Verify on chain | SP1's `verifyProof` 226,192 gas; `FraudCourt.revealLeak` in all, with the forfeit and the takedown, 780,045 gas (`test/lean/LeakGroth16.t.sol`) |
+| The add-on | `unbrowse-leak-prover` 74.3 MB (26.7 MB gzipped), beside a 42.6 MB release node |
+| Groth16 circuit artifacts, fetched on the first real proof | a 6.2 GB download, 7.9 GB unpacked in `~/.sp1/circuits/groth16/v6.1.0` (proving key 5.9 GB, circuit 2.4 GB) |
+
+An earlier attempt, run while other builds and tests shared the machine and with the circuit artifacts still
+downloading, failed after 24 minutes inside SP1's prover ("artifact not found"); with the artifacts in place and the
+machine otherwise idle, the proof above succeeded. A node proves rarely (once a leak it found), so it proves in the
+background and the reveal waits for it.
