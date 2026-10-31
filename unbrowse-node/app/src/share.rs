@@ -347,6 +347,9 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     if under.is_empty() {
         return Err("this node doesn't serve that body".into());
     }
+    if crate::leak::taken_down(content_id) {
+        return Err("that body was proven to leak a credential and is taken down".into());
+    }
     let bytes = recipe::load_body(content_id).ok_or("this node doesn't hold that body")?;
     let v = network::BodyVoucher::from_bytes(payment)?;
     // The entry is the one the voucher pays for, so long as its listing names this body; an entry whose listing
@@ -396,7 +399,7 @@ pub async fn provide(node: &Node, content_id: &str, own: bool) {
     if !own && store::load_settings().light {
         return;
     }
-    if node.share.refused(content_id).is_some() {
+    if node.share.refused(content_id).is_some() || crate::leak::taken_down(content_id) {
         return;
     }
     if let Err(e) = net.provide_body(content_id).await {
@@ -599,6 +602,10 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
     // The identifier comes from the contributor's signed word, never from whoever serves the body.
     let content_id = l.content_id.as_str();
     let entry = chain::entry_id(&l.route_id);
+    // A body proven to leak is never fetched or paid for again (R7.20).
+    if crate::leak::taken_down(content_id) {
+        return Err(NoBody { why: "the body was proven to leak a credential and is taken down".into(), dark: false, refused: true });
+    }
     let net = node.net.get().ok_or_else(|| fail("the node isn't on the peer network".into()))?;
     let d = node.chain.deployed().map_err(fail)?;
     let domain = chain::domain(&d);
@@ -639,6 +646,16 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
                 continue;
             }
         };
+        // The listed bytes, whatever else they are, are read by the pinned detector before anything runs them (R6.36):
+        // a leak is set aside, never run, kept or paid for again, and recorded to prove.
+        if recipe::content_id(&body) == content_id {
+            if let Some(hit) = unbrowse_detector::scan(&body).first().copied() {
+                node.share.providers().served(content_id, peer);
+                crate::leak::found(node, l, &body, hit);
+                let name = unbrowse_detector::pattern(hit.pattern).map(|p| p.name).unwrap_or("a credential");
+                return Err(NoBody { why: format!("the body leaks a credential ({name}): it is set aside, and this node reports it"), dark: false, refused: true });
+            }
+        }
         let recipe = match recipe::verify_body(&body, content_id) {
             Ok(r) => r,
             // Never used and never paid for: the line is written for a use, and this was none (R7.19).
