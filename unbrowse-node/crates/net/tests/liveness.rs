@@ -129,6 +129,27 @@ async fn nodes_booting_together_find_each_other() {
     until(|| async { (knows(&a, b.peer_id()).await && knows(&b, a.peer_id()).await).then_some(()) }).await;
 }
 
+/// Two nodes dial each other at the same moment, as nodes that boot together do when each reads the other from the
+/// registry on the same schedule. They meet at once: each dial opens a connection of its own, so the two never become
+/// one connection that both sides opened and neither can secure, which on a retry schedule both share would collide
+/// again on every retry. Nothing else brings them together here: the registry hands out no seeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_dialling_each_other_at_once_meet() {
+    for _ in 0..5 {
+        let reg = Arc::new(Reg::default());
+        let (a, a_addrs) = node(&reg, "0xa", true, vec![]).await;
+        let (b, b_addrs) = node(&reg, "0xb", true, vec![]).await;
+        let t = Instant::now();
+        let (ra, rb) = tokio::join!(a.dial(b_addrs[0].clone()), b.dial(a_addrs[0].clone()));
+        ra.unwrap();
+        rb.unwrap();
+        until(|| async { (knows(&a, b.peer_id()).await && knows(&b, a.peer_id()).await).then_some(()) }).await;
+        assert!(t.elapsed() < Duration::from_secs(10), "they meet on the first dial, not a retry: {:?}", t.elapsed());
+        a.vanish().await;
+        b.vanish().await;
+    }
+}
+
 /// The registry hangs while a peer is met, then answers again. The peer counts once it does, though the read that hung
 /// never returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
