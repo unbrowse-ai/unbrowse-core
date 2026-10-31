@@ -41,8 +41,10 @@ a claim gas share that isn't a number, zero or more (`main.rs` `save_settings`).
 | `browser.json` | the browser the owner chose to walk and browse in; a new choice applies to the next browser the node starts (`browsers.rs`) | Settings, Browser |
 | `pricing.json` | the node's fee moving with demand, between a floor (0.0001) and a ceiling (1 USDC), on by default (`store::Pricing`) | Wallet, your price (`set_pricing`) |
 | `telemetry.json` | the anonymous usage counts, on or off, and the install id (`telemetry.rs`) | `telemetry on\|off` |
+| `reports.json` | bug reports on or off; `reports-state.json` and `reports-queue.json` hold today's counts and what waits to be sent (`report.rs`) | `reports on\|off` |
 
-There is no telemetry switch in the window. What telemetry sends: the root [README](../../README.md#usage-telemetry).
+There is no telemetry or bug-report switch in the window. What telemetry sends: the root
+[README](../../README.md#usage-telemetry); what a bug report holds: [Bug reports](../../README.md#bug-reports).
 
 ## Environment
 
@@ -54,6 +56,7 @@ A variable wins over its setting where both exist. The ones an owner meets:
 | `UNBROWSE_CHAIN` | the chain, over `chain` |
 | `UNBROWSE_PASSKEYS` | `0` or `1`, over `passkeys` |
 | `UNBROWSE_TELEMETRY` | `0` or `1`, over `telemetry.json` |
+| `UNBROWSE_REPORTS` | `0` or `1`, over `reports.json`; off whenever telemetry is |
 | `UNBROWSE_BROWSER` | the browser to walk and browse in |
 | `UNBROWSE_REGISTRY` | the registry updates are read from |
 | `UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN` | where `unb` and the SDKs reach the node, and the agent's token |

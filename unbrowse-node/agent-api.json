@@ -1615,6 +1615,198 @@
       ],
       "additionalProperties": false
     },
+    "ReportContents": {
+      "title": "ReportContents",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "wrong_data",
+            "false_success",
+            "failed",
+            "slow",
+            "confusing",
+            "other"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "expected": {
+          "type": "string"
+        },
+        "got": {
+          "type": "string"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string",
+          "enum": [
+            "unbrowse_search",
+            "unbrowse_do",
+            "unbrowse_browse",
+            "unbrowse_logins",
+            "unbrowse_call",
+            "unbrowse_whoami"
+          ]
+        },
+        "route": {
+          "$ref": "#/types/ReportRoute"
+        },
+        "last_error": {
+          "$ref": "#/types/ReportLastError"
+        },
+        "version": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "agent",
+            "node"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "os",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "ReportLastError": {
+      "title": "ReportLastError",
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": [
+            "unbrowse_search",
+            "unbrowse_do",
+            "unbrowse_browse",
+            "unbrowse_logins",
+            "unbrowse_call",
+            "unbrowse_whoami"
+          ]
+        },
+        "class": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "class"
+      ],
+      "additionalProperties": false
+    },
+    "ReportResult": {
+      "title": "ReportResult",
+      "type": "object",
+      "properties": {
+        "report": {
+          "type": "string",
+          "enum": [
+            "sent",
+            "queued",
+            "already_sent",
+            "limited",
+            "off",
+            "refused"
+          ]
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "scrubbed": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "contents": {
+          "$ref": "#/types/ReportContents"
+        },
+        "public": {
+          "type": "string"
+        },
+        "next": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "string"
+        },
+        "new_issue": {
+          "type": "boolean"
+        },
+        "reports": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "report",
+        "fingerprint",
+        "scrubbed",
+        "contents",
+        "public",
+        "next"
+      ],
+      "additionalProperties": false
+    },
+    "ReportRoute": {
+      "title": "ReportRoute",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write": {
+          "type": "boolean"
+        },
+        "steps": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "method",
+        "host",
+        "path",
+        "inputs",
+        "write",
+        "steps"
+      ],
+      "additionalProperties": false
+    },
     "Restored": {
       "title": "Restored",
       "type": "object",
@@ -1922,6 +2114,17 @@
         "auto_update": {
           "type": "boolean"
         },
+        "update_channel": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "stable",
+            "canary",
+            null
+          ]
+        },
         "passkeys": {
           "type": "boolean"
         },
@@ -1962,6 +2165,7 @@
         "peer_network",
         "light",
         "auto_update",
+        "update_channel",
         "passkeys",
         "passkeys_never",
         "chain",
@@ -2465,6 +2669,18 @@
             "string",
             "null"
           ]
+        },
+        "channel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "halted": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2475,7 +2691,9 @@
         "outdated",
         "checking",
         "ready",
-        "error"
+        "error",
+        "channel",
+        "halted"
       ],
       "additionalProperties": false
     },
@@ -2970,6 +3188,99 @@
       },
       "returns": {
         "$ref": "#/types/Whoami"
+      }
+    },
+    {
+      "tool": "unbrowse_report",
+      "method": "POST",
+      "path": "/v1/report",
+      "renamed": [],
+      "args": [
+        "error",
+        "expected",
+        "goal",
+        "got",
+        "kind",
+        "route_id",
+        "summary",
+        "tool",
+        "url"
+      ],
+      "required": [
+        "kind",
+        "summary",
+        "expected",
+        "got"
+      ],
+      "sdk": [
+        "report"
+      ],
+      "cli": "report",
+      "input": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "wrong_data",
+              "false_success",
+              "failed",
+              "slow",
+              "confusing",
+              "other"
+            ],
+            "description": "wrong_data: a result for another thing than asked. false_success: ok: true with a block, captcha, error page or no data. failed: a call failed or needed a workaround. slow, confusing, other."
+          },
+          "summary": {
+            "type": "string",
+            "description": "One line: what went wrong, e.g. 'unbrowse_do for github.com/superdesigndev/treg returned firecrawl/firecrawl'."
+          },
+          "expected": {
+            "type": "string",
+            "description": "What you asked for or expected."
+          },
+          "got": {
+            "type": "string",
+            "description": "What came back instead, trimmed. No personal data."
+          },
+          "route_id": {
+            "type": "string",
+            "description": "The route the problem is with, when you have its id."
+          },
+          "goal": {
+            "type": "string",
+            "description": "The goal you gave unbrowse_do, if it's part of the problem."
+          },
+          "url": {
+            "type": "string",
+            "description": "The page you gave; only its scheme, host and path are kept."
+          },
+          "tool": {
+            "type": "string",
+            "enum": [
+              "unbrowse_search",
+              "unbrowse_do",
+              "unbrowse_browse",
+              "unbrowse_logins",
+              "unbrowse_call",
+              "unbrowse_whoami"
+            ],
+            "description": "The tool whose answer was wrong."
+          },
+          "error": {
+            "type": "string",
+            "description": "The error the node gave, if there was one."
+          }
+        },
+        "required": [
+          "kind",
+          "summary",
+          "expected",
+          "got"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/ReportResult"
       }
     }
   ],
@@ -3907,6 +4218,32 @@
       }
     },
     {
+      "command": "restart",
+      "description": "Restarts the node once no call is under way: into the newest release unpacked here, else the same one.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "into": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "into"
+        ],
+        "additionalProperties": false
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "restart",
+        "py": "restart"
+      }
+    },
+    {
       "command": "routes",
       "description": "Every route the node keeps, with its steps, its record of calls and its listing.",
       "input": {
@@ -4015,6 +4352,17 @@
               },
               "auto_update": {
                 "type": "boolean"
+              },
+              "update_channel": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "stable",
+                  "canary",
+                  null
+                ]
               },
               "passkeys": {
                 "type": "boolean"
@@ -4235,6 +4583,23 @@
       "sdk": {
         "ts": "unlink",
         "py": "unlink"
+      }
+    },
+    {
+      "command": "update_now",
+      "description": "Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/UpdateStatus"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "updateNow",
+        "py": "update_now"
       }
     },
     {

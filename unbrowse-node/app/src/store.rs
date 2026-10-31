@@ -382,6 +382,52 @@ pub fn delete_route(id: &str) -> Result<(), String> {
     fs::remove_file(routes_dir().join(format!("{id}.json"))).map_err(|e| e.to_string())
 }
 
+/// The bytes route `id`'s record takes on disk, or 0 when it has none.
+pub fn route_bytes(id: &str) -> u64 {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return 0;
+    }
+    fs::metadata(routes_dir().join(format!("{id}.json"))).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The most bytes the node's store of route bodies holds, from the `storage_gb` setting in decimal gigabytes, the
+/// unit the window shows it in. A setting of 0 or below holds nothing but what is pinned.
+pub fn body_bound(storage_gb: f64) -> u64 {
+    if storage_gb.is_finite() && storage_gb > 0.0 {
+        (storage_gb * 1e9) as u64
+    } else {
+        0
+    }
+}
+
+/// One body in the node's store, as it is accounted for: its bytes on disk (the body's file and the route records
+/// made from it), when it was last used (seconds), and whether it is pinned, which keeps it whatever the bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stored {
+    pub content_id: String,
+    pub bytes: u64,
+    pub used_at: u64,
+    pub pinned: bool,
+}
+
+/// The bodies to let go so the store fits within `bound`: unpinned ones only, least recently used first (two used at
+/// the same moment in content id order, so the choice is the same every time), until what is left fits. Pinned bodies
+/// are never chosen, even when they alone are over the bound: what is pinned is what the node can't do without.
+pub fn over_bound(stored: &[Stored], bound: u64) -> Vec<String> {
+    let mut total: u64 = stored.iter().map(|s| s.bytes).sum();
+    let mut unpinned: Vec<&Stored> = stored.iter().filter(|s| !s.pinned).collect();
+    unpinned.sort_by(|a, b| a.used_at.cmp(&b.used_at).then_with(|| a.content_id.cmp(&b.content_id)));
+    let mut out = Vec::new();
+    for s in unpinned {
+        if total <= bound {
+            break;
+        }
+        total = total.saturating_sub(s.bytes);
+        out.push(s.content_id.clone());
+    }
+    out
+}
+
 /// One thing the node did. Amounts are what moved (negative out, positive in): USDC for fees, deposits and earnings,
 /// UNB for the bond. The field is still named `unb` for the files and replies that already carry it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -437,6 +483,8 @@ pub struct Settings {
     pub signed_in_calls: bool,
     pub paused: bool,
     pub api_port: u16,
+    /// The disk the node gives the network, in gigabytes: the bound of its store of route bodies (`body_bound`,
+    /// `share::trim`), and of how many other contributors' routes it holds (`peers::max_held`).
     pub storage_gb: f64,
     pub excluded: Vec<String>,
     /// Which routes the node lists on the network by itself (`autolist.rs`). A settings file from before this
@@ -470,6 +518,10 @@ pub struct Settings {
     /// Whether the node fetches newer releases and restarts into them (`update.rs`).
     #[serde(default = "on")]
     pub auto_update: bool,
+    /// The release channel the node updates on (`stable` or `canary`), or none to be placed by a hash of its identity
+    /// (`update::choose`). `unbrowse-node update channel` sets it.
+    #[serde(default)]
+    pub update_channel: Option<String>,
     /// Whether the vault keeps website passkeys and signs in with them (`passkey.rs`): a site the node signs in to
     /// may get one. On unless the owner turns it off; `UNBROWSE_PASSKEYS` overrides it either way.
     #[serde(default = "on")]
@@ -642,6 +694,7 @@ impl Default for Settings {
             peer_network: true,
             light: false,
             auto_update: true,
+            update_channel: None,
             passkeys: true,
             passkeys_never: Vec::new(),
             chain: crate::build_config::default_chain().into(),

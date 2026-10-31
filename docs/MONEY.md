@@ -124,16 +124,18 @@ bond base price (§3).
 | Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,486,761 | 0.037 | the fees | the same | yes |
 | Claim lines this node served | `claimBatch` | as above | | | Node, once the line's window is half over and its payer hasn't claimed it (`chain::claim_owed`) | yes |
 | Claim lines a payer handed this node as its watchtower | `claimBatch` | as above | | | Node, in the last quarter of the line's window, if it is still unclaimed and the lines pay at least the gas (`watchtower::claim_watched`) | yes |
+| Run the burn batch | `burnBatch` | about 182,000 (forge, isolated, through `UnbPool`; not yet measured on Arc) | 0.0046 | repaid from the burn buffer: 250,000 gas at the base fee, plus 10% | Anyone, once an epoch; the node, from its claim loop (`chain::burn_batch`) | no |
 
 There is one claim, `claimBatch`: a single line is a batch of one. The single-line `claim` was removed on 31 October
 2026 because its own copy of the claim's code pushed Settlement past EIP-170's size limit; the figures above were
 measured with it and differ from a batch of one by a few hundred gas.
 
 The fee itself never leaves the node as a transaction: an agent's paid fetch adds a line to its running voucher, and
-the claim moves the fee from the deposit. A claim is expensive because it buys UNB through the pool: once for the
-bond of each earner still short of its target, and once for the burn share (§3). It does each once however many lines
-it carries, so a line in a batch costs a fifth of a claim of one. The payer's node sends the claims for its own agents'
-lines, so **the payer pays the claim's gas**.
+the claim moves the fee from the deposit. A claim is expensive because it buys UNB through the pool, once for the
+bond of each earner still short of its target (§3). It does this once however many lines it carries, so a line in a
+batch costs a fifth of a claim of one. Its burn share joins the burn buffer without a swap (`burnBatch`, below); the
+figures above were measured when each claim also swapped its burn share, so they are now a little over what a claim
+takes. The payer's node sends the claims for its own agents' lines, so **the payer pays the claim's gas**.
 
 **When the node claims.** The claim model is `chain::CLAIM_GAS`: 100,000 gas a claim, 56,000 a line and 78,000 for each
 wallet it pays (measured, §8). Each minute the node claims an agent's lines for an epoch once their gas, at the chain's
@@ -146,6 +148,12 @@ claim pays them, and it claims them itself only once their window is half over (
 dropping each one the payer's claim already paid. Its watchtowers hold the payer's lines too: the node hands each
 stream to them as it grows, and a tower claims what is still unclaimed in the last quarter of the window
 (`watchtower`, NETWORK.md §14), paying the gas itself, so lines are paid even when the payer's node is gone.
+
+**When a claim counts.** A claim's lines are marked claimed once the block holding the claim is final, not when its
+receipt arrives (`rpc::finalized`). A claim whose block a reorg drops first fails, its lines stay open, and the next
+pass claims them again. A line the chain shows spent in a block that isn't final yet is neither marked nor sent again
+until it is (`rpc::SETTLED`). On Arc a block is final as it is committed, so this adds a read or two to each claim.
+The same holds for deposits, withdrawals, the bond, holds and listings: each counts once final.
 
 Claims count toward an earner's bond target when they are made (R6.22), and earnings vest for 14 epochs from the
 claim. Waiting moves both: a line is claimed up to one epoch after it is signed (a served line the payer left, up to
@@ -210,7 +218,8 @@ flowchart TB
     vest -->|withdrawVested| wallet["Earner's wallet"]
     bond -->|"requestUnbond above target, or leave,<br/>then unbond after 30 epochs"| wallet
     escrow -->|"releaseEscrow, 14 epochs after a DNSSEC proof"| site["The domain's proven wallet"]
-    burn -->|"buys UNB through the pool"| gone["UNB burned<br/>(or USDC to 0x…dEaD if no swap)"]
+    burn -->|"into the burn buffer"| buffer["Burn buffer in Settlement"]
+    buffer -->|"burnBatch, once an epoch, anyone:<br/>at most 0.5% of the pool's USDC,<br/>caller repaid gas + 10%"| gone["UNB bought through the pool<br/>and burned (waits if no swap)"]
 ```
 
 **A node's own routes are free to its own agents.** A route the node learned itself runs for its agents with no fee,
@@ -237,7 +246,7 @@ grants itself credit has only handed its USDC over. The node's earnings, paid-de
 lines out (`chain::claimed_lines`). Every other line is paid from the deposit alone. So what a serving node can count on
 for a paid line is `spendable`, the deposit net of pending withdrawals, and it knows from the line it is sent whether it
 will be paid. Credit can't be withdrawn or moved. The contract's USDC is
-always its deposits, credits, escrow and vesting, to the unit (`Invariants.t.sol`).
+always its deposits, credits, escrow, vesting and burn buffer, to the unit (`Invariants.t.sol`).
 
 **The claim and the split** (`_claim`, `LeanSettlement.sol`). Anyone may send a claim; it pays whom the line names, never
 the sender. Each fee splits:
@@ -253,8 +262,14 @@ the sender. Each fee splits:
   or any key the payer has authorised is paid nothing, so a payer can't name itself to win the share back. Holding a
   route on chain (`holdRoute`) is not needed to be paid.
 - **The rest is burned**: the 5% burn share, the servers' share when none qualifies, and rounding dust, so the five
-  parts always sum to the fee. It buys UNB through the pool, and the UNB is burned (UNB can burn its own). When the
-  swap can't be made, the USDC itself goes to `0x…dEaD`.
+  parts always sum to the fee. A claim adds it to the burn buffer (`burnBuffer`, `BurnBuffered`) and swaps nothing for it. Once an
+  epoch anyone may call `burnBatch` (R4.6): it swaps the buffer for UNB through the pool, at most 0.5% of the pool's
+  USDC reserve at a time, and burns the UNB (UNB can burn its own; a token that can't is sent to `0x…dEaD`). What the cap leaves waits for a later epoch. The caller is repaid from the buffer for 250,000 gas at the
+  block's base fee, plus the 10% relayer margin (R1.7); on Arc the gas is USDC, so no price enters it. A batch that
+  can't swap reverts with the reason, so nothing moves and the epoch's batch is still to run. `BurnBatched` reports
+  each batch, and `nextBurnEpoch` is the first epoch the next may run in. No USDC is ever sent to `0x…dEaD`. The node
+  runs it from its claim loop when it is due, at a point in the epoch's first half drawn from its address
+  (`chain::burn_batch`), and never through the sponsor.
 
 **The contributor's and servers' shares** go through the same steps (`_withhold`, `_vest`):
 

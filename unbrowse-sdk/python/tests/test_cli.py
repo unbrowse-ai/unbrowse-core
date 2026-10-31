@@ -36,6 +36,10 @@ class Cli(unittest.TestCase):
         # The most the node pays to fetch one route is the owner's setting, shown or set on the node.
         self.assertEqual(route(["max-fetch"]), ("unbrowse-node", ["max-fetch"]))
         self.assertEqual(route(["max-fetch", "0.1"]), ("unbrowse-node", ["max-fetch", "0.1"]))
+        # The commands the node tells its owner to run.
+        self.assertEqual(route(["update"]), ("unbrowse-node", ["update"]))
+        self.assertEqual(route(["update", "channel", "canary"]), ("unbrowse-node", ["update", "channel", "canary"]))
+        self.assertEqual(route(["restart"]), ("unbrowse-node", ["restart"]))
         # Which chain the node runs on, and deploying the shared contracts to it, are the node's.
         self.assertEqual(route(["chain", "arc-testnet"]), ("unbrowse-node", ["chain", "arc-testnet"]))
         self.assertEqual(route(["chain", "deploy"]), ("unbrowse-node", ["chain", "deploy"]))
