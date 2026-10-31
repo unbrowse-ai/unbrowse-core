@@ -81,8 +81,6 @@ route again. The network degrades to slow, never to broken.
 - The papers' contract has no owner and no admin key (spec R10.3). The deployed code has two privileged roles: an
   admin that binds a domain to the wallet its escrow pays (`bindDomain`), and the platform address that may replace
   the UNB/USDC pool (`setPool`). See [Decentralised from launch](decentralised.md).
-- A new owner's start is paid by a sponsor that runs on Unbrowse's site, not by an on-chain reserve
-  ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start)).
 
 **Not built yet.**
 
