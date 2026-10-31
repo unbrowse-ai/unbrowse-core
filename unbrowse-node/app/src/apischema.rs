@@ -227,7 +227,22 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         ("FetchedFrom", all(json!({ "entry_id": s(), "route_id": s(), "agent_id": s(), "content_id": s(), "listed_as": s(), "fetched_at": int() }))),
-        ("RouteChain", all(json!({ "id": s(), "listed": yes(), "live": yes(), "fee": num(), "held": yes(), "staked": num(), "stake_counts": yes(), "pool_earned": num(), "passed": int() }))),
+        ("RouteChain", all(json!({ "id": s(), "listed": yes(), "live": yes(), "fee": num(), "held": yes(), "staked": num(), "stake_counts": yes(), "pool_earned": num(), "last_check": int(), "lapse": int(), "cooling": num() }))),
+        ("RouteStake", all(json!({ "staked": num(), "counts": yes(), "earned": num(), "last_check": int(), "lapse": int(), "via": s(), "cooling": num(), "cool_until": int() }))),
+        ("Checked", all(json!({ "route": s(), "entry": s(), "claim": s_null(), "stake": r("RouteStake") }))),
+        ("Delegation", all(json!({ "wallet": s(), "shares": s(), "unb": num(), "earned": num(), "exit": num(), "exit_epoch": int(), "vault_unb": num(),
+            "commission": num(), "next_commission": num(), "commission_from": int(), "marked_until": int(), "marks": int() }))),
+        ("ProofListing", all(json!({ "routeId": s(), "site": s(), "contentId": s(), "agentId": s(), "version": int(), "supersedes": s(), "terms": s() }))),
+        ("ProofListings", all(json!({ "a": r("ProofListing"), "sig_a": s(), "b": r("ProofListing"), "sig_b": s() }))),
+        ("FraudCommitted", all(json!({ "tx": s(), "pair": s() }))),
+        ("Backed", all(json!({ "route": s(), "entry": s(), "staked": num(), "counts": yes(), "lapse": int(), "cooling": num(), "by_use": yes() }))),
+        ("Backing", all(json!({ "budget": num(), "risk": s(), "routes": list(r("Backed")) }))),
+        ("CandidateEntry", all(json!({ "entry": s(), "contributor": s(), "fee": num() }))),
+        ("Candidate", all(json!({ "route": s(), "entries": list(r("CandidateEntry")), "counted": num(), "inflow": num(), "net_per_unb": num(),
+            "check_price": num(), "staked": num(), "picked": yes() }))),
+        ("Candidates", all(json!({ "budget": num(), "stake": num(), "check_budget": num(), "check_spent": num(), "risk": s(), "routes": list(r("Candidate")) }))),
+        ("Verified", all(json!({ "route": s(), "entry": s(), "staked": num(), "stake_tx": s_null(), "check": {}, "note": s() }))),
+        ("VoteCommitted", all(json!({ "tx": s(), "salt": s() }))),
         (
             "OwnerCallResult",
             all(json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "possible_commit": yes(), "retry": or_null(r("Retry")) })),
@@ -281,6 +296,7 @@ pub fn types() -> Map<String, Value> {
                 "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "pending_withdrawal": num(),
                 "withdraw_epoch": int(), "bond_filled": num(), "bond_target": num(), "bond_assigned": num(), "bond_base": num(), "bond_unbonding": num(),
                 "bond_unbond_epoch": int(), "bond_join_epoch": int(), "bond_left": yes(), "join_price": num(),
+                "bond_delegated": num(), "commission": num(), "next_commission": num(), "commission_from": int(), "marked_until": int(), "marks": int(),
                 // Each day as [day, USDC earned].
                 "earned": all(json!({ "entries": num(), "holding": num(), "pool": num(), "lines": int(), "by_day": list(list(num())) })),
                 "vesting": num(), "vested": num(), "fee": num(), "pricing": r("Pricing"), "split": r("Split") })),
@@ -347,7 +363,7 @@ pub fn settings(taking: bool) -> Value {
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
-        "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num,
+        "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "auto_stake_unb": num, "check_budget_usdc": num,
         "gas_reserve_usdc": num, "claim_gas_share": num
     });
     if taking {

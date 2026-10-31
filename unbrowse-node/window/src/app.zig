@@ -84,6 +84,9 @@ pub const App = struct {
     /// The per-fetch maximum as the owner types it, seeded once from the node's settings.
     max_fetch_field: ui.TextBuffer = .{},
     max_fetch_seeded: bool = false,
+    /// The verifying-by-use budget as the owner types it, seeded once from the node's settings.
+    auto_stake_field: ui.TextBuffer = .{},
+    auto_stake_seeded: bool = false,
 
     pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
         a.* = .{

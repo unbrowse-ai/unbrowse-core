@@ -34,6 +34,9 @@ pub const Settings = struct {
     /// The most the node pays, in USDC, to fetch one route another contributor lists: agents spend up to it on their
     /// own, and a route that costs more is passed over. 0: only free routes and the node's own.
     max_fetch_usdc: f64 = 0.05,
+    /// Earn from routes I use (spec §74): the most UNB of the bond the node stakes on the routes its agents pay for.
+    /// 0, the default: off.
+    auto_stake_unb: f64 = 0,
 };
 
 /// Where the node's updates stand (update.rs).

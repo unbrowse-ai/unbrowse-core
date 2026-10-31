@@ -1169,7 +1169,7 @@ async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<
 /// node that served the body, and nothing the call sends or gets back passes through it. A try no node serves a body
 /// for is a failed use of the entry: its line pays nothing and the entry is set aside (R7.11). `page` is the page the
 /// agent named, whose query fills the route's inputs; `reads_only` keeps a route that writes from answering.
-async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, reads_only: bool) -> Result<Value, Fail> {
+pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, reads_only: bool) -> Result<Value, Fail> {
     let entry: alloy::primitives::FixedBytes<32> = entry_hex.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad entry id".into()))?;
     let (contributor, ev) = chain::entry_by_hash(&node.chain, entry)
         .await
@@ -1632,6 +1632,41 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["call"],
         cli: "call",
         run: |node, a, args| Box::pin(async move { do_call(node, a, text_arg(&args, "route_id"), strings(args.get("inputs"))).await }),
+    },
+    Primitive {
+        tool: "unbrowse_verify_candidates",
+        method: "GET",
+        path: "/v1/verify",
+        renamed: &[],
+        description: "Routes you could verify to earn from their pools (spec §74), only when the owner turned on Earn from routes I use: every listed route of another identity's, ranked by what a UNB staked there can expect from the route's pool over the next 4 epochs, less one check fetch at the cheapest entry's fee (net_per_unb). Each lists its live entries: you pick the one you check through, and you answer for it, since a fraud proof on that entry can take this stake and mark the owner's wallet (risk). Then call unbrowse_verify.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        returns: || r("Candidates"),
+        sdk: &["candidates"],
+        cli: "verify-candidates",
+        run: |node, _, _| Box::pin(async move { crate::autostake::candidates(node).await.map(|c| json!(c)).map_err(|e| (StatusCode::BAD_GATEWAY, e)) }),
+    },
+    Primitive {
+        tool: "unbrowse_verify",
+        method: "POST",
+        path: "/v1/verify",
+        renamed: &[],
+        description: "Stake amount UNB of the owner's bond on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget an epoch, which keeps the stake earning from the route's pool for 4 epochs, and checks it again before it lapses while the pool repays it. amount 0 takes the stake off (it cools 30 epochs). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the wallet.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "route": { "type": "string", "description": "The route's key, from unbrowse_verify_candidates." },
+                "entry": { "type": "string", "description": "The entry to check through: one of the route's entries listed there." },
+                "amount": { "type": "number", "description": "UNB to have staked on the route; 0 takes it off." }
+            },
+            "required": ["route", "entry", "amount"]
+        }),
+        returns: || r("Verified"),
+        sdk: &["verify"],
+        cli: "verify",
+        run: |node, _, args| Box::pin(async move {
+            let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
+            crate::autostake::verify(node, &text_arg(&args, "route"), &text_arg(&args, "entry"), amount).await.map(|v| json!(v)).map_err(|e| (StatusCode::BAD_REQUEST, e))
+        }),
     },
     Primitive {
         tool: "unbrowse_whoami",

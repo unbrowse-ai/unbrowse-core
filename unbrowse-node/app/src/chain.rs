@@ -53,6 +53,36 @@ sol!(
     RouteStakes,
     "contracts/RouteStakes.json"
 );
+sol! {
+    /// What the node calls of the fraud court (`FraudCourt`, made by RouteStakes's own constructor, so its code is part
+    /// of RouteStakes's): committed proofs, the vote and `markBroken`.
+    #[sol(rpc)]
+    #[allow(clippy::too_many_arguments)]
+    interface FraudCourt {
+        struct Listing {
+            string routeId;
+            string site;
+            string contentId;
+            string agentId;
+            uint64 version;
+            string supersedes;
+            bytes32 terms;
+        }
+        function commit(bytes32 c) external;
+        function reveal(Listing calldata a, bytes calldata sigA, Listing calldata b, bytes calldata sigB) external;
+        function markBroken(string calldata routeId, uint64 version) external;
+        function commitVote(bytes32 pair, bytes32 c) external;
+        function revealVote(bytes32 pair, bool accidental, bytes32 salt) external;
+        function close(bytes32 pair) external;
+        function pairOf(bytes32 da, bytes32 db) external pure returns (bytes32);
+        function commitment(bytes32 pair, address submitter) external pure returns (bytes32);
+        function voteCommitment(bytes32 pair, bool accidental, bytes32 salt, address juror) external pure returns (bytes32);
+        function cases(bytes32 pair) external view returns (
+            address fraudster, uint32 proof, uint64 opened, bytes32 route, address reporter, uint64 since, uint128 share,
+            uint32 votes, uint32 accidental, bool closed, bytes32 broken
+        );
+    }
+}
 sol!(
     #[sol(rpc)]
     UNB,
@@ -73,6 +103,22 @@ sol!(
     UnbrowseAccount,
     "contracts/UnbrowseAccount.json"
 );
+sol! {
+    /// What the node reads of `Listings`: the EIP-712 digest a listing's contributor signs.
+    #[sol(rpc)]
+    interface ListingsDigest {
+        struct Listing {
+            string routeId;
+            string site;
+            string contentId;
+            string agentId;
+            uint64 version;
+            string supersedes;
+            bytes32 terms;
+        }
+        function digest(Listing calldata l) external view returns (bytes32);
+    }
+}
 sol! {
     /// What the node reads of Settlement's DNSSEC verifier (`FixedDNSSEC`, made by Settlement's own constructor, so its
     /// code is part of Settlement's): the trust anchors it proves domains from.
@@ -1235,6 +1281,14 @@ pub struct WalletView {
     /// the live set.
     pub bond_left: bool,
     pub join_price: f64,
+    /// UNB delegated to this wallet, counting in its bond (R6.30); its commission in percent, the next and when it
+    /// applies; and its mark: the epoch it ends at (in the past once ended) and how many it has had (R6.33).
+    pub bond_delegated: f64,
+    pub commission: f64,
+    pub next_commission: f64,
+    pub commission_from: u64,
+    pub marked_until: u64,
+    pub marks: u64,
     pub earned: Earned,
     /// Earnings still vesting (locked until §33's vesting window passes) and those vested and withdrawable now, in USDC.
     pub vesting: f64,
@@ -1274,6 +1328,9 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let vesting = s.vestingOf(me).call().await.map_err(|e| e.to_string())?;
     let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
     let block = p.get_block_number().await.map_err(|e| e.to_string())?;
+    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
+    let vault = st.vaultOf(me).call().await.map_err(|e| e.to_string())?;
+    let mark = st.markOf(me).call().await.map_err(|e| e.to_string())?;
     Ok(WalletView {
         address: format!("{me:#x}"),
         chain_id: d.chain_id,
@@ -1297,6 +1354,12 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         bond_join_epoch: bond.joinedEpoch,
         bond_left: bond.left,
         join_price: unb_f(join_price),
+        bond_delegated: unb_f(vault.unb),
+        commission: vault.kappa.saturating_to::<u64>() as f64 / 100.0,
+        next_commission: vault.nextKappa.saturating_to::<u64>() as f64 / 100.0,
+        commission_from: vault.kappaAt,
+        marked_until: mark.until,
+        marks: mark.count as u64,
         earned: earned(&p, &d, me).await.unwrap_or_default(),
         vesting: d.usdc_f(vesting),
         vested: d.usdc_f(vested),
@@ -1538,55 +1601,478 @@ async fn stakes_of(p: &impl Provider, d: &Deployment) -> Result<Address, String>
     LeanSettlement::new(d.settlement, p).stakes().call().await.map_err(|e| e.to_string())
 }
 
-/// Assigns `amount` UNB of the bond to a route (R6.24): it earns a share of the route's pool once this wallet has an
-/// entry there past the gate, from the next epoch close (R6.27). The route is named as the node names it.
+/// Assigns `amount` UNB of the bond, own and delegated, to any route (R6.24). It counts from the epoch close after
+/// this wallet's next check of the route (R6.27): a paid line on another identity's entry there at its price, or a line
+/// its own entry served for another payer. The route is named as the node names it.
 pub async fn stake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let st = stakes_of(&p, &d).await?;
-    let tx = send!(RouteStakes::new(st, &p).stakeOn(entry_id(route_id), unb_units(amount)), "staking on the route");
-    log("Staked UNB on a route", "bond", None, &tx, Some("Stake earns a share of the route's pool once your entry there has 20 paid lines, from the next epoch".into()));
+    let tx = send!(RouteStakes::new(st, &p).stakeOn(route_key(route_id)?, unb_units(amount)), "staking on the route");
+    store::remember_stake(route_id);
+    log("Staked UNB on a route", "bond", None, &tx, Some(format!("Stake counts from the epoch after this node checks the route, and while it checks it every {CHECK_EVERY} epochs")));
     Ok(tx)
 }
 
-/// Takes `amount` UNB of stake off a route, at once (R6.24); what it earned stays to collect.
+/// Takes `amount` UNB of stake off a route at once (R6.24): it stops counting now and cools for the unbonding delay,
+/// still reachable by a fraud proof about the route, before it is free (`release_route`); what it earned stays.
 pub async fn unstake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let st = stakes_of(&p, &d).await?;
-    let tx = send!(RouteStakes::new(st, &p).unstakeFrom(entry_id(route_id), unb_units(amount)), "taking stake off the route");
-    log("Took stake off a route", "bond", None, &tx, None);
+    let tx = send!(RouteStakes::new(st, &p).unstakeFrom(route_key(route_id)?, unb_units(amount)), "taking stake off the route");
+    log("Took stake off a route", "bond", None, &tx, Some("It cools for the unbonding delay before it can be staked again or unbonded".into()));
     Ok(tx)
 }
 
-/// Collects what this wallet's stake earned from a route's pool (R6.26): a claim like any other, which vests.
+/// Frees stake taken off a route once it has cooled.
+pub async fn release_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let tx = send!(RouteStakes::new(st, &p).release(route_key(route_id)?), "freeing cooled stake");
+    log("Freed stake that had cooled", "bond", None, &tx, None);
+    Ok(tx)
+}
+
+/// Collects what this wallet's stake earned from a route's pool (R6.26): a claim like any other, which vests. While the
+/// wallet is marked (R6.33) it is burned instead.
 pub async fn collect_pool(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).collectPool(entry_id(route_id)), "collecting from the route's pool");
-    log("Collected from a route's pool", "claim", None, &tx, Some("Pool earnings vest like any claim".into()));
+    let tx = send!(LeanSettlement::new(d.settlement, &p).collectPool(route_key(route_id)?), "collecting from the route's pool");
+    log("Collected from a route's pool", "claim", None, &tx, Some("Pool earnings vest like any claim; while this wallet is marked they are burned".into()));
     Ok(tx)
 }
 
+/// `route_pool.check_every`: a check keeps stake counting this many epochs (R6.27).
+pub const CHECK_EVERY: u64 = 4;
+
+/// A route as the owner names it: the node's route id, or the route's key on chain, `0x` and 64 hex digits.
+pub fn route_key(route_id: &str) -> Result<FixedBytes<32>, String> {
+    if route_id.len() == 66 && route_id.starts_with("0x") {
+        return route_id.parse().map_err(|_| format!("not a route key: {route_id}"));
+    }
+    Ok(entry_id(route_id))
+}
+
 /// This wallet's stake on a route: UNB staked (warm or not), whether any counts now, USDC its stake has earned there
-/// to collect, and the passed lines its entry there has claimed toward the gate (R6.27).
-#[derive(Clone, Copy, Default, Serialize)]
+/// to collect, the epoch of its last check and the one its stake lapses at (zero: never checked), the entry that check
+/// went through, and stake taken off and cooling (R6.24 to R6.27).
+#[derive(Clone, Default, Serialize)]
 pub struct RouteStake {
     pub staked: f64,
     pub counts: bool,
     pub earned: f64,
-    pub passed: u64,
+    pub last_check: u64,
+    pub lapse: u64,
+    pub via: String,
+    pub cooling: f64,
+    pub cool_until: u64,
 }
 
 pub async fn route_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<RouteStake, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
+    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
+    let id = route_key(route_id)?;
+    let v = st.stakeOf(id, me).call().await.map_err(|e| e.to_string())?;
+    let c = st.checkOf(id, me).call().await.map_err(|e| e.to_string())?;
+    Ok(RouteStake {
+        staked: unb_f(v.staked),
+        counts: v.counted,
+        earned: d.usdc_f(v.earned),
+        last_check: c.lastCheck,
+        lapse: c.lapse,
+        via: format!("{:#x}", c.via),
+        cooling: unb_f(c.cool),
+        cool_until: c.coolUntil,
+    })
+}
+
+/// Whether a verifier should check `r` now (R6.27, R6.35): stake never checked gets its first check; stake that would
+/// lapse at the next close, or has lapsed, is checked only if its expected pool take over the next window (`expected`,
+/// `autostake::expected_take`) beats the check's price. Otherwise it lapses, and earns nothing until a check pays.
+pub fn check_due(r: &RouteStake, epoch: u64, expected: f64, price: f64) -> bool {
+    if r.staked <= 0.0 {
+        return false;
+    }
+    if r.lapse == 0 {
+        return true;
+    }
+    r.lapse <= epoch + 1 && expected > price
+}
+
+/// The route an entry serves, by its key.
+pub async fn entry_route(chain: &Chain, entry: FixedBytes<32>) -> Result<FixedBytes<32>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).entryRoute(entry).call().await.map_err(|e| e.to_string())
+}
+
+/// A route's pool as the route stakes have it: its counted stake, in UNB, and its running sum.
+pub struct RoutePoolView {
+    pub counted: f64,
+    pub acc: U256,
+}
+
+pub async fn route_pool(chain: &Chain, route: FixedBytes<32>) -> Result<RoutePoolView, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let v = RouteStakes::new(stakes_of(&p, &d).await?, &p).routePool(route).call().await.map_err(|e| e.to_string())?;
+    Ok(RoutePoolView { counted: unb_f(v.counted), acc: v.acc })
+}
+
+/// USDC route `route`'s pool took since the start of epoch `since`, from its `Pooled` logs.
+pub async fn pool_inflow(chain: &Chain, route: FixedBytes<32>, since: u64) -> Result<f64, String> {
+    use alloy::sol_types::SolEvent;
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
     let st = stakes_of(&p, &d).await?;
-    let id = entry_id(route_id);
-    let v = RouteStakes::new(st, &p).stakeOf(id, me).call().await.map_err(|e| e.to_string())?;
-    let e = LeanSettlement::new(d.settlement, &p).entryRoute(id).call().await.map_err(|e| e.to_string())?;
-    Ok(RouteStake { staked: unb_f(v.staked), counts: v.counted, earned: d.usdc_f(v.earned), passed: e.passed.saturating_to() })
+    let f = alloy::rpc::types::Filter::new().address(st).event_signature(RouteStakes::Pooled::SIGNATURE_HASH).topic1(route);
+    let mut total = U256::ZERO;
+    let mut at: std::collections::HashMap<u64, u64> = Default::default();
+    for l in logs(&p, f, d.block, None).await? {
+        let Ok(ev) = RouteStakes::Pooled::decode_log(&l.inner) else { continue };
+        let Some(n) = l.block_number else { continue };
+        let ts = match at.get(&n) {
+            Some(t) => *t,
+            None => {
+                let t = p.get_block_by_number(n.into()).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(0);
+                at.insert(n, t);
+                t
+            }
+        };
+        if ts / EPOCH >= since {
+            total += ev.amount;
+        }
+    }
+    Ok(d.usdc_f(total))
+}
+
+/// This wallet's bond free to stake: filled and delegated, less what is assigned, cooling or frozen.
+pub async fn free_bond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<f64, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let b = LeanSettlement::new(d.settlement, &p).bondOf(me).call().await.map_err(|e| e.to_string())?;
+    let delegated = RouteStakes::new(stakes_of(&p, &d).await?, &p).delegated(me).call().await.map_err(|e| e.to_string())?;
+    Ok(unb_f((b.filled + delegated).saturating_sub(b.assigned)))
+}
+
+// ── delegation (R6.30)
+
+/// Delegates `amount` UNB from this wallet to `wallet`, for shares of its vault: the UNB counts in that wallet's bond
+/// and it may stake it; this wallet is paid `1 − κ` of its pool earnings in proportion of delegated to total bond.
+pub async fn delegate(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let units = unb_units(amount);
+    send!(UNB::new(d.unb, &p).approve(st, units), "approving UNB for the delegation");
+    let tx = send!(RouteStakes::new(st, &p).delegate(w, units), "delegating UNB");
+    log(&format!("Delegated UNB to {wallet}"), "bond", Some(amount), &tx, Some("It counts in that wallet's bond; taking it out waits the unbonding delay".into()));
+    Ok(tx)
+}
+
+/// Takes `amount` UNB of this wallet's delegation to `wallet` out: it leaves the bond now and may be withdrawn after the
+/// unbonding delay (`withdraw_exit`). Stake of that wallet's is taken off routes as needed so its stake fits its bond.
+pub async fn undelegate(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st_addr = stakes_of(&p, &d).await?;
+    let st = RouteStakes::new(st_addr, &p);
+    let pos = st.positionOf(w, me).call().await.map_err(|e| e.to_string())?;
+    if pos.unb.is_zero() {
+        return Err("nothing delegated to that wallet".into());
+    }
+    let want = unb_units(amount).min(pos.unb);
+    let shares = (pos.shares * want / pos.unb).max(U256::from(1)).min(pos.shares);
+    let routes = staked_routes(&p, st_addr, d.block, w).await?;
+    let tx = send!(st.undelegate(w, shares, routes), "taking the delegation out");
+    log(&format!("Took UNB delegated to {wallet} out"), "bond", Some(amount), &tx, Some("It may be withdrawn after the unbonding delay".into()));
+    Ok(tx)
+}
+
+/// The routes `wallet` ever staked on, from its `Staked` events: where a trim may have to take stake off.
+async fn staked_routes(p: &impl Provider, stakes: Address, from: u64, wallet: Address) -> Result<Vec<FixedBytes<32>>, String> {
+    use alloy::sol_types::SolEvent;
+    let f = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Staked::SIGNATURE_HASH).topic1(wallet.into_word());
+    let mut out = Vec::new();
+    for l in logs(p, f, from, None).await? {
+        if let Ok(ev) = RouteStakes::Staked::decode_log(&l.inner) {
+            if !out.contains(&ev.route) {
+                out.push(ev.route);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Withdraws UNB that has finished leaving `wallet`'s vault.
+pub async fn withdraw_exit(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let tx = send!(RouteStakes::new(st, &p).withdrawExit(w), "withdrawing undelegated UNB");
+    log("Withdrew undelegated UNB", "bond", None, &tx, None);
+    Ok(tx)
+}
+
+/// Sets this wallet's commission on its delegators' part of its pool earnings, in percent; it applies after the
+/// unbonding delay.
+pub async fn set_commission(chain: &Chain, keys: &(dyn KeyStore + Sync), percent: f64) -> Result<String, String> {
+    if !(0.0..=100.0).contains(&percent) {
+        return Err("a commission is between 0 and 100 percent".into());
+    }
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let tx = send!(RouteStakes::new(st, &p).setCommission(U256::from((percent * 100.0).round() as u64)), "setting the commission");
+    log(&format!("Set the delegators' commission to {percent}%"), "bond", None, &tx, Some("It takes effect after the unbonding delay".into()));
+    Ok(tx)
+}
+
+/// Collects what this wallet earned as a delegator to `wallet`: a claim that vests.
+pub async fn collect_delegation(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).collectPool(w.into_word()), "collecting delegation earnings");
+    log(&format!("Collected earnings delegated to {wallet}"), "claim", None, &tx, Some("They vest like any claim".into()));
+    Ok(tx)
+}
+
+/// This wallet's delegation to `wallet`, and that wallet's vault.
+#[derive(Clone, Default, Serialize)]
+pub struct Delegation {
+    pub wallet: String,
+    pub shares: String,
+    pub unb: f64,
+    pub earned: f64,
+    pub exit: f64,
+    pub exit_epoch: u64,
+    pub vault_unb: f64,
+    pub commission: f64,
+    pub next_commission: f64,
+    pub commission_from: u64,
+    pub marked_until: u64,
+    pub marks: u64,
+}
+
+pub async fn delegation(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str) -> Result<Delegation, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
+    let pos = st.positionOf(w, me).call().await.map_err(|e| e.to_string())?;
+    let v = st.vaultOf(w).call().await.map_err(|e| e.to_string())?;
+    let m = st.markOf(w).call().await.map_err(|e| e.to_string())?;
+    Ok(Delegation {
+        wallet: format!("{w:#x}"),
+        shares: pos.shares.to_string(),
+        unb: unb_f(pos.unb),
+        earned: d.usdc_f(pos.earned),
+        exit: unb_f(pos.exit),
+        exit_epoch: pos.exitAt,
+        vault_unb: unb_f(v.unb),
+        commission: v.kappa.saturating_to::<u64>() as f64 / 100.0,
+        next_commission: v.nextKappa.saturating_to::<u64>() as f64 / 100.0,
+        commission_from: v.kappaAt,
+        marked_until: m.until,
+        marks: m.count as u64,
+    })
+}
+
+// ── fraud (R6.15, R6.16, R6.31 to R6.34)
+
+/// The court of this deployment, made by its route stakes.
+async fn court_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
+    RouteStakes::new(stakes_of(p, d).await?, p).court().call().await.map_err(|e| e.to_string())
+}
+
+/// Two listings and their signatures, as JSON: `{"a": Listing, "sig_a": "0x…", "b": Listing, "sig_b": "0x…"}`, each
+/// Listing in the field names `Listings.Listing` has.
+#[derive(Clone, serde::Deserialize, Serialize)]
+pub struct ProofListings {
+    pub a: ProofListing,
+    pub sig_a: String,
+    pub b: ProofListing,
+    pub sig_b: String,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+pub struct ProofListing {
+    #[serde(rename = "routeId")]
+    pub route_id: String,
+    pub site: String,
+    #[serde(rename = "contentId")]
+    pub content_id: String,
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    pub version: u64,
+    #[serde(default)]
+    pub supersedes: String,
+    pub terms: String,
+}
+
+impl ProofListing {
+    fn sol(&self) -> Result<FraudCourt::Listing, String> {
+        Ok(FraudCourt::Listing {
+            routeId: self.route_id.clone(),
+            site: self.site.clone(),
+            contentId: self.content_id.clone(),
+            agentId: self.agent_id.clone(),
+            version: self.version,
+            supersedes: self.supersedes.clone(),
+            terms: self.terms.parse().map_err(|_| "terms is a 32-byte hex hash".to_string())?,
+        })
+    }
+}
+
+fn sig_bytes(s: &str) -> Result<alloy::primitives::Bytes, String> {
+    s.parse().map_err(|_| format!("not a signature: {s}"))
+}
+
+/// The pair id of a proof: the court's own, from the two listings' digests.
+async fn pair_of(p: &impl Provider, d: &Deployment, pr: &ProofListings) -> Result<FixedBytes<32>, String> {
+    let court = FraudCourt::new(court_of(p, d).await?, p);
+    let ls_addr = LeanSettlement::new(d.settlement, p).listings().call().await.map_err(|e| e.to_string())?;
+    let digest = |l: FraudCourt::Listing| {
+        let ls = ListingsDigest::new(ls_addr, p);
+        async move {
+            ls.digest(ListingsDigest::Listing {
+                routeId: l.routeId,
+                site: l.site,
+                contentId: l.contentId,
+                agentId: l.agentId,
+                version: l.version,
+                supersedes: l.supersedes,
+                terms: l.terms,
+            })
+            .call()
+            .await
+            .map_err(|e| e.to_string())
+        }
+    };
+    let da = digest(pr.a.sol()?).await?;
+    let db = digest(pr.b.sol()?).await?;
+    court.pairOf(da, db).call().await.map_err(|e| e.to_string())
+}
+
+/// Commits to a fraud proof (§73.5 item 3): reveal it with `fraud_reveal` from the next epoch on. Answers the pair id.
+pub async fn fraud_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pr: &ProofListings) -> Result<(String, String), String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let pair = pair_of(&p, &d, pr).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let c = court.commitment(pair, me).call().await.map_err(|e| e.to_string())?;
+    let tx = send!(court.commit(c), "committing to the fraud proof");
+    log("Committed to a fraud proof", "bond", None, &tx, Some("Reveal it from the next epoch: the first commitment revealed takes the reporter's share".into()));
+    Ok((tx, format!("{pair:#x}")))
+}
+
+/// Reveals a committed fraud proof: the first reveal convicts the signer and freezes its route's backers for the vote.
+pub async fn fraud_reveal(chain: &Chain, keys: &(dyn KeyStore + Sync), pr: &ProofListings) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let tx = send!(court.reveal(pr.a.sol()?, sig_bytes(&pr.sig_a)?, pr.b.sol()?, sig_bytes(&pr.sig_b)?), "revealing the fraud proof");
+    log("Revealed a fraud proof", "bond", None, &tx, Some("The signer's whole bond is forfeited; its route's backers are frozen while jurors vote".into()));
+    Ok(tx)
+}
+
+/// Freezes, for the open proofs on a route, every backer the proof reaches (anyone may): its stake whose last check
+/// went through the fraudulent entry. Answers how many backers it judged.
+pub async fn register_backers(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<u32, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st_addr = stakes_of(&p, &d).await?;
+    let st = RouteStakes::new(st_addr, &p);
+    let r = route_key(route_id)?;
+    let mut n = 0;
+    for w in route_stakers(&p, st_addr, d.block, r).await? {
+        if st.frozenOf(r, 0, w).call().await.map_err(|e| e.to_string())?.pending {
+            send!(st.register(r, w), "freezing a backer");
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Every wallet that ever staked on route `r`, from its `Staked` events.
+async fn route_stakers(p: &impl Provider, stakes: Address, from: u64, r: FixedBytes<32>) -> Result<Vec<Address>, String> {
+    use alloy::sol_types::SolEvent;
+    let f = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Staked::SIGNATURE_HASH).topic2(r);
+    let mut out = Vec::new();
+    for l in logs(p, f, from, None).await? {
+        if let Ok(ev) = RouteStakes::Staked::decode_log(&l.inner) {
+            if !out.contains(&ev.wallet) {
+                out.push(ev.wallet);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Closes a case once its vote is over, then settles every backer its proof froze: their share of the cap is burned
+/// and they are marked, unless the backers were spared.
+pub async fn fraud_close(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str, route_id: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let pair: FixedBytes<32> = pair.parse().map_err(|_| "a pair id is 0x and 64 hex digits".to_string())?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let tx = send!(court.close(pair), "closing the fraud case");
+    let case = court.cases(pair).call().await.map_err(|e| e.to_string())?;
+    let st_addr = stakes_of(&p, &d).await?;
+    let st = RouteStakes::new(st_addr, &p);
+    let r = route_key(route_id)?;
+    for w in route_stakers(&p, st_addr, d.block, r).await? {
+        if !st.frozenOf(r, case.proof, w).call().await.map_err(|e| e.to_string())?.frozen.is_zero() {
+            send!(st.unfreeze(r, case.proof, w), "settling a frozen backer");
+        }
+    }
+    log("Closed a fraud case", "bond", None, &tx, None);
+    Ok(tx)
+}
+
+/// Marks a version of one of this wallet's routes broken (R5.14): an equivocation on it found later spares its backers.
+pub async fn mark_broken(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, version: u64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let tx = send!(court.markBroken(route_id.to_string(), version), "marking the version broken");
+    log("Marked a route version broken", "list", None, &tx, None);
+    Ok(tx)
+}
+
+/// Commits a juror's vote on a case (R6.34), answering the salt to reveal it with.
+pub async fn vote_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str, accidental: bool) -> Result<(String, String), String> {
+    let d = chain.deployed()?;
+    let pair: FixedBytes<32> = pair.parse().map_err(|_| "a pair id is 0x and 64 hex digits".to_string())?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let salt = keccak256(format!("{me:#x}/{pair:#x}/{}", store::now()).as_bytes());
+    let c = court.voteCommitment(pair, accidental, salt, me).call().await.map_err(|e| e.to_string())?;
+    let tx = send!(court.commitVote(pair, c), "committing the vote");
+    Ok((tx, format!("{salt:#x}")))
+}
+
+pub async fn vote_reveal(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str, accidental: bool, salt: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let pair: FixedBytes<32> = pair.parse().map_err(|_| "a pair id is 0x and 64 hex digits".to_string())?;
+    let salt: FixedBytes<32> = salt.parse().map_err(|_| "a salt is 0x and 64 hex digits".to_string())?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    Ok(send!(court.revealVote(pair, accidental, salt), "revealing the vote"))
 }
 
 pub async fn unbond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
@@ -4118,6 +4604,20 @@ mod tests {
         drop(own);
         let _ = std::fs::remove_dir_all(&scratch);
     }
+    /// The verifier checks a staked route once its stake would lapse within the coming epoch, and a route whose pool
+    /// didn't repay a check's price half as often (R6.27, §73.1 item 3).
+    #[test]
+    fn the_verifier_checks_before_a_lapse_and_backs_off_when_a_check_doesnt_pay() {
+        let st = |lapse: u64| RouteStake { staked: 10.0, lapse, last_check: lapse.saturating_sub(CHECK_EVERY), ..Default::default() };
+        assert!(check_due(&st(0), 7, 0.0, 0.01), "never checked: check");
+        assert!(!check_due(&st(14), 10, 0.05, 0.01), "three epochs left: wait");
+        assert!(check_due(&st(14), 13, 0.05, 0.01), "lapsing at the next close, and the next window's take repays it: check");
+        assert!(!check_due(&st(14), 13, 0.005, 0.01), "the take doesn't repay a check: let it lapse");
+        assert!(!check_due(&st(14), 16, 0.0, 0.01), "lapsed on a quiet route: stays lapsed");
+        assert!(check_due(&st(14), 16, 0.02, 0.01), "lapsed, and the pool would repay a check: check");
+        assert!(!check_due(&RouteStake::default(), 3, 1.0, 0.01), "nothing staked: no check");
+    }
+
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]

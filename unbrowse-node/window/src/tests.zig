@@ -126,6 +126,26 @@ test "nothing waits on the owner: an older node's approval event brings no sheet
     try std.testing.expect(!t.containsText("Waiting on you"));
 }
 
+test "Earn from routes I use is off by default, says its risk, and saves into the node's own settings" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1600 });
+    defer t.deinit();
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expectEqual(@as(f64, 0), a.store.get(.settings).?.auto_stake_unb);
+    try std.testing.expect(t.hasText("Earn from routes I use"));
+    try std.testing.expect(t.hasText(@import("screens/settings.zig").autoStakeRisk));
+    a.auto_stake_field.set("5000");
+    t.settle(1);
+    try t.clickText("Save budget");
+    try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"auto_stake_unb\":") != null);
+}
+
 test "the per-fetch maximum shows in Settings and saves into the node's own settings" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);

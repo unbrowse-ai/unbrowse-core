@@ -44,10 +44,15 @@ nothing (R6.1).
   is withheld, swapped for UNB through the pool and locked in the bond, until the bond reaches its base price. Withheld
   UNB stays the wallet's (R6.8, R6.9). The earlier target that grew with a wallet's share of fees (R6.22) retired with
   spec §71.
-- **Stake earns a share of a route's pool.** A wallet assigns parts of its bond to routes (R6.24). Each route's pool,
-  30% of the contributor share of every passed line claimed on it, is paid to the stake there pro rata (R6.25, R6.26).
-  Stake counts only while the wallet has an entry on the route with 20 passed lines claimed, and from the epoch close
-  after it was added (R6.27). Unassigned bond earns nothing.
+- **Verifiers earn a share of a route's pool.** A wallet assigns parts of its bond, own and delegated, to any route
+  (R6.24). Each route's pool, 30% of the contributor share of every passed line claimed on it, is paid to the stake there
+  pro rata (R6.25, R6.26). Stake counts while the wallet verifies the route: within 4 epochs, its entry served a claimed
+  line another identity paid, or it paid another identity's entry there at its price and the line was claimed (a check),
+  from the epoch close after the first (R6.27, R6.29). Stake taken off cools for 30 epochs before it is free. Unassigned
+  bond earns nothing.
+- **Delegation.** Any address may delegate UNB to a bonded wallet. It counts in that wallet's bond and may be staked; the
+  delegators are paid `1 − κ` of the wallet's pool earnings in proportion of delegated to total bond, and share its
+  forfeits. Taking it out waits 30 epochs (R6.30).
 - **Stake never moves a pick.** Picks and capacity follow results, never stake (R5.21); stake decides nothing but its
   share of the pooled fees (R10.16).
 - **Capacity.** A wallet's entries take at most $2.00 of paid fees a day plus 0.2 times its clean fees to date; past that,
@@ -55,9 +60,9 @@ nothing (R6.1).
 - **What forfeits it.** Only provable fraud, such as two conflicting statements signed by one key, or a published body
   holding a credential. A forfeit burns the filled bond and every claim still vesting. Claims vest for 14 epochs and are
   never clawed back after that; bond leaves 30 epochs after it is asked for (R6.14 to R6.17).
-- **Backers and lending.** Anyone may supply the UNB for a top-up the wallet signs; it becomes the wallet's and the
-  contract records no backer (R6.23). The rewards reserve may lend bonds only to named partners under a disclosed
-  agreement (R9.24 to R9.26).
+- **Backers.** Anyone may supply the UNB for a top-up the wallet signs; it becomes the wallet's and the contract records
+  no backer (R6.23). A sponsor that wants a share of the wallet's earnings delegates instead (R6.30). Partner bonds
+  lent by the reserve retired with spec §73.
 - **It can't be sold.** An identity that changes owner counts as having left (R6.21).
 
 ## Bounties
@@ -98,8 +103,10 @@ Nothing here is an offer of any token or a promise of any price or return.
 [§6](../MONEY.md#6-decimals)). Deposits, agent keys with a cap per epoch and an expiry, running vouchers and direct
 claims, a two-epoch withdrawal delay: `deposit`, `authorizeAgent`, `claim` / `claimBatch`, `requestWithdraw`. One UNB
 bond per wallet with the papers' price rule and base price (`Bond.sol`, `_join`, `_foldBase`); withholding into it to
-the base price through the UNB/USDC pool (`_withhold`, `Pool.sol`); stake on routes and each route's pool, with the
-gate and the warm-up (`RouteStakes.sol`, `RoutePool.sol`, `collectPool`; spec §71); 14-epoch vesting (`_vest`,
+the base price through the UNB/USDC pool (`_withhold`, `Pool.sol`); stake on routes and each route's pool, with checks,
+lapses, cooling, the warm-up and delegation (`RouteStakes.sol`, `RoutePool.sol`, `collectPool`; spec §71, §73); fraud
+proofs committed and revealed to `FraudCourt.sol`, with the backers' freeze, the accident vote and marks (spec §73.5);
+14-epoch vesting (`_vest`,
 `withdrawVested`); unbonding above the base price and the stake on routes after 30 epochs (`requestUnbond`, `unbond`). A top-up is the wallet's own write and the contract
 records no backer (`postBond`, R6.23); a backer's UNB has to reach the wallet first, since `postBond` takes it from the
 caller. Agents pay
@@ -117,7 +124,8 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 | Getting started | the reserve pays the gas of a new identity's first 3 writes (R9.20); no trial credit | a sponsor on Unbrowse's site, reached by signing in with Privy, pays the gas of the node's first three writes (its identity, its metadata, its first deposit, each at most **0.1 USDC** of gas) through an EIP-7702 delegation to `UnbrowseAccount`, against an allowlist of selectors. One signup per Privy user, node and owner wallet. No credit, nothing from a reserve: the sponsor's own wallet, under a daily cap ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start), [MONEY.md §5](../MONEY.md#5-sponsored-start)) |
 | The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | batched as specified: a claim adds it to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the pool's USDC reserve, repaying its caller a fixed 250,000 gas at the base fee plus 10% from the buffer; a batch that can't swap reverts and the buffer waits. The bought UNB is burned. The node runs it from its claim loop |
 | Withholding into the bond | always 50% of a claim while short (R6.9) | skipped, and the claim paid in full, when the pool swap can't be made (`WithholdSkipped`) |
-| The pool's gate | 20 passed lines on the wallet's entry on the route; whether lines from linked payers count waits on the payer audit (R6.27, R6.13) | every claimed passed line counts: there is no audit, so self-paid lines meet the gate (`_claim`, `RouteStakes.qualify`) |
+| A check | pays another identity's entry at the price in its signed listing (R6.29) | pays another wallet's entry at least at that contributor's published `feeOf`: a listing carries only a hash of its terms (`RouteStakes.line`) |
+| The juror rule | a bond at its base for 90 epochs, no entry on the route (R6.34) | joined 90 epochs ago and at its base now, with no stake on the route; the chain keeps no history of the bond and no index of entries by route (`FraudCourt.isJuror`) |
 | Vesting | each claim 14 epochs after it is made (R6.14) | held in per-epoch buckets, 14 of them, so a claim vests 14 epochs after the start of the epoch it was made in (`_vest`, `withdrawVested`) |
 | Epochs | 24 hours counted in blocks, never timestamps (R0.7, R1.28); agent-key expiry in blocks (R1.20) | `block.timestamp / epochLength` (`epoch()`), with `epochLength` 86,400 (`chain.rs` `EPOCH`); expiry in unix seconds |
 | Price | each entry's schedule, possibly by payer (R3.31) | one fee per contributor for all its entries (`setFee`), auto-repriced at most once an epoch |
@@ -127,9 +135,9 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 **Not built yet.**
 
 - Capacity (R6.12): `Bond.capacity` exists as arithmetic, and nothing calls it.
-- The fraud forfeit (R6.15, R6.16): `Bond.forfeit` is arithmetic only; no proof can be submitted, so no bond is ever
-  burned and the price's fraud count stays 0.
-- A moved identity leaving (R6.21), bounties of either kind (§8), partner bonds lent by the reserve (R9.24 to R9.26),
+- The credential-leak proof (R6.15 (b)): only equivocation, two conflicting listings signed by one key, can be proven
+  (`FraudCourt`).
+- A moved identity leaving (R6.21), bounties of either kind (§8),
   pay on fetch (R4.30), skill calls and execute prices (§4.3).
 - DNSSEC domain proofs: escrow is paid to whoever the admin binds a domain to (`bindDomain`, `claimEscrow`).
 - The token's supply and allocation: no contract here mints UNB or holds an allocation. Devnet and testnet use a test

@@ -70,6 +70,13 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | `max-fetch` | The most the node pays to fetch one route another contributor lists (`max_fetch_usdc`, 0.05 USDC by default) |
 | `max-fetch <usdc>` | Sets it, zero or more; at once. 0 uses only free routes and the node's own, which are always free to its own agents |
 
+### auto-stake
+
+| Command | What it does and prints |
+|---|---|
+| `auto-stake` | Earn from routes I use (`auto_stake_unb`, spec §74): the most UNB of the bond the node stakes on the routes its agents pay for or pick; off (0) by default |
+| `auto-stake <unb>` | Sets it, zero or more. Turning it on prints the risk first: a fraud proof on an entry the agents checked through can take that stake and mark the wallet. From the next epoch close the node stakes by paid use; 0 takes it off at the next close, and it cools |
+
 ### network
 
 | Command | What it does and prints |
@@ -186,7 +193,7 @@ password is the window's alone.
 |---|---|
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window |
-| `unbrowse agent`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
+| `unbrowse agent`, `auto-stake`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
@@ -242,6 +249,8 @@ and both SDKs read that file, so a primitive added fails them until each surface
 | `POST /v1/routes/{id}/call` `{inputs}` | `unbrowse_call` | `call` | Calls a route, or another contributor's entry by id, with inputs |
 | `GET /v1/logins` | `unbrowse_logins` | `logins` | The vault's logins and cards, by reference only |
 | `GET /v1/whoami` | `unbrowse_whoami` | `whoami` | The agent's identity |
+| `GET /v1/verify` | `unbrowse_verify_candidates` | `verify-candidates` | With Earn from routes I use on: listed routes ranked by expected pool take per UNB over the next window, less one check, each with its entries |
+| `POST /v1/verify` `{route, entry, amount}` | `unbrowse_verify` | `verify` | Stakes `amount` UNB of the owner's bond on a route and checks it through the entry the agent picks, within the budget and the check budget an epoch; 0 takes it off |
 | `POST /v1/report` `{kind, summary, expected, got, route_id?, goal?, url?, tool?, error?}` | `unbrowse_report` | `report` | Reports a problem with Unbrowse itself (`kind`: `wrong_data`, `false_success`, `failed`, `slow`, `confusing`, `other`). The node scrubs it, adds the route's shape and the agent's last error, and sends it to the relay, which files it as a public issue on unbrowse-ai/unbrowse (`app/src/report.rs`; the root README's [Bug reports](../README.md#bug-reports)). The reply's `report` is `sent`, `queued`, `already_sent`, `limited`, `off` or `refused`, with what was scrubbed and the report as filed |
 
 MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and
@@ -313,9 +322,25 @@ JPEG. An unknown command is refused.
 | `withdraw_vested` | | Withdraws vested earnings |
 | `post_bond` | `{amount}` | Posts UNB to the bond |
 | `request_unbond` | `{amount}` | Asks to unbond bond above the base price and the stake on routes |
-| `stake_route` | `{id, amount}` | Stakes UNB of the bond on a route; it earns from the route's pool once its entry has 20 paid lines, from the next epoch |
-| `unstake_route` | `{id, amount}` | Takes stake off a route at once |
-| `collect_pool` | `{id}` | Collects what the stake on a route earned; it vests |
+| `stake_route` | `{id, amount}` | Stakes UNB of the bond, own and delegated, on any route; it earns from the route's pool from the epoch after this node checks it, while it checks it every 4 epochs. The node's verifier checks the routes it stakes on |
+| `unstake_route` | `{id, amount}` | Takes stake off a route at once; it cools for 30 epochs, still reachable by a fraud proof about the route |
+| `release_route` | `{id}` | Frees stake that has cooled |
+| `check_route` | `{id}` | Checks a staked route now: a paid fetch of another identity's entry, claimed by this node at once |
+| `collect_pool` | `{id}` | Collects what the stake on a route earned; it vests, or is burned while the wallet is marked |
+| `backing` | | The routes and entries this wallet backs with stake, which the node staked by its agents' use or pick, the budget, and the risk |
+| `delegate` | `{wallet, amount}` | Delegates UNB to a bonded wallet; it counts in that wallet's bond |
+| `undelegate` | `{wallet, amount}` | Takes delegated UNB out; `withdraw_exit` pays it 30 epochs later |
+| `withdraw_exit` | `{wallet}` | Withdraws UNB that finished leaving a delegation |
+| `set_commission` | `{percent}` | This wallet's commission on its delegators' part; it applies after 30 epochs |
+| `collect_delegation` | `{wallet}` | Collects what this wallet earned as a delegator to a wallet |
+| `delegation` | `{wallet}` | This wallet's delegation to a wallet, the wallet's vault, commission and mark |
+| `fraud_commit` | `{proof}` | Commits to a fraud proof (two listings one key signed for one route and version, with different bodies); answers the case's pair id |
+| `fraud_reveal` | `{proof}` | Reveals it from the next epoch: convicts the signer and freezes its route's backers for the 7-epoch vote |
+| `register_backers` | `{id}` | Freezes every backer of a route an open proof reaches |
+| `fraud_close` | `{pair, id}` | Closes a case after its vote and settles the route's frozen backers |
+| `mark_broken` | `{id, version}` | Marks a version of this node's route broken, sparing backers of a later proof on it |
+| `vote_commit` | `{pair, accidental}` | A juror's committed vote; answers the salt |
+| `vote_reveal` | `{pair, accidental, salt}` | Reveals it in the vote's last epoch |
 | `unbond` | | Unbonds what is due, 30 epochs later |
 | `advance_day` | | Devnet only: moves its clock an epoch |
 | `list_route` | `{id}` | Lists a route ([SHARING.md §2](SHARING.md#2-signed-listings-under-posted-roots)) |
