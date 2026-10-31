@@ -89,14 +89,20 @@ async fn start(reg: &Arc<Reg>, id: &str, key: Keypair, cfg: Config) -> Node {
     Node { net, addrs, key }
 }
 
-async fn until<T, F: Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> T {
-    for _ in 0..450 {
-        if let Some(t) = f().await {
-            return t;
+/// Waits until `f` gives a value, asking every 100 ms for 45 s. A wait that runs out names the line that waited, so
+/// a failure says which condition it was.
+#[track_caller]
+fn until<T, F: Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> impl Future<Output = T> {
+    let at = std::panic::Location::caller();
+    async move {
+        for _ in 0..450 {
+            if let Some(t) = f().await {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        panic!("timed out after 45 s waiting at {at}");
     }
-    panic!("timed out");
 }
 
 async fn knows(net: &Net, peer: PeerId) -> bool {
@@ -326,6 +332,58 @@ async fn a_node_that_said_goodbye_is_taken_back_when_it_returns() {
     until(|| async { (a.net.admit(back.net.peer_id()).await == Standing::Counts("0xb".into())).then_some(()) }).await;
     until(|| async { knows(&a.net, back.net.peer_id()).await.then_some(()) }).await;
     provides(&back.net, &a.net, "0xb").await;
+}
+
+/// A node says goodbye and starts again at once, under the same key, before the peer it told has seen its old connection
+/// close: here the old connection, which said the goodbye, stays open. The node is taken back all the same, as soon as
+/// it connects anew, rather than being turned away while the old connection lingers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_returns_before_its_old_connection_closes_is_taken_back() {
+    let cfg = |id: &str| config(id, Duration::from_secs(3600), Duration::from_secs(3600));
+    let (reg, nodes) = network(&["0xa", "0xb"], cfg).await;
+    let (a, b) = (&nodes[1], &nodes[2]);
+    let (gone, reader) = (b.net.peer_id(), a.net.peer_id());
+    b.net.vanish().await;
+
+    // The old run, under b's key: it says b's goodbye, signed, and keeps its connection open.
+    let mut old = libp2p::SwarmBuilder::with_existing_identity(b.key.clone())
+        .with_tokio()
+        .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+        .unwrap()
+        .with_behaviour(|_| request_response::json::Behaviour::<Leaving, Left>::new([(StreamProtocol::new("/unbrowse/leaving/1"), ProtocolSupport::Full)], request_response::Config::default()))
+        .unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
+        .build();
+    old.dial(a.addrs[0].clone()).unwrap();
+    loop {
+        if let SwarmEvent::ConnectionEstablished { .. } = old.select_next_some().await {
+            break;
+        }
+    }
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let sig = b.key.sign(&leaving_bytes(&gone, &reader, at)).unwrap();
+    old.behaviour_mut().send_request(&reader, Leaving { key: b.key.public().encode_protobuf(), to: reader.to_string(), at, sig });
+    loop {
+        match old.select_next_some().await {
+            SwarmEvent::Behaviour(request_response::Event::Message { message: request_response::Message::Response { .. }, .. }) => break,
+            SwarmEvent::Behaviour(request_response::Event::OutboundFailure { error, .. }) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(a.net.admit(gone).await, Standing::Unreachable, "the goodbye counted");
+    let lingering = tokio::spawn(async move {
+        loop {
+            old.select_next_some().await;
+        }
+    });
+
+    let back = start(&reg, "0xb", b.key.clone(), cfg("0xb")).await;
+    back.net.dial(a.addrs[0].clone()).await.unwrap();
+    let t = Instant::now();
+    until(|| async { (a.net.admit(gone).await == Standing::Counts("0xb".into())).then_some(()) }).await;
+    assert!(t.elapsed() < Duration::from_secs(15), "taken back as it connects anew: {:?}", t.elapsed());
+    until(|| async { knows(&a.net, gone).await.then_some(()) }).await;
+    lingering.abort();
 }
 
 /// The providers a node set aside are kept on disk: a restart still skips them, on the same schedule, rather than
