@@ -9,6 +9,7 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Bond} from "./Bond.sol";
+import {RouteStakes} from "./RouteStakes.sol";
 import {IUnbPool} from "./IUnbPool.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 import {Listings, IIdentityRegistry} from "./Listings.sol";
@@ -23,10 +24,12 @@ interface IBurnable {
 /// @notice Deposits, agent keys, one entry bond per wallet, listings, holdings and direct claims. There are no
 ///         epochs to post: each payee claims a passed receipt line with its Merkle proof and
 ///         the agent's voucher signature, and is paid from the payer's deposit at once.
-/// @dev Stake gates capacity, never earnings (§24.1, §6): the bond is an anti-sybil entry fee, network-priced by the
-///      join rate (§6.2), that earns nothing and buys no capacity. It fills from zero via withholding (§6.3), its
-///      target follows a wallet's fee share φ̄ (R6.22), and it unbonds over a delay. A wallet may leave at any time
-///      (R6.14): its entries leave the live set and its whole bond unbonds. The epoch is only a clock.
+/// @dev The bond is an anti-sybil entry fee, network-priced by the join rate (§6.2), that buys no capacity and no pick.
+///      It fills from zero via withholding up to the wallet's base price (§6.3), and it unbonds over a delay. A wallet
+///      may assign parts of it to routes (R6.24): each route's pool, the 30% of every claimed line's contributor share
+///      that isn't the serving entry's, is paid to the stake counted there, pro rata (R6.25 to R6.27, `RoutePool`).
+///      Unassigned bond earns nothing. A wallet may leave at any time (R6.14): its entries leave the live set and its
+///      whole bond unbonds. The epoch is only a clock.
 ///
 ///      Nothing here has an owner or an admin (R10.3, R1.10): every address is fixed at construction and no function
 ///      is callable only by one party. The two currencies meet only in the pool named at construction (R9.27): the
@@ -122,11 +125,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice A listed entry. It is live while `live` holds and its contributor hasn't left since it was listed
     ///         (`tenure` is the contributor's tenure then), so leaving takes every entry out at once, however many.
+    ///         `passed` counts the passed lines claimed on it since its contributor took it, for the pool's gate (R6.27);
+    ///         `route` is the route it serves, whose pool its lines feed (R6.25); zero means the entry's own id, as for an
+    ///         entry `listEntry` made, so listing that way writes no slot for it.
     struct Entry {
         address contributor;
         bool live;
         uint32 tenure;
+        uint56 passed;
         bytes32 domainHash;
+        bytes32 route;
     }
 
     /// @notice A domain's proven wallet (R4.14): the wallet its `_unbrowse` TXT record named, the epoch that proof
@@ -211,7 +219,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256 private constant MIN_MEAN_JOINS = 20; // J̄ is at least this
     uint64 private constant JOIN_WINDOW = 30; // epochs in the mean join rate J̄
     uint256 private constant WITHHELD_BPS = 5000; // share of each USDC claim withheld into the bond while short
-    uint256 private constant SHARE_MULTIPLE_BPS = 10000; // m (R6.22); the φ̄ fee-share target lands in a later step
+    /// @notice Passed lines an entry must have claimed before its contributor's stake on its route counts and earns
+    ///         from the route's pool (R6.27, `route_pool.gate`). The entry's share is `Bond.ENTRY_SHARE_BPS`.
+    uint256 private constant POOL_GATE = 20;
     /// @notice A prolonged-quiet price catch-up closes at most this many epochs in one write; past it the price has
     ///         long since decayed to the floor, so it snaps there (§6 informative: quiet sits at the floor).
     uint64 private constant MAX_CATCHUP = 120;
@@ -230,7 +240,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice The bond currency: UNB (spec §41). One bond per wallet stands behind all it lists; no per-route pledge.
     IERC20 public immutable unb;
     uint64 public immutable epochLength;
-    /// @notice The entry bond's floor and opening price, in UNB (§49.1). The floor is the least a wallet's target can
+    /// @notice The entry bond's floor and opening price, in UNB (§49.1). The floor is the least a wallet's base price can
     ///         be; the opening price is where the network price starts and sits when joins are quiet.
     uint256 public immutable bondFloor;
     uint256 public immutable bondOpen;
@@ -251,6 +261,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice Where listings shown at first claim are checked and credited (R2.14 to R2.18). Made by this contract's
     ///         constructor; the only caller of `creditEntry`.
     Listings public immutable listings;
+    /// @notice Where stake on routes and each route's pool are kept (R6.24 to R6.27). Deployed just before this contract,
+    ///         naming the address this contract was going to have, and checked here: wallets stake there, and only this
+    ///         contract feeds its pools. It isn't made here because this contract's creation code, which already carries
+    ///         `Listings` and the DNSSEC verifier, would pass EIP-3860's 49,152 bytes.
+    RouteStakes public immutable stakes;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
     uint256 public burnBuffer;
@@ -286,20 +301,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @dev Each closed epoch's close price, so a wallet can fold the min of the closes since it joined (R6.10).
     mapping(uint64 => uint256) private _closeAt;
 
-    // The φ̄ fee-share target (R6.22). A wallet's target rises above its base when its clean fees φ_a are above the
-    // clean fees per filled bond φ̄. φ_a is the wallet's claims over the last VEST_EPOCHS, in a per-wallet ring.
-    // φ̄ = Σφ_b / Σ fillWeight(S_b,B_b) over the wallets with any φ (the "earners"), kept as running aggregates and
-    // snapshotted at each epoch close (R6.22: the target reads φ̄ of the last close). The aggregates fold a dormant
-    // wallet's decay in only when it is next touched, so φ̄ can run slightly high — conservative (never withholds less).
-    /// @notice The clean fees per filled bond at the last epoch close, bps-scaled (`UnbShare.refFees`).
-    uint256 public phiBar;
-    uint256 private _totalClean; // Σ φ_b over earners
-    uint256 private _totalWeight; // Σ fillWeight(S_b, B_b) over earners
-    mapping(address => uint256) private _phi; // a wallet's windowed clean fees
-    mapping(address => uint64) private _phiEpoch; // the epoch its φ ring was last advanced to
-    mapping(address => uint256[VEST_EPOCHS]) private _phiRing; // its clean fees by epoch, over the window
-    mapping(address => bool) private _inSet; // whether it is currently counted in the aggregates
-    mapping(address => uint256) private _countedWeight; // the fillWeight currently added for it
     /// @notice An earner's claims waiting to vest, one bucket per epoch they were made in, in a ring of VEST_EPOCHS
     ///         slots: the slot of epoch e is e % VEST_EPOCHS. A slot is reused only VEST_EPOCHS or more epochs after its
     ///         bucket was made, when that bucket has vested, so the ring always holds every claim still vesting, by
@@ -365,6 +366,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event EscrowClaimed(bytes32 indexed domainHash, address indexed owner, uint256 amount);
     event RootPosted(bytes32 indexed root, address indexed poster, uint64 blockNumber);
     event Vesting(address indexed who, uint64 epoch, uint256 amount);
+    /// @notice `wallet` collected `amount` of its earnings from `route`'s pool, now a claim like any other (R6.26).
+    event PoolCollected(address indexed wallet, bytes32 indexed route, uint256 amount);
     event VestedWithdrawn(address indexed who, uint256 amount);
 
     // ─────────────────────────────────────────────────────────────── errors
@@ -404,6 +407,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error LengthMismatch();
     error BadDomain();
     error ZeroRoot();
+    error StakeAssigned();
+    error WrongStakes();
     error WrongPool();
     error Refused(NoSwap why);
 
@@ -411,6 +416,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @param anchors_ The DNSSEC trust anchors domain proofs start from: the root's DS records in wire form, the IANA
     ///        root's on every network the node deploys to (`chain::ROOT_ANCHORS`).
     /// @param escrowWait_ The epochs between a domain's proof and the release of its escrow (`escrow.wait`).
+    /// @param stakes_ The route stakes' books, deployed just before with this contract's address and epoch length; any
+    ///        other is refused (`WrongStakes`).
     constructor(
         IERC20 usdc_,
         IERC20 unb_,
@@ -422,7 +429,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         IUnbPool pool_,
         bytes memory anchors_,
         uint64 escrowWait_,
-        IIdentityRegistry identity_
+        IIdentityRegistry identity_,
+        RouteStakes stakes_
     ) EIP712("Unbrowse Settlement", "1") {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
@@ -447,6 +455,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         dnssec = address(new FixedDNSSEC(anchors_));
         escrowWait = escrowWait_;
         listings = new Listings(this, identity_);
+        if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
+        stakes = stakes_;
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -664,7 +674,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             _joinsThisEpoch = 0;
             _fraudsThisEpoch = 0;
             _pricedEpoch = e;
-            phiBar = Bond.refFees(_totalClean, _totalWeight);
             emit BondPriceClosed(e - 1, bondFloor);
             return;
         }
@@ -680,8 +689,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             _joinsThisEpoch = 0;
             _fraudsThisEpoch = 0;
         }
-        // φ̄ of the last close drives the next epoch's targets (R6.22), read from the running aggregates.
-        phiBar = Bond.refFees(_totalClean, _totalWeight);
     }
 
     /// @dev The trailing mean join rate J̄, floored at MIN_MEAN_JOINS (§33.2).
@@ -706,25 +713,24 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (amount == 0) revert ZeroAmount();
         _accrue();
         _foldBase(msg.sender);
-        _syncPhi(msg.sender);
         _bond[msg.sender].filled += amount;
-        _syncWeight(msg.sender);
         unb.safeTransferFrom(msg.sender, address(this), amount);
         emit BondFilled(msg.sender, amount, _bond[msg.sender].filled);
     }
 
-    /// @notice Starts taking bond above the target out; it waits unbondEpochs (R6.14, R6.22). Only stake over the
-    ///         target is taken this way — a wallet short of its target keeps every pick; to take the rest it leaves.
+    /// @notice Starts taking bond above the base price out; it waits unbondEpochs (R6.14). Only bond over both the base
+    ///         price and the stake assigned to routes is taken this way: take stake off routes first (`unstakeFrom`), and
+    ///         to take the rest, leave.
     function requestUnbond(uint256 amount) external {
         _accrue();
         _foldBase(msg.sender);
-        _syncPhi(msg.sender);
         BondState storage b = _bond[msg.sender];
-        uint256 t = _targetOf(msg.sender);
-        uint256 excess = b.filled > t ? b.filled - t : 0;
+        uint256 keep = b.base;
+        uint256 assigned = stakes.assigned(msg.sender);
+        if (assigned > keep) keep = assigned;
+        uint256 excess = b.filled > keep ? b.filled - keep : 0;
         if (amount == 0 || amount > excess) revert AboveFilled();
         b.filled -= amount;
-        _syncWeight(msg.sender);
         b.unbonding += amount;
         b.unbondAt = epoch() + unbondEpochs;
         emit UnbondRequested(msg.sender, amount, b.unbondAt);
@@ -732,16 +738,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     /// @notice The caller leaves the network (R6.14). Its entries leave the live set, all at once, and its whole filled
     ///         bond, posted and withheld alike, starts unbonding with whatever was unbonding already: all of it returns
-    ///         `unbondEpochs` from now, whatever the target, which no longer applies. Claims still vesting go on vesting
+    ///         `unbondEpochs` from now, whatever its base price. Claims still vesting go on vesting
     ///         and vested ones stay withdrawable. Nothing of its join stays: listing again is a new join, at the price
     ///         of that epoch (R6.10). The bond waits longer than any claim vests, so a fraud proof made late still finds
-    ///         it (R6.16, not built).
+    ///         it (R6.16, not built). Stake still assigned to a route must be taken off first (`unstakeFrom`), so what it
+    ///         earned there until then stays its own (`StakeAssigned`).
     function leave() external {
         _accrue();
         _foldBase(msg.sender);
-        _syncPhi(msg.sender);
         BondState storage b = _bond[msg.sender];
         if (!b.joined && b.filled == 0) revert NotJoined();
+        if (stakes.assigned(msg.sender) != 0) revert StakeAssigned();
         uint256 out = b.filled;
         b.filled = 0;
         b.unbonding += out;
@@ -752,8 +759,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         b.base = 0;
         b.joinedEpoch = 0;
         b.baseEpoch = 0;
-        // Its fees leave the reference with it (R6.22): a wallet that left has no bond to weigh them against.
-        _dropEarner(msg.sender);
         emit Left(msg.sender, out, b.unbondAt);
     }
 
@@ -769,16 +774,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit Unbonded(msg.sender, amount);
     }
 
-    /// @notice A wallet's bond: `filled` UNB posted and withheld, its base price, its target, any unbonding, and
-    ///         whether it has left (R6.14) and not listed since. A wallet that left has no base and no target, and its
-    ///         bond is in `unbonding` until `unbondAt`.
+    /// @notice A wallet's bond: `filled` UNB posted and withheld, its base price (what withholding fills it to, R6.8),
+    ///         how much of it is assigned to routes (R6.24), any unbonding, and whether it has left (R6.14) and not
+    ///         listed since. A wallet that left has no base, and its bond is in `unbonding` until `unbondAt`.
     function bondOf(address identity)
         external
         view
         returns (
             uint256 filled,
             uint256 base,
-            uint256 target,
+            uint256 assigned,
             uint64 joinedEpoch,
             uint256 unbonding,
             uint64 unbondAt,
@@ -786,7 +791,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         )
     {
         BondState storage b = _bond[identity];
-        return (b.filled, b.base, _targetOf(identity), b.joinedEpoch, b.unbonding, b.unbondAt, b.left);
+        return (b.filled, b.base, stakes.assigned(identity), b.joinedEpoch, b.unbonding, b.unbondAt, b.left);
     }
 
     /// @notice The price a wallet joining right now would pay (R6.5), with the network price caught up in view.
@@ -822,15 +827,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         jbar = Bond.jbarOf(MIN_MEAN_JOINS, nn == 0 ? 0 : sum / nn);
     }
 
-    /// @dev A wallet's bond target (R6.22): at least its base price, more when its clean fees φ_a are above the clean
-    ///      fees per filled bond φ̄ of the last close. φ_a is read with the current claim already counted. The base is
-    ///      whatever `_foldBase` last persisted; write paths fold it current before reading the target.
-    function _targetOf(address a) private view returns (uint256) {
-        return Bond.target(_bond[a].base, SHARE_MULTIPLE_BPS, phiBar, _phiNow(a));
-    }
-
     /// @dev Folds a joined wallet's base price down to the lowest close since it joined (R6.10): a price rise leaves it,
-    ///      a fall lowers it, so a wave's price lands on the wave and never raises an existing wallet's target. Run
+    ///      a fall lowers it, so a wave's price lands on the wave and never raises what an existing wallet fills. Run
     ///      after `_accrue`, so the closes are stored and `_pricedEpoch` is current.
     function _foldBase(address a) private {
         BondState storage b = _bond[a];
@@ -846,70 +844,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             b.base = base;
         }
         b.baseEpoch = _pricedEpoch;
-        _syncWeight(a); // a lower base raises fillWeight
-    }
-
-    /// @dev A wallet's windowed clean fees as of now, expiring buckets older than VEST_EPOCHS, read-only.
-    function _phiNow(address a) private view returns (uint256) {
-        uint64 e = epoch();
-        uint64 last = _phiEpoch[a];
-        if (last == e) return _phi[a];
-        if (e - last >= VEST_EPOCHS) return 0;
-        uint256 phi = _phi[a];
-        for (uint64 ep = last + 1; ep <= e; ++ep) {
-            phi -= _phiRing[a][ep % VEST_EPOCHS];
-        }
-        return phi;
-    }
-
-    /// @dev Advances a wallet's φ window to the current epoch, expiring old buckets and keeping `_phi` and the global
-    ///      aggregates in step. A wallet whose φ falls to zero leaves the earner set.
-    function _syncPhi(address a) private {
-        uint64 e = epoch();
-        uint64 last = _phiEpoch[a];
-        if (last == e) return;
-        if (e - last >= VEST_EPOCHS) {
-            _dropEarner(a);
-        } else {
-            for (uint64 ep = last + 1; ep <= e; ++ep) {
-                uint256 idx = ep % VEST_EPOCHS;
-                uint256 old = _phiRing[a][idx];
-                if (old != 0) {
-                    _phi[a] -= old;
-                    if (_inSet[a]) _totalClean -= old;
-                    _phiRing[a][idx] = 0;
-                }
-            }
-            if (_inSet[a] && _phi[a] == 0) {
-                _totalWeight -= _countedWeight[a];
-                _inSet[a] = false;
-                _countedWeight[a] = 0;
-            }
-        }
-        _phiEpoch[a] = e;
-    }
-
-    /// @dev Takes a wallet out of the earner set and empties its φ window: its window has run out, or it left (R6.14)
-    ///      and joins again, if it does, as new.
-    function _dropEarner(address a) private {
-        if (_inSet[a]) {
-            _totalClean -= _phi[a];
-            _totalWeight -= _countedWeight[a];
-            _inSet[a] = false;
-            _countedWeight[a] = 0;
-        }
-        _phi[a] = 0;
-        for (uint64 i; i < VEST_EPOCHS; ++i) {
-            _phiRing[a][i] = 0;
-        }
-    }
-
-    /// @dev Keeps a wallet's fillWeight current in the aggregate after its filled bond changed.
-    function _syncWeight(address a) private {
-        if (!_inSet[a]) return;
-        uint256 w = Bond.fillWeight(_bond[a].filled, _bond[a].base);
-        _totalWeight = _totalWeight - _countedWeight[a] + w;
-        _countedWeight[a] = w;
     }
 
     /// @dev Records a wallet's join the first time it lists (R6.10), and again the first time after it left (R6.14): its
@@ -929,24 +863,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         emit Joined(who, b.joinedEpoch, jp);
     }
 
-    /// @dev Counts an earner's USDC claim share now (R6.22: a claim counts in φ when it is made, before its
-    ///      withholding) and adds it to what the call owes it; `_settle` withholds and vests it once per call.
+    /// @dev Adds an earner's USDC claim share to what the call owes it; `_settle` withholds and vests it once per call.
     function _earn(address who, uint256 amount, Owed memory o) private {
-        // Fold the base to the lowest close since joining (R6.10) before it is read for the target or fillWeight.
+        // Fold the base to the lowest close since joining (R6.10) before withholding reads it.
         _foldBase(who);
-        // Count the claim in φ before withholding (R6.22), joining the earner set on a wallet's first clean fee.
-        _syncPhi(who);
-        _phiRing[who][epoch() % VEST_EPOCHS] += amount;
-        _phi[who] += amount;
-        if (!_inSet[who]) {
-            _inSet[who] = true;
-            _totalClean += _phi[who];
-            uint256 w0 = Bond.fillWeight(_bond[who].filled, _bond[who].base);
-            _countedWeight[who] = w0;
-            _totalWeight += w0;
-        } else {
-            _totalClean += amount;
-        }
         for (uint256 i; i < o.n; ++i) {
             if (o.who[i] == who) {
                 o.usdc[i] += amount;
@@ -977,14 +897,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         }
     }
 
-    /// @dev Withholds part of an earner's claim `c` into its bond while it is short of the target (R6.8, R6.9): up to
-    ///      half of `c`, swapped for UNB through the pool, never more USDC than the shortfall `T_a − S_a` costs at the
+    /// @dev Withholds part of an earner's claim `c` into its bond while it is short of its base price (R6.8, R6.9): up
+    ///      to half of `c`, swapped for UNB through the pool, never more USDC than the shortfall `B_a − S_a` costs at the
     ///      swap's quote. The bond grows by the UNB bought. The rest vests (§33). Paid plus withheld is `c`, and at
-    ///      least half is paid. Summed over a call's lines, this withholds at least what claiming them one by one would
-    ///      (R6.22): the half of a sum is at least the sum of the halves, and the target read last is the highest.
+    ///      least half is paid. Summed over a call's lines, this withholds at least what claiming them one by one would:
+    ///      the half of a sum is at least the sum of the halves.
     function _withhold(address who, uint256 c) private {
         BondState storage b = _bond[who];
-        uint256 t = _targetOf(who);
+        uint256 t = b.base;
         uint256 half = c * Bond.WITHHOLD_BPS / Bond.BPS;
         uint256 w;
         if (t > b.filled && half != 0) {
@@ -993,7 +913,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
                 w = usdcIn;
                 b.filled += got;
                 emit BondWithheld(who, usdcIn, got, b.filled);
-                _syncWeight(who);
             } else {
                 emit WithholdSkipped(who, c, why);
             }
@@ -1042,17 +961,34 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         live under that contributor, who joins the network here if it hasn't (R6.10: the chain first learns of its
     ///         listing now). The contributor already holding it keeps its entry as it was, live or delisted, so showing
     ///         one of its listings never undoes its own delisting.
-    function creditEntry(bytes32 entryId, address contributor, bytes32 domainHash) external {
+    ///         `route` is the key of the route the listing names (`Listings.routeKeyOf`), whose pool the entry's lines feed;
+    ///         it is set when the entry moves to a new contributor.
+    function creditEntry(bytes32 entryId, address contributor, bytes32 domainHash, bytes32 route) external {
         if (msg.sender != address(listings)) revert NotAuthorized();
         Entry storage e = _entries[entryId];
-        if (e.contributor != contributor) _list(e, contributor);
+        if (e.contributor != contributor) {
+            // An entry listEntry made serves its own id (a zero route): name it, so the wallet it leaves loses the gate
+            // on the right route, then the entry serves the listing's.
+            if (e.route == 0) e.route = entryId;
+            _list(e, contributor);
+            e.route = route;
+        }
         e.domainHash = domainHash;
     }
 
-    /// @dev Makes `who` an entry's contributor and the entry live under its tenure now, joining it if it hasn't.
+    /// @dev Makes `who` an entry's contributor and the entry live under its tenure now, joining it if it hasn't. An entry
+    ///      that moves to another contributor has its passed lines start again from zero: the gate counts lines claimed
+    ///      for the wallet that holds it. If it had passed the gate, the wallet it leaves has one entry fewer past the
+    ///      gate on its route (R6.27). Only `creditEntry` moves an entry from one contributor to another; it names the
+    ///      route the entry serves from then on.
     function _list(Entry storage e, address who) private {
         _accrue();
         _join(who);
+        address was = e.contributor;
+        if (was != who) {
+            if (e.passed >= POOL_GATE) stakes.disqualify(e.route, was, epoch());
+            e.passed = 0;
+        }
         e.contributor = who;
         e.live = true;
         e.tenure = _bond[who].tenure;
@@ -1062,7 +998,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         shown at first claim (`listings`). The first lister of an id is its contributor and joins the network here,
     ///         fixing its base price (R6.10); only that contributor can relist after delisting. Listing posts no bond
     ///         up front (R6.8). The domain is kept in its canonical form (`canonicalDomain`), so every spelling of one
-    ///         host accrues to the same escrow; the event is the registry (§25.3).
+    ///         host accrues to the same escrow; the event is the registry (§25.3). The entry's route is its own id: the
+    ///         node lists a route under `keccak256("unbrowse/entry/" ‖ routeId)`, the key `Listings.routeKeyOf` gives.
     function listEntry(bytes32 entryId, string calldata domain, string calldata description) external {
         Entry storage e = _entries[entryId];
         if (_isLive(e)) revert EntryTaken();
@@ -1102,6 +1039,29 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     {
         Entry storage e = _entries[entryId];
         return (e.contributor, e.domainHash, feeOf[e.contributor], _isLive(e));
+    }
+
+    /// @notice The route an entry serves, and the passed lines claimed on it for its contributor (R6.27).
+    function entryRoute(bytes32 entryId) external view returns (bytes32 route, uint256 passed) {
+        Entry storage e = _entries[entryId];
+        bytes32 r = e.route;
+        return (r == 0 ? entryId : r, e.passed);
+    }
+
+
+    // ─────────────────────────────────────────────────────────────── the route pools (R6.24 to R6.27)
+
+    /// @notice Collects what the caller's stake earned from `route`'s pool, as a claim of its own (R6.26): withheld into
+    ///         its bond while short of its base price, like any claim, and the rest vesting over VEST_EPOCHS, where a
+    ///         fraud proof could still take it. Pool earnings are not detail fees: no payer record or capacity counts
+    ///         them.
+    function collectPool(bytes32 route) external nonReentrant returns (uint256 amount) {
+        amount = stakes.collect(route, msg.sender, epoch());
+        if (amount == 0) revert ZeroAmount();
+        _accrue();
+        _foldBase(msg.sender);
+        _withhold(msg.sender, amount);
+        emit PoolCollected(msg.sender, route, amount);
     }
 
     // ─────────────────────────────────────────────────────────────── listing roots
@@ -1412,8 +1372,18 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 platformCut = amount * PLATFORM_PCT / 100;
         if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
         uint256 paidHolders = _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, o);
+        // The contributor share splits between the serving entry and its route's pool (R6.25): the pool takes its 30%
+        // only while stake counts on the route, and otherwise the entry is paid it too. Then the line counts toward the
+        // entry's gate (R6.27): the contributor's stake on the route shares the lines claimed after the one that reaches it.
         uint256 toContributor = amount * CONTRIB_PCT / 100;
-        if (toContributor != 0) _earn(contributor, toContributor, o);
+        bytes32 route = e.route;
+        if (route == 0) route = line.entryId;
+        uint64 now_ = epoch();
+        uint256 pooled = stakes.pool(route, Bond.poolPart(toContributor), now_);
+        if (toContributor > pooled) _earn(contributor, toContributor - pooled, o);
+        uint56 passed = e.passed + 1;
+        e.passed = passed;
+        if (passed == POOL_GATE) stakes.qualify(route, contributor, now_);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves). It joins the burn
         // buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.

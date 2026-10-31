@@ -3,6 +3,8 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
+import {RouteStakes} from "../../src/lean/RouteStakes.sol";
+import {stakesFor} from "../utils/Stakes.sol";
 import {Listings, IIdentityRegistry} from "../../src/lean/Listings.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
@@ -71,7 +73,7 @@ abstract contract ListingsBase is Test {
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(SEED, SEED, 0, address(this));
-        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, TestZone.anchors(), 14, _registry());
+        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, TestZone.anchors(), 14, _registry(), stakesFor(address(this), EPOCH));
         ls = s.listings();
         agent = vm.addr(AGENT_PK);
         alice = vm.addr(ALICE_PK);
@@ -424,11 +426,93 @@ contract ListingsTest is ListingsBase {
         ls.show(_one(a));
     }
 
+    // ─────────────────────────────────────────── the route pools (R6.24 to R6.27)
+
+    function _claimN(bytes32 id, uint256 n, uint256 amount) internal {
+        for (uint256 i; i < n; ++i) {
+            Batch memory b = _batch(id, amount);
+            s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
+        }
+    }
+
+    /// A listing's entry feeds the pool of the route it names, under the key the node lists and holds the route by.
+    function test_aListingsEntryServesTheRouteItNames() public {
+        Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
+        _claimWith(_one(a), _id(CONTENT), 10 ether);
+        (bytes32 route, uint256 passed) = s.entryRoute(_id(CONTENT));
+        assertEq(route, ls.routeKeyOf("a1b2c3"));
+        assertEq(route, keccak256("unbrowse/entry/a1b2c3"), "chain::entry_id(route_id)");
+        assertEq(passed, 1);
+    }
+
+    /// Two wallets with entries on one route, both past the gate, share its pool in proportion to their stake, from any
+    /// entry's lines (R6.26, `UnbPool.pool_payouts_within_pool`).
+    function test_twoStakersShareTheRoutesPoolProRata() public {
+        bytes32 route = ls.routeKeyOf("a1b2c3");
+        Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
+        Listings.Shown memory c = _postOne(COPIER_PK, "sha256:a-copy-with-other-bytes");
+        _claimWith(_one(a), _id(CONTENT), 1 ether);
+        _claimWith(_one(c), _id("sha256:a-copy-with-other-bytes"), 1 ether);
+        _claimN(_id(CONTENT), 19, 1 ether);
+        _claimN(_id("sha256:a-copy-with-other-bytes"), 19, 1 ether);
+        RouteStakes sta3 = s.stakes();
+        vm.prank(alice);
+        sta3.stakeOn(route, 3 ether);
+        RouteStakes stc1 = s.stakes();
+        vm.prank(copier);
+        stc1.stakeOn(route, 1 ether);
+        vm.warp(block.timestamp + EPOCH);
+        nextIndex = 0;
+
+        uint256 aliceBefore = earned(alice);
+        uint256 copierBefore = earned(copier);
+        _claimN(_id(CONTENT), 1, 100 ether); // c = 55: 38.5 to alice's entry, 16.5 to the pool
+        assertEq(earned(alice) - aliceBefore, 38.5 ether);
+        assertEq(earned(copier), copierBefore, "the copier's entry served nothing");
+        (,, uint256 aliceOwed) = s.stakes().stakeOf(route, alice);
+        (,, uint256 copierOwed) = s.stakes().stakeOf(route, copier);
+        assertApproxEqAbs(aliceOwed, 12.375 ether, 1, "three quarters of the pool");
+        assertApproxEqAbs(copierOwed, 4.125 ether, 1, "one quarter");
+        (,,, uint256 held) = s.stakes().routePool(route);
+        assertLe(aliceOwed + copierOwed, held);
+        // R6.28: alice took at most c on the line, as server and staker together.
+        assertLe(38.5 ether + aliceOwed, 55 ether);
+    }
+
+    /// When a credit moves an entry past the gate to an earlier listing, the wallet it leaves has no entry past the gate
+    /// there any more, so its stake stops counting; the original starts the gate again from zero (R6.27).
+    function test_aCreditMovedAwayTakesTheGateWithIt() public {
+        bytes32 route = ls.routeKeyOf("a1b2c3");
+        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
+        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        _claimWith(_one(copy), id, 1 ether);
+        _claimN(id, 19, 1 ether);
+        assertEq(s.stakes().gatesOf(route, copier), 1, "the copy passed the gate");
+        RouteStakes stc2 = s.stakes();
+        vm.prank(copier);
+        stc2.stakeOn(route, 2 ether);
+        vm.warp(block.timestamp + EPOCH);
+        nextIndex = 0;
+        (uint256 counted,,,) = s.stakes().routePool(route);
+        assertEq(counted, 2 ether);
+
+        ls.correctCredit(original);
+        assertEq(s.stakes().gatesOf(route, copier), 0);
+        (counted,,,) = s.stakes().routePool(route);
+        assertEq(counted, 0, "the copier's stake stops counting");
+        (, uint256 passed) = s.entryRoute(id);
+        assertEq(passed, 0, "the original's count starts again");
+        uint256 before = earned(alice);
+        _claimN(id, 1, 10 ether);
+        assertEq(earned(alice) - before, 5.5 ether, "no counted stake: the entry takes all of c");
+    }
+
     /// Only Listings credits entries on Settlement.
     function test_creditEntry_isListingsAlone() public {
         vm.prank(mallory);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
-        s.creditEntry(_id(CONTENT), mallory, keccak256("shop.example"));
+        s.creditEntry(_id(CONTENT), mallory, keccak256("shop.example"), keccak256("unbrowse/entry/r"));
     }
 
     // ─────────────────────────────────────────── the legacy path

@@ -4,7 +4,8 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {Bond} from "../../src/lean/Bond.sol";
 
-/// @notice The §33.2 bond math, fuzzed against the proof theorems in `formal/UnbEconomy.lean` §4.
+/// @notice The §33.2 bond math and the route pool's split (R6.25, R6.26), fuzzed against the proof theorems in
+///         `formal/UnbEconomy.lean` §4 and `formal/UnbPool.lean`.
 contract BondTest is Test {
     uint256 constant BPS = 10_000;
 
@@ -137,56 +138,64 @@ contract BondTest is Test {
         assertLe(Bond.joinPrice(floor_, a, b, n, f, jbar), Bond.joinPrice(floor_, a, b, n2, f2, jbar));
     }
 
-    // ── the bond target (UnbShare.target and its theorems) ──
-    function testFuzz_targetAtLeastBond(uint96 b, uint16 m, uint96 fbar, uint96 fees) public pure {
-        assertGe(Bond.target(b, m, fbar, fees), b); // target_ge_bond
-    }
-
-    function test_targetOneBondWhenNothingFilled() public pure {
-        // No bond filled anywhere (φ̄ == 0) → every target is one bond (UnbShare.nothing_filled_one_bond).
-        assertEq(Bond.target(50_000, 10_000, 0, 123), 50_000);
-    }
-
-    function testFuzz_targetMonotoneInFees(uint96 b, uint16 m, uint96 fbar, uint96 fees, uint96 fees2) public pure {
-        vm.assume(fbar > 0 && fees <= fees2);
-        assertLe(Bond.target(b, m, fbar, fees), Bond.target(b, m, fbar, fees2)); // target_mono
-    }
-
-    function testFuzz_targetMonotoneInBond(uint96 b, uint96 b2, uint16 m, uint96 fbar, uint96 fees) public pure {
-        vm.assume(fbar > 0 && b <= b2);
-        assertLe(Bond.target(b, m, fbar, fees), Bond.target(b2, m, fbar, fees)); // target_mono_bond
-    }
-
-    function testFuzz_targetScaleFree(uint96 b, uint16 m, uint96 fbar, uint96 fees, uint8 k) public pure {
-        // Scaling every fee by one factor leaves the target unchanged (UnbShare.target_scale_free).
-        vm.assume(fbar > 0 && k > 0);
-        assertEq(Bond.target(b, m, fbar, fees), Bond.target(b, m, uint256(fbar) * k, uint256(fees) * k));
-    }
-
-    function testFuzz_waveNeverRaisesTarget(uint96 joined, uint96 close, uint16 m, uint96 fbar, uint96 fees) public pure {
-        // A join wave only lowers an existing wallet's base price, which never raises its target
-        // (UnbShare.wave_never_raises_target via basePrice + target_mono_bond).
-        vm.assume(fbar > 0);
-        assertLe(Bond.target(Bond.basePrice(joined, close), m, fbar, fees), Bond.target(joined, m, fbar, fees));
-    }
-
-    function testFuzz_fillWeightCappedAndExcessIgnored(uint96 stake, uint96 x, uint96 base) public pure {
-        assertLe(Bond.fillWeight(stake, base), 10_000); // capped at one bond
-        if (base > 0 && base <= stake) {
-            // Stake above a full bond never counts (UnbShare.excess_never_counts).
-            assertEq(Bond.fillWeight(uint256(stake) + x, base), Bond.fillWeight(stake, base));
-        }
-    }
-
-    function testFuzz_targetAtMultiple(uint96 b, uint96 fbar, uint16 k) public pure {
-        // A wallet with k× the clean fees per filled bond owes a target of at least k bonds (UnbShare.target_at_multiple):
-        // the required stake follows your share of the fees. Stake still buys no earnings and no capacity.
-        vm.assume(fbar > 0);
-        assertGe(Bond.target(b, 10_000, fbar, uint256(k) * fbar), uint256(k) * b);
-    }
-
     function test_basePrice_takesTheLower() public pure {
         assertEq(Bond.basePrice(10_000, 15_000), 10_000); // a rise leaves the base
         assertEq(Bond.basePrice(10_000, 8_000), 8_000); // a fall lowers it
+    }
+
+    // ── the route pool's split and accumulator (formal/UnbPool.lean) ──
+    function testFuzz_poolSplitConserves(uint256 c) public pure {
+        c = bound(c, 0, type(uint256).max / Bond.ENTRY_SHARE_BPS);
+        assertEq(Bond.entryPart(c) + Bond.poolPart(c), c); // pool_split_conserves
+    }
+
+    function testFuzz_entryShareAtLeast(uint128 c) public pure {
+        // The entry is paid 70% of c, short by under one unit (entry_share_at_least).
+        assertLt(7000 * uint256(c), 10_000 * Bond.entryPart(c) + 10_000);
+        assertLe(Bond.entryPart(c), c);
+    }
+
+    function test_entryShare_worked() public pure {
+        assertEq(Bond.entryPart(1_000_000), 700_000);
+        assertEq(Bond.poolPart(1_000_000), 300_000);
+        assertEq(Bond.entryPart(1), 0); // one unit: all of it to the pool, none lost
+        assertEq(Bond.poolPart(1), 1);
+    }
+
+    function testFuzz_accStepIsZeroWithNoStake(uint128 p) public pure {
+        assertEq(Bond.accStep(p, 0), 0); // no_stake_all_to_entry: nothing counts, nothing accrues
+    }
+
+    /// For any stakes summing to the route's total, the accumulator pays the stakers together at most the pool
+    /// (acc_payouts_within_pool), over several claims in a row.
+    function testFuzz_accPayoutsWithinPool(uint96[6] memory stakes, uint64[4] memory pools) public pure {
+        uint256 total;
+        for (uint256 i; i < stakes.length; ++i) {
+            total += stakes[i];
+        }
+        vm.assume(total > 0);
+        uint256 acc;
+        uint256 pooled;
+        for (uint256 k; k < pools.length; ++k) {
+            acc += Bond.accStep(pools[k], total);
+            pooled += pools[k];
+        }
+        uint256 paid;
+        for (uint256 i; i < stakes.length; ++i) {
+            paid += Bond.accPay(stakes[i], acc);
+        }
+        assertLe(paid, pooled);
+    }
+
+    /// Pro rata: a staker's earnings are its share of the pool, rounded down by less than one unit plus the
+    /// accumulator's rounding (`pool_payouts_within_pool` is the exact form).
+    function testFuzz_accPayIsProRata(uint96 s, uint96 rest, uint64 p) public pure {
+        vm.assume(s > 0);
+        uint256 total = uint256(s) + rest;
+        uint256 got = Bond.accPay(s, Bond.accStep(p, total));
+        uint256 exact = uint256(p) * s / total;
+        assertLe(got, exact);
+        // The accumulator's floor loses under s/K of a unit before the final floor: at most one unit.
+        assertGe(got + 1, exact);
     }
 }
