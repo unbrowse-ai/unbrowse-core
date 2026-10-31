@@ -124,7 +124,10 @@ There is no bootstrap list (R7.24). `join` and `first_contact` (`node.rs`) run a
    registry before the others have said where they are, and find them once they have.
 4. Bootstrap: a lookup of the node's own ID, which fills its buckets.
 
-After that, every 10 minutes the node bootstraps again and saves its table. The table is saved whole or not at all
+After that the node bootstraps again and saves its table 3 s later, then on a doubling wait up to every 10 minutes
+(`BOOTSTRAP_EVERY`). First contact ends at the first peer that counts, and that peer may not have met the others yet
+when it is first asked; the early repeats bound how long nodes that boot together take to meet. A peer the table hears
+of that already counts but isn't in it (the table takes peers only by hand) is put back as soon as it is heard of. The table is saved whole or not at all
 (written beside the file and renamed over it), and an empty table is never saved. If the table empties, the node
 makes first contact again.
 
