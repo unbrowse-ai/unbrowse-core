@@ -392,6 +392,8 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     let bits = cfg.rules.position_bits;
     let key = tokio::task::spawn_blocking(move || key_for(&identity, anchor, bits)).await.map_err(|e| e.to_string())??;
     let net = Net::start_with(key, cfg, Arc::new(registry), Arc::new(ServedListings(node.clone())), bodies, Arc::new(crate::watchtower::Watch(node.clone()))).await?;
+    // Change notices from the nodes on the topics it watches make it read the chain again for their entries.
+    crate::share::hear_changes(node.clone(), &net);
 
     // What was published last stands until the node has seen its addresses again; a devnet's are all known at once.
     let saved: Published = store::read_json(&store::home().join("peer-published.json"), &unbrowse_files::PEER_PUBLISHED);
@@ -462,6 +464,8 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         crate::share::provide_all(&seeder).await;
+        // The sites it lists, keeps or holds routes for: their change notices reach it in seconds.
+        crate::share::watch(&seeder).await;
     });
     Ok(net)
 }
@@ -481,13 +485,15 @@ pub async fn listings_changed() {
     *OWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Announces a site the node has just listed a route for.
+/// Announces a site the node has just listed a route for, and watches it: the node's own notices for it go out on
+/// its topic.
 pub async fn provide(node: &Node, domain: &str) {
     listings_changed().await;
     let (Some(net), Some(site)) = (node.net.get(), unbrowse_net::site_of(domain)) else { return };
     if let Err(e) = net.provide(&site).await {
         eprintln!("peers: couldn't announce {site}: {e}");
     }
+    crate::share::watch(node).await;
 }
 
 /// How many routes the node may hold for others, from the `storage_gb` setting. A held listing is light metadata, so
@@ -612,7 +618,7 @@ pub async fn hold_tick(node: &Arc<Node>) {
 
 /// Releases each hold on the chain. Returns those still held: a release that failed while the chain still shows the
 /// hold. One the chain no longer shows held is gone whether or not this release was the one that ended it.
-async fn release_all(node: &Node, me: Address, held: Vec<store::HeldRoute>) -> Vec<store::HeldRoute> {
+pub(crate) async fn release_all(node: &Node, me: Address, held: Vec<store::HeldRoute>) -> Vec<store::HeldRoute> {
     let mut kept = Vec::new();
     for h in held {
         if let Err(e) = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await {
