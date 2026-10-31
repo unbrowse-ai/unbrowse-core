@@ -7725,6 +7725,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbrowse-detector"
+version = "1.0.0"
+dependencies = [
+ "hex",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "unbrowse-learn"
 version = "0.1.0"
 dependencies = [
@@ -7798,6 +7808,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.24.0",
  "unbrowse-core",
+ "unbrowse-detector",
  "unbrowse-learn",
  "unbrowse-net",
  "url",

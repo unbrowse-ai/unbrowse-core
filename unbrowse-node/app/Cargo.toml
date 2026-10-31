@@ -20,6 +20,8 @@ futures-util = { version = "0.3", default-features = false }
 unbrowse-core = { path = "../crates/core" }
 unbrowse-learn = { path = "../crates/learn" }
 unbrowse-net = { path = "../crates/net" }
+# The pinned credential detector (R6.36): run before listing and on every fetched body.
+unbrowse-detector = { path = "../crates/detector" }
 # The engine's DevTools client, for the vault's passkey authenticator (passkey.rs).
 agent-browser-core = { path = "../../unbrowse-browser/core" }
 axum = "0.8"
