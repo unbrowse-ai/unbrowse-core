@@ -38,7 +38,7 @@ pub struct View {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Choice {
+pub(crate) struct Choice {
     path: Option<String>,
 }
 
@@ -48,7 +48,7 @@ fn choice_file() -> PathBuf {
 
 /// The owner's choice, while that browser is still there.
 pub fn chosen() -> Option<String> {
-    let c: Choice = std::fs::read(choice_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let c: Choice = store::read_json(&choice_file(), &unbrowse_files::BROWSER);
     c.path.filter(|p| Path::new(p).is_file())
 }
 
@@ -243,8 +243,7 @@ pub fn choose(path: Option<String>) -> Result<View, String> {
             return Err(format!("{p} isn't a Chromium browser on this machine"));
         }
     }
-    let bytes = serde_json::to_vec_pretty(&Choice { path }).map_err(|e| e.to_string())?;
-    std::fs::write(choice_file(), bytes).map_err(|e| format!("keeping the browser: {e}"))?;
+    store::write_json(&choice_file(), &unbrowse_files::BROWSER, &Choice { path }).map_err(|e| format!("keeping the browser: {e}"))?;
     apply();
     Ok(view())
 }
