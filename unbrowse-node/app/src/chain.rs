@@ -2786,6 +2786,176 @@ pub async fn check_agent(chain: &Chain, payer: Address, agent: Address) -> Resul
     Ok(())
 }
 
+// ---- reputation: what the chain shows about entries and their uses (spec §5) ----
+
+/// The chain's record for `rank::reputation`, kept between reads: each read takes only the blocks finalized since the
+/// last one, so a pick never rereads the whole chain.
+#[derive(Default)]
+struct UseRecord {
+    /// The Settlement it was read from: another deployment starts over.
+    settlement: Address,
+    /// The last block read.
+    to: u64,
+    epoch_length: u64,
+    platform: Address,
+    /// Each entry's latest listing: contributor, domain, description, (block, log index).
+    listed: std::collections::HashMap<FixedBytes<32>, (Address, String, String, (u64, u64))>,
+    /// Each entry's delistings, and each wallet's leavings, by block.
+    delisted: std::collections::HashMap<FixedBytes<32>, Vec<u64>>,
+    left: std::collections::HashMap<Address, Vec<u64>>,
+    fees: std::collections::HashMap<Address, U256>,
+    uses: Vec<crate::rank::reputation::Use>,
+    keys: std::collections::BTreeSet<(Address, Address)>,
+    sent: std::collections::BTreeSet<(Address, Address)>,
+    /// Each wallet whose USDC sends have been read, and up to which block.
+    sends_read: std::collections::HashMap<Address, u64>,
+    stamps: std::collections::HashMap<u64, u64>,
+}
+
+static RECORD: tokio::sync::Mutex<Option<UseRecord>> = tokio::sync::Mutex::const_new(None);
+
+/// The block every node reading this chain agrees on: its finalized block, or its head on a chain whose RPC names
+/// none (a block there is final as it is made).
+async fn agreed_block(p: &impl Provider) -> Result<u64, String> {
+    match p.get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized).await {
+        Ok(Some(b)) => Ok(b.header.number),
+        _ => p.get_block_number().await.map_err(|e| e.to_string()),
+    }
+}
+
+/// The epoch block `n` was made in, as Settlement counts epochs: its timestamp over the epoch's length.
+async fn epoch_of_block(p: &impl Provider, r: &mut UseRecord, n: u64, stamp: Option<u64>) -> Result<u64, String> {
+    let t = match stamp.or_else(|| r.stamps.get(&n).copied()) {
+        Some(t) => t,
+        None => p.get_block_by_number(n.into()).await.map_err(|e| e.to_string())?.ok_or_else(|| format!("block {n} isn't on the chain"))?.header.timestamp,
+    };
+    r.stamps.insert(n, t);
+    Ok(t / r.epoch_length.max(1))
+}
+
+/// What the chain shows for reputation, up to the block every node agrees on: entries as listed, delisted and left;
+/// each claimed line, every one paid from its payer's deposit; each agent key a wallet authorised; and
+/// USDC sent between wallets Settlement knows (payers and contributors), the edges an audit can link payers by (R6.13).
+/// Failure reports and canary sets have no place on the chain yet, so none are read.
+pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputation::History, String> {
+    use alloy::sol_types::SolEvent;
+    use crate::rank::reputation::{History, Link, Listed, Use};
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    // The record is taken out while it is read into and put back only once the read is whole: a read that fails
+    // halfway leaves none, and the next one starts over rather than count a line twice.
+    let mut held = RECORD.lock().await;
+    let mut kept = match held.take() {
+        Some(r) if r.settlement == d.settlement => r,
+        _ => {
+            let epoch_length = s.epochLength().call().await.map_err(|e| e.to_string())?;
+            let platform = s.platform().call().await.map_err(|e| e.to_string())?;
+            UseRecord { settlement: d.settlement, to: d.block.saturating_sub(1), epoch_length, platform, ..UseRecord::default() }
+        }
+    };
+    let r = &mut kept;
+    let to = agreed_block(&p).await?;
+    if to > r.to {
+        let from = r.to + 1;
+        let wanted = vec![
+            LeanSettlement::EntryListed::SIGNATURE_HASH,
+            LeanSettlement::EntryDelisted::SIGNATURE_HASH,
+            LeanSettlement::Left::SIGNATURE_HASH,
+            LeanSettlement::FeeSet::SIGNATURE_HASH,
+            LeanSettlement::Claimed::SIGNATURE_HASH,
+            LeanSettlement::AgentAuthorized::SIGNATURE_HASH,
+        ];
+        let mut found = logs(&p, alloy::rpc::types::Filter::new().address(d.settlement).event_signature(wanted), from, Some(to)).await?;
+        found.sort_by_key(|l| (l.block_number, l.log_index));
+        for l in found {
+            let block = l.block_number.unwrap_or(from);
+            let at = (block, l.log_index.unwrap_or(0));
+            if let Ok(ev) = LeanSettlement::EntryListed::decode_log(&l.inner) {
+                r.listed.insert(ev.entryId, (ev.contributor, ev.domain.clone(), ev.description.clone(), at));
+            } else if let Ok(ev) = LeanSettlement::EntryDelisted::decode_log(&l.inner) {
+                r.delisted.entry(ev.entryId).or_default().push(block);
+            } else if let Ok(ev) = LeanSettlement::Left::decode_log(&l.inner) {
+                r.left.entry(ev.identity).or_default().push(block);
+            } else if let Ok(ev) = LeanSettlement::FeeSet::decode_log(&l.inner) {
+                r.fees.insert(ev.contributor, ev.fee);
+            } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
+                let epoch = epoch_of_block(&p, r, block, l.block_timestamp).await?;
+                r.uses.push(Use { entry: ev.entryId, payer: ev.payer, agent: ev.agent, amount: d.usdc_f(ev.amount), epoch });
+            } else if let Ok(ev) = LeanSettlement::AgentAuthorized::decode_log(&l.inner) {
+                r.keys.insert((ev.payer, ev.agent));
+            }
+        }
+        // USDC sent between the wallets Settlement knows. A wallet seen for the first time has its sends read from
+        // Settlement's first block; the rest only over the new blocks.
+        let known: std::collections::BTreeSet<Address> =
+            r.uses.iter().map(|u| u.payer).chain(r.listed.values().map(|e| e.0)).filter(|a| *a != d.settlement && *a != d.pool).collect();
+        let mut fresh: Vec<Address> = Vec::new();
+        let mut again: Vec<Address> = Vec::new();
+        for a in &known {
+            match r.sends_read.get(a) {
+                None => fresh.push(*a),
+                Some(_) => again.push(*a),
+            }
+        }
+        let transfer = USDC::Transfer::SIGNATURE_HASH;
+        for (who, start) in [(fresh, d.block), (again, from)] {
+            for chunk in who.chunks(64) {
+                let senders: Vec<FixedBytes<32>> = chunk.iter().map(|a| a.into_word()).collect();
+                let filter = alloy::rpc::types::Filter::new().address(d.usdc).event_signature(transfer).topic1(senders);
+                for l in logs(&p, filter, start, Some(to)).await? {
+                    if let Ok(ev) = USDC::Transfer::decode_log(&l.inner) {
+                        if known.contains(&ev.to) && ev.from != ev.to {
+                            r.sent.insert((ev.from, ev.to));
+                        }
+                    }
+                }
+                for a in chunk {
+                    r.sends_read.insert(*a, to);
+                }
+            }
+        }
+        r.to = to;
+    }
+
+    let mut h = History { canary_operator: Some(r.platform), ..History::default() };
+    let mut ids: Vec<_> = r.listed.keys().copied().collect();
+    ids.sort();
+    for id in ids {
+        let (contributor, domain, description, at) = r.listed[&id].clone();
+        // It stopped being live at its first delisting or leaving after this listing.
+        let ended = r.delisted.get(&id).into_iter().flatten().chain(r.left.get(&contributor).into_iter().flatten()).copied().filter(|b| *b >= at.0).min();
+        let listed_epoch = epoch_of_block(&p, r, at.0, None).await?;
+        let ended_epoch = match ended {
+            Some(b) => Some(epoch_of_block(&p, r, b, None).await?),
+            None => None,
+        };
+        h.entries.push(Listed {
+            id,
+            contributor,
+            site: unbrowse_learn::identity::site_of(&domain),
+            what: description,
+            fee: d.usdc_f(r.fees.get(&contributor).copied().unwrap_or_default()),
+            listed_at: at,
+            listed_epoch,
+            ended_epoch,
+        });
+    }
+    h.uses = r.uses.clone();
+    h.links = r.keys.iter().map(|&(wallet, agent)| Link::Key { wallet, agent }).chain(r.sent.iter().map(|&(from, to)| Link::Sent { from, to })).collect();
+    *held = Some(kept);
+    Ok(h)
+}
+
+/// Every route's standings now (`rank::reputation::standings`), from the chain's own record, with nobody verified as
+/// a person: no proof of personhood is chosen yet (R1.34). It takes the deployment, not the chain, so a pick can leave
+/// it reading in the background when it can't wait for it.
+pub async fn standings(d: Deployment) -> Result<crate::rank::reputation::Standings, String> {
+    let h = reputation_history(&d).await?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let now = LeanSettlement::new(d.settlement, &p).epoch().call().await.map_err(|e| e.to_string())?;
+    Ok(crate::rank::reputation::standings(&h, now, &crate::rank::reputation::NoProofYet))
+}
+
 /// Test only: a test USDC of `decimals` put at `at` on the Anvil at `rpc`, as a network whose own USDC sits at a fixed
 /// address has it (Arc's, at `arc::Network::usdc`): the code of one deployed for it, and what its constructor stored.
 /// Returns its owner, who mints it: the test stands in for the network's faucet.
@@ -2819,6 +2989,99 @@ pub(crate) async fn mint_stand_in(rpc: &str, owner: &PrivateKeySigner, token: Ad
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `reputation_history` reads off a real Settlement: each claimed line, paid from its payer's deposit, as a
+    /// use, each agent key a wallet authorised, USDC sent between wallets Settlement knows, and an entry's
+    /// end when it is delisted; a second read takes only the new blocks and counts no line twice. `cargo test -p
+    /// unbrowse-node-app the_chain_shows_each_use_key_and_send_reputation_reads -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
+        use crate::rank::reputation::Link;
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("reputation-anvil");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let chain = Chain::default();
+        let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+        let wallet = || {
+            let k = unbrowse_core::MemoryStore::default();
+            unbrowse_core::load_or_create(&k).unwrap();
+            k
+        };
+        let (contributor, honest, sybil) = (wallet(), wallet(), wallet());
+        faucet(&chain, &contributor, 1_000.0).await.unwrap();
+        set_fee(&chain, &contributor, 0.25, None).await.unwrap();
+        list_entry(&chain, &contributor, "route-rep", "www.shop.example", "Search items").await.unwrap();
+        let c_addr = owner_address(&contributor).unwrap();
+        // The contributor funds one payer with its own USDC: an edge from it to that payer.
+        let s_addr = owner_address(&sybil).unwrap();
+        {
+            let p = as_signer(owner_signer(&contributor).unwrap()).await.unwrap();
+            async {
+                let _ = crate::rpc::mined!(USDC::new(d.usdc, &p).transfer(s_addr, d.usdc_units(50.0)), "funding the payer");
+                Ok::<(), String>(())
+            }
+            .await
+            .unwrap();
+        }
+        faucet(&chain, &honest, 1_000.0).await.unwrap();
+        for k in [&honest, &sybil] {
+            deposit(&chain, k, 20.0).await.unwrap();
+            authorize(&chain, k, 0, 100.0, 0).await.unwrap();
+        }
+        let epoch = current_epoch(&chain).await.unwrap();
+        // One passed line of 0.25 on the entry, signed by the payer's agent and claimed by the payer.
+        let pay = |keys: &unbrowse_core::MemoryStore, index: u64| {
+            let payer = owner_signer(keys).unwrap();
+            let agent = agent_signer(keys, 0).unwrap();
+            let d = d.clone();
+            async move {
+                let line = LeanSettlement::Line { index: U256::from(index), entryId: entry_id("route-rep"), amount: d.fee_units(0.25), passed: true, holders: vec![] };
+                let leaf = line_leaf(&line);
+                let v = LeanSettlement::Voucher { payer: payer.address(), agent: agent.address(), epoch, cumulative: d.fee_units(0.25) * U256::from(index + 1), receiptsRoot: leaf };
+                let sig = agent.sign_hash_sync(&voucher_digest(&d, &v)).unwrap();
+                let p = as_signer(payer).await.unwrap();
+                let s = LeanSettlement::new(d.settlement, &p);
+                async {
+                    let _ = crate::rpc::mined!(one_line!(s, v, Bytes::from(sig.as_bytes().to_vec()), line, Vec::<FixedBytes<32>>::new()), "claiming");
+                    Ok::<(), String>(())
+                }
+                .await
+                .unwrap();
+            }
+        };
+        pay(&honest, 0).await;
+        pay(&sybil, 0).await;
+
+        let h = reputation_history(&d).await.unwrap();
+        let h_addr = owner_address(&honest).unwrap();
+        let payers: Vec<Address> = h.uses.iter().map(|u| u.payer).collect();
+        assert_eq!(payers.len(), 2, "two lines paid from deposits: {payers:?}");
+        assert!(payers.contains(&h_addr) && payers.contains(&s_addr));
+        assert!(h.uses.iter().all(|u| u.entry == entry_id("route-rep") && (u.amount - 0.25).abs() < 1e-9 && u.epoch == epoch));
+        assert!(h.uses.iter().any(|u| u.payer == h_addr && u.agent == agent_signer(&honest, 0).unwrap().address()));
+        for k in [&honest, &sybil] {
+            let key = Link::Key { wallet: owner_address(k).unwrap(), agent: agent_signer(k, 0).unwrap().address() };
+            assert!(h.links.contains(&key), "{key:?}");
+        }
+        assert!(h.links.contains(&Link::Sent { from: c_addr, to: s_addr }), "the contributor's USDC reaching a payer: {:?}", h.links);
+        assert!(!h.links.iter().any(|l| matches!(l, Link::Sent { to, .. } | Link::Sent { from: to, .. } if *to == d.settlement)), "Settlement itself is no wallet");
+        assert_eq!(h.entries.len(), 1);
+        let e = &h.entries[0];
+        assert_eq!((e.contributor, e.site.as_str(), e.what.as_str(), e.fee, e.ended_epoch), (c_addr, "shop.example", "Search items", 0.25, None));
+        assert_eq!(h.canary_operator, Some(LeanSettlement::new(d.settlement, &ProviderBuilder::new().connect_http(url())).platform().call().await.unwrap()));
+
+        // The standings from it: the entry is its route's only one, unverified, with no default.
+        let st = standings(d.clone()).await.unwrap();
+        let s = st.of(entry_id("route-rep")).unwrap();
+        assert!(s.unverified && !s.default && s.live);
+
+        // Delisted, it ends; read again, no line is counted twice.
+        delist_entry(&chain, &contributor, "route-rep", "Search items").await.unwrap();
+        let again = reputation_history(&d).await.unwrap();
+        assert_eq!(again.uses.len(), 2);
+        assert_eq!(again.entries[0].ended_epoch, Some(current_epoch(&chain).await.unwrap()));
+    }
 
     #[test]
     fn nodes_spread_their_burn_batches_over_the_first_half_of_an_epoch() {
