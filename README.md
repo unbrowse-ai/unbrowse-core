@@ -144,8 +144,8 @@ that passes is released with a semantic version ([CONTRIBUTING.md](CONTRIBUTING.
 ## Usage telemetry
 
 The node tells Unbrowse how it is used, so we can show the network is used and fix what breaks. It is on by default
-in a release (a build from source sends nothing unless `UNBROWSE_TELEMETRY=1`), it says so when it starts, and one
-command turns it off:
+in a release once you sign in (before that the node is local and sends nothing; a build from source sends nothing
+unless `UNBROWSE_TELEMETRY=1`), it says so when it starts, and one command turns it off:
 
 ```bash
 unbrowse-node telemetry off      # kept in ~/.unbrowse/telemetry.json; `unbrowse-node telemetry` shows the state
