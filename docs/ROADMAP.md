@@ -88,6 +88,13 @@ Already done in the same spirit:
   - A 13.x release reaches npm.
   - `unbrowse update` and `unbrowse restart` exist and work.
 - **Spec:** none. The update path is off-chain.
+- **Status: built** (branch `signed-updates`). `update.rs` checks root, targets and timestamp from `@unbrowse/updates`,
+  written by `.github/scripts/updates.mjs`; `unbrowse update` and `unbrowse restart` are `update_now` and `restart`.
+  Tests: `expired_timestamp_metadata_is_refused`, `a_rotated_root_is_followed`, `rolled_back_metadata_is_refused`,
+  `a_newer_release_is_fetched_checked_and_unpacked` (a channel moved back isn't followed) and
+  `the_node_reads_the_metadata_the_release_script_signs` in `update.rs`; `.github/scripts/test/updates.test.mjs`; the
+  launchers' routing in `cli.test.mjs` and `test_cli.py`. A 13.x release reaches npm once the owner does the npm steps
+  in [OPERATIONS.md §10](OPERATIONS.md#10-known-gaps): the workflow side is fixed.
 
 ## 3. Per-peer budgets and serving slots
 
@@ -270,6 +277,11 @@ Already done in the same spirit:
   - A canary release reaches only canary nodes.
   - A halt stops the rollout.
 - **Spec:** none.
+- **Status: built** (branch `signed-updates`). `GET /v1/health` (`health.rs`), the join gate in `main.rs`
+  `join_peers` (`health::to_join`), channels and the halt in `update.rs` (`choose`, `bucket`), `updates.yml`.
+  Tests: `a_node_with_no_settlement_is_alive_but_not_ready_and_does_not_serve` (Anvil) and
+  `a_node_whose_chain_has_not_started_is_alive_but_not_ready` in `health.rs`; `a_canary_release_reaches_only_canary_nodes`,
+  `a_canary_share_picks_the_same_nodes_and_about_that_many` and `a_halt_stops_the_rollout` in `update.rs`.
 
 ---
 

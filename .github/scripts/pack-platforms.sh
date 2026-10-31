@@ -50,13 +50,16 @@ echo "$machines" | while read -r platform archive os cpu; do
   fi
   libc=""; [ "$os" = linux ] && libc='
   "libc": ["glibc"],'
+  # npm's trusted publishing takes a package only when its repository is the one the workflow runs in.
+  repository=""; [ -n "${GITHUB_REPOSITORY:-}" ] && repository="
+  \"repository\": { \"type\": \"git\", \"url\": \"git+${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY.git\" },"
   cp "$root/LICENSE" "$dir/npm/"
   cat > "$dir/npm/package.json" <<EOF
 {
   "name": "@unbrowse/$platform",
   "version": "$version",
   "description": "$about Installed by the unbrowse package.",
-  "license": "Apache-2.0",
+  "license": "Apache-2.0",$repository
   "os": ["$os"],
   "cpu": ["$cpu"],$libc
   "files": ["$what", "LICENSE"]
