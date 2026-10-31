@@ -29,6 +29,7 @@ pub mod providers;
 pub mod reach;
 pub mod site;
 pub mod tower;
+pub mod wire;
 
 pub use admission::{admit, Claim, Identity, Refusal, Registry, Rules};
 pub use changes::{Change, ChangeKind, Heard};
@@ -42,3 +43,4 @@ pub use providers::{exclusion, load_kept, save_kept, Providers, MAX_EXCLUSION, M
 pub use reach::{dialable, listen_all, published};
 pub use site::{site_key, site_of};
 pub use tower::{HandError, NoTowers, Towers, MAX_HANDED_BYTES, TOWER_PROTOCOL};
+pub use wire::Speaks;
