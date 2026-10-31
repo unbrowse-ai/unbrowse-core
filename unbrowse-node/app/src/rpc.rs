@@ -230,8 +230,9 @@ where
 /// How the key `me` sends `calls` as one transaction of its own, as `(to, data)`, if its chain can:
 /// - a key delegated by EIP-7702 (its code `0xef0100 ‖ delegate`) to `UnbrowseAccount` calls its own `execute`, which
 ///   runs each call with the key as sender and only for a transaction the key sends to itself;
-/// - a key with no code calls Arc's Multicall3From, where it is deployed (Arc's networks, not a plain devnet), whose
-///   `aggregate3` runs each call with the key as sender through Arc's CallFrom precompile; no call may fail.
+/// - a key with no code calls Arc's Multicall3From, where it is deployed and the batch runs as a call (Arc's networks,
+///   not a plain devnet, nor a devnet that forks Arc and so lacks its precompile), whose `aggregate3` runs each call
+///   with the key as sender through Arc's CallFrom precompile; no call may fail.
 ///
 /// `None` when neither is there: the calls then go one write each. Either way each call's sender is the key, so what
 /// a contract records for it is the same.
@@ -250,7 +251,12 @@ async fn one_transaction<P: Provider>(p: &P, me: Address, calls: &[(Address, all
     if !code.is_empty() || p.get_code_at(crate::arc::MULTICALL3_FROM).await.ok()?.is_empty() {
         return None;
     }
-    Some((crate::arc::MULTICALL3_FROM, aggregate3(calls)))
+    // Multicall3From runs through Arc's CallFrom precompile, which a chain that only copied its code (a devnet forking
+    // Arc) lacks: the batch is tried as a call first, and one that doesn't run there goes one write a call.
+    let data = aggregate3(calls);
+    let tx = alloy::rpc::types::TransactionRequest::default().from(me).to(crate::arc::MULTICALL3_FROM).input(data.clone().into());
+    p.call(tx).await.ok()?;
+    Some((crate::arc::MULTICALL3_FROM, data))
 }
 
 alloy::sol! {
@@ -377,6 +383,14 @@ mod tests {
         assert_eq!(batch(&p, vec![mint(1), mint(2)], "two mints").await.unwrap().len(), 2, "no delegate, no Multicall3From: one write a call");
         assert_eq!(sent().await, before + 2);
 
+        // A Multicall3From whose code is there but can't run (a devnet forking Arc has its code, not its precompile):
+        // the batch is tried as a call, doesn't run, and goes one write a call.
+        let reverts = alloy::primitives::Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+        let _: serde_json::Value = p.raw_request("anvil_setCode".into(), (crate::arc::MULTICALL3_FROM, reverts)).await.unwrap();
+        let before = sent().await;
+        assert_eq!(batch(&p, vec![mint(1), mint(2)], "two mints").await.unwrap().len(), 2, "a Multicall3From that can't run: one write a call");
+        assert_eq!(sent().await, before + 2);
+
         let delegate = mined!(UnbrowseAccount::deploy_builder(&p), "deploy the delegate").contract_address.unwrap();
         let designator = [&[0xef, 0x01, 0x00][..], delegate.as_slice()].concat();
         let _: serde_json::Value = p.raw_request("anvil_setCode".into(), (me, alloy::primitives::Bytes::from(designator))).await.unwrap();
@@ -384,7 +398,7 @@ mod tests {
         let receipts = batch(&p, vec![mint(3), mint(4)], "two mints").await.unwrap();
         assert_eq!((receipts.len(), receipts[0].status()), (1, true), "one transaction");
         assert_eq!(sent().await, before + 1);
-        assert_eq!(USDC::new(usdc, &p).balanceOf(me).call().await.unwrap(), alloy::primitives::U256::from(10), "every mint ran, as the key");
+        assert_eq!(USDC::new(usdc, &p).balanceOf(me).call().await.unwrap(), alloy::primitives::U256::from(13), "every mint ran, as the key");
         Ok(())
     }
 
