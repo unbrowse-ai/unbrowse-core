@@ -132,13 +132,18 @@ mod tests {
         assert_eq!(kept.get().unwrap().unwrap().as_slice(), &*old.secret());
         assert_eq!(RootKey::load(&store).unwrap().address(), new.address());
 
-        // Swap two words: the checksum catches it, and the store keeps its key.
+        // Swap two words the checksum catches, and the store keeps its key. One swap in 256 still
+        // checks out, so take the first that doesn't.
         let words: Vec<String> = phrase(&old).split(' ').map(String::from).collect();
-        let mut swapped = words.clone();
-        swapped.swap(0, 1);
-        if swapped != words {
-            assert!(restore(&store, |_| unreachable!(), &swapped.join(" ")).is_err());
-        }
+        let swapped = (1..words.len())
+            .map(|j| {
+                let mut s = words.clone();
+                s.swap(0, j);
+                s.join(" ")
+            })
+            .find(|s| key_of(s).is_err())
+            .expect("some swap breaks the checksum");
+        assert!(restore(&store, |_| unreachable!(), &swapped).is_err());
         assert!(restore(&store, |_| unreachable!(), "legal winner thank year").is_err(), "too few words");
         assert!(restore(&store, |_| unreachable!(), &format!("{} notaword", words[..23].join(" "))).is_err());
         assert_eq!(RootKey::load(&store).unwrap().address(), new.address());
