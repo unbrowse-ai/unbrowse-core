@@ -110,6 +110,10 @@ export type Split = W.Split;
 /** How the node's fee moves: by hand, or with demand once an epoch between `floor` and `ceiling` (USDC). */
 export type Pricing = W.Pricing;
 export type BoardRow = W.BoardRow;
+/** A route listed on the chain, with its live entries in the order the node tries them: the default first. */
+export type RouteEntries = W.RouteEntries;
+/** One entry's standing in its route: `unverified` under the evidence floor, `unavailable` when no node served it lately. */
+export type EntryStanding = W.EntryStanding;
 
 /** A site's browser the owner can take over: the page it shows, and whether the owner has it now. */
 export type HandsBrowser = W.HandsBrowser;

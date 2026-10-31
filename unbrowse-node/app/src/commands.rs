@@ -665,6 +665,16 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "board",
         run: |node, _| Box::pin(async move { out(board(node).await?) }),
     },
+    OwnerCommand {
+        name: "entries",
+        description: "Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's.",
+        input: || args(json!({ "site": s() }), &[]),
+        returns: || list(r("RouteEntries")),
+        web: Web::Sent,
+        sdk_ts: "entries",
+        sdk_py: "entries",
+        run: |node, a| Box::pin(async move { out(crate::api::entries(node, arg::<Option<String>>(a, "site")?.as_deref()).await?) }),
+    },
     // ---- the owner's hands on a site's browser: its live picture, clicks and keys passed on, and giving it back ----
     OwnerCommand {
         name: "hands",
@@ -955,6 +965,7 @@ mod tests {
             ("agents_spend", "reads the chain"),
             ("claim_now", "reads and writes the chain"),
             ("board", "reads the chain"),
+            ("entries", "reads the chain"),
             ("hands_watch", "drives a browser"),
             ("hands_input", "drives a browser"),
             ("import_session", "reads the cookies of the browser on this machine"),
