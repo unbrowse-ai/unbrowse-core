@@ -71,7 +71,8 @@ pub fn types() -> Map<String, Value> {
     let num_null = || json!({ "type": ["number", "null"] });
     let named: Vec<(&str, Value)> = vec![
         // ---- the agent API ----
-        ("RouteInput", all(json!({ "name": s(), "default": s_null(), "secret": yes() }))),
+        // `kind` says a file input takes a path to upload; a route listed by a node that predates file inputs has none.
+        ("RouteInput", obj(json!({ "name": s(), "default": s_null(), "secret": yes(), "kind": one_of(&["text", "file"]) }), &["name", "default", "secret"])),
         (
             "Route",
             json!({ "anyOf": [

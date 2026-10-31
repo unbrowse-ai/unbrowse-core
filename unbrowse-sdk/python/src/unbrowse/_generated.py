@@ -658,10 +658,14 @@ class RouteFailure2(TypedDict):
     error: Optional[str]
 
 
-class RouteInput(TypedDict):
+class _RouteInputRequired(TypedDict):
     name: str
     default: Optional[str]
     secret: bool
+
+
+class RouteInput(_RouteInputRequired, total=False):
+    kind: Literal["text", "file"]
 
 
 class _SaveSettingsSettingsRequired(TypedDict):
