@@ -85,6 +85,8 @@ const MAX_RELAYS: usize = 2;
 /// node that booted with others, before any of them had said where it is, finds them once they have.
 const JOIN_RETRY: Duration = Duration::from_secs(3);
 const JOIN_RETRY_MAX: Duration = Duration::from_secs(120);
+/// How often a node that has joined looks itself up again, once its early repeats are done (`join`).
+const BOOTSTRAP_EVERY: Duration = Duration::from_secs(600);
 /// How soon a peer whose identity couldn't be read is asked again, at first and at most.
 const UNREAD_RETRY: Duration = Duration::from_secs(5);
 const UNREAD_RETRY_MAX: Duration = Duration::from_secs(300);
@@ -612,13 +614,23 @@ impl Net {
     /// hears the network has stopped. A node that crashes says nothing; its records lapse within `provider_ttl`.
     pub async fn stop(&self) {
         let _ = tokio::time::timeout(self.goodbye_within, self.ask(Cmd::Leave)).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.ask(|r| Cmd::Halt(true, r))).await;
+        self.halt(true).await;
     }
 
     /// Ends the swarm at once, telling nobody and saving nothing, as a crash or a pulled cable does: what the others
     /// then see is what they see of a node that went offline without a word.
     pub async fn vanish(&self) {
-        let _ = self.ask(|r| Cmd::Halt(false, r)).await;
+        self.halt(false).await;
+    }
+
+    /// Asks the swarm to end and returns once it has: the loop answers the ask before it lets go of its end of the
+    /// channel, so the answer alone doesn't mean `stopped` is true yet.
+    async fn halt(&self, save: bool) {
+        let ended = async {
+            let _ = self.ask(|r| Cmd::Halt(save, r)).await;
+            self.tx.closed().await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), ended).await;
     }
 
     /// The table's work this node has done since it started.
@@ -797,15 +809,19 @@ fn hold(held: &mut HashMap<PeerId, Vec<ProviderRecord>>, peer: PeerId, rec: Prov
     }
 }
 
-/// First contact (`first_contact`), then a lookup of the node's own ID, which fills its buckets. Repeated, with a
-/// save, every ten minutes; a node whose table has emptied makes first contact again.
+/// First contact (`first_contact`), then a lookup of the node's own ID, which fills its buckets. Repeated soon after
+/// and then on a doubling wait up to every ten minutes, with a save each time; a node whose table has emptied makes
+/// first contact again. The early repeats are what bound how long nodes that boot together take to meet: first
+/// contact ends at the first peer that counts, and that peer may not have met the rest yet when it is first asked.
 async fn join<R: Registry>(net: Net, registry: Arc<R>, saved: Option<PathBuf>) {
     // It ends with the swarm: a node that has stopped joins nothing.
     while !net.stopped() {
         first_contact(&net, registry.as_ref(), saved.as_deref()).await;
         let _ = net.tx.send(Cmd::Bootstrap).await;
+        let mut wait = JOIN_RETRY;
         loop {
-            tokio::time::sleep(Duration::from_secs(600)).await;
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(BOOTSTRAP_EVERY);
             if net.stopped() {
                 return;
             }
@@ -1850,6 +1866,14 @@ fn kad_event(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::Unbounded
                         ask_who(swarm, st, peer);
                     }
                 }
+            }
+        }
+        // The table met a peer it doesn't hold (a lookup's answer, a request over a connection). Inserts are by hand,
+        // so it holds only peers that count; one that already counts belongs in it, wherever it was left out.
+        kad::Event::RoutablePeer { peer, .. } | kad::Event::PendingRoutablePeer { peer, .. } | kad::Event::UnroutablePeer { peer } => {
+            if matches!(st.standing(&peer), Some(Standing::Counts(_))) {
+                sut_reachable!("a peer that counts and was missing from the table was put back", &serde_json::json!({ "peer": peer.to_string() }));
+                into_table(swarm, st, &peer);
             }
         }
         kad::Event::InboundRequest { request: kad::InboundRequest::FindNode { .. } } => st.load.find_node += 1,
