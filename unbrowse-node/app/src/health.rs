@@ -1,5 +1,6 @@
 //! Whether the node is alive, and whether it is ready, said apart as a probe would read them (`GET /v1/health`). A
-//! node that answers is alive. It is ready once each part it needs to take part in the network is up: its chain, the
+//! node that answers is alive. A local node (no sign-in yet) is ready once its root key and identity are: it needs no
+//! chain (R1.35). A signed-in one is ready once each part it needs to take part in the network is up: its chain, the
 //! Settlement contract on it, its root key, the identity that key makes, and the peer network.
 //!
 //! The node joins the peer network, where it announces sites and serves bodies, only once its owner has signed in and
@@ -97,9 +98,15 @@ pub fn to_join(n: &Node) -> Result<(), String> {
 
 /// Where the node stands now.
 pub fn of(n: &Node) -> Health {
+    // A local node needs no chain (R1.35): until the owner signs in, the chain and Settlement are said, never awaited.
+    let local = !signed_in(n);
+    let needed = |r: Result<String, String>| match r {
+        Err(e) if local => Ok(format!("not needed until sign-in ({e})")),
+        r => r,
+    };
     let checks: BTreeMap<&'static str, Check> = [
-        ("chain", check(chain_up(n))),
-        ("settlement", check(settlement(n))),
+        ("chain", check(needed(chain_up(n)))),
+        ("settlement", check(needed(settlement(n)))),
         ("keys", check(keys(n))),
         ("identity", check(identity(n))),
         ("network", check(network(n))),
@@ -121,12 +128,15 @@ mod tests {
         let _home = store::scratch_home("health-start");
         let n = testchain::node("health");
         let h = of(&n);
-        assert!(h.alive && !h.ready);
-        assert!(!h.checks["chain"].ok && !h.checks["settlement"].ok);
+        assert!(h.alive && h.ready, "a local node needs no chain to be ready: {h:?}");
+        assert!(h.checks["chain"].detail.starts_with("not needed until sign-in"), "{h:?}");
         assert!(h.checks["keys"].ok && h.checks["identity"].ok, "{h:?}");
         assert_eq!(to_join(&n).unwrap_err(), LOCAL, "no one signed in: the node is local");
         assert!(h.checks["network"].ok, "local is a node's ready state before sign-in");
         testchain::sign_in(&n);
+        let h = of(&n);
+        assert!(h.alive && !h.ready, "signed in, it waits for its chain");
+        assert!(!h.checks["chain"].ok && !h.checks["settlement"].ok);
         assert!(to_join(&n).unwrap_err().contains("waiting for the chain"));
         // Waiting on the Keychain: not ready on the key either.
         *n.identity.write().unwrap() = None;
@@ -146,12 +156,13 @@ mod tests {
         let n = testchain::node("no-settlement");
         let started = n.clone();
         tokio::time::timeout(std::time::Duration::from_secs(30), crate::start_chain(&started)).await.expect("the chain answers");
+        // Signed in: the chain and Settlement are what it needs now.
+        testchain::sign_in(&n);
 
         let h = of(&n);
         assert!(h.alive && !h.ready, "{h:?}");
         assert!(h.checks["chain"].ok, "{h:?}");
         assert!(!h.checks["settlement"].ok, "{h:?}");
-        testchain::sign_in(&n);
         assert!(to_join(&n).unwrap_err().contains("waiting for Settlement"));
 
         // Over the node's own port, as a probe reads it.
