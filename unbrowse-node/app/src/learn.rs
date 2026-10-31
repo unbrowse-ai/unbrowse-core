@@ -1467,7 +1467,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
     for p in &pieces {
         if let Piece::Input { name } = p {
             if let (Some((_, v, secret)), false) = (values.iter().find(|(n, _, _)| n == name), inputs.iter().any(|i| &i.name == name)) {
-                inputs.push(RouteInput { name: name.clone(), secret: *secret, default: (!secret).then(|| v.clone()) });
+                inputs.push(RouteInput { name: name.clone(), secret: *secret, default: (!secret).then(|| v.clone()), file: false });
             }
         }
     }

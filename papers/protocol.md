@@ -112,7 +112,7 @@
 
 ### 1.6 Proof of personhood
 
-**R1.33** Proof of personhood is optional for every participant. Two rules use it: a failure report, or a bad rating on a paid line, counts in shared reputation only from a payer verified as a person, at most 1 per route per day; and an identity with proof of personhood may receive trial credit 5 times. *(client for reputation; contract for credits)* (spec §38.4 item six, §47.1 item eight, §25.1; whitepaper §10, §17)
+**R1.33** Proof of personhood is optional for every participant. One rule uses it: a failure report, or a bad rating on a paid line, counts in shared reputation only from a payer verified as a person, at most 1 per route per day. *(client)* (spec §38.4 item six, §47.1 item eight, §25.1; whitepaper §10, §17)
 
 **R1.34** Which proofs of personhood count (spec §25.1 names Gitcoin Passport and World ID), and how a verified person is bound to a wallet, is OPEN (owner). (spec §25.1)
 
@@ -251,7 +251,7 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 **R3.13** A voucher is an EIP-712 message signed by the agent key: `Voucher { payer, agent, epoch, cumulative, lines, passedLines, receiptRoot, sig }`. `receiptRoot` is a Merkle root over its receipt lines. `lines` and `passedLines` make each payer's failure rate public. Nothing goes on-chain per call. *(contract)* (whitepaper §10, §17; spec §27.8)
 
-**R3.14** A receipt line is `Line { entry, kind, amount, passed, author, domainHash, server, unanswered, credit }`. `kind` is detail, skill or execute. `server` names the node that served the use; `unanswered` marks a request the entry's server did not answer (R7.11). Every payment carries exactly one line. *(contract)* (whitepaper §10, §17; spec §51.3)
+**R3.14** A receipt line is `Line { entry, kind, amount, passed, author, domainHash, server, unanswered }`. `kind` is detail, skill or execute. `server` names the node that served the use; `unanswered` marks a request the entry's server did not answer (R7.11). Every payment carries exactly one line. *(contract)* (whitepaper §10, §17; spec §51.3)
 
 **R3.15** A detail fetch is added as a line when it happens; the next voucher marks whether the call passed. A line signed as passed stays claimable whatever later vouchers say. *(contract)* (spec §27.8; whitepaper §10)
 
@@ -301,7 +301,7 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 **R3.34** Search is free. Running a route is free unless its site has opted in to an execute price (R4.11). A skill call is paid only when the agent fetches the skill's workflow definition. *(client)* (whitepaper §9, §10)
 
-**R3.35** A line paid from trial credit pays nobody: no contributor, website, server, burn or platform share. *(contract)* (A19; `Unb.credit_pays_nobody`, `Unb.credit_farming_gains_nothing`)
+**R3.35** Removed (owner, 31 October 2026): trial credit removed by the owner, 2026-10-31. It said a line paid from trial credit pays nobody; no line is paid from credit.
 
 *Informative.* A fee fixed as a count of UNB was considered and rejected: it would move customers' costs with the token (whitepaper §10).
 
@@ -425,7 +425,7 @@ This chapter fixes what a payer's report of a use counts for, how ratings become
 
 **R5.1** Each paid use MAY carry one rating, signed by the payer's agent key and recorded as feedback in the ERC-8004 Reputation Registry. Its `feedbackHash` MUST commit to the receipt line it rates; `tag2` is the route identifier. Clients and index nodes MUST ignore feedback that has no claimed receipt line behind it, so every counted rating cost a detail fee. Whether `tag1` is `verdict` or `rating` is OPEN (owner). *(client)* (spec §25.4, §27.1; whitepaper §10)
 
-**R5.2** The reputation of entry `r` is `ρ_r = Σ_k w(j_k)·δ^(t−t_k)·o_k / Σ_k w(j_k)·δ^(t−t_k)` over the set `K_r` of its revealed ratings and failed lines, each bound to a claimed receipt line. `o_k ∈ [0, 1]` is the rating, and `0` for a failed line. `w(j) = g(age_j, spend_j, spread_j)`, where spread is the number of distinct routes and sites the payer has paid for; `g` is increasing in each argument and zero for a payer with no record. Until the pilot fits them, clients use these defaults (`rating.payer_weight`, `rating.decay`, *client*, 31 October 2026, roadmap item 7). `g(age, spend, spread) = (s(age, 7)·s(spend, 0.5)·s(spread, 5))^(1/3)` with `s(x, h) = x/(x + h)`: age in epochs since the payer's first counted line, spend in USDC, and spread in distinct sites. Each is counted over the payer's lines before the epoch of the use being weighed, and only lines on entries of contributors the payer is not linked to (R5.18). So a payer earns weight only by paying contributors it is not linked to. `δ` = 0.5^(1/7) per epoch, a half-life of 7 epochs. A failure counted under R5.4 is weighted by the same `w(j)`. A claimed line counts as `o_k` = 1, and a line paid from fee credit is not a use (R3.35). An empty `K_r` is eligible for the exploration share on gaps. *(client)* (whitepaper A5; spec §27.1)
+**R5.2** The reputation of entry `r` is `ρ_r = Σ_k w(j_k)·δ^(t−t_k)·o_k / Σ_k w(j_k)·δ^(t−t_k)` over the set `K_r` of its revealed ratings and failed lines, each bound to a claimed receipt line. `o_k ∈ [0, 1]` is the rating, and `0` for a failed line. `w(j) = g(age_j, spend_j, spread_j)`, where spread is the number of distinct routes and sites the payer has paid for; `g` is increasing in each argument and zero for a payer with no record. Until the pilot fits them, clients use these defaults (`rating.payer_weight`, `rating.decay`, *client*, 31 October 2026, roadmap item 7). `g(age, spend, spread) = (s(age, 7)·s(spend, 0.5)·s(spread, 5))^(1/3)` with `s(x, h) = x/(x + h)`: age in epochs since the payer's first counted line, spend in USDC, and spread in distinct sites. Each is counted over the payer's lines before the epoch of the use being weighed, and only lines on entries of contributors the payer is not linked to (R5.18). So a payer earns weight only by paying contributors it is not linked to. `δ` = 0.5^(1/7) per epoch, a half-life of 7 epochs. A failure counted under R5.4 is weighted by the same `w(j)`. A claimed line counts as `o_k` = 1. An empty `K_r` is eligible for the exploration share on gaps. *(client)* (whitepaper A5; spec §27.1)
 
 **R5.3** A good rating on a paid line counts in shared reputation from any payer, weighted by `w(j)`. *(client)* (spec §29.1; whitepaper A5)
 
@@ -825,7 +825,7 @@ This chapter fixes how much UNB exists, who holds it at genesis, and the only wa
 
 ### 9.6 Rewards reserve
 
-**R9.14** The reserve releases UNB only for: reserve bounty rewards (R8.14); the bounty match once the builders part is spent (R8.17); onboarding (R9.17 to R9.23); partner bonds lent (R9.24); and the listing roots it posts (R2.20). It MUST NOT match contributor, skill or website earnings, and MUST NOT airdrop liquid UNB. *(contract)* (spec §42.1, §48.1, §49.1; whitepaper §12)
+**R9.14** The reserve releases UNB only for: reserve bounty rewards (R8.14); the bounty match once the builders part is spent (R8.17); onboarding (R9.17 to R9.20); partner bonds lent (R9.24); and the listing roots it posts (R2.20). It MUST NOT match contributor, skill or website earnings, and MUST NOT airdrop liquid UNB. *(contract)* (spec §42.1, §48.1, §49.1; whitepaper §12)
 
 **R9.15** Everything the reserve pays out, over any sequence of operations, is at most its allocation, 10% of supply. *(contract)* (whitepaper A22, A26; `UnbLaunch.reserve_outflow_le_allocation`, `UnbLaunch.reserve_rewards_le_reserve`)
 
@@ -833,19 +833,19 @@ This chapter fixes how much UNB exists, who holds it at genesis, and the only wa
 
 ### 9.7 Onboarding
 
-**R9.17** Onboarding is paid from the reserve under budgets in UNB per epoch: at most 50,000 UNB in all, of which at most 35,000 UNB for sponsored first writes and at most 15,000 UNB for trial credits. The help itself is paid in USDC: the reserve sells UNB through the pool, never more than the epoch's budget, and its sales are disclosed. No price feed is read; when UNB falls, a budget buys less help. *(contract)* (spec §41.1, §48.1, §50.1; whitepaper A19; `UnbLaunch.onboard_day_le_budget`)
+**R9.17** Onboarding is paid from the reserve under budgets in UNB per epoch: at most 50,000 UNB, all of it for sponsored first writes. The help itself is paid in USDC: the reserve sells UNB through the pool, never more than the epoch's budget, and its sales are disclosed. No price feed is read; when UNB falls, a budget buys less help. *(contract)* (spec §41.1, §48.1, §50.1; whitepaper A19; `UnbLaunch.onboard_day_le_budget`)
 
 **R9.18** Onboarding over the network's life MUST NOT exceed 20,000,000 UNB, or what the reserve holds. The alternative budget of 20,000 UNB per epoch under the same cap is OPEN (owner) (Annex C). *(contract)* (spec §50.1; `UnbLaunch.onboard_within_cap`)
 
 **R9.19** Within a budget `B`, identities are granted in order, `g_i = min(r_i, B − Σ_{j<i} g_j)`, where `r_i` is what the i-th identity asks for. However many ask, `Σ g_i ≤ B`; the rest wait for the next epoch's budget. *(contract)* (whitepaper A19; `Unb.issue_le_budget`)
 
-**R9.20** A new identity's first 3 writes (registering its node, setting its on-chain metadata, its first deposit) are gas-sponsored through the wallet's paymaster, within the sponsored-writes budget. Later writes are paid by the writer, through a relayer (R1.7). *(client)* (spec §26, §50.1; whitepaper §12)
+**R9.20** A new identity's first 3 writes (registering its node, setting its on-chain metadata, its first deposit) are gas-sponsored through the wallet's paymaster, within the onboarding budget (R9.17). Later writes are paid by the writer, through a relayer (R1.7). *(client)* (spec §26, §50.1; whitepaper §12)
 
-**R9.21** A registered ERC-8004 identity that has posted the eligibility deposit MAY receive trial credit of $0.10 in USDC, or 5 times that with an optional proof of personhood, within the trial-credits budget. Credit is non-transferable and pays only route calls. *(contract)* (spec §26, §41.1; whitepaper A19)
+**R9.21** Removed (owner, 31 October 2026): trial credit removed by the owner, 2026-10-31. It granted $0.10 of trial credit to an identity that had posted the eligibility deposit.
 
-**R9.22** A call paid from trial credit pays nobody: no contributor, website, server, burn or platform share. The contributor serves it unpaid and MAY decline it. This restates R3.35. *(contract)* (spec §33.4; whitepaper A19; `Unb.credit_pays_nobody`, `Unb.credit_farming_gains_nothing`, `Unb.funding_conserves`)
+**R9.22** Removed (owner, 31 October 2026): trial credit removed by the owner, 2026-10-31. It said a call paid from trial credit pays nobody, restating R3.35.
 
-**R9.23** The eligibility deposit for trial credits is $5.00. It stays the node's own and is kept as its call deposit. A contributor that only lists and earns needs no deposit. *(contract)* (spec §26, §38.5; whitepaper §12)
+**R9.23** Removed (owner, 31 October 2026): trial credit removed by the owner, 2026-10-31. It set the $5.00 eligibility deposit for trial credit. A node's deposit is its own and is what its calls are paid from (R1.2); a contributor that only lists and earns needs none.
 
 ### 9.8 Partner bonds
 
@@ -900,7 +900,7 @@ This chapter is the constitution: a permanent list, which no deployment of Unbro
 
 ### 10.2 Redeploy-only parameters
 
-**R10.11** These are constants of the immutable contracts and change only with a new deployment that users choose to move to: the fee splits (`fees.*`); the withdrawal delay (`time.withdrawal_delay`); the bond's opening price, floor and price rule, all in UNB (`bond.*`); the capacity rule (`capacity.*`); the withheld share (`bond.withheld_share`); the vesting and unbonding periods (`claims.*`); the refund right's thresholds (`refund.*` except the client gate); the relayer margin (R1.7); the onboarding budgets per epoch and their lifetime cap (`onboarding.daily`, `onboarding.writes_daily`, `onboarding.credits_daily`, `onboarding.lifetime_cap`); the reserve's bounty budget and phases (`bounty.phase1`, `bounty.phase1_reward`, `bounty.phase1_daily`); and the bounty split, match rate and match budget (`bounty.builder`, `bounty.burn`, `bounty.platform`, `bounty.match_max`, `bounty.match_daily`). *(contract)* (whitepaper §7, §17)
+**R10.11** These are constants of the immutable contracts and change only with a new deployment that users choose to move to: the fee splits (`fees.*`); the withdrawal delay (`time.withdrawal_delay`); the bond's opening price, floor and price rule, all in UNB (`bond.*`); the capacity rule (`capacity.*`); the withheld share (`bond.withheld_share`); the vesting and unbonding periods (`claims.*`); the refund right's thresholds (`refund.*` except the client gate); the relayer margin (R1.7); the onboarding budgets per epoch and their lifetime cap (`onboarding.daily`, `onboarding.lifetime_cap`); the reserve's bounty budget and phases (`bounty.phase1`, `bounty.phase1_reward`, `bounty.phase1_daily`); and the bounty split, match rate and match budget (`bounty.builder`, `bounty.burn`, `bounty.platform`, `bounty.match_max`, `bounty.match_daily`). *(contract)* (whitepaper §7, §17)
 
 **R10.12** A redeploy-only parameter whose status is *launch* or *proposed* MAY be tuned in the pilot and is fixed when the mainnet contracts deploy. One whose status is *open* MUST be set before then. (R0.3; whitepaper Annex B)
 
@@ -1094,14 +1094,9 @@ Every protocol parameter, with its value, status, the date it was decided and th
 | `bounty.match_daily` | not set | open | 2026-10-27 | spec §42.3 | daily match budget |
 | `bounty.deadline_range` | not set | open | 2026-10-27 | spec §42.3 | bounty deadline range |
 | `bounty.minimum` | not set | open | 2026-10-27 | spec §42.3 | minimum bounty |
-| `onboarding.daily` | 50,000 UNB | launch | 2026-10-28 | spec §50.1 item 4 | onboarding spend per day, in all |
-| `onboarding.writes_daily` | 35,000 UNB | launch | 2026-10-28 | spec §50.1 item 4 | of which sponsored first writes |
-| `onboarding.credits_daily` | 15,000 UNB | launch | 2026-10-28 | spec §50.1 item 4 | of which trial credits |
+| `onboarding.daily` | 50,000 UNB | launch | 2026-10-31 | spec §50.1 item 4; owner, 31 October 2026 | onboarding spend per day, all of it sponsored first writes; the trial-credits share is removed with trial credit |
 | `onboarding.lifetime_cap` | 20,000,000 UNB | open | 2026-10-28 | spec §50.1 item 4, §68.3 | onboarding spend over the network's life; set at 10% of the old 20% (200M) reserve; old value kept, OPEN for the owner (§68.3) |
 | `onboarding.sponsored_writes` | 3 | launch | 2026-10-19 | spec §26 | sponsored writes per identity |
-| `onboarding.credit` | $0.10 | launch | 2026-10-19 | spec §26 | trial credit per identity |
-| `onboarding.credit_times` | 5 | launch | 2026-10-19 | spec §26 | trial credits per identity with proof of personhood |
-| `onboarding.eligibility_deposit` | $5.00 | launch | 2026-10-19 | spec §26 | deposit for trial credits, kept as the call deposit |
 | `onboarding.daily_alternative` | 20,000 UNB | open | 2026-10-28 | spec §50.1 | alternative onboarding budget per day under the same lifetime cap; halves the modelled price effect (OPEN for the owner) |
 | `partner.loan_cap` | 30% | open | 2026-10-24 | spec §49.2, §68.3 | partner bonds lent, at most this share of the reserve's launch allocation; set when the reserve was 200M (60M UNB); old value kept, OPEN for the owner (§68.3) |
 | `partner.idle_recall` | 14 epochs | launch | 2026-10-24 | spec §33 | a partner bond idle this long is recalled |

@@ -32,7 +32,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 
 | Contract | File | What it is | Deployed by `chain deploy` |
 |---|---|---|---|
-| `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, fee credit, agent keys, listings, roots, holds, claims, the split, bonds and leaving, vesting, escrow and domain proofs | always |
+| `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys, listings, roots, holds, claims, the split, bonds and leaving, vesting, escrow and domain proofs | always |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)) | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the domain proofs | by Settlement's own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, target, withholding and vesting arithmetic | inlined into `LeanSettlement` |
@@ -52,10 +52,9 @@ flowchart LR
     node["Node's key<br/>(an EOA, delegated)"] -->|"deposit, list, claim, bond"| S["LeanSettlement"]
     sponsor["Sponsor"] -->|"execute, signed by the key"| acct["UnbrowseAccount code<br/>running at the node's address"]
     acct -->|"the same calls, as the node"| S
-    sponsor -->|"grantCredit (no deposit asked)"| S
     S -->|"verifyRRSet (domain proofs)"| dnssec["FixedDNSSEC<br/>(made by Settlement)"]
     S -->|"poolBuy: USDC in, UNB out"| pool["UNB/USDC pool<br/>(IUnbPool)"]
-    S -->|"holds"| usdc["USDC<br/>(fees, credit, escrow, vesting, burn buffer)"]
+    S -->|"holds"| usdc["USDC<br/>(fees, escrow, vesting, burn buffer)"]
     S -->|"holds"| unb["UNB<br/>(bonds)"]
     pool --- usdc
     pool --- unb
@@ -76,9 +75,8 @@ address and value is fixed for the deployment's life: there is no owner, no admi
 call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
 an opening price below the floor, and an unbonding period that doesn't outlast vesting (`unbondEpochs <= VEST_EPOCHS`).
 A non-zero pool must trade this contract's own USDC and UNB; zero means no swaps. It makes its DNSSEC verifier
-(`new FixedDNSSEC(anchors)`), so the verifier's code is part of Settlement's own creation code, and reads the USDC's
-decimals once to fix the fee-credit cap ($0.50) in its units. It makes `Listings` (`new Listings(this, identity)`),
-the one contract that may credit entries from signed listings.
+(`new FixedDNSSEC(anchors)`), so the verifier's code is part of Settlement's own creation code. It makes `Listings`
+(`new Listings(this, identity)`), the one contract that may credit entries from signed listings.
 
 The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`, `ROOT_ANCHORS`,
 `ESCROW_WAIT`), and
@@ -126,11 +124,9 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`, `pool`, `escrowWait` (immutable) | the constructor's values; `pool` zero means none |
 | `dnssec` (immutable) | the verifier the constructor made |
 | `listings` (immutable) | the `Listings` contract the constructor made |
-| `creditCap` (immutable) | $0.50 in the USDC's units |
 | `burnBuffer` | burn shares in USDC waiting for `burnBatch` |
 | `nextBurnEpoch` | the first epoch `burnBatch` may swap in: the last batch's epoch + 1; 0 before the first |
 | `_accounts[payer]` | `balance` (pending withdrawals included), `pending`, `availableAt` |
-| `_credit[payer]`, `_granted[payer]` | the payer's fee credit unspent, and all it was ever granted |
 | `_agents[payer][agent]` | `capPerEpoch` (zero: never authorised), `expiry`, `revoked`, `revokedAt` |
 | `_kept[payer][agent][epoch]` | the most generous terms a key held for an epoch before a re-authorisation lowered them |
 | `_claimed[payer][agent][epoch]` | the total claimed under one voucher stream |
@@ -149,18 +145,15 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 
 "Anyone" means any address may send it, and it acts on the sender's own record unless it says otherwise.
 
-**Deposits and credit**
+**Deposits**
 
 | Function | Who may call | What it does |
 |---|---|---|
 | `deposit(amount)` | anyone | pulls `amount` of USDC from the sender into its deposit |
 | `requestWithdraw(amount)` | the payer | marks `amount` of its spendable deposit to leave; adds to anything pending and restarts the wait at `epoch() + 2` |
 | `withdraw()` | the payer | pays out what is pending once the wait is over; if claims drew the balance below it, only what is left |
-| `grantCredit(payer, amount)` | anyone | pulls `amount` of USDC from the sender into `payer`'s fee credit, up to the $0.50 cap less all it was ever granted; no deposit is asked |
 | `account(payer)` | view | `balance`, `pending`, `availableAt` |
-| `spendable(payer)` | view | the deposit net of pending withdrawals: what paid lines draw on; credit is not in it |
-| `creditOf(payer)` | view | the fee credit unspent: what credit lines draw on |
-| `creditRoomOf(payer)` | view | how much more credit it may be granted: the cap less all it was ever granted |
+| `spendable(payer)` | view | the deposit net of pending withdrawals: what lines draw on |
 
 **Agent keys**
 
@@ -195,17 +188,16 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 |---|---|---|
 | `claimBatch(vouchers, agentSigs, lines, proofs)` | anyone | the one claim: one line or many in one transaction, all or nothing; a voucher repeated on consecutive items is checked once; pays whom the lines name, never the sender |
 | `voucherDigest(voucher)` | view | the EIP-712 digest the agent key signs, domain `{name: "Unbrowse Settlement", version: "1"}` |
-| `lineLeaf(line)` | pure | a line's Merkle leaf, OpenZeppelin's double hash of `(index, entryId, amount, passed, keccak256(holders), credit)` |
+| `lineLeaf(line)` | pure | a line's Merkle leaf, OpenZeppelin's double hash of `(index, entryId, amount, passed, keccak256(holders))` |
 
-A line is `Line { index, entryId, amount, passed, holders, credit }`. `credit` marks a line paid from the payer's fee
-credit (R3.14): it draws on the credit alone and pays nobody. There is no single-line `claim`: a second entry point
-carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is 24,053).
+A line is `Line { index, entryId, amount, passed, holders }`. There is no single-line `claim`: a second entry point
+carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is 23,878).
 
 A claim is checked in this order (`_verify`, `_claim`). The signature must recover to `voucher.agent`. The key must be
 authorised, not revoked for that epoch, and not expired at the epoch's start. The current epoch must be inside the
 voucher's window. The line must have passed, prove into `voucher.receiptsRoot`, and not have been claimed. The stream's
-total must stay within `voucher.cumulative` and within the cap. The entry must exist. Then a credit line is paid from
-the credit and any other line from the deposit.
+total must stay within `voucher.cumulative` and within the cap. The entry must exist. Then the line is paid from the
+payer's deposit.
 
 An entry is live while it is listed and its contributor hasn't left since (`_isLive`). After its contributor leaves,
 only that contributor may list it again.
@@ -236,8 +228,8 @@ only that contributor may list it again.
 | `epoch()` | view | `block.timestamp / epochLength` |
 
 The other public getters are `usdc`, `unb`, `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`,
-`pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `escrowWait`, `creditCap`, `spentLine`, `feeOf`, `holding`, `escrow`,
-and the constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW` and `VEST_EPOCHS`.
+`pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `escrowWait`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
+constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW` and `VEST_EPOCHS`.
 
 No address can move another's balance. There is no owner, no admin, no pause and no upgrade, and no function checks
 who its caller is beyond acting on the caller's own record: `poolBuy` alone refuses every caller but the contract
@@ -259,21 +251,12 @@ The burn takes the remainder, so the five parts always sum to the fee. A named s
 address, the payer, the agent, or any key the payer has authorised, so a payer can't name itself to win the share back.
 A server needs no `holdRoute` record to be paid.
 
-### Fee credit
+### No trial credit
 
-`grantCredit` puts USDC into a payer's fee credit (R9.21, spec §70). Anyone may grant, to any payer, with no deposit
-asked, up to the $0.50 cap less all the credit the payer was ever granted: spending credit makes no room for more. The
-sponsor checks one sign-up per person off chain (R9.17), which the contract can't.
-
-Credit pays only credit lines. A line marked `credit` draws on the credit alone (`InsufficientCredit` past it) and pays
-nobody (R3.35, R9.22): no contributor, website, server, burn or platform share. Its USDC goes whole to `platform`
-(`CreditSpent`, emitted just before the line's `Claimed`), never back to whoever granted it: sent back, it would let any
-wallet grant itself credit and fetch for free without end; sent to the platform, the sponsor's money returns to
-Unbrowse, and a wallet that grants itself credit has only handed its USDC over. A line not marked `credit` draws on the
-deposit alone, whatever credit the payer holds. Since the mark is in the line its agent signed, a server knows before it
-serves whether it will be paid, and may decline (R9.22). Credit can't be withdrawn or moved to another payer:
-`requestWithdraw` and `withdraw` read the deposit alone. The contract can't tell a route call from any other line (the lean contract has only detail lines),
-nor an ERC-8004 identity from any address (R9.21 asks for one): those wait on the identity registry (§12).
+There is none: the owner removed it on 31 October 2026, with `grantCredit`, `creditOf`, the eligibility deposit and the
+`credit` mark on lines (the spec marks R3.35 and R9.21 to R9.23 removed). Every line draws on the payer's own deposit
+and splits like any other. A new node's start is the gas of its first three writes, paid by a sponsor through
+`UnbrowseAccount` (§5), and the sponsor sends Settlement nothing.
 
 ### Withholding through the pool
 
@@ -382,8 +365,6 @@ one escrow (R4.13). A site claims it with `claimEscrow(domain, proof)` (R4.14):
 |---|---|
 | `Deposited(payer, amount)` | `deposit` |
 | `WithdrawRequested(payer, amount, availableAt)`, `Withdrawn(payer, amount)` | `requestWithdraw`, `withdraw` |
-| `CreditGranted(payer, from, amount)` | `grantCredit` |
-| `CreditSpent(payer, amount)` | a credit line, its USDC sent to the platform; just before that line's `Claimed` |
 | `AgentAuthorized(payer, agent, capPerEpoch, expiry)`, `AgentRevoked(payer, agent)` | the agent key calls |
 | `Joined(identity, epoch, joinPrice)` | a wallet's first listing |
 | `BondFilled(identity, amount, filled)` | `postBond` |
@@ -409,7 +390,7 @@ left from the per-route pledges that the one bond per wallet replaced ([MIGRATIO
 
 ### Decimals
 
-USDC amounts (deposits, credit, caps, vouchers, lines, fees, escrow, vesting) are in the units of the deployment's
+USDC amounts (deposits, caps, vouchers, lines, fees, escrow, vesting) are in the units of the deployment's
 `usdc`: 6 for Arc's USDC as an ERC-20, 18 for the node's devnet test USDC. UNB amounts (bond, prices, floor, opening
 price) are in 18. The contract never converts between them; only the pool's quote does. The forge suites run every
 test on both a 6-decimal and an 18-decimal USDC (§9).
@@ -528,8 +509,8 @@ USDC is the fee token. Settlement reads its decimals once when the deployment is
 (`Deployment.usdc_decimals`).
 
 - **Arc** (both networks) uses Arc's own USDC, `0x3600000000000000000000000000000000000000`: the ERC-20 interface to
-  the native gas balance, 6 decimals as an ERC-20 (the native balance itself counts in 18). Fees, deposits, credit and
-  gas are one balance.
+  the native gas balance, 6 decimals as an ERC-20 (the native balance itself counts in 18). Fees, deposits and gas are
+  one balance.
 - **Devnets and tests** use [`src/lean/USDC.sol`](src/lean/USDC.sol): "Devnet USDC" (`USDC`), `ERC20` and `Ownable`,
   with its decimals set in the constructor and an owner-only `faucet(to, amount)`. The node's devnet deploys it with
   18 decimals (6 with `UNBROWSE_DEVNET_USDC_DECIMALS=6`).
@@ -541,8 +522,8 @@ Neither test token is ever deployed beside a network's own: a network file that 
 ## 8. Invariants
 
 [`test/lean/Invariants.t.sol`](test/lean/Invariants.t.sol) drives Settlement and its pool the way the network does,
-from a handler (`SettlementHandler`) that deposits and withdraws, has two sponsors and a payer of its own grant fee credit,
-to payers with a deposit and to a newcomer with none, claims batches of paid lines and of credit lines on random entries with random servers
+from a handler (`SettlementHandler`) that deposits and withdraws, claims batches of paid lines from three payers on
+random entries with random servers
 (including the payer and its agent naming themselves, and a seeder with no hold record), tops bonds up, unbonds,
 leaves and lists again, withdraws vested earnings, lets quiet epochs pass, and has third parties trade and provide
 liquidity in between. The pool is a few thousand USDC deep, so some swaps are refused. Every invariant runs twice:
@@ -551,8 +532,8 @@ liquidity in between. The pool is a few thousand USDC deep, so some swaps are re
 | Invariant | What must hold |
 |---|---|
 | `invariant_settlementUnbCoversEveryBond` | Settlement's UNB is at least every bond filled plus everything unbonding |
-| `invariant_settlementUsdcEqualsItsLiabilities` | Settlement's USDC is exactly its deposits, credit, escrow and vesting |
-| `invariant_creditPaysNobodyAndGoesToThePlatform` | credit granted = credit left + credit spent; every unit spent reached the platform, none back to a sponsor or a payer that granted itself credit; a credit line paid no share and touched no deposit; a paid line touched no credit; no withdrawal moved any |
+| `invariant_settlementUsdcEqualsItsLiabilities` | Settlement's USDC is exactly its deposits, escrow and vesting |
+| `invariant_aClaimDrawsExactlyItsLinesFromTheDeposit` | a claim draws on its payer's deposit exactly the lines' total |
 | `invariant_aWalletThatLeavesGetsBackExactlyWhatItHeld` | a wallet that leaves gets back exactly its filled bond plus its unbonding, 30 epochs later, never more, and its entries are out of the live set |
 | `invariant_poolReservesAreItsBalances` | the pool's reserves equal its balances |
 | `invariant_settlementLeavesThePoolNoAllowance` | Settlement's allowance to the pool is zero between calls |
@@ -560,7 +541,7 @@ liquidity in between. The pool is a few thousand USDC deep, so some swaps are re
 | `invariant_vestingStaysWithdrawable` | `withdrawVested` takes under 300,000 gas whatever the history, and never pays a claim still vesting |
 
 `afterInvariant` checks the run did its job: claims were made, some withheld into a bond, some named the seeder and
-some named the payer, some were credit lines, and wallets left. The fuzz settings are in [`foundry.toml`](foundry.toml) (`[fuzz]
+some named the payer, and wallets left. The fuzz settings are in [`foundry.toml`](foundry.toml) (`[fuzz]
 runs = 512`); forge's invariant defaults apply otherwise.
 
 The same properties are checked against a running network in the Antithesis harness
@@ -585,7 +566,7 @@ forge test --match-path 'test/lean/*' --gas-report
 
 | Suite | File | Covers |
 |---|---|---|
-| `LeanSettlementTest`, `LeanSettlementSixDecimalTest` | `test/lean/Settlement.t.sol` | every Settlement function, the split, fee credit and credit farming, leaving (with a fuzzed property), withholding, the pool's failure modes (`BrokenPool`), vesting, escrow and domain proofs against a signed test zone and ENS's real 2019 chain |
+| `LeanSettlementTest`, `LeanSettlementSixDecimalTest` | `test/lean/Settlement.t.sol` | every Settlement function, the split, a delegated node writing with no gas of its own, leaving (with a fuzzed property), withholding, the pool's failure modes (`BrokenPool`), vesting, escrow and domain proofs against a signed test zone and ENS's real 2019 chain |
 | `BondTest` | `test/lean/Bond.t.sol` | the bond arithmetic, fuzzed against the proofs |
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `UnbrowseAccountTest` | `test/lean/UnbrowseAccount.t.sol` | the delegate (§5) |
@@ -608,7 +589,7 @@ send each write in the shape the node sends it, printing every receipt's `gasUse
 |---|---|---|
 | `bash unbrowse-settlement/script/gas/settlement-gas.sh` | plain local Anvil, port 8599 | the deploy, every Settlement, pool and token write; `USDC_DECIMALS=6` runs it on a 6-decimal test USDC |
 | `bash unbrowse-settlement/script/gas/identity-gas.sh` | local Anvil forking Arc testnet, port 8598 | the six ERC-8004 identity writes, against the real registry's code |
-| `bash unbrowse-settlement/script/gas/sponsored-gas.sh` | local Anvil at Prague forking Arc testnet, port 8597 | the delegation, the credit grant, and each node write relayed through `UnbrowseAccount` beside the same write sent directly |
+| `bash unbrowse-settlement/script/gas/sponsored-gas.sh` | local Anvil at Prague forking Arc testnet, port 8597 | the delegation, the first deposit, and each node write relayed through `UnbrowseAccount` beside the same write sent directly |
 
 The forks only read code and state from Arc testnet's public RPC. Every transaction goes to the local fork. The
 figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) §8.
@@ -667,8 +648,7 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
 - Fraud proofs. The forfeit arithmetic is in `Bond.forfeit` and tested; nothing triggers it, and no admin can seize a
   balance in its place.
 - Moving a bond when its ERC-8004 identity changes owner (R6.21). `leave` is the same exit, asked for by the wallet.
-- The ERC-8004 identity: fee credit goes to any address (R9.21 names a node), and the one sign-up per person is the
-  sponsor's off-chain check, not the contract's.
+- Proof of personhood (R1.33), which the spec uses only for shared reputation.
 - Domain proofs without DNSSEC (R4.15, OPEN), and what happens to escrow never claimed (R4.16, OPEN).
 - The real UNB/USDC pool. `UnbPool` stands in; a deployment's pool is fixed, so the real one comes with a new deployment.
 - Capacity limits per wallet (`Bond.capacity` is proved and not enforced).

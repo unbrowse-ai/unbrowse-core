@@ -65,7 +65,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
               <p className="type-body text-text-2">
                 A key made on this Mac and kept in its Keychain, unlocked by Touch ID. Your wallet is{" "}
                 {id.data ? <code className="type-code-sm text-text-1">{id.data.address.slice(0, 6)}…{id.data.address.slice(-4)}</code> : "being made"}.
-                Registering it on Arc is paid for by the network.
+                Registering it on Arc is one of the three first writes the network pays for.
               </p>
             )}
           </Step>
@@ -155,8 +155,9 @@ function SignIn() {
 }
 
 /** On a live chain where the node's key can't pay its gas: the same sign-in, signing the owner up with the site's
- *  sponsor, which pays the gas of the node's own actions (its identity, listings, claims) within a budget and grants a
- *  fee credit for the first route fees. No USDC is sent to the owner. */
+ *  sponsor. The sponsor pays the gas of the node's first three writes (its identity, its metadata, its first deposit,
+ *  made from USDC the owner sends it). Everything after the three writes is the node's own gas. No USDC is sent to the
+ *  owner. */
 function StartFunds() {
   const funding = useLive<Funding>("funding", undefined, 10000);
   const link = useLive<OwnerLink>("link_status");
@@ -173,17 +174,18 @@ function StartFunds() {
   };
   if (on || !f.short) {
     const s = f.sponsor;
+    const send = s?.fund_usdc ?? 0;
     return (
       <Step n="Sponsored start" status="ok" word="On">
         <p className="type-body text-text-2">
-          The network pays the gas of your node's own actions: it registers its identity, joins the network, lists its routes and claims by itself. Anything
-          else needs your own gas.
+          The network pays the gas of your node's first three writes: registering its identity, setting its metadata, and its first deposit.
+          {s && <> {s.writes_left} of {s.writes} left.</>} After those your node pays its own gas, from USDC you send it.
         </p>
-        {s && (
-          <div className="flex flex-wrap gap-x-4 gap-y-1 type-body text-text-2">
-            <span>Fee credit {s.credit_usdc ?? 0} USDC</span>
-            <span>Gas budget left {(s.budget_left_usdc ?? 0).toFixed(4)} of {s.budget_usdc ?? 0} USDC</span>
-          </div>
+        {send > 0 && (
+          <p className="type-body text-text-2">
+            Send about {send.toFixed(2)} USDC of your own to this node's address on {f.live}. The node deposits {s?.deposit_floor_usdc} USDC of it by itself as
+            the deposit your agents' calls are paid from, and keeps the rest for gas. It is your money and stays yours; you can withdraw it.
+          </p>
         )}
         <NodeAddress />
       </Step>
@@ -192,9 +194,9 @@ function StartFunds() {
   return (
     <Step n="Sponsored start" status={funds === "waiting" || link.data?.waiting ? "running" : funds === "timed_out" ? "fail" : "idle"} word={funds === "waiting" ? "Setting up" : link.data?.waiting ? "Waiting for you" : funds === "timed_out" ? "Not set up" : "Needed"}>
       <p className="type-body text-text-2">
-        Your node runs on {f.live} and needs gas to register its identity and list its routes, which it doesn't have. Sign up with Privy in your browser and the
-        network pays the gas of your node's own actions, with a fee credit for your agents' first fetches. No USDC is sent to you. One sign-up per person and
-        per node.
+        Your node runs on {f.live} and needs gas to register its identity, which it doesn't have. Sign up with Privy in your browser and the network pays the
+        gas of its first three writes: registering it, setting its metadata, and its first deposit, made from USDC of your own that you send it and
+        kept as your call deposit. No USDC is sent to you. One sign-up per person and per node.
       </p>
       <NodeAddress />
       {funds === "timed_out" && <p className="type-body text-fail-text">{link.data?.error ?? "Sponsored actions weren't set up in 10 minutes. The sign-in page said why."}</p>}

@@ -76,7 +76,8 @@ static ENSURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The owner's identity on this chain, registering it the first time: one identity per owner, ever. The registration
 /// file is a copy of what the chain says; when it is missing (a crash after registering, a write that failed, a disk
 /// that filled), the chain is asked whether the owner already holds an identity before another is registered. The
-/// file is filled in once the node knows its peer ID (`publish`).
+/// registration is one write, the first of a new node's three sponsored ones; its metadata, the registering block's
+/// pointer with it, is the second (`publish`), once the node knows its peer ID.
 pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str) -> Result<Registration, String> {
     let _one = ENSURING.lock().await;
     let chain_id = chain.chain_id()?;
@@ -112,12 +113,6 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
             (event.agentId, block, anchor)
         }
     };
-    // The pointer to the registering block, written once; an identity found on the chain may have been left without
-    // it by a write that failed.
-    let at = block.to_string().into_bytes();
-    if reg.getMetadata(agent_id, REGISTERED_AT.into()).call().await.map_err(|e| e.to_string())?.as_ref() != at.as_slice() {
-        mined!(reg.setMetadata(agent_id, REGISTERED_AT.into(), at.into()), "saying where the identity was registered");
-    }
     let r = Registration {
         chain_id,
         registry: format!("{:#x}", net.identity),
@@ -164,28 +159,39 @@ fn registration_file(name: &str, libp2p: Option<&str>) -> String {
     format!("data:application/json,{}", percent_encoding::utf8_percent_encode(&file.to_string(), percent_encoding::NON_ALPHANUMERIC))
 }
 
-/// Says where the owner's node is: its peer ID and addresses at index 0, its client's version, and its libp2p
-/// endpoint in the registration file. A value already on chain is not written again.
+/// Says where the owner's node is: the block its identity was registered in, its peer ID and addresses at index 0, its
+/// client's version, and its libp2p endpoint in the registration file. A value already on chain is not written again.
+/// What changed goes as one write (`rpc::batch`): for a new node, the second of its three sponsored writes.
 pub async fn publish(keys: &(dyn KeyStore + Sync), r: &Registration, name: &str, peer: &PeerId, addrs: &[String]) -> Result<(), String> {
+    use alloy::sol_types::SolCall;
     let p = chain::as_signer(chain::owner_signer(keys)?).await?;
     let registry: Address = r.registry.parse().map_err(|e| format!("{e}"))?;
     let reg = IdentityRegistry::new(registry, &p);
     let id: U256 = r.agent_id.parse().map_err(|e| format!("{e}"))?;
+    // The pointer to the registering block is written with the rest; an identity found on the chain may have been left
+    // without it by a write that failed.
     let want = [
+        (REGISTERED_AT, r.block.to_string().into_bytes()),
         (PEER_ID, serde_json::to_vec(&[peer.to_string()]).map_err(|e| e.to_string())?),
         (ADDRS, serde_json::to_vec(&[addrs]).map_err(|e| e.to_string())?),
         (VERSION, env!("CARGO_PKG_VERSION").as_bytes().to_vec()),
     ];
+    let mut calls = Vec::new();
     for (key, value) in want {
         let now = reg.getMetadata(id, key.into()).call().await.map_err(|e| e.to_string())?;
         if now.as_ref() != value.as_slice() {
-            mined!(reg.setMetadata(id, key.into(), value.into()), format!("saying the identity's {key}"));
+            calls.push((registry, IdentityRegistry::setMetadataCall { agentId: id, metadataKey: key.into(), metadataValue: value.into() }.abi_encode().into()));
         }
     }
     let endpoint = addrs.first().map(|a| format!("{a}/p2p/{peer}"));
     let uri = registration_file(name, endpoint.as_deref());
     if reg.tokenURI(id).call().await.ok().as_deref() != Some(uri.as_str()) {
-        mined!(reg.setAgentURI(id, uri), "saying where the identity's node is");
+        calls.push((registry, IdentityRegistry::setAgentURICall { agentId: id, newURI: uri }.abi_encode().into()));
+    }
+    for receipt in crate::rpc::batch(&p, calls, "saying where the identity's node is").await? {
+        if !receipt.status() {
+            return Err("saying where the identity's node is was reverted".into());
+        }
     }
     Ok(())
 }
@@ -323,7 +329,8 @@ mod tests {
         assert_eq!((again.agent_id.as_str(), again.block, again.anchor), (a.agent_id.as_str(), a.block, a.anchor), "the same identity, read from the chain");
         assert_eq!(registrations(registry, owner).await, 1);
 
-        // Registered, and stopped before saying where: the pointer is written when the identity is found.
+        // Registered, and stopped before saying where: the identity is found, and the pointer is written with the rest
+        // of where the node is.
         let other = testchain::node("b");
         let them = chain::owner_address(other.keys.as_ref()).unwrap();
         let p = chain::as_signer(chain::owner_signer(other.keys.as_ref()).unwrap()).await.unwrap();
@@ -331,6 +338,8 @@ mod tests {
         let found = ensure(&n.chain, other.keys.as_ref(), "b").await.unwrap();
         assert_eq!(found.block, receipt.block_number.unwrap());
         assert_eq!(registrations(registry, them).await, 1);
+        let peer = PeerId::random();
+        publish(other.keys.as_ref(), &found, "b", &peer, &["/ip4/127.0.0.1/tcp/4001".into()]).await.unwrap();
         let at = IdentityRegistry::new(registry, &provider()).getMetadata(found.agent_id.parse().unwrap(), REGISTERED_AT.into()).call().await.unwrap();
         assert_eq!(at.as_ref(), found.block.to_string().as_bytes());
         drop(anvil);

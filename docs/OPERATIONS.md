@@ -228,7 +228,7 @@ and seeding it), `LeanSettlement`, and `UnbrowseAccount`. Then it prints:
 ```
 deploying Settlement, and the tokens and pool the network's file doesn't name, on <net> (<rpc>) as <address>: its gas is paid from that address
 deployed on <net>: Settlement 0x…, USDC 0x… (6 decimals), UNB 0x…, pool 0x…, account delegate 0x…, in block N
-for the sponsor (the site's wrangler vars): SPONSOR_CHAIN_ID=… SPONSOR_SETTLEMENT=0x… SPONSOR_DELEGATE=0x… SPONSOR_REGISTRY=0x…
+for the sponsor (the site's wrangler vars): SPONSOR_CHAIN_ID=… SPONSOR_SETTLEMENT=0x… SPONSOR_DELEGATE=0x… SPONSOR_REGISTRY=0x… SPONSOR_USDC=0x…
 wrote ~/.unbrowse/networks/<net>.json: this node uses it from its next start
 for every node on <net>, put this in unbrowse-node/app/networks/<net>.json:
 { …the whole network file… }
@@ -295,8 +295,8 @@ Linux).
 
 The sponsor is the landing site's worker (`worker/sponsor.js` in unbrowse-landing). What it pays for and what that
 costs is in [MONEY.md](MONEY.md) §5; its endpoints and every setting are in the landing repository's `README.md`. One
-site sponsors one chain: a node refuses terms that don't name its own network's chain, delegate, Settlement and
-registry (`Terms::check` in [`sponsor.rs`](../unbrowse-node/app/src/sponsor.rs)). The site's vars name Arc mainnet now
+site sponsors one chain: a node refuses terms that don't name its own network's chain, delegate, Settlement,
+registry and USDC (`Terms::check` in [`sponsor.rs`](../unbrowse-node/app/src/sponsor.rs)). The site's vars name Arc mainnet now
 (chain 5042, `https://rpc.mainnet.arc.io`, registry `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432`), with Settlement and
 the delegate empty, so it is off.
 
@@ -307,27 +307,27 @@ the delegate empty, so it is off.
    npx wrangler secret put SPONSOR_KEY    # 0x and 64 hex characters
    ```
 
-3. **Fund it** on the sponsor's chain with native USDC, for the gas of delegations and relays, and Settlement's USDC,
-   for the credits. On Arc they are one balance. Each signup takes `CREDIT_USDC` (0.5) at once and up to
-   `BUDGET_USDC` (0.25) of gas over its life; a day gives out at most `DAILY_CAP_USDC` (100) in all. A sponsor short of
-   either answers the signup 503 and gives it back.
-4. **Approving.** Nothing to do: the sponsor's first signup sends `approve(settlement, max)` from its wallet by
-   itself, once.
-5. **The vars**, in `wrangler.jsonc`: `SPONSOR_CHAIN_ID`, `SPONSOR_RPC_URL`, `SPONSOR_REGISTRY` for the network, and
-   `SPONSOR_SETTLEMENT`, `SPONSOR_DELEGATE` from `chain deploy`. For Arc testnet that is chain 5042002,
-   `https://rpc.testnet.arc.io` and registry `0x8004A818BFB912233c491871b3d84c89A494BD9e`. Leave `CREDIT_USDC`,
-   `BUDGET_USDC`, `DAILY_CAP_USDC` and `SPONSOR_SIGNUPS_PER_IP_PER_DAY` (3) unless the terms change.
-6. **Privy.** In the Privy dashboard, turn on "Return user data in an identity token" (User management >
+3. **Fund it** on the sponsor's chain with native USDC, for the gas of delegations and the three relays each signup
+   gets. A signup costs the sponsor its delegation and its three writes' gas (about 0.022 USDC at 25 gwei, each write
+   at most `WRITE_CAP_USDC`, 0.1), and nothing else: there is no trial credit. A day gives out at most
+   `DAILY_CAP_USDC` (70) in gas: the stand-in, in USDC from this wallet, for the spec's onboarding budget in UNB from
+   the reserve (R9.17), which isn't built.
+4. **The vars**, in `wrangler.jsonc`: `SPONSOR_CHAIN_ID`, `SPONSOR_RPC_URL`, `SPONSOR_REGISTRY` and `SPONSOR_USDC` for
+   the network, and `SPONSOR_SETTLEMENT`, `SPONSOR_DELEGATE` from `chain deploy` (which prints all six). For Arc testnet
+   that is chain 5042002, `https://rpc.testnet.arc.io`, registry `0x8004A818BFB912233c491871b3d84c89A494BD9e` and USDC
+   `0x3600000000000000000000000000000000000000`. Leave `WRITE_CAP_USDC`, `DAILY_CAP_USDC` and
+   `SPONSOR_SIGNUPS_PER_IP_PER_DAY` (3) unless the terms change. The number of sponsored writes, 3, is fixed (R9.20), not a var.
+5. **Privy.** In the Privy dashboard, turn on "Return user data in an identity token" (User management >
    Authentication > Advanced). Without it the sign-in page has no identity token to send and every signup fails.
-7. **Deploy and check.**
+6. **Deploy and check.**
 
    ```sh
    npm run deploy
    curl -s https://unbrowse-landing.lewis-6d8.workers.dev/sponsor/v1/terms    # enabled: true, the network's addresses
    ```
 
-The sponsor is on only with the key, the chain, the RPC, all three contracts, the Privy app id, something to give and
-a daily cap that holds one whole signup.
+The sponsor is on only with the key, the chain, the RPC, all four contracts, the Privy app id, a write cap above zero,
+and a daily cap that holds at least one write.
 
 ---
 
@@ -450,8 +450,8 @@ systemctl --user status unbrowse-node
 | Role | Key | Fund it with | Why |
 |---|---|---|---|
 | Deployer (Settlement's `platform`) | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It receives the 5% platform share and has no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
-| Sponsor | `SPONSOR_KEY`, the worker's secret | native USDC and Settlement's USDC (one balance on Arc): at least a day's cap to be safe, 100 USDC by default | delegations, relays, and each signup's credit |
-| Each node's key | the node's root key | nothing at first: the sponsor pays its own writes and grants its fee credit (which pays only credit lines, not yet written by the node). Later, USDC for gas once its budget is spent, and any deposit | its writes, deposits and fees |
+| Sponsor | `SPONSOR_KEY`, the worker's secret | native USDC: at least a day's cap to be safe, 70 USDC by default | delegations and relays |
+| Each node's key | the node's root key | nothing at first: the sponsor pays its first three writes. Then its owner's USDC: its first deposit, which pays its fees, and gas once its sponsored writes are used | its writes, deposits and fees |
 | Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
 | Owner wallet | Privy's, the owner's | nothing | it signs the link only |
 | Release key | `UNBROWSE_RELEASE_KEY` | not a wallet | signs the update manifest older nodes read, and is root 1 of the update metadata |
@@ -475,7 +475,7 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 5. Repository variables: `UNBROWSE_DEFAULT_CHAIN=arc-testnet`, `UNBROWSE_SITE` the landing URL (§1).
 6. Release (§2). Check npm took it (§10).
 7. On a fresh machine: install, `unbrowse-node start-funds`, sign in, and see the identity register and a route list
-   with no gas of the node's own (`unbrowse-node start-funds` says the credit and budget left).
+   with no gas of the node's own (`unbrowse-node start-funds` says the sponsored writes left).
 
 ### Arc mainnet
 

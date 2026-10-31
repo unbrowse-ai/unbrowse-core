@@ -169,7 +169,7 @@ abstract contract ListingsBase is Test {
     /// A batch of one passed line of `amount` on `entryId`, under a voucher running on from the epoch's last.
     function _batch(bytes32 entryId, uint256 amount) internal returns (Batch memory b) {
         b.lines = new LeanSettlement.Line[](1);
-        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, new address[](0), false);
+        b.lines[0] = LeanSettlement.Line(nextIndex++, entryId, amount, true, new address[](0));
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = s.lineLeaf(b.lines[0]);
         uint64 e = s.epoch();

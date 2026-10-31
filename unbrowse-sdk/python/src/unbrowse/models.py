@@ -34,10 +34,25 @@ class RouteInput:
     """The value the walk used, sent when the call leaves this input out."""
     secret: bool = False
     """A password, one-time code or card number: typed by hand, never shown back."""
+    kind: str = "text"
+    """``text``, or ``file`` for a file the route uploads: pass the file's path as the value. The path must be inside
+    the node's file root (``~/.agent-browser/files`` unless ``AGENT_BROWSER_FILE_ROOT`` says otherwise); a relative
+    path is taken from there. A node that predates file inputs lists every input as ``text``."""
+
+    @property
+    def file(self) -> bool:
+        """The input is a file, passed by path."""
+        return self.kind == "file"
 
     @classmethod
     def of(cls, d: wire.RouteInput) -> "RouteInput":
-        return cls(name=d.get("name", ""), default=d.get("default"), secret=d.get("secret") is True)
+        kind = d.get("kind")
+        return cls(
+            name=d.get("name", ""),
+            default=d.get("default"),
+            secret=d.get("secret") is True,
+            kind=kind if isinstance(kind, str) and kind else "text",
+        )
 
 
 @dataclass
