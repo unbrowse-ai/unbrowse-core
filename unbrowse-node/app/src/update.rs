@@ -375,7 +375,7 @@ fn versions() -> PathBuf {
 /// The newest metadata this node checked: each file whole, as signed, in hex. Written whole or not at all, so a node
 /// stopped mid-write still holds the newest it kept.
 #[derive(Default, Serialize, Deserialize)]
-struct Kept {
+pub(crate) struct Kept {
     #[serde(default)]
     root: Option<String>,
     #[serde(default)]
@@ -403,7 +403,7 @@ fn unhex(h: &Option<String>) -> Option<Vec<u8>> {
 /// the keys no longer sign (the role's keys rotated) no longer counts, so a rotation away from a stolen key also
 /// forgets what that key signed.
 fn trusted_in(builtin: &Root, dir: &Path) -> Trusted {
-    let k: Kept = store::read_json(&dir.join(TRUST));
+    let k: Kept = store::read_json(&dir.join(TRUST), &unbrowse_files::TRUST);
     let root = unhex(&k.root)
         .and_then(|f| {
             let (s, r): (Signed, Root) = read_signed(&f, "root").ok()?;
@@ -423,7 +423,7 @@ fn trusted_in(builtin: &Root, dir: &Path) -> Trusted {
 }
 
 fn keep_files(dir: &Path, root: Option<&[u8]>, timestamp: Option<&[u8]>, targets: Option<&[u8]>) -> Result<(), String> {
-    let mut k: Kept = store::read_json(&dir.join(TRUST));
+    let mut k: Kept = store::read_json(&dir.join(TRUST), &unbrowse_files::TRUST);
     if let Some(f) = root {
         k.root = Some(hex::encode(f));
     }
@@ -434,12 +434,12 @@ fn keep_files(dir: &Path, root: Option<&[u8]>, timestamp: Option<&[u8]>, targets
         k.targets = Some(hex::encode(f));
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    store::write_json(&dir.join(TRUST), &k)
+    store::write_json(&dir.join(TRUST), &unbrowse_files::TRUST, &k)
 }
 
 /// The manifest a node from before the metadata kept, and its signature, in one file.
 #[derive(Serialize, Deserialize)]
-struct KeptManifest {
+pub(crate) struct KeptManifest {
     /// The manifest's bytes as signed, in hex.
     manifest: String,
     sig: String,
@@ -452,7 +452,7 @@ const KEPT: &str = "kept-manifest.json";
 fn kept_manifest(key: &str, dir: &Path) -> Option<Manifest> {
     let (m, sig) = match std::fs::read(dir.join(KEPT)) {
         Ok(text) => {
-            let k: KeptManifest = serde_json::from_slice(&text).ok()?;
+            let k: KeptManifest = unbrowse_files::KEPT_MANIFEST.read(&text).ok()?;
             (hex::decode(k.manifest).ok()?, k.sig)
         }
         Err(_) => (std::fs::read(dir.join("manifest.json")).ok()?, std::fs::read_to_string(dir.join("manifest.sig")).ok()?),
@@ -1281,7 +1281,7 @@ mod tests {
         let builtin = builtin_root_of(&public);
         std::fs::create_dir_all(&home).unwrap();
         let m = serde_json::to_vec(&Manifest { version: "13.4.0".into(), min_version: "13.1.0".into(), platforms: BTreeMap::new() }).unwrap();
-        store::write_json(&home.join(KEPT), &KeptManifest { manifest: hex::encode(&m), sig: hex::encode(k.sign(&m).to_bytes()) }).unwrap();
+        store::write_json(&home.join(KEPT), &unbrowse_files::KEPT_MANIFEST, &KeptManifest { manifest: hex::encode(&m), sig: hex::encode(k.sign(&m).to_bytes()) }).unwrap();
         assert_eq!(min_version_in(&builtin, &public, &home).as_deref(), Some("13.1.0"));
         // Targets saying 13.0.0 don't lower what the older release knew.
         check_metadata(&builtin, &reader(&metadata(&targets_json(1, "13.4.0", None, 0, None, json!({})), &k, 1, NOW + DAY, &k)), &home, NOW).unwrap();

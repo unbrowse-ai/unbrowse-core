@@ -48,7 +48,7 @@ fn sealer(home: &Path, kind: &str) -> Sealer {
 
 /// A stored password, opened from `vault.sealed.json` as the node opens it.
 fn sealed_secret(home: &Path, slot: &str, site: &str, account: &str) -> Option<String> {
-    let all: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("vault.sealed.json")).ok()?).ok()?;
+    let all: serde_json::Value = unbrowse_files::VAULT_SEALED.read_at(&home.join("vault.sealed.json")).ok()??;
     let name = format!("{slot}|{site}|{account}");
     let sealed = base64::engine::general_purpose::STANDARD.decode(all[&name].as_str()?).ok()?;
     let plain = sealer(home, "vault").open(format!("unbrowse/vault/v1|{name}").as_bytes(), &sealed).ok()?;
@@ -139,7 +139,7 @@ fn cookies_import_from_the_cli() {
         assert!(!out.contains(v), "a cookie value reached the shell: {out}");
     }
 
-    let jar: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(home.join("jars/www.shop.example.json")).unwrap()).unwrap();
+    let jar: serde_json::Map<String, serde_json::Value> = unbrowse_files::JAR.read_at(&home.join("jars/www.shop.example.json")).unwrap().unwrap();
     assert_eq!(jar.get("sid").and_then(|v| v.as_str()), Some(SID));
     assert_eq!(jar.get("cart").and_then(|v| v.as_str()), Some(CART));
     assert_eq!(jar.len(), 2, "another site's cookie and an expired one are left out: {jar:?}");
@@ -222,7 +222,7 @@ fn passkeys_import_from_the_cli() {
     let out = said(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("imported 1 logins") && out.contains("left out 2 passkeys: passkeys are off"), "{out}");
-    assert!(!home.join("passkeys.json").exists() || std::fs::read_to_string(home.join("passkeys.json")).unwrap().trim() == "[]");
+    assert!(unbrowse_files::PASSKEYS.read_at::<Vec<serde_json::Value>>(&home.join("passkeys.json")).unwrap().unwrap_or_default().is_empty());
 
     // On.
     let o = node(&home, &["passkey", "import", file.to_str().unwrap()], None, true);

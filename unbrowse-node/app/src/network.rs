@@ -56,14 +56,14 @@ pub fn ads() -> Vec<NodeAd> {
     let Ok(dir) = std::fs::read_dir(network_dir()) else { return vec![] };
     dir.flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .map(|e| store::read_json::<NodeAd>(&e.path()))
+        .map(|e| store::read_json::<NodeAd>(&e.path(), &unbrowse_files::NODE_AD))
         .filter(|ad| !ad.address.is_empty())
         .collect()
 }
 
 /// The ad of the node run by this address, if it has one.
 pub fn ad_of(address: &str) -> Option<NodeAd> {
-    let ad: NodeAd = store::read_json(&ad_path(address));
+    let ad: NodeAd = store::read_json(&ad_path(address), &unbrowse_files::NODE_AD);
     Some(ad).filter(|a| !a.address.is_empty())
 }
 
@@ -78,7 +78,7 @@ pub fn advertise(address: &str, port: u16, name: &str) -> Result<(), String> {
         at: store::now(),
         ..Default::default()
     };
-    store::write_json(&ad_path(&addr), &ad)
+    store::write_json(&ad_path(&addr), &unbrowse_files::NODE_AD, &ad)
 }
 
 /// Adds the node's peer ID and listen addresses to its ad: on Arc, `setMetadata` with `unbrowse.peerId` and
@@ -87,7 +87,7 @@ pub fn advertise_peer(address: &str, peer_id: &str, addrs: &[String]) -> Result<
     let mut ad = ad_of(address).ok_or("advertise the node first")?;
     ad.peer_id = peer_id.into();
     ad.addrs = addrs.to_vec();
-    store::write_json(&ad_path(address), &ad)
+    store::write_json(&ad_path(address), &unbrowse_files::NODE_AD, &ad)
 }
 
 /// Finds a node's HTTP endpoint by its on-chain address. An ad is only a file in a shared folder and an endpoint

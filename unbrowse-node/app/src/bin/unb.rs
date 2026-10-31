@@ -200,7 +200,14 @@ fn connect(base: &str, index: u32) -> ExitCode {
     // A key's token takes the salt the node drew for it, kept beside the key in the node's agents.json: the live key
     // under this index, if there is one.
     let home = std::env::var_os("UNBROWSE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".unbrowse"));
-    let agents: Vec<Value> = std::fs::read_to_string(home.join("agents.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let agents: Vec<Value> = match unbrowse_files::AGENTS.read_at(&home.join("agents.json")) {
+        Ok(a) => a.unwrap_or_default(),
+        Err(r) if r.is_newer() => {
+            eprintln!("{}", r.message(&home.join("agents.json")));
+            return ExitCode::FAILURE;
+        }
+        Err(_) => Vec::new(),
+    };
     let salt = agents
         .iter()
         .rev()
