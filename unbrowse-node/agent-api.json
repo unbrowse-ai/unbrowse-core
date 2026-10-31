@@ -138,8 +138,11 @@
         "route": {
           "type": "string"
         },
-        "entry": {
-          "type": "string"
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "staked": {
           "type": "number"
@@ -159,7 +162,7 @@
       },
       "required": [
         "route",
-        "entry",
+        "entries",
         "staked",
         "counts",
         "lapse",
@@ -2556,8 +2559,11 @@
         "lapse": {
           "type": "integer"
         },
-        "via": {
-          "type": "string"
+        "checked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "cooling": {
           "type": "number"
@@ -2572,7 +2578,7 @@
         "earned",
         "last_check",
         "lapse",
-        "via",
+        "checked",
         "cooling",
         "cool_until"
       ],

@@ -32,16 +32,33 @@ mod typed {
 }
 
 /// How a listing is priced: by the contributor's detail fee on Settlement, one fee for every entry it lists, read at
-/// call time. The listing commits to the schedule, not to a number the contributor moves each epoch.
+/// call time, and never under `amount`, the listed price, in USDC's smallest unit as a decimal string: the least a use
+/// pays, and what a check is held to (R6.29). The contract reads it from the terms in full (`FraudCourt.priceOf`),
+/// which canonical JSON puts first in the price object. A listing with no amount, from before, lists no price a check
+/// can be held to, and its terms hash as they always did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Price {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
     pub kind: String,
     pub currency: String,
 }
 
 impl Default for Price {
     fn default() -> Self {
-        Self { kind: "detail_fee".into(), currency: "USDC".into() }
+        Self { amount: None, kind: "detail_fee".into(), currency: "USDC".into() }
+    }
+}
+
+impl Price {
+    /// The detail fee, listed at `amount` units of USDC.
+    pub fn listed(amount: alloy::primitives::U256) -> Self {
+        Self { amount: Some(amount.to_string()), ..Self::default() }
+    }
+
+    /// The listed price in USDC's smallest unit, if the listing names one.
+    pub fn units(&self) -> Option<alloy::primitives::U256> {
+        self.amount.as_deref().and_then(|a| a.parse().ok())
     }
 }
 
@@ -94,9 +111,14 @@ pub fn bounded_shape(shape: Option<Value>) -> Option<Value> {
 }
 
 impl SignedListing {
+    /// The terms in full, as their canonical bytes: what a check carries for the contract to read the price from.
+    pub fn terms_bytes(&self) -> Vec<u8> {
+        recipe::canonical_json(&serde_json::to_value(&self.terms).unwrap_or_default())
+    }
+
     /// The commitment to the terms the signature covers: the hash of their canonical bytes.
     pub fn terms_hash(&self) -> FixedBytes<32> {
-        keccak256(recipe::canonical_json(&serde_json::to_value(&self.terms).unwrap_or_default()))
+        keccak256(self.terms_bytes())
     }
 
     /// The EIP-712 digest the owner key signs.
@@ -211,7 +233,11 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     if entry.domain_hash != chain::domain_hash(&p.listing.site) {
         return Err("the entry is for another site".into());
     }
-    Ok(Verified { proven: p.clone(), contributor, fee: entry.fee, root_block })
+    // A use pays the fee the chain has now, never under the price the listing lists (R6.29): a contributor that lowers
+    // its fee below it still lists that price, and a use at it is a check.
+    let decimals = chain.deployed()?.usdc_decimals;
+    let listed = p.listing.terms.price.units().map(|u| chain::usdc_f(u, decimals)).unwrap_or(0.0);
+    Ok(Verified { proven: p.clone(), contributor, fee: entry.fee.max(listed), root_block })
 }
 
 // ---- this node's own listings ----
@@ -304,9 +330,18 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
     let bytes = recipe::canonical(recipe);
     let content_id = recipe::save_body(&bytes)?;
     let agent_id = own_identity(chain, keys, name).await?;
+    // The fee now is the listed price: the least a use pays and what a check is held to (R6.29).
+    let fee = chain::fee_of(chain, keys).await?;
+    let price = if fee > 0.0 { Price::listed(d.fee_units(fee)) } else { Price::default() };
+    let terms = Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price };
     let _held = BOOK.lock().await;
     let mut book: Book = store::read_json_strict(&book_path(&d))?;
-    if let Some((version, supersedes)) = book.next_version(route_id, &content_id) {
+    // The same body on terms that changed (a listing from before listed no price) is listed again as a new version.
+    let next = book.next_version(route_id, &content_id).or_else(|| {
+        let k = book.latest(route_id)?;
+        (k.listing.terms != terms).then(|| (k.listing.version + 1, Some(k.listing.content_id.clone())))
+    });
+    if let Some((version, supersedes)) = next {
         let listing = SignedListing {
             route_id: route_id.into(),
             site: recipe.site.clone(),
@@ -314,7 +349,7 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
             agent_id,
             version,
             supersedes,
-            terms: Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price: Price::default() },
+            terms,
             sig: String::new(),
         }
         .signed(&chain::owner_signer(keys)?, &domain)?;
