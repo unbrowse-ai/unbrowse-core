@@ -396,6 +396,7 @@ export type Settings = {
   share_routes: ShareMode;
   share_notice_seen: boolean;
   share_previewed: boolean;
+  share_preview_told: number | null;
   list_per_day?: number;
   private_network: boolean;
   terms_accepted: string | null;
@@ -891,6 +892,7 @@ export interface OwnerCommandTypes {
         share_routes?: ShareMode | boolean;
         share_notice_seen?: boolean;
         share_previewed?: boolean;
+        share_preview_told?: number | null;
         list_per_day?: number | null;
         private_network?: boolean;
         terms_accepted?: string | null;

@@ -89,6 +89,15 @@ fn usage(r: &Route) -> (u64, u32, u64) {
     (r.stats.passed, r.stats.pass_days, r.stats.last_at.unwrap_or(0))
 }
 
+/// How long after the node told the owner which routes it will share (in its activity log and output) the first
+/// listing goes ahead when the owner hasn't looked: a node run from a shell alone is never stuck waiting.
+pub const PREVIEW_GRACE_SECS: u64 = 86_400;
+
+/// Whether the owner has been shown what the node shares: they looked (`share_status`), or were told a day ago.
+pub fn preview_done(s: &Settings, now: u64) -> bool {
+    s.share_previewed || s.share_preview_told.is_some_and(|t| now >= t + PREVIEW_GRACE_SECS)
+}
+
 /// What the owner is told once, before the first payout from a listed route (R1.35, R6.8): the bond fills from
 /// payouts, so it needs nothing up front.
 pub const BOND_NOTE: &str = "Earning needs nothing up front: until your bond is full, up to half of each payout fills it in UNB, and the rest is paid in USDC.";
@@ -123,7 +132,7 @@ pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>,
                 runs_needed: RUNS_EARNED,
             })
         });
-        let w = w.or_else(|| (!s.share_previewed).then_some(Waiting::Preview));
+        let w = w.or_else(|| (!preview_done(s, store::now())).then_some(Waiting::Preview));
         match w {
             Some(w) => {
                 standing.insert(r.id.clone(), w);
@@ -204,7 +213,8 @@ async fn blocked(node: &Node) -> Option<Blocked> {
 /// One pass of the background loop: lists the routes this pass may, most used first. What it listed.
 pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     let s = store::load_settings();
-    let (ready, _) = plan(&store::load_routes(), &s, signed_in_since());
+    let (ready, standing) = plan(&store::load_routes(), &s, signed_in_since());
+    tell_preview(&s, &standing);
     let now = store::now();
     let ready: Vec<String> = {
         let st = state();
@@ -301,6 +311,38 @@ pub struct RouteView {
 /// When the owner signed in on this node, if they have.
 fn signed_in_since() -> Option<u64> {
     crate::link::signed_in_now().map(|l| l.linked)
+}
+
+/// Tells the owner once, in the activity log and the node's output, which routes it will share, when some are waiting
+/// on the preview and the owner hasn't looked: listing goes ahead `PREVIEW_GRACE_SECS` later unless they keep them
+/// private (R2.8, R2.14a).
+fn tell_preview(s: &Settings, standing: &HashMap<String, Waiting>) {
+    if s.share_previewed || s.share_preview_told.is_some() {
+        return;
+    }
+    let mut waiting: Vec<&String> = standing.iter().filter(|(_, w)| **w == Waiting::Preview).map(|(id, _)| id).collect();
+    if waiting.is_empty() {
+        return;
+    }
+    waiting.sort();
+    let list = waiting.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+    let note = format!("These routes will be shared in a day: {list}. `unbrowse-node share route <id> off`, or My routes in the window, keeps one private; `unbrowse-node share` shows them all.");
+    eprintln!("sharing: {note}");
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "Node".into(),
+        site: String::new(),
+        what: "Routes it will share".into(),
+        kind: "share".into(),
+        result: "waiting".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(note),
+    });
+    let mut s = store::load_settings();
+    s.share_preview_told = Some(store::now());
+    let _ = store::save_settings(&s);
 }
 
 /// The owner has seen which routes the node will share (`share_status`): the first listing may go (R2.8).
@@ -435,6 +477,18 @@ mod tests {
 
     /// Signed in before every route in these tests was learned (`learned_at` 1).
     const SIGNED_IN: Option<u64> = Some(0);
+
+    /// The first listing waits for the owner to see what is shared, or for a day after the node told them: a node run
+    /// from a shell alone isn't stuck.
+    #[test]
+    fn the_preview_is_seen_or_told_a_day_before() {
+        let now = 1_000_000;
+        let s = Settings { share_previewed: false, ..mode(ShareMode::Used) };
+        assert!(!preview_done(&s, now));
+        assert!(!preview_done(&Settings { share_preview_told: Some(now - 60), ..s.clone() }, now), "told a minute ago");
+        assert!(preview_done(&Settings { share_preview_told: Some(now - PREVIEW_GRACE_SECS), ..s.clone() }, now), "told a day ago");
+        assert!(preview_done(&Settings { share_previewed: true, ..s }, now), "looked");
+    }
 
     /// A route learned from the owner's own browsing is listed by default after sign-in like any other (spec §72.1),
     /// and the owner can keep it private.

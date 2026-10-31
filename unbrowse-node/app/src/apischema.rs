@@ -354,6 +354,7 @@ pub fn settings(taking: bool) -> Value {
         "share_routes": if taking { json!({ "anyOf": [r("ShareMode"), yes] }) } else { r("ShareMode") },
         "share_notice_seen": yes,
         "share_previewed": yes,
+        "share_preview_told": { "type": ["integer", "null"] },
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },

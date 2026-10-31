@@ -798,6 +798,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     share_routes: Union[ShareMode, bool]
     share_notice_seen: bool
     share_previewed: bool
+    share_preview_told: Optional[int]
     list_per_day: Optional[int]
     private_network: bool
     terms_accepted: Optional[str]
@@ -845,6 +846,7 @@ class _SettingsRequired(TypedDict):
     share_routes: ShareMode
     share_notice_seen: bool
     share_previewed: bool
+    share_preview_told: Optional[int]
     private_network: bool
     terms_accepted: Optional[str]
     peer_network: bool

@@ -180,9 +180,13 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "shareStatus",
         sdk_py: "share_status",
         // Reading it is how the owner sees which routes the node will share; the first listing waits for that (R2.8).
+        // It counts only once the owner has signed in and a route is waiting to be shared: before sign-in every route
+        // reads as local, which shows nothing about what will be shared.
         run: |_, _| Box::pin(async move {
             let v = autolist::view();
-            autolist::previewed();
+            if crate::link::signed_in_now().is_some() && v.routes.iter().any(|r| r.standing == autolist::Waiting::Preview) {
+                autolist::previewed();
+            }
             out(v)
         }),
     },

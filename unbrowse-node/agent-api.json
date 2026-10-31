@@ -2641,6 +2641,12 @@
         "share_previewed": {
           "type": "boolean"
         },
+        "share_preview_told": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "list_per_day": {
           "type": "integer"
         },
@@ -2715,6 +2721,7 @@
         "share_routes",
         "share_notice_seen",
         "share_previewed",
+        "share_preview_told",
         "private_network",
         "terms_accepted",
         "peer_network",
@@ -5340,6 +5347,12 @@
               },
               "share_previewed": {
                 "type": "boolean"
+              },
+              "share_preview_told": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "list_per_day": {
                 "type": [
