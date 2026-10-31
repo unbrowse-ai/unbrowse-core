@@ -41,7 +41,7 @@ USDC=$(create USDC "constructor(uint8)" 6)
 UNB=$(create UNB)
 POOL=$(create UnbPool "constructor(address,address)" $USDC $UNB)
 ANCHORS=0x00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16
-SET=$(create LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64)" $USDC $UNB 86400 50000000000000000000000 250000000000000000000000 30 $SPONSOR $POOL $ANCHORS 14)
+SET=$(create LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64,address)" $USDC $UNB 86400 50000000000000000000000 250000000000000000000000 30 $SPONSOR $POOL $ANCHORS 14 $REG)
 
 # One sponsored write: the node signs execute([call]) at its nonce, the sponsor sends it to the node's address.
 CALL_T="(address,uint256,bytes)[]"
