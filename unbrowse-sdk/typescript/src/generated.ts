@@ -217,6 +217,39 @@ export type Passkey = {
 export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
 export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
+export type ReportContents = {
+  kind: "wrong_data" | "false_success" | "failed" | "slow" | "confusing" | "other";
+  summary?: string;
+  expected?: string;
+  got?: string;
+  goal?: string;
+  error?: string;
+  url?: string;
+  tool?: "unbrowse_search" | "unbrowse_do" | "unbrowse_browse" | "unbrowse_logins" | "unbrowse_call" | "unbrowse_whoami";
+  route?: ReportRoute;
+  last_error?: ReportLastError;
+  version: string;
+  os: string;
+  source: "agent" | "node";
+};
+export type ReportLastError = {
+  tool: "unbrowse_search" | "unbrowse_do" | "unbrowse_browse" | "unbrowse_logins" | "unbrowse_call" | "unbrowse_whoami";
+  class: string;
+  error?: string;
+};
+export type ReportResult = {
+  report: "sent" | "queued" | "already_sent" | "limited" | "off" | "refused";
+  fingerprint: string;
+  scrubbed: Record<string, number>;
+  contents: ReportContents;
+  public: string;
+  next: string;
+  why?: string;
+  issue?: string;
+  new_issue?: boolean;
+  reports?: number;
+};
+export type ReportRoute = { method: string; host: string; path: string; inputs: string[]; write: boolean; steps: number };
 export type Restored = { address: string; previous: string | null };
 export type Retry = "as_is" | "check_first" | "never";
 export type Route =
@@ -260,6 +293,7 @@ export type Settings = {
   peer_network: boolean;
   light: boolean;
   auto_update: boolean;
+  update_channel: "stable" | "canary" | null;
   passkeys: boolean;
   passkeys_never: string[];
   chain: string;
@@ -316,6 +350,8 @@ export type UpdateStatus = {
   checking: boolean;
   ready: string | null;
   error: string | null;
+  channel: string | null;
+  halted: string | null;
 };
 export type VaultImport = { added: number; codes: number; known: number; skipped: { why: string; count: number }[] };
 export type VaultLogin = {
@@ -403,6 +439,29 @@ export interface AgentPrimitives {
     args: Record<string, never>;
     result: Whoami;
   };
+  unbrowse_report: {
+    args: {
+      /** wrong_data: a result for another thing than asked. false_success: ok: true with a block, captcha, error page or no data. failed: a call failed or needed a workaround. slow, confusing, other. */
+      kind: "wrong_data" | "false_success" | "failed" | "slow" | "confusing" | "other";
+      /** One line: what went wrong, e.g. 'unbrowse_do for github.com/superdesigndev/treg returned firecrawl/firecrawl'. */
+      summary: string;
+      /** What you asked for or expected. */
+      expected: string;
+      /** What came back instead, trimmed. No personal data. */
+      got: string;
+      /** The route the problem is with, when you have its id. */
+      route_id?: string;
+      /** The goal you gave unbrowse_do, if it's part of the problem. */
+      goal?: string;
+      /** The page you gave; only its scheme, host and path are kept. */
+      url?: string;
+      /** The tool whose answer was wrong. */
+      tool?: "unbrowse_search" | "unbrowse_do" | "unbrowse_browse" | "unbrowse_logins" | "unbrowse_call" | "unbrowse_whoami";
+      /** The error the node gave, if there was one. */
+      error?: string;
+    };
+    result: ReportResult;
+  };
 }
 export type PrimitiveArgs<P extends keyof AgentPrimitives> = AgentPrimitives[P]["args"];
 export type PrimitiveResult<P extends keyof AgentPrimitives> = AgentPrimitives[P]["result"];
@@ -427,6 +486,7 @@ export const PRIMITIVES = {
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },
+  unbrowse_report: { tool: "unbrowse_report", method: "POST", path: "/v1/report", renamed: [], args: ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], required: ["kind", "summary", "expected", "got"], sdk: ["report"], cli: "report" },
 } as const satisfies Record<keyof AgentPrimitives, PrimitiveSpec>;
 
 /**
@@ -616,6 +676,10 @@ export interface OwnerCommandTypes {
     args: { amount: number };
     result: string;
   };
+  restart: {
+    args: Record<string, never>;
+    result: { into: string };
+  };
   routes: {
     args: Record<string, never>;
     result: KeptRoute[];
@@ -642,6 +706,7 @@ export interface OwnerCommandTypes {
         peer_network?: boolean;
         light?: boolean;
         auto_update?: boolean;
+        update_channel?: "stable" | "canary" | null;
         passkeys?: boolean;
         passkeys_never?: string[];
         chain?: string;
@@ -684,6 +749,10 @@ export interface OwnerCommandTypes {
   unlink: {
     args: Record<string, never>;
     result: Record<string, never>;
+  };
+  update_now: {
+    args: Record<string, never>;
+    result: UpdateStatus;
   };
   update_status: {
     args: Record<string, never>;
@@ -742,7 +811,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */
-export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agents_list: "sent", agents_spend: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", choose_browser: "sent", claim_now: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", faucet: "sent", forget_session: "sent", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_start: "sent", link_status: "sent", list_route: "sent", node_info: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", request_unbond: "sent", request_withdraw: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", unbond: "sent", unlink: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", wallet: "sent", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agents_list: "sent", agents_spend: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", choose_browser: "sent", claim_now: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", faucet: "sent", forget_session: "sent", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_start: "sent", link_status: "sent", list_route: "sent", node_info: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", unbond: "sent", unlink: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", wallet: "sent", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -953,6 +1022,11 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"request_withdraw">>("request_withdraw", { amount });
   }
 
+  /** Restarts the node once no call is under way: into the newest release unpacked here, else the same one. */
+  restart(): Promise<{ into: string }> {
+    return this.command<OwnerResult<"restart">>("restart");
+  }
+
   /** Every route the node keeps, with its steps, its record of calls and its listing. */
   routes(): Promise<KeptRoute[]> {
     return this.command<OwnerResult<"routes">>("routes");
@@ -1006,6 +1080,11 @@ export abstract class OwnerCommands {
   /** Forgets the owner's signature, leaving the wallet itself untouched. */
   unlink(): Promise<Record<string, never>> {
     return this.command<OwnerResult<"unlink">>("unlink");
+  }
+
+  /** Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way. */
+  updateNow(): Promise<UpdateStatus> {
+    return this.command<OwnerResult<"update_now">>("update_now");
   }
 
   /** The node's own updates: the version running, the newest out, and one waiting to restart into. */

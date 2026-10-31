@@ -72,7 +72,7 @@ code is what runs, and these docs describe the code.
 | [unbrowse-settlement/README.md](../unbrowse-settlement/README.md), [MIGRATION.md](../unbrowse-settlement/MIGRATION.md) | The contracts, and how they came to be as they are |
 | [unbrowse-browser/README.md](../unbrowse-browser/README.md), [FORK.md](../unbrowse-browser/FORK.md) | The browser engine the node links, and what the fork changes |
 | [unbrowse-sdk/README.md](../unbrowse-sdk/README.md) | The TypeScript and Python clients and the `unbrowse` command |
-| [unbrowse-telemetry/README.md](../unbrowse-telemetry/README.md) | The worker that takes nodes' anonymous usage events |
+| [unbrowse-telemetry/README.md](../unbrowse-telemetry/README.md) | The worker that takes nodes' anonymous usage events, and files their scrubbed bug reports as public GitHub issues |
 | [skills/README.md](../skills/README.md) | The agent skills |
 | [antithesis/](../antithesis) | The Antithesis harness: [antithesis/AGENTS.md](../antithesis/AGENTS.md) for its layout, `antithesis/scratchbook/` for the system analysis and the property catalog |
 

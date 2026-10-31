@@ -113,10 +113,12 @@ function updates(u: UpdateStatus | null, on: boolean) {
   if (!on) return `Off: the node stays at version ${u.running}.`;
   if (!u.enabled) return `Version ${u.running} was built from source, so it doesn't update itself.`;
   if (u.ready) return `Version ${u.ready} is ready: the node restarts into it once no call is running.`;
+  if (u.halted) return `Running ${u.running}. Unbrowse has paused new releases: ${u.halted}`;
   if (u.checking) return "Checking for a newer release…";
   if (u.error) return `The last check failed: ${u.error}`;
-  if (u.latest && u.latest !== u.running) return `Running ${u.running}; ${u.latest} is the latest.`;
-  return `Up to date: version ${u.running}. New releases are checked against Unbrowse's signature before they run.`;
+  const channel = u.channel ? ` on ${u.channel}` : "";
+  if (u.latest && u.latest !== u.running) return `Running ${u.running}; ${u.latest} is the latest${channel}.`;
+  return `Up to date: version ${u.running}${channel}. New releases are checked against Unbrowse's signatures before they run.`;
 }
 
 /** What each sharing mode does, in a line. */

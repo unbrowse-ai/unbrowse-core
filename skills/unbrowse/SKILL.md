@@ -164,6 +164,28 @@ if (r.how === "browse") {
 }
 ```
 
+## When something's wrong
+
+Report a problem with Unbrowse itself once, with `unbrowse_report`, then carry on with the task (use the workaround
+you found, or tell the user what didn't work). Report when:
+
+- a result is for a different thing than you asked: another repo, item, account or page (`wrong_data`);
+- `ok: true` came back with a block page, a captcha, a login wall, an error message or no data (`false_success`);
+- a call failed, or you needed a workaround to get the data (`failed`);
+- a call was far slower than it should be (`slow`), or the node's answer or error was wrong or confusing
+  (`confusing`).
+
+```
+unbrowse_report  kind: "wrong_data"
+                 summary: "unbrowse_do for github.com/superdesigndev/treg returned firecrawl/firecrawl"
+                 expected: "treg's stars"   got: "firecrawl/firecrawl's stars, ok: true"   route_id: "<the route's id>"
+```
+
+Once per distinct problem: the node counts repeats. Never report a site that is simply down or a page that doesn't
+have what you want, and never put personal data in a report: describe the problem, not the user's content. The
+report becomes a public GitHub issue. The node scrubs it and the reply shows exactly what was filed, and whether it was
+`sent` (with the issue), `queued` (sent later), `already_sent` or `off`.
+
 ## When it fails
 
 - `the node is paused by its owner`: wait, or ask the owner.

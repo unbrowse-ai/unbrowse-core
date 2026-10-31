@@ -499,6 +499,82 @@ class Pricing(TypedDict):
     lines: int
 
 
+class _ReportArgsRequired(TypedDict):
+    kind: Literal["wrong_data", "false_success", "failed", "slow", "confusing", "other"]
+    """wrong_data: a result for another thing than asked. false_success: ok: true with a block, captcha, error page or no data. failed: a call failed or needed a workaround. slow, confusing, other."""
+    summary: str
+    """One line: what went wrong, e.g. 'unbrowse_do for github.com/superdesigndev/treg returned firecrawl/firecrawl'."""
+    expected: str
+    """What you asked for or expected."""
+    got: str
+    """What came back instead, trimmed. No personal data."""
+
+
+class ReportArgs(_ReportArgsRequired, total=False):
+    route_id: str
+    """The route the problem is with, when you have its id."""
+    goal: str
+    """The goal you gave unbrowse_do, if it's part of the problem."""
+    url: str
+    """The page you gave; only its scheme, host and path are kept."""
+    tool: Literal["unbrowse_search", "unbrowse_do", "unbrowse_browse", "unbrowse_logins", "unbrowse_call", "unbrowse_whoami"]
+    """The tool whose answer was wrong."""
+    error: str
+    """The error the node gave, if there was one."""
+
+
+class _ReportContentsRequired(TypedDict):
+    kind: Literal["wrong_data", "false_success", "failed", "slow", "confusing", "other"]
+    version: str
+    os: str
+    source: Literal["agent", "node"]
+
+
+class ReportContents(_ReportContentsRequired, total=False):
+    summary: str
+    expected: str
+    got: str
+    goal: str
+    error: str
+    url: str
+    tool: Literal["unbrowse_search", "unbrowse_do", "unbrowse_browse", "unbrowse_logins", "unbrowse_call", "unbrowse_whoami"]
+    route: ReportRoute
+    last_error: ReportLastError
+
+
+_ReportLastErrorRequired = TypedDict('_ReportLastErrorRequired', {'tool': 'Literal["unbrowse_search", "unbrowse_do", "unbrowse_browse", "unbrowse_logins", "unbrowse_call", "unbrowse_whoami"]', 'class': 'str'})
+ReportLastError = TypedDict('ReportLastError', {'error': 'str'}, total=False)  # and _ReportLastErrorRequired's
+
+
+class _ReportResultRequired(TypedDict):
+    report: Literal["sent", "queued", "already_sent", "limited", "off", "refused"]
+    fingerprint: str
+    scrubbed: Dict[str, int]
+    contents: ReportContents
+    public: str
+    next: str
+
+
+class ReportResult(_ReportResultRequired, total=False):
+    why: str
+    issue: str
+    new_issue: bool
+    reports: int
+
+
+class ReportRoute(TypedDict):
+    method: str
+    host: str
+    path: str
+    inputs: List[str]
+    write: bool
+    steps: int
+
+
+class RestartResult(TypedDict):
+    into: str
+
+
 class Restored(TypedDict):
     address: str
     previous: Optional[str]
@@ -577,6 +653,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     peer_network: bool
     light: bool
     auto_update: bool
+    update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
     chain: str
@@ -619,6 +696,7 @@ class _SettingsRequired(TypedDict):
     peer_network: bool
     light: bool
     auto_update: bool
+    update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
     chain: str
@@ -750,6 +828,8 @@ class UpdateStatus(TypedDict):
     checking: bool
     ready: Optional[str]
     error: Optional[str]
+    channel: Optional[str]
+    halted: Optional[str]
 
 
 class VaultImport(TypedDict):
@@ -850,6 +930,7 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
+    "unbrowse_report": {"tool": "unbrowse_report", "method": "POST", "path": "/v1/report", "renamed": [], "args": ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], "required": ["kind", "summary", "expected", "got"], "sdk": ["report"], "cli": "report"},
 }
 
 
@@ -918,6 +999,7 @@ OWNER_WEB: Dict[str, str] = {
     "post_bond": "sent",
     "request_unbond": "sent",
     "request_withdraw": "sent",
+    "restart": "sent",
     "routes": "sent",
     "routes_on_chain": "sent",
     "save_settings": "sent",
@@ -929,6 +1011,7 @@ OWNER_WEB: Dict[str, str] = {
     "sites": "sent",
     "unbond": "sent",
     "unlink": "sent",
+    "update_now": "sent",
     "update_status": "sent",
     "vault_add": "sent",
     "vault_code": "sent",
@@ -1119,6 +1202,10 @@ class OwnerCommands:
         """Asks to take USDC out of the deposit, which withdraw completes two epochs later."""
         return self.command("request_withdraw", {"amount": amount})
 
+    def restart(self) -> RestartResult:
+        """Restarts the node once no call is under way: into the newest release unpacked here, else the same one."""
+        return self.command("restart")
+
     def routes(self) -> List[KeptRoute]:
         """Every route the node keeps, with its steps, its record of calls and its listing."""
         return self.command("routes")
@@ -1162,6 +1249,10 @@ class OwnerCommands:
     def unlink(self) -> Dict[str, Any]:
         """Forgets the owner's signature, leaving the wallet itself untouched."""
         return self.command("unlink")
+
+    def update_now(self) -> UpdateStatus:
+        """Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way."""
+        return self.command("update_now")
 
     def update_status(self) -> UpdateStatus:
         """The node's own updates: the version running, the newest out, and one waiting to restart into."""
