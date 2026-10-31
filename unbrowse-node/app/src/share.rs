@@ -14,6 +14,11 @@
 //! and paid for (R7.18). Which providers a caller still asks, and which entries served nothing lately, it keeps in
 //! `Share`, saved under the node's home on every change (`Share::kept`): a restart still skips them, rather than
 //! learning again, one timeout each, which providers are gone.
+//!
+//! A delist or a reprice reaches the nodes that keep a copy or serve the site in seconds (`announce`, `on_change`): the
+//! contributor's node says so on the site's topic, and each node that watches it (`watch`) reads the chain again at
+//! once for the entries it names. The chain stays the truth: a notice makes a node read it, never changes anything by
+//! itself, and a node that heard nothing still reads it within `LIVE_FOR`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -22,7 +27,7 @@ use std::time::{Duration, Instant};
 use alloy::primitives::{Address, FixedBytes};
 use unbrowse_learn::egress::Egress;
 use unbrowse_learn::Class;
-use unbrowse_net::{Bodies, FetchError, PeerId, Providers, Registry, Standing};
+use unbrowse_net::{Bodies, Change, ChangeKind, FetchError, Heard, PeerId, Providers, Registry, Standing};
 
 use crate::{chain, listing, network, peers, recipe, store, Node};
 
@@ -42,6 +47,9 @@ pub struct Share {
     /// why: an entry that lists one is skipped, never paid for. Its providers served it, so it isn't dark; it is the
     /// body that is bad, and a version never changes (R2.6).
     refused: Mutex<HashMap<String, String>>,
+    /// When a change notice last made the node read the chain for each entry: a notice within `RECHECK_AFTER` of the
+    /// last read is one the read already answered.
+    rechecked: Mutex<HashMap<FixedBytes<32>, Instant>>,
 }
 
 /// The files the two schedules are kept in, under the node's home.
@@ -671,7 +679,145 @@ pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), 
     store::save_route(route)?;
     provide(node, &f.content_id, false).await;
     trim(node).await;
+    // A copy kept is a route whose delist this node must hear of.
+    watch(node).await;
     Ok(())
+}
+
+// ---- change notices ----
+
+/// How soon after a change notice made the node read the chain for an entry another may make it read again.
+const RECHECK_AFTER: Duration = Duration::from_secs(2);
+
+/// The sites whose change notices this node watches: those it lists live routes for, so it is on the topic its own
+/// notices go out on; those it keeps another contributor's body for; and those it holds routes for.
+pub fn watched_sites() -> Vec<String> {
+    let mut sites: Vec<String> = store::load_routes()
+        .into_iter()
+        .filter(|r| r.fetched.is_some() || r.listing.as_ref().is_some_and(|l| l.live))
+        .map(|r| r.site)
+        .chain(store::load_held().into_iter().map(|h| h.site))
+        .collect();
+    sites.sort();
+    sites.dedup();
+    sites
+}
+
+/// Watches the sites `watched_sites` names, and no others.
+pub async fn watch(node: &Node) {
+    if let Some(net) = node.net.get() {
+        if let Err(e) = net.watch(watched_sites()).await {
+            eprintln!("peers: couldn't watch the sites this node keeps routes for: {e}");
+        }
+    }
+}
+
+/// The notices that say this node changed `entries` on the chain, each `(site, entry)`: one a site, at most
+/// `MAX_CHANGED` entries each.
+fn notices(kind: ChangeKind, entries: Vec<(String, FixedBytes<32>)>) -> Vec<Change> {
+    let mut by_site: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (site, entry) in entries {
+        let Some(site) = unbrowse_net::site_of(&site) else { continue };
+        let ids = by_site.entry(site).or_default();
+        let id = format!("{entry:#x}");
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    by_site
+        .into_iter()
+        .flat_map(|(site, ids)| ids.chunks(unbrowse_net::changes::MAX_CHANGED).map(|c| Change::now(&site, kind, c.to_vec())).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Says on each site's topic that this node changed `entries` on the chain, once the change has landed there: the
+/// nodes that keep or serve them read the chain again now rather than within `LIVE_FOR`. It runs in the background:
+/// a node that hears nothing reads the chain on its own schedule, so a notice that doesn't go out costs only time.
+pub fn announce(node: &Node, kind: ChangeKind, entries: Vec<(String, FixedBytes<32>)>) {
+    let Some(net) = node.net.get().cloned() else { return };
+    let notices = notices(kind, entries);
+    tokio::spawn(async move {
+        for c in notices {
+            let site = c.site.clone();
+            if let Err(e) = net.publish_change(c).await {
+                eprintln!("peers: couldn't tell the nodes watching {site}: {e}");
+            }
+        }
+    });
+}
+
+/// Says on their sites' topics that this node's fee changed, which every entry it lists live charges.
+pub fn announce_reprice(node: &Node) {
+    let entries = store::load_routes()
+        .into_iter()
+        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live))
+        .map(|r| (r.site, chain::entry_id(&r.id)))
+        .collect();
+    announce(node, ChangeKind::Repriced, entries);
+}
+
+/// A change notice from a node that counts: the chain is read again, now, for each entry it names that this node keeps
+/// a copy of or holds. A kept copy whose entry is delisted is dropped (`still_listed`); a held route whose entry is
+/// delisted is released, and one still live takes the fee the chain shows. Whatever the notice says, only what the
+/// chain says changes anything, so a notice for an entry still live, or one this node has nothing of, changes nothing.
+pub async fn on_change(node: &Node, heard: Heard) {
+    let now = Instant::now();
+    for id in &heard.change.entries {
+        let Ok(entry) = id.parse::<FixedBytes<32>>() else { continue };
+        {
+            let mut rechecked = node.share.rechecked.lock().unwrap_or_else(|e| e.into_inner());
+            if rechecked.get(&entry).is_some_and(|at| now.saturating_duration_since(*at) < RECHECK_AFTER) {
+                continue;
+            }
+            rechecked.insert(entry, now);
+            if rechecked.len() > unbrowse_net::MAX_KEPT {
+                rechecked.retain(|_, at| now.saturating_duration_since(*at) < RECHECK_AFTER);
+            }
+        }
+        for r in store::load_routes().into_iter().filter(|r| r.fetched.as_ref().is_some_and(|f| f.entry_id.parse::<FixedBytes<32>>().ok() == Some(entry))) {
+            node.share.forget_live(entry);
+            let read = store::Route { write: false, ..r };
+            if still_listed(node, &read).await == Err(NotRun::Delisted) {
+                eprintln!("peers: {} said its route {id} is delisted, and the chain agrees: the copy this node kept is dropped", heard.identity);
+            }
+        }
+        recheck_held(node, entry).await;
+    }
+}
+
+/// Reads the chain for a held route's entry: one delisted is released and no longer held, one still live takes the fee
+/// the chain shows. A chain that can't be read leaves it as it is.
+async fn recheck_held(node: &Node, entry: FixedBytes<32>) {
+    let held = store::load_held();
+    let Some(h) = held.iter().find(|h| h.entry_id.parse::<FixedBytes<32>>().ok() == Some(entry)).cloned() else { return };
+    let Ok(on_chain) = chain::entry_by_hash(&node.chain, entry).await else { return };
+    let mut held = held;
+    match on_chain {
+        Some((_, e)) if e.live => {
+            if (h.fee - e.fee).abs() < 1e-12 {
+                return;
+            }
+            for x in held.iter_mut().filter(|x| x.entry_id == h.entry_id) {
+                x.fee = e.fee;
+            }
+        }
+        _ => {
+            let Ok(me) = chain::owner_address(node.keys.as_ref()) else { return };
+            held.retain(|x| x.entry_id != h.entry_id);
+            held.extend(peers::release_all(node, me, vec![h]).await);
+        }
+    }
+    let _ = store::save_held(&held);
+}
+
+/// Hands every change notice the network reads to `on_change`, one at a time, for as long as the network runs.
+pub fn hear_changes(node: Arc<Node>, net: &unbrowse_net::Net) {
+    let Some(mut heard) = net.changes() else { return };
+    tokio::spawn(async move {
+        while let Some(h) = heard.recv().await {
+            on_change(&node, h).await;
+        }
+    });
 }
 
 /// What happens to an entry's tries: a body served brings it back to the ranking, none sets it aside.
@@ -759,6 +905,23 @@ pub fn bound(route: &store::Route) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change is told once a site, every page of a site under its registrable name, each entry once, in notices that
+    /// fit the bound the network reads within.
+    #[test]
+    fn a_change_is_told_once_a_site_in_notices_within_the_bound() {
+        let e = |n: u64| FixedBytes::<32>::from(alloy::primitives::U256::from(n).to_be_bytes::<32>());
+        let mut entries = vec![("https://shop.example.com/items".to_string(), e(1)), ("example.com".to_string(), e(1)), ("other.example".to_string(), e(2))];
+        entries.extend((0..40).map(|n| ("www.example.com".to_string(), e(100 + n))));
+        entries.push(("not a site".to_string(), e(3)));
+        let told = notices(ChangeKind::Delisted, entries);
+        let sites: Vec<&str> = told.iter().map(|c| c.site.as_str()).collect();
+        assert_eq!(sites, ["example.com", "example.com", "other.example"]);
+        assert_eq!(told[0].entries.len() + told[1].entries.len(), 41, "each entry once");
+        for c in &told {
+            assert!(c.check(None, c.at).is_ok(), "{c:?}");
+        }
+    }
 
     /// An entry no provider served is off the ranking for the rest of that epoch and then one epoch, two, four and so
     /// on, doubling to 32; trying it again within an epoch counts that epoch once, and a body served brings it back.
@@ -1325,17 +1488,28 @@ mod tests {
         node: Arc<Node>,
         rt: Option<tokio::runtime::Runtime>,
         home: PathBuf,
+        /// The node as it ran before it came `back`: kept, since the chain it started runs on.
+        retired: Vec<Arc<Node>>,
     }
 
     impl Peer {
+        fn runtime(home: &Path) -> tokio::runtime::Runtime {
+            let h = home.to_path_buf();
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap()
+        }
+
         fn new(scratch: &Path, name: &str, api_port: u16) -> Peer {
             let home = scratch.join(name);
             std::fs::create_dir_all(&home).unwrap();
-            let h = home.clone();
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
-            let keys = unbrowse_core::MemoryStore::default();
+            let rt = Peer::runtime(&home);
+            let node = Peer::node(unbrowse_core::MemoryStore::default(), name, api_port);
+            Peer { node, rt: Some(rt), home, retired: vec![] }
+        }
+
+        /// A node under the key `keys` holds, or a new one.
+        fn node(keys: unbrowse_core::MemoryStore, name: &str, api_port: u16) -> Arc<Node> {
             let id = unbrowse_core::load_or_create(&keys).unwrap();
-            let node = Arc::new(Node {
+            Arc::new(Node {
                 keys: Box::new(keys),
                 identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
                 info: crate::NodeInfo { name: name.into(), version: "test".into(), api_port, dev: true },
@@ -1345,8 +1519,7 @@ mod tests {
                 events: crate::api::Events::default(),
                 net: std::sync::OnceLock::new(),
                 share: Share::default(),
-            });
-            Peer { node, rt: Some(rt), home }
+            })
         }
 
         /// Runs `f` on this node, in its own home.
@@ -1373,6 +1546,18 @@ mod tests {
         /// chain it started keeps running for the others.)
         fn leave(&mut self) {
             self.rt.take().unwrap().shutdown_background();
+        }
+
+        /// The node runs again, as itself, from the home it left, on the chain it was on: it still has to `join` the
+        /// network.
+        fn back(&mut self) {
+            let keys = unbrowse_core::MemoryStore::default();
+            let secret = unbrowse_core::KeyStore::get(self.node.keys.as_ref()).unwrap().unwrap();
+            unbrowse_core::KeyStore::set(&keys, &secret).unwrap();
+            let node = Peer::node(keys, &self.node.info.name, self.node.info.api_port);
+            self.retired.push(std::mem::replace(&mut self.node, node));
+            self.rt = Some(Peer::runtime(&self.home));
+            self.on(|n| async move { n.chain.start().await.expect("the same chain") });
         }
 
         /// Funds the node, and makes and authorises an agent key that may spend 100 UNB an epoch.
@@ -1778,17 +1963,59 @@ mod tests {
         let again = c.calls(&agent_c, &entry).expect_err("off the ranking");
         assert_eq!(again.0, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", again.1);
 
-        // a's owner delists the route. d kept a copy, and the chain showed the entry live when d fetched it: within
-        // LIVE_FOR, d still runs it from there. Once that has passed, d's next call asks the chain, hears it is
-        // delisted, sends the shop nothing and drops the copy.
-        let a_node = a.node.clone();
-        d.on(move |_| async move { chain::delist_entry(&a_node.chain, a_node.keys.as_ref(), "route-items", "Search items").await.unwrap() });
-        let r = d.calls(&agent_d, &entry).expect("within the bound");
+        // a comes back. d keeps a copy of a's route, so it watches the shop's site and meets a on its topic.
+        a.back();
+        a.join(door);
+        let site = unbrowse_net::site_of("shop.localtest.me").unwrap();
+        let d_peer = d.on(|n| async move { n.net.get().unwrap().peer_id() });
+        let met = {
+            let site = site.clone();
+            a.on(move |n| async move {
+                for _ in 0..90 {
+                    if n.net.get().unwrap().watchers(&site).await.contains(&d_peer) {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                false
+            })
+        };
+        assert!(met, "d watches the site with a");
+
+        // A notice alone changes nothing: a says the entry is delisted while the chain still lists it. d reads the
+        // chain again, finds it live, and still runs its copy.
+        {
+            let (site, entry) = (site.clone(), entry.clone());
+            a.on(move |n| async move { n.net.get().unwrap().publish_change(unbrowse_net::Change::now(&site, unbrowse_net::ChangeKind::Delisted, vec![entry])).await.unwrap() });
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let r = d.calls(&agent_d, &entry).expect("the chain still lists it");
         assert_eq!((r["ok"].clone(), r["network"]["cached"].clone()), (serde_json::json!(true), serde_json::json!(true)), "{r}");
         assert_eq!(shop.seen.lock().unwrap().len(), 5);
-        d.on(|n| async move { n.share.age_live(LIVE_FOR) });
+
+        // a's owner delists the route, and a's node says so on the site's topic. d kept a copy, and the chain showed
+        // the entry live moments ago, which it would take for LIVE_FOR: it hears of the delist and reads the chain at
+        // once instead, and drops the copy within seconds. Its next call sends the shop nothing.
+        let t = std::time::Instant::now();
+        a.on(|n| async move { crate::delist_route(&n, "route-items".into()).await.unwrap() });
+        let dropped = {
+            let entry = entry.clone();
+            d.on(move |_| async move {
+                for _ in 0..100 {
+                    if cached(&entry).is_none() {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                false
+            })
+        };
+        assert!(dropped, "d dropped its copy on hearing of the delist");
+        println!("d dropped its copy {:?} after a delisted", t.elapsed());
+        assert!(t.elapsed() < std::time::Duration::from_secs(15), "within seconds, not LIVE_FOR: {:?}", t.elapsed());
         let (status, why) = d.calls(&agent_d, &entry).expect_err("delisted");
-        assert_eq!(status, axum::http::StatusCode::GONE, "{why}");
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{why}");
+        assert!(why.contains("delisted"), "{why}");
         assert_eq!(shop.seen.lock().unwrap().len(), 5, "nothing reached the shop");
         let gone = {
             let entry = entry.clone();
