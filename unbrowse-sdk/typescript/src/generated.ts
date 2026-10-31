@@ -106,7 +106,13 @@ export type DoResult =
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
     }
-  | { how: "network"; entry: NetworkEntry; result: CallResult; route_failed?: RouteFailure }
+  | {
+      how: "network";
+      entry: NetworkEntry;
+      result: CallResult;
+      route_failed?: RouteFailure;
+      explored?: boolean;
+    }
   | {
       how: "browse";
       site: string;
@@ -116,6 +122,17 @@ export type DoResult =
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
     };
+export type EntryStanding = {
+  id: string;
+  contributor: string;
+  fee: number;
+  yours: boolean;
+  default: boolean;
+  unverified: boolean;
+  unavailable: boolean;
+  counted_uses: number;
+  pass_rate: number;
+};
 export type FetchedFrom = {
   entry_id: string;
   route_id: string;
@@ -186,7 +203,13 @@ export type KeptRouteInput = { name: string; secret: boolean; default: string | 
 export type LearnedRoute = { route_id: string; what: string; inputs: string[]; write: boolean };
 export type LinkStart = { url: string; opened: boolean; sponsor: number | null };
 export type Login = { ref: string; site: string; code?: string };
-export type NetworkEntry = { id: string; contributor: string; fee: number; listed_as: { site: string; what: string } };
+export type NetworkEntry = {
+  id: string;
+  contributor: string;
+  fee: number;
+  listed_as: { site: string; what: string };
+  reputation: Reputation;
+};
 export type NetworkSkipped = { entries: { entry_id: string; fee_usdc: number }[]; max_fetch_usdc: number; why: string };
 export type NewAgent = { agent: Agent; setup: string };
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean };
@@ -249,6 +272,14 @@ export type ReportResult = {
   reports?: number;
 };
 export type ReportRoute = { method: string; host: string; path: string; inputs: string[]; write: boolean; steps: number };
+export type Reputation = {
+  default: boolean;
+  unverified: boolean;
+  counted_uses: number;
+  pass_rate: number;
+  unavailable: boolean;
+  version: number;
+};
 export type Restored = { address: string; previous: string | null };
 export type Retry = "as_is" | "check_first" | "never";
 export type Route =
@@ -271,8 +302,10 @@ export type Route =
       listed_as: { site: string; what: string };
       unverified: string;
       over_max?: string;
+      reputation: Reputation;
     };
 export type RouteChain = { id: string; listed: boolean; live: boolean; fee: number; held: boolean };
+export type RouteEntries = { site: string; what: string; default: string | null; entries: EntryStanding[] };
 export type RouteFailure = { route_id: string; error: string | null } | { entry_id: string; error: string | null };
 export type RouteInput = { name: string; default: string | null; secret: boolean };
 export type Session = { host: string; cookies: number; updated: number | null };
@@ -578,6 +611,10 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: Browsers;
   };
+  entries: {
+    args: { site?: string };
+    result: RouteEntries[];
+  };
   faucet: {
     args: { amount: number };
     result: string;
@@ -796,7 +833,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */
-export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agents_list: "sent", agents_spend: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", choose_browser: "sent", claim_now: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", faucet: "sent", forget_session: "sent", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_start: "sent", link_status: "sent", list_route: "sent", node_info: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", request_unbond: "sent", request_withdraw: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", unbond: "sent", unlink: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", wallet: "sent", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agents_list: "sent", agents_spend: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", choose_browser: "sent", claim_now: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", entries: "sent", faucet: "sent", forget_session: "sent", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_start: "sent", link_status: "sent", list_route: "sent", node_info: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", request_unbond: "sent", request_withdraw: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", unbond: "sent", unlink: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", wallet: "sent", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -890,6 +927,11 @@ export abstract class OwnerCommands {
   /** Starts downloading Chrome for Testing for the node; a browser event says when it ends. */
   downloadBrowser(): Promise<Browsers> {
     return this.command<OwnerResult<"download_browser">>("download_browser");
+  }
+
+  /** Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's. */
+  entries(site?: string): Promise<RouteEntries[]> {
+    return this.command<OwnerResult<"entries">>("entries", { site });
   }
 
   /** Mints test USDC and test UNB to the owner, answering the transaction. */

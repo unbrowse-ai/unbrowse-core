@@ -82,7 +82,7 @@ guide is [`unbrowse-browser/AGENTS.md`](../unbrowse-browser/AGENTS.md); its test
 
 ## 3. The ignored tests
 
-Thirty tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, or the machine's
+Thirty-one tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, or the machine's
 real keystore. CI runs none of them.
 
 **Run them one per process**, one exact name per `cargo test`:
@@ -109,6 +109,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `pays_and_claims_on_a_local_chain` | `app/src/chain.rs` | Anvil; forks Arc testnet unless `UNBROWSE_DEVNET_FORK=none` | 8599 |
 | `pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc` | `app/src/chain.rs` | the same | 8598 |
 | `usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor` | `app/src/chain.rs` | Anvil | free |
+| `the_chain_shows_each_use_key_and_send_reputation_reads` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test) | free |
 | `a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest` | `app/src/chain.rs` | Anvil | free |
 | `a_live_network_runs_on_the_contracts_its_file_records` | `app/src/chain.rs` | two Anvils | 8594, 8595 |
 | `a_chain_the_node_did_not_start_is_never_taken_for_its_devnet` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` | 8597 |
