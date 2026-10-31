@@ -60,6 +60,6 @@ contract LeakGroth16Test is ListingsBase {
         emit log_named_uint("revealLeak gas, real Groth16 proof", g - gasleft());
         (uint256 filled,,,,,,) = s.bondOf(alice);
         assertEq(filled, 0);
-        assertTrue(st.takenDown(_id(BODY_ID)));
+        assertTrue(st.takenDown(st.takedownKey(alice, ls.routeKeyOf("a1b2c3"))));
     }
 }
