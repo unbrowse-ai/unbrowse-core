@@ -325,6 +325,7 @@ export type Settings = {
   peer_network: boolean;
   light: boolean;
   auto_update: boolean;
+  update_channel: "stable" | "canary" | null;
   passkeys: boolean;
   passkeys_never: string[];
   chain: string;
@@ -378,6 +379,8 @@ export type UpdateStatus = {
   checking: boolean;
   ready: string | null;
   error: string | null;
+  channel: string | null;
+  halted: string | null;
 };
 export type VaultImport = { added: number; codes: number; known: number; skipped: { why: string; count: number }[] };
 export type VaultLogin = {
@@ -707,6 +710,10 @@ export interface OwnerCommandTypes {
     args: { amount: number };
     result: string;
   };
+  restart: {
+    args: Record<string, never>;
+    result: { into: string };
+  };
   routes: {
     args: Record<string, never>;
     result: KeptRoute[];
@@ -733,6 +740,7 @@ export interface OwnerCommandTypes {
         peer_network?: boolean;
         light?: boolean;
         auto_update?: boolean;
+        update_channel?: "stable" | "canary" | null;
         passkeys?: boolean;
         passkeys_never?: string[];
         chain?: string;
@@ -775,6 +783,10 @@ export interface OwnerCommandTypes {
   unlink: {
     args: Record<string, never>;
     result: Record<string, never>;
+  };
+  update_now: {
+    args: Record<string, never>;
+    result: UpdateStatus;
   };
   update_status: {
     args: Record<string, never>;
@@ -833,7 +845,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */
-export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agents_list: "sent", agents_spend: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", choose_browser: "sent", claim_now: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", entries: "sent", faucet: "sent", forget_session: "sent", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_start: "sent", link_status: "sent", list_route: "sent", node_info: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", request_unbond: "sent", request_withdraw: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", unbond: "sent", unlink: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", wallet: "sent", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agents_list: "sent", agents_spend: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", choose_browser: "sent", claim_now: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", entries: "sent", faucet: "sent", forget_session: "sent", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_start: "sent", link_status: "sent", list_route: "sent", node_info: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", unbond: "sent", unlink: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", wallet: "sent", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1049,6 +1061,11 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"request_withdraw">>("request_withdraw", { amount });
   }
 
+  /** Restarts the node once no call is under way: into the newest release unpacked here, else the same one. */
+  restart(): Promise<{ into: string }> {
+    return this.command<OwnerResult<"restart">>("restart");
+  }
+
   /** Every route the node keeps, with its steps, its record of calls and its listing. */
   routes(): Promise<KeptRoute[]> {
     return this.command<OwnerResult<"routes">>("routes");
@@ -1102,6 +1119,11 @@ export abstract class OwnerCommands {
   /** Forgets the owner's signature, leaving the wallet itself untouched. */
   unlink(): Promise<Record<string, never>> {
     return this.command<OwnerResult<"unlink">>("unlink");
+  }
+
+  /** Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way. */
+  updateNow(): Promise<UpdateStatus> {
+    return this.command<OwnerResult<"update_now">>("update_now");
   }
 
   /** The node's own updates: the version running, the newest out, and one waiting to restart into. */
