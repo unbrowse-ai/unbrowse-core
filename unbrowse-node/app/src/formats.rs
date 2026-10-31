@@ -108,11 +108,20 @@ fn every_file_reads_from_its_oldest_form_and_is_written_back_with_its_version() 
         assert!(checks.iter().any(|c| c.format.name == format.name), "{} has no check", format.name);
     }
     for c in &checks {
-        let path = put(&home, c.at, &std::fs::read(unbrowse_files::fixture(c.format)).unwrap());
+        let old = std::fs::read(unbrowse_files::fixture(c.format)).unwrap();
+        let path = put(&home, c.at, &old);
         let read = (c.round)(&path, c.format).unwrap_or_else(|e| panic!("{}: {e}", c.format.name));
         assert!((c.found)(&read), "{} read as {read}", c.format.name);
         let file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(file["v"], c.format.version(), "{} is written with its version", c.format.name);
+        // What it was before is kept beside it, for the owner to put back under a build from before.
+        let (was, _) = c.format.split(serde_json::from_slice(&old).unwrap()).unwrap();
+        let copy = unbrowse_files::kept_original(&path, was);
+        if was < c.format.version() {
+            assert_eq!(std::fs::read(&copy).unwrap(), old, "{} keeps its old bytes", c.format.name);
+        } else {
+            assert!(!copy.exists(), "{} was at this version: nothing to keep", c.format.name);
+        }
     }
 }
 
@@ -127,6 +136,8 @@ fn a_file_a_newer_node_wrote_is_refused_and_never_written_over() {
         assert!(e.contains("newer Unbrowse node") && e.contains(&format!("version {}", c.format.version() + 1)), "{}: {e}", c.format.name);
         assert!(store::write_json(&path, c.format, &serde_json::json!({})).unwrap_err().contains("never written over"), "{}", c.format.name);
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "{} is left as it was", c.format.name);
+        let kept = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".json.v")).count();
+        assert_eq!(kept, 0, "{}: a newer file is only left alone, never copied", c.format.name);
     }
 }
 
@@ -148,6 +159,19 @@ fn the_nodes_readers_take_old_files_and_refuse_newer_ones() {
 
     put(&home, "agents.json", &fixture(&f::AGENTS));
     assert_eq!(crate::agents::list().len(), 1);
+    assert_eq!(std::fs::read(home.join("agents.json.v0")).unwrap(), fixture(&f::AGENTS), "the agents as they were are kept");
+
+    // The vault's index read by the node keeps its old bytes, 0600 like the index; a build from before that writes
+    // an empty list over the index leaves the copy as it was.
+    put(&home, "vault.json", &fixture(&f::VAULT));
+    #[cfg(unix)]
+    std::fs::set_permissions(home.join("vault.json"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    assert_eq!(crate::vault::list().len(), 1);
+    std::fs::write(home.join("vault.json"), b"[]").unwrap();
+    assert!(crate::vault::list().is_empty());
+    assert_eq!(std::fs::read(home.join("vault.json.v0")).unwrap(), fixture(&f::VAULT));
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(home.join("vault.json.v0")).unwrap().permissions()) & 0o777, 0o600);
     put(&home, "agents.json", &newer(&f::AGENTS, &fixture(&f::AGENTS)));
     assert!(crate::agents::list().is_empty(), "lets no one in");
 

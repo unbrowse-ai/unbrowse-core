@@ -14,6 +14,12 @@
 //! message saying so, and never written over ([`Format::writable`]), so going back to the newer node finds it as it
 //! was left.
 //!
+//! Going back the other way is recoverable too. Before a file is read forward from an older version, its bytes as they
+//! were are kept beside it as `<file>.v<old>` (`vault.json.v0`), once and whole, with the file's own permissions
+//! ([`kept_original`]). Every write checks for that copy first, so a file is never written in the new format before its
+//! old bytes are kept. A copy already there is never touched, and the node never reads one: it is the owner's, to put
+//! back by hand after running a build from before the change, which can't read the new format and may write over it.
+//!
 //! Every format is one entry in [`ALL`], named for its file. A file the node writes is added here, with a fixture of
 //! the oldest form a node ever wrote it in under `fixtures/`, which its reader is tested on.
 
@@ -60,6 +66,8 @@ pub enum Refusal {
     Newer { found: u64, reads: u64 },
     /// It isn't this format's JSON at all: torn, edited by hand, or something else.
     Unreadable(String),
+    /// It is of an older version, and its bytes couldn't be kept beside it before it would be written over.
+    Uncopied(String),
 }
 
 impl Refusal {
@@ -72,6 +80,9 @@ impl Refusal {
                 path.display()
             ),
             Refusal::Unreadable(e) => format!("{} doesn't read ({e})", path.display()),
+            Refusal::Uncopied(e) => {
+                format!("{0} is left as it is: its older version couldn't be kept as {0}.v<n> before it is written in the new one ({e})", path.display())
+            }
         }
     }
 
@@ -129,10 +140,22 @@ impl Format {
         serde_json::from_value(self.decode(bytes)?).map_err(|e| Refusal::Unreadable(e.to_string()))
     }
 
+    /// `bytes`, read from the file at `path`, as `T`. A file of an older version has its bytes kept beside it first
+    /// ([`kept_original`]); one that can't be is still read, since nothing is written over until a write has kept it.
+    pub fn read_from<T: DeserializeOwned>(&self, path: &Path, bytes: &[u8]) -> Result<T, Refusal> {
+        let file: Value = serde_json::from_slice(bytes).map_err(|e| Refusal::Unreadable(e.to_string()))?;
+        if let Ok((found, _)) = self.split(file.clone()) {
+            if found < self.version() {
+                let _ = keep_original(path, bytes, found);
+            }
+        }
+        serde_json::from_value(self.decode_value(file)?).map_err(|e| Refusal::Unreadable(e.to_string()))
+    }
+
     /// The file at `path` as `T`: `None` when there is none.
     pub fn read_at<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>, Refusal> {
         match std::fs::read(path) {
-            Ok(bytes) => self.read(&bytes).map(Some),
+            Ok(bytes) => self.read_from(path, &bytes).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(Refusal::Unreadable(e.to_string())),
         }
@@ -172,16 +195,58 @@ impl Format {
         serde_json::to_vec_pretty(&self.encode(value)?).map_err(|e| e.to_string())
     }
 
-    /// Whether the file at `path` may be written over: not when a newer node wrote it. A file that is missing or
-    /// doesn't read may be: there is nothing in it this node could be losing for a newer one.
+    /// Whether the file at `path` may be written over: not when a newer node wrote it, and not when it is of an older
+    /// version whose bytes can't be kept beside it first ([`kept_original`]). A file that is missing or doesn't read may
+    /// be: there is nothing in it this node could be losing.
     pub fn writable(&self, path: &Path) -> Result<(), Refusal> {
         let Ok(bytes) = std::fs::read(path) else { return Ok(()) };
         let Ok(file) = serde_json::from_slice::<Value>(&bytes) else { return Ok(()) };
         match self.split(file) {
             Ok((found, _)) if found > self.version() => Err(Refusal::Newer { found, reads: self.version() }),
+            Ok((found, _)) if found < self.version() => keep_original(path, &bytes, found).map_err(|e| Refusal::Uncopied(e.to_string())),
             _ => Ok(()),
         }
     }
+}
+
+/// Where the bytes the file at `path` held at version `v` are kept once it is read forward: `<file>.v<v>`, beside it.
+pub fn kept_original(path: &Path, v: u64) -> std::path::PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(format!(".v{v}"));
+    p.into()
+}
+
+/// Keeps `bytes`, what `path` held at version `found`, at [`kept_original`]: written whole beside it, given the file's
+/// own permissions, then linked into place, which never replaces a copy already there. That first copy is the one
+/// that holds what the file was before any node read it forward, so it is never touched again.
+fn keep_original(path: &Path, bytes: &[u8], found: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let to = kept_original(path, found);
+    if to.exists() {
+        return Ok(());
+    }
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp = to.as_os_str().to_owned();
+    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let kept = (|| {
+        let mut f = open.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::set_permissions(&tmp, std::fs::metadata(path)?.permissions())?;
+        match std::fs::hard_link(&tmp, &to) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            linked => linked,
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    kept
 }
 
 const V1: &[Step] = &[as_it_was];
@@ -358,6 +423,67 @@ mod tests {
         let bytes = LIST.to_vec(&[1, 2]).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({ "v": 2, "items": [1, 2] }));
         assert!(THREE.encode(&json!({ "v": "mine" })).is_err(), "a field of its own named v would be taken for the version");
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("unbrowse-files-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A file read forward from an older version leaves its bytes as they were beside it, once, with its own
+    /// permissions; a later read never rewrites that copy, and a file already at this version gets none.
+    #[test]
+    fn a_file_read_forward_keeps_its_old_bytes_beside_it_once() {
+        let dir = scratch("kept");
+        let path = dir.join("vault.json");
+        let old = br#"[{"site":"shop.example","account":"me"}]"#;
+        std::fs::write(&path, old).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let read: Value = VAULT.read_at(&path).unwrap().unwrap();
+        assert_eq!(read[0]["account"], "me");
+        let copy = kept_original(&path, 0);
+        assert_eq!(copy, dir.join("vault.json.v0"));
+        assert_eq!(std::fs::read(&copy).unwrap(), old, "the copy is the file as it was");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600, "as private as the file");
+        }
+
+        // An older build writes over the file; reading it again never touches the first copy.
+        std::fs::write(&path, b"[]").unwrap();
+        let _: Value = VAULT.read_at(&path).unwrap().unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), old, "the first copy stands");
+
+        // A file at this version has nothing to keep.
+        let current = dir.join("cards.json");
+        std::fs::write(&current, CARDS.to_vec(&json!([{ "label": "visa" }])).unwrap()).unwrap();
+        let _: Value = CARDS.read_at(&current).unwrap().unwrap();
+        assert!(CARDS.writable(&current).is_ok());
+        assert!(!kept_original(&current, 1).exists() && !kept_original(&current, 0).exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no copy for it, and no temporary file left: {:?}", std::fs::read_dir(&dir).unwrap().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file a writer would write over without having read it is kept first all the same, with the file's own mode.
+    #[test]
+    fn a_write_over_an_older_file_keeps_it_first() {
+        let dir = scratch("kept-write");
+        let path = dir.join("held.json");
+        std::fs::write(&path, b"[1]").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap();
+        assert!(HELD.writable(&path).is_ok());
+        assert_eq!(std::fs::read(kept_original(&path, 0)).unwrap(), b"[1]");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(kept_original(&path, 0)).unwrap().permissions().mode() & 0o777, 0o640);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A map whose keys aren't the node's, with a key named `v`, is wrapped, so its `v` is never read as a version.

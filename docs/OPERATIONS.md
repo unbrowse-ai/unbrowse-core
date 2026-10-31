@@ -439,7 +439,8 @@ systemctl --user status unbrowse-node
   other nodes' routes it holds (one per 64 KB). It doesn't bound the rest of the data directory.
 - **File versions.** Every file the node writes under `~/.unbrowse` (and its ad in `~/.unbrowse-network`) carries
   its format's version, `"v": n`: as a field beside the others in a file of named fields (`settings.json`), or as
-  `{"v": n, "items": ...}` around a list or a jar. The formats, one entry a file, are `ALL` in
+  `{"v": n, "items": ...}` around a list or a jar. A file read forward from an older version keeps its old bytes
+  beside it as `<name>.v<old>` (below). The formats, one entry a file, are `ALL` in
   `unbrowse-node/crates/files/src/lib.rs`; each is version 1 today. A node reads a file an older node wrote and moves it
   forward the next time it saves it. Left out, because their contents fix their form: route bodies (their bytes are
   their name), copies of answers (`answers/`), and one-value text files (`owner.token`, key files,
@@ -460,6 +461,18 @@ systemctl --user status unbrowse-node
   wrapped one it can't: `agents.json`, `receipts/` and `owed.json` stop it with an error, and the other lists
   (`vault.json`, `cards.json`, `held.json`, jars and the rest) read as empty and are written over the next time it
   saves them. Don't go back past the release that brought file versions.
+
+  If you did, it is recoverable. Before a node reads a file forward from an older version, it keeps the file's bytes
+  as they were beside it, as `<name>.v<old>`: `vault.json.v0`, `jars/<host>.json.v0`, `receipts/1-3.json.v0`. The copy
+  is written once, whole, with the file's own permissions (0600 for the vault, cards, passkeys and jars), and never
+  written over or read by the node. To restore a file an older build emptied:
+  1. Stop the node (quit the app, or `systemctl --user stop unbrowse-node`).
+  2. Copy the kept bytes back: `cp -p ~/.unbrowse/vault.json.v0 ~/.unbrowse/vault.json`, and the same for each file
+     that read as empty (`cards.json`, `passkeys.json`, `held.json`, `vault.sealed.json`, jars).
+  3. Start the node of this release or later. It reads the file forward again; its copy stays as it was.
+
+  The copy is what the file held the first time a node read it forward; anything added under the newer release since
+  isn't in it. The activity log is only ever appended to, so it has no copy and needs none.
 - **Updates.** A release build updates itself when npm serves it (§2), but that path is broken today (§10). Until it
   works, update by hand from the GitHub release: download `unbrowse-<version>-linux-<arch>.tar.gz` and `SHA256SUMS`,
   check the sum, unpack beside the others, point `current` at it, and `systemctl --user restart unbrowse-node`.

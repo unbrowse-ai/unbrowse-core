@@ -296,6 +296,10 @@ Already done in the same spirit:
     keep their `{"v": 1, ...}`. Every reader goes through `store::read_json`, `read_json_strict`, `read_json_opt`
     or `Format::read`, and every writer through `store::write_json` or `Format::writable`, which refuses to write over a
     file a newer node wrote. Settings a newer node wrote stop the node from starting (`store::settings_readable`).
+    Before a file is read forward, its old bytes are kept beside it as `<name>.v<old>`, once, atomically and with its
+    permissions, and every write checks for that copy first (`unbrowse_files::kept_original`), so a build from before
+    versions that empties a list can be undone by hand (OPERATIONS.md §7). Tests
+    `a_file_read_forward_keeps_its_old_bytes_beside_it_once` and `a_write_over_an_older_file_keeps_it_first`.
     Left out, because their contents fix their form: route bodies (their bytes are their name), kept answers, and
     one-value text files (tokens, keys, `versions/current`). Each format has a fixture of the oldest form a node wrote
     it in (`crates/files/fixtures`). Tests: in `app/src/formats.rs`,
