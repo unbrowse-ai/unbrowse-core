@@ -1,0 +1,325 @@
+// Writes the update metadata nodes check before they update (unbrowse-node/app/src/update.rs): TUF's three roles, each
+// a file of its own, signed over its canonical bytes (every object's keys in order, no space).
+//
+//   root/<N>.root.json  who signs each role and how many must: made and signed offline by the owner (root-new,
+//                       root-sign), kept in unbrowse-node/updates/root, never signed in CI
+//   targets.json        each release a channel names, the channels (stable, canary), the canary share and any halt:
+//                       signed with UNBROWSE_TARGETS_KEY (else UNBROWSE_RELEASE_KEY)
+//   timestamp.json      the targets current now, for a week: signed with UNBROWSE_TIMESTAMP_KEY (else the release key)
+//
+// Each command but the root ones reads the metadata published now (npm's @unbrowse/updates, or --from), changes it,
+// signs it, checks every signature against the root nodes will trust (the one built into update.rs, followed through
+// the roots in unbrowse-node/updates/root), and writes the package to publish into --out. A key the trusted root doesn't
+// name for its role fails the command, so a release never publishes metadata its nodes would refuse. Node's own crypto
+// and the system's tar only: nothing else runs beside the keys.
+//
+//   node updates.mjs release <version> <dist> --out <dir>   a release: canary runs it, stable keeps what it ran
+//   node updates.mjs promote <version> --out <dir>          stable runs <version>, which canary ran
+//   node updates.mjs share <percent> --out <dir>            the share of nodes that pick no channel which run canary
+//   node updates.mjs halt <reason> --out <dir>              stops every rollout, on both channels
+//   node updates.mjs resume --out <dir>                     lifts the halt
+//   node updates.mjs refresh --out <dir>                    a new timestamp; canary goes to stable once it has run
+//                                                           PROMOTE_AFTER unhalted
+//   node updates.mjs root-new <file> --root <hex,…:n> --targets <hex,…:n> --timestamp <hex,…:n> [--days 365]
+//                                                           the next root, unsigned (offline, the owner)
+//   node updates.mjs root-sign <file> <key.pem>             adds one key's signature to it (offline, each key holder)
+//
+// Options: --from <dir> reads the metadata now from a folder instead of npm (UNBROWSE_REGISTRY, else npmjs.org);
+// --roots <dir> and --release-key <hex> stand in for the repository's roots and update.rs's key (the tests' keys);
+// --now <seconds> stands in for the clock.
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DAY = 86400;
+export const TIMESTAMP_LIFE = 7 * DAY;
+export const TARGETS_LIFE = 365 * DAY;
+export const PROMOTE_AFTER = 2 * DAY;
+export const DEFAULT_SHARE = 10;
+export const PACKAGE = "@unbrowse/updates";
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+/** The bytes a file's signatures are over. */
+export function canonical(v) {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`)
+      .join(",")}}`;
+  }
+  if (typeof v === "number" && !Number.isSafeInteger(v)) throw new Error(`metadata holds whole numbers only, not ${v}`);
+  return JSON.stringify(v);
+}
+
+const SPKI = Buffer.from("302a300506032b6570032100", "hex");
+const PKCS8 = Buffer.from("302e020100300506032b657004220420", "hex");
+
+/** A key from a PEM (as the secrets hold it), with its public half in hex: its id. */
+export function privateKey(pem) {
+  const key = typeof pem === "string" ? createPrivateKey(pem) : pem;
+  if (key.asymmetricKeyType !== "ed25519") throw new Error("a metadata key is Ed25519");
+  return { key, id: createPublicKey(key).export({ format: "der", type: "spki" }).subarray(-32).toString("hex") };
+}
+
+/** A test key from a fixed seed, as update.rs's tests make theirs. Never a release key. */
+export function testKey(seed) {
+  return privateKey(createPrivateKey({ key: Buffer.concat([PKCS8, Buffer.alloc(32, seed)]), format: "der", type: "pkcs8" }));
+}
+
+function verifyBy(id, bytes, sig) {
+  try {
+    const pub = createPublicKey({ key: Buffer.concat([SPKI, Buffer.from(id, "hex")]), format: "der", type: "spki" });
+    return verify(null, bytes, pub, Buffer.from(sig, "hex"));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether enough of a role's keys signed a file, each counted once. */
+export function signedBy(file, role) {
+  const bytes = Buffer.from(canonical(file.signed));
+  const good = new Set();
+  for (const s of file.signatures) {
+    const id = s.keyid.toLowerCase();
+    if (role.keys.some((k) => k.toLowerCase() === id) && !good.has(id) && verifyBy(id, bytes, s.sig)) good.add(id);
+  }
+  return role.threshold > 0 && good.size >= role.threshold;
+}
+
+export function signWith(signed, keys) {
+  const bytes = Buffer.from(canonical(signed));
+  return { signed, signatures: keys.map((k) => ({ keyid: k.id, sig: sign(null, bytes, k.key).toString("hex") })) };
+}
+
+/** Pretty, as the files are published: the signatures cover the canonical bytes, not these. */
+const text = (file) => `${JSON.stringify(file, null, 2)}\n`;
+
+export function builtinRoot(releaseKey) {
+  const one = { keys: [releaseKey], threshold: 1 };
+  return { _type: "root", version: 1, roles: { root: one, targets: one, timestamp: one } };
+}
+
+/** The root nodes trust: the built-in one, followed through `roots` (a folder of <N>.root.json) as a node follows it. */
+export function trustedRoot(releaseKey, roots, now) {
+  let root = builtinRoot(releaseKey);
+  for (let n = 2; existsSync(join(roots, `${n}.root.json`)); n++) {
+    const file = JSON.parse(readFileSync(join(roots, `${n}.root.json`), "utf8"));
+    const next = file.signed;
+    if (next._type !== "root" || next.version !== n) throw new Error(`${n}.root.json isn't root ${n}`);
+    if (!signedBy(file, root.roles.root)) throw new Error(`root ${n} isn't signed by enough of root ${n - 1}'s keys`);
+    if (!signedBy(file, next.roles.root)) throw new Error(`root ${n} isn't signed by enough of its own keys`);
+    root = next;
+  }
+  if (root.expires !== undefined && root.expires <= now) throw new Error(`root ${root.version} has expired: the owner must sign root ${root.version + 1}`);
+  return root;
+}
+
+/** update.rs's RELEASE_KEY. */
+function releaseKeyIn(source) {
+  const key = /^const RELEASE_KEY: &str = "([0-9a-f]{64})";$/m.exec(readFileSync(source, "utf8"))?.[1];
+  if (!key) throw new Error(`no RELEASE_KEY in ${source}`);
+  return key;
+}
+
+/** The metadata published now: its targets and timestamp, or none before the first. */
+async function current(from) {
+  let dir = from;
+  if (!dir) {
+    const reg = (process.env.UNBROWSE_REGISTRY || "https://registry.npmjs.org").replace(/\/+$/, "");
+    const meta = await fetch(`${reg}/${PACKAGE.replace("/", "%2f")}/latest`);
+    if (meta.status === 404) return null;
+    if (!meta.ok) throw new Error(`${PACKAGE}: ${meta.status}`);
+    const { dist } = await meta.json();
+    const tgz = Buffer.from(await (await fetch(dist.tarball)).arrayBuffer());
+    if (`sha512-${createHash("sha512").update(tgz).digest("base64")}` !== dist.integrity) throw new Error(`${PACKAGE}'s tarball isn't the one npm names`);
+    dir = mkdtempSync(join(tmpdir(), "updates-"));
+    writeFileSync(join(dir, "p.tgz"), tgz);
+    execFileSync("tar", ["-xzf", join(dir, "p.tgz"), "-C", dir]);
+    dir = join(dir, "package");
+  }
+  if (!existsSync(join(dir, "targets.json"))) return null;
+  return { targets: JSON.parse(readFileSync(join(dir, "targets.json"), "utf8")), timestamp: JSON.parse(readFileSync(join(dir, "timestamp.json"), "utf8")) };
+}
+
+function key(name) {
+  const pem = process.env[name] || process.env.UNBROWSE_RELEASE_KEY;
+  if (!pem) throw new Error(`${name} (or UNBROWSE_RELEASE_KEY) isn't set`);
+  return privateKey(pem);
+}
+
+function newer(a, b) {
+  const p = (v) => v.split(/[.+-]/).slice(0, 3).map(Number);
+  const [x, y] = [p(a), p(b)];
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return false;
+}
+
+/** Targets changed by `change`, from those published now (checked under the trusted root). */
+export function nextTargets(now, was, change) {
+  const t = structuredClone(was?.signed ?? { _type: "targets", version: 0, releases: {}, channels: { stable: null, canary: null }, canary_share: DEFAULT_SHARE, halt: null });
+  change(t);
+  t.version += 1;
+  t.expires = now + TARGETS_LIFE;
+  if (!t.channels.stable) throw new Error("there's no release for stable yet");
+  if (t.channels.canary && !newer(t.channels.canary, t.channels.stable)) t.channels.canary = null;
+  if (!t.channels.canary) t.canary_since = null;
+  // Only the releases a channel names: a node never needs another.
+  t.releases = Object.fromEntries(Object.entries(t.releases).filter(([v]) => v === t.channels.stable || v === t.channels.canary));
+  for (const v of [t.channels.stable, t.channels.canary].filter(Boolean)) if (!t.releases[v]) throw new Error(`there's no release ${v} to run`);
+  return t;
+}
+
+/** Writes the package: the roots, the targets and a timestamp naming them, checked under `root` before anything else. */
+function write(out, root, roots, targets, timestampVersion, now, keys) {
+  const t = text(signWith(targets, [keys.targets]));
+  const ts = signWith(
+    { _type: "timestamp", version: timestampVersion, expires: now + TIMESTAMP_LIFE, targets: { version: targets.version, sha256: createHash("sha256").update(t).digest("hex") } },
+    [keys.timestamp],
+  );
+  if (!signedBy(JSON.parse(t), root.roles.targets)) throw new Error(`UNBROWSE_TARGETS_KEY (${keys.targets.id}) isn't a targets key root ${root.version} names`);
+  if (!signedBy(ts, root.roles.timestamp)) throw new Error(`UNBROWSE_TIMESTAMP_KEY (${keys.timestamp.id}) isn't a timestamp key root ${root.version} names`);
+  rmSync(out, { recursive: true, force: true });
+  mkdirSync(join(out, "root"), { recursive: true });
+  for (const f of existsSync(roots) ? readdirSync(roots).filter((f) => /^\d+\.root\.json$/.test(f)) : []) copyFileSync(join(roots, f), join(out, "root", f));
+  writeFileSync(join(out, "targets.json"), t);
+  writeFileSync(join(out, "timestamp.json"), text(ts));
+  const repository = process.env.GITHUB_REPOSITORY && { type: "git", url: `git+${process.env.GITHUB_SERVER_URL || "https://github.com"}/${process.env.GITHUB_REPOSITORY}.git` };
+  const pkg = {
+    name: PACKAGE,
+    version: `1.0.${timestampVersion}`,
+    description: "Unbrowse's signed update metadata: the roots, the releases each channel runs, and a timestamp. Nodes read it to update.",
+    license: "Apache-2.0",
+    ...(repository && { repository }),
+    files: ["root", "targets.json", "timestamp.json"],
+  };
+  writeFileSync(join(out, "package.json"), text(pkg));
+  return { targets: JSON.parse(t), timestamp: ts };
+}
+
+function option(args, name) {
+  const i = args.indexOf(name);
+  if (i < 0) return undefined;
+  const v = args[i + 1];
+  args.splice(i, 2);
+  return v;
+}
+
+/** A role from `hex,hex,…:threshold`. */
+function role(spec) {
+  const [keys, threshold] = (spec ?? "").split(":");
+  const r = { keys: keys.split(",").filter(Boolean).map((k) => k.toLowerCase()), threshold: Number(threshold) };
+  if (!r.keys.length || !r.keys.every((k) => /^[0-9a-f]{64}$/.test(k)) || !(r.threshold >= 1 && r.threshold <= r.keys.length)) {
+    throw new Error(`a role is <hex key>,…:<how many must sign>, not ${spec}`);
+  }
+  return r;
+}
+
+export async function main(argv) {
+  const args = [...argv];
+  const out = option(args, "--out");
+  const from = option(args, "--from");
+  const roots = option(args, "--roots") ?? join(repo, "unbrowse-node", "updates", "root");
+  const releaseKey = option(args, "--release-key") ?? releaseKeyIn(join(repo, "unbrowse-node", "app", "src", "update.rs"));
+  const now = Number(option(args, "--now") ?? Math.floor(Date.now() / 1000));
+  const [command, ...rest] = args;
+
+  if (command === "root-new") {
+    const [file] = rest;
+    const days = Number(option(rest, "--days") ?? 365);
+    const roles = { root: role(option(rest, "--root")), targets: role(option(rest, "--targets")), timestamp: role(option(rest, "--timestamp")) };
+    const was = trustedRoot(releaseKey, roots, 0);
+    writeFileSync(file, text({ signed: { _type: "root", version: was.version + 1, expires: now + days * DAY, roles }, signatures: [] }));
+    console.log(`root ${was.version + 1} in ${file}: now sign it with ${was.roles.root.threshold} of root ${was.version}'s keys and ${roles.root.threshold} of its own (root-sign)`);
+    return;
+  }
+  if (command === "root-sign") {
+    const [file, pem] = rest;
+    const k = privateKey(readFileSync(pem, "utf8"));
+    const f = JSON.parse(readFileSync(file, "utf8"));
+    if (f.signed?._type !== "root") throw new Error(`${file} isn't a root`);
+    const mine = signWith(f.signed, [k]).signatures[0];
+    f.signatures = [...f.signatures.filter((s) => s.keyid !== k.id), mine];
+    writeFileSync(file, text(f));
+    console.log(`signed root ${f.signed.version} with ${k.id}`);
+    return;
+  }
+
+  if (!out) throw new Error("--out <dir> says where the package goes");
+  const root = trustedRoot(releaseKey, roots, now);
+  const was = await current(from);
+  if (was) {
+    if (!signedBy(was.targets, root.roles.targets) || !signedBy(was.timestamp, root.roles.timestamp)) {
+      throw new Error(`${PACKAGE} now isn't signed by the keys root ${root.version} names: nodes would refuse what follows it`);
+    }
+  }
+  const keys = { targets: key("UNBROWSE_TARGETS_KEY"), timestamp: key("UNBROWSE_TIMESTAMP_KEY") };
+  const tsVersion = (was?.timestamp.signed.version ?? 0) + 1;
+  let targets;
+  switch (command) {
+    case "release": {
+      const [version, dist] = rest;
+      const m = JSON.parse(readFileSync(join(dist, "manifest.json"), "utf8"));
+      if (m.version !== version) throw new Error(`${dist}/manifest.json is for ${m.version}, not ${version}`);
+      targets = nextTargets(now, was?.targets, (t) => {
+        t.min_version = m.min_version;
+        t.releases[version] = { platforms: m.platforms };
+        if (!t.channels.stable) t.channels.stable = version;
+        else {
+          t.channels.canary = version;
+          t.canary_since = now;
+        }
+      });
+      break;
+    }
+    case "promote": {
+      const [version] = rest;
+      targets = nextTargets(now, was?.targets, (t) => {
+        if (version !== t.channels.canary) throw new Error(`${version} isn't canary's release (${t.channels.canary})`);
+        t.channels.stable = version;
+      });
+      break;
+    }
+    case "share": {
+      const share = Number(rest[0]);
+      if (!(Number.isInteger(share) && share >= 0 && share <= 100)) throw new Error("the share is a whole percent, 0 to 100");
+      targets = nextTargets(now, was?.targets, (t) => void (t.canary_share = share));
+      break;
+    }
+    case "halt": {
+      const reason = rest.join(" ").trim();
+      if (!reason) throw new Error("say why the rollout halts");
+      targets = nextTargets(now, was?.targets, (t) => void (t.halt = reason));
+      break;
+    }
+    case "resume":
+      targets = nextTargets(now, was?.targets, (t) => void (t.halt = null));
+      break;
+    case "refresh": {
+      if (!was) throw new Error(`${PACKAGE} isn't published yet: a release publishes it first`);
+      const t = was.targets.signed;
+      const due = t.channels.canary && !t.halt && t.canary_since != null && now - t.canary_since >= PROMOTE_AFTER;
+      targets = due ? nextTargets(now, was.targets, (n) => void (n.channels.stable = n.channels.canary)) : t;
+      // Targets close to expiring are signed again with the next timestamp.
+      if (!due && t.expires - now < 30 * DAY) targets = nextTargets(now, was.targets, () => {});
+      break;
+    }
+    default:
+      throw new Error("usage: updates.mjs release|promote|share|halt|resume|refresh|root-new|root-sign … (see the top of updates.mjs)");
+  }
+  const done = write(out, root, roots, targets, tsVersion, now, keys);
+  const c = done.targets.signed.channels;
+  console.log(
+    `${PACKAGE} 1.0.${tsVersion}: stable ${c.stable}, canary ${c.canary ?? "none"} (${done.targets.signed.canary_share}%)${done.targets.signed.halt ? `, halted: ${done.targets.signed.halt}` : ""}`,
+  );
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main(process.argv.slice(2)).catch((e) => {
+    console.error(`updates: ${e.message}`);
+    process.exit(1);
+  });
+}
