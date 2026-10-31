@@ -2,7 +2,7 @@ import { Browser, type BrowserOptions } from "./browser.js";
 import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
-import type { BrowseReply, CallOptions, CallResult, Card, Cut, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Report, ReportResult, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { BrowseReply, CallOptions, CallResult, Card, Cut, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -29,6 +29,11 @@ export type UnbrowseNodeOptions = {
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 
+function toReputation(r: W.Reputation | undefined): Reputation | undefined {
+  if (!r) return undefined;
+  return { default: r.default === true, unverified: r.unverified !== false, countedUses: Number(r.counted_uses ?? 0), passRate: Number(r.pass_rate ?? 0), unavailable: r.unavailable === true, version: Number(r.version ?? 0) };
+}
+
 function toRoute(r: W.Route): Route {
   if ("remote" in r) {
     // Another node's site and goal are its lister's words, unchecked: the node keeps them under `listed_as`, never
@@ -42,6 +47,7 @@ function toRoute(r: W.Route): Route {
       contributor: r.contributor,
       fee: r.fee,
       ...(typeof r.over_max === "string" && { overMax: r.over_max }),
+      ...(r.reputation && { reputation: toReputation(r.reputation) }),
     };
   }
   return {
@@ -172,8 +178,8 @@ export class UnbrowseNode {
     if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped) };
     if (r.how === "network") {
       const e = r.entry;
-      const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" } };
-      return { how: "network", entry, result: toCall<T>(r.result), routeFailed };
+      const entry = { id: String(e?.id ?? ""), contributor: e?.contributor ?? "", fee: Number(e?.fee ?? 0), listedAs: { site: e?.listed_as?.site ?? "", what: e?.listed_as?.what ?? "" }, ...(e?.reputation && { reputation: toReputation(e.reputation) }) };
+      return { how: "network", entry, result: toCall<T>(r.result), routeFailed, ...(r.explored === true && { explored: true }) };
     }
     return { how: r.how === "learned" ? "learned" : "called", route: toRoute(r.route), result: toCall<T>(r.result), pickedBy: str(r.picked_by), routeFailed, networkSkipped: toSkipped(r.network_skipped) };
   }

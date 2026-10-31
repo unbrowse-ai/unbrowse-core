@@ -7,8 +7,9 @@ paths, and for owners who want to know what leaves their machine. How the bytes 
 
 The code is `unbrowse-node/app/src/`: `recipe.rs` (the body), `listing.rs` (signed listings and roots),
 `autolist.rs` (automatic sharing), `share.rs` (serving, fetching, keeping, delisting), `api.rs` (`network_goal`,
-`call_entry`, `run_route`) and `main.rs` (`list_route`, `delist_route`). The protocol is §2, §3 and §7 in the papers
-(R2.1 to R2.28, R3.1 to R3.12, R7.1 to R7.20).
+`call_entry`, `run_route`), `rank/reputation.rs` (which entry is picked) and `main.rs` (`list_route`,
+`delist_route`). The protocol is §2, §3, §5 and §7 in the papers (R2.1 to R2.28, R3.1 to R3.12, R5.1 to R5.22, R7.1 to
+R7.20).
 
 - [1. Routes as recipes](#1-routes-as-recipes)
 - [2. Signed listings under posted roots](#2-signed-listings-under-posted-roots)
@@ -16,6 +17,7 @@ The code is `unbrowse-node/app/src/`: `recipe.rs` (the body), `listing.rs` (sign
 - [4. Automatic sharing](#4-automatic-sharing)
 - [5. A delist reaches kept copies](#5-a-delist-reaches-kept-copies)
 - [6. Fees and pricing](#6-fees-and-pricing)
+- [7. Which entry is picked: reputation from paid, passed uses](#7-which-entry-is-picked-reputation-from-paid-passed-uses)
 
 ---
 
@@ -119,7 +121,8 @@ answers seekers only with listings whose entries the chain shows live ([NETWORK.
 node's own routes. `unbrowse_do` with a url tries other contributors' listings for the page's site before the browser
 (R3.1, `api.rs` `network_goal`): those the peers answer with, plus listings for the site it read and checked before.
 A listing is a candidate when its description says the same words as the goal (any order, any case, `goal_words`), it
-wasn't just tried from a kept copy, and it isn't in the dark set. Candidates are tried cheapest first.
+wasn't just tried from a kept copy, and it isn't in the dark set. Candidates are tried in the order §7 gives: the
+route's default first.
 
 **The per-fetch maximum.** The node pays another contributor's fee by itself, with nothing to approve, up to the
 owner's `max_fetch_usdc` (0.05 USDC by default, `store::MAX_FETCH_USDC`; `unbrowse-node max-fetch [usdc]` or
@@ -273,3 +276,84 @@ pricing on (the default), moves at most once an epoch with its paid fetches and 
 for the same sites, between the owner's floor and ceiling (`main.rs` `reprice`, `peers::market_fee`). Each fee splits
 55 / 30 / 5 / 5 / 5 between the contributor, the site's escrow, the platform, the server the line names and the burn.
 The numbers, the gas and the claim timing are [MONEY.md §2 and §3](MONEY.md#3-where-money-flows).
+
+---
+
+## 7. Which entry is picked: reputation from paid, passed uses
+
+Several contributors can list the same route: the same site, and descriptions with the same words. Every node ranks
+them itself, from the chain's own record (`chain::reputation_history`, `rank/reputation.rs` `standings`), so no node is
+trusted for a score and two nodes on one chain pick the same default (R5.20; the function is version 1, sent as
+`reputation.version`). The node reads the chain up to its finalized block and counts closed epochs only.
+
+**What counts.**
+
+- **A use** is a claimed line, paid from a deposit. Settlement claims only passed lines, so every claim is a passed
+  use. A credit line pays nobody (R3.35), so it is no use.
+- **A linked payer counts for nothing** (R5.18). A payer is linked to a contributor when it is the contributor, or the
+  payment graph has a path of at most 2 edges from the contributor to it. The edges are what the chain shows:
+  - a claimed line runs from its payer to the entry's contributor;
+  - USDC sent from one wallet Settlement knows to another runs from the sender to the receiver;
+  - an agent key runs both ways with each wallet that authorised it or paid through it.
+
+  The use being judged runs from the payer to the contributor, so paying a stranger never links a payer to it. The
+  contributor's money or keys reaching the payer do. So does a ring whose members pay each other.
+- **A payer's standing** `w(j)` (R5.2) comes from its independent lines before that epoch, on entries of contributors
+  it isn't linked to:
+  - it is zero without a record: 20 lines, 3 sites, and 2 epochs since the first (the refund right's counts);
+  - otherwise it is the geometric mean of `x / (x + h)` over three things: the payer's age in epochs (h 7), its spend in
+    USDC (h 0.5) and the distinct sites it paid for (h 5).
+
+  A ring that pays only itself has no standing to lend.
+- **A failure** counts only from a verified person (R1.33, R5.4), once per person per route per epoch. No proof of
+  personhood is chosen yet (R1.34), so the hook (`Personhood`, `NoProofYet`) verifies nobody. A use that ran and failed
+  here demotes the entry in this node only, for 2 hours (`demote`).
+- **Canaries** (R5.8 to R5.10): a revealed set counts once its epoch has closed, from the disclosed operator (the
+  platform, Settlement's `platform()`), when it matches the first commitment the operator made for that epoch. A canary
+  line is never a use. A payer that misreported one has no standing for 30 epochs. Settlement has no place for
+  commitments or reveals yet, so none are read; the client side is built and tested.
+
+**The formula.** Each counted use adds `w(j)` to its entry's `P`, and each counted failure adds it to `F`. Both decay by
+`δ = 0.5^(1/7)` an epoch (a half-life of 7 epochs). The pass rate is `θ̂ = (2 + P) / (4 + P + F)` (R5.16).
+
+**The default** (R5.17):
+
+- The first entry to reach 30 counted uses is the route's default. An entry under that is tagged unverified (R3.36).
+- The default keeps its place until a challenger at the floor shows `P(θ_c − θ_i > 0.02) ≥ 95%` under the two Beta
+  posteriors, tested at every epoch. Ties keep the earlier listing.
+- A default that stops being live hands over to the best entry left at the floor.
+
+**Picking** (`rank::reputation::order`, used by `network_goal`):
+
+- The default is tried first, then the rest by pass rate, counted uses, fee and listing.
+- 5% of picks for a goal that only reads try an unverified entry first (R3.4). The entry is chosen in proportion to its
+  contributor's pooled pass rate, and the reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
+  so an exploration pick costs a payer nothing but the try. A goal that writes never explores.
+- An entry demoted here goes last.
+- An entry the chain doesn't show yet is unverified, with no evidence.
+- If the chain can't say within 5 seconds (`STANDINGS_WAIT`; 1 second for a search), the pick goes without the
+  standings: every entry is unverified, and they're tried by fee. The read goes on for the next pick.
+
+**Showing.**
+
+- `unbrowse_search` gives every network route a `reputation` object: `default`, `unverified`, `counted_uses`,
+  `pass_rate`, `unavailable` (off the ranking, R7.12) and `version`.
+- Within one route the default fills the first place its entries won.
+- The owner command `entries` (both windows show it on the Leaderboard, under "Routes on the network") lists every
+  route on the chain with its live entries, the default first.
+
+**What this means today.** No failure reaches the chain, so `F` is 0 everywhere, and the pass rate measures decayed,
+independent passed use. An entry that works keeps the default. A broken default loses it once its callers' nodes move
+to the next entry (each demotes it locally for 2 hours) and its evidence decays. In the scripted test
+(`the_default_follows_passed_independent_use`) that takes 22 epochs. The evidence cap (`ranking.evidence_cap`) is left
+unset: with `F` at 0, any cap would freeze the default.
+
+Tests (`rank/reputation.rs`, `api.rs`, `chain.rs`):
+- `the_default_follows_passed_independent_use`
+- `a_sybil_ring_paying_itself_does_not_move_the_default`
+- `unverified_entries_still_get_explored`
+- `a_failure_counts_only_from_a_verified_person_once_a_route_a_day`
+- `a_payer_that_misreports_a_canary_has_no_standing_for_the_penalty`
+- `the_switch_test_is_monotone_and_ties_keep_the_incumbent`
+- `a_routes_entries_reach_an_agent_default_first_and_tagged`
+- `the_chain_shows_each_use_key_and_send_reputation_reads` (Anvil, ignored)
