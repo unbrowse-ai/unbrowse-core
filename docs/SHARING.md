@@ -263,6 +263,11 @@ every node that kept the body, not only those that fetch it afresh (`share::stil
   so, and `unbrowse_do` goes on to other routes or the browser.
 - The background pass checks every kept body the chain hasn't shown live within `LIVE_FOR` (`share::check_kept`), so a
   delisted route stops being offered within that bound even when no agent calls it.
+- Mostly it is far sooner. The contributor's node says it delisted the entry on the site's gossip topic
+  (`share::announce`), and every node that keeps a copy watches that topic and reads the chain again at once when a
+  notice names one of its entries (`share::on_change`): the copy is dropped within seconds. A reprice is told the same
+  way, and a node holding the route takes the new fee. The notice only makes the node read the chain; the chain decides
+  ([NETWORK.md §15](NETWORK.md#15-change-notices)).
 
 A delisted entry's listing stops spreading at once: seekers are answered from the chain as it is
 (`peers::listings_changed`).

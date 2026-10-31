@@ -44,6 +44,7 @@ transports are TCP with Noise and Yamux, and QUIC. Connections idle for 120 s ar
 | Body | `/unbrowse/body/1` (`BODY_PROTOCOL`) | one body by content id, with its payment, raw bytes | §6 |
 | Tower | `/unbrowse/tower/1` (`TOWER_PROTOCOL`) | one stream's signed running voucher and passed lines, handed to a watchtower, raw bytes (JSON `PaidLine`s to the node) | 256 KiB a hand-over; answer 1 byte and a reason of at most 512; 8 checked at once; each peer a burst of 16, then one every 5 s; §14 |
 | Leaving | `/unbrowse/leaving/1` | a stopping node's signed goodbye, JSON (§4a) | 4 KiB each way; answered within `goodbye_within` |
+| Changes | `/unbrowse/changes/1.1.0` (`CHANGES_PROTOCOL`), gossipsub | a contributor's signed notice that it delisted or repriced entries, one topic a site (§15) | 4 KiB a notice, 32 entries; each source 64, then 1 a second |
 | Ping | libp2p's | a liveness check on every connection as it opens and every `check_after` (§4a) | `ping_timeout` 10 s; holds no connection open |
 | AutoNAT | libp2p's | dial-back probes | §9 |
 | Circuit relay v2 | libp2p's hop and stop | relayed connections for nodes that can't be dialled | §9 |
@@ -55,7 +56,7 @@ and announced again every 20 minutes (`provider_ttl`, `provider_refresh`, R7.18)
 inserts filtered (`StoreInserts::FilterBoth`), so neither happens until admission (§2) says yes.
 
 The node-side handle is `Net`: `provide(site)`, `find(site)`, `provide_body`, `stop_providing_body`,
-`find_body_providers`, `fetch_body`, `hand_over`, `admit`, `table`, `published`, `stop` (a clean goodbye, §4a), and for checks and
+`find_body_providers`, `fetch_body`, `listings_from`, `hand_over`, `watch`, `publish_change`, `changes`, `watchers` (§15), `admit`, `table`, `published`, `stop` (a clean goodbye, §4a), and for checks and
 tests `recorded_site_providers`, `recorded_body_providers`, `load` and `vanish` (an exit that says nothing). `peers::start` makes it and puts it in `Node::net`.
 
 ---
@@ -534,7 +535,8 @@ with the chain (§8).
 
 The tests: `cargo test -p unbrowse-net` runs `tests/liveness.rs` (nodes booting together, a registry that stalls or
 fails, a peer seen too old, a stuck listings answer, an answer past its bound, two nodes dialling each other at
-once), `tests/budgets.rs` (a peer flooding listings asks, a payer served first when the slots are full, a newcomer
+once), `tests/changes.rs` (a notice reaching a node that watches the site within seconds; a forged or unadmitted
+one never reaching it), `tests/budgets.rs` (a peer flooding listings asks, a payer served first when the slots are full, a newcomer
 still served, a peer flooding the table with queries), `tests/network.rs` (six nodes, one
 unlisted, one identity with two), `tests/bodies.rs` and `tests/offline.rs` (a crash, a clean stop, a forged goodbye,
 a dead provider beside a live one, a silent peer pinged and dropped, a return after a goodbye, a restart's kept
@@ -591,3 +593,57 @@ lines' own payees), so any node may submit one (R3.28). This is Lightning's watc
 A tower can only cause a claim. It can't redirect a payment or change a line: the contract checks the signature and
 the proof. Tested on Anvil (`watchtower::tests::a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes`)
 and, for the sponsor's tower, in unbrowse-landing's `test/tower.test.mjs`.
+
+---
+
+## 15. Change notices
+
+A delist or a reprice reaches the nodes that keep a copy of a route or serve its site in seconds, as libp2p gossipsub
+carries Ethereum's and IPFS's messages (`crates/net/src/changes.rs`, R7.28). Without it, a kept copy that reads hears
+of a delist only at its next read of the chain, up to 10 minutes later (`share::LIVE_FOR`, [SHARING.md §5](SHARING.md#5-a-delist-reaches-kept-copies)).
+
+- **One topic a site**, `/unbrowse/site/<registrable domain>/changes`, on Unbrowse's own gossipsub protocol name.
+- **Who watches.** A node watches the sites it lists live routes for, keeps another contributor's body for, or holds
+  routes for (`share::watched_sites`, `Net::watch`, at most 512): at start, when it lists or keeps a route, and every
+  pass of the background loop. For each site newly watched it meets up to 4 of the site's providers through the table,
+  the nodes that list it, so it is on the topic with them; every 15 s it does so again for up to 8 watched sites with no
+  peer on the topic connected (`WATCH_EVERY`), so a contributor that restarts is met again.
+- **Who publishes.** The contributor's node, once the change has landed on the chain: `delist_route` publishes a
+  `delisted` notice for the entry, and a fee change (`set_pricing`, auto pricing's `reprice`) a `repriced` notice for
+  every entry it lists live, one notice a site and at most 32 entries each (`share::announce`). A notice names the
+  site, the kind, the entries and the time; gossipsub signs it with the node's key.
+- **What a notice does.** The node reads the chain again, at once, for each entry it names that it keeps or holds, at
+  most once every 2 s an entry (`share::on_change`): a kept copy of a delisted entry is dropped (`still_listed`), a held
+  route of one is released, and a held route still live takes the fee the chain shows. Nothing else changes: the chain
+  stays the truth, so a notice for an entry still live changes nothing, and a node that heard nothing still reads the
+  chain within `LIVE_FOR`.
+- **What is read.** Only a notice signed by its source's key (`ValidationMode::Strict`), for a registrable site, on
+  that site's own topic, naming 1 to 32 well-formed entry ids, made within 10 minutes of the reader's clock, whose
+  source is within its rate (64, then 1 a second) and counts by admission (§2). A source not judged yet is met and
+  judged first, the notice held up to 10 s for the verdict. A notice is forwarded only once judged
+  (`validate_messages`). One that doesn't read, or whose source the registry refused, is rejected, which costs the
+  peer that forwarded it its score; one past its source's rate, or whose source couldn't be judged, is ignored.
+
+**Peer scoring.** gossipsub's own (`changes::score`, `changes::topic_score`), set for a topic that carries a few notices
+a day from one or a few contributors:
+
+| Parameter | Value | Why |
+|---|---|---|
+| P1, time in the mesh | +10 after an hour at most (weight 10/3600 a second, cap 3600 s) | a peer that has stayed is kept when the mesh is pruned; never enough to offset a penalty |
+| P2, first deliveries | +1 a notice delivered first, cap 10, halving in an hour | rewards the peers that pass notices on, on a scale a few notices a day can move |
+| P3, P3b, mesh delivery rate | off (weight 0) | they penalise mesh peers that deliver fewer than a threshold of messages a window, which on a topic quiet for hours penalises every honest peer and empties the mesh. Ethereum turned them off on its quiet topics too |
+| P4, invalid notices | −100 × the count squared, halving in an hour | an honest node forwards only notices it judged, so one invalid notice is a forgery or a node that doesn't check: one is below the graylist |
+| P5, application score | 0 for a peer that counts or isn't judged yet; −1000 for one the registry refused (weight 1) | refused peers are graylisted at once: gossipsub ignores what they send and grafts them to no mesh |
+| P6, IP colocation | off | one identity may run up to 16 nodes, often on one machine, every devnet runs on one address, and admission already makes each node cost an identity's registration |
+| P7, behaviour | −10 × the excess squared past 6, decaying by about half a minute | a peer that grafts during its backoff or doesn't send what it offered |
+| Topic score cap | 50 | positive topic score never buys back a refusal |
+| Thresholds | gossip −10, publish −50, graylist −80, opportunistic graft 5 | one invalid notice or a refusal is below the graylist; peer exchange is off, and no score accepts one |
+| Retained | an hour after the connection closes | dropping and redialling doesn't shed a penalty |
+
+The rest of gossipsub is its default: a mesh of 6 (4 to 12), a heartbeat a second, and `flood_publish`, so a notice's
+publisher sends it to every peer on the topic above the publish threshold, not only its mesh. Peer exchange is off:
+peers come from admission and the table, never from what another peer suggests.
+
+Tests: `crates/net/tests/changes.rs`, and on Anvil the five-node test
+(`share::tests::a_route_body_travels_between_nodes_and_runs_on_the_caller`), where a notice alone leaves a kept copy
+running and the contributor's delist makes the keeper drop its copy within a second.

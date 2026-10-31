@@ -117,7 +117,8 @@ pub(crate) struct Budget {
 
 impl Budget {
     pub(crate) fn new(each: Rate, strangers: Rate) -> Budget {
-        Budget { peers: PerPeer::new(each), strangers: PerPeer::new(strangers), all: PeerId::from_bytes(&[0, 0]).unwrap_or(PeerId::random()) }
+        // The strangers' bucket is the one entry of a map of its own, under a key made once.
+        Budget { peers: PerPeer::new(each), strangers: PerPeer::new(strangers), all: PeerId::random() }
     }
 
     /// Whether `peer` may ask now, spending from its allowance if so; a stranger spends from the shared one too, and is
