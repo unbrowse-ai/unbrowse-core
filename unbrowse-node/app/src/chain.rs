@@ -250,12 +250,15 @@ fn named_by_env(mut f: NetworkFile, net: &arc::Network, var: impl Fn(&str) -> Op
 }
 
 fn read_network_file(net: &arc::Network, home: &Path, shipped: &str) -> Result<NetworkFile, String> {
-    let (text, from) = match std::fs::read_to_string(home) {
+    let (text, from) = match std::fs::read(home) {
         Ok(t) => (t, home.display().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (shipped.to_string(), format!("the built-in networks/{}.json", net.name)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (shipped.as_bytes().to_vec(), format!("the built-in networks/{}.json", net.name)),
         Err(e) => return Err(format!("{} doesn't read ({e})", home.display())),
     };
-    let f: NetworkFile = serde_json::from_str(&text).map_err(|e| format!("{from} doesn't read ({e}); fix or remove it"))?;
+    let f: NetworkFile = unbrowse_files::NETWORK.read(&text).map_err(|r| match r {
+        unbrowse_files::Refusal::Newer { .. } => r.message(Path::new(&from)),
+        unbrowse_files::Refusal::Unreadable(e) => format!("{from} doesn't read ({e}); fix or remove it"),
+    })?;
     let chain_ids = std::iter::once(f.chain_id).chain(f.deployment.as_ref().map(|d| d.chain_id));
     if let Some(other) = chain_ids.into_iter().find(|id| *id != net.chain_id) {
         return Err(format!("{from} is for chain {other}, not {} ({})", net.name, net.chain_id));
@@ -551,7 +554,7 @@ fn mark_of(secret: &[u8; 32]) -> (Address, U256) {
 
 /// What a devnet forks, recorded when it is made.
 #[derive(Default, Serialize, Deserialize)]
-struct DevnetNetwork {
+pub(crate) struct DevnetNetwork {
     fork: Option<String>,
 }
 
@@ -560,8 +563,8 @@ struct DevnetNetwork {
 /// devnet made before this was recorded forks nothing.
 async fn devnet_fork() -> Option<&'static arc::Network> {
     let path = dir().join("network.json");
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let saved: DevnetNetwork = serde_json::from_str(&text).unwrap_or_default();
+    if path.exists() {
+        let saved: DevnetNetwork = store::read_json(&path, &unbrowse_files::DEVNET_NETWORK);
         return saved.fork.as_deref().and_then(arc::by_name);
     }
     let wanted = if dir().join("state.json").exists() {
@@ -577,7 +580,7 @@ async fn devnet_fork() -> Option<&'static arc::Network> {
         Some(n) if answers(n).await => Some(n),
         _ => None,
     };
-    let _ = store::write_json(&path, &DevnetNetwork { fork: fork.map(|n| n.name.to_string()) });
+    let _ = store::write_json(&path, &unbrowse_files::DEVNET_NETWORK, &DevnetNetwork { fork: fork.map(|n| n.name.to_string()) });
     fork
 }
 
@@ -720,7 +723,7 @@ impl Chain {
                 port()
             ));
         }
-        let saved: Option<Deployment> = std::fs::read_to_string(dir().join("deployment.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
+        let saved: Option<Deployment> = store::read_json_opt(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT);
         if let Some(d) = saved {
             let code = probe.get_code_at(d.settlement).await.map_err(|e| e.to_string())?;
             if !code.is_empty() && d.code == code_hash() {
@@ -729,7 +732,7 @@ impl Chain {
             }
         }
         let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), devnet_usdc_decimals()?, None).await?;
-        store::write_json(&dir().join("deployment.json"), &d)?;
+        store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.lock().unwrap() = Some(d.clone());
         Ok(d)
     }
@@ -970,7 +973,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     file.chain_id = l.net.chain_id;
     file.deployment = Some(d);
     let path = home_network_file(l.net);
-    store::write_json(&path, &file)?;
+    store::write_json(&path, &unbrowse_files::NETWORK, &file)?;
     Ok((path, file))
 }
 
@@ -1801,7 +1804,7 @@ fn receipts_path(agent: u32, epoch: u64) -> PathBuf {
 /// An agent's receipt lines for a voucher epoch. A file that is there and doesn't read is an error, never an empty
 /// ledger: lines already signed would be written over, and the cap and the deposit checked against nothing.
 pub fn receipts(agent: u32, epoch: u64) -> Result<Vec<Receipt>, String> {
-    store::read_json_strict(&receipts_path(agent, epoch))
+    store::read_json_strict(&receipts_path(agent, epoch), &unbrowse_files::RECEIPTS)
 }
 
 /// One writer at a time for the receipt and owed files. A change reads the file, makes itself and writes it back
@@ -1831,7 +1834,7 @@ fn edit_receipts<T>(agent: u32, epoch: u64, change: impl FnOnce(&mut Vec<Receipt
     let _one = ledger();
     let mut all = receipts(agent, epoch)?;
     let out = change(&mut all)?;
-    store::write_json(&receipts_path(agent, epoch), &all)?;
+    store::write_json(&receipts_path(agent, epoch), &unbrowse_files::RECEIPTS, &all)?;
     Ok(out)
 }
 
@@ -1954,7 +1957,7 @@ fn unclaimed(folder: &std::path::Path, epoch: u64) -> Result<f64, String> {
         if !file_epoch(&f.file_name().to_string_lossy()).is_some_and(|e| e + 1 >= epoch) {
             continue;
         }
-        let lines: Vec<Receipt> = store::read_json_strict(&f.path())?;
+        let lines: Vec<Receipt> = store::read_json_strict(&f.path(), &unbrowse_files::RECEIPTS)?;
         owed += lines.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum::<f64>();
     }
     Ok(owed)
@@ -2027,7 +2030,7 @@ fn write_line(
             &serde_json::json!({ "agent": agent, "epoch": epoch })
         );
     }
-    store::write_json(&receipts_path(agent, epoch), &all)?;
+    store::write_json(&receipts_path(agent, epoch), &unbrowse_files::RECEIPTS, &all)?;
     Ok(r)
 }
 
@@ -2531,7 +2534,7 @@ pub fn owed_key(o: &PaidLine) -> (Address, Address, u64, U256) {
 /// Keeps a line to claim, once. A line not kept yet is kept only if `admit` says so.
 pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
     let _one = ledger();
-    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path())?;
+    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.iter().any(|o| owed_key(o) == owed_key(&line)) {
         return Ok(());
     }
@@ -2539,15 +2542,15 @@ pub fn owe(line: PaidLine, admit: impl FnOnce() -> bool) -> Result<(), String> {
         return Err("no call this node served is waiting for that line".into());
     }
     all.push(line);
-    store::write_json(&owed_path(), &all)
+    store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
 }
 
 /// Lets go of owed lines that were claimed or can't be any more, leaving every other line, kept since or not.
 fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
     let _one = ledger();
-    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path())?;
+    let mut all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     all.retain(|o| !gone.contains(&owed_key(o)));
-    store::write_json(&owed_path(), &all)
+    store::write_json(&owed_path(), &unbrowse_files::OWED, &all)
 }
 
 /// Claims the lines other nodes' agents signed for calls this node served, in one batch. Each is tried first: a
@@ -2562,7 +2565,7 @@ fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
 /// are.
 pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
-    let all: Vec<PaidLine> = store::read_json_strict(&owed_path())?;
+    let all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.is_empty() {
         return Ok(None);
     }
@@ -3250,14 +3253,14 @@ mod tests {
 
         let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), escrow_wait: ESCROW_WAIT, delegate: Address::repeat_byte(5), chain_id: net.chain_id, block: 9, code: code_hash() };
         let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
-        store::write_json(&home, &mine).unwrap();
+        store::write_json(&home, &unbrowse_files::NETWORK, &mine).unwrap();
         let f = read_network_file(net, &home, shipped).unwrap();
         assert_eq!(f.deployment.map(|d| (d.settlement, d.delegate, d.block)), Some((d.settlement, d.delegate, 9)), "the owner's copy wins");
 
         std::fs::write(&home, r#"{"network":"arc-mainnet","chain_id":5042,"deployment":null}"#).unwrap();
         assert!(read_network_file(net, &home, shipped).unwrap_err().contains("not arc-testnet"));
         let elsewhere = NetworkFile { deployment: Some(Deployment { chain_id: 1, ..d }), ..mine };
-        store::write_json(&home, &elsewhere).unwrap();
+        store::write_json(&home, &unbrowse_files::NETWORK, &elsewhere).unwrap();
         assert!(read_network_file(net, &home, shipped).unwrap_err().contains("chain 1"), "a deployment made on another chain");
         std::fs::write(&home, "{").unwrap();
         assert!(read_network_file(net, &home, shipped).unwrap_err().contains("doesn't read"));
@@ -3292,7 +3295,7 @@ mod tests {
         let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
         // A network file that names no USDC of its own: the deploy stands up a test one, and its gas is apart.
         let net = &arc::ARC_TESTNET;
-        store::write_json(&home_network_file(net), &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
+        store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { existing: Existing::default(), ..network_file(net).unwrap() }).unwrap();
         // Whoever runs the network deploys it; the faucet's key is theirs, and holds the test USDC's faucet.
         let operator = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&operator).unwrap();
@@ -3655,13 +3658,13 @@ mod tests {
         let mut named = network_file(net).unwrap();
         named.deployment = None;
         named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
-        store::write_json(&path, &named).unwrap();
+        store::write_json(&path, &unbrowse_files::NETWORK, &named).unwrap();
         let sent = probe.get_transaction_count(owner).await.unwrap();
         let e = deploy_shared(&l, &keys, None).await.unwrap_err();
         assert!(e.contains("its pool trades"), "{e}");
         assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent, "nothing sent");
         named.existing = Existing { pool: Some(d.pool), ..Default::default() };
-        store::write_json(&path, &named).unwrap();
+        store::write_json(&path, &unbrowse_files::NETWORK, &named).unwrap();
         let (_, on_pool) = deploy_shared(&l, &keys, None).await.expect("Settlement on the named pool");
         let d2 = on_pool.deployment.unwrap();
         assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
@@ -3767,9 +3770,9 @@ mod tests {
             entry: None,
             holders: None,
         };
-        store::write_json(&folder.join("0-9.json"), &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
-        store::write_json(&folder.join("1-10.json"), &vec![line(3.0, true, false)]).unwrap();
-        store::write_json(&folder.join("1-8.json"), &vec![line(100.0, true, false)]).unwrap(); // its window has closed
+        store::write_json(&folder.join("0-9.json"), &unbrowse_files::RECEIPTS, &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
+        store::write_json(&folder.join("1-10.json"), &unbrowse_files::RECEIPTS, &vec![line(3.0, true, false)]).unwrap();
+        store::write_json(&folder.join("1-8.json"), &unbrowse_files::RECEIPTS, &vec![line(100.0, true, false)]).unwrap(); // its window has closed
         let none = std::collections::BTreeMap::new();
         assert_eq!(unclaimed(&folder, 10), Ok(7.0));
         assert!(covered_by(&folder, 10, 3.0, 10.0, &none).is_ok());
@@ -3818,7 +3821,7 @@ mod tests {
     fn cap_is_checked_before_the_site_is_called() {
         let _home = store::scratch_home("cap-before-site");
         let (agent, epoch) = (901, 50_000);
-        store::write_json(&receipts_path(agent, epoch), &vec![line(0.4, true, true), line(0.4, true, false)]).unwrap();
+        store::write_json(&receipts_path(agent, epoch), &unbrowse_files::RECEIPTS, &vec![line(0.4, true, true), line(0.4, true, false)]).unwrap();
         let refused = reserve(agent, epoch, 0.4, 0.0, 1.0, 100.0).expect_err("0.8 signed, 0.4 more passes a cap of 1");
         assert!(refused.contains("cap of 1 USDC"), "{refused}");
         let place = reserve(agent, epoch, 0.2, 0.0, 1.0, 100.0).expect("0.2 fits");
@@ -3876,7 +3879,7 @@ mod tests {
         let _home = store::scratch_home("ledger-never-shrinks");
         let (agent, epoch) = (904, 80_000);
         let path = receipts_path(agent, epoch);
-        store::write_json(&path, &vec![line(1.0, true, false), line(1.0, true, false), line(1.0, true, false)]).unwrap();
+        store::write_json(&path, &unbrowse_files::RECEIPTS, &vec![line(1.0, true, false), line(1.0, true, false), line(1.0, true, false)]).unwrap();
         let kept = std::fs::read(&path).unwrap();
         let mut torn = kept.clone();
         torn.truncate(kept.len() / 2);
@@ -4213,7 +4216,7 @@ mod tests {
             let lines: Vec<Receipt> = (0..n)
                 .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None })
                 .collect();
-            store::write_json(&receipts_path(agent, now), &lines).unwrap();
+            store::write_json(&receipts_path(agent, now), &unbrowse_files::RECEIPTS, &lines).unwrap();
         };
         authorize(&chain, &keys, 1, 10.0, 0).await.unwrap();
         written(1, 3, 4.0);

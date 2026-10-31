@@ -210,7 +210,7 @@ pub fn enabled() -> bool {
 
 /// The owner's settings kept in `dir`.
 fn settings_in(dir: &Path) -> store::Settings {
-    store::read_json(&dir.join("settings.json"))
+    store::read_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS)
 }
 
 fn enabled_in(dir: &Path) -> bool {
@@ -257,7 +257,7 @@ fn set_never_in(dir: &Path, site: &str, never: bool) -> Result<String, String> {
         s.passkeys_never.push(site.clone());
         s.passkeys_never.sort();
     }
-    store::write_json(&dir.join("settings.json"), &s)?;
+    store::write_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS, &s)?;
     Ok(site)
 }
 
@@ -289,7 +289,7 @@ fn file(dir: &Path) -> PathBuf {
 
 /// Every passkey kept in `dir`.
 pub fn list_in(dir: &Path) -> Vec<Passkey> {
-    store::read_json(&file(dir))
+    store::read_json(&file(dir), &unbrowse_files::PASSKEYS)
 }
 
 /// The passkeys this node keeps, as the owner sees them.
@@ -323,7 +323,7 @@ fn keep(dir: &Path, sealer: &Sealer, s: &Secret, how: How) -> Result<Passkey, St
     seal_into(sealer, &mut p, s)?;
     all.retain(|k| k.id != id);
     all.push(p.clone());
-    store::write_json(&file(dir), &all)?;
+    store::write_json(&file(dir), &unbrowse_files::PASSKEYS, &all)?;
     Ok(p)
 }
 
@@ -344,7 +344,7 @@ fn set_count(dir: &Path, sealer: &Sealer, id: &str, count: u64, used: Option<u64
     if used.is_some() {
         p.used = used;
     }
-    store::write_json(&file(dir), &all)
+    store::write_json(&file(dir), &unbrowse_files::PASSKEYS, &all)
 }
 
 /// Removes a passkey from `dir`'s vault.
@@ -352,7 +352,7 @@ pub fn remove_in(dir: &Path, id: &str) -> Result<View, String> {
     let mut all = list_in(dir);
     let i = all.iter().position(|p| p.id == id.trim()).ok_or("no such passkey: `unbrowse-node passkey list` names them")?;
     let gone = all.remove(i);
-    store::write_json(&file(dir), &all)?;
+    store::write_json(&file(dir), &unbrowse_files::PASSKEYS, &all)?;
     Ok(View::from(&gone))
 }
 
@@ -1285,7 +1285,7 @@ mod tests {
         // A sealed credential moved onto another entry doesn't open.
         let mut all = list_in(&dir);
         all[0].id = "000000000000".into();
-        store::write_json(&file(&dir), &all).unwrap();
+        store::write_json(&file(&dir), &unbrowse_files::PASSKEYS, &all).unwrap();
         assert!(secrets_for(&dir, &sealer, "example.com").is_empty());
 
         assert!(remove_in(&dir, "000000000000").is_ok() && list_in(&dir).is_empty());
@@ -1319,7 +1319,7 @@ mod tests {
         assert_eq!(settings_in(&dir).passkeys_never, vec!["example.com".to_string()], "said once, kept once");
         set_never_in(&dir, "example.com", false).unwrap();
         assert!(allowed_in(&dir, "example.com").is_ok());
-        store::write_json(&dir.join("settings.json"), &store::Settings { passkeys: false, ..Default::default() }).unwrap();
+        store::write_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS, &store::Settings { passkeys: false, ..Default::default() }).unwrap();
         assert_eq!(allowed_in(&dir, "example.org").unwrap_err(), OFF, "off is off everywhere");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1748,7 +1748,7 @@ const signin = (n = 5) => tries(n, async (signal) => {
 
         // Off for every site.
         let dir = temp("off-vault");
-        store::write_json(&dir.join("settings.json"), &off()).unwrap();
+        store::write_json(&dir.join("settings.json"), &unbrowse_files::SETTINGS, &off()).unwrap();
         assert_eq!(after_sign_in("localhost", &browser, &keys, dir.clone()).unwrap_err(), OFF);
         assert!(enrol_in("localhost", &browser, 5, &keys, dir.clone()).is_err(), "nor by hand");
         assert!(run_on_page(&rt, &chrome.ws, &page, "login(1)").is_err(), "nothing answered the site's offer");
