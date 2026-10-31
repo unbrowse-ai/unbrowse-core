@@ -288,6 +288,30 @@ Already done in the same spirit:
   - A newer file is refused cleanly.
   - Two nodes one protocol version apart still talk.
 - **Spec:** an informative note in §0 (conventions).
+- **Status: built** (branch `versioning`).
+  - Files: a crate, `unbrowse-files` (`crates/files`), lists every file the node writes as one entry in `ALL`: its
+    version, its shape (named fields carry `v` beside them; lists and maps keyed by others' names are wrapped as
+    `{"v": n, "items": ...}`) and its steps forward (`Format::steps`; a file from before versions is version 0 and reads
+    as version 1). There are 38 formats, each at version 1, and the formats of `set-aside.json` and `dark-entries.json`
+    keep their `{"v": 1, ...}`. Every reader goes through `store::read_json`, `read_json_strict`, `read_json_opt`
+    or `Format::read`, and every writer through `store::write_json` or `Format::writable`, which refuses to write over a
+    file a newer node wrote. Settings a newer node wrote stop the node from starting (`store::settings_readable`).
+    Left out, because their contents fix their form: route bodies (their bytes are their name), kept answers, and
+    one-value text files (tokens, keys, `versions/current`). Each format has a fixture of the oldest form a node wrote
+    it in (`crates/files/fixtures`). Tests: in `app/src/formats.rs`,
+    `every_file_reads_from_its_oldest_form_and_is_written_back_with_its_version`,
+    `a_file_a_newer_node_wrote_is_refused_and_never_written_over` and
+    `the_nodes_readers_take_old_files_and_refuse_newer_ones`; in `crates/files`,
+    `an_older_file_reads_through_every_step_forward`, `a_newer_file_is_refused_and_never_written_over` and
+    `every_format_has_a_version_and_an_old_fixture_that_reads`; in `crates/net`,
+    `a_peer_table_from_before_reads_and_a_newer_one_is_left_alone` and `a_set_aside_file_as_first_written_still_reads`.
+  - Protocols: `crates/net/src/wire.rs`. `Config::speaks` (this release's `wire::THIS_RELEASE`, version 1 of each)
+    registers Hello, Listings, Body, Tower and Leaving under every version spoken, newest first, so multistream-select
+    settles on the newest both ends speak. Change notices carry their version in the topic (`changes::topic_of`); a node
+    speaking two watches and publishes on both. Kademlia (one name in libp2p) and Identify's said-only version stay
+    single. Tests in `crates/net/tests/versions.rs`: `the_release_that_changes_a_protocol_talks_to_the_release_before`,
+    `the_release_after_a_change_talks_to_the_release_that_made_it`, `two_releases_apart_do_not_talk` and
+    `a_node_that_speaks_no_version_of_a_protocol_does_not_start`.
 
 ## 10. Readiness and staged rollouts
 
