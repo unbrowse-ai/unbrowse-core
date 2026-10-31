@@ -34,7 +34,7 @@ testnet or mainnet yet: both network files have `"deployment": null` (`unbrowse-
 Of the 40 n/a, 15 are rules the spec marks removed (R7.2, R7.7, R7.8, R7.10, R7.14, R9.6, R9.7, R9.10, R9.11,
 R9.12a, R9.13, R9.21, R9.22, R9.23, R11.2). The other 25 are launch, governance, disclosure or owner decisions.
 
-Annex A: of 117 parameters, 37 match the code, 8 match in part, 5 have another value in the code, 47 have nothing in
+Annex A: of 123 parameters, 43 match the code, 8 match in part, 5 have another value in the code, 47 have nothing in
 the code yet, 18 are launch or owner decisions the code doesn't hold, and 2 are unknown. Annex C: of the 25 open
 parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports`, `privacy.relay`, `escrow.wait`,
 `escrow.unclaimed`, and as client defaults `rating.payer_weight`, `rating.decay`, `rating.canary_penalty`).
@@ -59,8 +59,8 @@ parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports
 7. **Writes aren't reimbursed** (R6.18, R6.19). The sponsor pays the first three writes' gas for free, and claimants pay
    their own gas outside the payout.
 8. **Liveness is each node's own** (R7.11, R7.21). A caller sets an entry aside from its own failed tries, at once and
-   in memory. It takes a site's listings from one source when only one answers. Kademlia queries have no per-peer
-   limit (R7.18, R7.26).
+   in memory. It takes a site's listings from one source when only one answers. Per-peer budgets bound
+   what a node answers (R7.18, R7.26).
 9. **UNB's decimals are already fixed** at 18 (R9.2); the spec leaves them open.
 
 ## Where the evidence lives
@@ -127,7 +127,7 @@ parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports
 | R7.14 | Removed (no genesis seats) | | **n/a** | Removed |
 | R7.15 | No secrecy promised; a copy is a later listing and loses ties | | **n/a** | A statement. Bodies are kept in plain (`recipe::save_body`); the earliest-listing tie-break (R2.18) isn't built (`listing::Verified.root_block` is unused) |
 | R7.17 | Redundancy from competing entries and relearning; a fallback to the browser is relearned and listed again | client | **built** | `network_goal` tries every matching entry before the browser; a learned route is listed by `autolist` once it has earned it (`DAYS_EARNED` 3 or `RUNS_EARNED` 5 in `used` mode) |
-| R7.18 | Seed with a signed provider record; valid 1 hour, refreshed every 20 minutes; at most 20 providers; per-peer query limits; unregistered nodes ignored; light mode doesn't seed; a clean stop withdraws its records with a signed leaving notice | client | **partly** | `Net::provide_body`, `share::provide` and `share::keep` (only after a passed use); `Config::new` (`provider_ttl` 1 hour, `provider_refresh` 20 minutes); `MAX_BODY_PROVIDERS` 20; `StoreInserts::FilterBoth` with admission; light mode skips; only bodies it would serve are announced (on disk, not set aside), and the body store is bounded by `storage_gb`, pinning its own and lately used bodies and withdrawing each one it lets go (`share::trim`, the informative note); `Net::stop` (`leave`, `goodbye_from`, `said_goodbye`) from `peers::leave` on SIGTERM, SIGINT, SIGHUP and an update's hand-over; tests in `crates/net/tests/offline.rs`. Differs: records are libp2p's own, authenticated by the connection, not signed records. Not built: per-peer limits on provider queries |
+| R7.18 | Seed with a signed provider record; valid 1 hour, refreshed every 20 minutes; at most 20 providers; per-peer query limits; unregistered nodes ignored; light mode doesn't seed; a clean stop withdraws its records with a signed leaving notice | client | **built** | `Net::provide_body`, `share::provide` and `share::keep` (only after a passed use); `Config::new` (`provider_ttl` 1 hour, `provider_refresh` 20 minutes); `MAX_BODY_PROVIDERS` 20; `StoreInserts::FilterBoth` with admission; light mode skips; only bodies it would serve are announced (on disk, not set aside), and the body store is bounded by `storage_gb`, pinning its own and lately used bodies and withdrawing each one it lets go (`share::trim`, the informative note); `Net::stop` (`leave`, `goodbye_from`, `said_goodbye`) from `peers::leave` on SIGTERM, SIGINT, SIGHUP and an update's hand-over; tests in `crates/net/tests/offline.rs`. Differs: records are libp2p's own, authenticated by the connection, not signed records. Per-peer limits: a token bucket per peer for the Kademlia streams it opens, closed unread past it (`budget::Gated`, `KAD_RATE` 512 then 32 a second, strangers sharing 1,024 then 64), test `a_peer_flooding_table_queries_is_refused_at_once_and_others_are_answered` |
 | R7.19 | A client MUST check every body against the listing's content id; a mismatch is a failed try, never paid or used | client | **built** | `share::fetch` → `recipe::verify_body`; a mismatch sets the provider aside and asks the next; if all fail the line written is a failed one |
 | R7.20 | A provider that answers nothing or serves a wrong body is dropped on the doubling schedule up to 32; an entry is dark only when none serves | client | **built** | `unbrowse_net::Providers` (`failed`, `usable`, `served`), kept across restarts (`Providers::open`); `NoBody { dark: true }` only when every provider asked failed; tests in `providers.rs`, `entry_dark_only_when_providers_served_nothing` |
 | R7.21 | Site key `/unbrowse/site/<registrable domain>` from the public suffix list; R7.18's limits; listings from at least 2 distinct identities, each checked, merged and ranked locally | client | **partly** | `site::site_of` (psl), `site::site_key`; `Net::find` (one node per identity, up to 8); `peers::find_signed` → `listing::verify`; merged in `network_goal`. Gaps: listings from one identity are used too (`Found.checked` is reported, never required); a site lookup takes up to 32 providers (`MAX_PROVIDERS`), not 20 |
@@ -135,8 +135,9 @@ parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports
 | R7.23 | Kademlia `/unbrowse/kad/1.0.0`, k 20, α 3, disjoint paths; client mode when light or unreachable; relays and hole punching | client | **built** | `KAD_PROTOCOL`; `kad::Config` in `Net::start_with_bodies` (replication k, parallelism α, `disjoint_query_paths(true)`); `serve_as` (`Serve::Client`, `Serve::Auto`); relay client and DCUtR |
 | R7.24 | Join by saved peers, then registered nodes from metadata; no bootstrap list; look up own position | client | **built** | `node.rs` `first_contact` (saved table, then `Registry::seeds`), `Cmd::Bootstrap`; `Erc8004Registry::seeds` |
 | R7.25 | Position is `SHA-256(peer ID)`, its first 16 bits fixed by `H(agentId ‖ registration block hash ‖ i)` | client | **built** | `position::position`, `position::target` (with a `unbrowse/position/v1` prefix), `position::placed`, `position::grind`; the anchor is read in `Erc8004Registry::read`. A forkless devnet anchors on the address alone |
-| R7.26 | Admission: key proof, `agentId`, metadata lists the peer ID, position; cached an epoch; a failing peer may still query, rate-limited, never enters a table; no bond | client | **partly** | `admission::admit` (`Unregistered`, `NotItsNode`, `IndexTooHigh`, `Misplaced`) after Noise; `admission_ttl` 1 day; `BucketInserts::Manual`. Limits: body asks per peer (`BODY_RATE` 20, then 1 a second); listings only 16 at once from all peers (`MAX_ANSWERING`); Kademlia queries unlimited |
+| R7.26 | Admission: key proof, `agentId`, metadata lists the peer ID, position; cached an epoch; a failing peer may still query, rate-limited, never enters a table; no bond | client | **built** | `admission::admit` (`Unregistered`, `NotItsNode`, `IndexTooHigh`, `Misplaced`) after Noise; `admission_ttl` 1 day; `BucketInserts::Manual`. Limits (`budget.rs`): a token bucket per peer and protocol, listings (`LISTINGS_RATE` 32, then 1 a second), bodies (`BODY_RATE` 20, then 1 a second) and Kademlia streams (`KAD_RATE`), with peers that fail sharing one more bucket per protocol; a refusal at once past it; 16 serving slots, payers first and one kept for a newcomer (`Slots`). Tests in `crates/net/tests/budgets.rs` |
 | R7.27 | No provider or no checked listing falls back to an index node, then the browser | client | **partly** | `network_goal` goes from the table (and listings read before, `share::known_on`) straight to the browser. The chain search that does an index node's work (`network::search_network`) answers `unbrowse_search` only |
+| R7.28 | A contributor's delist or reprice goes out as a signed change notice on the site's gossip topic; keepers, holders and listers subscribe; a notice only makes a node read the chain again; only signed notices from admitted sources are read; gossipsub peer scoring | client | **built** | `unbrowse_net::changes` (`Change`, `topic`, `score`, `topic_score`), `Net::watch`, `Net::publish_change`, `Net::changes`; `share::announce` from `delist_route`, `set_pricing` and `reprice`; `share::on_change` (re-reads, drops a delisted kept copy, releases or re-prices a held route); tests `crates/net/tests/changes.rs` and the five-node test |
 
 ## §8. Bounties
 
@@ -331,6 +332,12 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `liveness.reports` | not set | each caller's own tries, no reports | n/a |
 | `serving.provider_record` | 1 hour | `provider_ttl` 1 hour, `provider_refresh` 20 minutes (`Config::new`) | yes |
 | `serving.max_providers` | 20 | 20 for bodies (`MAX_BODY_PROVIDERS`); up to 32 for a site (`MAX_PROVIDERS`) | partly |
+| `serving.listings_rate` | burst 32, then 1 a second | `LISTINGS_RATE` (`budget.rs`) | yes |
+| `serving.body_rate` | burst 20, then 1 a second | `BODY_RATE` (`budget.rs`) | yes |
+| `dht.query_rate` | burst 512, then 32 a second | `KAD_RATE`, held by `budget::Gated` | yes |
+| `serving.strangers_rate` | 64 then 4 a second; 1,024 then 64 | `STRANGERS_LISTINGS`, `STRANGERS_BODIES`, `STRANGERS_KAD` | yes |
+| `serving.slots` | 16, one for a newcomer; 4 per peer | `budget::SLOTS`, `SLOTS_PER_PEER` (`Config::slots`, `slots_per_peer`) | yes |
+| `serving.slot_wait` | 2 s | `budget::SLOT_WAIT` | yes |
 | `dht.k` | 20 | `Config::new` `k` 20, bucket size and replication | yes |
 | `dht.alpha` | 3 | `alpha` 3 | yes |
 | `dht.position_bits` | 16 | `Rules.position_bits` 16 | yes |
