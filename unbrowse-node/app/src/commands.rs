@@ -113,7 +113,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "link_status",
-        description: "The owner's wallet this node is linked to, if any, whether a sign-in is being waited on, and the sponsored start it asked for.",
+        description: "The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on.",
         input: none,
         returns: || r("OwnerLink"),
         web: Web::Sent,
@@ -163,7 +163,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "funding",
-        description: "Whether the node needs the sponsored start: on a live chain, what its own key lacks for gas and where it stands with the sponsor.",
+        description: "What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps.",
         input: none,
         returns: || r("Funding"),
         web: Web::Sent,

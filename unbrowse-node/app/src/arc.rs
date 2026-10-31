@@ -12,7 +12,6 @@
 //! - USDC's ERC-20 interface, FiatTokenV2 under the EIP-712 domain ("USDC", "2"), whose EIP-3009
 //!   `receiveWithAuthorization` takes a deposit with no approval first (`chain::deposit`);
 //! - Multicall3From, which batches a key's writes as that key (`rpc::batch`) where its EIP-7702 delegate isn't set;
-//! - the CREATE2 factory, which puts the account delegate at one address on every network (`chain::deploy_as`);
 //! - CCTP v2 and Gateway, through which USDC held on another chain reaches the node's address (`funding`): no bridge
 //!   of the node's own.
 
@@ -80,8 +79,6 @@ pub const ARC_TESTNET: Network = Network {
 
 /// Multicall3From, at one address on both networks.
 pub const MULTICALL3_FROM: Address = address!("522fAf9A91c41c443c66765030741e4AaCe147D0");
-/// The CREATE2 factory (Arachnid's deterministic deployment proxy), at one address on Arc's networks and on Anvil.
-pub const CREATE2_FACTORY: Address = address!("4e59b44847b379578588920cA78FbF26c0B4956C");
 /// Arc's CCTP domain, the same on both networks: what a burn on another chain names to mint here.
 pub const CCTP_DOMAIN: u32 = 26;
 
@@ -158,7 +155,7 @@ mod tests {
         }
         for n in NETWORKS {
             let p = ProviderBuilder::new().connect_http(n.rpc.parse().unwrap());
-            for (what, a) in [("validation", n.validation), ("Multicall3From", n.multicall3_from), ("CCTP", n.cctp_messenger), ("Gateway", n.gateway_minter), ("CREATE2", CREATE2_FACTORY)] {
+            for (what, a) in [("validation", n.validation), ("Multicall3From", n.multicall3_from), ("CCTP", n.cctp_messenger), ("Gateway", n.gateway_minter)] {
                 assert!(!p.get_code_at(a).await.unwrap().is_empty(), "{} {what} at {a:#x}", n.name);
             }
             let fiat = Fiat::new(n.usdc, &p);

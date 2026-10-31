@@ -758,7 +758,7 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
     }
     let said = goal_words(goal);
     let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
-    let mut candidates: Vec<_> = found
+    let candidates: Vec<_> = found
         .into_iter()
         .filter(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said)
         .filter(|v| {
