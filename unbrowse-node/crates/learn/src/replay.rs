@@ -48,6 +48,8 @@ pub enum ReplayError {
     /// The call's rule (`egress::Egress`) refused a request before anything was sent: it says which rule.
     #[error("the call wasn't made: {0}")]
     Refused(String),
+    #[error("file input `{input}`: {reason}")]
+    File { input: String, reason: String },
 }
 
 impl ReplayError {
@@ -77,7 +79,15 @@ pub struct Request {
     pub exchange: usize,
     /// Headers, including a joined `cookie` header for the session's cookies.
     pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
+    /// The body's bytes: text for a JSON, form or multipart body, a chunk of a file for an upload.
+    pub body: Option<Vec<u8>>,
+}
+
+impl Request {
+    /// The body as text, when it is text: a file's bytes are not, and are never shown as such.
+    pub fn text(&self) -> Option<&str> {
+        self.body.as_deref().and_then(|b| std::str::from_utf8(b).ok())
+    }
 }
 
 /// Runs one step's request. Plain HTTP is the default; the node can run a site's
@@ -120,6 +130,11 @@ pub trait Fetch {
     /// no-op.
     fn reseed(&mut self, _root: &Request) -> Result<(), ReplayError> {
         Ok(())
+    }
+
+    /// The folder a route's file inputs may be read from (see [`crate::files`]): the node's file root.
+    fn file_root(&self) -> std::path::PathBuf {
+        crate::files::root()
     }
 }
 
@@ -222,7 +237,7 @@ pub fn replay_reseeded(
         Ok(r) => Ok(r),
         Err(e) if e.is_stale() && root >= 1 && root <= graph.steps.len() => {
             let step = &graph.steps[root - 1];
-            let values = realize(graph, root, step, inputs, fetch, &HashMap::new())?;
+            let values = realize(graph, root, step, inputs, fetch, &HashMap::new(), &fresh_values(graph))?;
             let url = request_url(step, &values)?;
             let mut headers: Vec<(String, String)> = Vec::new();
             let mut cookies = Vec::new();
@@ -236,7 +251,7 @@ pub fn replay_reseeded(
             if !cookies.is_empty() {
                 headers.push(("cookie".into(), cookies.join("; ")));
             }
-            let body = request_body(root, step, &values)?;
+            let body = request_body(root, step, &values)?.map(String::into_bytes);
             let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
             fetch.reseed(&req)?;
             replay(graph, inputs, fetch)
@@ -287,6 +302,8 @@ pub fn replay_ledgered(
 ) -> Result<HttpReplay, ReplayError> {
     let mut responses: HashMap<usize, Exchange> = HashMap::new();
     let mut steps = Vec::new();
+    // One new id for each the page made up when the route was learned, the same in every step of this call.
+    let fresh = fresh_values(graph);
     for (n, step) in graph.steps.iter().enumerate() {
         let n = n + 1;
         // A session-only step is answered from the store before anything is
@@ -309,7 +326,7 @@ pub fn replay_ledgered(
             responses.insert(step.exchange, ex);
             continue;
         }
-        let values = realize(graph, n, step, inputs, fetch, &responses)?;
+        let values = realize(graph, n, step, inputs, fetch, &responses, &fresh)?;
         let url = request_url(step, &values)?;
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut cookies = Vec::new();
@@ -324,7 +341,15 @@ pub fn replay_ledgered(
             headers.push(("cookie".into(), cookies.join("; ")));
         }
         script_shape(step, &url, &mut headers);
-        let body = request_body(n, step, &values)?;
+        if let Some(Body::Upload { input, protocol, .. }) = &step.body {
+            let raw = inputs.get(input).ok_or_else(|| ReplayError::MissingInput(input.clone()))?;
+            let base = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body: None };
+            let ex = upload(n, step, &base, input, raw, protocol, fetch, ledger)?;
+            steps.push((base.url.to_string(), ex.status));
+            responses.insert(step.exchange, ex);
+            continue;
+        }
+        let body = request_body(n, step, &values)?.map(String::into_bytes);
         let req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
         // A request the call's rule refuses is never made: it fails the call before it counts as sent.
         fetch.allows(&req)?;
@@ -430,6 +455,79 @@ fn rekeyed(at: &At, graph: &Graph, inputs: &HashMap<String, String>) -> At {
     At::Json { pointer: parts.join("/") }
 }
 
+/// A new id for each one the route's page made up when it was learned, by the id the walk sent.
+fn fresh_values(graph: &Graph) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    for f in graph.steps.iter().flat_map(|s| &s.fields) {
+        if let Class::Fresh { id, clock, .. } = &f.class {
+            if !out.contains_key(id) {
+                let mut new = crate::fresh::make(*clock, out.len());
+                // A reading equal to the walk's would be the walk's id again, which the site has seen.
+                if &new == id {
+                    new = crate::fresh::make(*clock, out.len() + 1);
+                }
+                out.insert(id.clone(), new);
+            }
+        }
+    }
+    out
+}
+
+/// Sends a file to an upload step by its protocol, chunk by chunk, each chunk read from the file as it goes: no
+/// file's bytes are kept or logged. The last chunk's answer is the step's, the one later steps read. A chunk the
+/// server answers 206 is one it is still waiting past; any answer outside 200..400 fails the step.
+#[allow(clippy::too_many_arguments)]
+fn upload(
+    n: usize,
+    step: &Step,
+    base: &Request,
+    input: &str,
+    raw: &str,
+    protocol: &crate::upload::Protocol,
+    fetch: &mut impl Fetch,
+    ledger: &mut crate::ledger::Ledger,
+) -> Result<Exchange, ReplayError> {
+    use crate::upload::Protocol;
+    use std::io::{Read, Seek, SeekFrom};
+    let refused = |reason: String| ReplayError::File { input: input.to_string(), reason };
+    let mut opened = crate::files::open_in(raw, &fetch.file_root()).map_err(refused)?;
+    let total = opened.size;
+    let chunk = protocol.chunk().filter(|c| *c > 0).unwrap_or(total.max(1));
+    let mut offset = 0u64;
+    ledger.sending(n);
+    loop {
+        let len = chunk.min(total - offset);
+        let last = offset + len >= total;
+        let mut bytes = vec![0u8; len as usize];
+        opened.file.seek(SeekFrom::Start(offset)).and_then(|_| opened.file.read_exact(&mut bytes)).map_err(|_| refused("changed while it was being sent".into()))?;
+        let mut headers: Vec<(String, String)> = base.headers.iter().filter(|(k, _)| !protocol.sets(k)).cloned().collect();
+        match protocol {
+            Protocol::Rupload { .. } => {
+                headers.push(("offset".into(), offset.to_string()));
+                headers.push(("x-entity-length".into(), total.to_string()));
+            }
+            Protocol::GoogleResumable { .. } => {
+                headers.push(("x-goog-upload-command".into(), if last { "upload, finalize" } else { "upload" }.into()));
+                headers.push(("x-goog-upload-offset".into(), offset.to_string()));
+            }
+            Protocol::Single => {}
+        }
+        let req = Request { headers, body: Some(bytes), ..base.clone() };
+        let mut ex = fetch.fetch(&req)?;
+        // The answer keeps no copy of what was sent.
+        ex.request_body = None;
+        if !((200..400).contains(&ex.status) || ex.status == step.status) {
+            ledger.answered(n, ex.status);
+            return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: ex.response_body.clone().unwrap_or_default() });
+        }
+        offset += len;
+        if last {
+            ledger.answered(n, ex.status);
+            return Ok(ex);
+        }
+    }
+}
+
 /// Every field's value for this run.
 fn realize(
     graph: &Graph,
@@ -438,6 +536,7 @@ fn realize(
     inputs: &HashMap<String, String>,
     fetch: &impl Fetch,
     responses: &HashMap<usize, Exchange>,
+    fresh: &HashMap<String, String>,
 ) -> Result<Vec<(Loc, String)>, ReplayError> {
     let mut out = Vec::new();
     for f in &step.fields {
@@ -481,18 +580,45 @@ fn realize(
             }
             Class::Computed => return Err(ReplayError::NeedsBrowser { step: n, url: step.url.clone(), loc: f.loc.clone() }),
             Class::Unconfirmed { value } => value.clone(),
+            Class::Fresh { value, id, .. } => value.replace(id.as_str(), fresh.get(id).map(String::as_str).unwrap_or(id)),
+            Class::File { name, of } => {
+                let raw = inputs.get(name).ok_or_else(|| ReplayError::MissingInput(name.clone()))?;
+                let opened = crate::files::open_in(raw, &fetch.file_root()).map_err(|reason| ReplayError::File { input: name.clone(), reason })?;
+                match of {
+                    crate::upload::FileFact::Size => opened.size.to_string(),
+                    crate::upload::FileFact::Name => opened.name,
+                }
+            }
         };
         out.push((f.loc.clone(), value));
     }
     Ok(out)
 }
 
+/// What a path segment escapes: everything but the characters an address carries as themselves (RFC 3986's
+/// unreserved), so a segment such as `fb_uploader_1793383794019` goes as the browser sent it.
+const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
 fn request_url(step: &Step, values: &[(Loc, String)]) -> Result<url::Url, ReplayError> {
+    // An address an earlier answer handed over is taken whole, on the step's own origin only: an answer that names
+    // another origin would send the step, and the file it uploads, somewhere the route never went.
+    if let Some((_, handed)) = values.iter().find(|(l, _)| *l == Loc::Url) {
+        let to = url::Url::parse(handed.trim()).map_err(|e| ReplayError::BadUrl(format!("{handed}: {e}")))?;
+        let own = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).map_err(|e| ReplayError::BadUrl(format!("{}: {e}", step.url)))?;
+        if to.origin() != own.origin() {
+            return Err(ReplayError::Transport(format!(
+                "an earlier answer handed {} over to {}, another origin: the node doesn't send it there",
+                own.origin().ascii_serialization(),
+                to.origin().ascii_serialization()
+            )));
+        }
+        return Ok(to);
+    }
     let path_part = step.url.split('?').next().unwrap_or_default();
     let mut url = path_part.to_string();
     for (loc, value) in values {
         if let Loc::Path(i) = loc {
-            let seg = percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string();
+            let seg = percent_encoding::utf8_percent_encode(value, SEGMENT).to_string();
             url = url.replace(&format!("{{path[{i}]}}"), &seg);
         }
     }
@@ -526,7 +652,7 @@ fn fill_json<'a>(body: &mut Value, types: &std::collections::BTreeMap<String, St
 fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Option<String>, ReplayError> {
     match &step.body {
         None => Ok(None),
-        Some(Body::Other) => Err(ReplayError::UnsupportedBody { step: n, url: step.url.clone() }),
+        Some(Body::Other) | Some(Body::Upload { .. }) => Err(ReplayError::UnsupportedBody { step: n, url: step.url.clone() }),
         Some(Body::Form { fields }) => {
             let mut out = url::form_urlencoded::Serializer::new(String::new());
             for (name, constant) in fields {

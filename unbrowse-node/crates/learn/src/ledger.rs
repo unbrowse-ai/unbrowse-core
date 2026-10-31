@@ -61,7 +61,7 @@ fn proves_a_query(step: &Step) -> bool {
             }
         }
         Some(Body::Form { fields }) => texts.extend(fields.iter().filter_map(|(_, v)| v.clone())),
-        Some(Body::Other) | None => {}
+        Some(Body::Other) | Some(Body::Upload { .. }) | None => {}
     }
     if let Some((_, query)) = step.url.split_once('?') {
         texts.extend(url::form_urlencoded::parse(query.as_bytes()).map(|(_, v)| v.into_owned()).filter(|v| !v.starts_with('{') || !v.ends_with('}') || v.contains(' ')));
