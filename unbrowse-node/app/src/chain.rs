@@ -10,7 +10,9 @@
 //! reports plus a tip, which clears the floor. Agents' payments are real
 //! running vouchers: each paid detail fetch adds a receipt line, the agent's key signs the voucher, and the node
 //! claims the passed lines from the contract, which splits each one 55% contributor, 30% the site's escrow, 5%
-//! platform, 5% the node that served the use and 5% bought and burned (spec §47.2). Fees settle in USDC and the bond
+//! platform, 5% the node that served the use and 5% bought and burned (spec §47.2). Of the contributor's 55%, 30% goes
+//! to the pool of the line's route while stake counts there, paid pro rata to the stake (spec §71, R6.25 to R6.27;
+//! `RouteStakes`), and the entry is paid the rest. Fees settle in USDC and the bond
 //! in UNB (spec §41); the two meet only in the pool Settlement names, where the withheld part of a claim buys the
 //! bond's UNB and, once an epoch, the burn buffer buys UNB to burn (`burnBatch`).
 //! Arc testnet is the same contracts at another RPC URL.
@@ -45,6 +47,11 @@ sol!(
     #[allow(clippy::too_many_arguments)]
     LeanSettlement,
     "contracts/LeanSettlement.json"
+);
+sol!(
+    #[sol(rpc)]
+    RouteStakes,
+    "contracts/RouteStakes.json"
 );
 sol!(
     #[sol(rpc)]
@@ -462,6 +469,7 @@ impl Deployment {
 /// What the node's contracts are, by their creation code.
 fn code_hash() -> String {
     let mut all = LeanSettlement::BYTECODE.to_vec();
+    all.extend_from_slice(&RouteStakes::BYTECODE);
     all.extend_from_slice(&UNB::BYTECODE);
     all.extend_from_slice(&USDC::BYTECODE);
     all.extend_from_slice(&UnbPool::BYTECODE);
@@ -890,6 +898,12 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
     // none known (a plain devnet) gives none, and an identity then speaks for itself.
     let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
     let identity = arc::by_chain_id(chain_id).map(|n| n.identity).unwrap_or(Address::ZERO);
+    // The route stakes' books (R6.24 to R6.27) name the Settlement this key deploys next, and Settlement's constructor
+    // refuses books that name another: they are a contract of their own because Settlement's creation code has no room
+    // for them under EIP-3860's limit.
+    let me = p.default_signer_address();
+    let nonce = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
+    let stakes = made("the route stakes", &crate::rpc::mined!(RouteStakes::deploy_builder(&p, me.create(nonce + 1), EPOCH), "deploy the route stakes"))?;
     let receipt = crate::rpc::mined!(
         LeanSettlement::deploy_builder(
             &p,
@@ -903,7 +917,8 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
             pool,
             Bytes::from_static(&ROOT_ANCHORS),
             ESCROW_WAIT,
-            identity
+            identity,
+            stakes
         ),
         "deploy Settlement"
     );
@@ -1183,7 +1198,7 @@ impl Split {
     /// As the activity log says it.
     pub fn said(self) -> String {
         format!(
-            "{}% contributor, {}% the site escrow, {}% platform, {}% the serving node, {}% burned",
+            "{}% contributor (30% of it to the route's stakers while stake counts there), {}% the site escrow, {}% platform, {}% the serving node, {}% burned",
             self.contributor, self.site, self.platform, self.serving, self.burn
         )
     }
@@ -1205,10 +1220,13 @@ pub struct WalletView {
     pub deposit: f64,
     pub pending_withdrawal: f64,
     pub withdraw_epoch: u64,
-    /// The wallet's one entry bond (§33.2), all in UNB: what it has posted and withheld, its target, its base (join)
-    /// price, and any stake on its way out. The network join price is what a new wallet would pay to join now.
+    /// The wallet's one entry bond (§33.2), all in UNB: what it has posted and withheld, what withholding fills it to
+    /// (its base price, R6.8; `bond_target` is that same number, kept for clients that read it), its base (join) price,
+    /// how much of it is assigned to routes (R6.24), and any stake on its way out. The network join price is what a new
+    /// wallet would pay to join now.
     pub bond_filled: f64,
     pub bond_target: f64,
+    pub bond_assigned: f64,
     pub bond_base: f64,
     pub bond_unbonding: f64,
     pub bond_unbond_epoch: u64,
@@ -1230,10 +1248,12 @@ pub struct WalletView {
 
 #[derive(Default, Serialize)]
 pub struct Earned {
-    /// Paid to this identity by claims, by role, all time.
+    /// Paid to this identity by claims, by role, all time: as the entry that served (the contributor share less what
+    /// the route's pool took), as the node that served, and from route pools its stake earned and it collected.
     pub entries: f64,
     /// The serving share of the lines that named this node as their server.
     pub holding: f64,
+    pub pool: f64,
     /// Lines claimed for this identity's entries, all time.
     pub lines: u64,
     pub by_day: Vec<(u64, f64)>,
@@ -1269,7 +1289,8 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         pending_withdrawal: d.usdc_f(acct.pending),
         withdraw_epoch: acct.availableAt,
         bond_filled: unb_f(bond.filled),
-        bond_target: unb_f(bond.target),
+        bond_target: unb_f(bond.base),
+        bond_assigned: unb_f(bond.assigned),
         bond_base: unb_f(bond.base),
         bond_unbonding: unb_f(bond.unbonding),
         bond_unbond_epoch: bond.unbondAt,
@@ -1286,8 +1307,10 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
 }
 
 /// What this identity earned, read back from the chain's events: the contributor's share of each claimed line of its
-/// entries (Claimed), and everything claims credited it (Vesting, and BondWithheld while its bond was short), whose
-/// rest is the serving share of the lines that named it as their server, whatever it holds on chain.
+/// entries (Claimed), less what the line's route pool took (`RouteStakes.Pooled`, the log just before the line's
+/// `Claimed`); what it collected from route pools (PoolCollected); and everything claims and collections credited it
+/// (Vesting, and BondWithheld while its bond was short), whose rest is the serving share of the lines that named it as
+/// their server, whatever it holds on chain.
 async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned, String> {
     use alloy::sol_types::SolEvent;
     let s = LeanSettlement::new(d.settlement, p);
@@ -1298,15 +1321,30 @@ async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned
         }
     };
     let claimed = settlement_logs(p, d, LeanSettlement::Claimed::SIGNATURE_HASH, d.block, None).await?;
+    // What each line's route pool took, keyed by the transaction and the index of the line's Claimed log after it.
+    let stakes = stakes_of(p, d).await?;
+    let pooled_filter = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Pooled::SIGNATURE_HASH);
+    let mut pooled: std::collections::HashMap<(Option<FixedBytes<32>>, u64), U256> = Default::default();
+    for l in logs(p, pooled_filter, d.block, None).await? {
+        let Ok(ev) = RouteStakes::Pooled::decode_log(&l.inner) else { continue };
+        if let Some(i) = l.log_index {
+            pooled.insert((l.transaction_hash, i + 1), ev.amount);
+        }
+    }
     let mut out = Earned::default();
     for l in claimed {
         let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) else { continue };
         if s.entry(ev.entryId).call().await.map_err(|e| e.to_string())?.contributor == me {
-            out.entries += d.usdc_f(ev.amount) * SPLIT.contributor_share();
+            let took = l.log_index.and_then(|i| pooled.get(&(l.transaction_hash, i))).map(|a| d.usdc_f(*a)).unwrap_or(0.0);
+            out.entries += d.usdc_f(ev.amount) * SPLIT.contributor_share() - took;
             out.lines += 1;
         }
     }
     let mine = |event: FixedBytes<32>| alloy::rpc::types::Filter::new().address(d.settlement).event_signature(event).topic1(me.into_word());
+    for l in logs(p, mine(LeanSettlement::PoolCollected::SIGNATURE_HASH), d.block, None).await? {
+        let Ok(ev) = LeanSettlement::PoolCollected::decode_log(&l.inner) else { continue };
+        out.pool += d.usdc_f(ev.amount);
+    }
     let mut days: std::collections::BTreeMap<u64, f64> = Default::default();
     let mut credited = 0.0;
     for l in logs(p, mine(LeanSettlement::Vesting::SIGNATURE_HASH), d.block, None).await? {
@@ -1319,7 +1357,7 @@ async fn earned(p: &impl Provider, d: &Deployment, me: Address) -> Result<Earned
         credited += d.usdc_f(ev.usdcWithheld);
         *days.entry(day_of(l.block_number).await).or_default() += d.usdc_f(ev.usdcWithheld);
     }
-    out.holding = (credited - out.entries).max(0.0);
+    out.holding = (credited - out.entries - out.pool).max(0.0);
     out.by_day = days.into_iter().collect();
     Ok(out)
 }
@@ -1491,8 +1529,64 @@ pub async fn request_unbond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount:
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let tx = send!(LeanSettlement::new(d.settlement, &p).requestUnbond(unb_units(amount)), "the unbond request");
-    log("Asked to unbond UNB", "bond", None, &tx, Some("Only bond above the target can leave; it returns after the unbonding delay".into()));
+    log("Asked to unbond UNB", "bond", None, &tx, Some("Only bond above the base price and above what is staked on routes can leave; it returns after the unbonding delay".into()));
     Ok(tx)
+}
+
+/// The route stakes' books of this deployment (R6.24 to R6.27), from Settlement.
+async fn stakes_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
+    LeanSettlement::new(d.settlement, p).stakes().call().await.map_err(|e| e.to_string())
+}
+
+/// Assigns `amount` UNB of the bond to a route (R6.24): it earns a share of the route's pool once this wallet has an
+/// entry there past the gate, from the next epoch close (R6.27). The route is named as the node names it.
+pub async fn stake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let tx = send!(RouteStakes::new(st, &p).stakeOn(entry_id(route_id), unb_units(amount)), "staking on the route");
+    log("Staked UNB on a route", "bond", None, &tx, Some("Stake earns a share of the route's pool once your entry there has 20 paid lines, from the next epoch".into()));
+    Ok(tx)
+}
+
+/// Takes `amount` UNB of stake off a route, at once (R6.24); what it earned stays to collect.
+pub async fn unstake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let tx = send!(RouteStakes::new(st, &p).unstakeFrom(entry_id(route_id), unb_units(amount)), "taking stake off the route");
+    log("Took stake off a route", "bond", None, &tx, None);
+    Ok(tx)
+}
+
+/// Collects what this wallet's stake earned from a route's pool (R6.26): a claim like any other, which vests.
+pub async fn collect_pool(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).collectPool(entry_id(route_id)), "collecting from the route's pool");
+    log("Collected from a route's pool", "claim", None, &tx, Some("Pool earnings vest like any claim".into()));
+    Ok(tx)
+}
+
+/// This wallet's stake on a route: UNB staked (warm or not), whether any counts now, USDC its stake has earned there
+/// to collect, and the passed lines its entry there has claimed toward the gate (R6.27).
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct RouteStake {
+    pub staked: f64,
+    pub counts: bool,
+    pub earned: f64,
+    pub passed: u64,
+}
+
+pub async fn route_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<RouteStake, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let st = stakes_of(&p, &d).await?;
+    let id = entry_id(route_id);
+    let v = RouteStakes::new(st, &p).stakeOf(id, me).call().await.map_err(|e| e.to_string())?;
+    let e = LeanSettlement::new(d.settlement, &p).entryRoute(id).call().await.map_err(|e| e.to_string())?;
+    Ok(RouteStake { staked: unb_f(v.staked), counts: v.counted, earned: d.usdc_f(v.earned), passed: e.passed.saturating_to() })
 }
 
 pub async fn unbond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
@@ -4107,7 +4201,9 @@ mod tests {
 
         let w = wallet(&chain, &keys).await.unwrap();
         println!("after claim: deposit {} earned entries {} holding {} lines {}", w.deposit, w.earned.entries, w.earned.holding, w.earned.lines);
-        // Two passed lines of 0.5: 1.0 left the deposit. The node is this route's contributor, so it earns 0.55 USDC —
+        // Two passed lines of 0.5: 1.0 left the deposit. The node is this route's contributor and nothing is staked on
+        // the route, so it earns the whole contributor share, 0.55 USDC (with stake counting there, 30% of it would go
+        // to the route's pool) —
         // but earnings vest (§33), so they sit in the contract, not the wallet. The lines name no server, so the
         // serving share's 0.05 burns with the burn's 0.05; 0.3 went to the site escrow, 0.05 to the platform. The bond is full, so nothing is withheld; its UNB is
         // apart from the USDC balance, which is just faucet − deposit.
