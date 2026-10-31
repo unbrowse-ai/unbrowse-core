@@ -87,6 +87,11 @@ fn prove(args: &[String]) {
 
     let client = ProverClient::builder().cpu().build();
     let (output, report) = client.execute(LEAK_ELF, stdin.clone()).run().unwrap_or_else(|e| fail(e));
+    // A program that halted (the body didn't match) exits non-zero: its public values say nothing, and SP1's verifier
+    // refuses any proof of it (`InvalidExitCode`).
+    if report.exit_code != 0 {
+        fail(format!("the leak program halted (exit code {}): the body doesn't match pattern {k}", report.exit_code));
+    }
     let cycles = report.total_instruction_count();
     let pk = client.setup(LEAK_ELF).unwrap_or_else(|e| fail(e));
     let vkey = pk.verifying_key().bytes32().to_string();
@@ -143,7 +148,8 @@ mod tests {
             let mut stdin = SP1Stdin::new();
             stdin.write_vec(body.clone());
             stdin.write(&k);
-            let (out, _) = client.execute(LEAK_ELF, stdin).run().unwrap_or_else(|e| panic!("pattern {k}: {e}"));
+            let (out, report) = client.execute(LEAK_ELF, stdin).run().unwrap_or_else(|e| panic!("pattern {k}: {e}"));
+            assert_eq!(report.exit_code, 0, "pattern {k}");
             let v = out.as_slice();
             assert_eq!(&v[..32], &Sha256::digest(&body)[..], "pattern {k}");
             assert_eq!(u32::from_be_bytes(v[60..64].try_into().unwrap()), k);
@@ -153,6 +159,8 @@ mod tests {
         let mut stdin = SP1Stdin::new();
         stdin.write_vec(clean);
         stdin.write(&5u32);
-        assert!(client.execute(LEAK_ELF, stdin).run().is_err(), "a clean body proves nothing");
+        // It halts: SP1 reports the halt as a non-zero exit code, and its verifier refuses any proof of such a run.
+        let halted = client.execute(LEAK_ELF, stdin).run().map(|(_, report)| report.exit_code != 0).unwrap_or(true);
+        assert!(halted, "a clean body proves nothing");
     }
 }
