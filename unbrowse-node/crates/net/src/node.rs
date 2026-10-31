@@ -10,11 +10,28 @@
 //! The routing table takes peers only by hand (`BucketInserts::Manual`) and provider records only through the node
 //! (`StoreInserts::FilterBoth`), so both pass the admission check first.
 //!
+//! Every dial the node makes to meet a peer opens a port of its own (`allocate_new_port`). libp2p otherwise dials from
+//! the port the node listens on, and two nodes that dial each other at the same moment then open one TCP connection
+//! from both ends at once, which both sides take as theirs to secure and neither can: the dials fail on both sides.
+//! Nodes that boot together read the registry on the same schedule and dial each other at the same moment on every
+//! retry, so they would never meet. With ports of their own, the two dials are two connections, and both succeed.
+//! Identify still learns the address a peer sees the node at: it puts the listening port in place of the new one.
+//!
 //! A node that goes offline stops being found, the way BitTorrent's peers do (BEP 5): its provider records live an
 //! hour and it announces them again every 20 minutes, so a node that crashed drops out within the hour; one that stops
 //! cleanly withdraws at once (`Net::stop`); lookups try the providers connected now first and dial the rest together
 //! with a short timeout (`counted`), so one that has gone costs a lookup that timeout, not a queue of them; and the
 //! routing table pings a peer silent past `check_after` and drops it if it doesn't answer (`check_table`).
+//!
+//! What the node does for its peers is bounded per peer (`budget`, R7.18, R7.26): each peer has a token bucket per
+//! protocol, for the listings and bodies it asks for and the Kademlia streams it opens, and a peer past it is refused at
+//! once, never left to time out. Listings and bodies are answered in a few slots at a time; when they are all taken,
+//! the next free one goes to the peers that pay this node for bodies, and one is kept for a newcomer, as BitTorrent
+//! unchokes the peers that reciprocate and gives a stranger a turn.
+//!
+//! Change notices travel by gossipsub (`changes`): a node watches the sites whose routes it keeps or serves, meets the
+//! nodes that provide each one so it is on the site's topic with them, and reads a notice only once its source counts.
+//! A notice makes the node read the chain again; it changes nothing by itself.
 //!
 //! Three more find out whether others can reach the node and get it reached when they can't (R7.23): AutoNAT asks
 //! connected peers to dial it back, circuit relay v2 lets a node behind a router be reached through a reachable peer,
@@ -38,12 +55,15 @@ use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, Respons
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::identity::PublicKey;
+use libp2p::gossipsub::{self, MessageAcceptance, MessageAuthenticity, MessageId};
 use libp2p::{autonat, dcutr, identify, noise, ping, relay, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::admission::{self, Claim, Refusal, Registry, Rules};
-use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, PerPeer, BODY_PROTOCOL, BODY_RATE, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
+use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, BODY_PROTOCOL, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
+use crate::budget::{self, Asked, Budget, Gated, KadGate, Payers, PerPeer, Slot, Slots, BODY_RATE, LISTINGS_RATE, SLOT_WAIT, STRANGERS_BODIES, STRANGERS_LISTINGS};
+use crate::changes::{self, Change, Heard};
 use crate::tower::{self, Desk, HandError, NoTowers, TowerAnswer, TowerCodec, Towers, TOWER_PROTOCOL, TOWER_TIMEOUT};
 use crate::{reach, site};
 
@@ -75,7 +95,8 @@ const MAX_LISTINGS: usize = 64;
 /// The most bytes a listings answer, and a listings or hello request, may hold.
 const MAX_ANSWER_BYTES: u64 = 256 * 1024;
 const MAX_ASK_BYTES: u64 = 4 * 1024;
-/// Listings requests answered at once, from every peer together; one past this is dropped unanswered.
+/// Streams of one protocol one connection carries at once. Listings and bodies are answered in `Config::slots`, which
+/// bound them across connections; this bounds the rest.
 const MAX_ANSWERING: usize = 16;
 /// Provider records held for a peer not yet judged, and peers held for, at most. Past either, a record is dropped:
 /// the peer announces again once it counts.
@@ -103,6 +124,18 @@ const REANNOUNCE_AFTER: Duration = Duration::from_secs(2);
 /// How often a node whose table is small announces again what it provides. A young network's peers turn each other
 /// away and drop each other's records while they join; the table's own refresh is a day away.
 const REANNOUNCE_EVERY: Duration = Duration::from_secs(300);
+/// How often a node looks again for the nodes on a watched site's topic, for each site it has none connected on, and
+/// how many sites a look covers at most. A site's providers are found through the table and met; once connected,
+/// gossipsub swaps what each watches.
+const WATCH_EVERY: Duration = Duration::from_secs(15);
+const MEET_SITES: usize = 8;
+/// Providers of a watched site met, at most, to be on its topic with them.
+const MEET_WATCHERS: usize = 4;
+/// Sites watched at once, at most: each is a subscription every connected peer hears of.
+const MAX_WATCHED: usize = 512;
+/// Notices heard and not yet taken by the node, at most; past it one is dropped, and the node reads the chain on its
+/// own schedule anyway.
+const MAX_HEARD: usize = 256;
 
 /// One route as the network carries it between nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -184,6 +217,10 @@ pub struct Config {
     pub version: String,
     /// The oldest release the network takes: an older peer, or one that doesn't say, is refused.
     pub min_peer_version: Option<String>,
+    /// Listings answers, and body answers, made at once, one of each kept for a newcomer; and how many of those one
+    /// peer may hold or wait for (`budget::Slots`).
+    pub slots: usize,
+    pub slots_per_peer: usize,
 }
 
 impl Config {
@@ -215,6 +252,8 @@ impl Config {
             saved: None,
             version: env!("CARGO_PKG_VERSION").into(),
             min_peer_version: None,
+            slots: budget::SLOTS,
+            slots_per_peer: budget::SLOTS_PER_PEER,
         }
     }
 }
@@ -246,9 +285,30 @@ struct ListingsAsk {
     site: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A provider's answer: its listings, or why it won't answer now. A refusal carries no `listings`, so a release that
+/// predates refusals reads it as no answer at all, never as a source with nothing.
+#[derive(Clone, Debug, Default, Deserialize)]
 struct ListingsAnswer {
+    #[serde(default)]
     listings: Vec<Listing>,
+    #[serde(default)]
+    refused: Option<String>,
+}
+
+/// An answer on the wire is one or the other: `{"listings": [...]}`, or `{"refused": "..."}`.
+impl Serialize for ListingsAnswer {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Wire<'a> {
+            Listings { listings: &'a [Listing] },
+            Refused { refused: &'a str },
+        }
+        match &self.refused {
+            Some(refused) => Wire::Refused { refused }.serialize(s),
+            None => Wire::Listings { listings: &self.listings }.serialize(s),
+        }
+    }
 }
 
 /// A node saying it is leaving the network, to one peer: its public key, the peer it tells, when, and its signature
@@ -274,17 +334,22 @@ pub struct Load {
     pub find_node: u64,
     pub get_providers: u64,
     pub add_provider: u64,
+    /// Asks refused for a peer's budget or the slots being full: listings, bodies, and Kademlia streams closed unread.
+    pub refused_listings: u64,
+    pub refused_bodies: u64,
+    pub refused_kad: u64,
 }
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
-    kad: kad::Behaviour<MemoryStore>,
+    kad: Gated<kad::Behaviour<MemoryStore>>,
     identify: identify::Behaviour,
     hello: request_response::json::Behaviour<Hello, Claim>,
     listings: request_response::json::Behaviour<ListingsAsk, ListingsAnswer>,
     body: request_response::Behaviour<BodyCodec>,
     tower: request_response::Behaviour<TowerCodec>,
     leaving: request_response::json::Behaviour<Leaving, Left>,
+    gossip: gossipsub::Behaviour,
     ping: ping::Behaviour,
     autonat: autonat::Behaviour,
     relay: relay::Behaviour,
@@ -357,6 +422,13 @@ enum Cmd {
     /// End the swarm, saving the routing table first or not.
     Halt(bool, oneshot::Sender<()>),
     Load(oneshot::Sender<Load>),
+    /// Watch exactly these sites' topics; answered with the sites newly watched.
+    Watch(Vec<String>, oneshot::Sender<Vec<String>>),
+    Publish(Change, oneshot::Sender<Result<(), String>>),
+    /// The watched sites with no peer on their topic connected.
+    Lonely(oneshot::Sender<Vec<String>>),
+    /// The connected peers on a site's topic.
+    Watchers(String, oneshot::Sender<Vec<PeerId>>),
 }
 
 /// How live a peer is, best first.
@@ -387,22 +459,27 @@ enum Inner {
     /// Time to ask a peer whose identity couldn't be read again.
     AskAgain(PeerId),
     /// A listings answer, or none when it couldn't be made in time: the asker then hears nothing.
-    Answer(ResponseChannel<ListingsAnswer>, Option<Vec<Listing>>),
-    Body(ResponseChannel<BodyAnswer>, BodyAnswer),
+    Answer(ResponseChannel<ListingsAnswer>, Slot, Option<Vec<Listing>>),
+    Body(ResponseChannel<BodyAnswer>, Slot, BodyAnswer),
+    /// An ask that waited for a slot under this ticket has waited `SLOT_WAIT`: listings (true) or bodies.
+    Waited(bool, u64),
     Tower(ResponseChannel<TowerAnswer>, TowerAnswer),
+    /// A notice whose source wasn't judged when it came, and the verdict since: its id, who forwarded it, its source.
+    Vouched(MessageId, PeerId, PeerId, Change, Standing),
 }
 
-/// A listings answer being made. However making it ends (an answer, the timeout, a panic), the slot it holds among
-/// `MAX_ANSWERING` is given back.
+/// A listings answer being made. However making it ends (an answer, the timeout, a panic), the slot it holds is given
+/// back.
 struct Answering {
     itx: mpsc::UnboundedSender<Inner>,
     channel: Option<ResponseChannel<ListingsAnswer>>,
+    slot: Slot,
 }
 
 impl Answering {
     fn answer(mut self, listings: Option<Vec<Listing>>) {
         if let Some(c) = self.channel.take() {
-            let _ = self.itx.send(Inner::Answer(c, listings));
+            let _ = self.itx.send(Inner::Answer(c, self.slot, listings));
         }
     }
 }
@@ -410,7 +487,7 @@ impl Answering {
 impl Drop for Answering {
     fn drop(&mut self) {
         if let Some(c) = self.channel.take() {
-            let _ = self.itx.send(Inner::Answer(c, None));
+            let _ = self.itx.send(Inner::Answer(c, self.slot, None));
         }
     }
 }
@@ -419,6 +496,7 @@ impl Drop for Answering {
 #[derive(Clone)]
 pub struct Net {
     tx: mpsc::Sender<Cmd>,
+    heard: Arc<std::sync::Mutex<Option<mpsc::Receiver<Heard>>>>,
     peer_id: PeerId,
     sources: usize,
     connect_timeout: Duration,
@@ -467,6 +545,11 @@ impl Net {
         // peer that takes one holds it `provider_ttl` from then (`kad::Behaviour::provider_received`).
         let signer = key.clone();
         let agent = format!("unbrowse/{}", cfg.version);
+        let mut gossip = gossipsub::Behaviour::new(MessageAuthenticity::Signed(key.clone()), changes::config()?)?;
+        let (params, thresholds) = changes::score();
+        gossip.with_peer_score(params, thresholds)?;
+        let gate = KadGate::new();
+        let kad_gate = gate.clone();
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(key)
             .with_tokio()
             .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
@@ -475,7 +558,7 @@ impl Net {
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .map_err(|e| e.to_string())?
             .with_behaviour(|k, relay_client| Behaviour {
-                kad: kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg),
+                kad: Gated::new(kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg), kad_gate),
                 identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public()).with_agent_version(agent.clone())),
                 hello: request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
@@ -502,6 +585,7 @@ impl Net {
                     [(StreamProtocol::new(LEAVING_PROTOCOL), ProtocolSupport::Full)],
                     request_response::Config::default().with_request_timeout(cfg.goodbye_within).with_max_concurrent_streams(MAX_ANSWERING),
                 ),
+                gossip,
                 // Every connection is pinged as it opens and every `check_after` while it stays open: an answer is
                 // the peer seen, and none is the peer gone. Ping holds no connection open on its own.
                 ping: ping::Behaviour::new(ping::Config::new().with_interval(cfg.check_after).with_timeout(cfg.ping_timeout)),
@@ -529,11 +613,13 @@ impl Net {
 
         let (tx, rx) = mpsc::channel(256);
         let (itx, irx) = mpsc::unbounded_channel();
-        let state = State::new(&cfg, kad_proto, signer);
+        let (heard_tx, heard_rx) = mpsc::channel(MAX_HEARD);
+        let state = State::new(&cfg, kad_proto, signer, gate, heard_tx);
         serve_as(&mut swarm, &state);
         tokio::spawn(run(swarm, state, registry.clone(), listings, bodies, towers, rx, itx, irx));
-        let net = Net { tx, peer_id, sources: cfg.listing_sources, connect_timeout: cfg.connect_timeout, goodbye_within: cfg.goodbye_within };
+        let net = Net { tx, heard: Arc::new(std::sync::Mutex::new(Some(heard_rx))), peer_id, sources: cfg.listing_sources, connect_timeout: cfg.connect_timeout, goodbye_within: cfg.goodbye_within };
         tokio::spawn(join(net.clone(), registry, cfg.saved.clone()));
+        tokio::spawn(watching(net.clone()));
         Ok(net)
     }
 
@@ -778,6 +864,11 @@ impl Net {
         }
     }
 
+    /// Asks one provider for a site's listings, as a lookup does each provider it found. They come back unchecked.
+    pub async fn listings_from(&self, peer: PeerId, site: &str) -> Result<Vec<Listing>, String> {
+        self.fetch(peer, site).await
+    }
+
     async fn fetch(&self, peer: PeerId, site: &str) -> Result<Vec<Listing>, String> {
         let site = site.to_string();
         tokio::time::timeout(Duration::from_secs(15), self.ask(|r| Cmd::Fetch(peer, site, r)))
@@ -811,6 +902,62 @@ impl Net {
 
     pub async fn save(&self) {
         let _ = self.tx.send(Cmd::Save).await;
+    }
+
+    /// Watches exactly these sites' change notices (`changes`), at most `MAX_WATCHED`: the sites whose routes the node
+    /// keeps a copy of or serves. Each site newly watched has its providers met at once, so the node is on the site's
+    /// topic with the nodes that list it; one with none connected is looked at again every `WATCH_EVERY`.
+    pub async fn watch(&self, sites: Vec<String>) -> Result<(), String> {
+        let sites: Vec<String> = sites.into_iter().filter_map(|s| site::site_of(&s)).collect::<std::collections::BTreeSet<_>>().into_iter().take(MAX_WATCHED).collect();
+        let new = self.ask(|r| Cmd::Watch(sites, r)).await?;
+        let net = self.clone();
+        tokio::spawn(async move {
+            for site in new {
+                net.meet_watchers(&site).await;
+            }
+        });
+        Ok(())
+    }
+
+    /// Publishes a change notice on its site's topic, signed by this node's key. The nodes that watch the site read the
+    /// chain again for the entries it names. With none connected, the site's providers are met first.
+    pub async fn publish_change(&self, change: Change) -> Result<(), String> {
+        change.check(None, unix_now()).map_err(String::from)?;
+        if self.watchers(&change.site).await.is_empty() {
+            self.meet_watchers(&change.site).await;
+        }
+        self.ask(|r| Cmd::Publish(change, r)).await?
+    }
+
+    /// The notices this node reads, from sources that count, as they come. There is one such stream: the first call
+    /// takes it, and later calls get none.
+    pub fn changes(&self) -> Option<mpsc::Receiver<Heard>> {
+        self.heard.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// The connected peers that watch `site`'s notices.
+    pub async fn watchers(&self, site: &str) -> Vec<PeerId> {
+        let site = site.to_string();
+        self.ask(|r| Cmd::Watchers(site, r)).await.unwrap_or_default()
+    }
+
+    /// Meets the providers of `site` that count, at most `MEET_WATCHERS`: the nodes that list routes for it, which
+    /// watch it, so this node is on the site's topic with them.
+    async fn meet_watchers(&self, site: &str) {
+        let Ok(providers) = self.ask(|r| Cmd::Providers(site::site_key(site), r)).await else { return };
+        let _ = self.counted(providers, MEET_WATCHERS).await;
+    }
+}
+
+/// Looks again, every `WATCH_EVERY`, for the nodes on each watched site's topic that has none connected: a node that
+/// lists the site may have restarted, or the first meeting found none yet. It ends with the swarm.
+async fn watching(net: Net) {
+    while !net.stopped() {
+        tokio::time::sleep(WATCH_EVERY).await;
+        let Ok(lonely) = net.ask(Cmd::Lonely).await else { return };
+        for site in lonely.into_iter().take(MEET_SITES) {
+            net.meet_watchers(&site).await;
+        }
     }
 }
 
@@ -1002,11 +1149,22 @@ struct State {
     locating: HashMap<QueryId, (PeerId, oneshot::Sender<Vec<Multiaddr>>)>,
     fetching: HashMap<OutboundRequestId, oneshot::Sender<Result<Vec<Listing>, String>>>,
     fetching_bodies: HashMap<OutboundRequestId, oneshot::Sender<Result<BodyAnswer, request_response::OutboundFailure>>>,
-    /// Listings requests being answered now.
-    answering: usize,
-    /// Body asks being answered now, and how often each peer may ask.
-    answering_bodies: usize,
-    body_rate: PerPeer,
+    /// How often each peer may ask for listings and for bodies, and the slots answers are made in.
+    listings_budget: Budget,
+    bodies_budget: Budget,
+    listings_slots: Slots<(ResponseChannel<ListingsAnswer>, ListingsAsk)>,
+    body_slots: Slots<(ResponseChannel<BodyAnswer>, BodyAsk)>,
+    /// Who paid this node for bodies lately: they are served first when the slots are full.
+    payers: Payers,
+    /// Slots of each kind there are.
+    slot_count: usize,
+    /// How many Kademlia streams each peer may open, shared with every connection's handler.
+    kad_gate: KadGate,
+    /// The sites whose change notices the node watches, how many notices each source may have read, and where those
+    /// read go.
+    watched: HashSet<String>,
+    change_rate: PerPeer,
+    heard: mpsc::Sender<Heard>,
     tower: Desk,
     provider_ttl: Duration,
     connect_timeout: Duration,
@@ -1033,7 +1191,7 @@ struct State {
 }
 
 impl State {
-    fn new(cfg: &Config, kad_proto: StreamProtocol, key: Keypair) -> State {
+    fn new(cfg: &Config, kad_proto: StreamProtocol, key: Keypair, kad_gate: KadGate, heard: mpsc::Sender<Heard>) -> State {
         State {
             key,
             claim: cfg.claim.clone(),
@@ -1066,9 +1224,16 @@ impl State {
             locating: HashMap::new(),
             fetching: HashMap::new(),
             fetching_bodies: HashMap::new(),
-            answering: 0,
-            answering_bodies: 0,
-            body_rate: PerPeer::new(BODY_RATE),
+            listings_budget: Budget::new(LISTINGS_RATE, STRANGERS_LISTINGS),
+            bodies_budget: Budget::new(BODY_RATE, STRANGERS_BODIES),
+            listings_slots: Slots::new(cfg.slots, cfg.slots_per_peer),
+            body_slots: Slots::new(cfg.slots, cfg.slots_per_peer),
+            payers: Payers::default(),
+            slot_count: cfg.slots,
+            kad_gate,
+            watched: HashSet::new(),
+            change_rate: PerPeer::new(changes::CHANGE_RATE),
+            heard,
             tower: Desk::new(),
             provider_ttl: cfg.provider_ttl,
             connect_timeout: cfg.connect_timeout,
@@ -1121,6 +1286,10 @@ impl State {
             Some((at, ttl)) if at.elapsed() < *ttl => Some(Standing::Refused),
             _ => None,
         }
+    }
+
+    fn counts(&self, peer: &PeerId) -> bool {
+        matches!(self.standing(peer), Some(Standing::Counts(_)))
     }
 
     fn tell(&mut self, peer: &PeerId, s: Standing) {
@@ -1180,6 +1349,30 @@ fn relay_through(swarm: &mut Swarm<Behaviour>, st: &mut State) {
         if let Ok(l) = swarm.listen_on(addr.with(Protocol::P2p(peer)).with(Protocol::P2pCircuit)) {
             st.relays.insert(peer, l);
         }
+    }
+}
+
+/// Whether `peer` counts now, told to the Kademlia gate, which gives a peer that counts a bucket of its own, and to
+/// gossipsub, where a peer the registry refused scores below the graylist. Called wherever a peer's admission changes,
+/// and as it connects.
+fn recount(swarm: &mut Swarm<Behaviour>, st: &State, peer: &PeerId) {
+    let standing = st.standing(peer);
+    st.kad_gate.set_counts(*peer, matches!(standing, Some(Standing::Counts(_))));
+    let score = if standing == Some(Standing::Refused) { changes::REFUSED_SCORE } else { 0.0 };
+    swarm.behaviour_mut().gossip.set_application_score(peer, score);
+}
+
+/// Where `peer` stands, told to `reply`: at once if it is known, or once it is judged, meeting it first if need be.
+fn admit_now(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, addrs: Vec<Multiaddr>, reply: oneshot::Sender<Standing>) {
+    if let Some(s) = st.standing(&peer) {
+        let _ = reply.send(s);
+        return;
+    }
+    st.waiting.entry(peer).or_default().push(reply);
+    if swarm.is_connected(&peer) {
+        ask_who(swarm, st, peer);
+    } else if swarm.dial(DialOpts::peer_id(peer).addresses(addrs).extend_addresses_through_behaviour().allocate_new_port().build()).is_err() {
+        st.tell(&peer, Standing::Unreachable);
     }
 }
 
@@ -1259,13 +1452,12 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
                         ask_who(&mut swarm, &mut st, peer);
                     }
                 }
-                Inner::Answer(channel, ls) => {
-                    st.answering = st.answering.saturating_sub(1);
+                Inner::Answer(channel, slot, ls) => {
                     // None: the answer couldn't be made in time. The channel goes unanswered, so the asker hears no
                     // answer at all rather than an empty one, which would count this node as a source with nothing.
                     match ls {
                         Some(ls) => {
-                            let answer = ListingsAnswer { listings: fit(ls) };
+                            let answer = ListingsAnswer { listings: fit(ls), refused: None };
                             sut_always!(
                                 answer.listings.len() <= MAX_LISTINGS_PER_SOURCE && serde_json::to_vec(&answer).map_or(0, |v| v.len() as u64) <= MAX_ANSWER_BYTES,
                                 "a listings answer a node sends fits the bound its asker reads",
@@ -1277,15 +1469,39 @@ async fn run<R: Registry, L: Listings, B: Bodies, T: Towers>(
                             sut_reachable!("a listings answer that took too long was given up and its slot given back");
                         }
                     }
+                    let now = Instant::now();
+                    let payers = &st.payers;
+                    if let Some((slot, (channel, ask))) = st.listings_slots.done(slot, now, |p| payers.rank(p, now)) {
+                        answer_listings(&itx, &listings, slot, channel, ask);
+                    }
                 }
-                Inner::Body(channel, answer) => {
-                    st.answering_bodies = st.answering_bodies.saturating_sub(1);
+                Inner::Body(channel, slot, answer) => {
+                    let now = Instant::now();
+                    // A body served is one paid for: the node serves none unless the payment checks.
+                    if matches!(answer, BodyAnswer::Ok { .. }) {
+                        st.payers.paid(slot.peer, now);
+                    }
                     let _ = swarm.behaviour_mut().body.send_response(channel, answer);
+                    let payers = &st.payers;
+                    if let Some((slot, (channel, ask))) = st.body_slots.done(slot, now, |p| payers.rank(p, now)) {
+                        answer_body(&itx, &bodies, slot, channel, ask);
+                    }
+                }
+                Inner::Waited(true, ticket) => {
+                    if let Some((channel, _)) = st.listings_slots.expire(ticket) {
+                        refuse_listings(&mut swarm, &mut st, channel, budget::BUSY);
+                    }
+                }
+                Inner::Waited(false, ticket) => {
+                    if let Some((channel, _)) = st.body_slots.expire(ticket) {
+                        refuse_body(&mut swarm, &mut st, channel, budget::BUSY);
+                    }
                 }
                 Inner::Tower(channel, answer) => {
                     st.tower.answered();
                     let _ = swarm.behaviour_mut().tower.send_response(channel, answer);
                 }
+                Inner::Vouched(id, from, source, change, s) => vouched(&mut swarm, &mut st, id, from, source, change, s),
             },
             event = swarm.select_next_some() => match event {
                 SwarmEvent::Behaviour(BehaviourEvent::Tower(e)) => {
@@ -1323,18 +1539,7 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             let q = kad.get_closest_peers(peer);
             st.locating.insert(q, (peer, reply));
         }
-        Cmd::Admit(peer, addrs, reply) => {
-            if let Some(s) = st.standing(&peer) {
-                let _ = reply.send(s);
-                return true;
-            }
-            st.waiting.entry(peer).or_default().push(reply);
-            if swarm.is_connected(&peer) {
-                ask_who(swarm, st, peer);
-            } else if swarm.dial(DialOpts::peer_id(peer).addresses(addrs).extend_addresses_through_behaviour().build()).is_err() {
-                st.tell(&peer, Standing::Unreachable);
-            }
-        }
+        Cmd::Admit(peer, addrs, reply) => admit_now(swarm, st, peer, addrs, reply),
         Cmd::Fetch(peer, site, reply) => {
             let id = swarm.behaviour_mut().listings.send_request(&peer, ListingsAsk { site });
             st.fetching.insert(id, reply);
@@ -1358,8 +1563,8 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
                 // A connected peer isn't dialled again: AutoNAT takes any failed dial to a peer it is dialling back,
                 // a refused one included, as the dial-back failing.
                 Some(p) if swarm.is_connected(&p) => Ok(()),
-                Some(p) => swarm.dial(DialOpts::peer_id(p).condition(PeerCondition::Disconnected).addresses(addrs).build()),
-                None => addrs.into_iter().try_for_each(|a| swarm.dial(a)),
+                Some(p) => swarm.dial(DialOpts::peer_id(p).condition(PeerCondition::Disconnected).addresses(addrs).allocate_new_port().build()),
+                None => addrs.into_iter().try_for_each(|a| swarm.dial(DialOpts::unknown_peer_id().address(a).allocate_new_port().build())),
             };
         }
         Cmd::Table(reply) => {
@@ -1402,7 +1607,7 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             let waiting = st.connecting.entry(peer).or_default();
             waiting.retain(|w| !w.is_closed());
             waiting.push(reply);
-            let dial = DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).addresses(addrs).extend_addresses_through_behaviour().build();
+            let dial = DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).addresses(addrs).extend_addresses_through_behaviour().allocate_new_port().build();
             match swarm.dial(dial) {
                 // Already being dialled: the dial under way answers.
                 Ok(()) | Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {}
@@ -1425,7 +1630,42 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             return false;
         }
         Cmd::Load(reply) => {
-            let _ = reply.send(st.load);
+            let _ = reply.send(Load { refused_kad: st.kad_gate.refused(), ..st.load });
+        }
+        Cmd::Watch(sites, reply) => {
+            let want: HashSet<String> = sites.into_iter().collect();
+            let gossip = &mut swarm.behaviour_mut().gossip;
+            for gone in st.watched.difference(&want) {
+                gossip.unsubscribe(&changes::topic(gone));
+            }
+            let mut new = Vec::new();
+            for site in want.difference(&st.watched) {
+                let topic = changes::topic(site);
+                if gossip.subscribe(&topic).is_ok() {
+                    let _ = gossip.set_topic_params(topic, changes::topic_score());
+                    new.push(site.clone());
+                }
+            }
+            st.watched = want;
+            let _ = reply.send(new);
+        }
+        Cmd::Publish(change, reply) => {
+            let topic = changes::topic(&change.site);
+            let sent = serde_json::to_vec(&change).map_err(|e| e.to_string()).and_then(|bytes| {
+                swarm.behaviour_mut().gossip.publish(topic, bytes).map(|_| ()).map_err(|e| match e {
+                    gossipsub::PublishError::NoPeersSubscribedToTopic => "no node that watches the site is connected".to_string(),
+                    e => e.to_string(),
+                })
+            });
+            let _ = reply.send(sent);
+        }
+        Cmd::Lonely(reply) => {
+            let gossip = &swarm.behaviour_mut().gossip;
+            let lonely = st.watched.iter().filter(|site| watchers_of(gossip, site).is_empty()).cloned().collect();
+            let _ = reply.send(lonely);
+        }
+        Cmd::Watchers(site, reply) => {
+            let _ = reply.send(watchers_of(&swarm.behaviour_mut().gossip, &site));
         }
     }
     true
@@ -1509,6 +1749,7 @@ fn goodbye_answered(st: &mut State, id: OutboundRequestId, heard: bool) {
 fn said_goodbye(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
     st.left.insert(peer, Instant::now());
     st.admitted.remove(&peer);
+    recount(swarm, st, &peer);
     st.asking.remove(&peer);
     st.held.remove(&peer);
     st.probing.remove(&peer);
@@ -1551,7 +1792,7 @@ fn check_table(swarm: &mut Swarm<Behaviour>, st: &mut State) {
         st.probing.insert(peer, now);
         // A connected peer's ping comes round on its connection; one not connected is pinged as the dial opens.
         if !swarm.is_connected(&peer) {
-            let _ = swarm.dial(DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).build());
+            let _ = swarm.dial(DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).allocate_new_port().build());
         }
     }
     let ttl = st.provider_ttl;
@@ -1570,6 +1811,7 @@ fn check_table(swarm: &mut Swarm<Behaviour>, st: &mut State) {
 fn evict(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
     st.probing.remove(&peer);
     st.admitted.remove(&peer);
+    recount(swarm, st, &peer);
     swarm.behaviour_mut().kad.remove_peer(&peer);
     if swarm.is_connected(&peer) {
         let _ = swarm.disconnect_peer_id(peer);
@@ -1608,6 +1850,7 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSen
                 keep_record(swarm, st, rec);
             }
             st.tell(&peer, Standing::Counts(claim.identity));
+            recount(swarm, st, &peer);
             relay_through(swarm, st);
             // A peer this node hadn't counted may have dropped what it announced before: in a small table it may
             // be one of the few the records belong on, so they go out again.
@@ -1624,6 +1867,7 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSen
             let wait = UNLISTED_RETRY.saturating_mul(1 << (*tries - 1).min(16)).min(UNLISTED_RETRY_MAX);
             st.refused.insert(peer, (Instant::now(), wait));
             st.admitted.remove(&peer);
+            recount(swarm, st, &peer);
             swarm.behaviour_mut().kad.remove_peer(&peer);
             st.tell(&peer, Standing::Refused);
             later(itx, wait, Inner::AskAgain(peer));
@@ -1633,6 +1877,7 @@ fn judged(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSen
             st.unlisted.remove(&peer);
             st.admitted.remove(&peer);
             st.held.remove(&peer);
+            recount(swarm, st, &peer);
             swarm.behaviour_mut().kad.remove_peer(&peer);
             st.tell(&peer, Standing::Refused);
         }
@@ -1646,6 +1891,88 @@ fn later(itx: &mpsc::UnboundedSender<Inner>, wait: Duration, what: Inner) {
         tokio::time::sleep(wait).await;
         let _ = itx.send(what);
     });
+}
+
+/// The connected peers gossipsub knows watch `site`.
+fn watchers_of(gossip: &gossipsub::Behaviour, site: &str) -> Vec<PeerId> {
+    let hash = changes::topic(site).hash();
+    gossip.all_peers().filter(|(_, topics)| topics.contains(&&hash)).map(|(p, _)| *p).collect()
+}
+
+/// A notice came, from `source` by way of `from`. It is read only if it reads (`Change::read`) and its source is within
+/// its rate and counts; then it is forwarded and handed to the node. One that doesn't read, or whose source the
+/// registry refused, is rejected, which lowers the forwarder's score; one past its source's rate is ignored. A source
+/// not yet judged is judged first, and the notice waits for the verdict, at most `JUDGE_WAIT`.
+fn heard_change(swarm: &mut Swarm<Behaviour>, st: &mut State, itx: &mpsc::UnboundedSender<Inner>, from: PeerId, id: MessageId, message: gossipsub::Message) {
+    let Some((change, source)) = Change::read(&message.data, &message.topic, unix_now()).zip(message.source) else {
+        swarm.behaviour_mut().gossip.report_message_validation_result(&id, &from, MessageAcceptance::Reject);
+        return;
+    };
+    if !st.change_rate.take(source, Instant::now()) {
+        swarm.behaviour_mut().gossip.report_message_validation_result(&id, &from, MessageAcceptance::Ignore);
+        return;
+    }
+    match st.standing(&source) {
+        Some(s @ (Standing::Counts(_) | Standing::Refused | Standing::Unreachable)) => vouched(swarm, st, id, from, source, change, s),
+        None => {
+            let (reply, verdict) = oneshot::channel();
+            admit_now(swarm, st, source, vec![], reply);
+            let itx = itx.clone();
+            tokio::spawn(async move {
+                let s = tokio::time::timeout(changes::JUDGE_WAIT, verdict).await.ok().and_then(Result::ok).unwrap_or(Standing::Unreachable);
+                let _ = itx.send(Inner::Vouched(id, from, source, change, s));
+            });
+        }
+    }
+}
+
+/// What a notice's source stands as decides it: read, forwarded and handed to the node when the source counts; rejected
+/// when the registry refused it; ignored when it couldn't be judged or said it is leaving.
+fn vouched(swarm: &mut Swarm<Behaviour>, st: &mut State, id: MessageId, from: PeerId, source: PeerId, change: Change, s: Standing) {
+    let acceptance = match s {
+        Standing::Counts(identity) => {
+            // Full: the notice is dropped, and the node reads the chain on its own schedule anyway.
+            let _ = st.heard.try_send(Heard { change, from: source, identity });
+            MessageAcceptance::Accept
+        }
+        Standing::Refused => MessageAcceptance::Reject,
+        Standing::Unreachable => MessageAcceptance::Ignore,
+    };
+    swarm.behaviour_mut().gossip.report_message_validation_result(&id, &from, acceptance);
+}
+
+/// Makes a listings answer in `slot`. One that takes longer than a body's is given up, as the body's is: the slot goes
+/// back either way (`Answering`).
+fn answer_listings<L: Listings>(itx: &mpsc::UnboundedSender<Inner>, listings: &Arc<L>, slot: Slot, channel: ResponseChannel<ListingsAnswer>, ask: ListingsAsk) {
+    let (listings, answering) = (listings.clone(), Answering { itx: itx.clone(), channel: Some(channel), slot });
+    tokio::spawn(async move {
+        let ls = tokio::time::timeout(SERVE_TIMEOUT, listings.site(&ask.site)).await.ok();
+        answering.answer(ls);
+    });
+}
+
+/// Makes a body answer in `slot`, from what the node's store says of the ask.
+fn answer_body<B: Bodies>(itx: &mpsc::UnboundedSender<Inner>, bodies: &Arc<B>, slot: Slot, channel: ResponseChannel<BodyAnswer>, ask: BodyAsk) {
+    let (bodies, itx) = (bodies.clone(), itx.clone());
+    tokio::spawn(async move {
+        let served = tokio::time::timeout(SERVE_TIMEOUT, bodies.serve(slot.peer, &ask.content_id, &ask.payment))
+            .await
+            .unwrap_or_else(|_| Err("the node didn't find the body in time".into()));
+        let _ = itx.send(Inner::Body(channel, slot, BodyAnswer::of(served)));
+    });
+}
+
+/// Refuses a listings ask at once, saying why.
+fn refuse_listings(swarm: &mut Swarm<Behaviour>, st: &mut State, channel: ResponseChannel<ListingsAnswer>, why: &str) {
+    st.load.refused_listings += 1;
+    let answer = ListingsAnswer { listings: vec![], refused: Some(why.to_string()) };
+    let _ = swarm.behaviour_mut().listings.send_response(channel, answer);
+}
+
+/// Refuses a body ask at once, saying why.
+fn refuse_body(swarm: &mut Swarm<Behaviour>, st: &mut State, channel: ResponseChannel<BodyAnswer>, why: &str) {
+    st.load.refused_bodies += 1;
+    let _ = swarm.behaviour_mut().body.send_response(channel, BodyAnswer::refused(why));
 }
 
 /// Announces again every record this node provides, a site's or a body's, to the peers closest to its key now.
@@ -1693,6 +2020,7 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 st.left.remove(&peer_id);
             }
             st.reached(&peer_id, Reached::Yes);
+            recount(swarm, st, &peer_id);
             if st.standing(&peer_id).is_none() {
                 ask_who(swarm, st, peer_id);
             }
@@ -1760,6 +2088,7 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             if too_old(&info.agent_version, st.min_peer.as_ref()) {
                 st.too_old.insert(peer_id);
                 st.admitted.remove(&peer_id);
+                recount(swarm, st, &peer_id);
                 st.asking.remove(&peer_id);
                 st.held.remove(&peer_id);
                 st.unlisted.remove(&peer_id);
@@ -1854,24 +2183,35 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 st.held.remove(&peer);
             }
         }
-        SwarmEvent::Behaviour(BehaviourEvent::Listings(request_response::Event::Message { message, .. })) => match message {
+        SwarmEvent::Behaviour(BehaviourEvent::Listings(request_response::Event::Message { peer, message, .. })) => match message {
             request_response::Message::Request { request, channel, .. } => {
-                // Past the bound the request is dropped: the asker hears nothing and may ask again.
-                if st.answering >= MAX_ANSWERING {
+                // A peer past its budget, or one asking while every slot it may take is busy and as many wait as may,
+                // hears so at once, and may ask another provider.
+                let now = Instant::now();
+                if !st.listings_budget.take(peer, st.counts(&peer), now) {
+                    refuse_listings(swarm, st, channel, "too many asks from this peer; ask again later");
                     return;
                 }
-                sut_always_less_than_or_equal_to!(st.answering, MAX_ANSWERING, "listings answers in flight never exceed their slots");
-                // An answer that takes longer than a body's is given up, as the body's is: the slot goes back either way.
-                st.answering += 1;
-                let (listings, slot) = (listings.clone(), Answering { itx: itx.clone(), channel: Some(channel) });
-                tokio::spawn(async move {
-                    let ls = tokio::time::timeout(SERVE_TIMEOUT, listings.site(&request.site)).await.ok();
-                    slot.answer(ls);
-                });
+                let payers = &st.payers;
+                match st.listings_slots.ask(peer, (channel, request), now, |p| payers.rank(p, now)) {
+                    Asked::Now(slot, (channel, ask)) => answer_listings(itx, listings, slot, channel, ask),
+                    Asked::Waiting(ticket, out) => {
+                        later(itx, SLOT_WAIT, Inner::Waited(true, ticket));
+                        if let Some((channel, _)) = out {
+                            refuse_listings(swarm, st, channel, budget::BUSY);
+                        }
+                    }
+                    Asked::Refused((channel, _), why) => refuse_listings(swarm, st, channel, why),
+                }
+                debug_assert!(st.listings_slots.busy() <= st.slot_count, "listings answers in flight never exceed their slots");
+                sut_always_less_than_or_equal_to!(st.listings_slots.busy(), st.slot_count, "listings answers in flight never exceed their slots");
             }
             request_response::Message::Response { request_id, response } => {
                 if let Some(reply) = st.fetching.remove(&request_id) {
-                    let _ = reply.send(Ok(response.listings));
+                    let _ = reply.send(match response.refused {
+                        Some(why) => Err(format!("the provider refused: {why}")),
+                        None => Ok(response.listings),
+                    });
                 }
             }
         },
@@ -1882,27 +2222,24 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
         }
         SwarmEvent::Behaviour(BehaviourEvent::Body(request_response::Event::Message { peer, message, .. })) => match message {
             request_response::Message::Request { request, channel, .. } => {
-                // A peer past its rate, or a node already answering as many as it will, hears so at once: a refusal
-                // costs a byte and tells the caller to try another provider.
-                let busy = if !st.body_rate.take(peer, Instant::now()) {
-                    Some("too many asks from this peer; ask again later")
-                } else if st.answering_bodies >= MAX_ANSWERING {
-                    Some("too many asks at once; ask again later")
-                } else {
-                    None
-                };
-                if let Some(reason) = busy {
-                    let _ = swarm.behaviour_mut().body.send_response(channel, BodyAnswer::refused(reason));
+                // A peer past its rate, or one asking while every slot it may take is busy and as many wait as may,
+                // hears so at once: a refusal costs a byte and tells the caller to try another provider.
+                let now = Instant::now();
+                if !st.bodies_budget.take(peer, st.counts(&peer), now) {
+                    refuse_body(swarm, st, channel, "too many asks from this peer; ask again later");
                     return;
                 }
-                st.answering_bodies += 1;
-                let (bodies, itx) = (bodies.clone(), itx.clone());
-                tokio::spawn(async move {
-                    let served = tokio::time::timeout(SERVE_TIMEOUT, bodies.serve(peer, &request.content_id, &request.payment))
-                        .await
-                        .unwrap_or_else(|_| Err("the node didn't find the body in time".into()));
-                    let _ = itx.send(Inner::Body(channel, BodyAnswer::of(served)));
-                });
+                let payers = &st.payers;
+                match st.body_slots.ask(peer, (channel, request), now, |p| payers.rank(p, now)) {
+                    Asked::Now(slot, (channel, ask)) => answer_body(itx, bodies, slot, channel, ask),
+                    Asked::Waiting(ticket, out) => {
+                        later(itx, SLOT_WAIT, Inner::Waited(false, ticket));
+                        if let Some((channel, _)) = out {
+                            refuse_body(swarm, st, channel, budget::BUSY);
+                        }
+                    }
+                    Asked::Refused((channel, _), why) => refuse_body(swarm, st, channel, why),
+                }
             }
             request_response::Message::Response { request_id, response } => {
                 if let Some(reply) = st.fetching_bodies.remove(&request_id) {
@@ -1916,6 +2253,9 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
             }
         }
         SwarmEvent::Behaviour(BehaviourEvent::Kad(e)) => kad_event(swarm, st, itx, e),
+        SwarmEvent::Behaviour(BehaviourEvent::Gossip(gossipsub::Event::Message { propagation_source, message_id, message })) => {
+            heard_change(swarm, st, itx, propagation_source, message_id, message)
+        }
         _ => {}
     }
 }
@@ -2022,7 +2362,7 @@ mod tests {
     fn a_listings_answer_fits_the_bound_its_asker_reads() {
         let id = |n: usize| format!("0x{n:064x}");
         let sized = |n: usize, bytes: usize| Listing { description: "d".repeat(bytes), ..listing(&id(n), "example.com") };
-        let size = |ls: &[Listing]| serde_json::to_vec(&ListingsAnswer { listings: ls.to_vec() }).unwrap().len() as u64;
+        let size = |ls: &[Listing]| serde_json::to_vec(&ListingsAnswer { listings: ls.to_vec(), refused: None }).unwrap().len() as u64;
         // Many small ones: the count bounds it.
         let got = fit((0..100).map(|n| sized(n, 10)).collect());
         assert_eq!(got.len(), MAX_LISTINGS_PER_SOURCE);
@@ -2035,6 +2375,25 @@ mod tests {
         let got = fit(vec![sized(0, MAX_ANSWER_BYTES as usize), sized(1, 10)]);
         assert_eq!(got.iter().map(|l| l.entry_id.clone()).collect::<Vec<_>>(), [id(1)]);
         assert!(size(&fit((0..32).map(|n| sized(n, 8 * 1024)).collect())) <= MAX_ANSWER_BYTES);
+    }
+
+    /// A refusal carries no listings: a release that predates refusals fails to read it, as no answer, rather than
+    /// reading a source with nothing. A refusal and an answer both read back as they were sent.
+    #[test]
+    fn a_refused_listings_answer_is_never_read_as_an_empty_one() {
+        #[derive(Deserialize)]
+        struct Before {
+            #[allow(dead_code)]
+            listings: Vec<Listing>,
+        }
+        let refused = serde_json::to_vec(&ListingsAnswer { listings: vec![], refused: Some("busy".into()) }).unwrap();
+        assert_eq!(refused, br#"{"refused":"busy"}"#);
+        assert!(serde_json::from_slice::<Before>(&refused).is_err(), "an older release hears no answer");
+        assert_eq!(serde_json::from_slice::<ListingsAnswer>(&refused).unwrap().refused.as_deref(), Some("busy"));
+        let empty = serde_json::to_vec(&ListingsAnswer::default()).unwrap();
+        assert!(serde_json::from_slice::<Before>(&empty).is_ok(), "an empty answer is still one");
+        let back: ListingsAnswer = serde_json::from_slice(&empty).unwrap();
+        assert!(back.listings.is_empty() && back.refused.is_none());
     }
 
     #[test]
