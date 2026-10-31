@@ -114,10 +114,18 @@ def up(name, timeout=5):
         return False
 
 
+def contents(file):
+    """A node's file without its version (unbrowse-files): a list or map it wrapped as {"v": n, "items": ...} is
+    unwrapped, and fields keep everything but `v`. A file from before versions reads as it is."""
+    if isinstance(file, dict) and set(file) == {"v", "items"} and isinstance(file["v"], int):
+        return file["items"]
+    return file
+
+
 def read_json(path, default=None):
     try:
         with open(path) as f:
-            return json.load(f)
+            return contents(json.load(f))
     except Exception:
         return default
 
@@ -140,7 +148,7 @@ def receipts(name):
             continue
         # A file caught mid-write (or torn) is a reason to look again later, never an empty ledger.
         with open(os.path.join(d, f)) as fh:
-            lines = json.load(fh)
+            lines = contents(json.load(fh))
         for line in lines:
             out.append((index, epoch, line))
     return out
