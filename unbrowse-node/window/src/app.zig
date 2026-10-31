@@ -127,7 +127,7 @@ pub const App = struct {
             .access => &.{.agents_list},
             .wallet => &.{ .wallet, .agents_list, .agents_spend },
             .vault => &.{ .sessions, .vault_list },
-            .board => &.{ .board, .wallet },
+            .board => &.{ .board, .entries, .wallet },
             .settings => &.{ .browsers, .update_status },
         };
     }

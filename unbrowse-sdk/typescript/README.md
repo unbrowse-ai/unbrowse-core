@@ -244,7 +244,7 @@ amount: an agent key's `cap_unb` and an activity line's `unb` (USDC on every lin
 | Agents | `agents()`, `createAgent({ name, capUsdc, days })`, `revokeAgent(index)`, `agentsSpend()` |
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
 | Passkeys | `passkeys()`, `passkeyNever(site, never?)`, `passkeyRemove(id)`, `passkeyEnrol(site, { cdp?, minutes? })`, `passkeyUse(site, cdp)` |
-| Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings: `claimNow()`, `withdrawVested()`; the entry bond, in UNB: `postBond(n)`, `requestUnbond(n)`, `unbond()`; `board()`, `funding()` |
+| Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings: `claimNow()`, `withdrawVested()`; the entry bond, in UNB: `postBond(n)`, `requestUnbond(n)`, `unbond()`; `board()`, `entries({ site })` (every route on the chain with its live entries, the default first), `funding()` |
 | The network | `listRoute(id)`, `delistRoute(id)`, `shareStatus()`, `shareRoute(id, on)`, `delistAll()`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`: the node's one fee in USDC, `routesOnChain()` |
 | The owner's hands | `hands()`, `handsWatch(site)`, `handsInput(site, input)`, `handsGiveBack(site, done?)`, `handsStop()` |
 | Devnet | `faucet(n)`, `advanceDay()` |

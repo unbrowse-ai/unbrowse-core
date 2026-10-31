@@ -34,10 +34,10 @@ testnet or mainnet yet: both network files have `"deployment": null` (`unbrowse-
 Of the 40 n/a, 15 are rules the spec marks removed (R7.2, R7.7, R7.8, R7.10, R7.14, R9.6, R9.7, R9.10, R9.11,
 R9.12a, R9.13, R9.21, R9.22, R9.23, R11.2). The other 25 are launch, governance, disclosure or owner decisions.
 
-Annex A: of 117 parameters, 27 match the code, 4 match in part, 6 have another value in the code, 60 have nothing in
+Annex A: of 117 parameters, 37 match the code, 8 match in part, 5 have another value in the code, 47 have nothing in
 the code yet, 18 are launch or owner decisions the code doesn't hold, and 2 are unknown. Annex C: of the 25 open
-parameters, the code has already settled 5 (`supply.decimals`, `liveness.reports`, `privacy.relay`, `escrow.wait`,
-`escrow.unclaimed`).
+parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports`, `privacy.relay`, `escrow.wait`,
+`escrow.unclaimed`, and as client defaults `rating.payer_weight`, `rating.decay`, `rating.canary_penalty`).
 
 ### What matters most to an owner
 
@@ -293,24 +293,24 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `refund.max_fail_rate` | 25% | | not built |
 | `refund.window` | 30 epochs | | not built |
 | `refund.false_fail_gate` | 10% | | not built |
-| `rating.canary_share` | 5% | no ratings or canaries | not built |
-| `rating.complaints_per_day` | 1 | | not built |
+| `rating.canary_share` | 5% | no canaries run; the client reads none (Settlement has no place for them) | not built |
+| `rating.complaints_per_day` | 1 | `COMPLAINTS_PER_DAY` (`rank/reputation.rs`): one failure per verified person per route per epoch | yes |
 | `rating.rebuttal_window` | not set | | not built |
 | `rating.escalation_start` | not set | | not built |
-| `rating.local_demotion` | 2 hours | the dark set is the only local demotion (R7.12) | not built |
-| `rating.canary_penalty` | not set | | not built |
+| `rating.local_demotion` | 2 hours | `LOCAL_DEMOTION` (`rank/reputation.rs`); the dark set (R7.12) besides | yes |
+| `rating.canary_penalty` | not set, open | 30 epochs, `CANARY_PENALTY` (`rank/reputation.rs`), written into R5.10 as the client default | partly |
 | `rating.declared_fault` | not set | | not built |
-| `rating.payer_weight` | not set | | not built |
-| `rating.decay` | not set | | not built |
-| `ranking.switch_margin` | 0.02 | no default entry or switch test; candidates are exact goal words, cheapest first (`network_goal`) | not built |
-| `ranking.switch_confidence` | 95% | | not built |
-| `ranking.prior_a` | 2 | | not built |
-| `ranking.prior_b` | 2 | | not built |
-| `ranking.exploration_share` | 5% | | not built |
-| `ranking.unverified_uses` | 30 | | not built |
-| `ranking.link_hops` | 2 | | not built |
-| `ranking.link_recall_min` | 50% | | not built |
-| `ranking.evidence_cap` | not set | | not built |
+| `rating.payer_weight` | not set, open | zero without a record, else the geometric mean of `x/(x+h)` over age (h 7 epochs), spend (h 0.5 USDC) and spread (h 5 sites), `Record::weight` (`rank/reputation.rs`); written into R5.2 as the client default | partly |
+| `rating.decay` | not set, open | `δ = 0.5^(1/7)` an epoch (half-life 7), `decay` (`rank/reputation.rs`); written into R5.2 as the client default | partly |
+| `ranking.switch_margin` | 0.02 | `SWITCH_MARGIN` (`rank/reputation.rs`) | yes |
+| `ranking.switch_confidence` | 95% | `SWITCH_CONFIDENCE` (`rank/reputation.rs`) | yes |
+| `ranking.prior_a` | 2 | `PRIOR_A` (`rank/reputation.rs`) | yes |
+| `ranking.prior_b` | 2 | `PRIOR_B` (`rank/reputation.rs`) | yes |
+| `ranking.exploration_share` | 5% | `EXPLORATION_SHARE` (`rank/reputation.rs`), of read picks | yes |
+| `ranking.unverified_uses` | 30 | `UNVERIFIED_USES` (`rank/reputation.rs`) | yes |
+| `ranking.link_hops` | 2 | `LINK_HOPS` (`rank/reputation.rs`) | yes |
+| `ranking.link_recall_min` | 50% | link recall isn't measured; no fallback | not built |
+| `ranking.evidence_cap` | not set | no cap: with no failure on the chain, any cap would freeze the default | not built |
 | `bond.open` | 250,000 UNB | `chain::BOND_OPEN` 250,000 → `bondOpen` | yes |
 | `bond.floor` | 50,000 UNB | `chain::BOND_FLOOR` 50,000 → `bondFloor` | yes |
 | `bond.alpha` | 0.125 | `ALPHA_BPS` 1,250 | yes |
@@ -387,11 +387,11 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `allocation.builders_after_phase1` | Nothing; no builders part |
 | `rating.rebuttal_window` | Nothing; no ratings |
 | `rating.escalation_start` | Nothing |
-| `rating.canary_penalty` | Nothing |
+| `rating.canary_penalty` | 30 epochs, as a client default (`CANARY_PENALTY`) |
 | `rating.declared_fault` | Nothing |
-| `rating.payer_weight` | Nothing |
-| `rating.decay` | Nothing |
-| `ranking.evidence_cap` | Nothing; no pass rate |
+| `rating.payer_weight` | A client default: zero without a record, else the geometric mean of `x/(x+h)` over age, spend and spread (`Record::weight`) |
+| `rating.decay` | A client default: `δ = 0.5^(1/7)` an epoch (`decay`) |
+| `ranking.evidence_cap` | No cap on the pass rate's evidence |
 | `bond.resize` | Uses the spec's 250,000 and 50,000 UNB |
 | `liveness.reports` | Picked in effect: nobody reports; each caller sets an entry aside from its own tries (`share::Dark`) |
 | `privacy.relay` | Picked in effect: no relay; a provider sees every body it serves and to whom |
