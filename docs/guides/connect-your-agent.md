@@ -20,6 +20,7 @@ Each request carries `Authorization: Bearer <token>`. Both surfaces are made fro
 | `unbrowse_call` | `POST /v1/routes/{id}/call` | Call a route by its id with new inputs |
 | `unbrowse_logins` | `GET /v1/logins` | The vault's logins and cards, by reference only |
 | `unbrowse_whoami` | `GET /v1/whoami` | Which agent key this is, and the node it's live on |
+| `unbrowse_report` | `POST /v1/report` | Report a problem with Unbrowse itself (wrong data, a block page answered as a success, a failed call). The node scrubs it and files it as a public GitHub issue |
 
 What each takes and returns: [CLI.md §5](../CLI.md#5-the-agent-api-and-mcp-tools).
 

@@ -277,6 +277,8 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 **R3.24** A claim is final when it is made. *(contract)* (whitepaper §10)
 
+*Informative.* A claim is made when the block holding it is final, not when its receipt arrives. A node counts a claim, and marks its lines claimed, only once the chain's finalized block has reached the claim's block and that block is still the one at its height; a claim whose block a reorg drops before then counts for nothing and is claimed again. Arc finalizes each block as it commits it (Malachite BFT), so there the two moments are a block apart at most. The node does the same for every write that moves money or that its records follow: a deposit, a withdrawal, a bond, a hold, a listing (`rpc::finalized`).
+
 **R3.25** Each claim updates the payer's record (lines, failed lines, sites, first epoch) and the entry's served and unanswered counts (R7.11). *(contract)* (whitepaper §10, §17)
 
 **R3.26** Lines MAY be claimed in batches through a relayer. The relayer's fee comes out of the batch's payout, so a payee with an empty deposit can claim, and its first batch pays its first write fees. *(contract)* (whitepaper §10, §17; `Unb.fee_from_payout_conserves`)
@@ -650,6 +652,8 @@ Serving is a market, like listing, and the map is stored peer to peer, the way B
 **R7.18** A node that holds an entry's body, having fetched and paid for it, MAY seed it by publishing a provider record in the nodes' distributed hash table: the content identifier and the node's identity, signed by the node's key. A record is valid for 1 hour and refreshed every 20 minutes; a lookup returns at most 20 providers; each node rate-limits provider queries per peer. A record from an unregistered node is ignored. A node in light mode does not seed. A node that stops cleanly stops providing every key and sends each admitted peer it was connected to within a record's validity a leaving notice signed by its key; a peer that receives a valid one drops every provider record it holds for that node and stops counting it until it reconnects and is admitted again (R7.26). *(client)* (spec §26, §52.1 item 1)
 
 *Informative.* The model is BitTorrent's: Mainline DHT (BEP 5) peer records expire in about 30 minutes and clients announce again every 15 to 30 minutes, a peer leaving a tracker says "stopped", and clients expect dead peers. A node that crashes says nothing, so the short validity bounds how long it stays findable; a lookup tries connected providers first and reaches the rest in parallel with a short timeout, so a provider that has gone costs it one timeout, not one each.
+
+*Informative.* A node's store of bodies is a bounded cache, as IPFS keeps one: a node pins the bodies of the entries it lists and the bodies its own agents used lately, lets the others go least recently used first once the store is over the space its owner gives it, and stops providing each body it lets go. It provides only bodies it would serve. A record of a body let go may still stand on other peers until it lapses; a caller sent there is refused and asks the next provider; the refusal is an answer, so the node is not dropped for it (R7.20).
 
 **R7.19** A client MUST check every body it is served against the content identifier in the entry's signed listing (R2.4, R2.14). A body that does not match is a failed try of that provider, is never paid, and is never used. So a seeder can serve a recipe but cannot change it. *(client)* (spec §52.1 item 2)
 
