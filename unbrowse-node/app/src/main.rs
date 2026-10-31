@@ -16,6 +16,7 @@ mod frames;
 mod hands;
 mod health;
 mod import;
+mod leak;
 mod learn;
 mod listing;
 mod link;
@@ -918,7 +919,17 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     }
     // The body others will fetch, with nothing of the owner's in it; a route that can't be shared is refused here,
     // before anything is written to the chain.
-    let body = recipe::of_route(&route)?;
+    // The detector runs on the exact bytes a listing publishes (R6.36): a body it flags is refused. Only a devnet drive
+    // of the leak path may list one anyway (`UNBROWSE_TEST_LIST_LEAKS`).
+    let body = if leak::may_list_leaks() {
+        let body = recipe::compile_with(&route, false)?;
+        if let Err(e) = recipe::of_route(&route) {
+            eprintln!("list: listing it anyway, as UNBROWSE_TEST_LIST_LEAKS asks (devnet only): {e}");
+        }
+        body
+    } else {
+        recipe::of_route(&route)?
+    };
     let me = chain::owner_address(node.key()?)?;
     let entry = chain::entry_by_hash(&node.chain, chain::entry_id(&id)).await?;
     // A route listed and still live is listed again only as a new version of its body (R2.6): the entry stands.
@@ -2308,6 +2319,7 @@ async fn claim_loop(n: &Arc<Node>) {
             eprintln!("pricing: {e}");
         }
         peers::hold_tick(n).await;
+        leak::pass(n).await;
         share::check_kept(n).await;
         share::watch(n).await;
         share::trim(n).await;

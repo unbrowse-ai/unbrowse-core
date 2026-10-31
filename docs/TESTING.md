@@ -82,8 +82,8 @@ guide is [`unbrowse-browser/AGENTS.md`](../unbrowse-browser/AGENTS.md); its test
 
 ## 3. The ignored tests
 
-Thirty-one tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, or the machine's
-real keystore. CI runs none of them.
+Thirty-three tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, the machine's
+real keystore, or its real learned routes. CI runs none of them.
 
 **Run them one per process**, one exact name per `cargo test`:
 
@@ -136,6 +136,8 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `the_node_s_clients_refuse_a_name_pointed_inside` | `crates/learn/src/egress.rs` | DNS | |
 | `someone_elses_route_reaches_a_public_https_host` | `crates/learn/src/egress.rs` | the internet | |
 | `learns_and_calls_a_real_route`, `learns_the_goal_without_a_human` | `app/src/main.rs` | the internet and Chrome | |
+| `measure_false_positives` | `app/src/leak.rs` | a node's real routes and bodies and the test banks (`UNBROWSE_MEASURE_ROUTES`, `_BODIES`, `_BANKS`); prints counts and shapes, never a value: the detector README's rates | |
+| `drive_route_with_a_synthetic_credential` | `app/src/leak.rs` | `UNBROWSE_DRIVE_ROUTE`: writes a route record holding a made-up credential, for a devnet drive of the leak path | |
 | `pick_from_a_recorded_walk` | `app/src/learn.rs` | `UNBROWSE_WALK`, `UNBROWSE_URL`, `UNBROWSE_GOAL`; returns at once without them | |
 | `reports_this_machines_keystore_round_trip` | `crates/core/src/keystore.rs` | the machine's real keystore | |
 | `root_key_survives_a_restart_in_the_keychain` | `crates/core/tests/keychain.rs` | writes to the user's Keychain | |
