@@ -219,7 +219,7 @@ fn connect(base: &str, index: u32) -> ExitCode {
         return ExitCode::FAILURE;
     }
     match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
-        Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("name").and_then(Value::as_str).unwrap_or("unnamed")),
+        Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("agent").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
             eprintln!("agent {index} isn't live on the node. The node makes agent 0 itself the first time it runs; for another agent, or one you revoked, make a key in the Unbrowse app (Wallet, Advanced, New agent key), then run this again.");
             return ExitCode::FAILURE;
