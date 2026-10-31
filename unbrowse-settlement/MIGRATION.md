@@ -4,7 +4,7 @@
 > are done. What the contracts do now is in [README.md](README.md); where the money goes is in
 > [docs/MONEY.md](../docs/MONEY.md). Since this was written: the per-route pledges below are gone (increment 2), the
 > buy-and-burn swap runs inside `LeanSettlement` through the pool, the devnet's test USDC counts in 18 decimals (6 on
-> Arc and with `UNBROWSE_DEVNET_USDC_DECIMALS=6`), and a fee credit and the `UnbrowseAccount` delegate were added.
+> Arc and with `UNBROWSE_DEVNET_USDC_DECIMALS=6`), and the `UnbrowseAccount` delegate was added (a fee credit was added too, and removed again on 31 October 2026).
 
 Target: `unbrowse-papers` **staging**, authoritative where it and prose differ being `formal/UnbEconomy.lean` (machine-checked). Built as separate, forge-tested, node-wired increments — not one commit. Bounties (§42) are out of scope by the owner's instruction.
 

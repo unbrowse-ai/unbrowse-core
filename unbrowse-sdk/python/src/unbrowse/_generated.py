@@ -250,6 +250,7 @@ class Funding(TypedDict):
     short: Optional[GasShort]
     funds: Optional[Literal["waiting", "arrived", "timed_out"]]
     site: str
+    address: str
     sponsor: Optional[SponsorStatus]
 
 
@@ -833,11 +834,14 @@ class SponsorStatus(TypedDict):
     site: str
     enabled: bool
     delegated: bool
-    credit_usdc: Optional[float]
-    budget_usdc: Optional[float]
-    budget_left_usdc: Optional[float]
+    signed_up: Optional[bool]
     writes: int
-    pays_for: Optional[List[str]]
+    writes_used: int
+    writes_left: int
+    left: List[Literal["identity", "metadata", "deposit"]]
+    deposit_floor_usdc: float
+    deposited_usdc: Optional[float]
+    fund_usdc: Optional[float]
     refused: Optional[str]
     error: Optional[str]
 
@@ -896,7 +900,6 @@ class Wallet(TypedDict):
     held: float
     unb_held: float
     deposit: float
-    credit: float
     pending_withdrawal: float
     withdraw_epoch: int
     bond_filled: float

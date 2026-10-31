@@ -1268,8 +1268,8 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
 }
 
 /// `unbrowse-node start-funds`: on a live chain where the node's key can't pay its gas, the sign-in that starts its
-/// sponsored actions. It says where the node stands (its fee credit, the sponsor's gas budget left, whether its key is
-/// set up), and when it isn't set up yet, prints the page to open (and opens it), waits for the owner to sign in and
+/// sponsored actions. It says where the node stands (the sponsored writes it has left, whether its key is set up, its
+/// deposit), and when it isn't set up yet, prints the page to open (and opens it), waits for the owner to sign in and
 /// link this node, then for its key to be set up for sponsored writes; the node carries on by itself from there.
 fn start_funds_cli(args: &[String]) -> i32 {
     if !args.is_empty() {
@@ -1286,12 +1286,18 @@ fn start_funds_cli(args: &[String]) -> i32 {
         let usdc = |v: &serde_json::Value| v.as_f64().map(|x| format!("{x} USDC")).unwrap_or_else(|| "unknown".into());
         if s["delegated"] == true {
             println!(
-                "sponsored actions are on for this node on {net}: fee credit {}, gas budget left {} of {}",
-                usdc(&s["credit_usdc"]),
-                usdc(&s["budget_left_usdc"]),
-                usdc(&s["budget_usdc"])
+                "sponsored actions are on for this node on {net}: {} of its {} sponsored writes left (its identity, its metadata, its first deposit); after those it pays its own gas",
+                s["writes_left"].as_u64().unwrap_or(0),
+                s["writes"].as_u64().unwrap_or(3)
             );
-            println!("the sponsor pays the gas of the node's own Unbrowse actions; anything else needs the node's own gas");
+            match s["fund_usdc"].as_f64() {
+                Some(x) if x > 0.0 => println!(
+                    "deposit: send about {x} USDC of your own to {} and the node deposits up to {} of it (it stays yours, as your agents' call deposit), keeping the rest for gas",
+                    f["address"].as_str().unwrap_or("this node's address"),
+                    usdc(&s["deposit_floor_usdc"])
+                ),
+                _ => println!("deposit: {} of your own, what your agents' fetches are paid from", usdc(&s["deposited_usdc"])),
+            }
             return Ok(());
         }
         if f["short"].is_null() {
@@ -1303,7 +1309,7 @@ fn start_funds_cli(args: &[String]) -> i32 {
             println!("the sponsor: {e}");
         }
         let started = owner_call("link_start", serde_json::json!({}))?;
-        println!("sign up to start sponsored actions (the network pays the gas of your node's own actions, and a fee credit its first route fees): open {}", started["url"].as_str().unwrap_or_default());
+        println!("sign up to start sponsored actions (the network pays the gas of your node's first three writes): open {}", started["url"].as_str().unwrap_or_default());
         if started["opened"] == true {
             println!("(opened in your browser)");
         }
@@ -1321,7 +1327,7 @@ fn start_funds_cli(args: &[String]) -> i32 {
             }
             match st["funds"].as_str() {
                 Some("arrived") => {
-                    println!("sponsored actions are on: the node registers its identity, joins the network and lists its routes by itself now");
+                    println!("sponsored actions are on: the node registers its identity and says where it is on the sponsor's gas; send it USDC of your own for its deposit, and that deposit is the third");
                     return Ok(());
                 }
                 Some("timed_out") => return Err("the node wasn't set up for sponsored writes in 10 minutes: the sign-in page said why (each owner and node signs up once)".into()),
@@ -1424,10 +1430,10 @@ fn chain_deploy(seed: Option<chain::PoolSeed>) -> Result<(), String> {
         "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, account delegate {:#x}, in block {}",
         l.net.name, d.settlement, d.usdc, d.usdc_decimals, d.unb, d.pool, d.delegate, d.block
     );
-    // The sponsor (the site's worker) pays for writes to these three only, so it is told them as they are.
+    // The sponsor (the site's worker) pays for writes to these contracts only, so it is told them as they are.
     println!(
-        "for the sponsor (the site's wrangler vars): SPONSOR_CHAIN_ID={} SPONSOR_SETTLEMENT={:#x} SPONSOR_DELEGATE={:#x} SPONSOR_REGISTRY={:#x}",
-        l.net.chain_id, d.settlement, d.delegate, l.net.identity
+        "for the sponsor (the site's wrangler vars): SPONSOR_CHAIN_ID={} SPONSOR_SETTLEMENT={:#x} SPONSOR_DELEGATE={:#x} SPONSOR_REGISTRY={:#x} SPONSOR_USDC={:#x}",
+        l.net.chain_id, d.settlement, d.delegate, l.net.identity, d.usdc
     );
     println!("wrote {}: this node uses it from its next start", path.display());
     println!("for every node on {}, put this in unbrowse-node/app/networks/{}.json:", l.net.name, l.net.name);
@@ -1945,8 +1951,8 @@ async fn claim_loop(n: &Arc<Node>) {
     }
 }
 
-/// Moves Settlement's USDC the wallet holds into the deposit while the fee credit and the deposit together are below
-/// the owner's floor, at most once a pass, for an owner who holds USDC of their own. Whether it deposited.
+/// Moves Settlement's USDC the wallet holds into the deposit while the deposit is below the owner's floor, at most once
+/// a pass, for an owner who holds USDC of their own. Whether it deposited.
 pub async fn top_up(n: &Node) -> bool {
     let Ok(keys) = n.key() else { return false };
     let s = store::load_settings();

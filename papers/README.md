@@ -15,7 +15,9 @@ The design behind Unbrowse, as PDF and, for the papers written here, Markdown.
 
 These are the papers as of 29 October 2026, with the launch allocation of spec §68 (public pool 67%, reserve 10%,
 treasury 15%, team 8%). The *Mining the Machine Web* PDF was built before that change and still shows the earlier
-allocation; its source has the current one. Apart from *Internal APIs Are All You Need*, they describe a design, not
+allocation; its source has the current one. Trial credit was removed by the owner on 31 October 2026 (protocol
+R3.35 and R9.21 to R9.23). The Markdown has that change; the PDFs predate it, and where they mention trial credit or
+its $5.00 eligibility deposit, the Markdown is current. Apart from *Internal APIs Are All You Need*, they describe a design, not
 what is live, and their values are proposals. Where they and this repository's code differ, the code is what runs;
 [the docs](../docs/README.md) describe the code.
 
