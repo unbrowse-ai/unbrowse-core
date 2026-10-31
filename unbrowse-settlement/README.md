@@ -35,7 +35,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, fee credit, agent keys, listings, roots, holds, claims, the split, bonds and leaving, vesting, escrow and domain proofs | always |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the domain proofs | by Settlement's own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, target, withholding and vesting arithmetic | inlined into `LeanSettlement` |
-| `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the four calls Settlement makes of a UNB/USDC pool | (an interface) |
+| `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
 | `UnbPool` | [`src/lean/Pool.sol`](src/lean/Pool.sol) | a stand-in constant-product pool with a 4% fee | unless the network file names a pool |
 | `UnbrowseAccount` | [`src/lean/UnbrowseAccount.sol`](src/lean/UnbrowseAccount.sol) | the EIP-7702 delegate a node's key points at, so a sponsor can pay for writes the key signed | always |
 | `UNB` | [`src/lean/UNB.sol`](src/lean/UNB.sol) | a test UNB with an owner-only faucet | unless the network file names a UNB |
@@ -54,7 +54,7 @@ flowchart LR
     sponsor -->|"grantCredit (no deposit asked)"| S
     S -->|"verifyRRSet (domain proofs)"| dnssec["FixedDNSSEC<br/>(made by Settlement)"]
     S -->|"poolBuy: USDC in, UNB out"| pool["UNB/USDC pool<br/>(IUnbPool)"]
-    S -->|"holds"| usdc["USDC<br/>(fees, credit, escrow, vesting)"]
+    S -->|"holds"| usdc["USDC<br/>(fees, credit, escrow, vesting, burn buffer)"]
     S -->|"holds"| unb["UNB<br/>(bonds)"]
     pool --- usdc
     pool --- unb
@@ -103,11 +103,14 @@ The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_
 | split | 55 / 30 / 5 / 5, remainder | contributor / site escrow / platform / servers / burn |
 | `MAX_IMPACT_BPS` | 100 (1%) | the most a swap's own size may move the pool |
 | `POOL_GAS` | 1,000,000 | the most gas one swap may use |
+| `BURN_BATCH_BPS` | 50 (0.5%) | the most of the pool's USDC reserve one `burnBatch` swaps (`fees.burn_batch_max_share`) |
+| `RELAY_MARGIN_BPS` | 1,000 (10%) | the relayer margin over gas a `burnBatch` caller is repaid at (`relay.margin`, R1.7) |
+| `BATCH_GAS` | 250,000 | the gas a `burnBatch` caller is repaid for, whatever it used (a batch through `UnbPool` takes about 182,000) |
 | `ALPHA_BPS`, `FALL_BPS` | 1,250 each | the bond price's reaction speed, and the most it may fall in an epoch |
 | `MIN_MEAN_JOINS`, `JOIN_WINDOW` | 20, 30 epochs | the trailing mean join rate's floor and window |
 | `MAX_CATCHUP` | 120 epochs | past this many unclosed epochs the price snaps to the floor |
 | `Bond.WITHHOLD_BPS` | 5,000 | at most half a claim is withheld into a short bond |
-| `BURN` | `0x…dEaD` | where burned value goes when it can't be destroyed |
+| `BURN` | `0x…dEaD` | where bought UNB goes when the token can't burn it |
 
 Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library hard-codes the same 10) and
 `WITHHELD_BPS` (the library's `WITHHOLD_BPS` is used). `SHARE_MULTIPLE_BPS` is 10,000, a share multiple of one.
@@ -120,6 +123,8 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`, `pool`, `escrowWait` (immutable) | the constructor's values; `pool` zero means none |
 | `dnssec` (immutable) | the verifier the constructor made |
 | `creditCap` (immutable) | $0.50 in the USDC's units |
+| `burnBuffer` | burn shares in USDC waiting for `burnBatch` |
+| `nextBurnEpoch` | the first epoch `burnBatch` may swap in: the last batch's epoch + 1; 0 before the first |
 | `_accounts[payer]` | `balance` (pending withdrawals included), `pending`, `availableAt` |
 | `_credit[payer]`, `_granted[payer]` | the payer's fee credit unspent, and all it was ever granted |
 | `_agents[payer][agent]` | `capPerEpoch` (zero: never authorised), `expiry`, `revoked`, `revokedAt` |
@@ -187,7 +192,7 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 
 A line is `Line { index, entryId, amount, passed, holders, credit }`. `credit` marks a line paid from the payer's fee
 credit (R3.14): it draws on the credit alone and pays nobody. There is no single-line `claim`: a second entry point
-carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is 23,576).
+carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is 24,053).
 
 A claim is checked in this order (`_verify`, `_claim`). The signature must recover to `voucher.agent`. The key must be
 authorised, not revoked for that epoch, and not expired at the epoch's start. The current epoch must be inside the
@@ -220,11 +225,12 @@ only that contributor may list it again.
 | `releaseEscrow(domain)` | anyone | pays the domain's accrued escrow to its proven wallet, `escrowWait` epochs after that wallet was proven |
 | `siteOf(domain)` | view | the proven wallet, the epoch its escrow is released from, the proof's inception |
 | `poolBuy(usdcMax, unbCap)` | this contract only | one swap, called through `try` so a failure is an answer, not a revert |
+| `burnBatch()` | anyone, once an epoch | swaps at most 0.5% of the pool's USDC reserve from the burn buffer for UNB and burns it, repaying the caller its gas plus 10% from the buffer (below) |
 | `epoch()` | view | `block.timestamp / epochLength` |
 
 The other public getters are `usdc`, `unb`, `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`,
-`pool`, `dnssec`, `escrowWait`, `creditCap`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
-constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW` and `VEST_EPOCHS`.
+`pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `escrowWait`, `creditCap`, `spentLine`, `feeOf`, `holding`, `escrow`,
+and the constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW` and `VEST_EPOCHS`.
 
 No address can move another's balance. There is no owner, no admin, no pause and no upgrade, and no function checks
 who its caller is beyond acting on the caller's own record: `poolBuy` alone refuses every caller but the contract
@@ -240,7 +246,7 @@ Each claimed fee splits in `_claim`:
 | 30% | `escrow[domainHash]` | released by `releaseEscrow` once the domain's wallet is proven and its wait is over; after that paid to the wallet directly |
 | 5% | `platform` | transferred at once |
 | 5% | the servers the line names | split equally among the distinct ones (`_payHolders`), then like the contributor's share |
-| the rest | burned | the 5% burn share, the servers' share when none qualifies, and rounding dust |
+| the rest | the burn buffer, then burned by `burnBatch` | the 5% burn share, the servers' share when none qualifies, and rounding dust |
 
 The burn takes the remainder, so the five parts always sum to the fee. A named server is skipped if it is the zero
 address, the payer, the agent, or any key the payer has authorised, so a payer can't name itself to win the share back.
@@ -271,17 +277,38 @@ call (`_settle`).
    (`_withhold`). The swap is capped at what the shortfall costs at the pool's quote (`quoteUsdcIn`), so the bond is
    filled by at most the shortfall.
 2. What isn't withheld vests (`_vest`).
-3. The burn share is swapped for UNB too, and the UNB is burned (`IBurnable.burn`), or sent to `0x…dEaD` if the token
-   can't burn.
+3. The burn share is added to the burn buffer (`burnBuffer`, `BurnBuffered`). A claim never swaps to burn.
 
 Every swap goes through `poolBuy`, called from `_tryBuy` with `POOL_GAS`. It approves the pool for exactly what it
 sells, sets the allowance back to zero, and checks that exactly that much USDC left and at least the quoted UNB came
 back. Before swapping it compares the swap's quote with a sliver's quote (one hundredth of the size, at least one unit)
 on the same reserves, and refuses a swap that would cost more than 1% against it. No price feed is read.
 
-A claim never waits on the pool. When a swap can't be made, the share is paid in full and `WithholdSkipped` says why,
-or the burn share goes to `0x…dEaD` as USDC and `BurnedAsUsdc` says why. The reasons (`NoSwap`) are `NoPool`,
-`NoLiquidity`, `PriceImpact` and `PoolFailed`.
+A claim never waits on the pool. When a swap can't be made, the share is paid in full and `WithholdSkipped` says why.
+The reasons (`NoSwap`) are `NoPool`, `NoLiquidity`, `PriceImpact` and `PoolFailed`.
+
+### The burn batch (R4.6)
+
+`burnBatch()` swaps the burn buffer for UNB once an epoch and burns the UNB (`IBurnable.burn`), or sends it to
+`0x…dEaD` if the token can't burn. Anyone may call it.
+
+1. It is refused (`TooEarly`) before `nextBurnEpoch`, so at most one batch swaps an epoch.
+2. Its caller's repayment is `BATCH_GAS` gas at `block.basefee`, plus the 10% relayer margin (R1.7), counted in the
+   native unit (18 decimals) and divided into the USDC token's own. It is fixed, so a caller can't raise it by sending
+   more gas, and the base fee is the price a caller can't set. On Arc the gas is USDC, so no price feed enters it; on a
+   chain whose gas is another token it is that token's count read as USDC, not a price. A buffer no bigger than it is
+   refused (`ZeroAmount`) and waits.
+3. It swaps the rest through `poolBuy`, at most `BURN_BATCH_BPS` of the pool's `reserveUsdc()`, with the same 1% impact
+   guard and checks as withholding. What the cap leaves waits for a later epoch.
+4. It takes the swap and the repayment off the buffer, burns the UNB, pays the caller, and reports
+   `BurnBatched(epoch, caller, usdcIn, unbBurned, reimbursed, left)`; it returns `(usdcIn, unbBurned, reimbursed)`.
+
+A batch whose swap can't be made reverts with the reason (`Refused(NoPool)`, `Refused(NoLiquidity)`,
+`Refused(PriceImpact)`, `Refused(PoolFailed)`, or the pool's own), so nothing moves: the buffer waits whole, the caller
+is paid nothing and the epoch's batch is still to run. No USDC is ever sent to `0x…dEaD`. The node runs the batch from
+its claim loop (`chain::burn_batch`), at a point in the epoch's first half drawn from its address, so nodes don't all
+send it at once. A gas estimate runs at a base fee of zero, where the batch skips the repayment's transfer and comes in
+about 25,000 short, so send it with a limit of at least `BATCH_GAS`; the node sends 400,000 (`chain::BURN_BATCH_GAS`).
 
 ### The bond
 
@@ -355,7 +382,8 @@ one escrow (R4.13). A site claims it with `claimEscrow(domain, proof)` (R4.14):
 | `BondFilled(identity, amount, filled)` | `postBond` |
 | `BondWithheld(identity, usdcWithheld, unbBought, filled)` | a claim's withholding bought UNB for the bond |
 | `WithholdSkipped(identity, usdcClaimed, why)` | a short bond's swap couldn't be made |
-| `BoughtAndBurned(usdcIn, unbBurned)`, `BurnedAsUsdc(usdc, why)` | the burn share, swapped or not |
+| `BurnBuffered(usdc, buffer)` | a claim call added its burn share to the buffer |
+| `BurnBatched(epoch, caller, usdcIn, unbBurned, reimbursed, left)` | `burnBatch`; a batch that can't swap reverts |
 | `UnbondRequested(identity, amount, availableAt)`, `Unbonded(identity, amount)` | the unbonding calls |
 | `Left(identity, released, availableAt)` | `leave` |
 | `BondPriceClosed(epoch, price)` | each epoch close in `_accrue` |
@@ -405,9 +433,9 @@ papers' `formal/UnbEconomy.lean` §4 (not in this repository). Shares are basis 
 
 ## 4. IUnbPool and UnbPool
 
-**`IUnbPool`** is all Settlement asks of a pool: `usdc()`, `unb()`, `quoteUnbOut(usdcIn)`, `quoteUsdcIn(unbOut)` and
-`swapUsdcForUnb(usdcIn, minUnbOut, to)`. Settlement only ever buys UNB with an exact amount of USDC. Any pool can stand
-behind it through an adapter.
+**`IUnbPool`** is all Settlement asks of a pool: `usdc()`, `unb()`, `quoteUnbOut(usdcIn)`, `quoteUsdcIn(unbOut)`,
+`swapUsdcForUnb(usdcIn, minUnbOut, to)`, and `reserveUsdc()`, which caps a burn batch. Settlement only ever buys UNB
+with an exact amount of USDC. Any pool can stand behind it through an adapter.
 
 **`UnbPool`** is the stand-in until the real pool exists: a constant-product market maker of UNB against USDC.
 
@@ -485,7 +513,7 @@ UNB is the bond token: 18 decimals on every network (`chain::named` refuses a UN
   (`UNB`), OpenZeppelin `ERC20`, `ERC20Burnable` and `Ownable`. `faucet(to, amount)` mints and only its owner, the
   deployer, may call it. Anyone may `burn` their own.
 
-Settlement burns the UNB its burn share buys through `burn`, and sends it to `0x…dEaD` if the token has none.
+Settlement burns the UNB its burn batch buys through `burn`, and sends it to `0x…dEaD` if the token has none.
 
 ## 7. USDC
 

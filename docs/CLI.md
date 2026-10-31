@@ -24,7 +24,7 @@ those two (`unbrowse-sdk/typescript/src/cli.ts`).
 ## 1. Running the node
 
 `unbrowse-node` with no command starts the node: it runs a newer release unpacked under `~/.unbrowse/versions` instead
-if there is one, says on stderr whether passkeys, sharing and telemetry are on, starts the chain, joins the peer
+if there is one, says on stderr whether passkeys, sharing, telemetry and bug reports are on, starts the chain, joins the peer
 network once its key is unlocked, runs the background pass once a minute, and serves the agent and owner APIs on
 `127.0.0.1:<api_port>` (7788 by default, Settings). It keeps everything under `~/.unbrowse` (`UNBROWSE_HOME` moves
 it). It prints, among its log lines:
@@ -33,8 +33,7 @@ it). It prints, among its log lines:
 unbrowse-node: agents and the window reach this node at 127.0.0.1:7788
 ```
 
-To restart it, stop it and run it again. Several commands below say "`unbrowse restart` now"; there is no such
-command yet in `unbrowse` (§3), so stop the node (or quit the app) and start it.
+To restart it, `unbrowse restart` (below). It answers `GET /v1/health` meanwhile (§5).
 
 Every command below except the node itself runs and exits. Those that change a setting write
 `~/.unbrowse/settings.json`; a running node reads most settings again on every pass, and the command says when one
@@ -80,6 +79,15 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | `network off` | Stays off the peer network from the next start ([NETWORK.md §10](NETWORK.md#10-opting-out)) |
 | `network light` \| `network full` | Light mode on or off from the next start: only asks the network, seeds no fetched body ([NETWORK.md §8](NETWORK.md#8-seeding-light-mode-and-the-dark-set)) |
 
+### update and restart
+
+| Command | What it does and prints |
+|---|---|
+| `update` | **Running node:** checks for a newer release on its channel now, whether or not updates are on, and restarts into it once no call is under way; prints the version ready, "up to date", or that the rollout is halted. With no node running it fetches and checks the release here, and the node runs it at its next start. A build from source refuses ([guides/updates.md](guides/updates.md)) |
+| `update channel` | The channel the node updates on: the one the owner picked, or `auto` |
+| `update channel stable\|canary\|auto` | Picks it; `auto` lets a hash of the node's identity place it |
+| `restart` | **Running node:** restarts once no call is under way, into the newest release unpacked here, else the same one; settings read at start (the chain, the peer network) take effect. Says so when no node runs |
+
 ### passkey
 
 Website passkeys, on by default; see the node [README](../unbrowse-node/README.md#website-passkeys-on-by-default) for
@@ -103,6 +111,13 @@ the risk. Enrolling and using need the running node; the rest reads and writes t
 | `session import <host>` | Copies the browser chosen in Settings' cookies for one host into the node's session and its browser profile (`import.rs`); prints the count and how many profiles took them |
 | `session import <host> --from <file \| ->` | The same from a cookie file: a cookie extension's JSON, `cookies.txt`, a Playwright or Puppeteer storage state, a `Cookie:` header; says to delete the file |
 | `session forget <host>` | Drops the host's session |
+
+### reports
+
+| Command | What it does and prints |
+|---|---|
+| `reports` | Bug reports on or off, and whether telemetry or `UNBROWSE_REPORTS` set it, what a report holds, and how to stop them |
+| `reports on` \| `reports off` | Sets the choice in `~/.unbrowse/reports.json`: off stops a running node at once, on takes the next start. Reports are off whenever telemetry is |
 
 ### share
 
@@ -171,7 +186,7 @@ password is the window's alone.
 |---|---|
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window |
-| `unbrowse agent`, `chain`, `max-fetch`, `network`, `passkey`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
+| `unbrowse agent`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
@@ -193,6 +208,7 @@ exits 1 when the reply has an `error`.
 | `unb browse <command…> [--site <site>] [--goal <words>]` | `POST /v1/browse` |
 | `unb logins` | `GET /v1/logins` |
 | `unb whoami` | `GET /v1/whoami` |
+| `unb report <kind> <summary…> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]` | `POST /v1/report` |
 | `unb connect [agent index]` | Derives agent `index`'s token (default 0) from the root key, checks the agent is live on the node, and runs `claude mcp add --scope user --transport http unbrowse <node>/mcp` with it, so the token never passes through a terminal |
 
 An older script's `--pays-usd` is read past: the node pays a route's fee itself, up to the owner's per-fetch maximum.
@@ -205,7 +221,7 @@ goes in by reference: `fill <ref> vault:<site>:<account>`, `vault:code:<site>:<a
 `vault:new:<site>:<account>` for a fresh derived password, `vault:card:<label>:<field>` for a card.
 
 The same surface is a library: `Unbrowse` (also `UnbrowseNode`) in the `unbrowse` package for TypeScript and Python
-has `do`, `call`, `search`, `browser()`, `logins`, `cards` and `whoami`, reads the same two variables, and is tested
+has `do`, `call`, `search`, `browser()`, `logins`, `cards`, `whoami` and `report`, reads the same two variables, and is tested
 against the same `agent-api.json` ([unbrowse-sdk/README.md](../unbrowse-sdk/README.md)).
 
 ---
@@ -226,14 +242,16 @@ and both SDKs read that file, so a primitive added fails them until each surface
 | `POST /v1/routes/{id}/call` `{inputs}` | `unbrowse_call` | `call` | Calls a route, or another contributor's entry by id, with inputs |
 | `GET /v1/logins` | `unbrowse_logins` | `logins` | The vault's logins and cards, by reference only |
 | `GET /v1/whoami` | `unbrowse_whoami` | `whoami` | The agent's identity |
+| `POST /v1/report` `{kind, summary, expected, got, route_id?, goal?, url?, tool?, error?}` | `unbrowse_report` | `report` | Reports a problem with Unbrowse itself (`kind`: `wrong_data`, `false_success`, `failed`, `slow`, `confusing`, `other`). The node scrubs it, adds the route's shape and the agent's last error, and sends it to the relay, which files it as a public issue on unbrowse-ai/unbrowse (`app/src/report.rs`; the root README's [Bug reports](../README.md#bug-reports)). The reply's `report` is `sent`, `queued`, `already_sent`, `limited`, `off` or `refused`, with what was scrubbed and the report as filed |
 
 MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and
 `tools/call`.
 
-Three routes are not primitives:
+Four routes are not primitives:
 
 | Route | What it is |
 |---|---|
+| `GET /v1/health` | Whether the node is alive and whether it is ready: `{alive, ready, checks}`, each of `chain`, `settlement`, `keys`, `identity` and `network` with `ok` and a line saying what it is or why not (`health.rs`). Always 200 while the node answers; `ready` is every check ok. The node joins the peer network, where it announces and serves, only once its chain, Settlement and key are ready. No token needed |
 | `GET /v1/node/proof?challenge=<32 bytes, hex>` | The node proving it is the node a client means: the owner's key signs the challenge with the port, and each live agent's token answers it. No token needed |
 | `POST /v1/remote/receipt` | A payer's node sends a passed line for a body this node served, to keep and claim (`network::accept_receipt`) |
 | `POST /v1/remote/call/{id}` | Retired: answers an older node with the reason. A caller fetches the body and runs it itself now |
@@ -314,7 +332,9 @@ JPEG. An unknown command is refused.
 | `choose_browser` | `{path}` | Picks one |
 | `download_browser` | | Downloads Chrome for Testing |
 | `import_session` | `{host}` | `session import <host>` |
-| `update_status` | | The running and newest versions |
+| `update_status` | | The running and newest versions, the channel, and any halt |
+| `update_now` | | `update`: checks now and restarts into a newer release |
+| `restart` | | `restart` |
 
 The native window's bridge (`unbrowse-node/window/src/door.zig`) passes on only commands in this list;
 `every_command_the_bridge_passes_on_is_one_the_node_answers` in `main.rs` checks it.
@@ -336,12 +356,15 @@ setting where both exist.
 | `UNBROWSE_DEVNET_PORT` | The devnet's Anvil port (8546) |
 | `UNBROWSE_DEVNET_FORK` | What a new devnet forks: `arc-testnet` by default, another network's name, or `none` |
 | `UNBROWSE_DEVNET_USDC_DECIMALS` | A new devnet's test USDC decimals (18 by default; 6 counts as Arc's does) |
+| `UNBROWSE_DEVNET_EPOCH_SLOTS` | Slots in an epoch of the devnet's Anvil as the node starts it (0 by default, so each block is final as it is made, as Arc's are; more puts the finalized block two epochs behind the head, for tests of reorgs) |
 | `UNBROWSE_NETWORK_DIR` | The folder of node ads, instead of `~/.unbrowse-network` |
 | `UNBROWSE_PEER_PORT` | The peer port, instead of the saved one ([NETWORK.md §9](NETWORK.md#9-being-reached-nat-relays-addresses-the-peer-port)) |
 | `UNBROWSE_ANNOUNCE` | Comma-separated multiaddrs the node is reached at, published first |
 | `UNBROWSE_PASSKEYS` | `0` or `1`, over the passkeys setting |
 | `UNBROWSE_TELEMETRY` | `0` or `1`, over the telemetry file; a dev build sends only with `1` |
 | `UNBROWSE_TELEMETRY_URL` | Where telemetry goes |
+| `UNBROWSE_REPORTS` | `0` or `1`, over `reports.json`; reports are off whenever telemetry is, and a dev build sends only with `1` |
+| `UNBROWSE_REPORTS_URL` | Where bug reports go (the relay's `/v1/reports`) |
 | `UNBROWSE_REGISTRY` | The npm registry updates are read from (`https://registry.npmjs.org`) |
 | `UNBROWSE_BROWSER` | The browser to walk and browse in |
 | `UNBROWSE_CDP` | A DevTools address for walks to use instead of launching a browser |
@@ -389,7 +412,7 @@ source and fails if this page doesn't name it:
 | Surface | Read from |
 |---|---|
 | top-level commands | the `Some("<command>")` checks in `main()` before the node starts |
-| subcommands | every `usage: unbrowse-node …` line in `main.rs` and `telemetry.rs`, `WALLET_USAGE`, and `chain::names` |
+| subcommands | every `usage: unbrowse-node …` line in `main.rs`, `telemetry.rs` and `report.rs`, `WALLET_USAGE`, and `chain::names` |
 | owner commands | the match arms of `pub async fn owner` in `main.rs` |
 | agent API | `agent-api.json`, and every `.route("…")` in `api.rs` |
 | `unb` | the `Some("<command>")` arms in `bin/unb.rs` |

@@ -90,6 +90,13 @@ Already done in the same spirit:
   - A 13.x release reaches npm.
   - `unbrowse update` and `unbrowse restart` exist and work.
 - **Spec:** none. The update path is off-chain.
+- **Status: built** (branch `signed-updates`). `update.rs` checks root, targets and timestamp from `@unbrowse/updates`,
+  written by `.github/scripts/updates.mjs`; `unbrowse update` and `unbrowse restart` are `update_now` and `restart`.
+  Tests: `expired_timestamp_metadata_is_refused`, `a_rotated_root_is_followed`, `rolled_back_metadata_is_refused`,
+  `a_newer_release_is_fetched_checked_and_unpacked` (a channel moved back isn't followed) and
+  `the_node_reads_the_metadata_the_release_script_signs` in `update.rs`; `.github/scripts/test/updates.test.mjs`; the
+  launchers' routing in `cli.test.mjs` and `test_cli.py`. A 13.x release reaches npm once the owner does the npm steps
+  in [OPERATIONS.md §10](OPERATIONS.md#10-known-gaps): the workflow side is fixed.
 
 ## 3. Per-peer budgets and serving slots
 
@@ -132,6 +139,14 @@ Already done in the same spirit:
   - On Anvil with a forced reorg, a claim whose block was dropped is claimed again, and isn't marked paid.
   - A finalized write is never re-sent.
 - **Spec:** an informative note under R3.22 or wherever claims are settled.
+- **Status: built** (branch `finality`). Arc's finality is deterministic and instant: its docs say a block is final
+  once more than two thirds of its validators sign it, with no reorgs, and on 31 October 2026 both Arc RPCs served
+  `finalized` and `safe` at the head or one block behind it. So every write the node sends counts once its block is
+  final (`rpc::finalized`, run inside `mined!`), which on Arc is a read or two after the receipt. Reads that decide a
+  write already happened (a spent line, a hold) are made at the final block (`rpc::SETTLED`). The devnet's Anvil
+  finalizes each block as it makes it, as Arc does. Tests: `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again`
+  (`app/src/chain.rs`, Anvil with a forced reorg) and `arc_blocks_are_final_as_they_are_made` (`app/src/arc.rs`, Arc's
+  RPCs, read only). The note is under R3.24.
 
 ## 5. Delists and reprices spread by gossip
 
@@ -174,6 +189,12 @@ Already done in the same spirit:
   - Pinned bodies survive.
   - A restart keeps the accounting right.
 - **Spec:** an informative note under R7.18.
+- **Status: built** (branch `bounded-store`). `share::trim`, `share::body_store`, `store::over_bound`,
+  `store::body_bound`, `recipe::kept_bodies` and `recipe::used_body`; `share::provide` and `provide_all` announce only
+  bodies on disk and not set aside. Pinned: every body the node lists, and a body a route made from it was called or
+  fetched within 7 days (`PINNED_FOR`). Tests in `app/src/share.rs`:
+  `a_full_store_lets_go_of_the_least_recently_used_unpinned_body_and_stops_providing_it`,
+  `a_restart_keeps_the_store_accounting_right` and `a_node_announces_only_bodies_it_would_serve`.
 
 ## 7. Reputation from paid, passed uses
 
@@ -258,6 +279,11 @@ Already done in the same spirit:
   - A canary release reaches only canary nodes.
   - A halt stops the rollout.
 - **Spec:** none.
+- **Status: built** (branch `signed-updates`). `GET /v1/health` (`health.rs`), the join gate in `main.rs`
+  `join_peers` (`health::to_join`), channels and the halt in `update.rs` (`choose`, `bucket`), `updates.yml`.
+  Tests: `a_node_with_no_settlement_is_alive_but_not_ready_and_does_not_serve` (Anvil) and
+  `a_node_whose_chain_has_not_started_is_alive_but_not_ready` in `health.rs`; `a_canary_release_reaches_only_canary_nodes`,
+  `a_canary_share_picks_the_same_nodes_and_about_that_many` and `a_halt_stops_the_rollout` in `update.rs`.
 
 ---
 

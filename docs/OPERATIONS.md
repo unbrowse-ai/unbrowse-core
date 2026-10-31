@@ -75,8 +75,10 @@ gh variable list --repo unbrowse-ai/unbrowse-core
 `UNBROWSE_SITE` matters while unbrowse.ai is still the centralised app: a node built without it tries
 `https://unbrowse.ai/link/` first, which isn't this site's page.
 
-Secrets the release reads: `UNBROWSE_RELEASE_KEY` (the Ed25519 key that signs the update manifest; its public half is
-`RELEASE_KEY` in `update.rs`), and for a notarised Mac app `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PASSWORD`,
+Secrets the release reads: `UNBROWSE_RELEASE_KEY` (the Ed25519 key that signs the update manifest older nodes read,
+and every role of the built-in update root; its public half is `RELEASE_KEY` in `update.rs`), `UNBROWSE_TARGETS_KEY`
+and `UNBROWSE_TIMESTAMP_KEY` (the update metadata's targets and timestamp keys once root 2 names them; until then
+unset, and the release key signs both, §2), and for a notarised Mac app `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PASSWORD`,
 `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`. Only `UNBROWSE_RELEASE_KEY` (and `qa.yml`'s
 `CLAUDE_CODE_OAUTH_TOKEN`) exist now, so the Mac app is signed ad hoc and not notarised.
 
@@ -96,7 +98,7 @@ So to cut a release:
 
 1. Set the repository variables (§1) for the network the release is for.
 2. Raise [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (now `13.0.0`) in the same change if older nodes
-   must leave the network: it goes into the signed manifest as `min_version`.
+   must leave the network: it goes into the signed manifest and the update targets as `min_version`.
 3. Merge to `main` with the right `Release:` trailer on the commits. When CI on that push passes, Release runs.
 4. Or force one of `main`'s head:
 
@@ -113,15 +115,60 @@ nothing is published.
 |---|---|---|
 | `version` | `blacksmith-2vcpu-ubuntu-2404` | the next version and the commit |
 | `programs` | darwin-arm64 `blacksmith-6vcpu-macos-latest`; darwin-x64 `macos-15-intel` (GitHub's, Blacksmith has no Intel Macs); linux-x64 `blacksmith-4vcpu-ubuntu-2204`; linux-arm64 `blacksmith-4vcpu-ubuntu-2204-arm`; win32-x64 `blacksmith-4vcpu-windows-2025` | `UNBROWSE_RELEASE=1 cargo build --release --locked --bin unbrowse-node --bin unb`, the UI (`bun run build`), the window (`zig build`), the Mac app and dmg, a smoke test |
-| `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels |
+| `sdks` | `blacksmith-2vcpu-ubuntu-2404` | signs `manifest.json` (checked against `update.rs`'s key), packs the npm packages and Python wheels, and writes and signs the update metadata (`updates.mjs release`), checked against the root nodes trust |
 | `release` | `blacksmith-2vcpu-ubuntu-2404` | `gh release create v$VERSION --target $SHA --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
-| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>` and then `unbrowse`; a version npm has is skipped, so a rerun finishes the job |
+| `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has is skipped, so a rerun finishes the job |
 
-**How a release reaches nodes.** A released node checks `{UNBROWSE_REGISTRY or https://registry.npmjs.org}/unbrowse/latest`
-at start and every 6 hours, verifies the signed manifest inside the package, downloads its platform's package, checks
-its sha512, unpacks it under `~/.unbrowse/versions/<version>`, and restarts into it once nothing is in flight
-(`update::run`). A node older than the manifest's `min_version` stays off the peer network. **This path doesn't work
-today** (§10): npm has never taken a 13.x publish.
+**How a release reaches nodes.** Through the update metadata in `@unbrowse/updates` on npm, shaped after TUF
+([`update.rs`](../unbrowse-node/app/src/update.rs), [`updates.mjs`](../.github/scripts/updates.mjs)):
+
+| File | Says | Signed by | Lasts |
+|---|---|---|---|
+| `root/<N>.root.json` | the keys of each role and how many must sign | enough keys of root N-1 and of its own; offline | a year, or what the owner sets |
+| `targets.json` | each release a channel names (its packages and their sha512), the channels `stable` and `canary`, the canary share, a halt, `min_version` | the targets key | a year, signed again at every change |
+| `timestamp.json` | the targets current now, by version and sha256 | the timestamp key | a week, signed again daily |
+
+A released node reads `{UNBROWSE_REGISTRY or https://registry.npmjs.org}/@unbrowse%2fupdates/latest` at start, every 6
+hours and on `unbrowse update`. It follows the roots one version at a time from the one it trusts (built in: the
+release key for every role, so root 2 is the owner's first), refuses a timestamp or targets that expired, that the
+role's keys didn't sign, or that are older than ones it checked (`versions/trust.json`), then fetches the release its
+channel runs, checks its sha512 against the targets, unpacks it under `~/.unbrowse/versions/<version>`, and restarts
+into it once nothing is in flight. It never moves to an older release. A node older than `min_version` stays off the
+peer network.
+
+**Channels and the rollout.** Each release goes to canary; stable keeps the release it ran. A node runs the channel its
+owner picks (`unbrowse update channel stable|canary|auto`), else canary when a hash of its identity and the release
+falls within the canary share (10% to start), so the same nodes stay on one release's canary at every check and no
+server decides. [`updates.yml`](../.github/workflows/updates.yml) runs daily: a fresh timestamp, and canary promoted to
+stable once it has run two days unhalted. By hand:
+
+```sh
+gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=halt -f value="13.6.0 loses calls"
+gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=resume
+gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=promote -f value=13.6.0
+gh workflow run updates.yml --repo unbrowse-ai/unbrowse-core --ref main -f action=share -f value=50
+```
+
+A halt stops every node fetching a release, on both channels, until it is lifted; a release made meanwhile stays
+halted. `npm install -g unbrowse` always installs the newest release: the rollout governs nodes updating themselves.
+The `unbrowse` package still carries the single signed manifest (`manifest.json`, `manifest.sig`), so nodes from before
+the metadata update into one that reads it.
+
+**Rotating the root.** Root keys never touch CI. On an offline machine, with `openssl genpkey -algorithm ed25519 -out
+<name>.pem` for each new key (its public half is what `openssl pkey -in <name>.pem -pubout -outform DER | tail -c 32 |
+xxd -p -c 64` prints):
+
+```sh
+node .github/scripts/updates.mjs root-new unbrowse-node/updates/root/2.root.json \
+  --root <hex1>,<hex2>,<hex3>:2 --targets <targets hex>:1 --timestamp <timestamp hex>:1 --days 365
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json release.pem   # root 1's key
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json root1.pem     # and enough new ones
+node .github/scripts/updates.mjs root-sign unbrowse-node/updates/root/2.root.json root2.pem
+```
+
+Commit the file, set `UNBROWSE_TARGETS_KEY` and `UNBROWSE_TIMESTAMP_KEY` (PEM) in the `release` environment, and the
+next release or refresh publishes root 2 with metadata its new keys sign. Root 3 and after are signed by root N-1's
+root keys and their own, the same way. Before a root expires, sign the next.
 
 ---
 
@@ -387,7 +434,9 @@ systemctl --user status unbrowse-node
   activity log, receipts, sponsor state, the devnet's chain, browser profiles, jars, kept bodies, and `versions/`
   (updates). On the Deck it was 65 MB (browser profiles 34 MB, browse records 30 MB), and the releases under
   `~/.local/opt` 2.0 GB. What fills a small disk is a source build's `target/` (26 GB there), not the node.
-  `storage_gb` (default 4) bounds only how many other nodes' routes it holds (one per 64 KB), not the data directory.
+  `storage_gb` (default 4) bounds the route bodies the node keeps (`~/.unbrowse/bodies` and the routes made from
+  fetched ones: the least recently used unpinned go first, its own and those used within a week never) and how many
+  other nodes' routes it holds (one per 64 KB). It doesn't bound the rest of the data directory.
 - **Updates.** A release build updates itself when npm serves it (§2), but that path is broken today (§10). Until it
   works, update by hand from the GitHub release: download `unbrowse-<version>-linux-<arch>.tar.gz` and `SHA256SUMS`,
   check the sum, unpack beside the others, point `current` at it, and `systemctl --user restart unbrowse-node`.
@@ -405,7 +454,9 @@ systemctl --user status unbrowse-node
 | Each node's key | the node's root key | nothing at first: the sponsor pays its own writes and grants its fee credit (which pays only credit lines, not yet written by the node). Later, USDC for gas once its budget is spent, and any deposit | its writes, deposits and fees |
 | Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
 | Owner wallet | Privy's, the owner's | nothing | it signs the link only |
-| Release key | `UNBROWSE_RELEASE_KEY` | not a wallet | signs the update manifest |
+| Release key | `UNBROWSE_RELEASE_KEY` | not a wallet | signs the update manifest older nodes read, and is root 1 of the update metadata |
+| Update root keys | offline, never in CI | not a wallet | sign each new update root (§2) |
+| Targets and timestamp keys | `UNBROWSE_TARGETS_KEY`, `UNBROWSE_TIMESTAMP_KEY` | not a wallet | sign the update targets and timestamp, once root 2 names them |
 
 On Arc testnet, USDC is free from https://faucet.circle.com. What every write costs is in [MONEY.md](MONEY.md) §2.
 
@@ -445,16 +496,32 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 
 Read from the live services on 30 October 2026.
 
-- **npm doesn't take the releases.** Every publish of 13.x has failed with `404 Not Found - PUT
-  …/@unbrowse%2fdarwin-arm64` (v13.4.0, v13.4.1), so npm still serves `unbrowse@12.5.0` and no `@unbrowse/*` platform
-  package exists. Self-update reads npm, so no released node updates itself, and logs `update: the package has no
-  manifest.json`. The fix the workflow prints: on npmjs.com give each package a trusted publisher (GitHub Actions,
-  `unbrowse-ai/unbrowse-core`, workflow `release.yml`, environment `release`), then rerun the job.
+- **npm doesn't take the releases yet.** Every publish of 13.x (v13.3.1 to v13.4.5) failed with `404 Not Found - PUT
+  …/@unbrowse%2fdarwin-arm64`, so npm still serves `unbrowse@12.5.0`. Why, from the runs' logs and the registry:
+  - npm has no `@unbrowse/darwin-arm64`, or any platform package. A trusted publisher is set in a package's settings on
+    npmjs.com, so a package npm doesn't have can't have one, and its OIDC exchange fails. npm then publishes with the
+    `.npmrc` token `setup-node`'s `registry-url` wrote, a placeholder, and the registry answers 404. The `@unbrowse` org
+    itself exists.
+  - `unbrowse@12.5.0` was published by trusted publishing from `unbrowse-ai/unbrowse`'s `release.yml`; the releases now
+    run in `unbrowse-ai/unbrowse-core`.
+  - The packages carried no `repository`, which trusted publishing needs to match the workflow's repository.
+
+  The workflow now sets `repository` from the repository it runs in, drops `registry-url` so a failed exchange says it
+  couldn't authenticate, and says before publishing which package npm doesn't have (`npm-publish.sh`). What the owner
+  does, once, as a member of the npm org `unbrowse`:
+  1. Publish each of `@unbrowse/darwin-arm64`, `@unbrowse/darwin-x64`, `@unbrowse/linux-x64`, `@unbrowse/linux-arm64`,
+     `@unbrowse/win32-x64` and `@unbrowse/updates` once by hand (`npm publish --access public` of a placeholder
+     `0.0.0` with only a `package.json`; nodes read exact versions, and `@unbrowse/updates`' first real version is
+     `1.0.1`).
+  2. On npmjs.com, give each of those and `unbrowse` a trusted publisher: GitHub Actions, organization `unbrowse-ai`,
+     repository `unbrowse-core`, workflow `release.yml`, environment `release`; and for `@unbrowse/updates` a second
+     one, the same with workflow `updates.yml`. A new one must publish within 2 days or it expires.
+  3. Rerun the last release's `npm` job (`gh run rerun <run> --job <npm job>`), or let the next release run.
 - **The `release` environment protects nothing.** The workflow's comments say only runs GitHub lets into `release` can
   publish or reach the signing key, but the environment has no protection rules and no secrets, and
   `UNBROWSE_RELEASE_KEY` is a repository secret. Today the only guard is that the publishing jobs skip pull requests.
 - **No PyPI publish.** The wheels are attached to the GitHub release only, though the workflow's header says PyPI.
 - **v13.4.2 was never published.** Its run built every platform, then `gh release create` got HTTP 500; the latest
   release is v13.4.1.
-- **`unbrowse restart` and `unbrowse update` don't exist.** The node prints `unbrowse restart` (after `chain <name>`,
-  for example), but the npm launcher has no such command. Restart the node yourself.
+- **No update root of the owner's yet.** Until root 2 (§2) is signed offline and committed, the release key, an online
+  repository secret, signs every role of the update metadata, as it alone signed the manifest before.
