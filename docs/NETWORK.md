@@ -126,7 +126,10 @@ There is no bootstrap list (R7.24). `join` and `first_contact` (`node.rs`) run a
    registry before the others have said where they are, and find them once they have.
 4. Bootstrap: a lookup of the node's own ID, which fills its buckets.
 
-After that, every 10 minutes the node bootstraps again and saves its table. The table is saved whole or not at all
+After that the node bootstraps again and saves its table 3 s later, then on a doubling wait up to every 10 minutes
+(`BOOTSTRAP_EVERY`). First contact ends at the first peer that counts, and that peer may not have met the others yet
+when it is first asked; the early repeats bound how long nodes that boot together take to meet. A peer the table hears
+of that already counts but isn't in it (the table takes peers only by hand) is put back as soon as it is heard of. The table is saved whole or not at all
 (written beside the file and renamed over it), and an empty table is never saved. If the table empties, the node
 makes first contact again.
 
@@ -329,8 +332,16 @@ is `api.rs` `network_goal`, `call_entry`, `run_route`; the fetch is `share::fetc
 ## 8. Seeding, light mode and the dark set
 
 **Seeding.** A node provides the body of each route it lists, as its contributor, and each body it fetched, paid for
-and kept (`share::provide`, `share::provide_all` on joining, `share::keep` after a use). A kept body that fails is let
-go: its route is deleted and the node stops providing it (`share::drop_cached`).
+and kept (`share::provide`, `share::provide_all` on joining, `share::keep` after a use). It announces only bodies it
+would serve: their bytes are on disk, the body isn't one it set aside (`Share::set_aside`), and, for a fetched one, it
+isn't in light mode. A kept body that fails is let go: its route is deleted and the node stops providing it
+(`share::drop_cached`).
+
+**The body store is bounded** by `storage_gb` (IPFS's pinning and garbage collection). The node's own bodies and those
+its agents used within 7 days are pinned; past the bound the others are let go least recently used first, and each
+one let go is no longer provided (`share::trim`, `stop_providing_body`). Records of it already on other peers lapse
+within the hour; a caller sent here meanwhile is refused, not served. The rules are
+[SHARING.md §3](SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body).
 
 **Holding** (`hold_routes`, off by default) is the serving role of spec §6: each minute the node finds other
 contributors' routes for the sites it already touches (its own routes, the hosts it walked, what it holds), records a
