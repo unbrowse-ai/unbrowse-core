@@ -99,14 +99,20 @@ fn register_node(reg: &Arc<Reg>, id: &str, net: &Net, addrs: &[Multiaddr]) {
     i.nodes.push((net.peer_id(), addrs.to_vec()));
 }
 
-async fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> T {
-    for _ in 0..450 {
-        if let Some(t) = f().await {
-            return t;
+/// Waits until `f` gives a value, asking every 100 ms for 45 s. A wait that runs out names the line that waited, so
+/// a failure says which condition it was.
+#[track_caller]
+fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> impl std::future::Future<Output = T> {
+    let at = std::panic::Location::caller();
+    async move {
+        for _ in 0..450 {
+            if let Some(t) = f().await {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        panic!("timed out after 45 s waiting at {at}");
     }
-    panic!("timed out");
 }
 
 async fn knows(net: &Net, peer: PeerId) -> bool {
@@ -147,6 +153,31 @@ async fn nodes_dialling_each_other_at_once_meet() {
         assert!(t.elapsed() < Duration::from_secs(10), "they meet on the first dial, not a retry: {:?}", t.elapsed());
         a.vanish().await;
         b.vanish().await;
+    }
+}
+
+/// Two nodes that know only a third look the same site up at the same moment, as nodes that booted together and met
+/// only the node that dialled them do when they bootstrap on one schedule. Each lookup asks the third, hears of the
+/// other, and dials it, so the table's own dials cross. They meet all the same: a dial the table makes opens a port of
+/// its own, as the node's do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_that_meet_through_the_table_at_once_meet() {
+    for _ in 0..5 {
+        let reg = Arc::new(Reg::default());
+        let (s, s_addrs) = node(&reg, "0xs", true, vec![]).await;
+        let (a, _) = node(&reg, "0xa", true, vec![]).await;
+        let (b, _) = node(&reg, "0xb", true, vec![]).await;
+        let (ra, rb) = tokio::join!(a.dial(s_addrs[0].clone()), b.dial(s_addrs[0].clone()));
+        ra.unwrap();
+        rb.unwrap();
+        until(|| async { (knows(&a, s.peer_id()).await && knows(&b, s.peer_id()).await && knows(&s, a.peer_id()).await && knows(&s, b.peer_id()).await).then_some(()) }).await;
+        let t = Instant::now();
+        let _ = tokio::join!(a.find(SITE), b.find(SITE));
+        until(|| async { (knows(&a, b.peer_id()).await && knows(&b, a.peer_id()).await).then_some(()) }).await;
+        assert!(t.elapsed() < Duration::from_secs(10), "they meet on the lookups' own dials: {:?}", t.elapsed());
+        for n in [&s, &a, &b] {
+            n.vanish().await;
+        }
     }
 }
 
