@@ -32,7 +32,7 @@ export type Agent = {
 export type AgentSpend = { index: number; spent: number; cap: number };
 export type Backed = {
   route: string;
-  entry: string;
+  entries: string[];
   staked: number;
   counts: boolean;
   lapse: number;
@@ -383,7 +383,7 @@ export type RouteStake = {
   earned: number;
   last_check: number;
   lapse: number;
-  via: string;
+  checked: string[];
   cooling: number;
   cool_until: number;
 };

@@ -49,7 +49,7 @@ class AgentSpend(TypedDict):
 
 class Backed(TypedDict):
     route: str
-    entry: str
+    entries: List[str]
     staked: float
     counts: bool
     lapse: int
@@ -773,7 +773,7 @@ class RouteStake(TypedDict):
     earned: float
     last_check: int
     lapse: int
-    via: str
+    checked: List[str]
     cooling: float
     cool_until: int
 

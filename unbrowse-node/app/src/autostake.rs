@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use alloy::primitives::{Address, FixedBytes, U256};
 use serde::{Deserialize, Serialize};
 
-use crate::{agents, chain, store, Node};
+use crate::{agents, chain, share, store, Node};
 
 /// What the setting says before it is turned on (§74.1 item 5).
 pub const RISK: &str = "Stake the node assigns to routes your agents use is backing: a fraud proof on an entry your agents checked through can take that stake, up to ten times the fraudster's own bond across all its backers, and mark this wallet for 90 epochs, during which its pool earnings are burned.";
@@ -251,8 +251,9 @@ async fn rebalance(node: &Node, book: &mut Book, me: Address, now: u64, budget: 
     }
 }
 
-/// Claims, by the node itself, its own passed lines on staked routes whose claim window is in its last epoch, or whose
-/// stake would lapse at the next close (§74.1 item 4): no payee can hold the check back.
+/// Submits, by the node itself, its own passed lines on staked routes whose claim window is in its last epoch, or whose
+/// stake would lapse at the next close (§74.1 item 4), as checks through the court, each carrying its entry's signed
+/// listing (R6.29): no payee can hold the check back. Lines the court won't count are left to the claim pass.
 async fn self_submit(node: &Node, now: u64) {
     let Ok(keys) = node.key() else { return };
     let staked: Vec<FixedBytes<32>> = store::load_stakes().iter().filter_map(|id| chain::route_key(id).ok()).collect();
@@ -262,22 +263,25 @@ async fn self_submit(node: &Node, now: u64) {
     for a in agents::list() {
         for e in [now.saturating_sub(1), now] {
             let Ok(lines) = chain::receipts(a.index, e) else { continue };
-            let mut due = false;
+            let mut due: Vec<FixedBytes<32>> = Vec::new();
             for l in lines.iter().filter(|l| l.passed && !l.claimed) {
                 let Some(entry) = l.entry else { continue };
+                if due.contains(&entry) {
+                    continue;
+                }
                 let Ok(route) = chain::entry_route(&node.chain, entry).await else { continue };
                 if !staked.contains(&route) {
                     continue;
                 }
                 let lapsing = chain::route_stake(&node.chain, keys, &format!("{route:#x}")).await.map(|s| s.lapse != 0 && s.lapse <= now + 1).unwrap_or(false);
                 if e < now || lapsing {
-                    due = true;
-                    break;
+                    due.push(entry);
                 }
             }
-            if due {
-                if let Ok(Some(tx)) = chain::claim(&node.chain, keys, a.index, e, chain::ClaimWhen::Now).await {
-                    activity("Verifying by use: claimed this node's own check lines", &tx);
+            for entry in due {
+                let Ok(listed) = share::listing_of(node, entry).await else { continue };
+                if let Ok(Some(tx)) = chain::check_lines(&node.chain, keys, a.index, e, entry, &listed.proven.listing).await {
+                    activity("Verifying by use: checked through this node's own lines", &tx);
                 }
             }
         }
@@ -303,8 +307,9 @@ fn activity(what: &str, note: &str) {
 #[derive(Serialize)]
 pub struct Backed {
     pub route: String,
-    /// The entry the wallet's last check on the route went through: what a fraud proof would reach it by.
-    pub entry: String,
+    /// The entries the wallet's checks on the route went through in the last `route_pool.check_every` epochs: a fraud
+    /// proof about any of them reaches its stake there (R6.31).
+    pub entries: Vec<String>,
     pub staked: f64,
     pub counts: bool,
     pub lapse: u64,
@@ -333,7 +338,7 @@ pub async fn backing(node: &Node) -> Result<Backing, String> {
         routes.push(Backed {
             by_use: book.stakes.contains_key(&key) || book.picks.contains_key(&key),
             route: key,
-            entry: st.via.clone(),
+            entries: st.checked.clone(),
             staked: st.staked,
             counts: st.counts,
             lapse: st.lapse,
