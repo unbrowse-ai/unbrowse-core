@@ -20,7 +20,8 @@ import {Algorithm} from "@ensdomains/dnssec-oracle/algorithms/Algorithm.sol";
 import {Digest} from "@ensdomains/dnssec-oracle/digests/Digest.sol";
 import {DNSSEC} from "@ensdomains/dnssec-oracle/DNSSEC.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
-import {IIdentityRegistry} from "../../src/lean/Listings.sol";
+import {IIdentityRegistry, Listings} from "../../src/lean/Listings.sol";
+import {FraudCourt} from "../../src/lean/FraudCourt.sol";
 import {RealDnssec} from "./fixtures/RealDnssec.sol";
 
 /// A pool that quotes like the real one but breaks its word in one way: it pays under its quote, takes less than it
@@ -117,8 +118,10 @@ contract LeanSettlementTest is Test {
     address agent;
     address other;
 
-    bytes32 constant ENTRY_A = keccak256("entry-a");
-    bytes32 constant ENTRY_B = keccak256("entry-b");
+    /// Entries listed with listEntry, under the key the node lists a route by (`Listings.routeKeyOf`), so a signed
+    /// listing of the route is the entry's (R6.29).
+    bytes32 constant ENTRY_A = keccak256("unbrowse/entry/entry-a");
+    bytes32 constant ENTRY_B = keccak256("unbrowse/entry/entry-b");
     string constant DOMAIN = "shop.example";
     string constant DOMAIN_B = "news.example";
 
@@ -2379,6 +2382,7 @@ contract LeanSettlementTest is Test {
     function _verifier(string memory name, uint256 bond) internal returns (address v, uint256 pk) {
         pk = uint256(keccak256(bytes(name)));
         v = makeAddr(name);
+        _ownerKeys[v] = pk;
         if (bond != 0) _postBond(v, bond);
         _deposit(v, usd(100 ether));
         _authorize(v, vm.addr(pk), usd(1_000_000 ether), 0);
@@ -2386,9 +2390,56 @@ contract LeanSettlementTest is Test {
 
     uint256 private _checkIx = 900_000;
 
-    /// `p` pays for one passed line of `amount` on `entryId` through agent key `pk`, and submits the claim itself: a
-    /// check (R6.29). It is claimed for the payees exactly as anyone's claim would be.
+    /// The listed price in the entries' signed listings: the contributors' fee.
+    function _listedPrice() internal pure returns (uint256) {
+        return usd(1 ether);
+    }
+
+    /// A listing's terms in full, as the node writes them (`listing.rs`, canonical JSON), listing `price`.
+    function _terms(uint256 price) internal pure returns (bytes memory) {
+        return bytes(
+            string.concat(
+                '{"description":"a route","price":{"amount":"',
+                vm.toString(price),
+                '","currency":"USDC","kind":"detail_fee"},"response":null}'
+            )
+        );
+    }
+
+    /// `entryId`'s signed listing (one of ENTRY_A's or ENTRY_B's route), listing `price`, and its contributor's signature.
+    function _signedListing(bytes32 entryId, uint256 price)
+        internal
+        view
+        returns (Listings.Listing memory l, bytes memory sig)
+    {
+        (address c,,,) = s.entry(entryId);
+        string memory routeId = entryId == ENTRY_A ? "entry-a" : "entry-b";
+        l = Listings.Listing(
+            routeId, DOMAIN, "sha256:the-body", vm.toLowercase(vm.toString(c)), 1, "", keccak256(_terms(price))
+        );
+        (uint8 v, bytes32 r, bytes32 ss) = vm.sign(_ownerPk(c), s.listings().digest(l));
+        sig = abi.encodePacked(r, ss, v);
+    }
+
+    /// The owner key of a wallet made by name.
+    function _ownerPk(address w) internal view returns (uint256) {
+        if (w == contributor) return uint256(keccak256("contributor"));
+        if (w == contributor2) return uint256(keccak256("contributor2"));
+        return _ownerKeys[w];
+    }
+
+    mapping(address => uint256) internal _ownerKeys;
+
+    /// `p` pays for one passed line of `amount` on `entryId` through agent key `pk`, and submits it itself with the
+    /// court's `check`, carrying the entry's signed listing and its terms: a check (R6.29). It is claimed for the
+    /// payees exactly as anyone's claim would be.
     function _check(address p, uint256 pk, bytes32 entryId, uint256 amount) internal {
+        _checkExpecting(p, pk, entryId, amount, _listedPrice(), bytes4(0));
+    }
+
+    function _checkExpecting(address p, uint256 pk, bytes32 entryId, uint256 amount, uint256 price, bytes4 err)
+        internal
+    {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
         ls[0] = LeanSettlement.Line(_checkIx++, entryId, amount, true, _noHolders());
         bytes32[] memory leaves = _tree(ls);
@@ -2396,8 +2447,14 @@ contract LeanSettlementTest is Test {
         address a = vm.addr(pk);
         LeanSettlement.Voucher memory v =
             LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + amount, Merkle.root(leaves));
+        FraudCourt court = s.stakes().court();
+        (uint8 sv, bytes32 sr, bytes32 sss) = vm.sign(_ownerPk(p), s.stakes().payerDigest(p, p));
+        (Listings.Listing memory l, bytes memory lsig) = _signedListing(entryId, price);
+        bytes memory sig = _sign(pk, v);
+        bytes32[] memory proof = Merkle.proof(leaves, 0);
         vm.prank(p);
-        _claimLine(v, _sign(pk, v), ls[0], Merkle.proof(leaves, 0));
+        if (err != bytes4(0)) vm.expectRevert(err);
+        court.check(v, sig, ls[0], proof, p, abi.encodePacked(sr, sss, sv), l, lsig, _terms(price));
     }
 
     function test_pool_anEntrysRouteIsItsOwnId() public view {
@@ -2577,7 +2634,7 @@ contract LeanSettlementTest is Test {
         RouteStakes st = s.stakes();
         assertEq(address(st.settlement()), address(s));
         vm.expectRevert(RouteStakes.NotSettlement.selector);
-        st.line(ENTRY_A, 1, contributor, payer, ENTRY_A, 1);
+        st.line(ENTRY_A, 1, contributor, payer);
         vm.expectRevert(RouteStakes.NotSettlement.selector);
         st.collect(ENTRY_A, contributor);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
@@ -2605,10 +2662,11 @@ contract LeanSettlementTest is Test {
         uint256 cBefore = earned(contributor);
         _check(v, vpk, ENTRY_A, usd(1 ether)); // the verifier's: it paid, and it submitted the claim itself
         assertEq(earned(contributor) - cBefore, usd(0.55 ether), "a check pays the route like any line");
-        (uint64 lapse, uint64 last, bytes32 via,,) = s.stakes().checkOf(ENTRY_A, v);
+        (uint64 lapse, uint64 last,,) = s.stakes().checkOf(ENTRY_A, v);
         assertEq(last, s.epoch());
         assertEq(lapse, s.epoch() + 4);
-        assertEq(via, ENTRY_A, "the entry the check went through");
+        (, uint64 through,,) = s.stakes().seenOf(ENTRY_A, v, ENTRY_A);
+        assertEq(through, s.epoch() + 4, "kept for the entry the check went through");
         _warpEpochs(1);
         (uint256 counted,,,) = s.stakes().routePool(ENTRY_A);
         assertEq(counted, 8 ether);
@@ -2649,12 +2707,12 @@ contract LeanSettlementTest is Test {
         assertEq(counted, 6 ether);
     }
 
-    /// A check counts only if it pays another identity's entry at least at that contributor's published price; a
+    /// A check counts only if it pays another identity's entry at least the price its signed listing lists; a
     /// contributor paying its own entry checks nothing, as payer or as server (§73.5 item 2).
     function test_check_onlyAPricedLineToAnotherIdentityCounts() public {
         (address v, uint256 vpk) = _verifier("cheap", 6 ether);
         _stakeOn(v, ENTRY_A, 6 ether);
-        _check(v, vpk, ENTRY_A, usd(0.5 ether)); // under the contributor's fee of 1
+        _checkExpecting(v, vpk, ENTRY_A, usd(0.5 ether), _listedPrice(), FraudCourt.NotACheck.selector);
         _warpEpochs(1);
         (uint256 counted,,,) = s.stakes().routePool(ENTRY_A);
         assertEq(counted, 0, "under the listed price: no check");
@@ -2663,7 +2721,7 @@ contract LeanSettlementTest is Test {
         uint256 cpk = 0xC0FFEE;
         _authorize(contributor, vm.addr(cpk), usd(100 ether), 0);
         _stakeOn(contributor, ENTRY_A, 5 ether);
-        _check(contributor, cpk, ENTRY_A, usd(1 ether));
+        _checkExpecting(contributor, cpk, ENTRY_A, usd(1 ether), _listedPrice(), FraudCourt.NotACheck.selector);
         _warpEpochs(1);
         (counted,,,) = s.stakes().routePool(ENTRY_A);
         assertEq(counted, 0, "a self-paid line checks nobody");
@@ -2671,6 +2729,82 @@ contract LeanSettlementTest is Test {
         _warpEpochs(1);
         (counted,,,) = s.stakes().routePool(ENTRY_A);
         assertEq(counted, 11 ether, "the payer's check, and the contributor's by serving another's line");
+    }
+
+    // ─────────────────────────────────────────── the juror rule's records (R6.34)
+
+    /// A wallet's time at base starts when its filled bond, own and delegated, reaches its base price and ends when it
+    /// falls below; the count of its live entries on a route follows listing, delisting and leaving.
+    function test_juror_timeAtBaseAndEntriesOnTheRouteAreExact() public {
+        address w = makeAddr("tracked");
+        bytes32 id = keccak256("unbrowse/entry/tracked");
+        _list(w, id, DOMAIN, usd(1 ether));
+        (uint64 at, uint256 on) = s.jurorOf(w, id);
+        assertEq(at, 0, "joined with nothing filled");
+        assertEq(on, 1, "its entry on the route");
+        (, uint256 base,,,,,) = s.bondOf(w);
+        _postBond(w, base / 2);
+        (at,) = s.jurorOf(w, id);
+        assertEq(at, 0, "half filled");
+        _warpEpochs(3);
+        address d = makeAddr("tracked's delegator");
+        _delegate(d, w, base - base / 2);
+        (at,) = s.jurorOf(w, id);
+        assertEq(at, s.epoch() + 1, "filled by delegation: at base from now (stored plus one)");
+        _warpEpochs(2);
+        RouteStakes st = s.stakes();
+        (uint256 sh,,,,) = st.positionOf(w, d);
+        vm.prank(d);
+        st.undelegate(w, sh, new bytes32[](0));
+        (at,) = s.jurorOf(w, id);
+        assertEq(at, 0, "below base again: the time ends");
+        _postBond(w, base);
+        (at,) = s.jurorOf(w, id);
+        assertEq(at, s.epoch() + 1, "and starts afresh");
+        vm.prank(w);
+        s.delistEntry(id);
+        (, on) = s.jurorOf(w, id);
+        assertEq(on, 0, "delisted");
+        vm.prank(w);
+        s.listEntry(id, DOMAIN, "again");
+        (, on) = s.jurorOf(w, id);
+        assertEq(on, 1);
+        vm.prank(w);
+        s.leave();
+        (at, on) = s.jurorOf(w, id);
+        assertEq(at, 0, "leaving ends it");
+        assertEq(on, 0, "and every entry with it");
+    }
+
+    /// When the base price falls to a wallet's filled bond at an epoch close, its time at base starts from the epoch
+    /// after that close, however late the fall is folded: a wallet touched every epoch and one touched only weeks
+    /// later read the same epoch.
+    function test_juror_aBaseThatFallsToTheBondCountsFromItsClose() public {
+        address a = makeAddr("touched every epoch");
+        address b = makeAddr("touched once");
+        _list(a, keccak256("unbrowse/entry/ra"), DOMAIN, usd(1 ether));
+        _list(b, keccak256("unbrowse/entry/rb"), DOMAIN, usd(1 ether));
+        (, uint256 baseA,,,,,) = s.bondOf(a);
+        (, uint256 baseB,,,,,) = s.bondOf(b);
+        assertEq(baseA, baseB);
+        uint256 filled = (baseA + BOND_FLOOR) / 2; // under the base now, over the floor the price falls to
+        _postBond(a, filled);
+        _postBond(b, filled);
+        uint64 seenAt;
+        for (uint256 i; i < 60; ++i) {
+            _warpEpochs(1);
+            s.track(a);
+            (uint64 at,) = s.jurorOf(a, bytes32(0));
+            if (at != 0 && seenAt == 0) seenAt = s.epoch();
+        }
+        assertGt(seenAt, 0, "the base fell to the bond");
+        (uint64 atA,) = s.jurorOf(a, bytes32(0));
+        assertEq(atA, seenAt + 1, "from the epoch the fall's close opened");
+        (uint64 atB,) = s.jurorOf(b, bytes32(0));
+        assertEq(atB, 0, "not folded yet");
+        s.track(b);
+        (atB,) = s.jurorOf(b, bytes32(0));
+        assertEq(atB, atA, "folded late, the same epoch");
     }
 
     // ─────────────────────────────────────────── delegation (R6.30)

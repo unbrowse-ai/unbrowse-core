@@ -38,7 +38,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks and lapses, each route's pool, delegation vaults, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
 | `FraudCourt` | [`src/lean/FraudCourt.sol`](src/lean/FraudCourt.sol) | committed fraud proofs, `markBroken`, the jurors' accident vote, and checks from a fresh payer wallet (§73.5) | by RouteStakes's own constructor |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)) | by Settlement's own constructor |
-| `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the domain proofs | by Settlement's own constructor |
+| `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the domain proofs, and reads the wallet a proven record names and a domain's canonical form for Settlement (`walletOf`, `canonicalDomain`), there only for room under EIP-170 | by Settlement's own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, withholding, vesting and the route pool's split and running sum | inlined into `LeanSettlement` and `RouteStakes` |
 | `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks and lapse buckets, the warm-up, cooling, and the backing freeze | inlined into `RouteStakes` |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
@@ -57,7 +57,7 @@ flowchart LR
     node -->|"stakeOn, unstakeFrom, delegate, register, unfreeze"| RS["RouteStakes"]
     node -->|"commit, reveal, vote, check"| FC["FraudCourt<br/>(made by RouteStakes)"]
     S -->|"line, collect"| RS
-    RS -->|"bondOf, feeOf, forfeit"| S
+    RS -->|"bondOf, track, forfeit"| S
     FC -->|"convict, decide, checkFor"| RS
     FC -->|"claimBatch (a fresh payer's check)"| S
     S -->|"verifyRRSet (domain proofs)"| dnssec["FixedDNSSEC<br/>(made by Settlement)"]
@@ -189,14 +189,14 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `setFee(fee)` | anyone | sets the sender's fee for every entry it contributes. Vouchers carry their own amounts; this is the published price |
 | `postRoot(root)` | anyone | records the block a listing root was first posted in. Posting it again keeps the first block |
 | `creditEntry(entryId, contributor, domainHash, route)` | `listings` only | credits an entry to the contributor of the earliest signed listing shown for its content, for the site it names; another contributor than the one holding it becomes its contributor, live, and joins the network, the entry serves `route` (`Listings.routeKeyOf(listing.routeId)`, the same key), and its passed lines start again from zero; if it had passed the gate, the wallet it leaves loses that gate on its route. Any listing shown outranks a `listEntry` |
-| `Listings.showAndClaim(shown, vs, sigs, lines, proofs)`, `Listings.show(shown)` | anyone | shows signed listings (each with its signature, root, leaf index and positional proof) and credits each content to the earliest shown, then claims the lines; a listing no earlier than the credited one is skipped unchecked |
+| `Listings.showAndClaim(shown, terms, vs, sigs, lines, proofs)`, `Listings.show(shown)` | anyone | shows signed listings (each with its signature, root, leaf index and positional proof) and credits each content to the earliest shown, then claims the lines; a listing no earlier than the credited one is skipped unchecked. A listing shown with its terms in full makes the lines on its entry paid at its listed price checks for their payers, which the court records (`FraudCourt.showChecks`, from this call's own calldata) |
 | `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing; later claims pay its contributor |
 | `holdRoute(routeId)`, `releaseHold(routeId)` | anyone | a public note that the sender serves a route. Decides no payout and locks nothing |
 | `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live |
 | `entryRoute(entryId)` | view | the route the entry serves |
 | `forfeit(who, amount, reporter, usdc)` | the route stakes only | a conviction (with a `reporter`: the whole bond, filled and still unbonding, and every claim still vesting; 25% of the bond to the reporter, the rest burned; the entries leave the live set) or a backer's burn (`amount` of its bond, filled then unbonding); `usdc` joins the burn buffer. `Forfeited(who, amount, reporter, paid)` |
 | `rootBlock(root)` | view | the first block, or 0 |
-| `canonicalDomain(domain)` | pure | ASCII lower case without a trailing dot; letters, digits, `-` and `_` in non-empty labels, at most 253 bytes |
+| `FixedDNSSEC.canonicalDomain(domain)` | pure | ASCII lower case without a trailing dot; letters, digits, `-` and `_` in non-empty labels, at most 253 bytes |
 
 **Claims**
 
@@ -454,17 +454,23 @@ a `listEntry` entry's own id, and `Listings.routeKeyOf(routeId)` for an entry cr
 frees it after. A removal made while an earlier one cools restarts the wait for both.
 
 **Checks (R6.27, R6.29, §73.5 item 2).** A claimed passed line on a route is a check for its contributor when another
-identity paid it, and for its payer when the line paid another identity's entry at least at that contributor's
-published price (`feeOf`). Settlement passes the line's route, contributor, payer, entry and amount to `line`. A check
-sets the wallet's lapse on the route to `now + 4` (`route_pool.check_every`) and records the entry it went through
-(`via`); stake that wasn't counting warms and counts from that epoch's close. A check counts for stake already on the
-route, so a wallet stakes and then checks. The payer may submit its own line (`claimBatch` takes anyone's), so a payee
-can't keep a verifier out by not claiming.
+identity paid it (Settlement passes the line's route, contributor and payer to `line`). It is a check for its payer only
+when the claim carries the entry's signed listing and its terms in full, and the line paid another identity's entry at
+least the price those terms list: `FraudCourt.check`, or `Listings.showAndClaim` with each listing's terms beside it.
+`FraudCourt.listedPrice(entry, listing, sig, terms)` checks the listing is the entry's (of its content, or of the route an
+entry `listEntry` made is for), signed by the entry's contributor, and that `keccak256(terms)` is the listing's `terms`
+hash, then reads the price (`priceOf`) from the canonical JSON the node signs (`listing.rs`): the description, a JSON
+string, then the price object, whose first key is `amount`, a decimal string in USDC's smallest unit, then `currency`,
+which must be `USDC`. A listing with no amount lists no price a check can be held to. `feeOf` is the fee nodes charge
+and is never read for a check. A check sets the wallet's lapse on the route to `now + 4` (`route_pool.check_every`) and
+records it for the entry it went through (`seenOf`); stake that wasn't counting warms and counts from that epoch's
+close. A check counts for stake already on the route, so a wallet stakes and then checks. The payer may submit its own
+line, so a payee can't keep a verifier out by not claiming.
 
-**Fresh payer wallets (§73.5 item 5).** `FraudCourt.check(voucher, agentSig, line, proof, staker, stakerSig)` lets a payer
-wallet the staker controls claim its own line, carrying the staker's EIP-191 signature over
-`RouteStakes.payerDigest(staker, payer)`; the line checks the route for the staker. The two are linked only then. It
-lives in the court only because RouteStakes has no room left under EIP-170.
+**Fresh payer wallets (§73.5 item 5).** `FraudCourt.check(voucher, agentSig, line, proof, staker, stakerSig, listing,
+listingSig, terms)` lets a payer wallet claim its own line, carrying the staker's EIP-191 signature over
+`RouteStakes.payerDigest(staker, payer)`; the line checks the route for the staker. The two are linked only then; a
+staker checking for itself signs over its own wallet. Only the payer may send it.
 
 **Lapses, exact and O(1) (R6.27).** The route keeps counted stake bucketed by the epoch it lapses at (`lapsing`) and
 folds the buckets due at its first touch in a later epoch, recording the running sum they left at (`lapseAcc`). The sum
@@ -496,23 +502,30 @@ or burns it if none was. Everything else is burned. A later reveal of the same p
 earlier commitment.
 
 **Backers (R6.31, R6.33, §73.5 item 1).** A conviction opens a proof on the route with the fraud's epoch `F` (the
-commitment's, or the reveal's). It reaches a wallet's stake only if the wallet's last check on the route went through the
-fraudulent entry and its lapse is past `F`, and takes the stake the wallet had at `F`, cooling included. A record keeps
-that state until it is next touched, so its first touch after the proof, or `register`, judges it then and freezes what
-the proof reaches; records are judged once, against the proof on their `via` entry (`proofOf`), with no loop. Freezing
-ends with the vote; `unfreeze` then burns each backer's share of the cap, `fraud.backing_cap` (10) times the fraudster's
-own forfeited bond, pro rata over all the proof froze, and marks the backer for 90 epochs from the vote's end; a
-fraudster with nothing filled burns nobody. What a frozen backer had earned on the route is burned when it is frozen.
-There is no submitter exemption. While marked, a wallet's pool earnings, its delegators' part included, are burned when
-taken. Only one check per wallet and route is recorded, the last, so a wallet whose last check went through another
-entry isn't reached.
+commitment's, or the reveal's). It reaches a wallet's stake only if one of the wallet's checks through the fraudulent
+entry fell in the four epochs up to `F`, whatever entries its later checks went through, and takes the stake the wallet
+had at `F`, cooling included. Each wallet's checks are kept per route and entry in one slot: the first and last epoch of
+the run of checks through the entry that its last one ends (each within four epochs of the one before), and of the run
+before. A run holds a check in the window exactly when it began by `F` and its last check came after `F − 4`, so the
+read is exact while the wallet's checks through the entry after the window broke off for longer than four epochs at most
+once. `register(route, wallet, k)`, which anyone may call, judges a record against proof `k`, once
+(`frozen[route][k][wallet]`); a wallet's own write is judged against the route's latest proof first, and a check through
+an entry against the proof about it before it is recorded, all O(1). What a frozen backer had earned on the route is held
+with its stake (`frozenOf(...).held`). Freezing ends with the vote; `unfreeze` then burns each backer's share of the cap,
+`fraud.backing_cap` (10) times the fraudster's own forfeited bond, pro rata over all the proof froze, burns its held
+earnings, and marks the backer for 90 epochs from the vote's end; spared, the stake is free bond again and the held
+earnings go back to its record on the route, collected as any are. A fraudster with nothing filled burns nobody. There is
+no submitter exemption. While marked, a wallet's pool earnings, its delegators' part included, are burned when taken.
 
 **The vote (R6.34, §73.5 items 4 and 6).** For 7 epochs (`fraud.vote_epochs`) jurors commit votes for the first six and
 reveal them in the last. At `close` the backers are spared when the contributor had marked the version broken
 (`markBroken`) before the earliest commitment revealed, or when at least 20 votes were revealed and a majority found it
-accidental; otherwise the burn stands. A juror's bond is at its base, it joined at least 90 epochs ago, it has no mark and
-no stake on the route, it isn't the fraudster, and its entries served claimed lines from at least 10 distinct payers
-(`RouteStakes.payersOf`, counted at each claim up to ten). One vote per wallet.
+accidental; otherwise the burn stands. A juror's filled bond, own and delegated, has been at least its base for 90
+epochs (Settlement keeps the epoch since which it has, set and reset whenever `S_a` crosses `B_a`, a fall of the base at
+an epoch close counted from that close however late it is folded; `track(wallet)` brings it up to date), it has no mark,
+no stake on the route and no live entry there (Settlement counts each wallet's live entries per route, by tenure, as
+they are listed, credited away and delisted; `jurorOf`), it isn't the fraudster, and its entries served claimed lines
+from at least 10 distinct payers (`RouteStakes.payersOf`, counted at each claim up to ten). One vote per wallet.
 
 **Verifying by use (§74, R6.35)** needs nothing more here: it is node behaviour. A passed line that pays another
 identity's entry at its fee is already a check, so a node with `agent.auto_stake` on stakes where its agents pay,
@@ -529,10 +542,10 @@ Settlement's part is one call per claimed line (`line`), `collect`, the `forfeit
 | `stakeOn`, `unstakeFrom`, `release` | the wallet | assigns stake; takes it off to cool; frees cooled stake. `Staked(wallet, route, delta, staked, assigned)` |
 | `delegate(wallet, amount)`, `undelegate(wallet, shares, routes)`, `withdrawExit(wallet)`, `setCommission(bps)` | anyone; the wallet for its commission | the vault |
 | `split(route, wallet)` | anyone | takes a wallet's earnings on a route and credits its delegators' part |
-| `register(route, wallet)`, `unfreeze(route, k, wallet)`, `clearVoid(route, wallet)` | anyone | judges a record against new proofs; settles a frozen backer once decided; takes a convicted wallet's record out of a route |
+| `register(route, wallet, k)`, `unfreeze(route, k, wallet)`, `clearVoid(route, wallet)` | anyone | judges a record against proof `k`; settles a frozen backer once decided; takes a convicted wallet's record out of a route |
 | `line(...)`, `collect(key, wallet)` | Settlement only | a claimed line's pool part and checks; a collection (a route's key, or a wallet's address for a delegator) |
 | `convict(...)`, `decide(route, k, spared)`, `checkFor(...)` | the court only | a conviction; the vote's outcome; a fresh payer's check |
-| `stakeOf`, `checkOf`, `routePool`, `proofOf`, `proofsOn`, `frozenOf`, `vaultOf`, `positionOf`, `markOf`, `marked`, `assigned`, `cooling`, `delegated`, `payersOf`, `due`, `frauds` | view | the books |
+| `stakeOf`, `checkOf`, `seenOf`, `routePool`, `proofOf`, `proofsOn`, `frozenOf`, `vaultOf`, `positionOf`, `markOf`, `marked`, `assigned`, `cooling`, `delegated`, `payersOf`, `due`, `frauds` | view | the books |
 
 | `FraudCourt` | Who may call | What it does |
 |---|---|---|
@@ -540,7 +553,8 @@ Settlement's part is one call per claimed line (`line`), `collect`, the `forfeit
 | `markBroken(routeId, version)` | the contributor | spares backers of a later proof on that version |
 | `commitVote(pair, c)`, `revealVote(pair, accidental, salt)` | eligible jurors (`isJuror`) | the accident vote |
 | `close(pair)` | anyone, after the vote | decides the proof and pays or burns the reporter's share |
-| `check(...)` | the payer wallet | a check for a staker from a fresh payer wallet |
+| `check(...)` | the payer wallet | a check for a staker, from its own wallet or a fresh one, carrying the entry's signed listing and terms |
+| `listedPrice(entry, listing, sig, terms)`, `priceOf(terms)` | view | the price an entry's signed listing lists |
 
 ---
 
@@ -748,13 +762,6 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
 - The credential-leak proof (R6.15 (b)): how the contract decides a body holds a live secret is OPEN. Only the
   equivocation proof (R6.15 (a)) is built. When (b) lands it forfeits the leaker alone and opens no proof on its route
   (§73.5 item 4).
-- Two parts of the juror rule (R6.34): that the juror's bond stayed at its base for the whole 90 epochs (the chain keeps
-  no history; joining that long ago and being at the base now is read instead), and that it has no entry on the route
-  (no index of entries by wallet and route; its stake there is checked).
-- A check at the price in the entry's signed listing (§73.5 item 2): a listing carries only a hash of its terms, so a
-  check is judged against the contributor's published `feeOf`, the price clients charge at.
-- Only the last check per wallet and route is recorded, so the backing forfeit reaches a wallet whose last check, not any
-  check in the window, went through the fraudulent entry.
 - The reserve never delegating (R10.9): the contract has no reserve address to refuse.
 - Moving a bond when its ERC-8004 identity changes owner (R6.21). `leave` is the same exit, asked for by the wallet.
 - Proof of personhood (R1.33), which the spec uses only for shared reputation.

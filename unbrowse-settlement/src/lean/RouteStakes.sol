@@ -20,9 +20,11 @@ interface IBurnableUnb {
 ///         - **Stake (R6.24).** A wallet with a bond assigns it, own and delegated, to any route (`stakeOn`), entry or
 ///           not, and takes it off (`unstakeFrom`), when it cools for `claims.unbond` epochs before it is free.
 ///         - **Verifiers (R6.27, R6.29).** Stake counts on a route while the wallet keeps checking it: within the last
-///           `route_pool.check_every` epochs, its entry served a claimed passed line there, or it paid for one that was
-///           claimed. A payer can always claim its own line (Settlement's `claimBatch`, which anyone may submit), so a
-///           payee can't keep a verifier out by never claiming its check. `RoutePool` keeps the lapses exact in O(1).
+///           `route_pool.check_every` epochs, its entry served a claimed passed line there paid by another identity, or
+///           it paid for one of another identity's entry at the price in that entry's signed listing, claimed by a claim
+///           that carried the listing and its terms (the court's `check`, or `Listings.showAndClaim`). A payer can
+///           always claim its own line, so a payee can't keep a verifier out by never claiming its check. `RoutePool`
+///           keeps the lapses exact in O(1).
 ///         - **Delegation (R6.30).** Any address delegates UNB to a bonded wallet for shares of the wallet's vault
 ///           (`delegate`). Delegated UNB counts in the wallet's bond and may be staked. The wallet's pool earnings split
 ///           when taken (`split`): `(1 − κ)·D/B` to the vault, where `κ` is the wallet's commission (a change takes
@@ -34,16 +36,18 @@ interface IBurnableUnb {
 ///           to it and on its way out of its vault, every claim still vesting, and its pool earnings. The reporter's
 ///           share, `fraud.reporter_share` of the fraudster's own bond and never of delegated UNB, goes to the court,
 ///           which pays it to the first valid commitment or burns it; everything else is burned.
-///         - **Backing (R6.31, R6.33, R6.34).** The proof reaches the stake of wallets whose last check on the route in
-///           the window before the fraud went through the fraudulent entry, as of the fraud's epoch, cooling included.
-///           It freezes that stake while the court's vote runs; then, unless the backers are spared, it burns it, at most
-///           `fraud.backing_cap` times the fraudster's own forfeited bond in all, pro rata, and marks each backer whose
-///           stake it took for `fraud.mark_epochs` from the vote's end. While marked, what the wallet's stake earns on
-///           any route, its delegators' part included, is burned when taken.
+///         - **Backing (R6.31, R6.33, R6.34).** The proof reaches the stake of wallets with a check through the
+///           fraudulent entry in the window before the fraud, whatever entries their later checks went through, as of the
+///           fraud's epoch, cooling included. It freezes that stake, and holds what it had earned on the route, while the
+///           court's vote runs; then, unless the backers are spared, it burns it, at most `fraud.backing_cap` times the
+///           fraudster's own forfeited bond in all, pro rata, burns the held earnings, and marks each backer whose stake
+///           it took for `fraud.mark_epochs` from the vote's end. Spared backers get their stake and their held
+///           earnings back. While marked, what the wallet's stake earns on any route, its delegators' part included, is
+///           burned when taken.
 ///         - **Checks (R6.27, R6.29, §73.5 items 2 and 5).** A line checks the route for its contributor only when
-///           another identity paid it, and for its payer only when it paid another identity's entry at least that
-///           contributor's published price (`feeOf`). A staker may check from a fresh payer wallet, linked to it only at
-///           the claim (the court's `check`, which has room this contract hasn't).
+///           another identity paid it, and for its payer only when it paid another identity's entry at least the price
+///           in that entry's signed listing, read from the listing's terms (`Listings.listedPrice`). A staker may check
+///           from a fresh payer wallet, linked to it only at the claim (the court's `check`).
 ///
 /// @dev   Deployed just before Settlement, with the address Settlement will have and its epoch length; Settlement's
 ///         constructor refuses one that names another. Settlement holds the wallets' own bonds and the USDC; this
@@ -207,18 +211,16 @@ contract RouteStakes {
 
     // ─────────────────────────────────────────────────────────────── Settlement's calls
 
-    /// @notice A claimed passed line on `route`, served by entry `via` of `contributor`'s and paid for by `payer`: its
-    ///         pool part `p` goes to the route's pool when stake counts there (returning `p`, else zero, and then
-    ///         Settlement pays the entry all of the contributor share, R6.25), and it is a check on the route for both.
-    ///         A line of `amount` checks the route for the payer only when it paid another identity's entry at least
-    ///         that contributor's published price (§73.5 item 2), and for the contributor only when another paid.
-    function line(bytes32 route, uint256 p, address contributor, address payer, bytes32 via, uint256 amount)
+    /// @notice A claimed passed line on `route`, served by an entry of `contributor`'s and paid for by `payer`: its pool
+    ///         part `p` goes to the route's pool when stake counts there (returning `p`, else zero, and then Settlement
+    ///         pays the entry all of the contributor share, R6.25), and it checks the route for the contributor when
+    ///         another identity paid. It is the payer's check only through `checkFor` (R6.29).
+    function line(bytes32 route, uint256 p, address contributor, address payer)
         external
         onlySettlement
         returns (uint256 took)
     {
-        bool payerChecks = payer != contributor && _book.hasStake(route, payer) && amount >= settlement.feeOf(contributor);
-        took = _book.line(route, p, contributor, payer, via, payerChecks, epoch());
+        took = _book.line(route, p, contributor, payer, epoch());
         if (took != 0) emit Pooled(route, took);
         if (payer != contributor && payersOf[contributor] < PAYERS_COUNTED && !_paidBy[contributor][payer]) {
             _paidBy[contributor][payer] = true;
@@ -226,8 +228,9 @@ contract RouteStakes {
         }
     }
 
-    /// @notice A check of `route` through `entry` for `staker` from payer wallet `payer`, which the court's `check` claimed
-    ///         and judged (§73.5 item 5).
+    /// @notice A check of `route` through `entry` for `staker` from payer wallet `payer`, claimed and judged by a claim
+    ///         that carried the entry's signed listing: the court's `check` (§73.5 item 5), or `Listings.showAndClaim`
+    ///         through the court (`showChecks`), where the payer is the staker.
     function checkFor(bytes32 route, address staker, bytes32 entry, address payer) external onlyCourt {
         _book.check(route, staker, entry, epoch());
         emit Checked(staker, route, entry, payer);
@@ -303,12 +306,15 @@ contract RouteStakes {
         Vault storage V = _vaults[wallet];
         if (V.unb == 0 && V.shares != 0) _endVault(wallet, V);
         Position storage P = _syncPosition(wallet, msg.sender);
+        // The wallet's base folds before S_a moves, so a fall before now is judged by S_a as it stood (R6.34).
+        settlement.track(wallet);
         uint256 sh = V.shares == 0 ? amount : amount * V.shares / V.unb;
         if (sh == 0) revert ZeroAmount();
         V.unb += uint128(amount);
         V.shares += uint128(sh);
         P.shares += uint128(sh);
         settlement.unb().safeTransferFrom(msg.sender, address(this), amount);
+        settlement.track(wallet); // S_a moved (R6.34)
         emit Delegated(msg.sender, wallet, amount, sh);
     }
 
@@ -346,6 +352,7 @@ contract RouteStakes {
             if (cut != 0) _unstake(routes[i], wallet, cut);
         }
         if (_live(wallet) > bond) revert RoutePool.OverBond();
+        settlement.track(wallet);
         emit Undelegated(msg.sender, wallet, u, shares, at);
     }
 
@@ -465,18 +472,19 @@ contract RouteStakes {
         _book.decide(route, k, spared);
     }
 
-    /// @notice Judges `wallet`'s stake on `route` against proofs opened since it was last touched, freezing what a proof
-    ///         reaches. Anyone may; the reporter's node registers the route's backers while the vote runs.
-    function register(bytes32 route, address wallet) external {
-        _book.register(route, wallet, epoch());
+    /// @notice Judges `wallet`'s stake on `route` against proof `k` there, freezing what the proof reaches. Anyone may;
+    ///         the reporter's node registers the route's backers while the vote runs.
+    function register(bytes32 route, address wallet, uint32 k) external {
+        _book.register(route, wallet, k, epoch());
     }
 
     /// @notice Settles `wallet`'s stake frozen by proof `k` on `route` once the court has decided it: its share of the
-    ///         cap is burned out of its bond, own and delegated pro rata, and it is marked; the rest, or all of it when
-    ///         the backers are spared, is free bond again. Anyone may.
+    ///         cap is burned out of its bond, own and delegated pro rata, its held earnings are burned, and it is marked;
+    ///         the rest, or all of it when the backers are spared, is free bond again, and spared earnings are its own to
+    ///         collect on the route again. Anyone may.
     function unfreeze(bytes32 route, uint32 k, address wallet) external {
-        uint256 frozen = _book.frozen[route][k][wallet];
-        (uint256 burn, uint64 until) = _book.unfreeze(route, k, wallet);
+        uint256 frozen = _book.frozen[route][k][wallet].stake;
+        (uint256 burn, uint64 until) = _book.unfreeze(route, k, wallet, epoch());
         uint256 del;
         uint64 markedUntil;
         if (burn != 0) {
@@ -584,17 +592,28 @@ contract RouteStakes {
         return _book.stakeOf(route, wallet, epoch());
     }
 
-    /// @notice `wallet`'s checks on `route`: the epoch its stake there lapses at (zero: never checked), the epoch and
-    ///         entry of its last check, and stake taken off and cooling until `coolUntil`.
+    /// @notice `wallet`'s checks on `route`: the epoch its stake there lapses at (zero: never checked), the epoch of its
+    ///         last check, and stake taken off and cooling until `coolUntil`.
     function checkOf(bytes32 route, address wallet)
         external
         view
-        returns (uint64 lapse, uint64 lastCheck, bytes32 via, uint256 cool, uint64 coolUntil)
+        returns (uint64 lapse, uint64 lastCheck, uint256 cool, uint64 coolUntil)
     {
         RoutePool.Stake storage s = _book.stakes[route][wallet];
         lapse = s.lapse;
         lastCheck = lapse == 0 ? 0 : lapse - CHECK_EVERY;
-        return (lapse, lastCheck, s.via, s.cool, s.coolUntil);
+        return (lapse, lastCheck, s.cool, s.coolUntil);
+    }
+
+    /// @notice `wallet`'s checks on `route` through `entry` (R6.31), as `epoch + route_pool.check_every`, zero for none:
+    ///         the first and last of the run of checks its last one ends, and of the run before.
+    function seenOf(bytes32 route, address wallet, bytes32 entry)
+        external
+        view
+        returns (uint64 first, uint64 last, uint64 prevFirst, uint64 prevLast)
+    {
+        RoutePool.Seen storage c = _book.checks[route][wallet][entry];
+        return (c.first, c.last, c.prevFirst, c.prevLast);
     }
 
     /// @notice A route's pool: its counted stake, stake still warming, the running sum per unit of stake (scaled by
@@ -623,8 +642,14 @@ contract RouteStakes {
         return (_book.routes[route].proofs, _book.proofOf[route][entry]);
     }
 
-    /// @notice `wallet`'s stake frozen by proof `k` on `route`, and whether its next touch would freeze more.
-    function frozenOf(bytes32 route, uint32 k, address wallet) external view returns (uint256 frozen, bool pending) {
-        return (_book.frozen[route][k][wallet], _book.frozenNext(route, wallet, epoch()));
+    /// @notice `wallet`'s stake frozen by proof `k` on `route`, its earnings held with it, and whether registering it
+    ///         now would freeze stake (`pending`).
+    function frozenOf(bytes32 route, uint32 k, address wallet)
+        external
+        view
+        returns (uint256 frozen, uint256 held, bool pending)
+    {
+        RoutePool.Frozen storage f = _book.frozen[route][k][wallet];
+        return (f.stake, f.usdc, _book.reach(route, wallet, k, epoch()) != 0);
     }
 }
