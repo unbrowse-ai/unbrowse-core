@@ -5,6 +5,7 @@ mod api;
 mod apischema;
 mod arc;
 mod autolist;
+mod autostake;
 mod browse;
 mod browsers;
 mod build_config;
@@ -242,6 +243,8 @@ fn settings() -> store::Settings {
 
 fn save_settings(settings: store::Settings) -> Result<store::Settings, String> {
     store::check_max_fetch(settings.max_fetch_usdc)?;
+    store::check_auto_stake(settings.auto_stake_unb)?;
+    store::check_max_fetch(settings.check_budget_usdc).map_err(|_| "the check budget is a sum of USDC, zero or more".to_string())?;
     for (what, v) in [("the deposit to keep", settings.deposit_floor_usdc), ("the gas to keep", settings.gas_reserve_usdc)] {
         if !(v.is_finite() && v >= 0.0) {
             return Err(format!("{what} is a sum of USDC, zero or more"));
@@ -665,6 +668,206 @@ async fn collect_pool(node: St<'_>, id: String) -> Result<String, String> {
     done(&node, chain::collect_pool(&node.chain, node.key()?, &id).await).await
 }
 
+async fn release_route(node: St<'_>, id: String) -> Result<String, String> {
+    done(&node, chain::release_route(&node.chain, node.key()?, &id).await).await
+}
+
+async fn delegate(node: St<'_>, wallet: String, amount: f64) -> Result<String, String> {
+    done(&node, chain::delegate(&node.chain, node.key()?, &wallet, amount).await).await
+}
+
+async fn undelegate(node: St<'_>, wallet: String, amount: f64) -> Result<String, String> {
+    done(&node, chain::undelegate(&node.chain, node.key()?, &wallet, amount).await).await
+}
+
+async fn withdraw_exit(node: St<'_>, wallet: String) -> Result<String, String> {
+    done(&node, chain::withdraw_exit(&node.chain, node.key()?, &wallet).await).await
+}
+
+async fn set_commission(node: St<'_>, percent: f64) -> Result<String, String> {
+    done(&node, chain::set_commission(&node.chain, node.key()?, percent).await).await
+}
+
+async fn collect_delegation(node: St<'_>, wallet: String) -> Result<String, String> {
+    done(&node, chain::collect_delegation(&node.chain, node.key()?, &wallet).await).await
+}
+
+async fn delegation(node: St<'_>, wallet: String) -> Result<chain::Delegation, String> {
+    chain::delegation(&node.chain, node.key()?, &wallet).await
+}
+
+/// What a check did: the paid fetch's line, and the claim that put it on chain (R6.27, R6.29).
+#[derive(Serialize)]
+pub(crate) struct Checked {
+    route: String,
+    entry: String,
+    claim: Option<String>,
+    stake: chain::RouteStake,
+}
+
+/// Checks route `id` now (R6.27): a paid fetch of another identity's entry on it, at its price, made by this node's
+/// first agent key and claimed by this node itself at once, so no payee can hold the check back (R6.29).
+async fn check_route(node: St<'_>, id: String) -> Result<Checked, String> {
+    run_check(&node, &id).await
+}
+
+async fn run_check(node: &Arc<Node>, id: &str) -> Result<Checked, String> {
+    let key = chain::route_key(id)?;
+    // A route the agent picked is checked through the entry it chose; a route listed by a node is its own entry, under
+    // the route key.
+    let through = autostake::load().picks.get(&format!("{key:#x}")).and_then(|p| p.entry.parse().ok()).unwrap_or(key);
+    run_check_through(node, id, through).await
+}
+
+/// A check of route `id` through entry `through` (R6.27).
+pub(crate) async fn run_check_through(node: &Arc<Node>, id: &str, through: alloy::primitives::FixedBytes<32>) -> Result<Checked, String> {
+    let entry = format!("{through:#x}");
+    let me = chain::owner_address(node.key()?)?;
+    let (contributor, ev) = chain::entry_by_hash(&node.chain, through).await?.ok_or("no live entry on that route to check through")?;
+    if contributor == me {
+        return Err("the route's entry is this node's own: a check pays another identity's entry (§73.5 item 2)".into());
+    }
+    if !ev.live {
+        return Err("the route's entry is delisted".into());
+    }
+    let a = agents::list().into_iter().find(|a| !a.revoked).ok_or("no agent key to pay with: make one first")?;
+    api::call_entry(node, &a, &entry, HashMap::new(), "", true).await.map_err(|(_, m)| m)?;
+    let epoch = chain::current_epoch(&node.chain).await?;
+    let claim = chain::claim(&node.chain, node.key()?, a.index, epoch, chain::ClaimWhen::Now).await?;
+    let stake = chain::route_stake(&node.chain, node.key()?, id).await?;
+    Ok(Checked { route: id.to_string(), entry, claim, stake })
+}
+
+/// The verifier (R6.27): every route this node stakes on is checked once its stake would lapse within the coming
+/// epoch, or less often when what the stake earned there since its last check doesn't repay a check's price
+/// (`chain::check_due`). Runs with each claim pass.
+async fn verify_pass(node: &Arc<Node>) {
+    let Ok(epoch) = chain::current_epoch(&node.chain).await else { return };
+    for id in store::load_stakes() {
+        let Ok(st) = chain::route_stake(&node.chain, match node.key() { Ok(k) => k, Err(_) => return }, &id).await else { continue };
+        // The route's entry, by its key: the owner may have named the route by its id or by the key itself.
+        let Ok(key) = chain::route_key(&id) else { continue };
+        let mut book = autostake::load();
+        // Checked through the entry the agent picked, if it picked the route, else the route's own.
+        let through = book.picks.get(&format!("{key:#x}")).and_then(|p| p.entry.parse().ok()).unwrap_or(key);
+        let price = match chain::entry_by_hash(&node.chain, through).await {
+            Ok(Some((_, e))) => e.fee,
+            _ => continue,
+        };
+        // What this stake can expect from the pool over the next window, from what a unit of stake earned over the last.
+        let Ok(pool) = chain::route_pool(&node.chain, key).await else { continue };
+        let delta = autostake::window_delta(book.acc.get(&format!("{key:#x}")), epoch, pool.acc);
+        let decimals = node.chain.deployed().map(|d| d.usdc_decimals).unwrap_or(18);
+        let expected = autostake::expected_take(delta, st.staked, pool.counted, st.counts, decimals);
+        if !chain::check_due(&st, epoch, expected, price) {
+            if st.lapse != 0 && st.lapse <= epoch + 1 && st.lapse > epoch && book.skipped.get(&id) != Some(&epoch) {
+                autostake_skip(&id, expected, price);
+                book.skipped.insert(id.clone(), epoch);
+                let _ = store::write_json(&store::home().join("auto-stake.json"), &book);
+            }
+            continue;
+        }
+        // A route the agent picked spends the check budget (§74.1 item 5).
+        let rk = format!("{key:#x}");
+        if book.picks.contains_key(&rk) {
+            if !book.check_fits(epoch, price, store::load_settings().check_budget()) {
+                continue;
+            }
+            *book.check_spent.entry(epoch).or_default() += price;
+            let _ = store::write_json(&store::home().join("auto-stake.json"), &book);
+        }
+        match run_check(node, &id).await {
+            Ok(c) => store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "verifier".into(),
+                site: String::new(),
+                what: format!("Checked route {id}"),
+                kind: "bond".into(),
+                result: "done".into(),
+                ms: None,
+                unb: None,
+                tx: c.claim,
+                note: Some(format!("stake counts until epoch {}", c.stake.lapse)),
+            }),
+            Err(e) => store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "verifier".into(),
+                site: String::new(),
+                what: format!("Couldn't check route {id}"),
+                kind: "bond".into(),
+                result: "failed".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some(e),
+            }),
+        }
+    }
+}
+
+/// Says once, in the activity, that a staked route was left to lapse: a refresh fetch wouldn't repay itself.
+fn autostake_skip(id: &str, expected: f64, price: f64) {
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "verifier".into(),
+        site: String::new(),
+        what: format!("Let route {id} lapse"),
+        kind: "bond".into(),
+        result: "skipped".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(format!("a refresh fetch costs {price} USDC and the next window's expected pool take is {expected:.6}")),
+    });
+}
+
+/// The routes and entries this wallet backs, and the risk of backing them (spec §74.1 item 5).
+async fn backing(node: St<'_>) -> Result<autostake::Backing, String> {
+    autostake::backing(&node).await
+}
+
+async fn fraud_commit(node: St<'_>, proof: chain::ProofListings) -> Result<FraudCommitted, String> {
+    let (tx, pair) = chain::fraud_commit(&node.chain, node.key()?, &proof).await?;
+    Ok(FraudCommitted { tx: done(&node, Ok(tx)).await?, pair })
+}
+
+#[derive(Serialize)]
+struct FraudCommitted {
+    tx: String,
+    pair: String,
+}
+
+async fn fraud_reveal(node: St<'_>, proof: chain::ProofListings) -> Result<String, String> {
+    done(&node, chain::fraud_reveal(&node.chain, node.key()?, &proof).await).await
+}
+
+async fn register_backers(node: St<'_>, id: String) -> Result<u32, String> {
+    chain::register_backers(&node.chain, node.key()?, &id).await
+}
+
+async fn fraud_close(node: St<'_>, pair: String, id: String) -> Result<String, String> {
+    done(&node, chain::fraud_close(&node.chain, node.key()?, &pair, &id).await).await
+}
+
+async fn mark_broken(node: St<'_>, id: String, version: u64) -> Result<String, String> {
+    done(&node, chain::mark_broken(&node.chain, node.key()?, &id, version).await).await
+}
+
+#[derive(Serialize)]
+struct VoteCommitted {
+    tx: String,
+    salt: String,
+}
+
+async fn vote_commit(node: St<'_>, pair: String, accidental: bool) -> Result<VoteCommitted, String> {
+    let (tx, salt) = chain::vote_commit(&node.chain, node.key()?, &pair, accidental).await?;
+    Ok(VoteCommitted { tx, salt })
+}
+
+async fn vote_reveal(node: St<'_>, pair: String, accidental: bool, salt: String) -> Result<String, String> {
+    chain::vote_reveal(&node.chain, node.key()?, &pair, accidental, &salt).await
+}
+
 async fn unbond(node: St<'_>) -> Result<String, String> {
     done(&node, chain::unbond(&node.chain, node.key()?).await).await
 }
@@ -805,12 +1008,14 @@ struct RouteChain {
     live: bool,
     fee: f64,
     held: bool,
-    /// This node's stake on the route (R6.24 to R6.27): UNB staked, whether it counts, USDC earned to collect, and its
-    /// entry's passed lines toward the gate.
+    /// This node's stake on the route (R6.24 to R6.27): UNB staked, whether it counts, USDC earned to collect, the epoch
+    /// of its last check and the one it lapses at, and stake taken off and still cooling.
     staked: f64,
     stake_counts: bool,
     pool_earned: f64,
-    passed: u64,
+    last_check: u64,
+    lapse: u64,
+    cooling: f64,
 }
 
 /// What the chain says about each route: listed, its fee, held by this node, and this node's stake on it.
@@ -829,7 +1034,9 @@ async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
             staked: st.staked,
             stake_counts: st.counts,
             pool_earned: st.earned,
-            passed: st.passed,
+            last_check: st.last_check,
+            lapse: st.lapse,
+            cooling: st.cooling,
         });
     }
     Ok(out)
@@ -1138,6 +1345,49 @@ fn network_cli(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!("saving the setting: {e}");
             1
+        }
+    }
+}
+
+/// `unbrowse-node auto-stake [unb]`: Earn from routes I use (spec §74): the most UNB of the bond the node stakes on
+/// the routes its agents pay for, or pick, or setting it. Turning it on says the risk first.
+fn auto_stake_cli(args: &[String]) -> i32 {
+    let mut s = store::load_settings();
+    match args {
+        [] => {
+            let b = s.auto_stake();
+            if b == 0.0 {
+                println!("off: the node stakes on no route by its agents' use (unbrowse-node auto-stake <unb> turns it on)");
+            } else {
+                println!("{b} UNB: the most the node stakes on routes its agents use or pick; checks for picked routes spend at most {} USDC an epoch", s.check_budget());
+            }
+            0
+        }
+        [unb] => match unb.trim().parse::<f64>().map_err(|_| String::new()).and_then(store::check_auto_stake) {
+            Ok(b) => {
+                if b > 0.0 && s.auto_stake() == 0.0 {
+                    println!("{}", autostake::RISK);
+                }
+                s.auto_stake_unb = b;
+                match store::save_settings(&s) {
+                    Ok(()) => {
+                        println!("{}", if b == 0.0 { "off: stake by use comes off at the next epoch close, and cools".to_string() } else { format!("{b} UNB: from the next epoch close the node stakes it on the routes its agents use") });
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        1
+                    }
+                }
+            }
+            Err(_) => {
+                eprintln!("the most the node stakes on routes its agents use is an amount of UNB, zero (off) or more");
+                2
+            }
+        },
+        _ => {
+            eprintln!("usage: unbrowse-node auto-stake [unb]");
+            2
         }
     }
 }
@@ -1953,6 +2203,8 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         #[allow(unused_variables)]
         let started = std::time::Instant::now();
+        autostake::pass(n).await;
+        verify_pass(n).await;
         let claimed = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await;
         // The claim pass completes once the chain answers again, whatever held up the one before.
         sut_sometimes!(claimed.is_ok() && failed_before, "a claim pass completed after the one before it failed");
@@ -2028,6 +2280,9 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("auto-stake") {
+        std::process::exit(auto_stake_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("max-fetch") {
         std::process::exit(max_fetch_cli(&args[2..]));

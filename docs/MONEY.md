@@ -164,9 +164,13 @@ for auto pricing (`paid_since` reads claims) that much later. Batching never wit
 | Allow Settlement to take UNB | `UNB.approve(max)` | 46,269 | 0.0012 | | Node, before the first `postBond` only | no |
 | Post UNB to the bond | `postBond(amount)` | 85,683 median; 264,206 measured | 0.0021–0.0066 | the amount, UNB | Owner (`post_bond`). Optional: the bond fills from claims by itself | no |
 | Ask to unbond | `requestUnbond(amount)` | 85,773 | 0.0021 | | Owner; only bond above the base price and the stake on routes can leave | no |
-| Stake on a route | `RouteStakes.stakeOn(route, amount)` | 120,404 first | 0.0030 | | Owner (`stake_route`); stake earns from the route's pool once its entry has 20 paid lines, from the next epoch | no |
-| Take stake off a route | `RouteStakes.unstakeFrom(route, amount)` | 45,056 | 0.0011 | | Owner (`unstake_route`) | no |
-| Collect from a route's pool | `collectPool(route)` | 171,859 | 0.0043 | the pool earnings, USDC, vesting | Owner (`collect_pool`) | no |
+| Stake on a route | `RouteStakes.stakeOn(route, amount)` | 129,407 first | 0.0032 | | Owner (`stake_route`), or the node by its agents' use or pick (`agent.auto_stake`); stake earns from the route's pool from the epoch after this wallet's check of the route, while it checks it every 4 epochs | no |
+| Take stake off a route | `RouteStakes.unstakeFrom(route, amount)` | 97,022 | 0.0024 | | Owner (`unstake_route`); the stake cools for 30 epochs | no |
+| Free cooled stake | `RouteStakes.release(route)` | 51,544 | 0.0013 | | Owner (`release_route`), 30 epochs after taking it off | no |
+| Collect from a route's pool | `collectPool(route)` | 170,002 | 0.0042 | the pool earnings, USDC, vesting | Owner (`collect_pool`); burned while the wallet is marked | no |
+| Delegate UNB to a wallet | `RouteStakes.delegate(wallet, amount)` | 132,201 first | 0.0033 | the amount, UNB | Owner (`delegate`), after approving the route stakes for UNB | no |
+| Take a delegation out | `RouteStakes.undelegate(wallet, shares, routes)`, then `withdrawExit(wallet)` | 111,738, then 46,464 | 0.0028, 0.0012 | the amount comes back 30 epochs later | Owner (`undelegate`, `withdraw_exit`) | no |
+| Set the delegators' commission | `RouteStakes.setCommission(bps)` | 50,798 | 0.0013 | | Owner (`set_commission`); applies 30 epochs later | no |
 | Unbond | `unbond` | 43,210 | 0.0011 | the amount comes back | Owner, 30 epochs later | no |
 | Leave the network | `leave` | 128,267 median in the forge tests; 1,041,051 as the first write after 30 quiet epochs | 0.0032–0.026 | the whole bond, back 30 epochs later | Owner (R6.14). Its entries leave the live set; listing again is a new join | no |
 | Prove a domain's wallet | `claimEscrow(domain, proof)` | about 540,000 for a four-set chain (forge, a signed test zone); more for a longer one | 0.0135 | | Anyone, with the domain's DNSSEC proof (R4.14) | no |
@@ -205,7 +209,7 @@ flowchart TB
     dep -. "a paid line" .-> split
     split -->|"55% × 70%<br/>(all 55% with no counted stake)"| contrib["Contributor<br/>(the entry's lister)"]
     split -->|"55% × 30%"| rpool["Route pool<br/>(RouteStakes)"]
-    rpool -->|"collect, pro rata to stake<br/>past the gate and the warm-up"| earn
+    rpool -->|"collect, pro rata to stake<br/>still checked and past the warm-up"| earn
     split -->|30%| escrow["Escrow, per domain"]
     split -->|5%| platform["Platform address"]
     split -->|5%, shared equally| servers["Servers the line names"]
@@ -239,10 +243,13 @@ before the payer can leave.
 the sender. Each fee splits:
 
 - **55% to the contributor share** (spec §71, R6.25): 70% of it to the wallet that listed the entry, and 30% to the pool
-  of the entry's route, paid pro rata to the stake on that route (`RouteStakes`). Stake counts only for a wallet whose
-  entry on the route has claimed 20 passed lines, and from the epoch close after it was added. With no counted stake
-  on the route, the entry is paid all 55%. A staker collects with `collectPool(route)`, and its earnings vest like any
-  claim's. Pool earnings are not detail fees: they count in no payer record and toward no capacity.
+  of the entry's route, paid pro rata to the stake on that route (`RouteStakes`). Any bonded wallet may stake on any
+  route; its stake counts while it verifies the route, from the epoch close after its first check: within 4 epochs its
+  entry served a claimed line another identity paid, or it paid another identity's entry there at that contributor's
+  price and the line was claimed (spec §73). With no counted stake on the route, the entry is paid all 55%. A staker
+  collects with `collectPool(route)`, and its earnings vest like any claim's; UNB delegated to it earns its delegators
+  `(1 − κ)` of that in proportion of delegated to total bond. Pool earnings are not detail fees: they count in no payer
+  record and toward no capacity.
 - **30% to the website's escrow**, kept per domain in its canonical form. A site proves the wallet it is paid to with
   a DNSSEC proof of a TXT record at `_unbrowse.<domain>` reading `wallet=0x…` (`claimEscrow`, R4.14); 14 epochs later
   (`escrowWait`, OPEN in the spec) `releaseEscrow` pays it what accrued, and later shares go to that wallet as they are

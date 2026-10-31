@@ -568,6 +568,16 @@ pub struct Settings {
     /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
+    /// Earn from routes I use (`agent.auto_stake`, spec §74, R6.35): the most UNB of the wallet's bond the node assigns
+    /// across the routes its agents pay for, by paid use, rebalanced at each epoch close. 0, the default: off. The stake
+    /// is backing: a fraud proof on an entry the agents checked through can take it and mark the wallet
+    /// (`autostake::RISK`).
+    #[serde(default)]
+    pub auto_stake_unb: f64,
+    /// `agent.check_budget`: the most USDC the node spends an epoch on check fetches for routes its agent picked to
+    /// verify but doesn't use (spec §74.1 item 5).
+    #[serde(default = "check_budget")]
+    pub check_budget_usdc: f64,
     /// Where the deposit's USDC is also the chain's gas (`chain::gas_is_usdc`), the USDC a top-up always leaves in the
     /// wallet so the node can still pay its writes.
     #[serde(default = "gas_reserve")]
@@ -636,7 +646,33 @@ pub fn check_max_fetch(usdc: f64) -> Result<f64, String> {
     }
 }
 
+/// What the node spends at most an epoch on checks for picked routes until its owner says otherwise.
+pub const CHECK_BUDGET_USDC: f64 = 0.10;
+
+fn check_budget() -> f64 {
+    CHECK_BUDGET_USDC
+}
+
+/// A verifying-by-use budget the owner may set: UNB, zero (off) or more.
+pub fn check_auto_stake(unb: f64) -> Result<f64, String> {
+    if unb.is_finite() && unb >= 0.0 {
+        Ok(unb)
+    } else {
+        Err("the most the node stakes on routes its agents use is an amount of UNB, zero (off) or more".into())
+    }
+}
+
 impl Settings {
+    /// The verifying-by-use budget the node holds to; one it can't read is off.
+    pub fn auto_stake(&self) -> f64 {
+        check_auto_stake(self.auto_stake_unb).unwrap_or(0.0)
+    }
+
+    /// The check budget the node holds to; one it can't read spends nothing.
+    pub fn check_budget(&self) -> f64 {
+        check_max_fetch(self.check_budget_usdc).unwrap_or(0.0)
+    }
+
     /// The per-fetch maximum the node holds to. One that isn't a sum of money (a file edited by hand) pays nothing:
     /// a maximum the node can't read is never one it pays past.
     pub fn max_fetch(&self) -> f64 {
@@ -723,6 +759,8 @@ impl Default for Settings {
             chain: crate::build_config::default_chain().into(),
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
+            auto_stake_unb: 0.0,
+            check_budget_usdc: CHECK_BUDGET_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
         }
@@ -783,6 +821,19 @@ impl Pricing {
         self.block = block;
         self.lines = lines;
         (listed && fee > 0.0 && (next - fee).abs() > 1e-9).then_some(next)
+    }
+}
+
+/// The routes this node has staked on, by the id the owner named them with: the verifier checks each (R6.27).
+pub fn load_stakes() -> Vec<String> {
+    read_json(&home().join("stakes.json"))
+}
+
+pub fn remember_stake(route_id: &str) {
+    let mut all = load_stakes();
+    if !all.iter().any(|r| r == route_id) {
+        all.push(route_id.to_string());
+        let _ = write_json(&home().join("stakes.json"), &all);
     }
 }
 

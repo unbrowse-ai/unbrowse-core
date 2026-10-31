@@ -171,6 +171,17 @@ class UnbrowseNode:
         r: wire.Whoami = self._primitive("unbrowse_whoami", {})
         return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""))
 
+    def candidates(self) -> Dict[str, Any]:
+        """Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
+        use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
+        (``net_per_unb``), each with the live entries to check through. The entry picked is the one the wallet answers
+        for."""
+        return self._primitive("unbrowse_verify_candidates", {})
+
+    def verify(self, route: str, entry: str, amount: float) -> Dict[str, Any]:
+        """Stakes ``amount`` UNB of the owner's bond on ``route`` and checks it through ``entry``; 0 takes it off."""
+        return self._primitive("unbrowse_verify", {"route": route, "entry": entry, "amount": amount})
+
     def search(self, query: str = "") -> List[Route]:
         """Routes for what you want, by plain words or the site's name.
 

@@ -185,6 +185,8 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(last()["body"], {"settings": dict(s, paused=True)})
         self.assertEqual(o.set_max_fetch(0.2)["max_fetch_usdc"], 0.2)
         self.assertEqual(last()["body"], {"settings": dict(s, max_fetch_usdc=0.2)})
+        self.assertEqual(o.set_auto_stake(5000)["auto_stake_unb"], 5000)
+        self.assertEqual(last()["body"], {"settings": dict(s, auto_stake_unb=5000)})
 
     def test_the_nodes_address_reads_from_its_identity(self):
         self.assertEqual(self.owner().address(), "0x1234567890AbcdEF1234567890aBcdef12345678")

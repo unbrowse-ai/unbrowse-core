@@ -270,6 +270,14 @@ test("the per-fetch maximum is set by sending the settings back with it", async 
   assert.equal(saved.max_fetch_usdc, 0.2);
 });
 
+test("Earn from routes I use is set by sending the settings back with its budget", async () => {
+  const o = owner();
+  const s = await o.settings();
+  const saved = await o.setAutoStake(5000);
+  assert.deepEqual(last().body, { settings: { ...s, auto_stake_unb: 5000 } });
+  assert.equal(saved.auto_stake_unb, 5000);
+});
+
 test("without a token nothing is signed, for a proxy that signs it", async () => {
   await new UnbrowseOwner({ baseUrl: base }).nodeInfo();
   assert.equal(last().headers.authorization, undefined);
