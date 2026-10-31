@@ -35,7 +35,7 @@ builds, so wall times run high.
 | The web window | `unbrowse-node/app/ui/` | `bun install --frozen-lockfile && bun run build` | builds | `ui` |
 | The native window | `unbrowse-node/window/` | `zig build test && zig build` | not run here: no Zig 0.17.0 | `window`; `elsewhere` builds it |
 | Telemetry worker | `unbrowse-telemetry/` | `node --test test/*.test.mjs` | 9 passed | `telemetry` |
-| Landing worker | the unbrowse-landing repository | `npm test` | 34 passed, the Anvil ones included | not here |
+| Landing worker | the unbrowse-landing repository | `npm test` | 41 passed, the Anvil ones included (31 October 2026, the watchtower's included) | not here |
 | Test bank | `test-banks/popular-sites/` | `python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'` | 16 passed | no |
 | QA by an agent | `.github/qa/checklist.md` | `qa.yml` | needs a Claude secret | pull requests |
 | Antithesis | `antithesis/` | §8 | setup and every command passed once, locally | no |
@@ -60,7 +60,7 @@ cargo test -p unbrowse-node-app <filter> # one crate, a name filter
 | `crates/core` | `unbrowse-core` | 21 | `keychain.rs` (1, ignored) | 20 passed, 1 ignored |
 | `crates/learn` | `unbrowse-learn` | 162 | `learn_shop.rs` (3), `replay_shop.rs` (4) | 161 passed, 1 ignored; the shop tests 3 and 4 |
 | `crates/net` | `unbrowse-net` | 26 | `bodies.rs` (3), `liveness.rs` (6), `network.rs` (2) | all passed |
-| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 333 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 299 passed and 31 ignored in `unbrowse-node`, 3 in `unb`, and the 8 CLI tests (31 October, with the body store's 3) |
+| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 371 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 335 passed and 33 ignored in `unbrowse-node`, 3 in `unb`, and the 8 CLI tests (31 October, after roadmap item 7 and the merge of `main` at `1521e731`) |
 
 `learn_shop` and `replay_shop` drive the real browser. They find it at `UNBROWSE_BROWSER`, else
 `unbrowse-browser/cli/target/debug/agent-browser` (`crates/learn/tests/common/agent.rs`), and fail without it rather
@@ -82,7 +82,7 @@ guide is [`unbrowse-browser/AGENTS.md`](../unbrowse-browser/AGENTS.md); its test
 
 ## 3. The ignored tests
 
-Thirty tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, or the machine's
+Thirty-one tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, or the machine's
 real keystore. CI runs none of them.
 
 **Run them one per process**, one exact name per `cargo test`:
@@ -109,6 +109,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `pays_and_claims_on_a_local_chain` | `app/src/chain.rs` | Anvil; forks Arc testnet unless `UNBROWSE_DEVNET_FORK=none` | 8599 |
 | `pays_and_claims_on_a_local_chain_with_a_6_decimal_usdc` | `app/src/chain.rs` | the same | 8598 |
 | `usdc_the_owner_sends_the_wallet_becomes_the_deposit_up_to_the_floor` | `app/src/chain.rs` | Anvil | free |
+| `the_chain_shows_each_use_key_and_send_reputation_reads` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test) | free |
 | `a_top_up_on_the_networks_own_usdc_keeps_its_gas_and_deposits_the_rest` | `app/src/chain.rs` | Anvil | free |
 | `a_live_network_runs_on_the_contracts_its_file_records` | `app/src/chain.rs` | two Anvils | 8594, 8595 |
 | `a_chain_the_node_did_not_start_is_never_taken_for_its_devnet` | `app/src/chain.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` | 8597 |
@@ -117,6 +118,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `the_table_matches_the_live_chains` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `arc_blocks_are_final_as_they_are_made` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `a_node_with_no_gas_starts_through_the_sponsor` | `app/src/sponsor.rs` | Anvil, a stand-in registry and sponsor | free |
+| `a_node_with_no_settlement_is_alive_but_not_ready_and_does_not_serve` | `app/src/health.rs` | Anvil | free |
 | `one_erc8004_identity_per_owner` | `app/src/erc8004.rs` | Anvil and a stand-in registry | free |
 | `node_on_network_after_first_publish_fails` | `app/src/peers.rs` | the same | free |
 | `holding_on_chain_converges_to_held_json` | `app/src/peers.rs` | Anvil | free |
@@ -126,6 +128,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `the_nodes_own_listed_route_is_free_to_its_own_agents` | `app/src/share.rs` | Anvil | free |
 | `a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read` | `app/src/share.rs` | Anvil and a relay it cuts | free |
 | `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share.rs` | Anvil and DNS for `localtest.me` | 8597 |
+| `a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes` | `app/src/watchtower.rs` | Anvil | 8593 |
 | `owner_key_writes_never_share_a_nonce` | `app/src/rpc.rs` | Anvil | free |
 | `background_pass_completes_after_chain_faults_stop` | `app/src/rpc.rs` | Anvil | free |
 | `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |
@@ -250,6 +253,11 @@ it on Linux and Windows.
 ## 7. The workers and the rest
 
 **Telemetry** (`unbrowse-telemetry`): `node --test test/*.test.mjs`, 9 tests, all passed.
+
+**The update metadata script** (`.github/scripts/updates.mjs`): `node --test .github/scripts/test/*.test.mjs`, 6 tests,
+with test keys from fixed seeds. It writes the fixture the node's `the_node_reads_the_metadata_the_release_script_signs`
+checks (`unbrowse-node/app/tests/fixtures/updates`); `UNBROWSE_WRITE_FIXTURES=1` writes it again. The release's dry run
+on a pull request runs it.
 
 **The landing site's worker** (the unbrowse-landing repository; its `README.md` has the detail): `npm test`, which is
 `node --import ./test/workers-stub.mjs --test test/*.test.mjs`. 34 tests in `worker.test.mjs`, `sponsor.test.mjs` and

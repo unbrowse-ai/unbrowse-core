@@ -78,8 +78,8 @@ pub fn types() -> Map<String, Value> {
                 all(json!({ "id": s(), "site": s(), "what": s(), "method": s(), "path": s(), "write": yes(), "listed": yes(), "yours": yes(),
                     "inputs": list(r("RouteInput")) })),
                 obj(json!({ "id": s(), "remote": { "type": "boolean", "enum": [true] }, "contributor": s(), "fee": num(),
-                    "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s() }),
-                    &["id", "remote", "contributor", "fee", "listed_as", "unverified"]),
+                    "listed_as": all(json!({ "site": s(), "what": s() })), "unverified": s(), "over_max": s(), "reputation": r("Reputation") }),
+                    &["id", "remote", "contributor", "fee", "listed_as", "unverified", "reputation"]),
             ] }),
         ),
         ("Retry", one_of(&["as_is", "check_first", "never"])),
@@ -98,13 +98,18 @@ pub fn types() -> Map<String, Value> {
         ),
         ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
         ("NetworkSkipped", all(json!({ "entries": list(all(json!({ "entry_id": s(), "fee_usdc": num() }))), "max_fetch_usdc": num(), "why": s() }))),
-        ("NetworkEntry", all(json!({ "id": s(), "contributor": s(), "fee": num(), "listed_as": all(json!({ "site": s(), "what": s() })) }))),
+        // An entry's standing among its route's entries (R3.36), as this node computes it from the chain.
+        (
+            "Reputation",
+            all(json!({ "default": yes(), "unverified": yes(), "counted_uses": int(), "pass_rate": num(), "unavailable": yes(), "version": int() })),
+        ),
+        ("NetworkEntry", all(json!({ "id": s(), "contributor": s(), "fee": num(), "listed_as": all(json!({ "site": s(), "what": s() })), "reputation": r("Reputation") }))),
         (
             "DoResult",
             json!({ "anyOf": [
                 variant("how", &["called", "learned"], json!({ "route": r("Route"), "result": r("CallResult"), "picked_by": s(),
                     "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped") }), &["route", "result"], true),
-                variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure") }),
+                variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "explored": yes() }),
                     &["entry", "result"], true),
                 variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "next": s(), "route_failed": r("RouteFailure"),
                     "network_skipped": r("NetworkSkipped") }), &["site", "page", "why", "next"], true),
@@ -261,7 +266,7 @@ pub fn types() -> Map<String, Value> {
         (
             "UpdateStatus",
             all(json!({ "running": s(), "enabled": yes(), "latest": s_null(), "min_version": s_null(), "outdated": yes(), "checking": yes(),
-                "ready": s_null(), "error": s_null() })),
+                "ready": s_null(), "error": s_null(), "channel": s_null(), "halted": s_null() })),
         ),
         (
             "Deployment",
@@ -282,6 +287,12 @@ pub fn types() -> Map<String, Value> {
         ("Split", all(json!({ "contributor": int(), "site": int(), "platform": int(), "serving": int(), "burn": int() }))),
         ("Pricing", all(json!({ "auto": yes(), "floor": num(), "ceiling": num(), "epoch": int(), "block": int(), "lines": int() }))),
         ("BoardRow", all(json!({ "contributor": s(), "entries": int(), "lines": int(), "earned": num(), "sites": int() }))),
+        (
+            "EntryStanding",
+            all(json!({ "id": s(), "contributor": s(), "fee": num(), "yours": yes(), "default": yes(), "unverified": yes(), "unavailable": yes(),
+                "counted_uses": int(), "pass_rate": num() })),
+        ),
+        ("RouteEntries", all(json!({ "site": s(), "what": s(), "default": s_null(), "entries": list(r("EntryStanding")) }))),
         ("HandsBrowser", all(json!({ "site": s(), "url": s(), "held": yes(), "walk": s() }))),
         (
             "HandsAsk",
@@ -334,6 +345,7 @@ pub fn settings(taking: bool) -> Value {
         "share_notice_seen": yes,
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes,
+        "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num,
         "gas_reserve_usdc": num, "claim_gas_share": num
     });

@@ -221,6 +221,19 @@ class _DoResultNetworkRequired(TypedDict):
 
 class DoResultNetwork(_DoResultNetworkRequired, total=False):
     route_failed: RouteFailure
+    explored: bool
+
+
+class EntryStanding(TypedDict):
+    id: str
+    contributor: str
+    fee: float
+    yours: bool
+    default: bool
+    unverified: bool
+    unavailable: bool
+    counted_uses: int
+    pass_rate: float
 
 
 class FetchedFrom(TypedDict):
@@ -417,6 +430,7 @@ class NetworkEntry(TypedDict):
     contributor: str
     fee: float
     listed_as: NetworkEntryListedAs
+    reputation: Reputation
 
 
 class NetworkEntryListedAs(TypedDict):
@@ -570,6 +584,19 @@ class ReportRoute(TypedDict):
     steps: int
 
 
+class Reputation(TypedDict):
+    default: bool
+    unverified: bool
+    counted_uses: int
+    pass_rate: float
+    unavailable: bool
+    version: int
+
+
+class RestartResult(TypedDict):
+    into: str
+
+
 class Restored(TypedDict):
     address: str
     previous: Optional[str]
@@ -594,6 +621,7 @@ class _Route2Required(TypedDict):
     fee: float
     listed_as: Route2ListedAs
     unverified: str
+    reputation: Reputation
 
 
 class Route2(_Route2Required, total=False):
@@ -611,6 +639,13 @@ class RouteChain(TypedDict):
     live: bool
     fee: float
     held: bool
+
+
+class RouteEntries(TypedDict):
+    site: str
+    what: str
+    default: Optional[str]
+    entries: List[EntryStanding]
 
 
 class RouteFailure1(TypedDict):
@@ -648,6 +683,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     peer_network: bool
     light: bool
     auto_update: bool
+    update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
     chain: str
@@ -690,6 +726,7 @@ class _SettingsRequired(TypedDict):
     peer_network: bool
     light: bool
     auto_update: bool
+    update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
     chain: str
@@ -818,6 +855,8 @@ class UpdateStatus(TypedDict):
     checking: bool
     ready: Optional[str]
     error: Optional[str]
+    channel: Optional[str]
+    halted: Optional[str]
 
 
 class VaultImport(TypedDict):
@@ -965,6 +1004,7 @@ OWNER_WEB: Dict[str, str] = {
     "delist_route": "sent",
     "deposit": "sent",
     "download_browser": "sent",
+    "entries": "sent",
     "faucet": "sent",
     "forget_session": "sent",
     "funding": "sent",
@@ -988,6 +1028,7 @@ OWNER_WEB: Dict[str, str] = {
     "post_bond": "sent",
     "request_unbond": "sent",
     "request_withdraw": "sent",
+    "restart": "sent",
     "routes": "sent",
     "routes_on_chain": "sent",
     "save_settings": "sent",
@@ -999,6 +1040,7 @@ OWNER_WEB: Dict[str, str] = {
     "sites": "sent",
     "unbond": "sent",
     "unlink": "sent",
+    "update_now": "sent",
     "update_status": "sent",
     "vault_add": "sent",
     "vault_code": "sent",
@@ -1097,6 +1139,10 @@ class OwnerCommands:
         """Starts downloading Chrome for Testing for the node; a browser event says when it ends."""
         return self.command("download_browser")
 
+    def entries(self, site: Optional[str] = None) -> List[RouteEntries]:
+        """Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's."""
+        return self.command("entries", _args({}, site=site))
+
     def faucet(self, amount: float) -> str:
         """Mints test USDC and test UNB to the owner, answering the transaction."""
         return self.command("faucet", {"amount": amount})
@@ -1189,6 +1235,10 @@ class OwnerCommands:
         """Asks to take USDC out of the deposit, which withdraw completes two epochs later."""
         return self.command("request_withdraw", {"amount": amount})
 
+    def restart(self) -> RestartResult:
+        """Restarts the node once no call is under way: into the newest release unpacked here, else the same one."""
+        return self.command("restart")
+
     def routes(self) -> List[KeptRoute]:
         """Every route the node keeps, with its steps, its record of calls and its listing."""
         return self.command("routes")
@@ -1232,6 +1282,10 @@ class OwnerCommands:
     def unlink(self) -> Dict[str, Any]:
         """Forgets the owner's signature, leaving the wallet itself untouched."""
         return self.command("unlink")
+
+    def update_now(self) -> UpdateStatus:
+        """Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way."""
+        return self.command("update_now")
 
     def update_status(self) -> UpdateStatus:
         """The node's own updates: the version running, the newest out, and one waiting to restart into."""

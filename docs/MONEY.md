@@ -115,14 +115,15 @@ bond base price (§3).
 | Withdraw | `withdraw` | 47,131 | 0.0012 | the amount comes back | Owner, 2 epochs later | no |
 | Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Owner, when making a key (window, or `unbrowse-node agent new`) | yes |
 | Revoke an agent key | `revokeAgent` | 31,466 | 0.0008 | | Owner (`agent_revoke`) | yes |
-| Claim one line, the first ever for its contributor and server | `claimBatch` of one | 778,404 | 0.019 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once | yes |
-| Claim one line, later | `claimBatch` of one | 292,157 (a contributor short of its bond, one server) | 0.0073 | the fee | the same | yes |
+| Claim one line, the first ever for its contributor and server | `claimBatch` of one | 778,426 | 0.019 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once | yes |
+| Claim one line, later | `claimBatch` of one | 292,179 (a contributor short of its bond, one server) | 0.0073 | the fee | the same | yes |
 | Claim one credit line | `claimBatch` of one | 125,086 (31 October 2026) | 0.0031 | the fee, from the fee credit, to the platform; pays nobody | the same | yes |
-| Claim 10 lines in one batch | `claimBatch` | 801,813 (80,181 a line) | 0.020 (0.0020 a line) | the fees | the same | yes |
-| Claim 20 lines in one batch | `claimBatch` | 1,379,537 (68,977 a line) | 0.034 (0.0017 a line) | the fees | the same | yes |
-| Claim 40 lines in one batch | `claimBatch` | 2,550,371 (63,759 a line) | 0.064 (0.0016 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) | yes |
-| Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,525,403 | 0.038 | the fees | the same | yes |
+| Claim 10 lines in one batch | `claimBatch` | 801,715 (80,172 a line) | 0.020 (0.0020 a line) | the fees | the same | yes |
+| Claim 20 lines in one batch | `claimBatch` | 1,379,319 (68,966 a line) | 0.034 (0.0017 a line) | the fees | the same | yes |
+| Claim 40 lines in one batch | `claimBatch` | 2,549,433 (63,736 a line) | 0.064 (0.0016 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) | yes |
+| Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,525,503 | 0.038 | the fees | the same | yes |
 | Claim lines this node served | `claimBatch` | as above | | | Node, once the line's window is half over and its payer hasn't claimed it (`chain::claim_owed`) | yes |
+| Claim lines a payer handed this node as its watchtower | `claimBatch` | as above | | | Node, in the last quarter of the line's window, if it is still unclaimed and the lines pay at least the gas (`watchtower::claim_watched`) | yes |
 | Run the burn batch | `burnBatch` | about 182,000 (forge, isolated, through `UnbPool`; not yet measured on Arc) | 0.0046 | repaid from the burn buffer: 250,000 gas at the base fee, plus 10% | Anyone, once an epoch; the node, from its claim loop (`chain::burn_batch`) | no |
 
 There is one claim, `claimBatch`: a single line is a batch of one. The single-line `claim` was removed on 31 October
@@ -154,7 +155,9 @@ so waiting can't make its claim cheaper; claiming then leaves a whole epoch befo
 fee of 0.01 USDC a line never pays for its own claim, so a light day's lines go together just after the day ends. The
 owner's "Claim now" sends every line at once. A serving node holds the lines naming it as a backstop: the payer's
 claim pays them, and it claims them itself only once their window is half over (`chain::claim_owed`, `SERVED_WAIT`),
-dropping each one the payer's claim already paid.
+dropping each one the payer's claim already paid. Its watchtowers hold the payer's lines too: the node hands each
+stream to them as it grows, and a tower claims what is still unclaimed in the last quarter of the window
+(`watchtower`, NETWORK.md §14), paying the gas itself, so lines are paid even when the payer's node is gone.
 
 **When a claim counts.** A claim's lines are marked claimed once the block holding the claim is final, not when its
 receipt arrives (`rpc::finalized`). A claim whose block a reorg drops first fails, its lines stay open, and the next

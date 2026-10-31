@@ -33,6 +33,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | Contract | File | What it is | Deployed by `chain deploy` |
 |---|---|---|---|
 | `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, fee credit, agent keys, listings, roots, holds, claims, the split, bonds and leaving, vesting, escrow and domain proofs | always |
+| `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)) | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the domain proofs and reads the wallet a proven record names (`walletOf`) | by Settlement's own constructor |
 | `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap: counts each claimed voucher's lines and says which failed lines are free (R4.20 to R4.25) | by Settlement's own constructor |
 | `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, target, withholding and vesting arithmetic | inlined into `LeanSettlement` |
@@ -72,14 +73,15 @@ epoch (24 hours on every deployment the node makes) is only a clock.
 
 ### Construction
 
-`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, anchors, escrowWait)`. Every
-address and value is fixed for the deployment's life: there is no owner, no admin and no function only one outside
-party may call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
+`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, anchors, escrowWait, identity)`. Every
+address and value is fixed for the deployment's life: there is no owner, no admin and no function only one party may
+call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
 an opening price below the floor, and an unbonding period that doesn't outlast vesting (`unbondEpochs <= VEST_EPOCHS`).
 A non-zero pool must trade this contract's own USDC and UNB; zero means no swaps. It makes its DNSSEC verifier
 (`new FixedDNSSEC(anchors)`) and its free-failure cap (`new FailureCap()`), so both helpers' code is part of
 Settlement's own creation code. They are apart only so Settlement stays within EIP-170's 24,576 bytes. It reads the USDC's
-decimals once to fix the fee-credit cap ($0.50) in its units.
+decimals once to fix the fee-credit cap ($0.50) in its units. It makes `Listings` (`new Listings(this, identity)`),
+the one contract that may credit entries from signed listings.
 
 The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`, `ROOT_ANCHORS`,
 `ESCROW_WAIT`), and
@@ -95,6 +97,7 @@ The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_
 | `pool` | the network's pool, or the stand-in deployed just before |
 | `anchors` | the IANA root's DS records, KSK-2017 (20326) and KSK-2024 (38696) (`chain::ROOT_ANCHORS`) |
 | `escrowWait` | 14 epochs (`chain::ESCROW_WAIT`; `escrow.wait` is OPEN in the spec) |
+| `identity` | the chain's ERC-8004 IdentityRegistry, whose owners sign listings; zero on a devnet with none, where a listing names its wallet (`IDENTITY_REGISTRY` in the deploy script) |
 
 ### Constants
 
@@ -129,6 +132,7 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`, `pool`, `escrowWait` (immutable) | the constructor's values; `pool` zero means none |
 | `dnssec` (immutable) | the verifier the constructor made |
 | `failures` (immutable) | the free-failure cap the constructor made; it holds each stream's highest counts and each payer's lines, failed lines and charged failed lines per epoch |
+| `listings` (immutable) | the `Listings` contract the constructor made |
 | `creditCap` (immutable) | $0.50 in the USDC's units |
 | `burnBuffer` | burn shares in USDC waiting for `burnBatch` |
 | `nextBurnEpoch` | the first epoch `burnBatch` may swap in: the last batch's epoch + 1; 0 before the first |
@@ -184,6 +188,9 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `delistEntry(entryId)` | the contributor | takes the entry out of the live set. Lines already signed stay claimable. Releases no bond |
 | `setFee(fee)` | anyone | sets the sender's fee for every entry it contributes. Vouchers carry their own amounts; this is the published price |
 | `postRoot(root)` | anyone | records the block a listing root was first posted in. Posting it again keeps the first block |
+| `creditEntry(entryId, contributor, domainHash)` | `listings` only | credits an entry to the contributor of the earliest signed listing shown for its content, for the site it names; another contributor than the one holding it becomes its contributor, live, and joins the network. Any listing shown outranks a `listEntry` |
+| `Listings.showAndClaim(shown, vs, sigs, lines, proofs)`, `Listings.show(shown)` | anyone | shows signed listings (each with its signature, root, leaf index and positional proof) and credits each content to the earliest shown, then claims the lines; a listing no earlier than the credited one is skipped unchecked |
+| `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing; later claims pay its contributor |
 | `holdRoute(routeId)`, `releaseHold(routeId)` | anyone | a public note that the sender serves a route. Decides no payout and locks nothing |
 | `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live |
 | `rootBlock(root)` | view | the first block, or 0 |
@@ -202,7 +209,7 @@ totals every line's amount, failed lines included, `lines` counts every line so 
 ones. A line is `Line { index, entryId, amount, passed, holders, credit }`. `credit` marks a line paid from the payer's
 fee credit (R3.14): it draws on the credit alone and pays nobody. There is no single-line `claim`: a second entry
 point carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is
-23,729).
+23,964).
 
 A claim is checked in this order (`_verify`, `_claim`). The signature must recover to `voucher.agent`. The key must be
 authorised, not revoked for that epoch, and not expired at the epoch's start. The current epoch must be inside the

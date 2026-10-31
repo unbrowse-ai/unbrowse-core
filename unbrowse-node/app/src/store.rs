@@ -518,6 +518,10 @@ pub struct Settings {
     /// Whether the node fetches newer releases and restarts into them (`update.rs`).
     #[serde(default = "on")]
     pub auto_update: bool,
+    /// The release channel the node updates on (`stable` or `canary`), or none to be placed by a hash of its identity
+    /// (`update::choose`). `unbrowse-node update channel` sets it.
+    #[serde(default)]
+    pub update_channel: Option<String>,
     /// Whether the vault keeps website passkeys and signs in with them (`passkey.rs`): a site the node signs in to
     /// may get one. On unless the owner turns it off; `UNBROWSE_PASSKEYS` overrides it either way.
     #[serde(default = "on")]
@@ -690,6 +694,7 @@ impl Default for Settings {
             peer_network: true,
             light: false,
             auto_update: true,
+            update_channel: None,
             passkeys: true,
             passkeys_never: Vec::new(),
             chain: crate::build_config::default_chain().into(),

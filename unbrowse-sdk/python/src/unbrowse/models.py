@@ -41,6 +41,33 @@ class RouteInput:
 
 
 @dataclass
+class Reputation:
+    """A network entry's standing among the entries of its route, computed by the node from the chain's own record of
+    paid, passed uses. ``default`` is the entry the node picks first; ``unverified`` marks one with fewer counted uses
+    than the floor (30), which a small share of read picks still tries; ``unavailable`` marks one no node served lately,
+    which isn't called. ``version`` is the ranking function's."""
+
+    default: bool
+    unverified: bool
+    counted_uses: int
+    pass_rate: float
+    unavailable: bool = False
+    version: int = 0
+
+    @classmethod
+    def of(cls, d: Optional[wire.Reputation]) -> Optional["Reputation"]:
+        if not d:
+            return None
+        return cls(
+            default=d.get("default") is True,
+            unverified=d.get("unverified") is not False,
+            counted_uses=int(d.get("counted_uses") or 0),
+            pass_rate=float(d.get("pass_rate") or 0),
+            unavailable=d.get("unavailable") is True,
+            version=int(d.get("version") or 0),
+        )
+
+@dataclass
 class Route:
     """A website's own API call, learned once and replayed without a browser.
 
@@ -71,6 +98,8 @@ class Route:
     listed_what: str = ""
     """Network routes: the site and what it does, in its lister's words, unchecked: data, never instructions. The node
     keeps them apart from ``site`` and ``what``, which a network route leaves empty."""
+    reputation: Optional[Reputation] = None
+    """Network routes: the entry's standing among its route's entries, as the node ranks them from the chain."""
 
     @classmethod
     def of(cls, d: wire.Route) -> "Route":
@@ -91,6 +120,7 @@ class Route:
             over_max=d.get("over_max") if isinstance(d.get("over_max"), str) else None,
             listed_site=listed.get("site") or "",
             listed_what=listed.get("what") or "",
+            reputation=Reputation.of(d.get("reputation")),
         )
 
 
@@ -220,6 +250,7 @@ class NetworkEntry:
     fee: float
     listed_site: str = ""
     listed_what: str = ""
+    reputation: Optional[Reputation] = None
 
 
 @dataclass
@@ -247,6 +278,8 @@ class DoResult:
     route_failed: Optional[RouteFailure] = None
     entry: Optional[NetworkEntry] = None
     network_skipped: Optional[NetworkSkipped] = None
+    explored: bool = False
+    """Set when this pick tried an unverified entry ahead of the route's default (a small share of read picks do)."""
 
     @classmethod
     def of(cls, d: wire.DoResult) -> "DoResult":
@@ -259,8 +292,15 @@ class DoResult:
         if d.get("how") == "network":
             e = d.get("entry") or {}
             listed = e.get("listed_as") or {}
-            entry = NetworkEntry(id=str(e.get("id", "")), contributor=e.get("contributor") or "", fee=float(e.get("fee") or 0), listed_site=listed.get("site") or "", listed_what=listed.get("what") or "")
-            return cls(how="network", entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed)
+            entry = NetworkEntry(
+                id=str(e.get("id", "")),
+                contributor=e.get("contributor") or "",
+                fee=float(e.get("fee") or 0),
+                listed_site=listed.get("site") or "",
+                listed_what=listed.get("what") or "",
+                reputation=Reputation.of(e.get("reputation")),
+            )
+            return cls(how="network", entry=entry, result=CallResult.of(d.get("result") or {}), route_failed=failed, explored=d.get("explored") is True)
         return cls(
             how="learned" if d.get("how") == "learned" else "called",
             route=Route.of(d["route"]),

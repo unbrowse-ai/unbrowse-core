@@ -8,6 +8,7 @@ import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
 import {Merkle} from "../utils/Merkle.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
+import {IIdentityRegistry} from "../../src/lean/Listings.sol";
 
 /// Drives Settlement and its pool the ways the network does: payers deposit and withdraw, two sponsors and a payer of
 /// its own grant fee credit, to payers with a deposit and to a new one with none, agents' lines are claimed (paid lines
@@ -643,7 +644,7 @@ contract SettlementInvariants is Test {
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(5_000 * one, 5_000 ether, 0, address(this));
-        s = new LeanSettlement(usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("inv-platform"), pool, TestZone.anchors(), 14);
+        s = new LeanSettlement(usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("inv-platform"), pool, TestZone.anchors(), 14, IIdentityRegistry(address(0)));
         h = new SettlementHandler(s, unb, usdc, pool);
         unb.transferOwnership(address(h));
         usdc.transferOwnership(address(h));

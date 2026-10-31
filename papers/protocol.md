@@ -285,7 +285,7 @@ Kinds (a) and (b) bind a host for both public and signed-in calls. A host's own 
 
 **R3.27** A payee's share vests 14 epochs before it can be withdrawn. A wallet whose bond is short has part of each claim withheld into its bond under the bond rules. *(contract)* (spec §33.2, §41.1; `Unb.withhold_pays_at_least_half`)
 
-**R3.28** Payees SHOULD claim within 2 epochs of a line being signed: a withdrawal requested by the payer is paid after that delay and only the lines claimed by then are paid ahead of it. *(client)* (whitepaper §10)
+**R3.28** Payees SHOULD claim within 2 epochs of a line being signed: a withdrawal requested by the payer is paid after that delay and only the lines claimed by then are paid ahead of it. Any node MAY submit a payer-signed voucher and its lines on the payer's behalf: the agent's signature authorises the claim, and the lines pay their own payees, never the submitter. *(client)* (whitepaper §10)
 
 ### 3.6 Currency and prices
 
@@ -425,7 +425,7 @@ This chapter fixes what a payer's report of a use counts for, how ratings become
 
 **R5.1** Each paid use MAY carry one rating, signed by the payer's agent key and recorded as feedback in the ERC-8004 Reputation Registry. Its `feedbackHash` MUST commit to the receipt line it rates; `tag2` is the route identifier. Clients and index nodes MUST ignore feedback that has no claimed receipt line behind it, so every counted rating cost a detail fee. Whether `tag1` is `verdict` or `rating` is OPEN (owner). *(client)* (spec §25.4, §27.1; whitepaper §10)
 
-**R5.2** The reputation of entry `r` is `ρ_r = Σ_k w(j_k)·δ^(t−t_k)·o_k / Σ_k w(j_k)·δ^(t−t_k)` over the set `K_r` of its revealed ratings and failed lines, each bound to a claimed receipt line. `o_k ∈ [0, 1]` is the rating, and `0` for a failed line. `w(j) = g(age_j, spend_j, spread_j)`, where spread is the number of distinct routes and sites the payer has paid for; `g` is increasing in each argument and zero for a payer with no record. The weight function `g` (not set) and the decay `δ` per epoch (not set) are OPEN (owner); the pilot fits them. An empty `K_r` is eligible for the exploration share on gaps. *(client)* (whitepaper A5; spec §27.1)
+**R5.2** The reputation of entry `r` is `ρ_r = Σ_k w(j_k)·δ^(t−t_k)·o_k / Σ_k w(j_k)·δ^(t−t_k)` over the set `K_r` of its revealed ratings and failed lines, each bound to a claimed receipt line. `o_k ∈ [0, 1]` is the rating, and `0` for a failed line. `w(j) = g(age_j, spend_j, spread_j)`, where spread is the number of distinct routes and sites the payer has paid for; `g` is increasing in each argument and zero for a payer with no record. Until the pilot fits them, clients use these defaults (`rating.payer_weight`, `rating.decay`, *client*, 31 October 2026, roadmap item 7). `g(age, spend, spread) = (s(age, 7)·s(spend, 0.5)·s(spread, 5))^(1/3)` with `s(x, h) = x/(x + h)`: age in epochs since the payer's first counted line, spend in USDC, and spread in distinct sites. Each is counted over the payer's lines before the epoch of the use being weighed, and only lines on entries of contributors the payer is not linked to (R5.18). So a payer earns weight only by paying contributors it is not linked to. `δ` = 0.5^(1/7) per epoch, a half-life of 7 epochs. A failure counted under R5.4 is weighted by the same `w(j)`. A claimed line counts as `o_k` = 1, and a line paid from fee credit is not a use (R3.35). An empty `K_r` is eligible for the exploration share on gaps. *(client)* (whitepaper A5; spec §27.1)
 
 **R5.3** A good rating on a paid line counts in shared reputation from any payer, weighted by `w(j)`. *(client)* (spec §29.1; whitepaper A5)
 
@@ -445,7 +445,7 @@ This chapter fixes what a payer's report of a use counts for, how ratings become
 
 **R5.9** The canary operator is a disclosed role, the platform at first, and a trust point: it knows which fetches are canaries. Canaries are paid from the platform's share of detail fees (5%); the split does not change. Who runs canaries later is OPEN (owner). (spec §47.1; whitepaper Annex D)
 
-**R5.10** A payer that misreports a canary (passes a known-bad response or fails a known-good one) has its `w(j)` cut and is refused the refund right by servers and contributors that apply the gate, for a period whose length (not set) is OPEN (owner). *(client)* (spec §47.1; whitepaper A5)
+**R5.10** A payer that misreports a canary (passes a known-bad response or fails a known-good one) has its `w(j)` cut and is refused the refund right by servers and contributors that apply the gate, for a period whose length (not set) is OPEN (owner). Until it is set, clients cut `w(j)` to zero for 30 epochs from the canary's epoch, the length of `refund.window`. A client counts a revealed canary set only after its epoch closes, only from the disclosed operator, and only when it matches the operator's first commitment for that epoch. A canary line never counts as a use of its entry. *(client)* (spec §47.1; whitepaper A5)
 
 ### 5.4 The refund gate, as it reads reports
 
@@ -467,9 +467,9 @@ This chapter fixes what a payer's report of a use counts for, how ratings become
 
 **R5.16** Among the entries of one route, each entry `r` has the weighted pass rate `θ̂_r = (a₀ + P_r) / (a₀ + b₀ + P_r + F_r)`, where `P_r` and `F_r` are the decayed, payer-weighted passes and non-passes, and `Beta(a₀, b₀)` is the prior with `a₀` = 2 and `b₀` = 2. Volume and share of picks never enter `θ̂_r`. Whether an entry's weighted evidence is capped, and where (not set), is OPEN (owner). *(client)* (spec §47.1; whitepaper A8)
 
-**R5.17** The incumbent default entry `i` keeps the default until, for a challenger `c`, a one-sided sequential test shows `P(θ_c − θ_i > δ)` at or above 95%, with `δ` = 0.02. Then `c` becomes the default. Otherwise, ties included, the entry with the earlier listing root stays. Adding passes to a challenger never makes it lose a switch it had won, and a better incumbent never makes switching easier. *(client)* (spec §47.1; `UnbLaunch.tie_goes_to_earlier`, `UnbLaunch.passes_never_lose_switch`, `UnbLaunch.higher_incumbent_harder`, `UnbLaunch.shrunkRate_mono`)
+**R5.17** The incumbent default entry `i` keeps the default until, for a challenger `c`, a one-sided sequential test shows `P(θ_c − θ_i > δ)` at or above 95%, with `δ` = 0.02. The test reads the two Beta posteriors, `Beta(a₀ + P, b₀ + F)`. It is run at the start of every epoch over the evidence of the epochs already closed, and replayed from the chain's first listing, so the incumbent is the chain's and not a client's. Only entries with at least 30 counted uses (R5.18) take part. The first entry to reach that floor becomes the default; with several at once, the one with the higher `θ̂`. A default that stops being live passes to the best entry still at the floor. Then `c` becomes the default. Otherwise, ties included, the entry with the earlier listing root stays. Adding passes to a challenger never makes it lose a switch it had won, and a better incumbent never makes switching easier. *(client)* (spec §47.1; `UnbLaunch.tie_goes_to_earlier`, `UnbLaunch.passes_never_lose_switch`, `UnbLaunch.higher_incumbent_harder`, `UnbLaunch.shrunkRate_mono`)
 
-**R5.18** Evidence for a switch (`P_c`, `F_c` in R5.17) counts only from payers not linked to the challenger's contributor within 2 hops of the payment graph. Uses whose evidence does not count never change the switch decision. If the pilot measures link recall for self-payers below 50%, switch evidence counts only from exploration picks. *(client)* (spec §47.1; `UnbLaunch.uncounted_uses_change_nothing`)
+**R5.18** Evidence for a switch (`P_c`, `F_c` in R5.17) counts only from payers not linked to the challenger's contributor within 2 hops of the payment graph. Until an audit is chosen (R6.13), clients build the graph from what the chain shows, with these edges. A claimed line runs from its payer to its entry's contributor. USDC sent between two wallets that have paid or listed on Settlement runs from the sender to the receiver. An agent key runs both ways with each wallet that authorised it or paid through it. A payer is linked to a contributor when it is the contributor, or the graph has a path from the contributor to it of at most 2 edges. The use being judged runs from the payer to the contributor, so paying a contributor never links a payer to it. Clients apply this to all of an entry's evidence, not only to switch evidence. Uses whose evidence does not count never change the switch decision. If the pilot measures link recall for self-payers below 50%, switch evidence counts only from exploration picks. *(client)* (spec §47.1; `UnbLaunch.uncounted_uses_change_nothing`)
 
 **R5.19** No hysteresis is applied to `θ̂` or to the switch. *(client)* (spec §46.1, §47.1)
 
@@ -1035,10 +1035,10 @@ Every protocol parameter, with its value, status, the date it was decided and th
 | `rating.rebuttal_window` | not set | open | 2026-10-27 | spec §47.1 item 4 | window for the shape-hash rebuttal (the simulation used 6 hours) |
 | `rating.escalation_start` | not set | open | 2026-10-27 | spec §47.1 item 6 | starting escalation bond for a re-run |
 | `rating.local_demotion` | 2 hours | client | 2026-10-20 | spec §29.1, Annex B | a failure or bad rating that does not count in shared reputation demotes the entry in the payer's own client this long |
-| `rating.canary_penalty` | not set | open | 2026-10-27 | spec §47.1, Annex B | how long a payer that misreports a canary has its rating weight cut and is refused the refund right |
+| `rating.canary_penalty` | not set | open | 2026-10-27 | spec §47.1, Annex B | how long a payer that misreports a canary has its rating weight cut and is refused the refund right; until set, clients cut the weight for 30 epochs (R5.10) |
 | `rating.declared_fault` | not set | open | 2026-10-27 | spec §47.1, Annex B | how soon after the first failure a declared fault counts, and how much less reputation it loses |
-| `rating.payer_weight` | not set | open | 2026-10-20 | spec §27.1, A5, Annex B | g: a payer's rating weight from its age, spend and spread; the pilot fits it |
-| `rating.decay` | not set | open | 2026-10-20 | spec A5, Annex B | δ: decay of a rating's weight per epoch; the pilot fits it |
+| `rating.payer_weight` | `(s(age,7)·s(spend,0.5)·s(spread,5))^(1/3)`, `s(x,h) = x/(x+h)`; 0 without a record | client | 2026-10-31 | spec §27.1, A5, Annex B; roadmap item 7 | g: a payer's rating weight from its age (epochs), spend (USDC) and spread (sites); the pilot fits it |
+| `rating.decay` | 0.5^(1/7) (half-life 7 epochs) | client | 2026-10-31 | spec A5, Annex B; roadmap item 7 | δ: decay of a rating's weight per epoch; the pilot fits it |
 | `ranking.switch_margin` | 0.02 | proposed | 2026-10-27 | spec §47.1 item 7 | δ: pass-rate margin a challenger must show over the default entry |
 | `ranking.switch_confidence` | 95% | proposed | 2026-10-27 | spec §47.1 item 7 | confidence of the one-sided sequential test |
 | `ranking.prior_a` | 2 | proposed | 2026-10-27 | spec A8 | Beta prior a₀ for the weighted pass rate |
@@ -1171,8 +1171,6 @@ Generated from `protocol/params.toml`: every parameter whose status is *open*.
 | `rating.escalation_start` | starting escalation bond for a re-run | spec §47.1 item 6 |
 | `rating.canary_penalty` | how long a payer that misreports a canary has its rating weight cut and is refused the refund right | spec §47.1, Annex B |
 | `rating.declared_fault` | how soon after the first failure a declared fault counts, and how much less reputation it loses | spec §47.1, Annex B |
-| `rating.payer_weight` | g: a payer's rating weight from its age, spend and spread; the pilot fits it | spec §27.1, A5, Annex B |
-| `rating.decay` | δ: decay of a rating's weight per epoch; the pilot fits it | spec A5, Annex B |
 | `ranking.evidence_cap` | cap on an entry's weighted uses in its pass rate (the simulation used 10) | spec A8 |
 | `bond.resize` | whether to re-size the bond's floor and opening price, which were sized for seat capture; the values stand until the owner decides | spec §51.3 |
 | `liveness.reports` | who reports that an entry served nothing, and how many payers' reports it takes | spec §51.3 |

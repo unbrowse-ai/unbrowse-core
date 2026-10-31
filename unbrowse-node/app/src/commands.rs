@@ -665,6 +665,16 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "board",
         run: |node, _| Box::pin(async move { out(board(node).await?) }),
     },
+    OwnerCommand {
+        name: "entries",
+        description: "Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's.",
+        input: || args(json!({ "site": s() }), &[]),
+        returns: || list(r("RouteEntries")),
+        web: Web::Sent,
+        sdk_ts: "entries",
+        sdk_py: "entries",
+        run: |node, a| Box::pin(async move { out(crate::api::entries(node, arg::<Option<String>>(a, "site")?.as_deref()).await?) }),
+    },
     // ---- the owner's hands on a site's browser: its live picture, clicks and keys passed on, and giving it back ----
     OwnerCommand {
         name: "hands",
@@ -759,6 +769,31 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "updateStatus",
         sdk_py: "update_status",
         run: |_, _| Box::pin(async move { out(update::status()) }),
+    },
+    OwnerCommand {
+        name: "update_now",
+        description: "Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way.",
+        input: none,
+        returns: || r("UpdateStatus"),
+        web: Web::Sent,
+        sdk_ts: "updateNow",
+        sdk_py: "update_now",
+        run: |node, _| {
+            Box::pin(async move {
+                let n = node.clone();
+                out(tokio::task::spawn_blocking(move || update::update_now(&n)).await.map_err(|e| e.to_string())??)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "restart",
+        description: "Restarts the node once no call is under way: into the newest release unpacked here, else the same one.",
+        input: none,
+        returns: || json!({ "type": "object", "properties": { "into": { "type": "string" } }, "required": ["into"], "additionalProperties": false }),
+        web: Web::Sent,
+        sdk_ts: "restart",
+        sdk_py: "restart",
+        run: |node, _| Box::pin(async move { out(serde_json::json!({ "into": update::restart(node)? })) }),
     },
     OwnerCommand {
         name: "choose_browser",
@@ -955,7 +990,10 @@ mod tests {
             ("agents_spend", "reads the chain"),
             ("claim_now", "reads and writes the chain"),
             ("board", "reads the chain"),
+            ("entries", "reads the chain"),
             ("hands_watch", "drives a browser"),
+            ("update_now", "reads the package registry"),
+            ("restart", "replaces the process it runs in"),
             ("hands_input", "drives a browser"),
             ("import_session", "reads the cookies of the browser on this machine"),
             ("choose_browser", "changes the browser every test on this machine launches"),

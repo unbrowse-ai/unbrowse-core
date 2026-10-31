@@ -35,6 +35,8 @@ Already done in the same spirit:
 
 ## 1. Watchtowers for unclaimed lines
 
+**Status: built** (branch `watchtower`). Tests: `watchtower::tests::a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes`, `crates/net/tests/towers.rs`, and the landing `test/tower.test.mjs`.
+
 - **From:** Lightning watchtowers. These act for a party who is offline, using material that party handed over in
   advance.
 - **Problem:**
@@ -88,6 +90,13 @@ Already done in the same spirit:
   - A 13.x release reaches npm.
   - `unbrowse update` and `unbrowse restart` exist and work.
 - **Spec:** none. The update path is off-chain.
+- **Status: built** (branch `signed-updates`). `update.rs` checks root, targets and timestamp from `@unbrowse/updates`,
+  written by `.github/scripts/updates.mjs`; `unbrowse update` and `unbrowse restart` are `update_now` and `restart`.
+  Tests: `expired_timestamp_metadata_is_refused`, `a_rotated_root_is_followed`, `rolled_back_metadata_is_refused`,
+  `a_newer_release_is_fetched_checked_and_unpacked` (a channel moved back isn't followed) and
+  `the_node_reads_the_metadata_the_release_script_signs` in `update.rs`; `.github/scripts/test/updates.test.mjs`; the
+  launchers' routing in `cli.test.mjs` and `test_cli.py`. A 13.x release reaches npm once the owner does the npm steps
+  in [OPERATIONS.md §10](OPERATIONS.md#10-known-gaps): the workflow side is fixed.
 
 ## 3. Per-peer budgets and serving slots
 
@@ -209,6 +218,17 @@ Already done in the same spirit:
   - Unverified entries still get explored.
 - **Spec:** §5 rules move from not built to built, with the score formula written into the spec where §5 leaves it
   OPEN.
+- **Status: built** (branch `reputation`). `rank/reputation.rs` (`standings`, `order`, `beats`, `demote`), read from the
+  chain by `chain::reputation_history` up to the finalized block and used by `api.rs` `network_goal` (the pick) and
+  `merged` (search). A payer is linked to a contributor that reaches it in 2 hops of the payment graph: claimed lines,
+  USDC sent between Settlement's wallets, and agent keys. Standing is earned only by paying strangers. Failures count
+  only through the `Personhood` hook, which verifies nobody yet. Canaries are checked against the operator's
+  commitment once Settlement records them. Search answers carry `reputation`, and the owner command `entries` feeds
+  "Routes on the network" on both windows' Leaderboard. Formula and parameters are in
+  [SHARING.md §7](SHARING.md#7-which-entry-is-picked-reputation-from-paid-passed-uses). Tests in `rank/reputation.rs`:
+  `the_default_follows_passed_independent_use`, `a_sybil_ring_paying_itself_does_not_move_the_default` and
+  `unverified_entries_still_get_explored`, with the Anvil test `the_chain_shows_each_use_key_and_send_reputation_reads`
+  in `chain.rs`.
 
 ## 8. A second way to prove a domain
 
@@ -270,6 +290,11 @@ Already done in the same spirit:
   - A canary release reaches only canary nodes.
   - A halt stops the rollout.
 - **Spec:** none.
+- **Status: built** (branch `signed-updates`). `GET /v1/health` (`health.rs`), the join gate in `main.rs`
+  `join_peers` (`health::to_join`), channels and the halt in `update.rs` (`choose`, `bucket`), `updates.yml`.
+  Tests: `a_node_with_no_settlement_is_alive_but_not_ready_and_does_not_serve` (Anvil) and
+  `a_node_whose_chain_has_not_started_is_alive_but_not_ready` in `health.rs`; `a_canary_release_reaches_only_canary_nodes`,
+  `a_canary_share_picks_the_same_nodes_and_about_that_many` and `a_halt_stops_the_rollout` in `update.rs`.
 
 ---
 

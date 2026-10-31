@@ -6,12 +6,16 @@ import {UNB} from "../src/lean/UNB.sol";
 import {USDC} from "../src/lean/USDC.sol";
 import {UnbPool} from "../src/lean/Pool.sol";
 import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
+import {IIdentityRegistry} from "../src/lean/Listings.sol";
 import {UnbrowseAccount} from "../src/lean/UnbrowseAccount.sol";
 
 /// @notice Deploys the test USDC and UNB, a stand-in UNB/USDC pool seeded from the deployer's faucets, the lean
 ///         Settlement (spec §27) on that pool, with its DNSSEC verifier on the IANA root anchors, and the EIP-7702
 ///         delegate nodes' keys point at for sponsored writes, to a devnet, such as the node app's local Anvil. The
 ///         deployer owns the test tokens' faucets and receives the platform share; Settlement gives it no other power.
+///
+///   IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry, whose owners sign listings (R2.15); unset, a listing
+///   names its contributor by wallet, as on a devnet with no registry.
 ///
 ///   forge script script/DeployLean.s.sol --rpc-url http://127.0.0.1:8545 --broadcast \
 ///     --private-key <anvil key>
@@ -46,7 +50,8 @@ contract DeployLean is Script {
         unb.approve(address(pool), SEED);
         pool.addLiquidity(SEED, SEED, 0, msg.sender);
         settlement = new LeanSettlement(
-            usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool, ROOT_ANCHORS, ESCROW_WAIT
+            usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool, ROOT_ANCHORS, ESCROW_WAIT,
+            IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0)))
         );
         delegate = new UnbrowseAccount();
         vm.stopBroadcast();
@@ -55,6 +60,7 @@ contract DeployLean is Script {
         console.log("Pool:", address(pool));
         console.log("FixedDNSSEC:", settlement.dnssec());
         console.log("LeanSettlement:", address(settlement));
+        console.log("Listings:", address(settlement.listings()));
         console.log("UnbrowseAccount:", address(delegate));
     }
 }

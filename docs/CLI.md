@@ -33,8 +33,7 @@ it). It prints, among its log lines:
 unbrowse-node: agents and the window reach this node at 127.0.0.1:7788
 ```
 
-To restart it, stop it and run it again. Several commands below say "`unbrowse restart` now"; there is no such
-command yet in `unbrowse` (§3), so stop the node (or quit the app) and start it.
+To restart it, `unbrowse restart` (below). It answers `GET /v1/health` meanwhile (§5).
 
 Every command below except the node itself runs and exits. Those that change a setting write
 `~/.unbrowse/settings.json`; a running node reads most settings again on every pass, and the command says when one
@@ -79,6 +78,15 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | `network on` | Joins the peer network as soon as the running node sees it |
 | `network off` | Stays off the peer network from the next start ([NETWORK.md §10](NETWORK.md#10-opting-out)) |
 | `network light` \| `network full` | Light mode on or off from the next start: only asks the network, seeds no fetched body ([NETWORK.md §8](NETWORK.md#8-seeding-light-mode-and-the-dark-set)) |
+
+### update and restart
+
+| Command | What it does and prints |
+|---|---|
+| `update` | **Running node:** checks for a newer release on its channel now, whether or not updates are on, and restarts into it once no call is under way; prints the version ready, "up to date", or that the rollout is halted. With no node running it fetches and checks the release here, and the node runs it at its next start. A build from source refuses ([guides/updates.md](guides/updates.md)) |
+| `update channel` | The channel the node updates on: the one the owner picked, or `auto` |
+| `update channel stable\|canary\|auto` | Picks it; `auto` lets a hash of the node's identity place it |
+| `restart` | **Running node:** restarts once no call is under way, into the newest release unpacked here, else the same one; settings read at start (the chain, the peer network) take effect. Says so when no node runs |
 
 ### passkey
 
@@ -178,7 +186,7 @@ password is the window's alone.
 |---|---|
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window |
-| `unbrowse agent`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
+| `unbrowse agent`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
@@ -239,10 +247,11 @@ and both SDKs read that file, so a primitive added fails them until each surface
 MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and
 `tools/call`.
 
-Three routes are not primitives:
+Four routes are not primitives:
 
 | Route | What it is |
 |---|---|
+| `GET /v1/health` | Whether the node is alive and whether it is ready: `{alive, ready, checks}`, each of `chain`, `settlement`, `keys`, `identity` and `network` with `ok` and a line saying what it is or why not (`health.rs`). Always 200 while the node answers; `ready` is every check ok. The node joins the peer network, where it announces and serves, only once its chain, Settlement and key are ready. No token needed |
 | `GET /v1/node/proof?challenge=<32 bytes, hex>` | The node proving it is the node a client means: the owner's key signs the challenge with the port, and each live agent's token answers it. No token needed |
 | `POST /v1/remote/receipt` | A payer's node sends a passed line for a body this node served, to keep and claim (`network::accept_receipt`) |
 | `POST /v1/remote/call/{id}` | Retired: answers an older node with the reason. A caller fetches the body and runs it itself now |
@@ -312,7 +321,7 @@ JPEG. An unknown command is refused.
 | `hold_route` | `{id, on}` | Holds or releases a route on chain |
 | `routes_on_chain` | | Each route's listing, fee and hold as the chain has them |
 | `agents_spend` | | Each agent's spend this epoch against its cap |
-| `claim_now` | | Claims every line at once |
+| `claim_now` | | Claims every line at once, the lines it holds as a watchtower for other payers included |
 | `board` | | The leaderboard |
 | `hands` | | Pages the owner can take |
 | `hands_watch` | `{site}` | Starts the live picture of a site's page |
@@ -323,7 +332,9 @@ JPEG. An unknown command is refused.
 | `choose_browser` | `{path}` | Picks one |
 | `download_browser` | | Downloads Chrome for Testing |
 | `import_session` | `{host}` | `session import <host>` |
-| `update_status` | | The running and newest versions |
+| `update_status` | | The running and newest versions, the channel, and any halt |
+| `update_now` | | `update`: checks now and restarts into a newer release |
+| `restart` | | `restart` |
 
 The native window's bridge (`unbrowse-node/window/src/door.zig`) passes on only commands in this list;
 `every_command_the_bridge_passes_on_is_one_the_node_answers` in `main.rs` checks it.
