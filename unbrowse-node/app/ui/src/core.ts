@@ -162,6 +162,8 @@ export type {
   Agent,
   AgentSpend,
   BoardRow,
+  EntryStanding,
+  RouteEntries,
   CallEvent,
   ChainStatus,
   Deployment,
