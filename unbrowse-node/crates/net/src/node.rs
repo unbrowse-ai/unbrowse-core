@@ -1179,7 +1179,8 @@ struct State {
     connecting: HashMap<PeerId, Vec<oneshot::Sender<Reached>>>,
     /// The keys this node holds a provider record of each peer's under, so a peer that leaves takes every one.
     recorded: HashMap<PeerId, HashSet<RecordKey>>,
-    /// Peers that said they were leaving, and when. One counts again only once it connects anew and is admitted again.
+    /// Peers that said they were leaving, and when. One counts again only once it opens a connection after saying so and
+    /// is admitted again.
     left: HashMap<PeerId, Instant>,
     /// The node is leaving: it announces nothing more.
     stopping: bool,
@@ -2012,13 +2013,13 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 swarm.add_external_address(address);
             }
         }
-        SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => {
+        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
             st.last_seen.insert(peer_id, Instant::now());
-            // A peer that said it was leaving and connects anew, its old connections gone, is back: it is judged
-            // afresh like any peer met.
-            if num_established.get() == 1 {
-                st.left.remove(&peer_id);
-            }
+            // A peer that said it was leaving and opens a connection after it said so is back, and is judged afresh
+            // like any peer met. Its old connections may not have closed yet: a node that stops and starts again at
+            // once can connect before this node has noticed the old connections end, and waiting for them to go
+            // would leave it turned away for a record's life.
+            st.left.remove(&peer_id);
             st.reached(&peer_id, Reached::Yes);
             recount(swarm, st, &peer_id);
             if st.standing(&peer_id).is_none() {
