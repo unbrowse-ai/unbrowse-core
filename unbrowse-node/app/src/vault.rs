@@ -146,6 +146,7 @@ impl Keep {
                 let other = match slot {
                     Slot::Password => entry(!self.dev, site, account),
                     Slot::Code => code_entry(!self.dev, site, account),
+                    Slot::Card => card_entry(!self.dev, account),
                 }?;
                 let secret = other.get_password().map_err(|e| e.to_string())?;
                 // Kept where this build keeps its own from now on: macOS asks the owner each time a binary it hasn't
