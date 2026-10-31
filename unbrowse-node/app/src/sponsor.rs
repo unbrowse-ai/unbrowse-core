@@ -62,7 +62,8 @@ pub enum Write {
     Identity,
     /// Setting its on-chain metadata: where its node is, and the block that registered it.
     Metadata,
-    /// Its first deposit, with the approval it draws on.
+    /// Its first deposit: one call under USDC's EIP-3009 authorisation (`depositWithAuthorization`), or, from a node
+    /// built before it, `deposit` with the approval it draws on.
     Deposit,
 }
 
@@ -83,12 +84,15 @@ impl Write {
 }
 
 /// Which of the three writes a batch of calls is, by the functions in it (as the sponsor reads it, `kindOf` in the
-/// site's worker): a registration, with or without metadata beside it; metadata alone; or a deposit, with or without
-/// its approval. `None` for anything else.
+/// site's worker): a registration, with or without metadata beside it; metadata alone; or a deposit, by authorisation
+/// alone, or with or without its approval. `None` for anything else.
 pub fn kind_of(names: &[&str]) -> Option<Write> {
     let only = |allowed: &[&str]| names.iter().all(|n| allowed.contains(n));
     if names.contains(&"register") {
         return only(&["register", "setMetadata", "setAgentURI"]).then_some(Write::Identity);
+    }
+    if names == ["depositWithAuthorization"] {
+        return Some(Write::Deposit);
     }
     if names.contains(&"deposit") {
         return only(&["deposit", "approve"]).then_some(Write::Deposit);
@@ -244,6 +248,13 @@ pub fn tower_url() -> Option<String> {
 
 static TERMS: Mutex<Option<(String, Instant, Result<Terms, String>)>> = Mutex::new(None);
 
+/// Whether the sponsored start is on: `UNBROWSE_SPONSOR=1` (or `on`, `true`). Off by default: the site runs no sponsor
+/// today and the owner is deciding whether to keep it, so a node asks for nothing at sign-in and sends every write
+/// itself. This is the one switch: off, no write is offered to the sponsor and no sign-in waits on one.
+pub fn on() -> bool {
+    matches!(std::env::var("UNBROWSE_SPONSOR").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Ok("1" | "on" | "true" | "yes"))
+}
+
 /// The sponsor's terms for the live network the node is on, read at most every few minutes and checked against the
 /// network's own file (`Terms::check`).
 pub async fn terms() -> Result<Terms, String> {
@@ -271,6 +282,11 @@ pub async fn terms() -> Result<Terms, String> {
 /// The code an account delegated to `delegate` under EIP-7702 carries.
 fn delegation_code(delegate: Address) -> Vec<u8> {
     [&[0xef, 0x01, 0x00][..], delegate.as_slice()].concat()
+}
+
+/// The delegate an account's code points at under EIP-7702 (`0xef0100 ‖ delegate`), if it is a delegation.
+pub fn delegated_to(code: &[u8]) -> Option<Address> {
+    (code.len() == 23 && code.starts_with(&[0xef, 0x01, 0x00])).then(|| Address::from_slice(&code[3..]))
 }
 
 /// Whether `who`'s code is a delegation to `delegate`.
@@ -332,6 +348,9 @@ fn used_up(kind: Write, left: &[Write]) -> String {
 /// sent here: on the devnet, and for any call that isn't one of the three writes', it answers at once without asking
 /// the sponsor.
 pub async fn offer(me: Address, calls: &[(Address, U256, Bytes)]) -> Result<Write, String> {
+    if !on() {
+        return Err("the sponsor is off (UNBROWSE_SPONSOR)".into());
+    }
     let l = chain::live().ok_or("sponsored writes are for a live network")?;
     // Asked of every write: one that can't be part of the three, or a node whose three are made, never waits on the
     // sponsor's terms.
@@ -391,13 +410,13 @@ where
     Ok((to, req.value.unwrap_or_default(), call.calldata().clone()))
 }
 
-/// Whether a call could be part of one of the three writes at all, by its function alone: the identity's three and the
-/// deposit with its approval. The sponsor's own list says which contracts; this only spares every other write a wait.
+/// Whether a call could be part of one of the three writes at all, by its function alone: the identity's three, the
+/// authorised deposit, and the older deposit with its approval. The sponsor's own list says which contracts; this only spares every other write a wait.
 fn may_be_one(data: &[u8]) -> bool {
     use alloy::sol_types::SolCall;
     use crate::erc8004::IdentityRegistry as R;
     let Some(selector) = data.get(..4) else { return false };
-    [R::registerCall::SELECTOR, R::setMetadataCall::SELECTOR, R::setAgentURICall::SELECTOR, chain::USDC::approveCall::SELECTOR, chain::LeanSettlement::depositCall::SELECTOR]
+    [R::registerCall::SELECTOR, R::setMetadataCall::SELECTOR, R::setAgentURICall::SELECTOR, chain::USDC::approveCall::SELECTOR, chain::LeanSettlement::depositCall::SELECTOR, chain::LeanSettlement::depositWithAuthorizationCall::SELECTOR]
         .iter()
         .any(|s| s.as_slice() == selector)
 }
@@ -740,6 +759,8 @@ mod tests {
         assert_eq!(kind_of(&["register", "setMetadata", "setAgentURI"]), Some(Write::Identity));
         assert_eq!(kind_of(&["setMetadata", "setMetadata", "setAgentURI"]), Some(Write::Metadata));
         assert_eq!(kind_of(&["approve", "deposit"]), Some(Write::Deposit));
+        assert_eq!(kind_of(&["depositWithAuthorization"]), Some(Write::Deposit), "a deposit by authorisation, no approval");
+        assert_eq!(kind_of(&["depositWithAuthorization", "approve"]), None, "an approval rides only with `deposit`");
         assert_eq!(kind_of(&["approve"]), None, "an approval only rides with its deposit");
         assert_eq!(kind_of(&["register", "deposit"]), None, "two writes");
         assert_eq!(kind_of(&[]), None);
@@ -760,7 +781,8 @@ mod tests {
         assert_eq!((n.writes, n.usdc), (3, None));
     }
 
-    /// The calls the three writes are made of: the identity's on the registry, and the deposit with its approval.
+    /// The calls the three writes are made of: the identity's on the registry, and the deposit, by authorisation or with
+    /// its approval.
     fn the_allowlist(settlement: Address, usdc: Address) -> Vec<(Address, [u8; 4], &'static str)> {
         let reg = arc::ARC_TESTNET.identity;
         vec![
@@ -769,6 +791,7 @@ mod tests {
             (reg, R::setAgentURICall::SELECTOR, "setAgentURI(uint256,string)"),
             (usdc, chain::USDC::approveCall::SELECTOR, "approve(address,uint256)"),
             (settlement, S::depositCall::SELECTOR, "deposit(uint256)"),
+            (settlement, S::depositWithAuthorizationCall::SELECTOR, "depositWithAuthorization(address,address,uint256,uint256,bytes32,bytes)"),
         ]
     }
 
@@ -806,7 +829,7 @@ mod tests {
         let anvil = testchain::Anvil::start(net.chain_id).await;
         anvil.with_registry().await;
         let circle = chain::stand_in_usdc(&anvil.url(), net.usdc, 6).await;
-        let _env = testchain::Env::set(&[("UNBROWSE_CHAIN", net.name.into()), ("UNBROWSE_RPC", anvil.url())]);
+        let _env = testchain::Env::set(&[("UNBROWSE_CHAIN", net.name.into()), ("UNBROWSE_RPC", anvil.url()), ("UNBROWSE_SPONSOR", "1".into())]);
         forget_terms();
 
         // The operator deploys the network's contracts and its delegate, and records them in the network's file.

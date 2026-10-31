@@ -942,7 +942,9 @@ mod tests {
                            { "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }] }] }
         }))
         .unwrap();
-        store::save_route(&route).unwrap();
+        // Learned after a's owner signed in: listing needs the sign-in (R1.35).
+        crate::testchain::sign_in(&a);
+        store::save_route(&store::Route { local: Some(false), ..route.clone() }).unwrap();
         crate::list_route(&a, "route-flights".into()).await.expect("a lists its route");
         let body = crate::recipe::canonical(&crate::recipe::of_route(&route).unwrap());
         let content_id = crate::recipe::content_id(&body);
