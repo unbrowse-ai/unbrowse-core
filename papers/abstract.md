@@ -16,7 +16,7 @@ Agents pay per use in USDC, a dollar stablecoin, never in UNB; the client sugges
 
 - **Bond.** A wallet that lists routes locks one refundable bond (floor 50,000 UNB). Bounty rewards fill it first, then 50% of each dollar claim, swapped into UNB. Provable fraud burns it.
 - **Bounties.** A caller posts USDC for a missing route; on delivery it is swapped for UNB and 90% goes to the builder. In the first 12 months the founder posts bounties from the reserve: 50,000 UNB per accepted route.
-- **Onboarding and the burn.** The reserve pays newcomers' first writes and trial credits. 5% of every fee and bounty buys UNB and destroys it.
+- **Onboarding and the burn.** The reserve pays the gas of newcomers' first writes. 5% of every fee and bounty buys UNB and destroys it.
 
 UNB carries no vote. Holding it is how a wallet stakes, and each wallet's bond grows with the fees it earns. Paid use burns UNB and supply only falls, so UNB can appreciate as use grows; it can also fall, and nothing promises a price.
 

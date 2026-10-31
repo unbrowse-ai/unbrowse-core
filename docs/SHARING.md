@@ -294,7 +294,7 @@ trusted for a score and two nodes on one chain pick the same default (R5.20; the
 **What counts.**
 
 - **A use** is a claimed line, paid from a deposit. Settlement claims only passed lines, so every claim is a passed
-  use. A credit line pays nobody (R3.35), so it is no use.
+  use.
 - **A linked payer counts for nothing** (R5.18). A payer is linked to a contributor when it is the contributor, or the
   payment graph has a path of at most 2 edges from the contributor to it. The edges are what the chain shows:
   - a claimed line runs from its payer to the entry's contributor;

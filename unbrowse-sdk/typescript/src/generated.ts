@@ -146,6 +146,7 @@ export type Funding = {
   short: GasShort | null;
   funds: "waiting" | "arrived" | "timed_out" | null;
   site: string;
+  address: string;
   sponsor: SponsorStatus | null;
 };
 export type GasShort = { have: number; need: number; why: string; chain_id: number };
@@ -307,7 +308,7 @@ export type Route =
 export type RouteChain = { id: string; listed: boolean; live: boolean; fee: number; held: boolean };
 export type RouteEntries = { site: string; what: string; default: string | null; entries: EntryStanding[] };
 export type RouteFailure = { route_id: string; error: string | null } | { entry_id: string; error: string | null };
-export type RouteInput = { name: string; default: string | null; secret: boolean };
+export type RouteInput = { name: string; default: string | null; secret: boolean; kind?: "text" | "file" };
 export type Session = { host: string; cookies: number; updated: number | null };
 export type Settings = {
   map_while_browsing: boolean;
@@ -361,11 +362,14 @@ export type SponsorStatus = {
   site: string;
   enabled: boolean;
   delegated: boolean;
-  credit_usdc: number | null;
-  budget_usdc: number | null;
-  budget_left_usdc: number | null;
+  signed_up: boolean | null;
   writes: number;
-  pays_for: string[] | null;
+  writes_used: number;
+  writes_left: number;
+  left: ("identity" | "metadata" | "deposit")[];
+  deposit_floor_usdc: number;
+  deposited_usdc: number | null;
+  fund_usdc: number | null;
   refused: string | null;
   error: string | null;
 };
@@ -403,7 +407,6 @@ export type Wallet = {
   held: number;
   unb_held: number;
   deposit: number;
-  credit: number;
   pending_withdrawal: number;
   withdraw_epoch: number;
   bond_filled: number;

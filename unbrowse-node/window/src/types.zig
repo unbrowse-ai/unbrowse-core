@@ -271,9 +271,9 @@ pub const ShareRoute = struct {
 pub const ShareStatus = struct { mode: []const u8 = "used", per_day: f64 = 0, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
 /// What the node's key lacks for gas on a live chain.
 pub const GasShort = struct { have: f64 = 0, need: f64 = 0, why: []const u8 = "", chain_id: f64 = 0 };
-/// Where the node stands with the site's sponsor: whether its key is set up for sponsored writes, its fee credit and
-/// the gas budget the sponsor has left for it.
-pub const Sponsor = struct { enabled: bool = false, delegated: bool = false, credit_usdc: ?f64 = null, budget_usdc: ?f64 = null, budget_left_usdc: ?f64 = null, @"error": ?[]const u8 = null };
+/// Where the node stands with the site's sponsor: whether its key is set up for sponsored writes, how many of its three
+/// are left, the deposit it keeps and has, and about how much USDC to send for the rest.
+pub const Sponsor = struct { enabled: bool = false, delegated: bool = false, writes: u32 = 3, writes_left: u32 = 0, deposit_floor_usdc: f64 = 0, deposited_usdc: ?f64 = null, fund_usdc: ?f64 = null, @"error": ?[]const u8 = null };
 /// Whether the node needs the sponsored start: `short` is null on the devnet and whenever its own key can pay, and
 /// `sponsor` says where it stands with the sponsor on a live chain.
 pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, funds: ?[]const u8 = null, sponsor: ?Sponsor = null };
