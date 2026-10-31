@@ -7,6 +7,8 @@
 //! - `reach`: which of a node's addresses another machine could dial, and so are published.
 //! - `body`: route bodies by content id: the key their providers are recorded under, and `/unbrowse/body/1`, where a
 //!   caller asks a provider for one, paying for it. Bodies are opaque bytes here.
+//! - `budget`: what the node does for each peer, bounded: a token bucket per peer and protocol, and serving slots
+//!   that go to the peers that pay for bodies first, with one kept for a newcomer.
 //! - `providers`: which of a body's providers a caller still tries, on R7.20's doubling schedule, kept across restarts.
 //! - `tower`: `/unbrowse/tower/1`, where a node hands a peer the signed vouchers and lines it would have claimed, so
 //!   the peer can claim what is still unclaimed as the window closes. The lines are opaque bytes here.
@@ -17,6 +19,7 @@
 mod antithesis;
 pub mod admission;
 pub mod body;
+mod budget;
 pub mod node;
 pub mod position;
 pub mod providers;
