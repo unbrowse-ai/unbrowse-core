@@ -10,6 +10,7 @@ finds the rest through a Kademlia table keyed by site, and each route's body by 
 | `position` | Where a node sits in the table. A node's position must start with bits drawn from its identity and the hash of the block that registered it, so it can't grind keys to sit next to one site's key |
 | `admission` | Which peers count: the registry lists the peer ID under the identity it names, and the peer sits where that identity's node must |
 | `body` | Route bodies as opaque bytes: the key a body's providers are recorded under, `/unbrowse/body/<content id>`, and `/unbrowse/body/1`, where a caller asks a provider for one and pays for it |
+| `budget` | What the node does for each peer, bounded: a token bucket per peer and protocol (listings, bodies, Kademlia streams), with peers that failed admission sharing one more; serving slots that go to the peers that paid for bodies first, with one kept for a newcomer; a refusal at once past any of them |
 | `providers` | Which of a body's providers a caller still tries: one that failed is set aside for that body on the doubling schedule, `min(2^(k-1), 32)` epochs on its `k`-th failure; kept on disk across restarts (`Providers::open`, `load_kept`, `save_kept`) |
 | `tower` | `/unbrowse/tower/1`: a node hands a peer one stream's signed running voucher and lines, as opaque bytes, for the peer to claim if the node doesn't; the peer's node keeps them through the `Towers` trait (`Net::start_with`) or says why not (`HandError::Refused`). 256 KiB a hand-over, 8 checked at once, each peer a burst of 16 then one every 5 s |
 | `node` | The running swarm, and the handle the node uses: `provide` a site, `find` a site's listings; `provide_body`, `find_body_providers`, `fetch_body`; `hand_over`; `stop`, a clean goodbye; the table's own liveness check |
@@ -52,7 +53,7 @@ The wire is bytes, not JSON. Its bounds:
 | Body | 64 KiB. A provider's node refuses to send a larger one; a caller reads one byte past the bound and stops (`FetchError::TooLarge`) |
 | Refusal reason | 512 bytes, cut |
 | Caller's wait | 15 s; the provider's store gets 10 s of it, so a slow store is a refusal, not a silence |
-| Asks answered | 16 at once from all peers; each peer a burst of 20, then one a second, admitted or not (R7.26) |
+| Asks answered | each peer a burst of 20, then one a second, admitted or not (R7.26); 16 at once, the next free slot to the peers that paid most, one kept for a newcomer (`budget`) |
 
 ## Who gets in
 
@@ -64,12 +65,14 @@ routing table takes peers only by hand (`BucketInserts::Manual`) and provider re
 - the registry lists that peer ID under the identity it named;
 - its index is below `nodes_per_identity`, and its position starts with the identity's target bits.
 
-A peer that fails can still ask questions; it never enters a routing table and its provider records are dropped.
+A peer that fails can still ask questions, within a budget all such peers share (`budget`); it never enters a routing
+table and its provider records are dropped.
 
 ## Joining
 
 The saved routing table first; the registry's seeds only if none of those peers counts any more; then a lookup of the
-node's own ID, which fills its buckets. The registry is a trait: the node implements it with ERC-8004 identities and
+node's own ID, which fills its buckets. Every dial the node makes opens a port of its own, so two nodes that dial each
+other at the same moment, as nodes that boot together do, get two connections rather than one neither can secure. The registry is a trait: the node implements it with ERC-8004 identities and
 their metadata (`app/src/erc8004.rs`), and with a folder of node ads on a devnet that forks nothing.
 
 ## Being reached

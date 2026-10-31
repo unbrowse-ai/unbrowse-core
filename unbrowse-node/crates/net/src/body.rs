@@ -5,13 +5,12 @@
 //! - The key a body's providers are recorded under: `/unbrowse/body/<content id>`.
 //! - `/unbrowse/body/1`: a caller asks one provider for a body by content id, with a payment the provider's node
 //!   judges; the answer is the body or a refusal with its reason.
-//! - The bounds both sides hold to, and the per-peer rate a node answers at.
+//! - The bounds both sides hold to. The per-peer rate a node answers at, and its slots, are `budget`'s.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::prelude::*;
 use libp2p::kad::RecordKey;
@@ -232,50 +231,6 @@ impl libp2p::request_response::Codec for BodyCodec {
     }
 }
 
-/// How often one peer may ask this node for bodies: a burst, then a steady rate. Bodies are served to any peer that
-/// pays, admitted or not (R7.26 lets a peer that fails still ask, rate-limited), so the bound is per peer.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Rate {
-    pub burst: f64,
-    pub per_second: f64,
-    /// Peers tracked at once. Past it, a peer not yet tracked waits until one has gone quiet.
-    pub peers: usize,
-}
-
-pub(crate) const BODY_RATE: Rate = Rate { burst: 20.0, per_second: 1.0, peers: 1024 };
-
-/// Each peer's allowance, as a bucket refilled at `per_second` up to `burst`.
-pub(crate) struct PerPeer {
-    rate: Rate,
-    buckets: HashMap<PeerId, (f64, Instant)>,
-}
-
-impl PerPeer {
-    pub(crate) fn new(rate: Rate) -> PerPeer {
-        PerPeer { rate, buckets: HashMap::new() }
-    }
-
-    /// Whether `peer` may ask now; an ask taken spends one from its allowance.
-    pub(crate) fn take(&mut self, peer: PeerId, now: Instant) -> bool {
-        let rate = self.rate;
-        let level = |(tokens, at): (f64, Instant)| (tokens + now.saturating_duration_since(at).as_secs_f64() * rate.per_second).min(rate.burst);
-        if !self.buckets.contains_key(&peer) && self.buckets.len() >= rate.peers {
-            // A peer whose allowance has refilled is one the bucket no longer needs to remember.
-            self.buckets.retain(|_, b| level(*b) < rate.burst);
-            if self.buckets.len() >= rate.peers {
-                return false;
-            }
-        }
-        let tokens = self.buckets.get(&peer).map(|b| level(*b)).unwrap_or(rate.burst);
-        if tokens < 1.0 {
-            self.buckets.insert(peer, (tokens, now));
-            return false;
-        }
-        self.buckets.insert(peer, (tokens - 1.0, now));
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,21 +288,5 @@ mod tests {
         assert_eq!(BodyAnswer::of(Ok(vec![1; 3])), BodyAnswer::Ok { body: vec![1; 3] });
         let BodyAnswer::Refused { reason } = BodyAnswer::of(Err("é".repeat(MAX_REASON_BYTES))) else { panic!() };
         assert!(reason.len() <= MAX_REASON_BYTES && reason.chars().all(|c| c == 'é'));
-    }
-
-    #[test]
-    fn a_peer_asks_at_its_rate_and_others_keep_theirs() {
-        let rate = Rate { burst: 3.0, per_second: 1.0, peers: 2 };
-        let mut limit = PerPeer::new(rate);
-        let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
-        let t = Instant::now();
-        assert!((0..3).all(|_| limit.take(a, t)), "a burst");
-        assert!(!limit.take(a, t), "past the burst");
-        assert!(limit.take(b, t), "another peer's allowance is its own");
-        assert!(!limit.take(c, t), "past the peers tracked, while every tracked one is still spending");
-        assert!(limit.take(a, t + Duration::from_secs(1)), "one more a second later");
-        assert!(!limit.take(a, t + Duration::from_secs(1)));
-        // Once the tracked peers' allowances have refilled, they are forgotten and c is tracked in their place.
-        assert!(limit.take(c, t + Duration::from_secs(10)));
     }
 }
