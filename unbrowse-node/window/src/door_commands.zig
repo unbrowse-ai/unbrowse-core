@@ -23,6 +23,7 @@ pub const sent = [_][]const u8{
     "delist_route",
     "deposit",
     "download_browser",
+    "entries",
     "faucet",
     "forget_session",
     "funding",

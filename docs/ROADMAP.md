@@ -216,6 +216,17 @@ Already done in the same spirit:
   - Unverified entries still get explored.
 - **Spec:** §5 rules move from not built to built, with the score formula written into the spec where §5 leaves it
   OPEN.
+- **Status: built** (branch `reputation`). `rank/reputation.rs` (`standings`, `order`, `beats`, `demote`), read from the
+  chain by `chain::reputation_history` up to the finalized block and used by `api.rs` `network_goal` (the pick) and
+  `merged` (search). A payer is linked to a contributor that reaches it in 2 hops of the payment graph: claimed lines,
+  USDC sent between Settlement's wallets, and agent keys. Standing is earned only by paying strangers. Failures count
+  only through the `Personhood` hook, which verifies nobody yet. Canaries are checked against the operator's
+  commitment once Settlement records them. Search answers carry `reputation`, and the owner command `entries` feeds
+  "Routes on the network" on both windows' Leaderboard. Formula and parameters are in
+  [SHARING.md §7](SHARING.md#7-which-entry-is-picked-reputation-from-paid-passed-uses). Tests in `rank/reputation.rs`:
+  `the_default_follows_passed_independent_use`, `a_sybil_ring_paying_itself_does_not_move_the_default` and
+  `unverified_entries_still_get_explored`, with the Anvil test `the_chain_shows_each_use_key_and_send_reputation_reads`
+  in `chain.rs`.
 
 ## 8. A second way to prove a domain
 

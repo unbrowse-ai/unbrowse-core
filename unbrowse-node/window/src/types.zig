@@ -157,6 +157,21 @@ pub const Split = struct { contributor: f64 = 55, site: f64 = 30, platform: f64 
 /// How the node's fee moves: by hand, or with demand once an epoch between a floor and a ceiling.
 pub const Pricing = struct { auto: bool = false, floor: f64 = 0.01, ceiling: f64 = 1, epoch: f64 = 0, block: f64 = 0, lines: f64 = 0 };
 pub const BoardRow = struct { contributor: []const u8 = "", entries: f64 = 0, lines: f64 = 0, earned: f64 = 0, sites: f64 = 0 };
+/// One live entry of a route, as the node ranks it from the chain (R3.36): `unverified` under the evidence floor,
+/// `unavailable` when no node served it lately.
+pub const EntryStanding = struct {
+    id: []const u8 = "",
+    contributor: []const u8 = "",
+    fee: f64 = 0,
+    yours: bool = false,
+    default: bool = false,
+    unverified: bool = true,
+    unavailable: bool = false,
+    counted_uses: f64 = 0,
+    pass_rate: f64 = 0,
+};
+/// A route listed on the chain with its live entries, the default first.
+pub const RouteEntries = struct { site: []const u8 = "", what: []const u8 = "", default: ?[]const u8 = null, entries: []const EntryStanding = &.{} };
 
 /// One event of the agent's eye: every kind's fields, those it lacks left at their defaults.
 pub const Scored = struct { index: f64 = 0, method: []const u8 = "", host: []const u8 = "", path: []const u8 = "", score: f64 = 0, noise: bool = false };
@@ -282,6 +297,7 @@ pub const Res = enum {
     sessions,
     vault_list,
     board,
+    entries,
     browsers,
     update_status,
     hands,
@@ -305,6 +321,7 @@ pub const Res = enum {
             .sessions => []const Session,
             .vault_list => []const Login,
             .board => []const BoardRow,
+            .entries => []const RouteEntries,
             .browsers => Browsers,
             .update_status => UpdateStatus,
             .hands => Hands,

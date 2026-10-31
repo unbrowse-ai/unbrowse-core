@@ -46,13 +46,14 @@ is **n/a**.
 | §0 | 7 | 0 | 1 | 2 | 0 | 4 | 0 |
 | §1 | 34 | 8 | 11 | 9 | 3 | 3 | 0 |
 | §2 | 29 | 9 | 12 | 3 | 3 | 2 | 0 |
-| §3 | 37 | 9 | 14 | 4 | 9 | 1 | 0 |
+| §3 | 37 | 11 | 14 | 4 | 7 | 1 | 0 |
 | §4 | 32 | 8 | 0 | 6 | 15 | 3 | 0 |
-| §5 | 22 | 1 | 0 | 0 | 20 | 1 | 0 |
-| **All** | **161** | **35** | **38** | **24** | **50** | **14** | **0** |
+| §5 | 22 | 5 | 5 | 0 | 11 | 1 | 0 |
+| **All** | **161** | **41** | **43** | **24** | **39** | **14** | **0** |
 
-Chapter 5 is almost wholly unbuilt: the node keeps no ratings, no reputation and no canaries, and picks among a site's
-entries by their words and their fee. Chapter 4's gaps are the refund right, skill and execute lines, site policies
+Chapter 5's ranking is built (roadmap item 7, 31 October 2026): every node computes each entry's standing from the
+chain's claimed lines, keeps a default per route, and explores unverified entries. Ratings, commit-reveal, rebuttal,
+declared faults and re-runs are not built, and no failure or canary reaches the chain yet. Chapter 4's gaps are the refund right, skill and execute lines, site policies
 and pay on fetch. Chapters 1 to 3 are mostly built, often another way: the contract keys everything by wallet address
 and counts epochs by timestamp, listing is a chain write, and the voucher and receipt line carry fewer fields than
 the spec's.
@@ -180,12 +181,12 @@ and fetching are [SHARING.md](../SHARING.md).
 | R3.1 | Try own routes, then the site's listings, then the browser; list what the browser learns | client | **built** | `api.rs` `do_goal`: `routes_for`, then `network_goal` (`peers.rs` `find_signed` and listings read before), then `learn_page`. A learned route is listed later by automatic sharing (`autolist.rs`) |
 | R3.2 | Selection: scope, recall (BM25 and embeddings, RRF), rank (energy), tie-break; versioned | client | **partly** | Scope by the URL's site and BM25 recall in search (`rank.rs` `ranked`). Gap: `do` takes listings whose words equal the goal's (`goal_words`) and tries the cheapest first; no embeddings, fusion, energy score, judge, threshold or version |
 | R3.3 | Pick `argmin E` among candidates within budget; never pay over the maximum | client | **partly** | The budget is built: `max_fetch_usdc`, checked in the list and again before paying (`api.rs` `over_max`, `an_entry_over_the_owners_maximum_is_never_paid`). Gap: the cheapest is picked, not the lowest energy |
-| R3.4 | 5% of picks explore unverified entries, for payers with the refund right | client | **not built** | No exploration |
+| R3.4 | 5% of picks explore unverified entries, for payers with the refund right | client | **partly** | `rank::reputation::order`, `EXPLORATION_SHARE`, used by `api.rs` `network_goal`; in proportion to the contributor's pooled pass rate; never for a goal that writes; test `unverified_entries_still_get_explored`. Gap: every payer explores, since a failed line pays nothing here (R4.22 differs); a sign-in is found only once the body is fetched |
 | R3.5 | No rule reads stake when ranking or picking | client | **built** | `network_goal`, `rank.rs` and `search_network` read no bond; `bondOf` is read only for the wallet view (`chain.rs` `wallet`) |
 | R3.6 | An entry at capacity is skipped for paid picks | client | **not built** | No capacity (R6.12) |
 | R3.7 | An index node is untrusted: candidates come with signed listings and root proofs; re-rank | client | **partly** | Every network candidate `do` tries is a signed listing checked against its root and the chain (`listing.rs` `verify`), and a lookup is "checked" when two identities answered (`peers.rs` `find_signed`). Gap: search for no site reads chain entries, not signed listings (`search_network`) |
-| R3.8 | The default pick follows the weighted pass rate with an incumbent prior | client | **not built** | Candidates are tried cheapest first (`network_goal`) |
-| R3.36 | Show every live entry, default first; tag unverified; show off-ranking ones as unavailable | client | **partly** | Search lists every live entry that matches (`search_network`); a delisted entry isn't callable (`call_entry`); an entry no node served is refused for a doubling number of epochs (`share.rs` `Dark`). Gap: no unverified tag; off-ranking entries aren't shown as unavailable |
+| R3.8 | The default pick follows the weighted pass rate with an incumbent prior | client | **built** | `rank::reputation::standings` keeps a default per route (R5.16, R5.17); `network_goal` tries it first; test `the_default_follows_passed_independent_use` |
+| R3.36 | Show every live entry, default first; tag unverified; show off-ranking ones as unavailable | client | **built** | Search gives each network route a `reputation` object (`default`, `unverified`, `unavailable`), and the default fills its route's first place (`api.rs` `merged`, test `a_routes_entries_reach_an_agent_default_first_and_tagged`); the owner command `entries` lists every route's live entries, default first, in both windows' Leaderboard; a delisted entry isn't callable (`call_entry`) |
 | R3.37 | An unverified entry is called only when named or on retry | client | **not built** | No unverified class |
 | R3.9 | Read the content id from the signed listing; check the body's hash; a missing body is a failed use | client | **built** | `share.rs` `fetch` takes the id from the listing and checks bytes (`recipe.rs` `verify_body`); no body writes a failed line and the next entry is tried (`api.rs` `call_entry`, `network_goal`) |
 | R3.10 | Pay a body with a voucher or a pay-on-fetch authorisation; else relearn in the browser | client | **differs** | The caller presents a `BodyFetch` (`network.rs` `sign_body_voucher`), a signed ask that moves no money: the fee moves only when the payer later writes a passed line naming the server. No pay on fetch. Falling back to the browser is built (`do_goal`) |
@@ -258,33 +259,35 @@ and fetching are [SHARING.md](../SHARING.md).
 
 ## §5 Reports, ratings and ranking
 
-Nothing in this chapter is built but its rule against reading stake. The node keeps no ratings or reputation, writes
-nothing to the ERC-8004 Reputation Registry (its address is known, `arc.rs`, and unread), runs no canaries, and picks
-among entries by words and fee (§3).
+The ranking is built (`app/src/rank/reputation.rs`, read from the chain by `chain::reputation_history`; formula and
+parameters in [SHARING.md §7](../SHARING.md#7-which-entry-is-picked-reputation-from-paid-passed-uses)). Every node
+computes it from claimed lines up to the finalized block, over closed epochs. Ratings are not built: the node writes
+nothing to the ERC-8004 Reputation Registry (its address is known, `arc.rs`, and unread). No failure report or canary
+set has a place on the chain yet.
 
 | Rule | Says | Binds | Status | Evidence |
 |---|---|---|---|---|
 | R5.1 | One rating per paid use, as ERC-8004 feedback bound to its line | client | **not built** | No ratings |
-| R5.2 | Entry reputation `ρ_r`, weighted by payer and decayed | client | **not built** | No reputation |
+| R5.2 | Entry reputation `ρ_r`, weighted by payer and decayed | client | **partly** | `standings`: each counted use weighs `w(j) = g(age, spend, spread)` (`Record::weight`, zero without a record) and decays by `δ = 0.5^(1/7)` an epoch. Gap: no ratings, so `o_k` is 1 for a claimed line and failed lines never reach the chain |
 | R5.3 | A good rating counts from any payer, weighted | client | **not built** | No ratings |
-| R5.4 | Failures count in shared reputation only from verified persons; else a local 2-hour demotion | client | **not built** | No reputation; no personhood (R1.33) |
+| R5.4 | Failures count in shared reputation only from verified persons; else a local 2-hour demotion | client | **partly** | A failure counts only if `Personhood::verified`, once per person per route per epoch; a use that ran and failed here demotes the entry locally for 2 hours (`demote`, `LOCAL_DEMOTION`); tests `a_failure_counts_only_from_a_verified_person_once_a_route_a_day`, `an_entry_that_failed_here_goes_last_for_two_hours`. Gap: no proof is chosen (`NoProofYet` verifies nobody, R1.34) and failure reports have no channel; R5.12 voiding not built |
 | R5.5 | Reputation that travels counts only payers with a record, on domains others claimed | client | **not built** | No reputation |
 | R5.6 | A write's skill names a read-back that feeds the rating | client | **not built** | No read-back |
 | R5.7 | Reports and ratings committed in the epoch, revealed after | client | **not built** | No commit-reveal |
-| R5.8 | 5% of public fetches are canaries, committed and revealed | — | **not built** | No canaries |
+| R5.8 | 5% of public fetches are canaries, committed and revealed | — | **partly** | Client side: a revealed set counts once its epoch closed, from the operator (`platform()`), matching its first commitment (`CanaryReveal::commitment`); a canary line is never a use. Gap: Settlement has no place for commitments or reveals, and no operator runs canaries |
 | R5.9 | The canary operator is disclosed, paid from the platform's share | — | **n/a** | Operational role; none runs. Who runs it later is OPEN |
-| R5.10 | A canary misreport cuts `w(j)` and the right | client | **not built** | No canaries |
+| R5.10 | A canary misreport cuts `w(j)` and the right | client | **partly** | A misreporting payer has no standing for `CANARY_PENALTY` (30 epochs); test `a_payer_that_misreports_a_canary_has_no_standing_for_the_penalty`. Gap: the refund-right refusal (no gate, R5.11) |
 | R5.11 | The refund gate reads Dawid–Skene and canaries; the contract keeps 25% | client | **not built** | No gate (R4.26 to R4.29) |
 | R5.12 | A failure claim is void when another payer passed the same shape | client | **not built** | No rebuttal |
 | R5.13 | Rebuttal only with canaries, declared faults and re-runs | — | **not built** | None of the four |
 | R5.14 | A contributor may mark its version broken and lose less | client | **not built** | No declared faults |
 | R5.15 | An escalation bond that doubles until a re-run settles it | — | **not built** | No challenges |
-| R5.16 | The weighted pass rate `θ̂_r` with a `Beta(2, 2)` prior | client | **not built** | No pass rate is kept per entry beyond the node's own route stats (`store.rs` `RouteStats`) |
-| R5.17 | The incumbent keeps the default until a sequential test at 95%, `δ` = 0.02 | client | **not built** | No default entry |
-| R5.18 | Switch evidence only from payers not linked to the challenger within 2 hops | client | **not built** | No payment graph |
-| R5.19 | No hysteresis | client | **not built** | No `θ̂` or switch to apply it to |
-| R5.20 | The ranking function is part of the spec and versioned | client | **not built** | The node's ranking (`rank.rs`, `network_goal`) carries no version |
-| R5.21 | No rule reads stake in any pick; permanent | client | **built** | As R3.5: no ranking or pick code reads a bond |
+| R5.16 | The weighted pass rate `θ̂_r` with a `Beta(2, 2)` prior | client | **built** | `rank::reputation::rate`, `PRIOR_A`, `PRIOR_B`; volume enters only as evidence. The evidence cap is left unset (OPEN) |
+| R5.17 | The incumbent keeps the default until a sequential test at 95%, `δ` = 0.02 | client | **built** | `next_default` and `beats` (Beta posteriors on a fixed 5,000-cell grid), replayed every epoch from the chain; ties keep the earlier listing; tests `the_switch_test_is_monotone_and_ties_keep_the_incumbent`, `a_default_that_stops_being_live_hands_over_to_the_best_left` |
+| R5.18 | Switch evidence only from payers not linked to the challenger within 2 hops | client | **partly** | Every use, not only switch evidence, counts only from payers the contributor doesn't reach in 2 hops of the payment graph (claimed lines, USDC sent between Settlement's wallets, agent keys: `Graph`, `Links`); test `a_sybil_ring_paying_itself_does_not_move_the_default`. Gap: link recall isn't measured, so the exploration-only fallback isn't built |
+| R5.19 | No hysteresis | client | **built** | `next_default` adds none |
+| R5.20 | The ranking function is part of the spec and versioned | client | **built** | `rank::reputation::VERSION` (1), sent as `reputation.version`; same chain, same standings whatever the log order (test `every_node_reading_the_chain_gets_the_same_standings_whatever_order_the_logs_came_in`) |
+| R5.21 | No rule reads stake in any pick; permanent | client | **built** | As R3.5: no ranking or pick code reads a bond; `rank::reputation` reads claims, keys and USDC sends only |
 | R5.22 | An entry at capacity is skipped for paid picks | client | **not built** | No capacity (R6.12) |
 
 ---
@@ -297,7 +300,7 @@ here; the papers explain them.
 | Work | Rules it would move |
 |---|---|
 | A payer record and the refund right in Settlement, with pay on fetch | R3.25, R4.20 to R4.25, R4.28 to R4.30, R3.11, R3.4 |
-| Ratings, reputation, canaries and the default-entry rule | R1.33, R3.4, R3.8, R3.36, R3.37, R4.19, R4.26, R4.27, R5.1 to R5.20 |
+| Ratings, commit-reveal, rebuttal and a place on the chain for failures and canaries | R1.33, R4.19, R4.26, R4.27, R5.1 to R5.15 |
 | The spec's voucher and line fields, with listings carried in claims and credit by earliest root | R2.15, R2.18, R3.13, R3.14, R3.22 |
 | Site policies and domain proofs: `setSitePolicy`, DNSSEC, robots delisting, host declarations | R2.27, R3.32, R4.14, R4.17, R4.32 |
 | Identity-keyed accounts and block-counted epochs | R0.7, R1.16, R1.20, R1.28, R4.5 |
