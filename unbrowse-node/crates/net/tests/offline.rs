@@ -329,8 +329,8 @@ async fn a_node_that_said_goodbye_is_taken_back_when_it_returns() {
 }
 
 /// The providers a node set aside are kept on disk: a restart still skips them, on the same schedule, rather than
-/// learning again which are gone. A file torn mid-write, too large, or of another version reads as empty, and the
-/// file never outgrows its bound.
+/// learning again which are gone. A file torn mid-write, too large, or written by a newer node reads as empty, the
+/// newer one is never written over, and the file never outgrows its bound.
 #[test]
 fn a_restarted_node_still_skips_a_provider_it_set_aside() {
     let dir = std::env::temp_dir().join(format!("unbrowse-set-aside-{}", std::process::id()));
@@ -351,8 +351,13 @@ fn a_restarted_node_still_skips_a_provider_it_set_aside() {
     assert!(Providers::open(&path).is_empty(), "a torn file reads as empty");
     std::fs::write(&path, vec![b' '; unbrowse_net::MAX_KEPT_BYTES as usize + 1]).unwrap();
     assert!(Providers::open(&path).is_empty(), "so does one past the bound");
-    std::fs::write(&path, String::from_utf8(whole).unwrap().replacen("\"v\":1", "\"v\":2", 1)).unwrap();
-    assert!(Providers::open(&path).is_empty(), "and one of another version");
+    let newer = String::from_utf8(whole).unwrap().replacen("\"v\":1", "\"v\":2", 1);
+    std::fs::write(&path, &newer).unwrap();
+    let mut p = Providers::open(&path);
+    assert!(p.is_empty(), "and one a newer node wrote");
+    p.failed(BODY, dead, 9);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer, "which is never written over");
+    std::fs::remove_file(&path).unwrap();
 
     let mut p = Providers::open(&path);
     for i in 0..(unbrowse_net::MAX_KEPT + 50) {

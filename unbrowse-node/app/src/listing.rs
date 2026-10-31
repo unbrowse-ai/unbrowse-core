@@ -251,14 +251,14 @@ fn book_path(d: &chain::Deployment) -> std::path::PathBuf {
 static BOOK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn load_book(chain: &chain::Chain) -> Book {
-    chain.deployed().map(|d| store::read_json(&book_path(&d))).unwrap_or_default()
+    chain.deployed().map(|d| store::read_json(&book_path(&d), &unbrowse_files::LISTINGS)).unwrap_or_default()
 }
 
 /// Writes `book` as this node's for the chain's deployment, as `publish` leaves it: a test that needs listings of the
 /// node's own without posting them.
 #[cfg(test)]
 pub(crate) fn keep_book(chain: &chain::Chain, book: &Book) {
-    store::write_json(&book_path(&chain.deployed().unwrap()), book).unwrap();
+    store::write_json(&book_path(&chain.deployed().unwrap()), &unbrowse_files::LISTINGS, book).unwrap();
 }
 
 impl Book {
@@ -305,7 +305,7 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
     let content_id = recipe::save_body(&bytes)?;
     let agent_id = own_identity(chain, keys, name).await?;
     let _held = BOOK.lock().await;
-    let mut book: Book = store::read_json_strict(&book_path(&d))?;
+    let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
     if let Some((version, supersedes)) = book.next_version(route_id, &content_id) {
         let listing = SignedListing {
             route_id: route_id.into(),
@@ -320,10 +320,10 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
         .signed(&chain::owner_signer(keys)?, &domain)?;
         let leaf = listing.leaf(&domain);
         book.listings.push(Kept { listing, leaf, root: None });
-        store::write_json(&book_path(&d), &book)?;
+        store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     }
     post_pending(chain, keys, &mut book).await?;
-    store::write_json(&book_path(&d), &book)?;
+    store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     let latest = book.latest(route_id).ok_or("the listing wasn't kept")?;
     book.proven(latest).ok_or_else(|| "the listing's root isn't posted".into())
 }
