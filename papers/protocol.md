@@ -1068,6 +1068,12 @@ Every protocol parameter, with its value, status, the date it was decided and th
 | `liveness.reports` | not set | open | 2026-10-28 | spec §51.3 | who reports that an entry served nothing, and how many payers' reports it takes |
 | `serving.provider_record` | 1 hour | launch | 2026-10-31 | spec §26, §52.1 item 1; R7.18 | a provider record, a body's or a site's (R7.21), stays valid this long from its last announcement; refreshed every 20 minutes, and withdrawn at once by a leaving notice |
 | `serving.max_providers` | 20 | launch | 2026-10-28 | spec §26, §52.1 item 1 | providers a hash-table lookup returns, at most |
+| `serving.listings_rate` | burst 32, then 1 a second | client | 2026-10-31 | R7.21, R7.26 | listings asks one peer may make of a node; past it, a refusal at once |
+| `serving.body_rate` | burst 20, then 1 a second | client | 2026-10-31 | R7.18, R7.26 | body asks one peer may make of a node |
+| `dht.query_rate` | burst 512, then 32 a second | client | 2026-10-31 | R7.18, R7.26 | hash-table streams one peer may open to a node; one past it is closed unread |
+| `serving.strangers_rate` | listings and bodies: burst 64, then 4 a second; hash table: burst 1,024, then 64 a second | client | 2026-10-31 | R7.26 | what every peer that failed admission shares, per protocol, on top of its own budget |
+| `serving.slots` | 16, one kept for a newcomer; 4 per peer | client | 2026-10-31 | R7.18, R7.21 | listings answers, and body answers, a node makes at once; a free one goes to the peers that paid it for the most bodies within the hour, and the newcomer's to a peer that hasn't paid, round them |
+| `serving.slot_wait` | 2 s | client | 2026-10-31 | R7.18 | how long an ask waits for a slot before it is refused |
 | `dht.k` | 20 | proposed | 2026-10-28 | spec §53.1 item 8 | Kademlia bucket size, and the number of closest peers that keep each provider record |
 | `dht.alpha` | 3 | client | 2026-10-28 | spec §53.1 item 8 | queries a lookup keeps in flight |
 | `dht.position_bits` | 16 | proposed | 2026-10-28 | spec §53.1 item 5 | leading bits of a node's table position that its identity's registration fixes |

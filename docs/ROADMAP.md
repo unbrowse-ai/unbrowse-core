@@ -118,6 +118,15 @@ Already done in the same spirit:
   - A paying peer is served ahead of a non-paying one when slots are full.
   - A newcomer still gets served.
 - **Spec:** R7.18 and R7.26 become built. Annex A gains the bucket sizes.
+- **Status: built** (branch `net-budgets`). `crates/net/src/budget.rs`: `Budget` (a token bucket per peer and protocol,
+  with strangers sharing one more), `Slots` (16 at a time, a free one to the waiting peer that paid most, one kept for
+  a newcomer and rotated every answer), `Payers` (bodies paid for within the hour) and `KadGate` with `Gated`, which
+  closes a Kademlia stream past its peer's budget before Kademlia reads it. A listings refusal is
+  `{"refused": "<why>"}`. Tests in `crates/net/tests/budgets.rs`:
+  `one_peer_flooding_listings_asks_cannot_stop_another_peers_answers`,
+  `a_paying_peer_is_served_ahead_of_a_non_paying_one_when_slots_are_full`, `a_newcomer_still_gets_served` and
+  `a_peer_flooding_table_queries_is_refused_at_once_and_others_are_answered`. The sizes are in Annex A and
+  [NETWORK.md §5a](NETWORK.md#5a-budgets-and-serving-slots).
 
 ## 4. Finality before a write counts
 

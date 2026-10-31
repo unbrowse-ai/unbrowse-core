@@ -124,7 +124,10 @@ There is no bootstrap list (R7.24). `join` and `first_contact` (`node.rs`) run a
    (`Erc8004Registry::seeds`); on a forkless devnet, every node ad in the folder.
 3. Wait for the table to hold a peer, 3 s at first. Until it does, go back to step 1, doubling the wait to 120 s
    (`JOIN_RETRY`, `JOIN_RETRY_MAX`). The seeds are read again on every round: nodes that boot together each read the
-   registry before the others have said where they are, and find them once they have.
+   registry before the others have said where they are, and find them once they have. Nodes that boot together read
+   it on the same schedule and dial each other at the same moment, so every dial the node makes opens a port of its
+   own (`allocate_new_port`): dialled from the port each listens on, the two dials would be one TCP connection opened
+   from both ends, which neither side can secure, and every retry would collide again.
 4. Bootstrap: a lookup of the node's own ID, which fills its buckets.
 
 After that the node bootstraps again and saves its table 3 s later, then on a doubling wait up to every 10 minutes
@@ -241,12 +244,49 @@ listings and 256 KiB (`fit`), so an answer is never refused whole by its asker.
 
 | | Bound |
 |---|---|
-| Asks answered at once, from all peers together | 16 (`MAX_ANSWERING`); one past that is dropped unanswered, and the asker may ask again |
+| Asks one peer may make | a burst of 32, then one a second (`LISTINGS_RATE`). A peer the registry hasn't admitted also shares a burst of 64, then 4 a second, with every other such peer (`STRANGERS_LISTINGS`). Past either, a refusal at once |
+| Asks answered at once | 16 slots (`Config::slots`), one kept for a newcomer, at most 4 held or waited for by one peer (`slots_per_peer`); see [§5a](#5a-budgets-and-serving-slots) |
 | Time to make an answer | 10 s (`SERVE_TIMEOUT`). Past it the slot is given back and the asker hears nothing, rather than an empty answer that would count this node as a source with nothing |
-| Asker's wait | 15 s (`Net::fetch`) |
+| Asker's wait | 15 s (`Net::fetch`, `Net::listings_from`) |
 | Own listings, as read from the chain | kept 60 s (`OWN_LISTINGS_FOR`). A stale copy answers at once while one background read refreshes it; only the first read ever waits. Listing or delisting clears it (`peers::listings_changed`) |
 
 Any connected peer may ask, admitted or not, which is why the chain is read at most once a minute however many ask.
+
+A refusal is `{"refused": "<why>"}`, with no `listings`: the asker's lookup leaves that provider out (`Net::fetch`
+returns the reason), and a release that predates refusals fails to read it, as no answer, never as a source with
+nothing.
+
+### 5a. Budgets and serving slots
+
+What a node does for its peers is bounded per peer (`crates/net/src/budget.rs`, R7.18, R7.26), the way token buckets
+bound a client and BitTorrent bounds its uploads:
+
+- **A token bucket per peer and protocol.** Each peer has one for the listings it asks for, the bodies it asks for and
+  the Kademlia streams it opens: a burst, then a steady rate (the table below). A peer the registry hasn't admitted
+  also spends from one bucket shared by every such peer, since keys cost nothing to make, so strangers together can't
+  spend what admitted peers are owed.
+- **A refusal at once.** A peer past its budget hears so at once with a reason, never a timeout, and its lookup asks
+  another provider. Kademlia answers its own queries inside its behaviour, so its budget is held where its streams open
+  (`budget::Gated`): a stream past the peer's budget is closed before Kademlia reads it, and the asker's query moves on
+  to the next peer at once.
+- **Serving slots.** Listings and bodies are each answered in 16 slots at a time (`Config::slots`), at most 4 held or
+  waited for by one peer (`Config::slots_per_peer`), so one peer within its rate still can't take every slot with
+  answers that are slow to make. When the slots are all taken, an ask waits up to 2 s (`SLOT_WAIT`, well inside the
+  asker's own timeout) and is then refused. A slot that frees goes to the waiting peer that has paid this node for the
+  most bodies within the hour (`Payers`, `PAID_FOR`), as BitTorrent unchokes the peers that reciprocate; a body served
+  is one paid for, since the node serves none unless the payment checks. One slot is kept for a **newcomer**, a peer
+  that hasn't paid: a payer never takes it, and it goes to the waiting newcomer whose turn in it was longest ago, as
+  BitTorrent's optimistic unchoke gives a stranger a turn. It rotates every answer rather than every 30 s, because an
+  answer is one request, not a long upload. A full queue of 32 (`MAX_WAITING`) makes room for a payer by refusing the
+  latest of the lowest-ranked asks waiting.
+
+| Budget | Each peer | Strangers together |
+|---|---|---|
+| Listings asks | burst 32, then 1 a second (`LISTINGS_RATE`) | burst 64, then 4 a second |
+| Body asks | burst 20, then 1 a second (`BODY_RATE`) | burst 64, then 4 a second |
+| Kademlia streams | burst 512, then 32 a second (`KAD_RATE`). Announcing every body is two streams a body to each close peer at once, so the burst is wide | burst 1,024, then 64 a second |
+
+`Net::load` counts what was refused (`refused_listings`, `refused_bodies`, `refused_kad`).
 
 ---
 
@@ -265,7 +305,7 @@ A **body** is a route's recipe, opaque bytes named by a content id ([SHARING.md 
 | Body | 64 KiB (`MAX_BODY_BYTES`). A provider's node refuses to send more; a caller reads one byte past the bound and stops (`FetchError::TooLarge`) |
 | Refusal reason | 512 bytes, cut |
 | Caller's wait | 15 s (`BODY_TIMEOUT`); the provider's store gets 10 s of it (`SERVE_TIMEOUT`), so a slow store is a refusal the caller hears, not a silence |
-| Asks answered | 16 at once from all peers; each peer a burst of 20, then one a second, admitted or not (`BODY_RATE`, R7.26). Past either, an immediate refusal ("ask again later") |
+| Asks answered | each peer a burst of 20, then one a second, admitted or not (`BODY_RATE`, R7.26), with strangers sharing one more bucket; 16 slots at a time, the next free one to the peers that paid most and one kept for a newcomer (§5a). Past any of them, an immediate refusal ("ask again later") |
 | Providers one lookup returns | 20 (`MAX_BODY_PROVIDERS`): each identity's first node before any identity's second |
 
 **The payment is a body voucher** (`network::BodyVoucher`): the caller's agent key signs, as EIP-712 under
@@ -493,7 +533,9 @@ they crash, and a lookup never waits on one longer than `connect_timeout`.
 with the chain (§8).
 
 The tests: `cargo test -p unbrowse-net` runs `tests/liveness.rs` (nodes booting together, a registry that stalls or
-fails, a peer seen too old, a stuck listings answer, an answer past its bound), `tests/network.rs` (six nodes, one
+fails, a peer seen too old, a stuck listings answer, an answer past its bound, two nodes dialling each other at
+once), `tests/budgets.rs` (a peer flooding listings asks, a payer served first when the slots are full, a newcomer
+still served, a peer flooding the table with queries), `tests/network.rs` (six nodes, one
 unlisted, one identity with two), `tests/bodies.rs` and `tests/offline.rs` (a crash, a clean stop, a forged goodbye,
 a dead provider beside a live one, a silent peer pinged and dropped, a return after a goodbye, a restart's kept
 schedule); on Anvil, `cargo test -p unbrowse-node-app rpc -- --ignored`
@@ -507,7 +549,9 @@ each other's route by site) and `erc8004 -- --ignored` (one identity per owner).
 
 - A provider that only asks the table (one behind a router) is fetched from only if the caller already has an address
   for it: the addresses in a provider record last only as long as the lookup.
-- Rate limits on `GET_PROVIDERS` per peer: Kademlia answers it inside its behaviour.
+- A Kademlia stream is counted against its peer's budget once, when it opens. rust-libp2p opens one stream a query, as
+  every Unbrowse node runs it; another implementation that sent many queries down one stream would have them answered
+  one at a time, as fast as it waits for each answer.
 - A peer that holds a stopping node's record but wasn't connected to it within a record's life isn't told; that record
   lapses within the hour. Records announced to a node still on the old two-day life last there two days.
 - The contributor's own nodes, read from its identity's metadata, are asked for a body before the table's providers and

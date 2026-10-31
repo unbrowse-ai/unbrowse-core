@@ -18,14 +18,14 @@ auditor read, not a doc that says so.
 | | built | partly | differs | not built | n/a | unknown |
 |---|---|---|---|---|---|---|
 | §0–§5 (161 rules) | 40 | 43 | 25 | 39 | 14 | 0 |
-| §6–§11 (139 rules) | 25 | 21 | 11 | 42 | 37 | 3 |
-| **All 300** | **65** | **64** | **36** | **81** | **51** | **3** |
+| §6–§11 (139 rules) | 27 | 19 | 11 | 42 | 37 | 3 |
+| **All 300** | **67** | **62** | **36** | **81** | **51** | **3** |
 
 Statuses:
 - **n/a** covers launch, governance, disclosures, open questions, off-chain process and rules the spec has removed.
 - **unknown** marks the three rules whose answer lies outside this repo.
 
-Annex A has 122 parameters. 35 match the code, 7 match in part, 9 have another value in the code, 51 have nothing in
+Annex A has 128 parameters. 41 match the code, 7 match in part, 9 have another value in the code, 51 have nothing in
 the code yet, 18 are launch or owner decisions, and 2 are unknown.
 
 ## Being fixed
