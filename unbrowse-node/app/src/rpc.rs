@@ -380,7 +380,7 @@ mod tests {
         let net = &crate::arc::ARC_TESTNET;
         let mut file = chain::network_file(net).unwrap();
         file.deployment = Some(chain::Deployment { settlement: alloy::primitives::Address::repeat_byte(0x5e), chain_id: net.chain_id, ..Default::default() });
-        store::write_json(&chain::home_network_file(net), &file).unwrap();
+        store::write_json(&chain::home_network_file(net), &unbrowse_files::NETWORK, &file).unwrap();
 
         cut.set(false);
         let booting = tokio::spawn({

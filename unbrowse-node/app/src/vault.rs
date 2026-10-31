@@ -44,7 +44,7 @@ fn path() -> std::path::PathBuf {
 }
 
 pub fn list() -> Vec<Login> {
-    store::read_json(&path())
+    store::read_json(&path(), &unbrowse_files::VAULT)
 }
 
 fn service(dev: bool) -> &'static str {
@@ -124,15 +124,15 @@ impl Keep {
         };
         let name = sealed_name(slot, site, account);
         let sealed = sealer.seal(sealed_about(&name).as_bytes(), secret.as_bytes()).map_err(|e| e.to_string())?;
-        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir));
+        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
         all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
-        store::write_json(&sealed_file(dir), &all)
+        store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all)
     }
 
     fn get(&self, slot: Slot, site: &str, account: &str) -> Result<String, String> {
         if let Some((sealer, dir)) = &self.sealed {
             let name = sealed_name(slot, site, account);
-            if let Some(b64) = store::read_json::<BTreeMap<String, String>>(&sealed_file(dir)).get(&name) {
+            if let Some(b64) = store::read_json::<BTreeMap<String, String>>(&sealed_file(dir), &unbrowse_files::VAULT_SEALED).get(&name) {
                 let damaged = || format!("the vault's {} for {account} on {site} is damaged", slot.label());
                 let sealed = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| damaged())?;
                 let plain = sealer.open(sealed_about(&name).as_bytes(), &sealed).map_err(|_| damaged())?;
@@ -160,9 +160,9 @@ impl Keep {
 
     fn delete(&self, slot: Slot, site: &str, account: &str) {
         if let Some((_, dir)) = &self.sealed {
-            let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir));
+            let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
             if all.remove(&sealed_name(slot, site, account)).is_some() {
-                let _ = store::write_json(&sealed_file(dir), &all);
+                let _ = store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all);
             }
         }
         let _ = self.keystore(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
@@ -211,7 +211,7 @@ pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<
     }
     let login = Login { site: site.clone(), account, kind: kind.to_string(), counter: 0, created: store::now(), code: false };
     all.push(login.clone());
-    store::write_json(&path(), &all)?;
+    store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     store::log_activity(&Activity {
         at: store::now(),
         who: who.into(),
@@ -236,7 +236,7 @@ pub fn remove(keep: &Keep, site: &str, account: &str) -> Result<(), String> {
     }
     keep.delete(Slot::Password, site, account);
     keep.delete(Slot::Code, site, account);
-    store::write_json(&path(), &all)
+    store::write_json(&path(), &unbrowse_files::VAULT, &all)
 }
 
 /// Keeps the one-time code key for a login: the `otpauth://` address or the secret the site showed when two-step
@@ -248,7 +248,7 @@ pub fn set_code(keep: &Keep, site: &str, account: &str, key: &str, who: &str) ->
     keep.put(Slot::Code, site, account, key.trim())?;
     l.code = true;
     let out = l.clone();
-    store::write_json(&path(), &all)?;
+    store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     store::log_activity(&Activity {
         at: store::now(),
         who: who.into(),
@@ -283,7 +283,7 @@ pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
     }
     l.counter += 1;
     let out = l.clone();
-    store::write_json(&path(), &all)?;
+    store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     Ok(out)
 }
 
@@ -306,7 +306,7 @@ fn cards_path() -> PathBuf {
 }
 
 pub fn cards() -> Vec<CardInfo> {
-    store::read_json(&cards_path())
+    store::read_json(&cards_path(), &unbrowse_files::CARDS)
 }
 
 /// A card's label, as references name it: lowercase letters, digits and dashes, so `vault:card:<label>:<field>` reads
@@ -331,7 +331,7 @@ pub fn add_card(keep: &Keep, label: &str, card: &unbrowse_core::Card, who: &str)
     keep.put(Slot::Card, CARDS, &label, &json)?;
     let info = CardInfo { label: label.clone(), last4: card.last4(), created: store::now() };
     all.push(info.clone());
-    store::write_json(&cards_path(), &all)?;
+    store::write_json(&cards_path(), &unbrowse_files::CARDS, &all)?;
     store::log_activity(&Activity {
         at: store::now(),
         who: who.into(),
@@ -355,7 +355,7 @@ pub fn remove_card(keep: &Keep, label: &str) -> Result<(), String> {
         return Err("no such card".into());
     }
     keep.delete(Slot::Card, CARDS, label);
-    store::write_json(&cards_path(), &all)
+    store::write_json(&cards_path(), &unbrowse_files::CARDS, &all)
 }
 
 /// A card field as agents name it: `vault:card:<label>:<field>`, the field one of number, expiry (MM/YY), month,
@@ -851,7 +851,7 @@ pub fn import(keep: &Keep, text: &str, who: &str) -> Result<Imported, String> {
         done.added += 1;
     }
     done.skipped = skipped.into_iter().map(|(why, count)| Skipped { why, count }).collect();
-    store::write_json(&path(), &all)?;
+    store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     store::log_activity(&Activity {
         at: store::now(),
         who: who.into(),
@@ -960,10 +960,10 @@ mod tests {
         assert!(!disk.contains("correct horse") && !disk.contains("GEZDGNBV"), "{disk}");
 
         // A record moved onto another login doesn't open.
-        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&dir));
+        let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED);
         let moved = all[&sealed_name(Slot::Password, "github.com", "me")].clone();
         all.insert(sealed_name(Slot::Password, "github.com", "you"), moved);
-        store::write_json(&sealed_file(&dir), &all).unwrap();
+        store::write_json(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED, &all).unwrap();
         assert!(keep.get(Slot::Password, "github.com", "you").unwrap_err().contains("damaged"));
 
         // Another node's key opens nothing.
@@ -973,7 +973,7 @@ mod tests {
 
         keep.delete(Slot::Password, "github.com", "me");
         keep.delete(Slot::Code, "github.com", "me");
-        let left: BTreeMap<String, String> = store::read_json(&sealed_file(&dir));
+        let left: BTreeMap<String, String> = store::read_json(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED);
         assert!(!left.keys().any(|k| k.ends_with("|github.com|me")), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1024,7 +1024,7 @@ mod tests {
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
         let login = Login { site: "example.com".into(), account: "me".into(), kind: "derived".into(), counter: 0, created: 0, code: false };
-        store::write_json(&path(), &vec![login]).unwrap();
+        store::write_json(&path(), &unbrowse_files::VAULT, &vec![login]).unwrap();
         keys
     }
 

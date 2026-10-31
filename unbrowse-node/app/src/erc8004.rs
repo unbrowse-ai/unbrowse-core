@@ -84,7 +84,7 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     let net = arc::by_chain_id(chain_id).ok_or("this chain has no ERC-8004 registry")?;
     let signer = chain::owner_signer(keys)?;
     let owner = signer.address();
-    let saved: Registration = store::read_json(&saved_path(chain, owner));
+    let saved: Registration = store::read_json(&saved_path(chain, owner), &unbrowse_files::ERC8004);
     if saved.chain_id == chain_id && saved.registry == format!("{:#x}", net.identity) && !saved.agent_id.is_empty() {
         return Ok(saved);
     }
@@ -121,7 +121,7 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
         block,
         anchor,
     };
-    store::write_json(&saved_path(chain, owner), &r)?;
+    store::write_json(&saved_path(chain, owner), &unbrowse_files::ERC8004, &r)?;
     Ok(r)
 }
 
