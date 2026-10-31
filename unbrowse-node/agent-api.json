@@ -1017,28 +1017,54 @@
             }
           ]
         },
-        "funds": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "enum": [
-            "waiting",
-            "arrived",
-            "timed_out",
-            null
-          ]
-        },
         "site": {
           "type": "string"
         },
         "address": {
           "type": "string"
         },
-        "sponsor": {
+        "identity_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "deposit_floor_usdc": {
+          "type": "number"
+        },
+        "deposited_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fund_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "other_chains": {
           "anyOf": [
             {
-              "$ref": "#/types/SponsorStatus"
+              "type": "object",
+              "properties": {
+                "cctp_domain": {
+                  "type": "integer"
+                },
+                "cctp_messenger": {
+                  "type": "string"
+                },
+                "gateway_minter": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cctp_domain",
+                "cctp_messenger",
+                "gateway_minter"
+              ],
+              "additionalProperties": false
             },
             {
               "type": "null"
@@ -1049,10 +1075,13 @@
       "required": [
         "live",
         "short",
-        "funds",
         "site",
         "address",
-        "sponsor"
+        "identity_usdc",
+        "deposit_floor_usdc",
+        "deposited_usdc",
+        "fund_usdc",
+        "other_chains"
       ],
       "additionalProperties": false
     },
@@ -1591,18 +1620,11 @@
         },
         "opened": {
           "type": "boolean"
-        },
-        "sponsor": {
-          "type": [
-            "integer",
-            "null"
-          ]
         }
       },
       "required": [
         "url",
-        "opened",
-        "sponsor"
+        "opened"
       ],
       "additionalProperties": false
     },
@@ -1806,32 +1828,12 @@
             "string",
             "null"
           ]
-        },
-        "sponsor": {
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "funds": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "enum": [
-            "waiting",
-            "arrived",
-            "timed_out",
-            null
-          ]
         }
       },
       "required": [
         "owner",
         "waiting",
-        "error",
-        "sponsor",
-        "funds"
+        "error"
       ],
       "additionalProperties": false
     },
@@ -3096,90 +3098,6 @@
         "platform",
         "serving",
         "burn"
-      ],
-      "additionalProperties": false
-    },
-    "SponsorStatus": {
-      "title": "SponsorStatus",
-      "type": "object",
-      "properties": {
-        "site": {
-          "type": "string"
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "delegated": {
-          "type": "boolean"
-        },
-        "signed_up": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "writes": {
-          "type": "integer"
-        },
-        "writes_used": {
-          "type": "integer"
-        },
-        "writes_left": {
-          "type": "integer"
-        },
-        "left": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "enum": [
-              "identity",
-              "metadata",
-              "deposit"
-            ]
-          }
-        },
-        "deposit_floor_usdc": {
-          "type": "number"
-        },
-        "deposited_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "fund_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "refused": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "error": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "site",
-        "enabled",
-        "delegated",
-        "signed_up",
-        "writes",
-        "writes_used",
-        "writes_left",
-        "left",
-        "deposit_floor_usdc",
-        "deposited_usdc",
-        "fund_usdc",
-        "refused",
-        "error"
       ],
       "additionalProperties": false
     },
@@ -4668,7 +4586,7 @@
     },
     {
       "command": "funding",
-      "description": "Whether the node needs the sponsored start: on a live chain, what its own key lacks for gas and where it stands with the sponsor.",
+      "description": "What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps.",
       "input": {
         "type": "object",
         "properties": {},
@@ -4932,7 +4850,7 @@
     },
     {
       "command": "link_status",
-      "description": "The owner's wallet this node is linked to, if any, whether a sign-in is being waited on, and the sponsored start it asked for.",
+      "description": "The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on.",
       "input": {
         "type": "object",
         "properties": {},

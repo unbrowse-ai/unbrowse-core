@@ -194,7 +194,6 @@ async fn blocked(node: &Node) -> Option<Blocked> {
     if let Err(error) = node.chain.deployed() {
         return Some(Blocked::NoSettlement { error });
     }
-    // A listing is never one of the sponsor's three writes: the node lists with its own gas.
     match chain::gas_short(node.key().ok()?).await {
         Ok(Some(g)) => Some(Blocked::NoGas { have: g.have, need: g.need, message: g.why }),
         // A chain that didn't answer: this pass lists nothing, the next asks again.
@@ -265,7 +264,7 @@ fn said(b: &Blocked) -> String {
         Blocked::Locked => "the node's key isn't unlocked yet".into(),
         Blocked::NetworkOff => "the node is off the peer network (`unbrowse-node network on` joins)".into(),
         Blocked::NoSettlement { error } => format!("Settlement can't be used: {error}"),
-        Blocked::NoGas { message, .. } => format!("{message}; `unbrowse-node start-funds` signs you up for sponsored actions"),
+        Blocked::NoGas { message, .. } => format!("{message}; a node that only earns needs a few cents of USDC once, for its identity"),
     }
 }
 
