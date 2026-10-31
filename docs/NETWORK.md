@@ -50,6 +50,21 @@ transports are TCP with Noise and Yamux, and QUIC. Connections idle for 120 s ar
 | Circuit relay v2 | libp2p's hop and stop | relayed connections for nodes that can't be dialled | §9 |
 | DCUtR | libp2p's | hole punching over a relayed connection | |
 
+**Versions** (`crates/net/src/wire.rs`, spec §0's note). Each protocol of Unbrowse's own above (Hello, Listings,
+Body, Tower, Leaving) is offered under every version the node speaks, newest first: `Config::speaks`, which is
+`wire::THIS_RELEASE` (version 1 of each today) unless a test stands up a node of another release. When one changes,
+the release that changes it puts the new version in front of the old one, so multistream-select settles on the newest
+version both ends speak: it talks to the release before, which speaks only the old one, and to the release after,
+which dropped it. Two releases apart don't talk on that protocol, and `min_version` keeps a node that far behind off
+the network anyway. A codec whose versions read differently asks `wire::version_of` which one it negotiated. A node
+with no version of a protocol to speak doesn't start. Change notices carry their version in the topic (§15). Two
+protocols stay single: libp2p's Kademlia takes one name, so a change to the table is a new table, not run side by
+side; and Identify's protocol version (`/unbrowse/id/1.0.0`) is said but never checked. Tests in
+`crates/net/tests/versions.rs`: `the_release_that_changes_a_protocol_talks_to_the_release_before`,
+`the_release_after_a_change_talks_to_the_release_that_made_it` (admission, the table, listings, a body, a hand-over, a
+change notice and a goodbye, each way), `two_releases_apart_do_not_talk` and
+`a_node_that_speaks_no_version_of_a_protocol_does_not_start`.
+
 The table's settings are `Config::new` (spec §53): k = 20 peers a bucket and copies of each record, α = 3 lookups in
 flight, two distinct identities before a lookup counts as checked (`listing_sources`), provider records valid an hour
 and announced again every 20 minutes (`provider_ttl`, `provider_refresh`, R7.18). Bucket inserts are manual (`BucketInserts::Manual`) and record
@@ -119,7 +134,8 @@ something about the identity; one that never answers has said nothing (`erc8004:
 
 There is no bootstrap list (R7.24). `join` and `first_contact` (`node.rs`) run as soon as the swarm starts:
 
-1. Dial every peer in the saved routing table (`~/.unbrowse/peer-table.json`).
+1. Dial every peer in the saved routing table (`~/.unbrowse/peer-table.json`, versioned as every file the node
+   writes is: one a newer node saved is read as no table and never written over).
 2. If none of them counts within 3 s, read the registry's **seeds** and dial them. On ERC-8004 the seeds are every
    identity with a `MetadataSet` event for `unbrowse.peerId` since the network file's `registry_from` block
    (`Erc8004Registry::seeds`); on a forkless devnet, every node ad in the folder.
@@ -223,8 +239,9 @@ minutes, and a dial to each table peer that went quiet and idle.
 **Kept schedules.** The providers set aside (R7.20) and the dark entries (R7.12) are saved under the node's home on
 every change, `set-aside.json` and `dark-entries.json` (`Providers::open`, `share::Dark::open`, `Share::kept`), so a
 restart still skips them. The format is `{"v": 1, "items": [...]}`, at most 2048 items and 1 MiB
-(`unbrowse_net::load_kept`, `save_kept`), written whole by a rename; a file torn, unreadable, too large or of another
-version reads as empty.
+(`unbrowse_net::load_kept`, `save_kept`, in the formats `unbrowse_files::SET_ASIDE` and `DARK_ENTRIES`), written whole
+by a rename; a file torn, unreadable or too large reads as empty, and so does one a newer node wrote, which is never
+written over.
 
 ---
 
@@ -603,6 +620,10 @@ carries Ethereum's and IPFS's messages (`crates/net/src/changes.rs`, R7.28). Wit
 of a delist only at its next read of the chain, up to 10 minutes later (`share::LIVE_FOR`, [SHARING.md §5](SHARING.md#5-a-delist-reaches-kept-copies)).
 
 - **One topic a site**, `/unbrowse/site/<registrable domain>/changes`, on Unbrowse's own gossipsub protocol name.
+  That is version 1 of the notices; a later version goes on `/unbrowse/site/<registrable domain>/changes/<n>`
+  (`changes::topic_of`, §1's versions). A node that speaks two versions watches both topics and publishes each notice
+  on both, so a node that also speaks both hears it twice; a notice only makes a node read the chain again, so twice
+  is harmless.
 - **Who watches.** A node watches the sites it lists live routes for, keeps another contributor's body for, or holds
   routes for (`share::watched_sites`, `Net::watch`, at most 512): at start, when it lists or keeps a route, and every
   pass of the background loop. For each site newly watched it meets up to 4 of the site's providers through the table,
