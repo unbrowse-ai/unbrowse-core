@@ -60,7 +60,7 @@ cargo test -p unbrowse-node-app <filter> # one crate, a name filter
 | `crates/core` | `unbrowse-core` | 21 | `keychain.rs` (1, ignored) | 20 passed, 1 ignored |
 | `crates/learn` | `unbrowse-learn` | 190 | `learn_shop.rs` (3), `replay_shop.rs` (4) | 188 passed, 2 ignored; the shop tests 3 and 4 |
 | `crates/files` | `unbrowse-files` | 7 | | all passed; its fixtures (`fixtures/`) are read through the node's own types in `app/src/formats.rs` |
-| `crates/net` | `unbrowse-net` | 41 | `bodies.rs` (3), `budgets.rs` (4), `changes.rs` (2), `liveness.rs` (9), `network.rs` (2), `offline.rs` (8, 1 ignored), `towers.rs` (1), `versions.rs` (4: two releases one protocol version apart talk, two apart don't) | all passed |
+| `crates/net` | `unbrowse-net` | 41 | `bodies.rs` (3), `budgets.rs` (4), `changes.rs` (2), `liveness.rs` (10), `network.rs` (2), `offline.rs` (8, 1 ignored), `towers.rs` (1), `versions.rs` (4: two releases one protocol version apart talk, two apart don't) | all passed |
 | `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 385 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 347 passed and 34 ignored in `unbrowse-node` (the file formats' in `formats.rs`), 4 in `unb`, and the 8 CLI tests (31 October, after roadmap item 9 and the merge of `main` at `6c4f7aae`) |
 
 `learn_shop` and `replay_shop` drive the real browser. They find it at `UNBROWSE_BROWSER`, else

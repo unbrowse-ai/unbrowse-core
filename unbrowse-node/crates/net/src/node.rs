@@ -10,7 +10,8 @@
 //! The routing table takes peers only by hand (`BucketInserts::Manual`) and provider records only through the node
 //! (`StoreInserts::FilterBoth`), so both pass the admission check first.
 //!
-//! Every dial the node makes to meet a peer opens a port of its own (`allocate_new_port`). libp2p otherwise dials from
+//! Every dial the node makes to meet a peer opens a port of its own (`allocate_new_port`), and so does every dial the
+//! table and the request protocols make on their own (`dial::OwnPort`). libp2p otherwise dials from
 //! the port the node listens on, and two nodes that dial each other at the same moment then open one TCP connection
 //! from both ends at once, which both sides take as theirs to secure and neither can: the dials fail on both sides.
 //! Nodes that boot together read the registry on the same schedule and dial each other at the same moment on every
@@ -62,6 +63,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::admission::{self, Claim, Refusal, Registry, Rules};
 use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
+use crate::dial::OwnPort;
 use crate::budget::{self, Asked, Budget, Gated, KadGate, Payers, PerPeer, Slot, Slots, BODY_RATE, LISTINGS_RATE, SLOT_WAIT, STRANGERS_BODIES, STRANGERS_LISTINGS};
 use crate::changes::{self, Change, Heard};
 use crate::tower::{self, Desk, HandError, NoTowers, TowerAnswer, TowerCodec, Towers, TOWER_TIMEOUT};
@@ -344,13 +346,13 @@ pub struct Load {
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
-    kad: Gated<kad::Behaviour<MemoryStore>>,
+    kad: Gated<OwnPort<kad::Behaviour<MemoryStore>>>,
     identify: identify::Behaviour,
-    hello: request_response::json::Behaviour<Hello, Claim>,
-    listings: request_response::json::Behaviour<ListingsAsk, ListingsAnswer>,
-    body: request_response::Behaviour<BodyCodec>,
-    tower: request_response::Behaviour<TowerCodec>,
-    leaving: request_response::json::Behaviour<Leaving, Left>,
+    hello: OwnPort<request_response::json::Behaviour<Hello, Claim>>,
+    listings: OwnPort<request_response::json::Behaviour<ListingsAsk, ListingsAnswer>>,
+    body: OwnPort<request_response::Behaviour<BodyCodec>>,
+    tower: OwnPort<request_response::Behaviour<TowerCodec>>,
+    leaving: OwnPort<request_response::json::Behaviour<Leaving, Left>>,
     gossip: gossipsub::Behaviour,
     ping: ping::Behaviour,
     autonat: autonat::Behaviour,
@@ -562,33 +564,33 @@ impl Net {
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .map_err(|e| e.to_string())?
             .with_behaviour(|k, relay_client| Behaviour {
-                kad: Gated::new(kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg), kad_gate),
+                kad: Gated::new(OwnPort::new(kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg)), kad_gate),
                 identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public()).with_agent_version(agent.clone())),
-                hello: request_response::json::Behaviour::with_codec(
+                hello: OwnPort::new(request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
                     speaks.protocols(wire::HELLO),
                     request_response::Config::default(),
-                ),
-                listings: request_response::json::Behaviour::with_codec(
+                )),
+                listings: OwnPort::new(request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ANSWER_BYTES),
                     speaks.protocols(wire::LISTINGS),
                     request_response::Config::default().with_max_concurrent_streams(MAX_ANSWERING),
-                ),
-                body: request_response::Behaviour::with_codec(
+                )),
+                body: OwnPort::new(request_response::Behaviour::with_codec(
                     BodyCodec,
                     speaks.protocols(wire::BODY),
                     request_response::Config::default().with_request_timeout(BODY_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
-                ),
-                tower: request_response::Behaviour::with_codec(
+                )),
+                tower: OwnPort::new(request_response::Behaviour::with_codec(
                     TowerCodec,
                     speaks.protocols(wire::TOWER),
                     request_response::Config::default().with_request_timeout(TOWER_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
-                ),
-                leaving: request_response::json::Behaviour::with_codec(
+                )),
+                leaving: OwnPort::new(request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
                     speaks.protocols(wire::LEAVING),
                     request_response::Config::default().with_request_timeout(cfg.goodbye_within).with_max_concurrent_streams(MAX_ANSWERING),
-                ),
+                )),
                 gossip,
                 // Every connection is pinged as it opens and every `check_after` while it stays open: an answer is
                 // the peer seen, and none is the peer gone. Ping holds no connection open on its own.
@@ -1187,7 +1189,8 @@ struct State {
     connecting: HashMap<PeerId, Vec<oneshot::Sender<Reached>>>,
     /// The keys this node holds a provider record of each peer's under, so a peer that leaves takes every one.
     recorded: HashMap<PeerId, HashSet<RecordKey>>,
-    /// Peers that said they were leaving, and when. One counts again only once it connects anew and is admitted again.
+    /// Peers that said they were leaving, and when. One counts again only once it opens a connection after saying so and
+    /// is admitted again.
     left: HashMap<PeerId, Instant>,
     /// The node is leaving: it announces nothing more.
     stopping: bool,
@@ -2040,13 +2043,13 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 swarm.add_external_address(address);
             }
         }
-        SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => {
+        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
             st.last_seen.insert(peer_id, Instant::now());
-            // A peer that said it was leaving and connects anew, its old connections gone, is back: it is judged
-            // afresh like any peer met.
-            if num_established.get() == 1 {
-                st.left.remove(&peer_id);
-            }
+            // A peer that said it was leaving and opens a connection after it said so is back, and is judged afresh
+            // like any peer met. Its old connections may not have closed yet: a node that stops and starts again at
+            // once can connect before this node has noticed the old connections end, and waiting for them to go
+            // would leave it turned away for a record's life.
+            st.left.remove(&peer_id);
             st.reached(&peer_id, Reached::Yes);
             recount(swarm, st, &peer_id);
             if st.standing(&peer_id).is_none() {
