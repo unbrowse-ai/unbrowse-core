@@ -157,6 +157,7 @@ pub fn types() -> Map<String, Value> {
         ("Identity", all(json!({ "address": s(), "created": yes() }))),
         ("OwnerLink", all(json!({ "owner": s_null(), "waiting": yes(), "error": s_null(), "sponsor": int_null(), "funds": funds() }))),
         ("LinkStart", all(json!({ "url": s(), "opened": yes(), "sponsor": int_null() }))),
+        ("LinkMessage", all(json!({ "message": s(), "nonce": s(), "owner": s() }))),
         ("GasShort", all(json!({ "have": num(), "need": num(), "why": s(), "chain_id": int() }))),
         (
             "SponsorStatus",
@@ -180,7 +181,8 @@ pub fn types() -> Map<String, Value> {
         (
             "ShareStanding",
             json!({ "anyOf": [
-                variant("why", &["listed", "off", "opted_out", "not_run_yet", "queued"], json!({}), &[], false),
+                variant("why", &["listed", "off", "opted_out", "not_run_yet", "queued", "preview"], json!({}), &[], false),
+                variant("why", &["local"], json!({ "signed_in": yes() }), &["signed_in"], false),
                 variant("why", &["excluded"], json!({ "host": s() }), &["host"], false),
                 variant("why", &["not_shareable"], json!({ "reason": s() }), &["reason"], false),
                 variant("why", &["below_threshold"], json!({ "days": int(), "runs": int(), "days_needed": int(), "runs_needed": int() }),
@@ -360,6 +362,7 @@ pub fn settings(taking: bool) -> Value {
         "excluded": list(s.clone()),
         "share_routes": if taking { json!({ "anyOf": [r("ShareMode"), yes] }) } else { r("ShareMode") },
         "share_notice_seen": yes,
+        "share_previewed": yes,
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },

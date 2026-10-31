@@ -1787,7 +1787,10 @@ mod tests {
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
             chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
-            store::save_route(&route).unwrap();
+            // Learned after its owner signed in, and the owner shown what it shares.
+            crate::testchain::sign_in(&n);
+            crate::autolist::previewed();
+            store::save_route(&store::Route { local: Some(false), ..route }).unwrap();
             assert_eq!(crate::autolist::tick(&n).await, ["route-items"], "a lists its route by itself");
             assert!(store::load_route("route-items").unwrap().listing.is_some_and(|l| l.live));
             let at = n.clone();

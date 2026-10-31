@@ -11,6 +11,9 @@
 //! block behind it), so on Arc this is a read or two after the receipt. On a chain whose blocks become final later,
 //! the write waits for its block to be.
 //!
+//! A write of several calls (`batch`) goes as one transaction of the key's own where its chain can run it as one: through
+//! the key's EIP-7702 delegate, or Arc's Multicall3From (`one_transaction`).
+//!
 //! On a live network, a new node's first three writes (its identity, its metadata, its first deposit) go to the sponsor
 //! (`sponsor::relay`): the key signs each as one batch, and the sponsor submits it to the key's own address and pays its
 //! gas. Every other write is the node's own. That is decided here, as each write is sent (`mined!`, `batch`), so every
@@ -208,12 +211,69 @@ where
             }
         }
     }
+    // The key's own writes, as one transaction where the chain can run them as one: through its own EIP-7702
+    // delegate, else through Arc's Multicall3From. Else one write a call.
+    if calls.len() > 1 {
+        if let Some((to, data)) = one_transaction(p, me, &calls).await {
+            let call = alloy::contract::CallBuilder::new_raw(p, data).to(to);
+            return Ok(vec![mined!(call, what)]);
+        }
+    }
     let mut out = Vec::new();
     for (to, data) in calls {
         let call = alloy::contract::CallBuilder::new_raw(p, data).to(to);
         out.push(mined!(call, what));
     }
     Ok(out)
+}
+
+/// How the key `me` sends `calls` as one transaction of its own, as `(to, data)`, if its chain can:
+/// - a key delegated by EIP-7702 (its code `0xef0100 ‖ delegate`) to `UnbrowseAccount` calls its own `execute`, which
+///   runs each call with the key as sender and only for a transaction the key sends to itself;
+/// - a key with no code calls Arc's Multicall3From, where it is deployed (Arc's networks, not a plain devnet), whose
+///   `aggregate3` runs each call with the key as sender through Arc's CallFrom precompile; no call may fail.
+///
+/// `None` when neither is there: the calls then go one write each. Either way each call's sender is the key, so what
+/// a contract records for it is the same.
+async fn one_transaction<P: Provider>(p: &P, me: Address, calls: &[(Address, alloy::primitives::Bytes)]) -> Option<(Address, alloy::primitives::Bytes)> {
+    use alloy::sol_types::SolCall;
+    let code = p.get_code_at(me).await.ok()?;
+    if let Some(delegate) = crate::sponsor::delegated_to(&code) {
+        // Only a delegate whose code is UnbrowseAccount's: its self-only `execute` is what the call below is.
+        let theirs = p.get_code_at(delegate).await.ok()?;
+        if alloy::primitives::keccak256(&theirs) != alloy::primitives::keccak256(&crate::chain::UnbrowseAccount::DEPLOYED_BYTECODE[..]) {
+            return None;
+        }
+        let calls = calls.iter().map(|(to, data)| crate::chain::UnbrowseAccount::Call { to: *to, value: alloy::primitives::U256::ZERO, data: data.clone() }).collect();
+        return Some((me, crate::chain::UnbrowseAccount::execute_1Call { calls }.abi_encode().into()));
+    }
+    if !code.is_empty() || p.get_code_at(crate::arc::MULTICALL3_FROM).await.ok()?.is_empty() {
+        return None;
+    }
+    Some((crate::arc::MULTICALL3_FROM, aggregate3(calls)))
+}
+
+alloy::sol! {
+    /// Arc's Multicall3From: Multicall3's `aggregate3`, each call made as the transaction's sender.
+    interface Multicall3From {
+        struct Call3 {
+            address target;
+            bool allowFailure;
+            bytes callData;
+        }
+        struct Result {
+            bool success;
+            bytes returnData;
+        }
+        function aggregate3(Call3[] calldata calls) external returns (Result[] memory);
+    }
+}
+
+/// `aggregate3` of `calls`, none of which may fail: one that reverts reverts them all.
+pub fn aggregate3(calls: &[(Address, alloy::primitives::Bytes)]) -> alloy::primitives::Bytes {
+    use alloy::sol_types::SolCall;
+    let calls = calls.iter().map(|(target, data)| Multicall3From::Call3 { target: *target, allowFailure: false, callData: data.clone() }).collect();
+    Multicall3From::aggregate3Call { calls }.abi_encode().into()
 }
 
 /// Waits for the node's turn to write (`WRITING`), as `mined!` does before every write.
@@ -289,6 +349,56 @@ pub fn not_sent(what: &str, said: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key delegated by EIP-7702 to UnbrowseAccount sends a batch as one transaction of its own, through its
+    /// delegate's self-only `execute`, and each call's sender is still the key: two mints only the key may make land
+    /// in one transaction. A key with no delegate on a chain with no Multicall3From sends one write a call.
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn a_delegated_key_sends_a_batch_as_one_transaction() {
+        delegated_batch().await.unwrap();
+    }
+
+    async fn delegated_batch() -> Result<(), String> {
+        use crate::chain::{UnbrowseAccount, USDC};
+        use alloy::sol_types::SolCall;
+        let _one = crate::testchain::one_at_a_time().await;
+        let anvil = crate::testchain::Anvil::start(crate::arc::LOCAL_CHAIN_ID).await;
+        let key = PrivateKeySigner::random();
+        let me = key.address();
+        anvil.fund(me).await;
+        let p = ProviderBuilder::new().wallet(key).connect_http(anvil.url().parse().unwrap());
+        let usdc = mined!(USDC::deploy_builder(&p, 6), "deploy USDC").contract_address.unwrap();
+        let mint = |n: u64| (usdc, alloy::primitives::Bytes::from(USDC::faucetCall { to: me, amount: alloy::primitives::U256::from(n) }.abi_encode()));
+        let read = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+        let sent = || async { read.get_transaction_count(me).await.unwrap() };
+
+        let before = sent().await;
+        assert_eq!(batch(&p, vec![mint(1), mint(2)], "two mints").await.unwrap().len(), 2, "no delegate, no Multicall3From: one write a call");
+        assert_eq!(sent().await, before + 2);
+
+        let delegate = mined!(UnbrowseAccount::deploy_builder(&p), "deploy the delegate").contract_address.unwrap();
+        let designator = [&[0xef, 0x01, 0x00][..], delegate.as_slice()].concat();
+        let _: serde_json::Value = p.raw_request("anvil_setCode".into(), (me, alloy::primitives::Bytes::from(designator))).await.unwrap();
+        let before = sent().await;
+        let receipts = batch(&p, vec![mint(3), mint(4)], "two mints").await.unwrap();
+        assert_eq!((receipts.len(), receipts[0].status()), (1, true), "one transaction");
+        assert_eq!(sent().await, before + 1);
+        assert_eq!(USDC::new(usdc, &p).balanceOf(me).call().await.unwrap(), alloy::primitives::U256::from(10), "every mint ran, as the key");
+        Ok(())
+    }
+
+    /// Arc's Multicall3From takes each call with no failure allowed, so one call that fails fails the batch.
+    #[test]
+    fn a_multicall3from_batch_lets_no_call_fail() {
+        use alloy::sol_types::SolCall;
+        let a = Address::repeat_byte(1);
+        let data = aggregate3(&[(a, alloy::primitives::Bytes::from_static(b"\x01\x02"))]);
+        let back = Multicall3From::aggregate3Call::abi_decode(&data).unwrap();
+        assert_eq!(back.calls.len(), 1);
+        assert_eq!((back.calls[0].target, back.calls[0].allowFailure, back.calls[0].callData.as_ref()), (a, false, &b"\x01\x02"[..]));
+        assert_eq!(&data[..4], &alloy::primitives::keccak256("aggregate3((address,bool,bytes)[])")[..4], "Multicall3's selector");
+    }
 
     /// An RPC that takes the connection and never answers, as a chain behind a partition that holds packets does: a
     /// read gives up within its bound instead of holding its caller for good.

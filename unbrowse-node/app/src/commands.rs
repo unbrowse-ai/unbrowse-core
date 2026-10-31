@@ -132,6 +132,26 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, _| Box::pin(async move { out(link::start(node).await?) }),
     },
     OwnerCommand {
+        name: "link_message",
+        description: "Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it.",
+        input: || args(json!({ "owner": s() }), &["owner"]),
+        returns: || r("LinkMessage"),
+        web: Web::Sent,
+        sdk_ts: "linkMessage",
+        sdk_py: "link_message",
+        run: |node, a| Box::pin(async move { out(link::link_message(node, &arg::<String>(a, "owner")?)?) }),
+    },
+    OwnerCommand {
+        name: "link_wallet",
+        description: "Signs the owner in with what their own wallet signed of link_message's message: from then on the node is on the network, registers its identity, grants its agents' keys and lists what it learns.",
+        input: || args(json!({ "owner": s(), "nonce": s(), "signature": s() }), &["owner", "nonce", "signature"]),
+        returns: || r("OwnerLink"),
+        web: Web::Sent,
+        sdk_ts: "linkWallet",
+        sdk_py: "link_wallet",
+        run: |node, a| Box::pin(async move { out(link::link_wallet(node, &arg::<String>(a, "owner")?, &arg::<String>(a, "nonce")?, &arg::<String>(a, "signature")?)?) }),
+    },
+    OwnerCommand {
         name: "unlink",
         description: "Forgets the owner's signature, leaving the wallet itself untouched.",
         input: none,
@@ -159,7 +179,12 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         web: Web::Sent,
         sdk_ts: "shareStatus",
         sdk_py: "share_status",
-        run: |_, _| Box::pin(async move { out(autolist::view()) }),
+        // Reading it is how the owner sees which routes the node will share; the first listing waits for that (R2.8).
+        run: |_, _| Box::pin(async move {
+            let v = autolist::view();
+            autolist::previewed();
+            out(v)
+        }),
     },
     OwnerCommand {
         name: "share_route",
@@ -1290,6 +1315,23 @@ mod tests {
             };
             check(&(c.returns)(), &answer, &t).unwrap_or_else(|e| panic!("{name} answered {answer}: {e}"));
         }
+        // Signing in with the owner's own wallet: the message, then what the wallet signed of it.
+        {
+            use alloy::signers::SignerSync;
+            let wallet = alloy::signers::local::PrivateKeySigner::random();
+            let a = json!({ "owner": wallet.address().to_string() });
+            let m = rt.block_on(owner(&node, "link_message", a.clone())).ok().unwrap();
+            let c = OWNER_COMMANDS.iter().find(|c| c.name == "link_message").unwrap();
+            check(&(c.input)(), &a, &t).unwrap();
+            check(&(c.returns)(), &m, &t).unwrap_or_else(|e| panic!("link_message answered {m}: {e}"));
+            let sig = wallet.sign_message_sync(m["message"].as_str().unwrap().as_bytes()).unwrap();
+            let a = json!({ "owner": wallet.address().to_string(), "nonce": m["nonce"], "signature": format!("0x{}", hex::encode(sig.as_bytes())) });
+            let linked = rt.block_on(owner(&node, "link_wallet", a.clone())).ok().unwrap();
+            let c = OWNER_COMMANDS.iter().find(|c| c.name == "link_wallet").unwrap();
+            check(&(c.input)(), &a, &t).unwrap();
+            check(&(c.returns)(), &linked, &t).unwrap_or_else(|e| panic!("link_wallet answered {linked}: {e}"));
+            assert_eq!(linked["owner"], json!(wallet.address().to_checksum(None)));
+        }
         // What was read is what was set up: the answers weren't empty by accident.
         let routes = rt.block_on(owner(&node, "routes", json!({}))).ok().unwrap();
         assert_eq!(routes.as_array().map(Vec::len), Some(1), "{routes}");
@@ -1299,7 +1341,7 @@ mod tests {
         let vault = rt.block_on(owner(&node, "vault_list", json!({}))).ok().unwrap();
         assert!(vault.as_array().is_some_and(|v| v.iter().any(|l| l["code"] == true)), "{vault}");
 
-        let mut covered: Vec<&str> = exercised.iter().map(|(n, _)| *n).chain(UNEXERCISED.iter().map(|(n, _)| *n)).collect();
+        let mut covered: Vec<&str> = exercised.iter().map(|(n, _)| *n).chain(UNEXERCISED.iter().map(|(n, _)| *n)).chain(["link_message", "link_wallet"]).collect();
         covered.sort();
         covered.dedup();
         let mut all: Vec<&str> = OWNER_COMMANDS.iter().map(|c| c.name).collect();
