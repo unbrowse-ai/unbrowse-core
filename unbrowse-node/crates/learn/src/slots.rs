@@ -21,6 +21,9 @@ pub enum Loc {
     /// A part of a multipart form, by name; inside a part that holds JSON, the leaf's pointer (empty for the
     /// part's whole text).
     Part(String, String),
+    /// The request's whole address, when an earlier response hands it over: a resumable upload's session is the
+    /// address its start was answered with.
+    Url,
 }
 
 impl std::fmt::Display for Loc {
@@ -33,6 +36,7 @@ impl std::fmt::Display for Loc {
             Loc::Json(p) => write!(f, "body {p}"),
             Loc::Form(k) => write!(f, "form {k}"),
             Loc::Part(k, p) => write!(f, "part {k}{p}"),
+            Loc::Url => write!(f, "url"),
         }
     }
 }

@@ -210,6 +210,9 @@ pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
                 Class::Minted { name } => Source::Session { name: name.clone() },
                 Class::Derived { origin } => Source::Response { origin: project_origin(origin, &templates) },
                 Class::Computed => Source::Browser,
+                // An upload reads a file on this machine and makes a new id for every call: the owner's alone,
+                // so the route stays on this node (`run::call_with` refuses one this node didn't learn).
+                Class::File { .. } | Class::Fresh { .. } => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),
                 Class::Constant { value, origin } => match &f.loc {
                     // A cookie is the session's whatever its value: the caller's own jar sends its own.
                     Loc::Cookie(name) => {
@@ -728,7 +731,7 @@ mod tests {
             .map(|r| {
                 let mut h = r.headers.clone();
                 h.sort();
-                (r.method, r.url.to_string(), h, r.body)
+                (r.method, r.url.to_string(), h, r.body.map(|b| String::from_utf8_lossy(&b).into_owned()))
             })
             .collect()
     }

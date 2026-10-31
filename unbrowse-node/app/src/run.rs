@@ -152,6 +152,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     if route.socket.is_some() && egress != unbrowse_learn::egress::Egress::Own {
         return Err("a route this node didn't learn itself never opens a socket: a body carries none".into());
     }
+    // A file on this machine is the owner's: a route this node didn't learn itself never names one, so nothing in
+    // the file root goes to a site on someone else's say.
+    if let Some(i) = route.inputs.iter().find(|i| i.file).filter(|_| egress != unbrowse_learn::egress::Egress::Own) {
+        return Err(format!("{} is a file on this node: a route that uploads one runs only if this node learned it", i.name));
+    }
     let mut values: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     values.extend(filled.values.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(missing) = route.inputs.iter().find(|i| !values.contains_key(&i.name)) {
@@ -309,6 +314,8 @@ fn told(e: &unbrowse_learn::ReplayError, steps: usize) -> String {
         E::NotAnAnswer { why, .. } => why.clone(),
         E::Http(_) | E::Transport(_) => "a request did not complete".into(),
         E::BadUrl(_) => "a request of the route couldn't be made".into(),
+        // The caller named the file, so where the node looked is theirs to see: never what the file holds.
+        E::File { input, reason } => format!("file input `{input}`: {reason}"),
         E::Refused(why) => format!("the call wasn't made: {why}"),
     }
 }
@@ -332,6 +339,7 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
         E::Transport(_) => "Transport".into(),
         E::BadUrl(_) => "BadUrl".into(),
         E::Refused(_) => "Refused".into(),
+        E::File { .. } => "File".into(),
     }
 }
 
