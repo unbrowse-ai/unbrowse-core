@@ -273,7 +273,6 @@ mod tests {
             passed: true,
             holders: vec![],
             proof: vec![],
-            credit: false,
         }
     }
 

@@ -40,6 +40,7 @@ fn main() {
                 unbrowse_learn::Body::Form { .. } => "form",
                 unbrowse_learn::Body::Multipart { .. } => "multipart",
                 unbrowse_learn::Body::Other => "OTHER",
+                unbrowse_learn::Body::Upload { .. } => "upload",
             },
             None => "none",
         };

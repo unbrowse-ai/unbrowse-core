@@ -41,19 +41,12 @@ interface IBurnable {
 ///      wallet (R4.14). The proof is checked by a verifier this contract makes in its own constructor, ENS's DNSSEC
 ///      oracle with its algorithms fixed and no owner (`FixedDNSSEC`), and the record is read here.
 ///
-///      A payer's fee credit (`grantCredit`, R9.21, R9.22) is at most 0.50 USDC for its life, put in by someone else;
-///      no deposit is asked first (the sponsor checks one sign-up per person off chain, R9.17). A line marked as paid
-///      from credit draws on that credit alone and pays nobody (R3.35): its USDC goes to the platform, never back to
-///      whoever granted it, so a wallet that grants itself credit only hands its USDC over. Credit never leaves any
-///      other way.
-///
 ///      A failed line pays nobody and costs its payer nothing while the payer is within the free-failure cap: its
 ///      failed lines over the last 30 voucher epochs at most ρ·max(n, N), ρ = 25% and N = 20 (R4.20 to R4.25). Past
 ///      it, a failed line pays as a passed one, under the same split. The cap is judged by `failures`, a `FailureCap`
 ///      this contract makes in its constructor, from the counts the claimed vouchers carry (R3.13, R4.21). A free
 ///      failure is never charged: no claim takes a failed line within the cap, so its amount, though in `cumulative`,
-///      never leaves the deposit or the credit and never counts against the key's cap. A failed credit line is judged
-///      the same way: free within the cap, and past it it draws on the credit and pays nobody, as a passed one does.
+///      never leaves the deposit and never counts against the key's cap.
 ///
 ///      Next, not built here: relayed writes paid in UNB (§24.3), the ERC-8004 identity and Reputation registries
 ///      (§25.4), and proof of personhood (R1.34, OPEN). Two §6 pieces wait on that infrastructure, by design, not
@@ -87,15 +80,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice One receipt line. `holders` are the nodes that served the use (R3.14 `server`, §27.8 servedBy).
-    ///         `credit` marks a line paid from the payer's fee credit (R3.14 `credit`): it draws on the credit alone and
-    ///         pays nobody (R3.35), so a server knows when it serves whether it will be paid, and MAY decline (R9.22).
     struct Line {
         uint256 index;
         bytes32 entryId;
         uint256 amount;
         bool passed;
         address[] holders;
-        bool credit;
     }
 
     struct Account {
@@ -268,9 +258,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         code is part of this contract's. Its `failFree` and `chargeableFailures` say whether a payer's failed line
     ///         is free; only this contract writes to it, in claims.
     FailureCap public immutable failures;
-    /// @notice The most fee credit one payer may be granted over its life (R9.21, `onboarding.credit_per_signup`):
-    ///         0.50 USDC, in this deployment's USDC. It bounds what a sponsor's mistake could hand one payer.
-    uint256 public immutable creditCap;
     /// @notice Where listings shown at first claim are checked and credited (R2.14 to R2.18). Made by this contract's
     ///         constructor; the only caller of `creditEntry`.
     Listings public immutable listings;
@@ -284,10 +271,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256 private immutable _gasPerUsdcUnit;
 
     mapping(address => Account) private _accounts;
-    /// @dev payer => fee credit unspent: USDC granted to it that only credit lines can spend (`grantCredit`).
-    mapping(address => uint256) private _credit;
-    /// @dev payer => all the credit it was ever granted, which the cap bounds.
-    mapping(address => uint256) private _granted;
     mapping(address => mapping(address => AgentKey)) private _agents;
     /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
     mapping(address => mapping(address => mapping(uint64 => Terms))) private _kept;
@@ -353,12 +336,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Deposited(address indexed payer, uint256 amount);
     event WithdrawRequested(address indexed payer, uint256 amount, uint64 availableAt);
     event Withdrawn(address indexed payer, uint256 amount);
-    /// @notice `from` put `amount` of USDC into `payer`'s fee credit.
-    event CreditGranted(address indexed payer, address indexed from, uint256 amount);
-    /// @notice A line paid from credit spent `amount` of `payer`'s credit, and that USDC went to the platform (R3.35).
-    ///         It is emitted just before that line's `Claimed`, so a reader can tell a credit line, which paid nobody,
-    ///         from a paid one.
-    event CreditSpent(address indexed payer, uint256 amount);
     event AgentAuthorized(address indexed payer, address indexed agent, uint256 capPerEpoch, uint64 expiry);
     event AgentRevoked(address indexed payer, address indexed agent);
     event Joined(address indexed identity, uint64 epoch, uint256 joinPrice);
@@ -420,8 +397,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error ZeroAddress();
     error DomainUnproven();
     error NotJoined();
-    error OverCreditCap();
-    error InsufficientCredit();
     error NotTheDomainsRecord();
     error NoWalletInRecord();
     error TwoWalletsInRecord();
@@ -483,8 +458,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         dnssec = address(new FixedDNSSEC(anchors_));
         escrowWait = escrowWait_;
         failures = new FailureCap();
-        // 0.50 USDC in the USDC's own units (Annex A `onboarding.credit_per_signup`).
-        creditCap = 10 ** usdcDecimals / 2;
         listings = new Listings(this, identity_);
     }
 
@@ -598,50 +571,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return (a.balance, a.pending, a.availableAt);
     }
 
-    /// @notice The deposit net of pending withdrawals: what a line that isn't paid from credit can be drawn on. A credit
-    ///         line draws on `creditOf(payer)` alone.
+    /// @notice The deposit net of pending withdrawals: what a line can be drawn on.
     function spendable(address payer) external view returns (uint256) {
         Account storage a = _accounts[payer];
         return a.balance - a.pending;
-    }
-
-    // ─────────────────────────────────────────────────────────────── fee credit (R9.21, R9.22, R3.35)
-
-    /// @notice Puts `amount` of the caller's USDC into `payer`'s fee credit. Anyone may, for any payer, up to the cap
-    ///         less all the credit it was ever granted (R9.21): spending credit makes no room for more. No deposit is
-    ///         asked first; the sponsor checks one sign-up per person off chain (R9.17, R9.18). Credit pays only credit
-    ///         lines, which pay nobody; their USDC goes to the platform, never back to the granter (R3.35). Nothing
-    ///         else withdraws it and it can't be moved to another payer.
-    function grantCredit(address payer, uint256 amount) external nonReentrant {
-        if (payer == address(0)) revert ZeroAddress();
-        if (amount == 0) revert ZeroAmount();
-        if (amount > creditCap - _granted[payer]) revert OverCreditCap();
-        _granted[payer] += amount;
-        _credit[payer] += amount;
-        usdc.safeTransferFrom(msg.sender, address(this), amount);
-        emit CreditGranted(payer, msg.sender, amount);
-    }
-
-    /// @notice The payer's fee credit still unspent.
-    function creditOf(address payer) external view returns (uint256) {
-        return _credit[payer];
-    }
-
-    /// @notice How much more credit `payer` may be granted: the cap less all it was ever granted.
-    function creditRoomOf(address payer) external view returns (uint256) {
-        return creditCap - _granted[payer];
-    }
-
-    /// @dev Spends `amount` of `payer`'s credit for a credit line and sends it to the platform (R3.35). Not to the
-    ///      granter: then any wallet could grant itself credit and fetch for free without end. The platform is the
-    ///      sponsor's own side, so its money comes back to Unbrowse, and a wallet that granted itself credit has only
-    ///      handed its USDC over.
-    function _spendCredit(address payer, uint256 amount) private {
-        uint256 c = _credit[payer];
-        if (amount > c) revert InsufficientCredit();
-        _credit[payer] = c - amount;
-        if (amount != 0) usdc.safeTransfer(platform, amount);
-        emit CreditSpent(payer, amount);
     }
 
     // ─────────────────────────────────────────────────────────────── agent keys
@@ -1324,12 +1257,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             bytes.concat(
                 keccak256(
                     abi.encode(
-                        line.index,
-                        line.entryId,
-                        line.amount,
-                        line.passed,
-                        keccak256(abi.encodePacked(line.holders)),
-                        line.credit
+                        line.index, line.entryId, line.amount, line.passed, keccak256(abi.encodePacked(line.holders))
                     )
                 )
             )
@@ -1393,7 +1321,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (spentLine[key]) revert LineSpent();
         spentLine[key] = true;
         // Counts the voucher's lines, and lets a failed line through only past its payer's cap (R4.20, R4.22): within
-        // it this reverts LineFailed, so a free failure takes nothing from the deposit, the credit or the key's cap.
+        // it this reverts LineFailed, so a free failure takes nothing from the deposit or the key's cap.
         failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed);
 
         uint256 amount = line.amount;
@@ -1407,15 +1335,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         address contributor = e.contributor;
         if (contributor == address(0)) revert UnknownEntry();
 
-        // A line paid from fee credit draws on the credit alone and pays nobody (R3.35, R9.22): no contributor,
-        // website, server, burn or platform share. Its USDC goes to the platform whole, never back to the granter.
-        if (line.credit) {
-            _spendCredit(v.payer, amount);
-            emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
-            return;
-        }
-        // Any other line draws on the deposit. The whole deposit backs signed vouchers, pending withdrawals included:
-        // that is what the withdrawal delay is for.
+        // The whole deposit backs signed vouchers, pending withdrawals included: that is what the withdrawal delay is
+        // for.
         Account storage a = _accounts[v.payer];
         if (amount > a.balance) revert InsufficientDeposit();
         a.balance -= amount;

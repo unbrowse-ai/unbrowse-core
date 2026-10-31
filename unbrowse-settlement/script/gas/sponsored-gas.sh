@@ -41,7 +41,7 @@ USDC=$(create USDC "constructor(uint8)" 6)
 UNB=$(create UNB)
 POOL=$(create UnbPool "constructor(address,address)" $USDC $UNB)
 ANCHORS=0x00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16
-SET=$(create LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64)" $USDC $UNB 86400 50000000000000000000000 250000000000000000000000 30 $SPONSOR $POOL $ANCHORS 14)
+SET=$(create LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64,address)" $USDC $UNB 86400 50000000000000000000000 250000000000000000000000 30 $SPONSOR $POOL $ANCHORS 14 $REG)
 
 # One sponsored write: the node signs execute([call]) at its nonce, the sponsor sends it to the node's address.
 CALL_T="(address,uint256,bytes)[]"
@@ -67,11 +67,11 @@ row "delegate (type-4, sponsor-sent)" "$(cast send --rpc-url $RPC --private-key 
 lc() { echo "$1" | tr 'A-F' 'a-f'; }
 [ "$(lc $(cast code --rpc-url $RPC $NODE))" = "0xef0100$(lc ${DELEGATE#0x})" ] || { echo "the node isn't delegated"; exit 1; }
 
-# The credit (R9.21): the sponsor grants a new node its 0.50 USDC sign-up credit, with no deposit asked. The node holds
-# no USDC at all.
-row "approve Settlement for the credit (sponsor, once)" "$(cast send --rpc-url $RPC --private-key $KS --json $USDC 'faucet(address,uint256)' $SPONSOR 1000000000 >/dev/null; cast send --rpc-url $RPC --private-key $KS --json $USDC 'approve(address,uint256)' $SET $(cast max-uint) | ok_gas)" "-"
-row "grantCredit 0.50 USDC (sponsor, first for a node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $NODE 500000 | ok_gas)" "-"
-row "grantCredit (another node)" "$(cast send --rpc-url $RPC --private-key $KS --json $SET 'grantCredit(address,uint256)' $DIRECT 500000 | ok_gas)" "-"
+# The first deposit: its owner's own USDC (minted here from the test USDC's faucet), up to the node's default deposit
+# floor (0.50), which the node approves and deposits itself.
+for n in $NODE $DIRECT; do cast send --rpc-url $RPC --private-key $KS --json $USDC 'faucet(address,uint256)' $n 500000 >/dev/null; done
+both "approve Settlement for USDC (first deposit only)" $USDC "approve(address,uint256)" $SET $(cast max-uint)
+both "deposit 0.50 (the first deposit)" $SET "deposit(uint256)" 500000
 
 # The identity, as erc8004::ensure and erc8004::publish write it (the shapes identity-gas.sh uses).
 enc() { python3 -c 'import sys,string;s=sys.argv[1];print("".join(c if c in string.ascii_letters+string.digits else "".join("%%%02X"%b for b in c.encode()) for c in s))' "$1"; }
@@ -114,18 +114,17 @@ row "authorizeAgent (new key, cap 100, 30 days)" "$(relay $SET $(cast calldata '
 both "holdRoute" $SET "holdRoute(bytes32)" $(entry r9)
 both "releaseHold" $SET "releaseHold(bytes32)" $(entry r9)
 
-# A claim of one credit line the node's agent signed on the other contributor's (DIRECT's) entry: it pays nobody, and
-# its USDC goes to the platform, never back to the sponsor that granted the credit (R3.35).
-LINE_T="(uint256,bytes32,uint256,bool,address[],bool)"; V_T="(address,address,uint64,uint256,uint64,uint64,bytes32)"
+# A claim of one line the node's agent signed on the other contributor's (DIRECT's) entry, paid from the node's deposit.
+LINE_T="(uint256,bytes32,uint256,bool,address[])"; V_T="(address,address,uint64,uint256,uint64,uint64,bytes32)"
 EP=$(cast call --rpc-url $RPC $SET "epoch()(uint64)" | cut -d' ' -f1)
 claim_data() { # index entry cumulative
-  local line="($1,$2,10000,true,[],true)" leaf v dig sig
+  local line="($1,$2,10000,true,[])" leaf v dig sig
   leaf=$(cast call --rpc-url $RPC $SET "lineLeaf($LINE_T)(bytes32)" "$line")
   v="($NODE,$AGENT,$EP,$3,$(($1 + 1)),$(($1 + 1)),$leaf)" # every line so far passed
   dig=$(cast call --rpc-url $RPC $SET "voucherDigest($V_T)(bytes32)" "$v")
   sig=$(cast wallet sign --no-hash --private-key $KA $dig)
   cast calldata "claimBatch($V_T[],bytes[],$LINE_T[],bytes32[][])" "[$v]" "[$sig]" "[$line]" "[[]]"
 }
-row "claim one credit line (first ever)" "$(relay $SET $(claim_data 0 $(entry dr1) 10000))" "-"
-row "claim one credit line (later)" "$(relay $SET $(claim_data 1 $(entry dr1) 20000))" "-"
-echo "credit left: $(cast call --rpc-url $RPC $SET 'creditOf(address)(uint256)' $NODE) (6 decimals); node's own gas: $(cast balance --rpc-url $RPC $NODE)"
+row "claim one line (first ever)" "$(relay $SET $(claim_data 0 $(entry dr1) 10000))" "-"
+row "claim one line (later)" "$(relay $SET $(claim_data 1 $(entry dr1) 20000))" "-"
+echo "deposit left: $(cast call --rpc-url $RPC $SET 'spendable(address)(uint256)' $NODE) (6 decimals); node's own gas: $(cast balance --rpc-url $RPC $NODE)"

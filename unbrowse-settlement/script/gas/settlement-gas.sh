@@ -20,10 +20,10 @@ trap 'kill $APID 2>/dev/null' EXIT
 until cast chain-id --rpc-url $RPC >/dev/null 2>&1; do sleep 0.2; done
 
 # Anvil's default accounts: 0 deploys (the platform-share recipient, nothing more), 1 contributes, 3 serves, 4 pays
-# through agent key 5, and 6 is a sponsor granting 4 fee credit.
+# through agent key 5.
 MN="test test test test test test test test test test test junk"
 key() { cast wallet private-key --mnemonic "$MN" --mnemonic-index "$1"; }
-K0=$(key 0); K1=$(key 1); K3=$(key 3); K4=$(key 4); K5=$(key 5); K6=$(key 6)
+K0=$(key 0); K1=$(key 1); K3=$(key 3); K4=$(key 4); K5=$(key 5)
 addr() { cast wallet address --private-key "$1"; }
 A0=$(addr $K0); OWNER=$(addr $K1); SERVER=$(addr $K3); PAYER=$(addr $K4); PAGENT=$(addr $K5)
 
@@ -66,7 +66,7 @@ send "seed the pool (addLiquidity, first)" $K0 $POOL "addLiquidity(uint256,uint2
 # The IANA root anchors and the 14-epoch escrow wait, as chain::ROOT_ANCHORS and chain::ESCROW_WAIT have them; the
 # constructor makes the DNSSEC verifier on them.
 ANCHORS=0x00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16
-SET=$(create "deploy LeanSettlement (and its DNSSEC verifier)" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL $ANCHORS 14)
+SET=$(create "deploy LeanSettlement (and its DNSSEC verifier)" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64,address)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL $ANCHORS 14 0x0000000000000000000000000000000000000000)
 DELEGATE=$(create "deploy the account delegate (UnbrowseAccount)" UnbrowseAccount)
 
 row "== a new contributor's first writes (owner key) ==" ""
@@ -92,12 +92,12 @@ send "deposit (a top-up)" $K4 $SET "deposit(uint256)" 1$EU
 EXP=$(( $(cast block --rpc-url $RPC latest --field timestamp) + 30*86400 ))
 send "authorizeAgent (new key, cap 100, 30 days)" $K4 $SET "authorizeAgent(address,uint256,uint64)" $PAGENT 100$EU $EXP
 
-LINE_T="(uint256,bytes32,uint256,bool,address[],bool)"
+LINE_T="(uint256,bytes32,uint256,bool,address[])"
 V_T="(address,address,uint64,uint256,uint64,uint64,bytes32)"
-claim_one() { # label index entry amount holders cumulative [credit]
-  local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6 credit=${7:-false}
+claim_one() { # label index entry amount holders cumulative
+  local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6
   local ep; ep=$(cast call --rpc-url $RPC $SET "epoch()(uint64)" | cut -d" " -f1)
-  local line="($idx,$ent,$amt,true,$holders,$credit)"
+  local line="($idx,$ent,$amt,true,$holders)"
   local leaf; leaf=$(cast call --rpc-url $RPC $SET "lineLeaf($LINE_T)(bytes32)" "$line")
   local v="($PAYER,$PAGENT,$ep,$cum,$((idx + 1)),$((idx + 1)),$leaf)" # every line so far passed
   local dig; dig=$(cast call --rpc-url $RPC $SET "voucherDigest($V_T)(bytes32)" "$v")
@@ -111,11 +111,6 @@ claim_one "claim: a later line, no server" 1 $(entry r1) $CENT "[]" $((2 * CENT)
 claim_one "claim: a line naming one server (first for that server)" 2 $(entry r2) $CENT "[$SERVER]" $((3 * CENT))
 claim_one "claim: a line naming one server (later)" 3 $(entry r2) $CENT "[$SERVER]" $((4 * CENT))
 
-row "== fee credit (R9.21): no deposit asked ==" ""
-send "(devnet) mint USDC to the sponsor" $K0 $USDC "faucet(address,uint256)" $(addr $K6) 1$EU
-send "approve Settlement for USDC (sponsor, once)" $K6 $USDC "approve(address,uint256)" $SET $(cast max-uint)
-send "grantCredit 0.50 (the cap, first for a payer)" $K6 $SET "grantCredit(address,uint256)" $PAYER $((50 * CENT))
-claim_one "claim: a credit line (pays nobody, its USDC to the platform)" 4 $(entry r2) $CENT "[$SERVER]" $((5 * CENT)) true
 send "requestWithdraw" $K4 $SET "requestWithdraw(uint256)" $((50 * CENT))
 warp_days 2
 send "withdraw (two epochs later)" $K4 $SET "withdraw()"

@@ -118,6 +118,17 @@ pub struct RouteInput {
     pub name: String,
     pub secret: bool,
     pub default: Option<String>,
+    /// A file the route uploads: the caller passes its path, inside the node's file root (`AGENT_BROWSER_FILE_ROOT`,
+    /// or `~/.agent-browser/files`), and the call reads the file from there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file: bool,
+}
+
+impl RouteInput {
+    /// What kind of value the input takes, as route listings say it: `file` (a path) or `text`.
+    pub fn kind(&self) -> &'static str {
+        if self.file { "file" } else { "text" }
+    }
 }
 
 /// How the route has done when called through this node.
@@ -251,8 +262,22 @@ impl Route {
                         // A secret's value is never kept, unless it is a login's or a card's name in the vault: then
                         // it is how every later call signs in again, or pays (asking the owner each time).
                         let kept = default.clone().filter(|d| !*secret || crate::vault::is_ref(d));
-                        inputs.push(RouteInput { name: name.clone(), secret: *secret, default: kept });
+                        inputs.push(RouteInput { name: name.clone(), secret: *secret, default: kept, file: false });
                     }
+                }
+            }
+            // A file the route uploads is an input too, taken by path; the walk's own file is never its default.
+            let files = step.fields.iter().filter_map(|f| match &f.class {
+                Class::File { name, .. } => Some(name.clone()),
+                _ => None,
+            });
+            let upload = match &step.body {
+                Some(unbrowse_learn::Body::Upload { input, .. }) => Some(input.clone()),
+                _ => None,
+            };
+            for name in upload.into_iter().chain(files) {
+                if !inputs.iter().any(|i| i.name == name) {
+                    inputs.push(RouteInput { name, secret: false, default: None, file: true });
                 }
             }
         }
@@ -539,8 +564,7 @@ pub struct Settings {
     /// settings file from before this setting reads the default.
     #[serde(default = "max_fetch")]
     pub max_fetch_usdc: f64,
-    /// On a live chain, what the node keeps its agents' fetches paid from: while the fee credit and the deposit together
-    /// are below this, Settlement's USDC the wallet holds (sent by an owner who has some) is moved in, up to it
+    /// On a live chain, what the node keeps its agents' fetches paid from: while the deposit is below this, Settlement's USDC the wallet holds (sent by an owner who has some) is moved in, up to it
     /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
@@ -585,8 +609,7 @@ fn gas_reserve() -> f64 {
     GAS_RESERVE_USDC
 }
 
-/// What a node keeps its fee credit and deposit topped up to from its wallet until its owner says otherwise: the
-/// sponsor's sign-up credit meets it, so a new owner's node deposits nothing.
+/// What a node keeps its deposit topped up to from its wallet until its owner says otherwise.
 pub const DEPOSIT_FLOOR_USDC: f64 = 0.5;
 
 fn deposit_floor() -> f64 {
@@ -821,6 +844,20 @@ mod max_fetch_tests {
         let s = load_settings();
         assert!(s.paused, "the rest of the file is read");
         assert_eq!((s.max_fetch_usdc, s.max_fetch()), (MAX_FETCH_USDC, 0.05));
+    }
+
+    /// A settings file from when a node could decline fetches paid from trial credit still reads, its
+    /// `serve_credit_fetches` left unread and everything else kept.
+    #[test]
+    fn a_settings_file_that_names_serving_credit_fetches_still_reads() {
+        let home = scratch_home("settings-credit");
+        let mut old = serde_json::to_value(Settings { paused: true, max_fetch_usdc: 0.02, ..Settings::default() }).unwrap();
+        old.as_object_mut().unwrap().insert("serve_credit_fetches".into(), serde_json::json!(false));
+        fs::write(home.join("settings.json"), old.to_string()).unwrap();
+        let s = load_settings();
+        assert!(s.paused, "the rest of the file is read");
+        assert_eq!(s.max_fetch_usdc, 0.02);
+        assert!(serde_json::to_value(&s).unwrap().get("serve_credit_fetches").is_none(), "and the setting is gone when it is saved");
     }
 
     /// The maximum is a sum of USDC, zero or more; one that isn't (edited by hand) pays for nothing.
@@ -1171,5 +1208,39 @@ mod route_record_tests {
         assert_eq!(read_json_strict::<Vec<u32>>(&path).unwrap(), Vec::<u32>::new(), "missing is empty");
         fs::write(&path, "{").unwrap();
         assert!(read_json_strict::<Vec<u32>>(&path).is_err());
+    }
+}
+
+#[cfg(test)]
+mod file_input_tests {
+    use super::Route;
+    use unbrowse_learn::Graph;
+
+    /// A route that uploads lists its file as an input of kind `file`, with no default: the walk's own file is never
+    /// sent again on its own.
+    #[test]
+    fn an_upload_lists_its_file_as_a_file_input() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [
+                { "exchange": 0, "method": "POST", "status": 200, "url": "https://upload.video.example/upload/studio", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "header", "key": "x-goog-upload-header-content-length" }, "class": "file", "name": "file", "of": "size" }] },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://upload.video.example/", "needs_browser": false, "fields": [],
+                  "body": { "kind": "upload", "input": "file", "protocol": { "kind": "google_resumable", "chunk": 104857600 } } },
+                { "exchange": 2, "method": "POST", "status": 200, "url": "https://studio.video.example/api/create", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "json", "key": "/title" }, "class": "input", "name": "title", "secret": false, "default": "x" }],
+                  "body": { "kind": "json", "template": { "title": null }, "types": { "/title": "string" } } }
+            ],
+            "provisional": false
+        }))
+        .unwrap();
+        let route = Route::from_graph("r".into(), "post a video".into(), "https://studio.video.example/".into(), graph).unwrap();
+        let file = route.inputs.iter().find(|i| i.name == "file").expect("the file is an input");
+        assert!(file.file && file.default.is_none() && !file.secret);
+        assert_eq!(file.kind(), "file");
+        assert_eq!(route.inputs.iter().filter(|i| i.name == "file").count(), 1, "listed once though two steps use it");
+        assert_eq!(route.inputs.iter().find(|i| i.name == "title").unwrap().kind(), "text");
+        let saved = |name: &str| serde_json::to_value(route.inputs.iter().find(|i| i.name == name).unwrap()).unwrap();
+        assert_eq!(saved("file")["file"], true);
+        assert!(saved("title").get("file").is_none(), "a text input is saved as before");
     }
 }

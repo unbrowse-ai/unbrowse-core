@@ -7,10 +7,6 @@ paying, fees and the split, and reports and ranking. Chapters 6 to 11 and the an
 The code read is unbrowse-core `main` at `e8f59f82`. Every "built" below names a code path that was read, not a doc
 that says so. Where the spec and the code disagree, this page says what the code does; the spec is not changed here.
 
-The fee-credit rows (R1.2, R1.33, R3.35 here; R9.17, R9.21 to R9.23 in part 2) were brought up to date on 31 October
-2026, when a credit line stopped paying anyone and its USDC began going to the platform. Spec §70 has since replaced
-those rules with a 0.50 USDC credit and no deposit; the rule texts here are still the 29 October draft's.
-
 - [How to read the tables](#how-to-read-the-tables)
 - [Counts](#counts)
 - [Where the code is](#where-the-code-is)
@@ -46,10 +42,10 @@ is **n/a**.
 | §0 | 7 | 0 | 1 | 2 | 0 | 4 | 0 |
 | §1 | 34 | 8 | 11 | 9 | 3 | 3 | 0 |
 | §2 | 29 | 9 | 12 | 3 | 3 | 2 | 0 |
-| §3 | 37 | 11 | 14 | 4 | 7 | 1 | 0 |
-| §4 | 32 | 8 | 0 | 6 | 15 | 3 | 0 |
+| §3 | 37 | 10 | 14 | 4 | 7 | 2 | 0 |
+| §4 | 32 | 9 | 0 | 5 | 15 | 3 | 0 |
 | §5 | 22 | 5 | 5 | 0 | 11 | 1 | 0 |
-| **All** | **161** | **41** | **43** | **24** | **39** | **14** | **0** |
+| **All** | **161** | **41** | **43** | **23** | **39** | **15** | **0** |
 
 Chapter 5's ranking is built (roadmap item 7, 31 October 2026): every node computes each entry's standing from the
 chain's claimed lines, keeps a default per route, and explores unverified entries. Ratings, commit-reveal, rebuttal,
@@ -92,7 +88,7 @@ and fetching are [SHARING.md](../SHARING.md).
 | R0.3 | Parameters named by key, values from `protocol/params.toml` | — | **differs** | No `params.toml` exists; values are constants in `LeanSettlement.sol` (`WITHDRAW_DELAY`, `VEST_EPOCHS`, the split) and `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`). Part 2 compares them with Annex A |
 | R0.4 | Rule identifiers are stable | — | **n/a** | Convention |
 | R0.5 | Informative text adds no rule | — | **n/a** | Convention |
-| R0.6 | Payments in USDC; bonds, bounties, burns and onboarding budgets in UNB; no conversion, no price feed | — | **partly** | Fees, deposits, caps and claims are USDC and the bond is UNB (`LeanSettlement.sol` `usdc`, `unb`); no price feed is read (`poolBuy` compares two quotes of the same pool). Gap: the onboarding credit and gas budget are USDC (0.5 and 0.25, `sponsor.rs`), and the contract does convert, through the pool, for withholding and the burn |
+| R0.6 | Payments in USDC; bonds, bounties, burns and onboarding budgets in UNB; no conversion, no price feed | — | **partly** | Fees, deposits, caps and claims are USDC and the bond is UNB (`LeanSettlement.sol` `usdc`, `unb`); no price feed is read (`poolBuy` compares two quotes of the same pool). Gap: the onboarding gas is paid in USDC from the sponsor's own wallet, and the contract does convert, through the pool, for withholding and the burn |
 | R0.7 | An epoch is 24 hours, counted in blocks | — | **differs** | `LeanSettlement.sol` `epoch()` is `block.timestamp / epochLength`, with `epochLength` 86,400 s (`chain.rs` `EPOCH`) |
 
 ---
@@ -102,7 +98,7 @@ and fetching are [SHARING.md](../SHARING.md).
 | Rule | Says | Binds | Status | Evidence |
 |---|---|---|---|---|
 | R1.1 | Contributor, server, relayer, index node are roles of one node, one wallet, one identity, one reputation | — | **partly** | One node key lists (`main.rs` `list_route`), serves (`share.rs` `release`) and pays (`api.rs` `call_entry`). Gap: a node relays no one else's writes, plays no index-node role, and has no reputation |
-| R1.2 | A payer pays from its own USDC deposit by vouchers and posts no bond | — | **built** | `LeanSettlement.sol` `_claim` draws a paid line from the deposit alone (a credit line from the fee credit alone); a wallet joins the bond only in `listEntry` (`_join`) |
+| R1.2 | A payer pays from its own USDC deposit by vouchers and posts no bond | — | **built** | `LeanSettlement.sol` `_claim` draws from the deposit; a wallet joins the bond only in `listEntry` (`_join`) |
 | R1.3 | Listing is free; a contributor is paid only when fetched; its bond fills from payouts | — | **partly** | No bond up front (`test_listing_needsNoBondUpFront`) and withholding fills it (`_withhold`, `test_zeroStart_withholdsHalfIntoBond`). Gap: listing is a chain write that costs gas (R2.15), and the node's own agents pay its fee on every call of a route it listed (`api.rs` `run_route`) |
 | R1.4 | A contributor serves its entries or names hosts; nobody buys a place; servers paid by the serving share | client | **built** | Bodies served by the contributor and by nodes that kept them (`share.rs` `provide`, `release`); the share pays the servers a line names (`LeanSettlement.sol` `_payHolders`). A contributor names no hosts; any keeper seeds |
 | R1.5 | A website posts no bond and earns without knowing the protocol | contract | **built** | `_claim` adds 30% to `escrow[domainHash]` for every claimed line; `test_escrow_bindAndClaim` |
@@ -112,7 +108,7 @@ and fetching are [SHARING.md](../SHARING.md).
 | R1.9 | The rewards reserve holds 10%, pays bounties and onboarding, posts a root every hour | — | **not built** | No reserve contract. Onboarding is the off-chain sponsor, in USDC |
 | R1.10 | The platform has no privileged settlement role | contract | **differs** | Claims need no platform node, but `setPool` is callable only by `platform` and `bindDomain` only by `admin`, both the deployer (`LeanSettlement.sol`) |
 | R1.11 | A light node searches, pays and learns, serves nothing for others, posts no bond while it only pays | — | **partly** | `network light` answers no queries and seeds no fetched body (`main.rs`, `peers.rs` `light_mode_answers_no_queries_on_any_protocol`). Gap: it still serves the bodies of the routes it lists |
-| R1.12 | One wallet owns a person's nodes, keys, bond and earnings; no accounts | — | **differs** | Each node's own root key is the protocol wallet: its address holds the deposit, credit, listings, bond and earnings. The owner's Privy wallet is linked by a signature only (`link.rs`) and holds no protocol role |
+| R1.12 | One wallet owns a person's nodes, keys, bond and earnings; no accounts | — | **differs** | Each node's own root key is the protocol wallet: its address holds the deposit, listings, bond and earnings. The owner's Privy wallet is linked by a signature only (`link.rs`) and holds no protocol role |
 | R1.13 | Any wallet; by default a Circle passkey wallet; Privy optional | client | **differs** | The protocol wallet is always the node's key, an EOA delegated by EIP-7702 to `UnbrowseAccount`. No Circle wallet. The sponsored start requires a Privy sign-in (`link.rs`, `sponsor.rs`) |
 | R1.14 | One ERC-8004 identity per wallet; a moved identity has left; agents not registered | — | **partly** | `erc8004.rs` `ensure` registers once per address and finds an existing one (`held_by`); agents are keys under the wallet. Gap: the moved-identity rule (R6.21) isn't built |
 | R1.15 | Identity metadata holds peer IDs, addresses, version; registration file lists services; no bootstrap list | client | **built** | `erc8004.rs` `publish` writes `unbrowse.peerId`, `unbrowse.addrs`, `unbrowse.version`; `registration_file` lists the libp2p endpoint and `supportedTrust`. One node per identity is written (index 0); no MCP endpoint (optional) |
@@ -133,7 +129,7 @@ and fetching are [SHARING.md](../SHARING.md).
 | R1.30 | The app shows exact dollar amounts, and the bond in UNB with a dollar estimate | client | **partly** | `chain.rs` `wallet` gives USDC amounts and the bond in UNB. Gap: no dollar estimate of the bond |
 | R1.31 | Confirm by passkey before a payment over $25, an unreadable amount, signed-in data to another site, a first account | client | **partly** | A payment with a vault card asks the owner in the window: on every route call, and once per checkout page (`api.rs` `ask_to_pay`, `approve_route_payment`, `approve_checkout`). Gap: protocol fees never ask (bounded by `max_fetch_usdc` and the cap instead, `agents.rs`); no threshold, no passkey or biometric; signed-in data to another site is refused (`share.rs` `bound`), not confirmed; a first account isn't asked about |
 | R1.32 | An unanswered confirmation lapses after 5 minutes as declined | client | **built** | `hands.rs` `ASK_WAIT` is 300 s; `NoAnswer` refuses the payment (`api.rs` `ask_to_pay`) |
-| R1.33 | Proof of personhood gates shared bad reports and trial credit | client; contract | **not built** | No proof of personhood. The fee credit (`grantCredit`) is one per Privy signup, checked by the sponsor off chain, and pays nobody (R3.35) |
+| R1.33 | Proof of personhood gates shared bad reports | client | **not built** | No proof of personhood |
 | R1.34 | Which proofs count is OPEN | — | **n/a** | OPEN (owner) |
 
 ---
@@ -190,10 +186,10 @@ and fetching are [SHARING.md](../SHARING.md).
 | R3.37 | An unverified entry is called only when named or on retry | client | **not built** | No unverified class |
 | R3.9 | Read the content id from the signed listing; check the body's hash; a missing body is a failed use | client | **built** | `share.rs` `fetch` takes the id from the listing and checks bytes (`recipe.rs` `verify_body`); no body writes a failed line and the next entry is tried (`api.rs` `call_entry`, `network_goal`) |
 | R3.10 | Pay a body with a voucher or a pay-on-fetch authorisation; else relearn in the browser | client | **differs** | The caller presents a `BodyFetch` (`network.rs` `sign_body_voucher`), a signed ask that moves no money: the fee moves only when the payer later writes a passed line naming the server. No pay on fetch. Falling back to the browser is built (`do_goal`) |
-| R3.11 | A server releases only at the schedule's price, after checking deposit, key and refund right | client | **partly** | `network.rs` `verify_body_voucher`: the voucher names this entry and body at no less than the fee, the key is authorised and live, spendable plus credit covers it, the epoch is open, single use. Gap: no cap check, no refund right, one price for every payer |
+| R3.11 | A server releases only at the schedule's price, after checking deposit, key and refund right | client | **partly** | `network.rs` `verify_body_voucher`: the voucher names this entry and body at no less than the fee, the key is authorised and live, spendable covers it, the epoch is open, single use. Gap: no cap check, no refund right, one price for every payer |
 | R3.12 | Cache fetched details; pay a detail fee only on a miss | client | **partly** | A body kept after a passed use runs again with no payment (`share.rs` `keep`, `cached`; `a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing`). Gap: a route the node listed itself bills its own agent's voucher on every call (`api.rs` `run_route`), and 45% of that fee leaves the node (site, platform, burn, and the serving share, which burns when the payer served) |
 | R3.13 | `Voucher { payer, agent, epoch, cumulative, lines, passedLines, receiptRoot, sig }` | contract | **differs** | `Voucher { payer, agent, epoch, cumulative, receiptsRoot }` (`LeanSettlement.sol`); no `lines` or `passedLines`, so no public failure rate. Nothing goes on chain per call |
-| R3.14 | `Line { entry, kind, amount, passed, author, domainHash, server, unanswered, credit }` | contract | **differs** | `Line { index, entryId, amount, passed, holders[] }`: no kind, author, domain, unanswered or credit flag; several servers may be named |
+| R3.14 | `Line { entry, kind, amount, passed, author, domainHash, server, unanswered }` | contract | **differs** | `Line { index, entryId, amount, passed, holders[] }`: no kind, author, domain or unanswered field; several servers may be named |
 | R3.15 | A line is added at the fetch; the next voucher marks it passed; a passed line stays claimable | contract | **partly** | One line per use is written after the call with its mark (`chain.rs` `Reserved::line`), fixed once a voucher covers it (`running_voucher`), and stays claimable in its window (`test_claim_runningVoucher_lineStaysSpent`). Gap: there is no separate mark after the fetch |
 | R3.16 | Commit-reveal of the passed flag is OPEN | — | **n/a** | OPEN (owner) |
 | R3.17 | A line passes only on status, bound final host, strict schema, a non-null field, a shape hash | client | **partly** | The pass mark is the replay's: status 200 to 399 or as recorded, and a top-level shape likeness (`replay.rs`, `answers_like`). The full check is written and tested in `verify.rs` `verify` (M1 to M4) and not on the pass path |
@@ -214,7 +210,7 @@ and fetching are [SHARING.md](../SHARING.md).
 | R3.32 | A verified site may set a detail-fee floor with `setSitePolicy` | contract; client | **not built** | No `setSitePolicy` |
 | R3.33 | The client suggests $0.01 a fetch | client | **built** | `main.rs` `STARTING_FEE` 0.01 USDC, set at first listing |
 | R3.34 | Search is free; running is free unless the site set an execute price | client | **partly** | Search pays nothing (`api.rs` `do_search`). Gap: a call of the node's own listed route is billed to its own agent (`run_route`) |
-| R3.35 | A line paid from trial credit pays nobody | contract | **built** | A line marked `credit` draws on the credit alone, pays no share and sends its USDC to the platform (`_spendCredit`; `test_credit_aCreditLinePaysNobodyAndItsUsdcGoesToThePlatform`, `test_credit_farmingGainsNothing`, `invariant_creditPaysNobodyAndGoesToThePlatform`). The node never marks a line `credit` yet |
+| R3.35 | Removed (trial credit removed by the owner, 2026-10-31) | | **n/a** | Removed. No line is paid from credit: `Line` has no credit flag and Settlement holds none |
 
 ---
 

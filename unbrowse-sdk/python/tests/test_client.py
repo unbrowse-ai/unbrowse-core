@@ -173,6 +173,15 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(routes[0].inputs[0].name, "q")
         self.assertEqual(routes[0].inputs[0].default, "rust")
 
+    def test_a_file_input_says_it_takes_a_path_and_an_older_node_reads_as_text(self):
+        from unbrowse import RouteInput
+
+        reel = Route.of({"id": "post-reel", "site": "photos.example", "what": "post a reel", "inputs": [{"name": "file", "default": None, "secret": False, "kind": "file"}, {"name": "caption", "default": "hi", "secret": False, "kind": "text"}]})
+        self.assertTrue(reel.inputs[0].file)
+        self.assertEqual(reel.inputs[0].kind, "file")
+        self.assertFalse(reel.inputs[1].file)
+        self.assertFalse(RouteInput.of({"name": "q", "default": "rust", "secret": False}).file)
+
     def test_search_returns_network_routes_with_their_fee_and_which_are_over_the_owners_maximum(self):
         over, under = self.node().search("flights")
         self.assertTrue(over.remote)

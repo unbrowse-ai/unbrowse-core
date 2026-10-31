@@ -261,8 +261,9 @@ free to its own agents, listed or not: no voucher, no line, nothing against a ke
 contributor's body only ever goes over HTTPS to public internet addresses ([SHARING.md](../docs/SHARING.md)). It
 lists the routes its agents keep using
 (`app/src/autolist.rs`), and finds other nodes' routes through a Kademlia table keyed by site (`crates/net`,
-`app/src/peers.rs`). On a live chain a new owner's node starts through the sponsor, which pays the gas of its own
-Unbrowse writes and grants a fee credit for its first fees (`app/src/sponsor.rs`).
+`app/src/peers.rs`). On a live chain a new owner's node starts through the sponsor, which pays the gas of its first
+three writes (its identity, its metadata, its first deposit); every later write, and every fee, the node pays itself
+(`app/src/sponsor.rs`).
 
 ```bash
 unbrowse-node wallet                     # the node's address, the linked owner wallet, the network and its gas

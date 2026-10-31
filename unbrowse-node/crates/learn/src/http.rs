@@ -118,7 +118,7 @@ pub(crate) fn next_hop(egress: crate::egress::Egress, began: &str, req: &Request
         _ => (req.method.clone(), req.body.clone()),
     };
     let same_origin = to.origin() == req.url.origin();
-    if !same_origin && body.as_deref().is_some_and(|b| !b.is_empty()) {
+    if !same_origin && body.as_deref().is_some_and(|b: &[u8]| !b.is_empty()) {
         return Err(ReplayError::Transport(format!(
             "{} redirected the request's body to {}, another origin: the node doesn't send it there",
             req.url.origin().ascii_serialization(),
@@ -158,7 +158,7 @@ impl ChromeFetch {
                         // instead is told apart by its address (`answer::detour`).
                         url: at.url.clone(),
                         request_headers: req.headers.clone(),
-                        request_body: req.body.clone(),
+                        request_body: req.text().map(String::from),
                         status,
                         response_headers: headers,
                         response_body: (!body.is_empty()).then_some(body),
@@ -257,7 +257,7 @@ mod tests {
                 ("cookie".into(), "sid=dummy".into()),
                 ("content-type".into(), "application/json".into()),
             ],
-            body: body.map(String::from),
+            body: body.map(|b| b.as_bytes().to_vec()),
         }
     }
 
@@ -287,9 +287,9 @@ mod tests {
         assert!(next_hop(Own, "shop.example.com", &post, 307, "https://elsewhere.example.org/sink").is_err());
         assert!(next_hop(Own, "shop.example.com", &post, 308, "https://elsewhere.example.org/sink").is_err());
         let kept = next_hop(Own, "shop.example.com", &post, 307, "/api/order2").unwrap();
-        assert_eq!((kept.method.as_str(), kept.body.as_deref()), ("POST", Some(r#"{"item":"lamp"}"#)));
+        assert_eq!((kept.method.as_str(), kept.text()), ("POST", Some(r#"{"item":"lamp"}"#)));
         let got = next_hop(Own, "shop.example.com", &post, 303, "https://elsewhere.example.org/done").unwrap();
-        assert_eq!((got.method.as_str(), got.body.as_deref()), ("GET", None));
+        assert_eq!((got.method.as_str(), got.text()), ("GET", None));
         assert_eq!(names(&got), ["accept"]);
         let same = next_hop(Own, "shop.example.com", &post, 302, "/done").unwrap();
         assert!(same.body.is_none() && !names(&same).contains(&"content-type"), "the body's description goes with it");

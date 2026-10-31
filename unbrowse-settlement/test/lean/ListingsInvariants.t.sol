@@ -129,7 +129,7 @@ contract ListingsHandler is Test {
         if (shown.length == 1) shown[0] = _posted[i % _posted.length];
 
         LeanSettlement.Line[] memory lines = new LeanSettlement.Line[](1);
-        lines[0] = LeanSettlement.Line(nextIndex, _id(c), amount, true, new address[](0), false);
+        lines[0] = LeanSettlement.Line(nextIndex, _id(c), amount, true, new address[](0));
         bytes32[] memory leaves = new bytes32[](1);
         leaves[0] = s.lineLeaf(lines[0]);
         uint64 e = s.epoch();

@@ -5,8 +5,8 @@
 //!
 //! This is version 1 of the ranking function (R5.20). Its rules, as properties of the chain's own record:
 //!
-//! - **A use is a claimed line that passed, paid from a deposit.** Settlement claims only passed lines, so every claim
-//!   on chain is a passed use. A line paid from fee credit pays nobody (R3.35), so it is no use.
+//! - **A use is a claimed line that passed, paid from a deposit.** Settlement claims only passed lines, each from its
+//!   payer's deposit, so every claim on chain is a passed use.
 //! - **A payer is linked to a contributor when the contributor reaches it.** That means it is the contributor, or the
 //!   payment graph has a path from the contributor to it of at most `LINK_HOPS` edges (R5.18, R6.13). The edges are
 //!   what the chain shows. A claimed line runs from its payer to the entry's contributor. USDC sent between two wallets

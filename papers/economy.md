@@ -12,7 +12,7 @@ A shared map of the web's internal APIs needs money for two jobs: paying for eac
 
 A route that works earns its author a share of every fetch, so per-use fees pay for the map that exists. They pay nothing for the site no agent has learned or the route that broke last night. A caller wants a stable price; a builder who maps a missing site has a claim to own part of what every agent will use. The whitepaper [1] therefore uses USDC, a dollar stablecoin, for use, and UNB, with a fixed supply of 1,000,000,000 UNB, for bounties and for each listing wallet's refundable bond.
 
-Any agent can pay for its own route from a second wallet, and a self-payer that owns every role still loses the burn share, 5%. Attach a reward worth *v* to each dollar paid, and self-payment stays unprofitable while *v* is at most the burn share (`UnbDesign.wash_bound`). This **wash bound** is why the reserve never matches earnings, a bounty's match stops at the burn share, and trial credits pay nobody.
+Any agent can pay for its own route from a second wallet, and a self-payer that owns every role still loses the burn share, 5%. Attach a reward worth *v* to each dollar paid, and self-payment stays unprofitable while *v* is at most the burn share (`UnbDesign.wash_bound`). This **wash bound** is why the reserve never matches earnings and a bounty's match stops at the burn share.
 
 The pilot tunes the values; the protocol specification wins where this paper differs. *Modelled* numbers rest on assumed inputs (Appendices B and C). Sections 2 to 5 cover who pays; 6 to 10 bounties and the bond; 11 to 13 allocation and vesting; 14 to 16 value and why the token exists; 17 and 18 the founder and the risks.
 
@@ -21,7 +21,7 @@ The pilot tunes the values; the protocol specification wins where this paper dif
 | Flow | Currency |
 |---|---|
 | Route fees, skill calls, execute prices, deposits, claims, write fees | USDC |
-| Trial credits and sponsored writes | USDC, budgeted in UNB |
+| Sponsored writes | USDC, budgeted in UNB |
 | Bounties | USDC in escrow, UNB at payout |
 | The burn | USDC swapped for UNB, then destroyed |
 | Bonds, forfeits, the reserve, allocations | UNB |
@@ -153,7 +153,7 @@ Four clocks each stop one way to cheat. Withdrawals wait 2 epochs, so a payer ca
 
 ## 13. Onboarding
 
-The reserve pays for newcomers' first steps under budgets in UNB: at most 50,000 UNB a day, 35,000 UNB of it for sponsored first writes and 15,000 UNB for trial credits, and 20,000,000 UNB in all. It sells UNB in the pool to pay in USDC, disclosed. A new identity gets its first 3 writes sponsored. After an eligibility deposit of $5.00, which stays its own, it may get trial credit of $0.10, or 5 times that with proof of personhood. A call paid from credit pays nobody, so farming it gains nothing (`Unb.credit_farming_gains_nothing`).
+The reserve pays for newcomers' first steps under budgets in UNB: at most 50,000 UNB a day, all of it for sponsored first writes, and 20,000,000 UNB in all. It sells UNB in the pool to pay in USDC, disclosed. A new identity gets its first 3 writes sponsored: registering its node, setting its metadata and its first deposit, which is its own USDC. There is no trial credit: every fee is paid from a deposit the payer funded, so every fee pays the split.
 
 ## 14. The burn and the supply
 
@@ -309,7 +309,7 @@ The network first transacted in UNB. It moved payment to USDC for these reasons.
 | Builders UNB reaches only indexers, never the pool | `UnbLaunch.builders_only_to_indexers`, `UnbLaunch.builders_never_to_pool` |
 | Team and treasury move nothing before their locks end and never more than their lines; the lines sum to the supply | `UnbLaunch.locked_releases_nothing`, `UnbLaunch.team_release_bounds`, `UnbLaunch.treasury1_release_bounds`, `UnbLaunch.treasury2_release_bounds`, `UnbLaunch.argus_schedule_values`, `UnbLaunch.allocation_sums` |
 | The reserve pays at most its allocation and daily budget; never the poster; once per route | `UnbLaunch.reserve_outflow_le_allocation`, `UnbLaunch.reserve_day_le_budget`, `UnbLaunch.funder_never_paid`, `UnbLaunch.builder_take_once_per_route` |
-| Onboarding stays within budgets; free credit earns a farmer nothing | `UnbLaunch.onboard_within_cap`, `Unb.issue_le_budget`, `Unb.credit_farming_gains_nothing` |
+| Onboarding stays within budgets | `UnbLaunch.onboard_within_cap`, `Unb.issue_le_budget` |
 | Unbrowse's allocation vests by time, never by volume | `Unb.vest_ignores_volume` |
 | A token round trip through the pool keeps at most 92.16% | `Unb.round_trip_cost` |
 
