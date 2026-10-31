@@ -153,7 +153,7 @@ contract Listings {
         address wallet = walletOf(l.agentId);
         if (!SignatureChecker.isValidSignatureNow(wallet, d, x.sig)) revert BadSignature();
         _place[id] = Place(at, leaf);
-        settlement.creditEntry(id, wallet, keccak256(settlement.canonicalDomain(l.site)));
+        settlement.creditEntry(id, wallet, keccak256(settlement.canonicalDomain(l.site)), routeKeyOf(l.routeId));
         emit Credited(id, wallet, x.root, at, leaf, previous);
     }
 
@@ -170,6 +170,13 @@ contract Listings {
     /// @notice The entry id a content id is paid under: receipt lines name it.
     function entryIdOf(string calldata contentId) public pure returns (bytes32) {
         return keccak256(abi.encodePacked("unbrowse/content/", contentId));
+    }
+
+    /// @notice The key a route is staked on and pooled under in Settlement (R6.24, R6.25): the id the node lists and holds
+    ///         a route under (`chain::entry_id`), so an entry `listEntry` made for a route and one credited from a
+    ///         listing of it feed one pool.
+    function routeKeyOf(string calldata routeId) public pure returns (bytes32) {
+        return keccak256(abi.encodePacked("unbrowse/entry/", routeId));
     }
 
     /// @notice The EIP-712 digest a listing's contributor signs, under Settlement's domain.

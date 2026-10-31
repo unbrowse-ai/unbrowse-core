@@ -1,8 +1,9 @@
 # Unbrowse Settlement
 
 The contracts a node deploys and calls. Payers deposit USDC, their agent keys sign running vouchers off chain, and
-whoever a receipt line pays claims it on chain. Each fee splits five ways. A contributor's and a server's share fills
-their UNB entry bond through a pool, then vests. This file covers each contract: what it holds, every external
+whoever a receipt line pays claims it on chain. Each fee splits five ways, and the contributor's share splits again
+between the entry that served and the stake on its route. A contributor's and a server's share fills their UNB entry
+bond through a pool, then vests. This file covers each contract: what it holds, every external
 function and who may call it, its events, its invariants and its decimals. It ends with how to build, test and measure
 gas, and how the node carries the compiled contracts.
 
@@ -13,6 +14,7 @@ whole system is in [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) §8.
 - [1. The contracts](#1-the-contracts)
 - [2. LeanSettlement](#2-leansettlement)
 - [3. Bond, the bond arithmetic](#3-bond-the-bond-arithmetic)
+- [3a. RouteStakes and RoutePool, stake on routes](#3a-routestakes-and-routepool-stake-on-routes)
 - [4. IUnbPool and UnbPool](#4-iunbpool-and-unbpool)
 - [5. UnbrowseAccount](#5-unbrowseaccount)
 - [6. UNB](#6-unb)
@@ -32,10 +34,12 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 
 | Contract | File | What it is | Deployed by `chain deploy` |
 |---|---|---|---|
-| `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys, listings, roots, holds, claims, the split, bonds and leaving, vesting, escrow and domain proofs | always |
+| `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys, listings, roots, holds, claims, the split, bonds and leaving, vesting, escrow and domain proofs, collecting from route pools | always |
+| `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes and each route's pool (R6.24 to R6.27): the books, over `RoutePool` | always, just before Settlement, naming it |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol) | signed listings shown at first claim: checks the listing's signature against its ERC-8004 identity and its place in a posted root, and credits its content to the earliest one shown ([docs/LISTINGS.md](../docs/LISTINGS.md)) | by Settlement's own constructor |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner: checks the domain proofs | by Settlement's own constructor |
-| `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, target, withholding and vesting arithmetic | inlined into `LeanSettlement` |
+| `Bond` | [`src/lean/Bond.sol`](src/lean/Bond.sol) | a library: the bond price, withholding, vesting and the route pool's split and running sum | inlined into `LeanSettlement` and `RouteStakes` |
+| `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, the gate, the warm-up and the forfeit | inlined into `RouteStakes` |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
 | `UnbPool` | [`src/lean/Pool.sol`](src/lean/Pool.sol) | a stand-in constant-product pool with a 4% fee | unless the network file names a pool |
 | `UnbrowseAccount` | [`src/lean/UnbrowseAccount.sol`](src/lean/UnbrowseAccount.sol) | the EIP-7702 delegate a node's key points at, so a sponsor can pay for writes the key signed | always |
@@ -45,11 +49,14 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 On Arc, both networks' files name Arc's own USDC (`0x3600…0000`, `unbrowse-node/app/networks/*.json`, `existing`).
 Neither names a UNB. On mainnet the operator names Unbrowse's own UNB on the deploying machine with
 `UNBROWSE_ARC_MAINNET_UNB` (§6). So a testnet deploy builds the test UNB and a stand-in pool, and a mainnet deploy
-builds only the pool, Settlement and the delegate.
+builds only the pool, the route stakes, Settlement and the delegate.
 
 ```mermaid
 flowchart LR
-    node["Node's key<br/>(an EOA, delegated)"] -->|"deposit, list, claim, bond"| S["LeanSettlement"]
+    node["Node's key<br/>(an EOA, delegated)"] -->|"deposit, list, claim, bond, collect"| S["LeanSettlement"]
+    node -->|"stakeOn, unstakeFrom"| RS["RouteStakes"]
+    S -->|"pool, qualify, disqualify, collect"| RS
+    RS -->|"bondOf (filled bond)"| S
     sponsor["Sponsor"] -->|"execute, signed by the key"| acct["UnbrowseAccount code<br/>running at the node's address"]
     acct -->|"the same calls, as the node"| S
     S -->|"verifyRRSet (domain proofs)"| dnssec["FixedDNSSEC<br/>(made by Settlement)"]
@@ -70,13 +77,16 @@ epoch (24 hours on every deployment the node makes) is only a clock.
 
 ### Construction
 
-`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, anchors, escrowWait, identity)`. Every
+`constructor(usdc, unb, epochLength, bondFloor, bondOpen, unbondEpochs, platform, pool, anchors, escrowWait, identity, stakes)`. Every
 address and value is fixed for the deployment's life: there is no owner, no admin and no function only one party may
 call (R10.3, R1.10). The deployer is nobody to the contract. It refuses a zero token or platform address, a zero epoch,
 an opening price below the floor, and an unbonding period that doesn't outlast vesting (`unbondEpochs <= VEST_EPOCHS`).
 A non-zero pool must trade this contract's own USDC and UNB; zero means no swaps. It makes its DNSSEC verifier
 (`new FixedDNSSEC(anchors)`), so the verifier's code is part of Settlement's own creation code. It makes `Listings`
-(`new Listings(this, identity)`), the one contract that may credit entries from signed listings.
+(`new Listings(this, identity)`), the one contract that may credit entries from signed listings. It takes the route
+stakes' books (`stakes`) already deployed, and refuses them (`WrongStakes`) unless they name this contract and its
+epoch length: the deployer makes `RouteStakes(settlement, epochLength)` with the address its next contract will have,
+then Settlement (§3a).
 
 The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_OPEN`, `UNBOND`, `ROOT_ANCHORS`,
 `ESCROW_WAIT`), and
@@ -93,6 +103,7 @@ The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_
 | `anchors` | the IANA root's DS records, KSK-2017 (20326) and KSK-2024 (38696) (`chain::ROOT_ANCHORS`) |
 | `escrowWait` | 14 epochs (`chain::ESCROW_WAIT`; `escrow.wait` is OPEN in the spec) |
 | `identity` | the chain's ERC-8004 IdentityRegistry, whose owners sign listings; zero on a devnet with none, where a listing names its wallet (`IDENTITY_REGISTRY` in the deploy script) |
+| `stakes` | the `RouteStakes` the same key deployed just before, naming this Settlement |
 
 ### Constants
 
@@ -102,6 +113,8 @@ The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_
 | `CLAIM_WINDOW` | 1 epoch | a voucher for epoch `e` is claimable in `e` and `e + 1` |
 | `VEST_EPOCHS` | 14 | a claim vests 14 epochs after the epoch it was made in |
 | split | 55 / 30 / 5 / 5, remainder | contributor / site escrow / platform / servers / burn |
+| `Bond.ENTRY_SHARE_BPS` | 7,000 (70%) | the serving entry's part of the contributor share; the rest goes to the route's pool (`route_pool.entry_share`, R6.25) |
+| `POOL_GATE` | 20 | passed lines an entry claims before its contributor's stake on its route counts (`route_pool.gate`, R6.27) |
 | `MAX_IMPACT_BPS` | 100 (1%) | the most a swap's own size may move the pool |
 | `POOL_GAS` | 1,000,000 | the most gas one swap may use |
 | `BURN_BATCH_BPS` | 50 (0.5%) | the most of the pool's USDC reserve one `burnBatch` swaps (`fees.burn_batch_max_share`) |
@@ -114,7 +127,7 @@ The node deploys it with the values in `chain.rs` (`EPOCH`, `BOND_FLOOR`, `BOND_
 | `BURN` | `0x…dEaD` | where bought UNB goes when the token can't burn it |
 
 Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library hard-codes the same 10) and
-`WITHHELD_BPS` (the library's `WITHHOLD_BPS` is used). `SHARE_MULTIPLE_BPS` is 10,000, a share multiple of one.
+`WITHHELD_BPS` (the library's `WITHHOLD_BPS` is used).
 
 ### State
 
@@ -124,6 +137,7 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`, `pool`, `escrowWait` (immutable) | the constructor's values; `pool` zero means none |
 | `dnssec` (immutable) | the verifier the constructor made |
 | `listings` (immutable) | the `Listings` contract the constructor made |
+| `stakes` (immutable) | the `RouteStakes` books, checked by the constructor |
 | `burnBuffer` | burn shares in USDC waiting for `burnBatch` |
 | `nextBurnEpoch` | the first epoch `burnBatch` may swap in: the last batch's epoch + 1; 0 before the first |
 | `_accounts[payer]` | `balance` (pending withdrawals included), `pending`, `availableAt` |
@@ -133,9 +147,8 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `spentLine[key]` | each line claimed, keyed by `keccak256(payer, agent, epoch, leaf)` |
 | `_bond[wallet]` | `filled`, `base`, `joinedEpoch`, `baseEpoch`, `joined`, `left`, `tenure`, `unbonding`, `unbondAt` |
 | `bondPrice`, `_closeAt[epoch]`, the join window | the network bond price and its history |
-| `phiBar` and the per-wallet `_phi` ring | the fee-share target's inputs (R6.22) |
 | `_vesting[wallet][14]`, `_matured[wallet]` | claims still vesting, one bucket per epoch, and vested ones folded out |
-| `_entries[entryId]` | `contributor`, `live`, `tenure` (the contributor's tenure when listed), `domainHash` |
+| `_entries[entryId]` | `contributor`, `live`, `tenure` (the contributor's tenure when listed), `passed` (passed lines claimed for its current contributor), `domainHash`, `route` (the route whose pool its lines feed; zero for an entry `listEntry` made, which serves its own id) |
 | `feeOf[contributor]` | the contributor's fee, one price for every entry it lists |
 | `holding[holder][routeId]` | a public note that a node serves a route |
 | `escrow[domainHash]`, `_sites[domainHash]` | each domain's escrow, and the wallet its DNSSEC proof named, when, and the signature's inception |
@@ -170,15 +183,16 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 
 | Function | Who may call | What it does |
 |---|---|---|
-| `listEntry(entryId, domain, description)` | anyone; after a delisting, only the first lister | lists an entry. The first lister of an id is its contributor, and its first listing joins the network (`_join`), fixing its bond's base price. Posts no bond. The domain is stored in canonical form, and the event is the registry |
+| `listEntry(entryId, domain, description)` | anyone; after a delisting, only the first lister | lists an entry. The first lister of an id is its contributor, and its first listing joins the network (`_join`), fixing its bond's base price. Posts no bond. The domain is stored in canonical form, and the event is the registry. The entry's route is its own id: the node lists a route under `keccak256("unbrowse/entry/" ‖ routeId)` |
 | `delistEntry(entryId)` | the contributor | takes the entry out of the live set. Lines already signed stay claimable. Releases no bond |
 | `setFee(fee)` | anyone | sets the sender's fee for every entry it contributes. Vouchers carry their own amounts; this is the published price |
 | `postRoot(root)` | anyone | records the block a listing root was first posted in. Posting it again keeps the first block |
-| `creditEntry(entryId, contributor, domainHash)` | `listings` only | credits an entry to the contributor of the earliest signed listing shown for its content, for the site it names; another contributor than the one holding it becomes its contributor, live, and joins the network. Any listing shown outranks a `listEntry` |
+| `creditEntry(entryId, contributor, domainHash, route)` | `listings` only | credits an entry to the contributor of the earliest signed listing shown for its content, for the site it names; another contributor than the one holding it becomes its contributor, live, and joins the network, the entry serves `route` (`Listings.routeKeyOf(listing.routeId)`, the same key), and its passed lines start again from zero; if it had passed the gate, the wallet it leaves loses that gate on its route. Any listing shown outranks a `listEntry` |
 | `Listings.showAndClaim(shown, vs, sigs, lines, proofs)`, `Listings.show(shown)` | anyone | shows signed listings (each with its signature, root, leaf index and positional proof) and credits each content to the earliest shown, then claims the lines; a listing no earlier than the credited one is skipped unchecked |
 | `Listings.correctCredit(shown)` | anyone | moves a content's credit to an earlier listing; later claims pay its contributor |
 | `holdRoute(routeId)`, `releaseHold(routeId)` | anyone | a public note that the sender serves a route. Decides no payout and locks nothing |
 | `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live |
+| `entryRoute(entryId)` | view | the route the entry serves, and its passed lines claimed for its contributor |
 | `rootBlock(root)` | view | the first block, or 0 |
 | `canonicalDomain(domain)` | pure | ASCII lower case without a trailing dot; letters, digits, `-` and `_` in non-empty labels, at most 253 bytes |
 
@@ -191,7 +205,7 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `lineLeaf(line)` | pure | a line's Merkle leaf, OpenZeppelin's double hash of `(index, entryId, amount, passed, keccak256(holders))` |
 
 A line is `Line { index, entryId, amount, passed, holders }`. There is no single-line `claim`: a second entry point
-carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is 23,878).
+carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is 24,021, and its creation code 44,967 of EIP-3860's 49,152).
 
 A claim is checked in this order (`_verify`, `_claim`). The signature must recover to `voucher.agent`. The key must be
 authorised, not revoked for that epoch, and not expired at the epoch's start. The current epoch must be inside the
@@ -207,18 +221,19 @@ only that contributor may list it again.
 | Function | Who may call | What it does |
 |---|---|---|
 | `postBond(amount)` | anyone | pulls UNB from the sender into its own bond. Optional: the bond also fills from claims |
-| `requestUnbond(amount)` | the wallet | starts taking bond above its target out; adds to anything unbonding and restarts the wait at `epoch() + unbondEpochs` |
-| `leave()` | the wallet | leaves (R6.14): its entries leave the live set and its whole filled bond joins its unbonding, all of it due `unbondEpochs` from now, whatever the target |
+| `requestUnbond(amount)` | the wallet | starts taking bond above both its base price and what it has assigned to routes out; adds to anything unbonding and restarts the wait at `epoch() + unbondEpochs` |
+| `leave()` | the wallet, with nothing assigned to routes (`StakeAssigned`) | leaves (R6.14): its entries leave the live set and its whole filled bond joins its unbonding, all of it due `unbondEpochs` from now |
 | `unbond()` | the wallet | pays out what finished unbonding |
-| `bondOf(wallet)` | view | `filled`, `base`, `target`, `joinedEpoch`, `unbonding`, `unbondAt`, `left` (new, last: the wallet left and hasn't listed since) |
+| `bondOf(wallet)` | view | `filled`, `base` (what withholding fills it to), `assigned` (staked on routes, R6.24), `joinedEpoch`, `unbonding`, `unbondAt`, `left` (the wallet left and hasn't listed since) |
 | `joinPriceNow()` | view | what a wallet joining now would pay, with the price caught up in view |
-| `bondPrice`, `phiBar` | view | the network price at the running epoch's open, and the fee per filled bond at the last close |
+| `bondPrice` | view | the network price at the running epoch's open |
 
 **Earnings, escrow and the pool**
 
 | Function | Who may call | What it does |
 |---|---|---|
 | `withdrawVested()` | the earner | pays every vested claim; walks 14 buckets whatever the history |
+| `collectPool(route)` | the staker | takes what its stake earned from the route's pool (§3a) and pays it as a claim: withheld while its bond is short of its base price, the rest vesting; `ZeroAmount` when there is nothing |
 | `vestedOf(who)`, `vestingOf(who)` | view | what is withdrawable now, and what is still vesting |
 | `claimEscrow(domain, proof)` | anyone | checks a DNSSEC proof of the TXT record at `_unbrowse.<domain>` and records the wallet it names (R4.14) |
 | `releaseEscrow(domain)` | anyone | pays the domain's accrued escrow to its proven wallet, `escrowWait` epochs after that wallet was proven |
@@ -228,7 +243,7 @@ only that contributor may list it again.
 | `epoch()` | view | `block.timestamp / epochLength` |
 
 The other public getters are `usdc`, `unb`, `epochLength`, `bondFloor`, `bondOpen`, `unbondEpochs`, `platform`,
-`pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `escrowWait`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
+`pool`, `burnBuffer`, `nextBurnEpoch`, `dnssec`, `listings`, `stakes`, `escrowWait`, `spentLine`, `feeOf`, `holding`, `escrow`, and the
 constants `VOUCHER_TYPEHASH`, `WITHDRAW_DELAY`, `CLAIM_WINDOW` and `VEST_EPOCHS`.
 
 No address can move another's balance. There is no owner, no admin, no pause and no upgrade, and no function checks
@@ -241,13 +256,14 @@ Each claimed fee splits in `_claim`:
 
 | Share | To | How |
 |---|---|---|
-| 55% | the contributor, the entry's first lister | through `_earn`: withholding, then vesting |
+| 55% | the contributor, the entry's first lister, and the stake on its route | 70% of it (`Bond.entryPart`) to the contributor through `_earn`: withholding, then vesting; the rest (`Bond.poolPart`) to the route's pool in `RouteStakes` (§3a), or to the contributor too when no stake counts on the route |
 | 30% | `escrow[domainHash]` | released by `releaseEscrow` once the domain's wallet is proven and its wait is over; after that paid to the wallet directly |
 | 5% | `platform` | transferred at once |
 | 5% | the servers the line names | split equally among the distinct ones (`_payHolders`), then like the contributor's share |
 | the rest | the burn buffer, then burned by `burnBatch` | the 5% burn share, the servers' share when none qualifies, and rounding dust |
 
-The burn takes the remainder, so the five parts always sum to the fee. A named server is skipped if it is the zero
+The burn takes the remainder, so the five parts always sum to the fee, and the contributor's part and the pool's part
+are always the contributor share (`UnbPool.pool_split_conserves`). Then the line counts toward its entry's gate. A named server is skipped if it is the zero
 address, the payer, the agent, or any key the payer has authorised, so a payer can't name itself to win the share back.
 A server needs no `holdRoute` record to be paid.
 
@@ -263,7 +279,7 @@ and splits like any other. A new node's start is the gas of its first three writ
 The contributor's and servers' shares of a call are gathered per earner (`Owed`) and settled once at the end of the
 call (`_settle`).
 
-1. For each earner whose bond is short of its target, up to half of what the call owes it is swapped for UNB
+1. For each earner whose bond is short of its base price, up to half of what the call owes it is swapped for UNB
    (`_withhold`). The swap is capped at what the shortfall costs at the pool's quote (`quoteUsdcIn`), so the bond is
    filled by at most the shortfall.
 2. What isn't withheld vests (`_vest`).
@@ -310,16 +326,16 @@ Each wallet has one entry bond in UNB (`_bond`), behind every entry it lists.
   close moves the price with that epoch's joins against the trailing mean, never falls more than 12.5% in an epoch, and
   never goes below the floor. Past 120 unclosed epochs it snaps to the floor.
 - **The base.** A wallet's base folds down to the lowest close since it joined (`_foldBase`): a rise never raises it.
-- **The target.** At least the base, more when the wallet's fees over the last 14 epochs are above the fee per filled
-  bond at the last close (`_targetOf`, `Bond.target`).
-- **Filling.** From `postBond`, and from withholding while short of the target.
-- **Unbonding.** Bond above the target can leave on request: `requestUnbond` starts it and `unbond` pays it out
+- **Filling.** From `postBond`, and from withholding while short of the base price (R6.8). The R6.22 target, which
+  grew with a wallet's share of the fees, retired with spec §71.
+- **Stake on routes.** Parts of the filled bond may be assigned to routes (§3a); assigned or not, it is one bond.
+- **Unbonding.** Bond above both the base price and what is assigned to routes can leave on request: `requestUnbond` starts it and `unbond` pays it out
   `unbondEpochs` (30) later, longer than vesting, so a late fraud still finds the bond.
-- **Leaving** (R6.14). `leave` takes the whole filled bond, posted and withheld alike, out with whatever was unbonding,
-  all due 30 epochs from then, whatever the target. Its entries leave the live set at once, however many: each entry
-  records its contributor's tenure, and leaving starts a new one (`_isLive`). Claims still vesting go on vesting and
-  vested ones stay withdrawable. Its fees leave the fee reference with it (`_dropEarner`), and it has no base or target
-  until it lists again, which is a new join at that epoch's price. A line on its entries signed before it left is still
+- **Leaving** (R6.14). `leave` needs every route stake taken off first (`StakeAssigned`), so what the stake earned
+  stays the wallet's to collect. It takes the whole filled bond, posted and withheld alike, out with whatever was
+  unbonding, all due 30 epochs from then. Its entries leave the live set at once, however many: each entry records its
+  contributor's tenure, and leaving starts a new one (`_isLive`). Claims still vesting go on vesting and vested ones
+  stay withdrawable. It has no base until it lists again, which is a new join at that epoch's price. A line on its entries signed before it left is still
   claimed, and paid in full: there is no bond to withhold into. Once fraud proofs exist (§12), a late proof against a
   wallet that left still reaches its whole bond, waiting in `unbonding`, and every claim of its still vesting.
 
@@ -381,6 +397,7 @@ one escrow (R4.13). A site claims it with `claimEscrow(domain, proof)` (R4.14):
 | `HoldStarted(holder, routeId)`, `HoldReleased(holder, routeId, releaseAt)` | the hold calls; `releaseAt` is always 0 |
 | `Claimed(payer, agent, entryId, amount, index)` | each line claimed |
 | `Vesting(who, epoch, amount)`, `VestedWithdrawn(who, amount)` | a share starts vesting; `withdrawVested` |
+| `PoolCollected(wallet, route, amount)` | `collectPool`; the amount then vests (`Vesting`) or is withheld (`BondWithheld`) like any claim |
 | `DomainProven(domainHash, domain, wallet, releaseAt)` | `claimEscrow` naming a wallet the domain didn't have |
 | `EscrowClaimed(domainHash, owner, amount)` | `releaseEscrow` |
 | `RootPosted(root, poster, blockNumber)` | a root's first post |
@@ -400,7 +417,7 @@ test on both a 6-decimal and an 18-decimal USDC (§9).
 ## 3. Bond, the bond arithmetic
 
 [`src/lean/Bond.sol`](src/lean/Bond.sol) is a library of pure functions, matched to the machine-checked proofs in the
-papers' `formal/UnbEconomy.lean` §4 (not in this repository). Shares are basis points, rounded down.
+papers' `formal/UnbEconomy.lean` §4 and `formal/UnbPool.lean` (not in this repository). Shares are basis points, rounded down.
 
 | Function | What it gives |
 |---|---|
@@ -410,12 +427,66 @@ papers' `formal/UnbEconomy.lean` §4 (not in this repository). Shares are basis 
 | `closePrice(…)` | the price at an epoch's close, never more than `fallBps` below its open |
 | `jbarOf(minJ, mean)` | the trailing mean join rate, at least `minJ` |
 | `basePrice(joined, current)` | the lower of the two |
-| `fillWeight(stake, base)` | how much of its base a bond has filled, in bps, capped at one bond |
-| `refFees(feesSum, weightSum)` | the fee per filled bond, `φ̄` |
-| `target(b, m, fbar, fees)` | a wallet's target: at least `b`, more when its fees are above `fbar` |
 | `withheld(a, p, r)`, `paidNow(a, p, r)` | half the claim, capped at the shortfall; and the rest |
 | `isVested(claimEpoch, v, now)` | `claimEpoch + v <= now` |
 | `capacity(k0, gamma, clean)`, `forfeit(bond, unvested)` | proved and tested, not called by `LeanSettlement` yet |
+| `entryPart(c)`, `poolPart(c)` | `⌊0.7·c⌋` and the rest, which together are `c` (`UnbPool.entryPart`, `poolPart`, `pool_split_conserves`) |
+| `accStep(p, total)`, `accPay(s, delta)` | the running sum's step `⌊p·10³⁶/total⌋` (zero with no stake), and a stake's earnings `⌊s·delta/10³⁶⌋` (`UnbPool.accPay`, `acc_payouts_within_pool`) |
+
+---
+
+## 3a. RouteStakes and RoutePool, stake on routes
+
+Spec §71, rules R6.24 to R6.28, adopted 31 October 2026. Picks don't change: clients pick by results and no client reads
+stake. Stake moves money only, and only here.
+
+**Assigning.** A wallet assigns parts of its one filled bond to routes with `RouteStakes.stakeOn(route, amount)` and
+takes them back at once with `unstakeFrom(route, amount)`, with no unbonding. What it has assigned across every route
+(`assigned`) never passes its filled bond, read from `Settlement.bondOf`; a wallet that left can't stake until it lists
+again. A route is keyed as the node keys it, `keccak256("unbrowse/entry/" ‖ routeId)`: a `listEntry` entry's own id, and
+`Listings.routeKeyOf(routeId)` for an entry credited from a signed listing.
+
+**The pool.** Each claimed passed line adds `Bond.poolPart(c)`, 30% of its contributor share, to its route's pool while
+any stake counts there (`pool`, called by Settlement alone). The pool is paid pro rata through one running sum per
+route: a claim adds `⌊p·10³⁶/Σ⌋` to `acc`, and a staker's earnings are `⌊σ·(acc − d)/10³⁶⌋`, with `d` checkpointed at
+every change to its counted stake. Every write is O(1): nothing loops over wallets or routes. Rounding is always down,
+so the stakers together are never owed more than the pool took (`held`); the dust stays in `held`. A staker collects
+with `LeanSettlement.collectPool(route)`, which pays it as a claim. Pool earnings are not detail fees: no payer record and no
+capacity count them, and they emit no `Claimed`.
+
+**The gate.** Stake counts only while the wallet has an entry on the route with at least 20 passed lines claimed for it.
+Settlement counts each entry's passed lines and calls `qualify` at the twentieth; the line that reaches the gate is paid
+to the entry whole, and the stake shares the next. When a credit moves an entry past the gate to another contributor,
+`disqualify` lowers the old wallet's count, and the entry's count starts again for the new one. Stake on a route where the
+wallet has no such entry is recorded and earns nothing until it qualifies; it then counts from that moment, checkpointed.
+
+**The warm-up.** Stake added in epoch `t` counts from the close of `t`, so staking just before a claim batch takes none
+of it. It waits as `warm` on the staker's record and `warming` on the route, both stamped `t`. The first touch of the
+route after `t` closes folds `warming` into the counted total and records the running sum at that moment
+(`warmAcc[route][t]`), so each staker's warm stake earns from exactly there, however late the staker is next touched.
+Every claim touches its route first. Stake taken off stops counting at once, its warm part first.
+
+**The forfeit.** A fraud proof would forfeit the whole bond and zero every route stake (R6.16, R6.24). `RoutePool.forfeit`
+moves the wallet to a new generation, which voids every record of the old one at once; `clear` takes a void record out of
+its route's total and returns what it earned, to burn. Until cleared, a void record still counts, and what it earns is
+burned too. Nothing calls them: the fraud proof isn't built (§12).
+
+**Why a contract of its own.** With the books inside, Settlement's runtime passed EIP-170's 24,576 bytes; with them made
+by its constructor, as `Listings` is, its creation code passed EIP-3860's 49,152. So the deployer makes `RouteStakes`
+first, naming the address Settlement will have at its next nonce, and Settlement's constructor refuses books that name
+another. There is no binding function, owner or admin.
+
+| `RouteStakes` | Who may call | What it does |
+|---|---|---|
+| `stakeOn(route, amount)`, `unstakeFrom(route, amount)` | the wallet | assigns or takes back stake; `Staked(wallet, route, delta, staked, assigned)` |
+| `pool(route, p, epoch)`, `qualify(route, wallet, epoch)`, `disqualify(route, wallet, epoch)`, `collect(route, wallet, epoch)` | Settlement only (`NotSettlement`) | the claim's pool part, the gate, and a collection. `pool` emits `Pooled(route, amount)` when the pool took a part, the log just before the line's `Claimed`, so a reader knows the entry was paid its contributor share less `amount` (the node's `chain::earned` reads it) |
+| `stakeOf(route, wallet)` | view | stake (warm or not), whether any of it counts now, what collecting would pay |
+| `routePool(route)` | view | counted stake, stake warming, the running sum, the USDC held |
+| `assigned(wallet)`, `gatesOf(route, wallet)` | view | what it has assigned across routes; its entries on the route past the gate |
+| `settlement`, `epochLength`, `epoch()` | view | the pair and its clock |
+
+Errors: `OverBond` (more than the filled bond), `OverStake` (more off than is staked), `Forfeited`, `NotForfeited`,
+`Left`, `ZeroAmount`, `NotSettlement`. Decimals: stake in UNB's 18, pool amounts in the USDC's own.
 
 ---
 
@@ -526,22 +597,26 @@ from a handler (`SettlementHandler`) that deposits and withdraws, claims batches
 random entries with random servers
 (including the payer and its agent naming themselves, and a seeder with no hold record), tops bonds up, unbonds,
 leaves and lists again, withdraws vested earnings, lets quiet epochs pass, and has third parties trade and provide
-liquidity in between. The pool is a few thousand USDC deep, so some swaps are refused. Every invariant runs twice:
+liquidity in between, and wallets stake on the three routes, take stake off and collect from their pools. The first
+contributor starts with half its bond staked on its own route and never leaves, and the main payer tops its deposit
+up when it runs low, so every run gets stake past the gate and earning. The pool is a few thousand USDC deep, so some swaps are refused. Every invariant runs twice:
 `SettlementInvariants` on an 18-decimal USDC and `SettlementInvariantsSixDecimals` on a 6-decimal one.
 
 | Invariant | What must hold |
 |---|---|
 | `invariant_settlementUnbCoversEveryBond` | Settlement's UNB is at least every bond filled plus everything unbonding |
-| `invariant_settlementUsdcEqualsItsLiabilities` | Settlement's USDC is exactly its deposits, escrow and vesting |
+| `invariant_settlementUsdcEqualsItsLiabilities` | Settlement's USDC is exactly its deposits, escrow, vesting, burn buffer and what the route pools hold |
 | `invariant_aClaimDrawsExactlyItsLinesFromTheDeposit` | a claim draws on its payer's deposit exactly the lines' total |
 | `invariant_aWalletThatLeavesGetsBackExactlyWhatItHeld` | a wallet that leaves gets back exactly its filled bond plus its unbonding, 30 epochs later, never more, and its entries are out of the live set |
 | `invariant_poolReservesAreItsBalances` | the pool's reserves equal its balances |
 | `invariant_settlementLeavesThePoolNoAllowance` | Settlement's allowance to the pool is zero between calls |
 | `invariant_aPayerNeverEarnsTheServingShare` | a payer naming itself or its agent as server earns nothing |
 | `invariant_vestingStaysWithdrawable` | `withdrawVested` takes under 300,000 gas whatever the history, and never pays a claim still vesting |
+| `invariant_routePoolsPayWithinThePool` | on every route, what the stakers can collect is never more than the pool holds |
+| `invariant_stakeStaysWithinTheBond` | what a wallet has assigned is the sum of its route stakes and never more than its filled bond, and collecting pays exactly what it had earned |
 
 `afterInvariant` checks the run did its job: claims were made, some withheld into a bond, some named the seeder and
-some named the payer, and wallets left. The fuzz settings are in [`foundry.toml`](foundry.toml) (`[fuzz]
+some named the payer, wallets left, wallets staked, and some collected from a pool. The fuzz settings are in [`foundry.toml`](foundry.toml) (`[fuzz]
 runs = 512`); forge's invariant defaults apply otherwise.
 
 The same properties are checked against a running network in the Antithesis harness
@@ -567,7 +642,8 @@ forge test --match-path 'test/lean/*' --gas-report
 | Suite | File | Covers |
 |---|---|---|
 | `LeanSettlementTest`, `LeanSettlementSixDecimalTest` | `test/lean/Settlement.t.sol` | every Settlement function, the split, a delegated node writing with no gas of its own, leaving (with a fuzzed property), withholding, the pool's failure modes (`BrokenPool`), vesting, escrow and domain proofs against a signed test zone and ENS's real 2019 chain |
-| `BondTest` | `test/lean/Bond.t.sol` | the bond arithmetic, fuzzed against the proofs |
+| `BondTest` | `test/lean/Bond.t.sol` | the bond arithmetic and the pool's split and running sum, fuzzed against the proofs |
+| `RoutePoolTest` | `test/lean/RoutePool.t.sol` | the route pools' books on their own: checkpointing fuzzed against a model that pays every claim to every counted stake by a loop, the warm-up, the gate, staying within the bond, and the forfeit |
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `UnbrowseAccountTest` | `test/lean/UnbrowseAccount.t.sol` | the delegate (§5) |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
@@ -598,9 +674,9 @@ figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) 
 
 ## 10. How the node carries the contracts
 
-The node doesn't compile Solidity. It embeds the forge artifacts of the five deployable contracts, copied into
-[`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `UNB.json`, `USDC.json`,
-`UnbPool.json` and `UnbrowseAccount.json`. `FixedDNSSEC` needs no artifact of its own: Settlement's creation code makes
+The node doesn't compile Solidity. It embeds the forge artifacts of the six deployable contracts, copied into
+[`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `RouteStakes.json`, `UNB.json`,
+`USDC.json`, `UnbPool.json` and `UnbrowseAccount.json`. `FixedDNSSEC` needs no artifact of its own: Settlement's creation code makes
 it, and the node reads its `anchors()` through a one-function interface. `chain.rs` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
 
@@ -608,14 +684,13 @@ After changing a contract, rebuild and copy the artifacts:
 
 ```sh
 cd unbrowse-settlement && forge build
-for c in lean/LeanSettlement.sol:LeanSettlement lean/UNB.sol:UNB lean/USDC.sol:USDC lean/Pool.sol:UnbPool \
-         lean/UnbrowseAccount.sol:UnbrowseAccount; do
+for c in lean/LeanSettlement.sol:LeanSettlement lean/RouteStakes.sol:RouteStakes lean/UNB.sol:UNB lean/USDC.sol:USDC \
+         lean/Pool.sol:UnbPool lean/UnbrowseAccount.sol:UnbrowseAccount; do
   cp "out/$(basename ${c%%:*})/${c##*:}.json" ../unbrowse-node/app/contracts/
 done
 ```
 
-On 31 October 2026 the five embedded artifacts were copied from a fresh `forge build`. The remappings the vendored
-DNSSEC code adds change every contract's metadata hash, so all five moved. The landing site's
+On 31 October 2026 the six embedded artifacts were copied from a fresh `forge build` for the route pools (spec §71). The landing site's
 worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landing), copied from the same directory.
 
 `chain::deploy_as` deploys them in this order, signed by one key that becomes `platform` and nothing more:
@@ -623,8 +698,9 @@ worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landin
 1. the test USDC, unless the network file names one;
 2. the test UNB, unless it names one;
 3. a stand-in `UnbPool`, unless it names a pool, then mints what it can, approves and seeds it (`addLiquidity`);
-4. `LeanSettlement`, whose constructor makes `FixedDNSSEC` on `ROOT_ANCHORS`;
-5. `UnbrowseAccount`.
+4. `RouteStakes`, naming the address the key's next contract will have;
+5. `LeanSettlement`, whose constructor makes `FixedDNSSEC` on `ROOT_ANCHORS` and checks the route stakes name it;
+6. `UnbrowseAccount`.
 
 A deployment records a hash of the contracts' code (`Deployment.code`, `chain::code_hash`). When the embedded
 contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain.rs`). On a live network a node refuses a
@@ -645,13 +721,21 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
 
 ## 12. Not built
 
-- Fraud proofs. The forfeit arithmetic is in `Bond.forfeit` and tested; nothing triggers it, and no admin can seize a
-  balance in its place.
+- Fraud proofs. The forfeit arithmetic is in `Bond.forfeit`, and the route stakes' forfeit in `RoutePool.forfeit` and
+  `clear`, all tested; nothing triggers them, and no admin can seize a balance in its place.
 - Moving a bond when its ERC-8004 identity changes owner (R6.21). `leave` is the same exit, asked for by the wallet.
 - Proof of personhood (R1.33), which the spec uses only for shared reputation.
 - Domain proofs without DNSSEC (R4.15, OPEN), and what happens to escrow never claimed (R4.16, OPEN).
 - The real UNB/USDC pool. `UnbPool` stands in; a deployment's pool is fixed, so the real one comes with a new deployment.
-- Capacity limits per wallet (`Bond.capacity` is proved and not enforced).
+- Capacity limits per wallet (`Bond.capacity` is proved and not enforced). When they are, clean fees count the full
+  contributor share of a wallet's lines, whatever the route pool took (R6.12, R6.26).
+- The free-failure cap (R4.22): every failed line is refused (`LineFailed`), so a failed line past the cap, which the
+  spec pays like a passed one and splits into the route pool, can't be claimed yet. Only passed lines reach the gate.
+- Partner bonds (R9.24). When the reserve can lend bond, `stakeOn` must cap a wallet at its filled bond less what it
+  was lent (R6.24); today it caps at the whole filled bond.
+- Leaving in one write with stake on routes (R6.27): `leave` refuses while stake is assigned, so a wallet takes its stake
+  off each route first. Stopping every route stake inside `leave` would need a loop over the wallet's routes, or a lazy
+  void that keeps crediting a left wallet until someone clears it.
 - Relayed writes paid in UNB (spec §24.3). The sponsor pays relayed gas in native USDC instead.
 
 ## Licence

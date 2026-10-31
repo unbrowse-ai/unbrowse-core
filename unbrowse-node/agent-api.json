@@ -2050,6 +2050,18 @@
         },
         "held": {
           "type": "boolean"
+        },
+        "staked": {
+          "type": "number"
+        },
+        "stake_counts": {
+          "type": "boolean"
+        },
+        "pool_earned": {
+          "type": "number"
+        },
+        "passed": {
+          "type": "integer"
         }
       },
       "required": [
@@ -2057,7 +2069,11 @@
         "listed",
         "live",
         "fee",
-        "held"
+        "held",
+        "staked",
+        "stake_counts",
+        "pool_earned",
+        "passed"
       ],
       "additionalProperties": false
     },
@@ -2969,6 +2985,9 @@
         "bond_target": {
           "type": "number"
         },
+        "bond_assigned": {
+          "type": "number"
+        },
         "bond_base": {
           "type": "number"
         },
@@ -2996,6 +3015,9 @@
             "holding": {
               "type": "number"
             },
+            "pool": {
+              "type": "number"
+            },
             "lines": {
               "type": "integer"
             },
@@ -3012,6 +3034,7 @@
           "required": [
             "entries",
             "holding",
+            "pool",
             "lines",
             "by_day"
           ],
@@ -3049,6 +3072,7 @@
         "withdraw_epoch",
         "bond_filled",
         "bond_target",
+        "bond_assigned",
         "bond_base",
         "bond_unbonding",
         "bond_unbond_epoch",
@@ -3689,6 +3713,29 @@
       "sdk": {
         "ts": "claimNow",
         "py": "claim_now"
+      }
+    },
+    {
+      "command": "collect_pool",
+      "description": "Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "collectPool",
+        "py": "collect_pool"
       }
     },
     {
@@ -4338,7 +4385,7 @@
     },
     {
       "command": "request_unbond",
-      "description": "Asks to take UNB of bond above its target out, which unbond completes after the unbonding period.",
+      "description": "Asks to take UNB of bond above its base price and its stake on routes out, which unbond completes after the unbonding period.",
       "input": {
         "type": "object",
         "properties": {
@@ -4715,6 +4762,33 @@
       }
     },
     {
+      "command": "stake_route",
+      "description": "Assigns UNB of the bond to a route, answering the transaction. It earns a share of the route's pool once this node's entry there has 20 paid lines, from the next epoch.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "stakeRoute",
+        "py": "stake_route"
+      }
+    },
+    {
       "command": "unbond",
       "description": "Completes an unbonding whose period has passed: the UNB comes back to the wallet.",
       "input": {
@@ -4748,6 +4822,33 @@
       "sdk": {
         "ts": "unlink",
         "py": "unlink"
+      }
+    },
+    {
+      "command": "unstake_route",
+      "description": "Takes UNB of stake off a route at once, answering the transaction; what it earned stays to collect.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "unstakeRoute",
+        "py": "unstake_route"
       }
     },
     {

@@ -65,5 +65,35 @@ The contract already pays serving holders 5% (the receipt `holders` field). Buil
 by position (a node near a site's key serving it) is a follow-up (§26, §53). Byte accounting is a per-route estimate,
 not a true `storage_gb` count (§7 leaves the accounting to the owner, R7.3).
 
+## Increment 4 — stake earns a share of each route's fees (spec §71, R6.24 to R6.28) ← done
+
+Adopted by the owner on 31 October 2026. It reverses spec §57 (stake earns nothing) and retires R6.22.
+- **R6.22 retired.** The φ̄ fee-share target is gone: `Bond.target`, `refFees`, `fillWeight` and `ceilDiv`, the
+  per-wallet φ ring, the running Σφ/Σ fill-weight aggregates and `phiBar`. Withholding fills the bond to its base price
+  `B_a` only (R6.8, R6.9). `bondOf`'s third field is now `assigned`, the bond staked on routes.
+- **The split (R6.25).** For each claimed passed line, the contributor share `c` pays `⌊0.7·c⌋` (`Bond.entryPart`) to
+  the serving entry's wallet and adds the rest (`Bond.poolPart`) to the pool of the entry's route; with no counted stake
+  on the route the entry is paid all of `c`. The site, platform, server and burn shares are unchanged.
+- **The pool (R6.26).** `RoutePool`, a library of O(1) books: one running sum per route, `acc += ⌊p·10³⁶/Σ⌋`, and
+  per staker `⌊σ·(acc − d)/10³⁶⌋`, checkpointed at every change to its counted stake. Dust stays in the pool. Earnings
+  are collected with `LeanSettlement.collectPool(route)` and paid like any claim: withheld while the bond is short, then
+  vesting over 14 epochs.
+- **The gate and the warm-up (R6.27).** Each entry counts its passed lines (`entryRoute`); at the twentieth its
+  contributor's stake on the route counts, checkpointed. A credit moved to another contributor takes the gate back.
+  Stake added in an epoch counts from that epoch's close; stake taken off stops at once.
+- **RouteStakes.** The books are a contract of their own, deployed just before Settlement and naming it: Settlement's
+  runtime and creation code had no room under EIP-170 and EIP-3860. Settlement's constructor takes it as its last
+  argument and refuses books that name another address or epoch length. Wallets stake there (`stakeOn`,
+  `unstakeFrom`); only Settlement feeds the pools.
+- **Leaving and unbonding.** `leave` needs nothing assigned (`StakeAssigned`); `requestUnbond` takes only bond above
+  both the base price and what is assigned.
+- **The forfeit.** `RoutePool.forfeit` voids every route stake of a wallet at once, without looping over its routes,
+  and `clear` takes a void record out of its route's pool, burning what it had earned. Nothing calls them yet: the
+  fraud proof isn't built (README §12).
+
+**Tests:** `test/lean/RoutePool.t.sol` (checkpointing against a loop model, the warm-up, the gate, the forfeit), the
+pool's arithmetic in `Bond.t.sol`, the split and the hooks in `Settlement.t.sol`, two stakers and a moved credit in
+`Listings.t.sol`, and two new invariants. Settlement is redeployed.
+
 ## Out of scope
 Bounties (§42). The §41.4 open items (D-fee3, D-own, bond re-pricing after a crash).
