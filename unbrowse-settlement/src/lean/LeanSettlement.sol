@@ -14,8 +14,8 @@ import {IUnbPool} from "./IUnbPool.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 import {Listings, IIdentityRegistry} from "./Listings.sol";
 
-/// @dev The EIP-3009 pull USDC has on Arc (Circle's FiatTokenV2_2), in its `bytes` form: an account with code (an
-///      EIP-7702 delegated key, a smart wallet) answers by ERC-1271, any other by ECDSA.
+/// @dev The EIP-3009 pull USDC has on Arc (Circle's FiatTokenV2_2), in its `bytes` form: an account with code (a smart
+///      wallet) answers by ERC-1271, any other by ECDSA.
 interface IERC3009 {
     function receiveWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, bytes calldata signature) external;
 }
