@@ -172,6 +172,13 @@ fn base(net: &arc::Network) -> String {
     format!("{site}/sponsor/v1")
 }
 
+/// Where the sponsor watches for the node's lines on a live network (`watchtower`): the same site's `/tower/v1`.
+pub fn tower_url() -> Option<String> {
+    let l = chain::live()?;
+    let site = load(l.net).site.unwrap_or_else(|| crate::link::sites()[0].clone());
+    Some(format!("{site}/tower/v1"))
+}
+
 static TERMS: Mutex<Option<(String, Instant, Result<Terms, String>)>> = Mutex::new(None);
 
 /// The sponsor's terms for the live network the node is on, read at most every few minutes and checked against the

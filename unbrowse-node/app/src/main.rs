@@ -35,6 +35,7 @@ mod telemetry;
 mod testchain;
 mod update;
 mod vault;
+mod watchtower;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -820,9 +821,10 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 }
 
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
-/// nodes' agents sent for calls this node served: now, when the owner asks, or once they are worth their gas, as the
-/// claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due (`chain::burn_batch`). One claim
-/// that fails doesn't hold up the others: each is tried, and the first failure is reported after.
+/// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
+/// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
+/// (`chain::burn_batch`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
+/// reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     let mut n = 0;
@@ -840,6 +842,8 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
         }
     }
     count(chain::claim_owed(&node.chain, node.key()?, when).await);
+    // The lines this node holds as a watchtower for payers whose nodes are away, in the last stretch of their window.
+    count(watchtower::claim_watched(node, when).await);
     // The burn batch is no claim, so it isn't counted, but its failure is said like one.
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
         failed.get_or_insert(e);
@@ -1920,6 +1924,8 @@ async fn claim_loop(n: &Arc<Node>) {
         if let Err(e) = claimed {
             eprintln!("claims: {e}");
         }
+        // What its agents signed goes to its watchtowers as it grows, so the lines are claimed if this node goes away.
+        watchtower::hand_over(n).await;
         if let Err(e) = reprice(n).await {
             eprintln!("pricing: {e}");
         }

@@ -321,7 +321,7 @@ JPEG. An unknown command is refused.
 | `hold_route` | `{id, on}` | Holds or releases a route on chain |
 | `routes_on_chain` | | Each route's listing, fee and hold as the chain has them |
 | `agents_spend` | | Each agent's spend this epoch against its cap |
-| `claim_now` | | Claims every line at once |
+| `claim_now` | | Claims every line at once, the lines it holds as a watchtower for other payers included |
 | `board` | | The leaderboard |
 | `hands` | | Pages the owner can take |
 | `hands_watch` | `{site}` | Starts the live picture of a site's page |
