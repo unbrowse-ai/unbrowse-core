@@ -160,13 +160,13 @@ pub fn types() -> Map<String, Value> {
         ("GasShort", all(json!({ "have": num(), "need": num(), "why": s(), "chain_id": int() }))),
         (
             "SponsorStatus",
-            all(json!({ "site": s(), "enabled": yes(), "delegated": yes(), "credit_usdc": num_null(), "budget_usdc": num_null(),
-                "budget_left_usdc": num_null(), "writes": int(), "pays_for": { "type": ["array", "null"], "items": s() }, "refused": s_null(),
-                "error": s_null() })),
+            all(json!({ "site": s(), "enabled": yes(), "delegated": yes(), "signed_up": { "type": ["boolean", "null"] }, "writes": int(),
+                "writes_used": int(), "writes_left": int(), "left": { "type": "array", "items": one_of(&["identity", "metadata", "deposit"]) },
+                "deposit_floor_usdc": num(), "deposited_usdc": num_null(), "fund_usdc": num_null(), "refused": s_null(), "error": s_null() })),
         ),
         (
             "Funding",
-            all(json!({ "live": s_null(), "short": or_null(r("GasShort")), "funds": funds(), "site": s(), "sponsor": or_null(r("SponsorStatus")) })),
+            all(json!({ "live": s_null(), "short": or_null(r("GasShort")), "funds": funds(), "site": s(), "address": s(), "sponsor": or_null(r("SponsorStatus")) })),
         ),
         ("ShareMode", one_of(&["used", "all", "off"])),
         (
@@ -278,7 +278,7 @@ pub fn types() -> Map<String, Value> {
         (
             "Wallet",
             all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),
-                "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "credit": num(), "pending_withdrawal": num(),
+                "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "pending_withdrawal": num(),
                 "withdraw_epoch": int(), "bond_filled": num(), "bond_target": num(), "bond_base": num(), "bond_unbonding": num(),
                 "bond_unbond_epoch": int(), "bond_join_epoch": int(), "bond_left": yes(), "join_price": num(),
                 // Each day as [day, USDC earned].

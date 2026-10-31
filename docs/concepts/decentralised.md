@@ -69,7 +69,7 @@ That is said plainly, not called solved.
   (`bindDomain`), on every deployment, live ones included; DNSSEC proofs are meant to replace it (R4.14). The platform
   address may replace the UNB/USDC pool every swap goes through (`setPool`), though only with a pool of the same two
   tokens, and the contract never leaves a balance approved to it. The spec allows neither (R1.10, R10.3).
-- **A sponsor in the middle of the start.** A new owner's credit and gas come from a worker on Unbrowse's site, reached
+- **A sponsor in the middle of the start.** A new owner's first three writes' gas comes from a worker on Unbrowse's site, reached
   by signing in with Privy (`app/src/sponsor.rs`, `link.rs`; [ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start)).
   It pays only allowlisted writes signed by the node's own key, and a node with gas of its own never needs it. The spec
   has the rewards reserve pay through a paymaster and any relayer reimbursed from the writer's own funds (R1.7, R9.20).

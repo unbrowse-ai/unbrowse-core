@@ -564,8 +564,7 @@ pub struct Settings {
     /// settings file from before this setting reads the default.
     #[serde(default = "max_fetch")]
     pub max_fetch_usdc: f64,
-    /// On a live chain, what the node keeps its agents' fetches paid from: while the fee credit and the deposit together
-    /// are below this, Settlement's USDC the wallet holds (sent by an owner who has some) is moved in, up to it
+    /// On a live chain, what the node keeps its agents' fetches paid from: while the deposit is below this, Settlement's USDC the wallet holds (sent by an owner who has some) is moved in, up to it
     /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
@@ -610,8 +609,7 @@ fn gas_reserve() -> f64 {
     GAS_RESERVE_USDC
 }
 
-/// What a node keeps its fee credit and deposit topped up to from its wallet until its owner says otherwise: the
-/// sponsor's sign-up credit meets it, so a new owner's node deposits nothing.
+/// What a node keeps its deposit topped up to from its wallet until its owner says otherwise.
 pub const DEPOSIT_FLOOR_USDC: f64 = 0.5;
 
 fn deposit_floor() -> f64 {
@@ -846,6 +844,20 @@ mod max_fetch_tests {
         let s = load_settings();
         assert!(s.paused, "the rest of the file is read");
         assert_eq!((s.max_fetch_usdc, s.max_fetch()), (MAX_FETCH_USDC, 0.05));
+    }
+
+    /// A settings file from when a node could decline fetches paid from trial credit still reads, its
+    /// `serve_credit_fetches` left unread and everything else kept.
+    #[test]
+    fn a_settings_file_that_names_serving_credit_fetches_still_reads() {
+        let home = scratch_home("settings-credit");
+        let mut old = serde_json::to_value(Settings { paused: true, max_fetch_usdc: 0.02, ..Settings::default() }).unwrap();
+        old.as_object_mut().unwrap().insert("serve_credit_fetches".into(), serde_json::json!(false));
+        fs::write(home.join("settings.json"), old.to_string()).unwrap();
+        let s = load_settings();
+        assert!(s.paused, "the rest of the file is read");
+        assert_eq!(s.max_fetch_usdc, 0.02);
+        assert!(serde_json::to_value(&s).unwrap().get("serve_credit_fetches").is_none(), "and the setting is gone when it is saved");
     }
 
     /// The maximum is a sum of USDC, zero or more; one that isn't (edited by hand) pays for nothing.

@@ -27,7 +27,7 @@ The code is what runs. Where they differ, the concept pages say so, each in its 
 | [Three parties, one node](the-node.md) | Settlement keyed by the node's address, not the identity; one identity per node |
 | [Routes and the registry](routes-and-registry.md) | listing writes an entry on chain; an entry is one contributor's route; credit goes to the first `listEntry`, with no `correctCredit` |
 | [Search and ranking](search-and-ranking.md) | words and price only, cheapest first; no ratings, reputation, default entry or exploration |
-| [Payments and UNB](payments-and-unb.md) | failed uses pay nothing for anyone, with no refund right; the sponsored start's credit pays contributors; no capacity, forfeit, bounties or partner bonds |
+| [Payments and UNB](payments-and-unb.md) | failed uses pay nothing for anyone, with no refund right; the sponsored start pays gas only, no trial credit; no capacity, forfeit, bounties or partner bonds |
 | [Identity and the vault](identity-and-vault.md) | the node's key is the wallet; no owner confirmation for fees; no proof of personhood |
 | [Decentralised from launch](decentralised.md) | an admin binds domains and the platform can replace the pool; the start runs through a sponsor; nothing deployed on Arc yet |
 
