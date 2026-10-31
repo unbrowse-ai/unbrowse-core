@@ -1561,6 +1561,27 @@
       ],
       "additionalProperties": false
     },
+    "LinkMessage": {
+      "title": "LinkMessage",
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "nonce": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message",
+        "nonce",
+        "owner"
+      ],
+      "additionalProperties": false
+    },
     "LinkStart": {
       "title": "LinkStart",
       "type": "object",
@@ -2615,6 +2636,9 @@
         "share_notice_seen": {
           "type": "boolean"
         },
+        "share_previewed": {
+          "type": "boolean"
+        },
         "list_per_day": {
           "type": "integer"
         },
@@ -2688,6 +2712,7 @@
         "excluded",
         "share_routes",
         "share_notice_seen",
+        "share_previewed",
         "private_network",
         "terms_accepted",
         "peer_network",
@@ -2837,12 +2862,31 @@
                 "off",
                 "opted_out",
                 "not_run_yet",
-                "queued"
+                "queued",
+                "preview"
               ]
             }
           },
           "required": [
             "why"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "enum": [
+                "local"
+              ]
+            },
+            "signed_in": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "why",
+            "signed_in"
           ]
         },
         {
@@ -4847,6 +4891,29 @@
       }
     },
     {
+      "command": "link_message",
+      "description": "Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/LinkMessage"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "linkMessage",
+        "py": "link_message"
+      }
+    },
+    {
       "command": "link_start",
       "description": "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
       "input": {
@@ -4878,6 +4945,37 @@
       "sdk": {
         "ts": "linkStatus",
         "py": "link_status"
+      }
+    },
+    {
+      "command": "link_wallet",
+      "description": "Signs the owner in with what their own wallet signed of link_message's message: from then on the node is on the network, registers its identity, grants its agents' keys and lists what it learns.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string"
+          },
+          "nonce": {
+            "type": "string"
+          },
+          "signature": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "nonce",
+          "signature"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/OwnerLink"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "linkWallet",
+        "py": "link_wallet"
       }
     },
     {
@@ -5320,6 +5418,9 @@
                 ]
               },
               "share_notice_seen": {
+                "type": "boolean"
+              },
+              "share_previewed": {
                 "type": "boolean"
               },
               "list_per_day": {

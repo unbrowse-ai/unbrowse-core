@@ -475,6 +475,12 @@ class LearnedRoute(TypedDict):
     write: bool
 
 
+class LinkMessage(TypedDict):
+    message: str
+    nonce: str
+    owner: str
+
+
 class LinkStart(TypedDict):
     url: str
     opened: bool
@@ -785,6 +791,7 @@ class _SaveSettingsSettingsRequired(TypedDict):
 class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     share_routes: Union[ShareMode, bool]
     share_notice_seen: bool
+    share_previewed: bool
     list_per_day: Optional[int]
     private_network: bool
     terms_accepted: Optional[str]
@@ -831,6 +838,7 @@ class _SettingsRequired(TypedDict):
     excluded: List[str]
     share_routes: ShareMode
     share_notice_seen: bool
+    share_previewed: bool
     private_network: bool
     terms_accepted: Optional[str]
     peer_network: bool
@@ -908,7 +916,12 @@ class ShareStandingFailed(TypedDict):
 
 
 class ShareStandingListed(TypedDict):
-    why: Literal["listed", "off", "opted_out", "not_run_yet", "queued"]
+    why: Literal["listed", "off", "opted_out", "not_run_yet", "queued", "preview"]
+
+
+class ShareStandingLocal(TypedDict):
+    why: Literal["local"]
+    signed_in: bool
 
 
 class ShareStandingNotShareable(TypedDict):
@@ -1090,7 +1103,7 @@ ShareBlocked = Union[ShareBlockedLocked, ShareBlockedNoSettlement, ShareBlockedN
 ShareMode = Literal["used", "all", "off"]
 
 
-ShareStanding = Union[ShareStandingListed, ShareStandingExcluded, ShareStandingNotShareable, ShareStandingBelowThreshold, ShareStandingCapReached, ShareStandingBlocked, ShareStandingFailed]
+ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingExcluded, ShareStandingNotShareable, ShareStandingBelowThreshold, ShareStandingCapReached, ShareStandingBlocked, ShareStandingFailed]
 
 
 # ---- the agent API ----
@@ -1172,8 +1185,10 @@ OWNER_WEB: Dict[str, str] = {
     "hold_route": "sent",
     "identity": "sent",
     "import_session": "never",
+    "link_message": "sent",
     "link_start": "sent",
     "link_status": "sent",
+    "link_wallet": "sent",
     "list_route": "sent",
     "mark_broken": "sent",
     "node_info": "sent",
@@ -1389,6 +1404,10 @@ class OwnerCommands:
         """Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept."""
         return self.command("import_session", {"host": host})
 
+    def link_message(self, owner: str) -> LinkMessage:
+        """Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it."""
+        return self.command("link_message", {"owner": owner})
+
     def link_start(self) -> LinkStart:
         """Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there."""
         return self.command("link_start")
@@ -1396,6 +1415,10 @@ class OwnerCommands:
     def link_status(self) -> OwnerLink:
         """The owner's wallet this node is linked to, if any, whether a sign-in is being waited on, and the sponsored start it asked for."""
         return self.command("link_status")
+
+    def link_wallet(self, owner: str, nonce: str, signature: str) -> OwnerLink:
+        """Signs the owner in with what their own wallet signed of link_message's message: from then on the node is on the network, registers its identity, grants its agents' keys and lists what it learns."""
+        return self.command("link_wallet", {"owner": owner, "nonce": nonce, "signature": signature})
 
     def list_route(self, id: str) -> KeptRoute:
         """Lists a route on the network at the node's fee, so other nodes' agents can fetch it."""

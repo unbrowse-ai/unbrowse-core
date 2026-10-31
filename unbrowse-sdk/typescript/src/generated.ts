@@ -247,6 +247,7 @@ export type KeptRoute = {
 };
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
 export type LearnedRoute = { route_id: string; what: string; inputs: string[]; write: boolean };
+export type LinkMessage = { message: string; nonce: string; owner: string };
 export type LinkStart = { url: string; opened: boolean; sponsor: number | null };
 export type Login = { ref: string; site: string; code?: string };
 export type NetworkEntry = {
@@ -397,6 +398,7 @@ export type Settings = {
   excluded: string[];
   share_routes: ShareMode;
   share_notice_seen: boolean;
+  share_previewed: boolean;
   list_per_day?: number;
   private_network: boolean;
   terms_accepted: string | null;
@@ -421,7 +423,8 @@ export type ShareBlocked =
 export type ShareMode = "used" | "all" | "off";
 export type ShareRoute = { id: string; site: string; what: string; share: boolean | null; passed: number; days: number } & ShareStanding;
 export type ShareStanding =
-  | { why: "listed" | "off" | "opted_out" | "not_run_yet" | "queued" }
+  | { why: "listed" | "off" | "opted_out" | "not_run_yet" | "queued" | "preview" }
+  | { why: "local"; signed_in: boolean }
   | { why: "excluded"; host: string }
   | { why: "not_shareable"; reason: string }
   | { why: "below_threshold"; days: number; runs: number; days_needed: number; runs_needed: number }
@@ -813,12 +816,20 @@ export interface OwnerCommandTypes {
     args: { host: string };
     result: { cookies: number };
   };
+  link_message: {
+    args: { owner: string };
+    result: LinkMessage;
+  };
   link_start: {
     args: Record<string, never>;
     result: LinkStart;
   };
   link_status: {
     args: Record<string, never>;
+    result: OwnerLink;
+  };
+  link_wallet: {
+    args: { owner: string; nonce: string; signature: string };
     result: OwnerLink;
   };
   list_route: {
@@ -897,6 +908,7 @@ export interface OwnerCommandTypes {
         excluded: string[];
         share_routes?: ShareMode | boolean;
         share_notice_seen?: boolean;
+        share_previewed?: boolean;
         list_per_day?: number | null;
         private_network?: boolean;
         terms_accepted?: string | null;
@@ -1038,7 +1050,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */
-export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_start: "sent", link_status: "sent", list_route: "sent", mark_broken: "sent", node_info: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", node_info: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1239,6 +1251,11 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"import_session">>("import_session", { host });
   }
 
+  /** Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it. */
+  linkMessage(owner: string): Promise<LinkMessage> {
+    return this.command<OwnerResult<"link_message">>("link_message", { owner });
+  }
+
   /** Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there. */
   linkStart(): Promise<LinkStart> {
     return this.command<OwnerResult<"link_start">>("link_start");
@@ -1247,6 +1264,11 @@ export abstract class OwnerCommands {
   /** The owner's wallet this node is linked to, if any, whether a sign-in is being waited on, and the sponsored start it asked for. */
   linkStatus(): Promise<OwnerLink> {
     return this.command<OwnerResult<"link_status">>("link_status");
+  }
+
+  /** Signs the owner in with what their own wallet signed of link_message's message: from then on the node is on the network, registers its identity, grants its agents' keys and lists what it learns. */
+  linkWallet(owner: string, nonce: string, signature: string): Promise<OwnerLink> {
+    return this.command<OwnerResult<"link_wallet">>("link_wallet", { owner, nonce, signature });
   }
 
   /** Lists a route on the network at the node's fee, so other nodes' agents can fetch it. */
