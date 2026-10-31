@@ -308,11 +308,21 @@ contract SettlementHandler is Test {
     }
 
     /// A wallet leaves (R6.14): every entry it listed leaves the live set and its whole bond starts unbonding. It takes
-    /// its stake off every route first, as it must. The first contributor, whose bond `open` filled and staked, stays,
+    /// its stake off every route first, as it must, and waits out the cooling. The first contributor, whose bond `open` filled and staked, stays,
     /// so every run has stake that passes the gate and earns from a pool; the other contributors and the servers leave.
     function leave(uint256 who) external {
         address w = wallets[1 + who % 5];
         _unstakeAll(w);
+        // Stake taken off cools for the unbonding delay before the bond may leave (R6.24). The run's first leaving
+        // waits it out and frees it, so every run has one; later ones leave only when nothing is cooling.
+        RouteStakes st = s.stakes();
+        if (st.cooling(w) != 0 && leavings == 0) {
+            vm.warp(block.timestamp + (s.unbondEpochs() + 1) * EPOCH);
+            for (uint256 i; i < 3; ++i) {
+                vm.prank(w);
+                st.release(entries[i]);
+            }
+        }
         (uint256 f,,,, uint256 u,,) = s.bondOf(w);
         vm.prank(w);
         try s.leave() {
@@ -404,6 +414,38 @@ contract SettlementHandler is Test {
         vaultDust += expected - split;
     }
 
+    /// The pool's whole path for the first contributor, as a node runs it: stake on its own route if it has none, a
+    /// paid line its entry serves (its check), an epoch close, another paid line, and the collection.
+    function earnAndCollect(uint256 amount) external {
+        address w = wallets[0];
+        RouteStakes st = s.stakes();
+        (uint256 staked,,) = st.stakeOf(entries[0], w);
+        if (staked == 0) {
+            (uint256 f,, uint256 assigned,,,, bool left) = s.bondOf(w);
+            if (left || f + st.delegated(w) <= assigned) return;
+            vm.prank(w);
+            st.stakeOn(entries[0], f + st.delegated(w) - assigned);
+        }
+        (uint256 balance,,) = s.account(payer);
+        amount = bound(amount, ONE / 10, 20 * ONE);
+        if (balance < 2 * amount) return;
+        _payLine(amount);
+        vm.warp(block.timestamp + EPOCH);
+        _payLine(amount);
+        (,, uint256 earned) = st.stakeOf(entries[0], w);
+        if (earned == 0) return;
+        _collectOne(w, entries[0], earned + st.due(w));
+        collections += 1;
+    }
+
+    function _payLine(uint256 amount) private {
+        uint64 e = s.epoch();
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+        ls[0] = LeanSettlement.Line(_nextIndex[e]++, entries[0], amount, true, new address[](0));
+        _claimAs(payer, AGENT_PK, e, ls, amount);
+        claims += 1;
+    }
+
     function _vaultEarned(address w) private view returns (uint256 sum) {
         RouteStakes st = s.stakes();
         for (uint256 i; i < 2; ++i) {
@@ -436,10 +478,12 @@ contract SettlementHandler is Test {
         s.claimBatch(vs, sigs, ls, new bytes32[][](1));
     }
 
-    /// A delegator delegates to one of the wallets (R6.30).
+    /// A delegator delegates to one of the wallets (R6.30): the first contributor or the verifier, whose bonds are full.
+    /// Delegated UNB counts in a bond, so backing a contributor that starts empty would spare its claims the withholding
+    /// that the rest of the handler drives.
     function delegate(uint256 who, uint256 wallet, uint256 amount) external {
         address d = delegators[who % 2];
-        address w = _staker(wallet % 7);
+        address w = wallet % 2 == 0 ? wallets[0] : verifier;
         (uint256 f, uint256 base,,,,, bool left) = s.bondOf(w);
         if (left || (f == 0 && base == 0)) return;
         amount = bound(amount, 1 ether, 50 ether);
@@ -684,7 +728,7 @@ contract SettlementInvariants is Test {
         usdc.transferOwnership(address(h));
         h.open();
         targetContract(address(h));
-        bytes4[] memory acts = new bytes4[](25);
+        bytes4[] memory acts = new bytes4[](26);
         acts[0] = h.deposit.selector;
         acts[1] = h.requestWithdraw.selector;
         acts[2] = h.withdraw.selector;
@@ -710,6 +754,7 @@ contract SettlementInvariants is Test {
         acts[22] = h.undelegate.selector;
         acts[23] = h.withdrawExit.selector;
         acts[24] = h.verify.selector;
+        acts[25] = h.earnAndCollect.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
