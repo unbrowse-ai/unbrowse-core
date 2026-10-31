@@ -227,7 +227,7 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         ("FetchedFrom", all(json!({ "entry_id": s(), "route_id": s(), "agent_id": s(), "content_id": s(), "listed_as": s(), "fetched_at": int() }))),
-        ("RouteChain", all(json!({ "id": s(), "listed": yes(), "live": yes(), "fee": num(), "held": yes() }))),
+        ("RouteChain", all(json!({ "id": s(), "listed": yes(), "live": yes(), "fee": num(), "held": yes(), "staked": num(), "stake_counts": yes(), "pool_earned": num(), "passed": int() }))),
         (
             "OwnerCallResult",
             all(json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "possible_commit": yes(), "retry": or_null(r("Retry")) })),
@@ -279,10 +279,10 @@ pub fn types() -> Map<String, Value> {
             "Wallet",
             all(json!({ "address": s(), "chain_id": int(), "block": int(), "epoch": int(), "epoch_ends_in": int(), "usdc": s(), "unb": s(),
                 "settlement": s(), "held": num(), "unb_held": num(), "deposit": num(), "pending_withdrawal": num(),
-                "withdraw_epoch": int(), "bond_filled": num(), "bond_target": num(), "bond_base": num(), "bond_unbonding": num(),
+                "withdraw_epoch": int(), "bond_filled": num(), "bond_target": num(), "bond_assigned": num(), "bond_base": num(), "bond_unbonding": num(),
                 "bond_unbond_epoch": int(), "bond_join_epoch": int(), "bond_left": yes(), "join_price": num(),
                 // Each day as [day, USDC earned].
-                "earned": all(json!({ "entries": num(), "holding": num(), "lines": int(), "by_day": list(list(num())) })),
+                "earned": all(json!({ "entries": num(), "holding": num(), "pool": num(), "lines": int(), "by_day": list(list(num())) })),
                 "vesting": num(), "vested": num(), "fee": num(), "pricing": r("Pricing"), "split": r("Split") })),
         ),
         ("Split", all(json!({ "contributor": int(), "site": int(), "platform": int(), "serving": int(), "burn": int() }))),

@@ -92,7 +92,7 @@ pub fn view(a: *App, c: *ui.Context) void {
             defer b.end();
             const share: f32 = @floatCast(w.bond_filled / @max(w.bond_target, 1));
             kit.progress(c, share, .{ .status = if (share >= 1.0) .neutral else .warning });
-            ui.text(c, c.print("{s} of {s} UNB bonded. Until the bond reaches its target, half of each claim is withheld into it.", .{ fmt.unbd(fa, w.bond_filled, 0), fmt.unbd(fa, w.bond_target, 0) }), .{ .size = 13.5, .wrap = true });
+            ui.text(c, c.print("{s} of {s} UNB bonded. Until the bond reaches its base price, half of each claim is withheld into it.", .{ fmt.unbd(fa, w.bond_filled, 0), fmt.unbd(fa, w.bond_target, 0) }), .{ .size = 13.5, .wrap = true });
             if (w.bond_unbonding > 0) look.small(c, c.print("{s} UNB unbonding{s}", .{ fmt.unb(fa, w.bond_unbonding), if (unbond_ready) ", ready now." else c.print(", free from epoch {d}.", .{w.bond_unbond_epoch}) }));
             look.small(c, "One bond per wallet stands behind every entry you list and route you serve. It never raises what you earn or where you rank; calling routes needs none.");
             const r2 = ui.div(c).row().gap(8);
@@ -399,7 +399,7 @@ fn moveText(m: Move) MoveText {
         .deposit => .{ .title = "Add to your agents' deposit", .description = "Moves USDC from your wallet into the Settlement contract, where your agents' payments are drawn.", .cmd = "deposit", .button = "Add to deposit", .unit = "USDC" },
         .withdraw => .{ .title = "Ask to withdraw", .description = "The amount leaves the deposit two epochs from now. Until then it still backs what your agents signed.", .cmd = "request_withdraw", .button = "Ask to withdraw", .unit = "USDC" },
         .bond => .{ .title = "Post UNB to the bond", .description = "One bond per wallet stands behind every entry you list and route you serve. It is refundable and earns nothing by itself; a full bond stops claims being withheld into it.", .cmd = "post_bond", .button = "Post bond", .unit = "UNB" },
-        .unbond => .{ .title = "Unbond UNB", .description = "Only bond above the target can leave; it comes back after the unbonding period.", .cmd = "request_unbond", .button = "Unbond", .unit = "UNB" },
+        .unbond => .{ .title = "Unbond UNB", .description = "Only bond above the base price and above what is staked on routes can leave; it comes back after the unbonding period.", .cmd = "request_unbond", .button = "Unbond", .unit = "UNB" },
     };
 }
 

@@ -129,7 +129,7 @@ measured with it and differ from a batch of one by a few hundred gas.
 
 The fee itself never leaves the node as a transaction: an agent's paid fetch adds a line to its running voucher, and
 the claim moves the fee from the deposit. A claim is expensive because it buys UNB through the pool, once for the
-bond of each earner still short of its target (§3). It does this once however many lines it carries, so a line in a
+bond of each earner still short of its base price (§3). It does this once however many lines it carries, so a line in a
 batch costs a fifth of a claim of one. Its burn share joins the burn buffer without a swap (`burnBatch`, below); the
 figures above were measured when each claim also swapped its burn share, so they are now a little over what a claim
 takes. The payer's node sends the claims for its own agents' lines, so **the payer pays the claim's gas**.
@@ -152,10 +152,9 @@ pass claims them again. A line the chain shows spent in a block that isn't final
 until it is (`rpc::SETTLED`). On Arc a block is final as it is committed, so this adds a read or two to each claim.
 The same holds for deposits, withdrawals, the bond, holds and listings: each counts once final.
 
-Claims count toward an earner's bond target when they are made (R6.22), and earnings vest for 14 epochs from the
-claim. Waiting moves both: a line is claimed up to one epoch after it is signed (a served line the payer left, up to
-an epoch and a half), so it starts vesting, counts toward its earner's target and shows in its contributor's demand
-for auto pricing (`paid_since` reads claims) that much later. Batching never withholds less (R6.22).
+Earnings vest for 14 epochs from the claim. Waiting moves that: a line is claimed up to one epoch after it is signed
+(a served line the payer left, up to an epoch and a half), so it starts vesting and shows in its contributor's demand
+for auto pricing (`paid_since` reads claims) that much later. Batching never withholds less.
 
 ### Earnings and the bond
 
@@ -164,7 +163,10 @@ for auto pricing (`paid_since` reads claims) that much later. Batching never wit
 | Withdraw vested earnings | `withdrawVested` | 92,506 | 0.0023 | earnings, Settlement USDC | Owner (window Wallet, `withdraw_vested`) | no |
 | Allow Settlement to take UNB | `UNB.approve(max)` | 46,269 | 0.0012 | | Node, before the first `postBond` only | no |
 | Post UNB to the bond | `postBond(amount)` | 85,683 median; 264,206 measured | 0.0021–0.0066 | the amount, UNB | Owner (`post_bond`). Optional: the bond fills from claims by itself | no |
-| Ask to unbond | `requestUnbond(amount)` | 95,128 | 0.0024 | | Owner; only bond above the target can leave | no |
+| Ask to unbond | `requestUnbond(amount)` | 85,773 | 0.0021 | | Owner; only bond above the base price and the stake on routes can leave | no |
+| Stake on a route | `RouteStakes.stakeOn(route, amount)` | 120,404 first | 0.0030 | | Owner (`stake_route`); stake earns from the route's pool once its entry has 20 paid lines, from the next epoch | no |
+| Take stake off a route | `RouteStakes.unstakeFrom(route, amount)` | 45,056 | 0.0011 | | Owner (`unstake_route`) | no |
+| Collect from a route's pool | `collectPool(route)` | 171,859 | 0.0043 | the pool earnings, USDC, vesting | Owner (`collect_pool`) | no |
 | Unbond | `unbond` | 43,210 | 0.0011 | the amount comes back | Owner, 30 epochs later | no |
 | Leave the network | `leave` | 128,267 median in the forge tests; 1,041,051 as the first write after 30 quiet epochs | 0.0032–0.026 | the whole bond, back 30 epochs later | Owner (R6.14). Its entries leave the live set; listing again is a new join | no |
 | Prove a domain's wallet | `claimEscrow(domain, proof)` | about 540,000 for a four-set chain (forge, a signed test zone); more for a longer one | 0.0135 | | Anyone, with the domain's DNSSEC proof (R4.14) | no |
@@ -201,17 +203,19 @@ flowchart TB
     key -->|"signs a receipt line per paid fetch<br/>and a running voucher (off chain)"| line["Voucher + line<br/>(fee, entry, servers)"]
     line -->|"claim / claimBatch<br/>(sent by the payer's node once worth its gas,<br/>or just after the epoch ends)"| split{"split of the fee"}
     dep -. "a paid line" .-> split
-    split -->|55%| contrib["Contributor<br/>(the entry's lister)"]
+    split -->|"55% × 70%<br/>(all 55% with no counted stake)"| contrib["Contributor<br/>(the entry's lister)"]
+    split -->|"55% × 30%"| rpool["Route pool<br/>(RouteStakes)"]
+    rpool -->|"collect, pro rata to stake<br/>past the gate and the warm-up"| earn
     split -->|30%| escrow["Escrow, per domain"]
     split -->|5%| platform["Platform address"]
     split -->|5%, shared equally| servers["Servers the line names"]
     split -->|"5% + unserved share + dust"| burn["Burn"]
-    contrib --> earn{"bond short<br/>of its target?"}
+    contrib --> earn{"bond short<br/>of its base?"}
     servers --> earn
     earn -->|"up to half, bought as UNB<br/>through the pool"| bond["Earner's UNB bond"]
     earn -->|the rest| vest["Vesting, 14 epochs"]
     vest -->|withdrawVested| wallet["Earner's wallet"]
-    bond -->|"requestUnbond above target, or leave,<br/>then unbond after 30 epochs"| wallet
+    bond -->|"requestUnbond above base and stake, or leave,<br/>then unbond after 30 epochs"| wallet
     escrow -->|"releaseEscrow, 14 epochs after a DNSSEC proof"| site["The domain's proven wallet"]
     burn -->|"into the burn buffer"| buffer["Burn buffer in Settlement"]
     buffer -->|"burnBatch, once an epoch, anyone:<br/>at most 0.5% of the pool's USDC,<br/>caller repaid gas + 10%"| gone["UNB bought through the pool<br/>and burned (waits if no swap)"]
@@ -234,7 +238,11 @@ before the payer can leave.
 **The claim and the split** (`_claim`, `LeanSettlement.sol`). Anyone may send a claim; it pays whom the line names, never
 the sender. Each fee splits:
 
-- **55% to the contributor**, the wallet that listed the entry.
+- **55% to the contributor share** (spec §71, R6.25): 70% of it to the wallet that listed the entry, and 30% to the pool
+  of the entry's route, paid pro rata to the stake on that route (`RouteStakes`). Stake counts only for a wallet whose
+  entry on the route has claimed 20 passed lines, and from the epoch close after it was added. With no counted stake
+  on the route, the entry is paid all 55%. A staker collects with `collectPool(route)`, and its earnings vest like any
+  claim's. Pool earnings are not detail fees: they count in no payer record and toward no capacity.
 - **30% to the website's escrow**, kept per domain in its canonical form. A site proves the wallet it is paid to with
   a DNSSEC proof of a TXT record at `_unbrowse.<domain>` reading `wallet=0x…` (`claimEscrow`, R4.14); 14 epochs later
   (`escrowWait`, OPEN in the spec) `releaseEscrow` pays it what accrued, and later shares go to that wallet as they are
@@ -256,18 +264,19 @@ the sender. Each fee splits:
 
 **The contributor's and servers' shares** go through the same steps (`_withhold`, `_vest`):
 
-1. **Withholding into the bond.** Each wallet has one entry bond in UNB. Its target is at least its base price, the
-   network's join price when it first listed, folded down to the lowest epoch close since. The price opens at 250,000
-   UNB and never falls below 50,000 (`BOND_OPEN`, `BOND_FLOOR`). While a wallet's bond is short of its target, up to
+1. **Withholding into the bond.** Each wallet has one entry bond in UNB. It fills to its base price, the network's
+   join price when it first listed, folded down to the lowest epoch close since (the R6.22 target retired with spec
+   §71). The price opens at 250,000 UNB and never falls below 50,000 (`BOND_OPEN`, `BOND_FLOOR`). While a wallet's
+   bond is short of its base, up to
    half of each claim is swapped for UNB through the pool and added to the bond, never more than the shortfall costs.
    A swap that would move the pool more than 1% isn't made; the claim is then paid in full and an event says why.
 2. **Vesting.** The rest vests for 14 epochs (`VEST_EPOCHS`). Until then a fraud proof could claw it back.
 3. **Withdrawing.** `withdrawVested` pays every vested claim out in Settlement USDC.
 
-**Unbonding and leaving.** Bond above the target can leave on request: `requestUnbond` starts it, and `unbond` pays
+**Unbonding and leaving.** Bond above the base price and the stake assigned to routes can leave on request: `requestUnbond` starts it, and `unbond` pays
 it out 30 epochs later (`UNBOND`, longer than vesting, so a late fraud still finds the bond). To take the rest, a wallet
 leaves (`leave`, R6.14): its entries leave the live set and its whole bond, posted and withheld, comes back 30 epochs
-later; its vesting claims go on vesting. Listing again is a new join at the price then. Delisting releases nothing:
+later; its vesting claims go on vesting. It takes its stake off its routes first. Listing again is a new join at the price then. Delisting releases nothing:
 the one bond stands behind every entry.
 
 **What the node pays by itself, and what the owner sets.**
@@ -508,7 +517,7 @@ What that means:
 
 Found while measuring.
 
-- **Withheld UNB is locked until the bond reaches its target.** With the price at 250,000 UNB and small fees, a
+- **Withheld UNB is locked until the bond reaches its base price.** With the price at 250,000 UNB and small fees, a
   contributor's withheld UNB can't be unbonded for a long time.
 - **The claim model leaves out an earner's first claim.** Paying a wallet for the first time ever writes its storage
   fresh, about 170,000 gas more per wallet, once. The model doesn't count it, so the first claim to a new earner
