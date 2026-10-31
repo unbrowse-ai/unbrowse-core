@@ -387,7 +387,9 @@ systemctl --user status unbrowse-node
   activity log, receipts, sponsor state, the devnet's chain, browser profiles, jars, kept bodies, and `versions/`
   (updates). On the Deck it was 65 MB (browser profiles 34 MB, browse records 30 MB), and the releases under
   `~/.local/opt` 2.0 GB. What fills a small disk is a source build's `target/` (26 GB there), not the node.
-  `storage_gb` (default 4) bounds only how many other nodes' routes it holds (one per 64 KB), not the data directory.
+  `storage_gb` (default 4) bounds the route bodies the node keeps (`~/.unbrowse/bodies` and the routes made from
+  fetched ones: the least recently used unpinned go first, its own and those used within a week never) and how many
+  other nodes' routes it holds (one per 64 KB). It doesn't bound the rest of the data directory.
 - **Updates.** A release build updates itself when npm serves it (§2), but that path is broken today (§10). Until it
   works, update by hand from the GitHub release: download `unbrowse-<version>-linux-<arch>.tar.gz` and `SHA256SUMS`,
   check the sum, unpack beside the others, point `current` at it, and `systemctl --user restart unbrowse-node`.
@@ -402,7 +404,7 @@ systemctl --user status unbrowse-node
 |---|---|---|---|
 | Deployer (Settlement's `platform`) | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It receives the 5% platform share and has no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
 | Sponsor | `SPONSOR_KEY`, the worker's secret | native USDC and Settlement's USDC (one balance on Arc): at least a day's cap to be safe, 100 USDC by default | delegations, relays, and each signup's credit |
-| Each node's key | the node's root key | nothing at first: the sponsor pays its own writes and its credit pays its first fees. Later, USDC for gas once its budget is spent, and any deposit | its writes, deposits and fees |
+| Each node's key | the node's root key | nothing at first: the sponsor pays its own writes and grants its fee credit (which pays only credit lines, not yet written by the node). Later, USDC for gas once its budget is spent, and any deposit | its writes, deposits and fees |
 | Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
 | Owner wallet | Privy's, the owner's | nothing | it signs the link only |
 | Release key | `UNBROWSE_RELEASE_KEY` | not a wallet | signs the update manifest |

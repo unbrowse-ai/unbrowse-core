@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from . import _generated as wire
 
@@ -313,6 +313,38 @@ class BrowseReply:
             note=d.get("note") if isinstance(d.get("note"), str) else None,
             owner=d.get("owner") if d.get("owner") in ("done", "declined", "no_answer") else None,
             url=d.get("url") if isinstance(d.get("url"), str) else None,
+        )
+
+
+@dataclass
+class ReportResult:
+    """What the node did with a report. ``report`` is ``sent`` (to the relay, which files or counts the issue),
+    ``queued`` (offline: the node sends it later), ``already_sent`` (this problem was reported from this node today),
+    ``limited``, ``off`` (the owner turned reports off) or ``refused``."""
+
+    report: str
+    issue: Optional[str] = None
+    """The GitHub issue, once known."""
+    new_issue: bool = False
+    why: Optional[str] = None
+    fingerprint: str = ""
+    """Which problem this is: reports with the same fingerprint share one issue."""
+    scrubbed: Dict[str, int] = field(default_factory=dict)
+    """What scrubbing took out, by kind: ``{"query": 1, "email": 2}``."""
+    contents: Any = None
+    """The report as it was (or would be) filed."""
+
+    @classmethod
+    def of(cls, d: wire.ReportResult) -> "ReportResult":
+        s = lambda k: d.get(k) if isinstance(d.get(k), str) else None  # noqa: E731
+        return cls(
+            report=str(d.get("report", "")),
+            issue=s("issue"),
+            new_issue=d.get("new_issue") is True,
+            why=s("why"),
+            fingerprint=str(d.get("fingerprint", "")),
+            scrubbed=dict(d.get("scrubbed") or {}),
+            contents=d.get("contents"),
         )
 
 

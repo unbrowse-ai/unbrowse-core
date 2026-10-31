@@ -470,7 +470,8 @@ pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Re
 }
 
 /// Where bodies this node published or fetched are kept, by content identifier: the bytes it serves, and the cache it
-/// runs from (R2.6: a version never changes, so a cached one is kept as long as wanted).
+/// runs from (R2.6: a version never changes, so a cached one is good as long as it is kept). The folder is bounded by
+/// `storage_gb`: `share::trim` lets go of the bodies nobody here used lately once it is full.
 fn bodies_dir() -> std::path::PathBuf {
     store::home().join("bodies")
 }
@@ -503,6 +504,34 @@ pub fn drop_body(content_id: &str) {
     if let Some(path) = body_path(content_id) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// A kept body was used at `at`: it was served to a caller that paid for it. The file's modified time is when the body
+/// was last kept or served, so the store reads how recently each body was used from the files themselves, and a
+/// restart, or another process of the node's, reads the same.
+pub fn used_body(content_id: &str, at: std::time::SystemTime) {
+    let Some(path) = body_path(content_id) else { return };
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(at);
+    }
+}
+
+/// Every body file this node keeps, by content identifier: its size in bytes, and when it was last kept or served
+/// (seconds). Read from the folder each time, never from a count kept beside it, so the accounting is right after a
+/// restart, a crash or a file removed by hand. A file whose name isn't a body's is no body's and isn't counted.
+pub fn kept_bodies() -> Vec<(String, u64, u64)> {
+    let Ok(dir) = std::fs::read_dir(bodies_dir()) else { return Vec::new() };
+    dir.flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let hex = name.strip_prefix("sha256-")?.strip_suffix(".json")?;
+            let content_id = format!("{HASH_PREFIX}{hex}");
+            body_path(&content_id)?;
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            let at = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            Some((content_id, meta.len(), at))
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -63,7 +63,8 @@ the right format, no cookie with a value, no credential or token-shaped header w
 anywhere that names a vault login. A route whose body would carry anything of the session is never listed.
 
 Bodies a node lists or keeps live in `~/.unbrowse/bodies/sha256-<hex>.json`, and are read back only if they still hash
-to their id (`load_body`).
+to their id (`load_body`). The folder is bounded by `storage_gb` ([§3](#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body),
+the body store).
 
 ---
 
@@ -129,7 +130,7 @@ At 0 the node uses only free routes and its own. A maximum the node can't read (
 **Paying and fetching** (`api.rs` `call_entry`, `share::fetch`):
 
 1. Read the entry from the chain: live, its contributor, its fee.
-2. Take the fee's place under the agent key's cap per epoch and the payer's fee credit plus deposit (`chain::reserve`),
+2. Take the fee's place under the agent key's cap per epoch and the payer's deposit (`chain::reserve`),
    before the body is fetched or the site hears anything. A call the cap or the funds can't cover is refused here, and
    two calls running at once can't both take the last room.
 3. Ask the contributor's own nodes first (from its identity's metadata), then the providers the table lists, without
@@ -172,6 +173,25 @@ next call fetches the entry afresh. This fetch is the only call a node pays for:
 to its own agents, listed or not ([MONEY.md §3](MONEY.md#3-where-money-flows)). A passed line is also sent to the contributor's node to keep and claim
 (`network::send_receipt`); if it doesn't arrive, the payer's own claim pays it. When no provider serves the body, the
 line is written as failed and pays nothing.
+
+**The body store** is bounded by the `storage_gb` setting, in decimal gigabytes (`store::body_bound`), and kept within
+it after every body kept, as the node joins and on each minute's background pass (`share::trim`). Pinned bodies are
+never let go:
+
+- every body the node lists itself, any version;
+- a body a route made from it was called or fetched within the last 7 days (`PINNED_FOR`), so a task an agent comes
+  back to weekly never pays twice for the same body;
+- a body file kept within the last 10 minutes that no listing or route names yet (`JUST_KEPT`): whatever kept it is
+  about to.
+
+Past the bound the rest go least recently used first, and only as many as it takes. A body's last use is the latest of
+its file's modified time (set when it is kept, and again each time a paying caller is served it, `recipe::used_body`)
+and the last call and fetch of each route made from it. A body's footprint is its file and those route records. A body
+let go takes its routes with it, and the node stops providing it (`stop_providing_body`); the next call for the entry
+fetches it again and pays. Everything is read from disk each time (`share::body_store`, `recipe::kept_bodies`), so a
+restart, a crash or a file removed by hand never leaves the count wrong. A store whose pinned bodies alone are over the
+bound keeps them all. Held routes (`hold_routes`) are listings in `held.json`, not bodies, and are bounded separately
+(`peers::max_held`).
 
 **Paid writes only for goals that ask for a change.** A listing doesn't say whether its route writes; the body does.
 Another contributor's route that writes runs, paid for without the owner, only for a goal whose own words ask for a

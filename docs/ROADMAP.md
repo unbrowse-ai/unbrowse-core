@@ -1,0 +1,283 @@
+# Roadmap: designs borrowed from systems that already work
+
+These are lifecycle and design patterns taken from systems that have run at scale for years. Each item names:
+
+- **From:** the system it is borrowed from.
+- **Problem:** the gap in Unbrowse today, with a code reference.
+- **Design:** the design we will build.
+- **Code:** the files it touches.
+- **Done when:** the tests that say it is done.
+- **Spec:** any rule in [`papers/protocol.md`](../papers/protocol.md) that changes.
+
+Items are built in three waves. A wave starts after the one it depends on has merged, so two waves never edit the same
+files at once.
+
+Already done in the same spirit:
+
+- Offline nodes stop being found within an hour. This follows BitTorrent's BEP 5 expiry, a signed goodbye and
+  live-first lookups (branch `offline-nodes`).
+- Sites prove their domain with on-chain DNSSEC, using ENS's verifier (#94).
+
+| # | Item | From | Wave |
+|---|---|---|---|
+| 1 | [Watchtowers for unclaimed lines](#1-watchtowers-for-unclaimed-lines) | Lightning | A |
+| 2 | [Signed updates that can rotate keys and can't be frozen](#2-signed-updates-that-can-rotate-keys-and-cant-be-frozen) | TUF, Sigstore | A |
+| 3 | [Per-peer budgets and serving slots](#3-per-peer-budgets-and-serving-slots) | Token buckets, BitTorrent choking | B |
+| 4 | [Finality before a write counts](#4-finality-before-a-write-counts) | Exchanges, bridges | A |
+| 5 | [Delists and reprices spread by gossip](#5-delists-and-reprices-spread-by-gossip) | libp2p gossipsub (Ethereum, IPFS) | B |
+| 6 | [A bounded body store](#6-a-bounded-body-store) | IPFS pinning and garbage collection | B |
+| 7 | [Reputation from paid, passed uses](#7-reputation-from-paid-passed-uses) | EigenTrust, PageRank | C |
+| 8 | [A second way to prove a domain](#8-a-second-way-to-prove-a-domain) | ACME HTTP-01 | C |
+| 9 | [Versioned files and protocols](#9-versioned-files-and-protocols) | Database migrations, multistream versioning | C |
+| 10 | [Readiness and staged rollouts](#10-readiness-and-staged-rollouts) | Kubernetes probes, canary channels | A |
+
+---
+
+## 1. Watchtowers for unclaimed lines
+
+- **From:** Lightning watchtowers. These act for a party who is offline, using material that party handed over in
+  advance.
+- **Problem:**
+  - A voucher for epoch e can be claimed only through e + `CLAIM_WINDOW` (1), as set in `LeanSettlement.sol`.
+  - Receipts live on the payer's machine and never reach another machine (see `docs/NETWORK.md` §13).
+  - So if the payer's node is off for two epochs, the contributor, the site and the server lose those lines.
+- **Design:**
+  - A claim is authorised by the payer agent's signature on the voucher, not by `msg.sender`. Anyone holding the
+    signed voucher and its lines can submit it, and the money still goes to the payees.
+  - A node hands each closed epoch's signed vouchers and lines to one or more watchtowers.
+  - A watchtower claims whatever is still unclaimed when the window is about to close, and does nothing otherwise.
+  - Every node can act as a watchtower for its peers, and holds what it was handed in a bounded store.
+  - The site's sponsor service is the default watchtower. It pays the gas from the sponsor wallet only in that last
+    stretch before the window closes.
+  - The payer's own node keeps claiming first, as it does now (`chain::claim_due`). The watchtower is the backstop.
+  - A watchtower can only cause a claim to be made. It can't redirect a payment or change a line, because the
+    contract checks the signatures and pays the lines' own payees.
+- **Code:**
+  - `chain.rs`: export and import of a stream's signed vouchers and lines.
+  - New `watchtower.rs`: hold, schedule and claim.
+  - A new request-response protocol, `/unbrowse/tower/1`.
+  - The landing sponsor gets a `/tower/v1` endpoint.
+- **Done when:**
+  - On Anvil, the payer's node is stopped after its calls, and its lines are claimed by a watchtower before the window
+    closes, with the payees paid.
+  - A watchtower given a tampered line is refused by the contract.
+  - A line the payer already claimed is not claimed twice.
+- **Spec:** R3.28 gains a sentence: any node MAY submit a payer-signed voucher on its behalf.
+
+## 2. Signed updates that can rotate keys and can't be frozen
+
+- **From:** TUF (The Update Framework) and Sigstore. Signing roles are kept separate, keys can rotate, and metadata
+  expires, so a mirror can't freeze clients on an old version or roll them back.
+- **Problem:**
+  - `update.rs` checks one signed manifest against one embedded key, plus `min_version`.
+  - There is no key rotation and no expiry, so a stale mirror can hold nodes on an old release forever.
+  - Self-update via npm is broken: every 13.x publish has 404'd, so npm still serves 12.5.0 (see `docs/OPERATIONS.md`
+    §10).
+- **Design:**
+  - Use a TUF-shaped metadata set: root (keys and thresholds, rotatable by a quorum of the old root), targets
+    (versions and hashes), and timestamp (a short-lived signature on the latest snapshot, which defeats freeze attacks).
+  - Old roots chain to new ones, so a node can follow a key rotation.
+  - Fix the npm publish: the `@unbrowse/*` packages and trusted publishing.
+  - Add the `unbrowse restart` and `unbrowse update` commands that the node already tells people to run.
+- **Code:** `update.rs`, `.github/workflows/release.yml`, `unbrowse-sdk/typescript/src/cli.ts`, and the release
+  scripts.
+- **Done when:**
+  - A node refuses expired timestamp metadata.
+  - It follows a rotated root.
+  - It refuses a rollback.
+  - A 13.x release reaches npm.
+  - `unbrowse update` and `unbrowse restart` exist and work.
+- **Spec:** none. The update path is off-chain.
+
+## 3. Per-peer budgets and serving slots
+
+- **From:** token-bucket rate limiting, and BitTorrent's choking. BitTorrent uploads to a few peers at once, prefers
+  the ones that reciprocate, and gives a random newcomer a turn.
+- **Problem:**
+  - Listings answers share 16 slots across all peers.
+  - Body requests are limited per peer.
+  - Kademlia provider lookups have no limit.
+  - R7.18 and R7.26 ask for per-peer rate limits, and they are only partly built (see `docs/SPEC-STATUS.md`).
+- **Design:**
+  - Give each admitted peer a token bucket per protocol: listings, bodies, and Kademlia queries the node answers.
+  - Serving slots go first to peers that pay for bodies. One slot is kept for a newcomer, rotated now and then, as in
+    BitTorrent's optimistic unchoke.
+  - A peer over its budget gets a fast refusal, not a timeout.
+- **Code:** `crates/net` (`node.rs`, `body.rs`, the listings handler) and `peers.rs`.
+- **Done when:**
+  - One peer flooding listings asks can't stop another peer's answers.
+  - A paying peer is served ahead of a non-paying one when slots are full.
+  - A newcomer still gets served.
+- **Spec:** R7.18 and R7.26 become built. Annex A gains the bucket sizes.
+
+## 4. Finality before a write counts
+
+- **From:** exchanges and bridges. They treat a deposit as done only after enough confirmations, and re-check after a
+  reorg.
+- **Problem:**
+  - The node counts a transaction as done when its receipt arrives (`rpc::mined!`).
+  - There is no confirmation depth and no reorg handling.
+- **Design:**
+  - Find out what Arc guarantees: deterministic finality, its depth, and whether `eth_getBlockByNumber("finalized")` is
+    served.
+  - If finality is instant, record that, test it, and keep a cheap check.
+  - Otherwise, a write that moves money counts only once its block is finalized: a claim, a deposit, a withdrawal, a
+    bond, or a listing.
+  - Local state that followed it (receipt marks, `held.json`, autolist and pricing records) is re-checked after a
+    reorg.
+- **Code:** `rpc.rs`, `chain.rs` (the claim marks and deposits), `peers.rs` (holds) and `autolist.rs`.
+- **Done when:**
+  - On Anvil with a forced reorg, a claim whose block was dropped is claimed again, and isn't marked paid.
+  - A finalized write is never re-sent.
+- **Spec:** an informative note under R3.22 or wherever claims are settled.
+- **Status: built** (branch `finality`). Arc's finality is deterministic and instant: its docs say a block is final
+  once more than two thirds of its validators sign it, with no reorgs, and on 31 October 2026 both Arc RPCs served
+  `finalized` and `safe` at the head or one block behind it. So every write the node sends counts once its block is
+  final (`rpc::finalized`, run inside `mined!`), which on Arc is a read or two after the receipt. Reads that decide a
+  write already happened (a spent line, a hold) are made at the final block (`rpc::SETTLED`). The devnet's Anvil
+  finalizes each block as it makes it, as Arc does. Tests: `a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again`
+  (`app/src/chain.rs`, Anvil with a forced reorg) and `arc_blocks_are_final_as_they_are_made` (`app/src/arc.rs`, Arc's
+  RPCs, read only). The note is under R3.24.
+
+## 5. Delists and reprices spread by gossip
+
+- **From:** libp2p gossipsub, as Ethereum and IPFS use it. Changes reach subscribers in seconds.
+- **Problem:**
+  - A delist or a reprice reaches the nodes holding a kept copy only when they next read the chain: every 10 minutes
+    for read routes (`share::LIVE_FOR`), and every call for write routes.
+  - A body's holders and a site's seekers learn nothing until then.
+- **Design:**
+  - Each registrable site has a gossipsub topic.
+  - A contributor's node publishes a signed `delisted` or `repriced` message when it changes an entry on chain.
+  - Nodes that hold a kept copy or serve the site subscribe, and re-check the chain at once when a message names one
+    of their entries.
+  - The chain stays the truth: a message only triggers a re-read, and never changes anything on its own.
+  - Messages from unadmitted peers are dropped, and the topic score uses gossipsub's own peer scoring.
+- **Code:** `crates/net` (a gossipsub behaviour, topics, admission), `share.rs` (re-check on message), and `api.rs` and
+  `main.rs` (publish on delist and reprice).
+- **Done when:**
+  - In the five-node test, a delist stops a kept copy on another node within seconds, not 10 minutes.
+  - A forged or unadmitted message changes nothing.
+- **Spec:** R7.x gains a rule for change notices, which are advisory, with the chain authoritative.
+
+## 6. A bounded body store
+
+- **From:** IPFS pinning and garbage collection. The cache is bounded, least-recently-used items are evicted, pinned
+  items are kept, and a node announces only what it would actually serve.
+- **Problem:**
+  - `storage_gb` only bounds held routes (`peers::max_held`).
+  - Fetched and seeded bodies under `~/.unbrowse` have no bound and no eviction.
+  - The node announces every body it kept, whether or not it would serve it.
+- **Design:**
+  - The body store is bounded by `storage_gb`.
+  - Bodies are pinned when they are the node's own routes or a route its agents used within a window.
+  - Unpinned bodies are evicted least-recently-used first, and withdrawn from the table (`stop_providing_body`) when
+    evicted.
+  - The node announces only bodies it would serve: not in light mode, not set aside.
+- **Code:** `share.rs`, `recipe.rs` (the body files), `store.rs` (the size accounting) and `peers.rs`.
+- **Done when:**
+  - Filling the store past `storage_gb` evicts the least recently used unpinned body and stops providing it.
+  - Pinned bodies survive.
+  - A restart keeps the accounting right.
+- **Spec:** an informative note under R7.18.
+- **Status: built** (branch `bounded-store`). `share::trim`, `share::body_store`, `store::over_bound`,
+  `store::body_bound`, `recipe::kept_bodies` and `recipe::used_body`; `share::provide` and `provide_all` announce only
+  bodies on disk and not set aside. Pinned: every body the node lists, and a body a route made from it was called or
+  fetched within 7 days (`PINNED_FOR`). Tests in `app/src/share.rs`:
+  `a_full_store_lets_go_of_the_least_recently_used_unpinned_body_and_stops_providing_it`,
+  `a_restart_keeps_the_store_accounting_right` and `a_node_announces_only_bodies_it_would_serve`.
+
+## 7. Reputation from paid, passed uses
+
+- **From:** EigenTrust and PageRank. Trust is weighted by who vouches, so votes from sybils count for little.
+- **Problem:**
+  - Almost all of §5 (ratings, reputation, the default entry, exploration, canaries) is unbuilt.
+  - A network entry is picked by matching words and the lowest fee (see `docs/SPEC-STATUS.md` part 1, §5).
+- **Design:**
+  - An entry's score comes from claimed, passed lines on chain, weighted by the payer's own standing, so a payer an
+    audit links to the contributor counts for nothing.
+  - Failure reports count only from payers verified as persons (R1.33).
+  - The default entry for an intent is the best score above an evidence floor (30 counted uses, R5.18).
+  - A small share of picks explores unverified entries.
+  - Canaries are the platform's disclosed test calls (R1.10).
+  - Every node computes scores locally from chain events. No node is trusted for them.
+- **Code:** new `rank.rs` work (there is a `rank.rs` today), `api.rs` (picking), chain event reads, and the UI
+  (showing every live entry, R3.36).
+- **Done when:**
+  - Given scripted chain histories, the default entry follows passed, independent use.
+  - A sybil ring paying itself doesn't move it.
+  - Unverified entries still get explored.
+- **Spec:** §5 rules move from not built to built, with the score formula written into the spec where §5 leaves it
+  OPEN.
+
+## 8. A second way to prove a domain
+
+- **From:** ACME (Let's Encrypt's HTTP-01 check). A site proves control by serving a token at a well-known URL.
+- **Problem:** R4.15 leaves domains without DNSSEC OPEN, so their escrow waits forever (see #94).
+- **Design:**
+  - A chain can't fetch a URL, so HTTP-01 needs witnesses. A domain's claim is accepted when k independent, bonded,
+    registered identities have each signed that they fetched `https://<domain>/.well-known/unbrowse-escrow` and found
+    the claiming wallet in it, within one epoch.
+  - The identities count as independent when they belong to distinct owners, each with a filled bond.
+  - There is no admin key: anyone may be a witness, and a false attestation is provable fraud (R6.15).
+  - The DNSSEC path stays the first choice.
+- **Code:** `LeanSettlement.sol` (claim by attestations, and the fraud kind), the node (fetch, attest, submit) and the
+  docs.
+- **Done when:**
+  - k honest witnesses let a site claim.
+  - k−1 don't.
+  - A witness that attests a wallet the site doesn't name can be shown to have lied.
+- **Spec:** R4.15 is settled, and R6.15 gains the false-attestation kind. This needs the owner's sign-off on k and on
+  the fraud rule before it's built.
+
+## 9. Versioned files and protocols
+
+- **From:** database migrations, and libp2p multistream versioning.
+- **Problem:**
+  - On-disk files (settings, agents, receipts, the peer table, held routes, the kept manifest) carry no format version
+    and rely on lenient parsing.
+  - Wire protocols are versioned by name (`/unbrowse/body/1`), with no plan for a version 2.
+- **Design:**
+  - Every file the node writes carries `"v": n`.
+  - Readers migrate older versions forward, one way, and refuse newer ones with a clear message.
+  - A node speaks the old and the new protocol side by side for one release whenever a protocol changes, and drops
+    the old one the release after.
+- **Code:** `store.rs` and every reader of a file, and the `crates/net` protocol registration.
+- **Done when:**
+  - Every file has a version.
+  - Old fixtures read through the migrations.
+  - A newer file is refused cleanly.
+  - Two nodes one protocol version apart still talk.
+- **Spec:** an informative note in §0 (conventions).
+
+## 10. Readiness and staged rollouts
+
+- **From:** Kubernetes readiness and liveness probes, and canary update channels.
+- **Problem:**
+  - A release reaches every node at once.
+  - The only brake is `min_version`.
+  - A node starts serving before its chain, keys and network are ready.
+- **Design:**
+  - A `/v1/health` endpoint reports two things separately: whether the node is alive and whether it is ready (chain,
+    Settlement, keys, network, identity).
+  - The node doesn't announce or serve until it is ready.
+  - Releases go to channels (`canary`, then `stable`). A node picks its channel, or is assigned one by a stable hash of
+    its identity, so a percentage rollout needs no server.
+  - The rollout can pause on a signed halt in the update metadata (item 2).
+- **Code:** `api.rs` (health), `main.rs` (gating announce and serve), `update.rs` (channels), `release.yml`.
+- **Done when:**
+  - A node with no Settlement reports alive but not ready, and doesn't serve.
+  - A canary release reaches only canary nodes.
+  - A halt stops the rollout.
+- **Spec:** none.
+
+---
+
+## Order
+
+- **Wave A**, starting now: items 1, 2 and 10 (one engineer for 2 and 10 together), and 4.
+- **Wave B**, after `offline-nodes` merges: items 3, 5 and 6. All three touch `crates/net` and `share.rs`.
+- **Wave C**, after wave B: items 7, 8 (after the owner signs off on its design) and 9. Item 9 touches every file the
+  node writes, so it goes last.
+
+Each item lands as its own PR. Its tests come from its "Done when", and it updates this page's status as it lands.

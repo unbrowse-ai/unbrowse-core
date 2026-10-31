@@ -124,9 +124,9 @@ root key); stored passwords, sessions and passkeys move as exports, by the owner
 ## The agent API
 
 On 127.0.0.1 only, each request with the agent's token from its setup: `POST /v1/do`, `POST /v1/browse`,
-`GET /v1/routes`, `POST /v1/routes/{id}/call`, `GET /v1/logins`, `GET /v1/whoami`, and the same six as MCP tools at
-`POST /mcp`. Each is one entry in `PRIMITIVES` (`app/src/api.rs`), from which `agent-api.json` is written; the window
-uses `/owner/*` with the owner's token. What each does, and every owner command: [CLI.md](../docs/CLI.md#5-the-agent-api-and-mcp-tools).
+`GET /v1/routes`, `POST /v1/routes/{id}/call`, `GET /v1/logins`, `GET /v1/whoami`, `POST /v1/report`, and the same
+seven as MCP tools at `POST /mcp`. Each is one entry in `PRIMITIVES` (`app/src/api.rs`), from which `agent-api.json` is
+written; the window uses `/owner/*` with the owner's token. What each does, and every owner command: [CLI.md](../docs/CLI.md#5-the-agent-api-and-mcp-tools).
 Clients: [`unbrowse-sdk`](../unbrowse-sdk). Agent instructions: [`skills/unbrowse`](../skills/unbrowse/SKILL.md).
 
 ## The owner's hands on a page

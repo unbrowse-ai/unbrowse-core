@@ -41,9 +41,9 @@ balance, so the gas and the Settlement USDC in the wallet are one balance, and a
 Settlement. Fees are the same money as gas: testnet USDC on arc-testnet, real money on arc-mainnet. On a devnet the fee
 token is a test USDC of the devnet's own, apart from the gas.
 
-One more amount is the node's but never in its wallet: its **trial credit** in Settlement (`creditOf`), at most 0.10 USDC
-someone put in for it once it held the 5.00 eligibility deposit, that only credit lines spend, paying nobody (§3, §5).
-It is not a balance the node can move.
+One more amount is the node's but never in its wallet: its **fee credit** in Settlement (`creditOf`), at most 0.50 USDC
+someone put in for it, with no deposit asked, that only credit lines spend, paying nobody: their USDC goes to the
+platform (§3, §5). It is not a balance the node can move.
 
 ---
 
@@ -115,14 +115,15 @@ bond base price (§3).
 | Withdraw | `withdraw` | 47,131 | 0.0012 | the amount comes back | Owner, 2 epochs later | no |
 | Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Owner, when making a key (window, or `unbrowse-node agent new`) | yes |
 | Revoke an agent key | `revokeAgent` | 31,466 | 0.0008 | | Owner (`agent_revoke`) | yes |
-| Claim one line, the first ever for its contributor and server | `claimBatch` of one | 790,603 | 0.020 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once | yes |
-| Claim one line, later | `claimBatch` of one | 321,456 (a contributor short of its bond, one server) | 0.0080 | the fee | the same | yes |
-| Claim one credit line | `claimBatch` of one | 138,968 | 0.0035 | the fee, from the trial credit, back to its granter; pays nobody | the same | yes |
-| Claim 10 lines in one batch | `claimBatch` | 831,280 (83,128 a line) | 0.021 (0.0021 a line) | the fees | the same | yes |
-| Claim 20 lines in one batch | `claimBatch` | 1,409,205 (70,460 a line) | 0.035 (0.0018 a line) | the fees | the same | yes |
-| Claim 40 lines in one batch | `claimBatch` | 2,580,442 (64,511 a line) | 0.065 (0.0016 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) | yes |
-| Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,554,156 | 0.039 | the fees | the same | yes |
+| Claim one line, the first ever for its contributor and server | `claimBatch` of one | 778,404 | 0.019 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once | yes |
+| Claim one line, later | `claimBatch` of one | 292,157 (a contributor short of its bond, one server) | 0.0073 | the fee | the same | yes |
+| Claim one credit line | `claimBatch` of one | 125,086 (31 October 2026) | 0.0031 | the fee, from the fee credit, to the platform; pays nobody | the same | yes |
+| Claim 10 lines in one batch | `claimBatch` | 801,813 (80,181 a line) | 0.020 (0.0020 a line) | the fees | the same | yes |
+| Claim 20 lines in one batch | `claimBatch` | 1,379,537 (68,977 a line) | 0.034 (0.0017 a line) | the fees | the same | yes |
+| Claim 40 lines in one batch | `claimBatch` | 2,550,371 (63,759 a line) | 0.064 (0.0016 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) | yes |
+| Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,525,403 | 0.038 | the fees | the same | yes |
 | Claim lines this node served | `claimBatch` | as above | | | Node, once the line's window is half over and its payer hasn't claimed it (`chain::claim_owed`) | yes |
+| Run the burn batch | `burnBatch` | about 182,000 (forge, isolated, through `UnbPool`; not yet measured on Arc) | 0.0046 | repaid from the burn buffer: 250,000 gas at the base fee, plus 10% | Anyone, once an epoch; the node, from its claim loop (`chain::burn_batch`) | no |
 
 There is one claim, `claimBatch`: a single line is a batch of one. The single-line `claim` was removed on 31 October
 2026 because its own copy of the claim's code pushed Settlement past EIP-170's size limit. The claim figures above
@@ -140,10 +141,10 @@ from the counts each voucher carries: `lines`, every line so far, and `passedLin
 keeps the room its call took under the key's cap and the deposit, so one past the cap can always be paid.
 
 The fee itself never leaves the node as a transaction: an agent's paid fetch adds a line to its running voucher, and
-the claim moves the fee from the deposit. A claim is expensive because it buys UNB through the pool: once for the
-bond of each earner still short of its target, and once for the burn share (§3). It does each once however many lines
-it carries, so a line in a batch costs a fifth of a claim of one. The payer's node sends the claims for its own agents'
-lines, so **the payer pays the claim's gas**.
+the claim moves the fee from the deposit. A claim is expensive because it buys UNB through the pool, once for the
+bond of each earner still short of its target (§3). It does this once however many lines it carries, so a line in a
+batch costs a fifth of a claim of one. Its burn share joins the burn buffer without a swap (`burnBatch`, below), and
+the figures above were measured that way. The payer's node sends the claims for its own agents' lines, so **the payer pays the claim's gas**.
 
 **When the node claims.** The claim model is `chain::CLAIM_GAS`: 110,000 gas a claim, 58,000 a line and 79,000 for each
 wallet it pays (measured, §8). Each minute the node claims an agent's lines for an epoch once their gas, at the chain's
@@ -154,6 +155,12 @@ fee of 0.01 USDC a line never pays for its own claim, so a light day's lines go 
 owner's "Claim now" sends every line at once. A serving node holds the lines naming it as a backstop: the payer's
 claim pays them, and it claims them itself only once their window is half over (`chain::claim_owed`, `SERVED_WAIT`),
 dropping each one the payer's claim already paid.
+
+**When a claim counts.** A claim's lines are marked claimed once the block holding the claim is final, not when its
+receipt arrives (`rpc::finalized`). A claim whose block a reorg drops first fails, its lines stay open, and the next
+pass claims them again. A line the chain shows spent in a block that isn't final yet is neither marked nor sent again
+until it is (`rpc::SETTLED`). On Arc a block is final as it is committed, so this adds a read or two to each claim.
+The same holds for deposits, withdrawals, the bond, holds and listings: each counts once final.
 
 Claims count toward an earner's bond target when they are made (R6.22), and earnings vest for 14 epochs from the
 claim. Waiting moves both: a line is claimed up to one epoch after it is signed (a served line the payer left, up to
@@ -200,11 +207,11 @@ credit, sending delegations and relays) are in §5.
 ```mermaid
 flowchart TB
     owner["Node's key<br/>(Settlement USDC)"] -->|deposit| dep["Deposit in Settlement<br/>(the payer's balance)"]
-    sponsor["Sponsor's wallet"] -->|"grantCredit, to a payer holding the 5.00 deposit (§5)"| credit["Trial credit in Settlement<br/>(the payer's, at most 0.10, credit lines only, never withdrawn)"]
+    sponsor["Sponsor's wallet"] -->|"grantCredit at signup, no deposit asked (§5)"| credit["Fee credit in Settlement<br/>(the payer's, at most 0.50, credit lines only, never withdrawn)"]
     owner -->|authorizeAgent: cap per epoch, expiry| key["Agent key"]
     key -->|"signs a receipt line per paid fetch<br/>and a running voucher (off chain)"| line["Voucher + line<br/>(fee, entry, servers)"]
     line -->|"claim / claimBatch<br/>(sent by the payer's node once worth its gas,<br/>or just after the epoch ends)"| split{"split of the fee"}
-    credit -. "a credit line: back to the granter, nobody paid" .-> sponsor
+    credit -. "a credit line: all of it to the platform, nobody paid" .-> platform
     dep -. "a paid line" .-> split
     split -->|55%| contrib["Contributor<br/>(the entry's lister)"]
     split -->|30%| escrow["Escrow, per domain"]
@@ -218,7 +225,8 @@ flowchart TB
     vest -->|withdrawVested| wallet["Earner's wallet"]
     bond -->|"requestUnbond above target, or leave,<br/>then unbond after 30 epochs"| wallet
     escrow -->|"releaseEscrow, 14 epochs after a DNSSEC proof"| site["The domain's proven wallet"]
-    burn -->|"buys UNB through the pool"| gone["UNB burned<br/>(or USDC to 0x…dEaD if no swap)"]
+    burn -->|"into the burn buffer"| buffer["Burn buffer in Settlement"]
+    buffer -->|"burnBatch, once an epoch, anyone:<br/>at most 0.5% of the pool's USDC,<br/>caller repaid gas + 10%"| gone["UNB bought through the pool<br/>and burned (waits if no swap)"]
 ```
 
 **A node's own routes are free to its own agents.** A route the node learned itself runs for its agents with no fee,
@@ -234,15 +242,18 @@ called, the node checks the line fits under the key's cap and the deposit (`chai
 can be claimed in `e` and `e + 1` (`CLAIM_WINDOW`). A withdrawal waits two epochs, so every voucher's window closes
 before the payer can leave.
 
-**Trial credit** (R9.21 to R9.23, R3.35). Anyone may put USDC into a payer's trial credit (`grantCredit(payer,
-amount)`, which pulls it from the sender and emits `CreditGranted`), but only once the payer holds the 5.00 USDC
-eligibility deposit, which stays its own, and only up to 0.10 USDC for the payer's whole life (`creditCap`,
-`creditRoomOf`); the sponsor does at signup (§5). Credit pays only lines marked as paid from credit (`Line.credit`,
-signed by the payer's agent), and such a line pays nobody: no contributor, website, server, burn or platform share. Its
-USDC goes back to whoever granted it (`CreditSpent`, `CreditReturned`). Every other line is paid from the deposit
-alone. So what a serving node can count on for a paid line is `spendable`, the deposit net of pending withdrawals, and
-it knows from the line it is sent whether it will be paid. Credit can't be withdrawn or moved. The contract's USDC is
-always its deposits, credits, escrow and vesting, to the unit (`Invariants.t.sol`).
+**Fee credit** (R9.21, R9.22, R3.35). Anyone may put USDC into a payer's fee credit (`grantCredit(payer, amount)`,
+which pulls it from the sender and emits `CreditGranted`), up to 0.50 USDC for the payer's whole life (`creditCap`,
+`creditRoomOf`), with no deposit asked; the sponsor does at signup (§5), and checks one signup per person off chain.
+Credit pays only lines marked as paid from credit (`Line.credit`, signed by the payer's agent), and such a line pays
+nobody: no contributor, website, server, burn or platform share. Its USDC goes to the platform address whole, never
+back to whoever granted it (`CreditSpent`, just before the line's `Claimed`). Sent back, it would let any wallet grant
+itself credit and fetch for free; sent to the platform, the sponsor's own money returns to Unbrowse, and a wallet that
+grants itself credit has only handed its USDC over. The node's earnings, paid-demand count and leaderboard leave credit
+lines out (`chain::claimed_lines`). Every other line is paid from the deposit alone. So what a serving node can count on
+for a paid line is `spendable`, the deposit net of pending withdrawals, and it knows from the line it is sent whether it
+will be paid. Credit can't be withdrawn or moved. The contract's USDC is
+always its deposits, credits, escrow, vesting and burn buffer, to the unit (`Invariants.t.sol`).
 
 **The claim and the split** (`_claim`, `LeanSettlement.sol`). Anyone may send a claim; it pays whom the line names, never
 the sender. Each fee splits:
@@ -258,8 +269,14 @@ the sender. Each fee splits:
   or any key the payer has authorised is paid nothing, so a payer can't name itself to win the share back. Holding a
   route on chain (`holdRoute`) is not needed to be paid.
 - **The rest is burned**: the 5% burn share, the servers' share when none qualifies, and rounding dust, so the five
-  parts always sum to the fee. It buys UNB through the pool, and the UNB is burned (UNB can burn its own). When the
-  swap can't be made, the USDC itself goes to `0x…dEaD`.
+  parts always sum to the fee. A claim adds it to the burn buffer (`burnBuffer`, `BurnBuffered`) and swaps nothing for it. Once an
+  epoch anyone may call `burnBatch` (R4.6): it swaps the buffer for UNB through the pool, at most 0.5% of the pool's
+  USDC reserve at a time, and burns the UNB (UNB can burn its own; a token that can't is sent to `0x…dEaD`). What the cap leaves waits for a later epoch. The caller is repaid from the buffer for 250,000 gas at the
+  block's base fee, plus the 10% relayer margin (R1.7); on Arc the gas is USDC, so no price enters it. A batch that
+  can't swap reverts with the reason, so nothing moves and the epoch's batch is still to run. `BurnBatched` reports
+  each batch, and `nextBurnEpoch` is the first epoch the next may run in. No USDC is ever sent to `0x…dEaD`. The node
+  runs it from its claim loop when it is due, at a point in the epoch's first half drawn from its address
+  (`chain::burn_batch`), and never through the sponsor.
 
 **The contributor's and servers' shares** go through the same steps (`_withhold`, `_vest`):
 
@@ -283,7 +300,7 @@ the one bond stands behind every entry.
 |---|---|---|
 | Another contributor's fee for a route body | `max_fetch_usdc`, 0.05 USDC a fetch by default; a dearer route is passed over. A body already paid for is reused with no new payment | Settings, or `unbrowse-node max-fetch <usdc>` (0 pays for nothing) |
 | An agent's fees in an epoch, for fetches of other contributors' bodies (the node's own routes count nothing) | the key's cap (`capPerEpoch`), and its expiry | When making the key: the window starts at 100 an epoch and 30 days; `agent new <name> [cap] [days]` at 10 and 30 |
-| All fees together | the deposit for paid lines; the trial credit only for credit lines | `deposit`, `request_withdraw`; the credit is granted at signup once the deposit is in (§5) |
+| All fees together | the deposit for paid lines; the fee credit only for credit lines | `deposit`, `request_withdraw`; the credit is granted at signup (§5) |
 | Its own fee | auto pricing: up a tenth after a busier epoch, down after a quieter one, between floor 0.0001 and ceiling 1.0 USDC | `set_pricing` (fee, auto, floor, ceiling) |
 | Gas for identity writes, claims, repricing, holds, automatic listing | what the node holds; each write is sent only if the node can pay its own estimate, and a deposit always leaves the gas for a full claim batch (§2). While the node can't, the sponsor pays the sponsored ones up to the node's budget (§5) | Topping up gas (§5); when the node claims (`claim_gas_share`) |
 
@@ -341,9 +358,9 @@ A new owner on a live network holds no gas and no USDC, so the node can't regist
 for anyone's route. It is never sent USDC to spend as it likes. The platform pays for two things instead, and neither
 can leave as money:
 
-- **Trial credit**, put into Settlement for the node (`grantCredit`, §3), once the node holds the 5.00 USDC eligibility
-  deposit, and at most 0.10 USDC. Only credit lines spend it, and they pay nobody; nothing withdraws it, neither the node
-  nor the platform. (The sponsor's side of this is being reworked to match; the contract's rules are in §3.)
+- **A fee credit**, put into Settlement for the node (`grantCredit`, §3): 0.50 USDC, with no deposit asked. Only
+  credit lines spend it, and they pay nobody: their USDC goes to the platform. Nothing withdraws it, neither the node
+  nor the sponsor.
 - **A gas budget**: the sponsor pays the gas of the node's own Unbrowse writes, the ones marked *sponsored* in §2, up
   to a budget per signup for the node's whole life.
 
@@ -461,6 +478,11 @@ credit can pay nothing: the node signs its fees with one.
 
 A sponsored write costs what it costs sent directly plus about 19,700 gas (the account's first, 38,600).
 
+These were measured before 31 October 2026, when the credit asked for a deposit and a credit-paid claim still paid
+every share. `sponsored-gas.sh` forks Arc testnet, so it needs the network and wasn't re-run for this change. On a
+plain local Anvil (`settlement-gas.sh`, 31 October 2026), the first grant of the 0.50 credit takes 88,619 gas (162,091
+with the old granter queue) and a claim of one credit line 108,674, since it pays nobody and swaps nothing.
+
 **What the default terms buy.** `CREDIT_USDC` 0.5, `BUDGET_USDC` 0.25 per signup for its whole life, and a
 `DAILY_CAP_USDC` (100) on what a day gives out in credit and gas together. At 25 gwei the budget is 10,000,000 gas.
 A typical first few days, sponsored (§2's figures plus 19,700 a transaction, the first 38,600):
@@ -485,8 +507,9 @@ credit lasts until fees spend it.
 
 **Not sponsored**, so they need the node's own gas: a deposit and its approval, asking to withdraw and withdrawing,
 posting the bond, asking to unbond and unbonding, paying a domain's escrow, any token transfer, and every write once
-the budget is spent. None of them is needed to start: a node that lists, claims and pays fees from its credit runs on
-the sponsor alone until the budget is spent. There is no UNB in the start: the bond fills from withheld claims.
+the budget is spent. None of them is needed to start: a node that lists and claims runs on the sponsor alone until the
+budget is spent. Paying fees from its credit waits on the node writing credit lines (§7). There is no UNB in the
+start: the bond fills from withheld claims.
 
 **Configuration.** The worker's `vars` (`SPONSOR_CHAIN_ID`, `SPONSOR_RPC_URL`, `SPONSOR_SETTLEMENT`, `SPONSOR_DELEGATE`,
 `SPONSOR_REGISTRY`, `CREDIT_USDC`, `BUDGET_USDC`, `DAILY_CAP_USDC`, `SPONSOR_SIGNUPS_PER_IP_PER_DAY`) and the secret
@@ -506,9 +529,9 @@ delegate empty, so it is off until mainnet is deployed. Turning it on, funding i
   is only for writes it can't pay.
 - **Deposit:** an owner who holds USDC deposits it (window Wallet, "Add to deposit"), and the node tops its deposit up
   from its wallet by itself while it is below `deposit_floor_usdc` (`chain::top_up`), never moving USDC it doesn't
-  have and always keeping `gas_reserve_usdc` for gas. Fees spend the credit first. Earnings come back to the wallet
-  through `withdrawVested` and can be deposited again. Only a test USDC, on a devnet, is minted by its deployer
-  (`chain::faucet`).
+  have and always keeping `gas_reserve_usdc` for gas. R9.21 has fees spend the credit first; the node doesn't yet
+  (§7). Earnings come back to the wallet through `withdrawVested` and can be deposited again. Only a test USDC, on a
+  devnet, is minted by its deployer (`chain::faucet`).
 - **Not given at all:** the bond. It fills from withheld claims by itself, and listing needs none up front.
 
 ---
@@ -561,10 +584,10 @@ Found while measuring.
   goes a little later than the share says; the write's own estimate still guards the gas (§2).
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
-- **Credit can be steered to an owner's own listings.** A fee paid from credit pays its contributor 55% like any fee,
-  so an owner who lists routes and pays for them from another of their nodes' credit turns credit into earnings. One
-  signup per Privy user, node and owner wallet caps that at one credit per account, and the earnings vest for 14
-  epochs, where a fraud proof can still reach them; nothing stronger is built.
+- **The node writes no credit lines yet.** Every receipt line the node writes is a paid line (`Receipt.credit` is
+  always false where `chain::write_line` makes one), so a node's sign-up credit is granted but never spent, and a node
+  with no deposit can't pay for another contributor's route (R9.21 says credit is spent before the deposit). The
+  contract, the claim and the earnings views already handle credit lines.
 - **A voucher's counts are the payer's own word.** The free-failure cap is judged by the `lines` and `passedLines`
   the payer's agent key signs, and the contract can't check them against the lines under the voucher's root. An agent
   that signs a high `passedLines` hides its failures and makes every one free. The spec leaves this to the off-chain

@@ -30,17 +30,21 @@ interface IBurnable {
 ///
 ///      Nothing here has an owner or an admin (R10.3, R1.10): every address is fixed at construction and no function
 ///      is callable only by one party. The two currencies meet only in the pool named at construction (R9.27): the
-///      withheld part of a claim buys UNB there for the bond (R6.8), and the burn share buys UNB there to burn (R4.6).
-///      A claim never waits on the pool: when a swap can't be made, the claim is paid in full, or the burn share goes
-///      to the burn address as USDC, and an event says why.
+///      withheld part of a claim buys UNB there for the bond (R6.8), and the burn buffer buys UNB there to burn (R4.6).
+///      A claim never waits on the pool: when a swap can't be made, the claim is paid in full, and an event says why.
+///      The burn share never swaps at a claim: it joins the burn buffer, which anyone may have `burnBatch` swap once an
+///      epoch, a capped share of the pool's USDC at a time; a batch that can't swap reverts, so nothing moves and the
+///      buffer waits. USDC is never sent to the burn address.
 ///
 ///      A site claims its domain's escrow by proving, with DNSSEC, a TXT record at `_unbrowse.<domain>` that names its
 ///      wallet (R4.14). The proof is checked by a verifier this contract makes in its own constructor, ENS's DNSSEC
 ///      oracle with its algorithms fixed and no owner (`FixedDNSSEC`), and the record is read here.
 ///
-///      A payer's trial credit (`grantCredit`, R9.21 to R9.23) is at most $0.10 of USDC someone else put in for it,
-///      only once it holds the $5.00 eligibility deposit. A line marked as paid from credit draws on that credit alone
-///      and pays nobody (R3.35): its USDC goes back to whoever granted it. Credit never leaves any other way.
+///      A payer's fee credit (`grantCredit`, R9.21, R9.22) is at most 0.50 USDC for its life, put in by someone else;
+///      no deposit is asked first (the sponsor checks one sign-up per person off chain, R9.17). A line marked as paid
+///      from credit draws on that credit alone and pays nobody (R3.35): its USDC goes to the platform, never back to
+///      whoever granted it, so a wallet that grants itself credit only hands its USDC over. Credit never leaves any
+///      other way.
 ///
 ///      A failed line pays nobody and costs its payer nothing while the payer is within the free-failure cap: its
 ///      failed lines over the last 30 voucher epochs at most ρ·max(n, N), ρ = 25% and N = 20 (R4.20 to R4.25). Past
@@ -82,7 +86,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @notice One receipt line. `holders` are the nodes that served the use (R3.14 `server`, §27.8 servedBy).
-    ///         `credit` marks a line paid from the payer's trial credit (R3.14 `credit`): it draws on the credit alone and
+    ///         `credit` marks a line paid from the payer's fee credit (R3.14 `credit`): it draws on the credit alone and
     ///         pays nobody (R3.35), so a server knows when it serves whether it will be paid, and MAY decline (R9.22).
     struct Line {
         uint256 index;
@@ -146,13 +150,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bytes32 domainHash;
     }
 
-    /// @notice Part of a payer's trial credit and who put it in. A line paid from credit spends the oldest part first
-    ///         and returns its USDC to that part's granter.
-    struct Grant {
-        address from;
-        uint256 left;
-    }
-
     /// @notice A domain's proven wallet (R4.14): the wallet its `_unbrowse` TXT record named, the epoch that proof
     ///         was first accepted for that wallet, and the signature's inception, so only a newer proof replaces it.
     struct Site {
@@ -162,7 +159,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @dev What one `claim` or `claimBatch` call owes, gathered over its lines and settled once at the end: each
-    ///      earner's USDC, withheld from and vested in one swap, and the burn share, bought and burned in one.
+    ///      earner's USDC, withheld from and vested in one swap, and the burn share, added to the burn buffer once.
     struct Owed {
         address[] who;
         uint256[] usdc;
@@ -193,8 +190,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint64 public constant CLAIM_WINDOW = 1;
 
     // The detail-fee split (spec §47.2, 27 Oct 2026): 55 contributor / 30 website escrow / 5 platform / 5 the
-    // holders that served / 5 bought-and-burned (the remainder). The fee is USDC (§41), so the burn share buys UNB
-    // through the pool and burns it.
+    // holders that served / 5 bought-and-burned (the remainder). The fee is USDC (§41), so the burn share waits in the
+    // burn buffer until `burnBatch` buys UNB with it through the pool and burns that (R4.6).
     /// @notice A claim vests this many epochs after it is made (§33, proofs §4 `vested`); only then is it
     ///         withdrawable, and until then a fraud proof can claw it back.
     uint64 public constant VEST_EPOCHS = 14;
@@ -217,6 +214,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         work either: what a claim does after a failed swap (vesting the share) costs more than the sixty-fourth
     ///         of its gas the swap leaves behind, so a claim sent too little gas for the swap reverts whole.
     uint256 private constant POOL_GAS = 1_000_000;
+    /// @notice The most of the pool's USDC reserve one `burnBatch` swaps, in basis points (R4.6,
+    ///         `fees.burn_batch_max_share`, 0.5%). What the cap leaves waits in the buffer for a later epoch.
+    uint256 private constant BURN_BATCH_BPS = 50;
+    /// @notice The relayer margin m over the gas a write's sender paid (R1.7, `relay.margin`, 10%). `burnBatch` repays
+    ///         its caller at it: W = g·(1 + m).
+    uint256 private constant RELAY_MARGIN_BPS = 1000;
+    /// @notice The gas a `burnBatch` is repaid for, whatever it used: a little over what one takes through the
+    ///         stand-in pool, the transaction's own 21,000 included. Fixed, so a caller can't raise it by spending more;
+    ///         priced at the base fee, which a caller can't set either (R1.7).
+    uint256 private constant BATCH_GAS = 250_000;
 
     // The entry bond (§33.2, §48, §49; params in protocol/params.toml [bond]). The price reacts to the join rate; it
     // never falls more than FALL_BPS an epoch and never below the floor. These are protocol constants, not knobs.
@@ -260,21 +267,23 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         code is part of this contract's. Its `failFree` and `chargeableFailures` say whether a payer's failed line
     ///         is free; only this contract writes to it, in claims.
     FailureCap public immutable failures;
-    /// @notice The most trial credit one payer may be granted over its life (R9.21, `onboarding.credit`): $0.10, in
-    ///         this deployment's USDC.
+    /// @notice The most fee credit one payer may be granted over its life (R9.21, `onboarding.credit_per_signup`):
+    ///         0.50 USDC, in this deployment's USDC. It bounds what a sponsor's mistake could hand one payer.
     uint256 public immutable creditCap;
-    /// @notice The deposit a payer must hold, net of pending withdrawals, before it may be granted credit (R9.23,
-    ///         `onboarding.eligibility_deposit`): $5.00. It stays the payer's own, as its call deposit.
-    uint256 public immutable eligibilityDeposit;
+    /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
+    ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
+    uint256 public burnBuffer;
+    /// @notice The first epoch `burnBatch` may swap in: the last batch's epoch plus one, so zero means none yet.
+    uint256 public nextBurnEpoch;
+    /// @dev The gas a transaction pays counts in the native unit, 18 decimals (on Arc the gas is USDC); this divides it
+    ///      into the USDC token's own units.
+    uint256 private immutable _gasPerUsdcUnit;
 
     mapping(address => Account) private _accounts;
-    /// @dev payer => trial credit unspent: USDC granted to it that only credit lines can spend (`grantCredit`).
+    /// @dev payer => fee credit unspent: USDC granted to it that only credit lines can spend (`grantCredit`).
     mapping(address => uint256) private _credit;
     /// @dev payer => all the credit it was ever granted, which the cap bounds.
     mapping(address => uint256) private _granted;
-    /// @dev payer => its credit by granter, oldest first; `_grantHead` is the first part not yet spent.
-    mapping(address => Grant[]) private _grants;
-    mapping(address => uint256) private _grantHead;
     mapping(address => mapping(address => AgentKey)) private _agents;
     /// @dev payer => agent => voucher epoch => the terms kept for it when the key was re-authorised.
     mapping(address => mapping(address => mapping(uint64 => Terms))) private _kept;
@@ -340,12 +349,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Deposited(address indexed payer, uint256 amount);
     event WithdrawRequested(address indexed payer, uint256 amount, uint64 availableAt);
     event Withdrawn(address indexed payer, uint256 amount);
-    /// @notice `from` put `amount` of USDC into `payer`'s trial credit.
+    /// @notice `from` put `amount` of USDC into `payer`'s fee credit.
     event CreditGranted(address indexed payer, address indexed from, uint256 amount);
-    /// @notice A line paid from credit spent `amount` of `payer`'s credit.
+    /// @notice A line paid from credit spent `amount` of `payer`'s credit, and that USDC went to the platform (R3.35).
+    ///         It is emitted just before that line's `Claimed`, so a reader can tell a credit line, which paid nobody,
+    ///         from a paid one.
     event CreditSpent(address indexed payer, uint256 amount);
-    /// @notice `amount` of `payer`'s spent credit went back to `granter`, who put it in.
-    event CreditReturned(address indexed payer, address indexed granter, uint256 amount);
     event AgentAuthorized(address indexed payer, address indexed agent, uint256 capPerEpoch, uint64 expiry);
     event AgentRevoked(address indexed payer, address indexed agent);
     event Joined(address indexed identity, uint64 epoch, uint256 joinPrice);
@@ -355,10 +364,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice A short bond was due a withholding from a claim of `usdcClaimed`, but the swap couldn't be made, so the
     ///         claim was paid in full.
     event WithholdSkipped(address indexed identity, uint256 usdcClaimed, NoSwap why);
-    /// @notice The burn share bought `unbBurned` UNB with `usdcIn` and destroyed it.
-    event BoughtAndBurned(uint256 usdcIn, uint256 unbBurned);
-    /// @notice The burn share couldn't be swapped, so its USDC went to the burn address instead.
-    event BurnedAsUsdc(uint256 usdc, NoSwap why);
+    /// @notice The batch of `epoch` bought `unbBurned` UNB with `usdcIn` of the buffer and destroyed it, and repaid
+    ///         `caller` `reimbursed` from the buffer for its gas; `left` waits for a later epoch.
+    /// @notice A claim call put `usdc` of burn share into the burn buffer, which now holds `buffer`.
+    event BurnBuffered(uint256 usdc, uint256 buffer);
+    event BurnBatched(
+        uint256 indexed epoch, address indexed caller, uint256 usdcIn, uint256 unbBurned, uint256 reimbursed, uint256 left
+    );
     event UnbondRequested(address indexed identity, uint256 amount, uint64 availableAt);
     /// @notice The wallet left (R6.14): its entries left the live set and `released` UNB of bond began unbonding, all of
     ///         it waiting until `availableAt`.
@@ -404,9 +416,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error ZeroAddress();
     error DomainUnproven();
     error NotJoined();
-    error NotEligible();
     error OverCreditCap();
-    error GrantTooSmall();
     error InsufficientCredit();
     error NotTheDomainsRecord();
     error NoWalletInRecord();
@@ -448,6 +458,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
         if (bondOpen_ < bondFloor_) revert BadParam();
+        uint8 usdcDecimals = IERC20Metadata(address(usdc_)).decimals();
+        if (usdcDecimals > 18) revert BadParam();
+        // Gas counts in 18 decimals (on Arc it is USDC); `burnBatch` repays it in the token's own units.
+        _gasPerUsdcUnit = 10 ** (18 - usdcDecimals);
         // Unbonding must outlast vesting (R6.14), so a fraud found as a claim's vesting ends still finds the bond.
         if (unbondEpochs_ <= VEST_EPOCHS) revert BadParam();
         usdc = usdc_;
@@ -464,10 +478,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         dnssec = address(new FixedDNSSEC(anchors_));
         escrowWait = escrowWait_;
         failures = new FailureCap();
-        // $0.10 and $5.00 in the USDC's own units (Annex A `onboarding.credit`, `onboarding.eligibility_deposit`).
-        uint256 dollar = 10 ** IERC20Metadata(address(usdc_)).decimals();
-        creditCap = dollar / 10;
-        eligibilityDeposit = 5 * dollar;
+        // 0.50 USDC in the USDC's own units (Annex A `onboarding.credit_per_signup`).
+        creditCap = 10 ** usdcDecimals / 2;
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -492,6 +504,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (unbCap != type(uint256).max) {
             uint256 need = p.quoteUsdcIn(unbCap);
             if (need < usdcIn) usdcIn = need;
+        } else {
+            // Only the burn batch buys without a UNB cap; it swaps at most BURN_BATCH_BPS of the pool's USDC (R4.6).
+            uint256 most = p.reserveUsdc() * BURN_BATCH_BPS / Bond.BPS;
+            if (most < usdcIn) usdcIn = most;
         }
         unbOut = usdcIn == 0 ? 0 : p.quoteUnbOut(usdcIn);
         if (unbOut == 0) revert Refused(NoSwap.NoLiquidity);
@@ -583,70 +599,43 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return a.balance - a.pending;
     }
 
-    // ─────────────────────────────────────────────────────────────── trial credit (R9.21 to R9.23, R3.35)
+    // ─────────────────────────────────────────────────────────────── fee credit (R9.21, R9.22, R3.35)
 
-    /// @notice Puts `amount` of the caller's USDC into `payer`'s trial credit. Anyone may, for a payer that holds the
-    ///         eligibility deposit net of pending withdrawals (R9.23), up to the cap less all the credit it was ever
-    ///         granted (R9.21). A grant is at least a tenth of the cap, or whatever room is left, so a payer's credit has
-    ///         few granters and spending it stays cheap. Credit pays only credit lines, which pay nobody; their USDC goes
-    ///         back to the granter, oldest grant first. Nothing else withdraws it and it can't be moved to another payer.
+    /// @notice Puts `amount` of the caller's USDC into `payer`'s fee credit. Anyone may, for any payer, up to the cap
+    ///         less all the credit it was ever granted (R9.21): spending credit makes no room for more. No deposit is
+    ///         asked first; the sponsor checks one sign-up per person off chain (R9.17, R9.18). Credit pays only credit
+    ///         lines, which pay nobody; their USDC goes to the platform, never back to the granter (R3.35). Nothing
+    ///         else withdraws it and it can't be moved to another payer.
     function grantCredit(address payer, uint256 amount) external nonReentrant {
         if (payer == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
-        Account storage a = _accounts[payer];
-        if (a.balance - a.pending < eligibilityDeposit) revert NotEligible();
-        uint256 room = _creditCapOf(payer) - _granted[payer];
-        if (amount > room) revert OverCreditCap();
-        if (amount < creditCap / 10 && amount != room) revert GrantTooSmall();
+        if (amount > creditCap - _granted[payer]) revert OverCreditCap();
         _granted[payer] += amount;
         _credit[payer] += amount;
-        Grant[] storage g = _grants[payer];
-        uint256 n = g.length;
-        if (n > _grantHead[payer] && g[n - 1].from == msg.sender) g[n - 1].left += amount;
-        else g.push(Grant(msg.sender, amount));
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit CreditGranted(payer, msg.sender, amount);
     }
 
-    /// @dev The most credit `payer` may be granted over its life. Five times the cap with a proof of personhood (R9.21,
-    ///      R1.33), once the spec settles which proofs count (R1.34, OPEN); until then, the cap for everyone.
-    function _creditCapOf(address) private view returns (uint256) {
-        return creditCap;
-    }
-
-    /// @notice The payer's trial credit still unspent.
+    /// @notice The payer's fee credit still unspent.
     function creditOf(address payer) external view returns (uint256) {
         return _credit[payer];
     }
 
-    /// @notice How much more credit `payer` may be granted: zero until it holds the eligibility deposit, then the cap
-    ///         less all it was ever granted.
+    /// @notice How much more credit `payer` may be granted: the cap less all it was ever granted.
     function creditRoomOf(address payer) external view returns (uint256) {
-        Account storage a = _accounts[payer];
-        if (a.balance - a.pending < eligibilityDeposit) return 0;
-        return _creditCapOf(payer) - _granted[payer];
+        return creditCap - _granted[payer];
     }
 
-    /// @dev Spends `amount` of `payer`'s credit for a credit line, oldest grant first, and sends each part back to its
-    ///      granter. A granter the USDC can't reach makes its credit lines unclaimable, which costs nobody anything: they
-    ///      pay nobody.
+    /// @dev Spends `amount` of `payer`'s credit for a credit line and sends it to the platform (R3.35). Not to the
+    ///      granter: then any wallet could grant itself credit and fetch for free without end. The platform is the
+    ///      sponsor's own side, so its money comes back to Unbrowse, and a wallet that granted itself credit has only
+    ///      handed its USDC over.
     function _spendCredit(address payer, uint256 amount) private {
         uint256 c = _credit[payer];
         if (amount > c) revert InsufficientCredit();
         _credit[payer] = c - amount;
+        if (amount != 0) usdc.safeTransfer(platform, amount);
         emit CreditSpent(payer, amount);
-        Grant[] storage g = _grants[payer];
-        uint256 i = _grantHead[payer];
-        while (amount != 0) {
-            Grant storage x = g[i];
-            uint256 take = x.left < amount ? x.left : amount;
-            x.left -= take;
-            amount -= take;
-            if (x.left == 0) ++i;
-            usdc.safeTransfer(x.from, take);
-            emit CreditReturned(payer, x.from, take);
-        }
-        _grantHead[payer] = i;
     }
 
     // ─────────────────────────────────────────────────────────────── agent keys
@@ -1048,12 +1037,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         o.usdc = new uint256[](earners);
     }
 
-    /// @dev Settles what a call owes: each earner's share, withheld from and vested once, then the burn share.
+    /// @dev Settles what a call owes: each earner's share, withheld from and vested once, then the burn share, into
+    ///      the burn buffer (R4.6). A claim never swaps to burn.
     function _settle(Owed memory o) private {
         for (uint256 i; i < o.n; ++i) {
             _withhold(o.who[i], o.usdc[i]);
         }
-        if (o.burn != 0) _burnShare(o.burn);
+        if (o.burn != 0) {
+            uint256 buffer = burnBuffer + o.burn;
+            burnBuffer = buffer;
+            emit BurnBuffered(o.burn, buffer);
+        }
     }
 
     /// @dev Withholds part of an earner's claim `c` into its bond while it is short of the target (R6.8, R6.9): up to
@@ -1080,20 +1074,37 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (c > w) _vest(who, c - w);
     }
 
-    /// @dev The burn share buys UNB through the pool and the UNB is destroyed (R4.6): burned, when the token can burn,
-    ///      else sent to the burn address. When the swap can't be made, the USDC itself goes to the burn address.
-    function _burnShare(uint256 amount) private {
-        (uint256 usdcIn, uint256 got, bool ok, NoSwap why) = _tryBuy(amount, type(uint256).max);
-        if (!ok) {
-            usdc.safeTransfer(BURN, amount);
-            emit BurnedAsUsdc(amount, why);
-            return;
+    // ─────────────────────────────────────────────────────────────── the burn (R4.6)
+
+    /// @notice Swaps the burn buffer for UNB through the pool and destroys the UNB (R4.6): burned, when the token can
+    ///         burn, else sent to the burn address. Anyone may call it, and it runs at most once an epoch. One swap
+    ///         takes at most BURN_BATCH_BPS of the pool's USDC reserve; what that leaves waits for a later epoch. The
+    ///         caller is repaid from the buffer at BATCH_GAS gas at the block's base fee, plus the relayer margin
+    ///         (R1.7). A batch whose swap can't be made (no pool, no liquidity, too much price impact, a pool that
+    ///         breaks its word) reverts with `Refused(why)`: nothing moves, and the epoch's batch is still to run. A
+    ///         buffer no bigger than the repayment is refused (`ZeroAmount`) and waits.
+    /// @dev Gas reads as USDC (on Arc the gas is USDC), so no price feed enters the repayment; on a chain whose gas is
+    ///      another token it is that token's count read as USDC, not a price. A gas estimate made at a base fee of zero
+    ///      skips the repayment's transfer and comes in about 25,000 short: send it with a limit of BATCH_GAS or more.
+    function burnBatch() external nonReentrant returns (uint256 usdcIn, uint256 unbBurned, uint256 reimbursed) {
+        uint256 e = epoch();
+        if (e < nextBurnEpoch) revert TooEarly();
+        nextBurnEpoch = e + 1;
+        reimbursed = block.basefee * (BATCH_GAS * (Bond.BPS + RELAY_MARGIN_BPS) / Bond.BPS) / _gasPerUsdcUnit;
+        uint256 buffer = burnBuffer;
+        if (reimbursed >= buffer) revert ZeroAmount();
+        (usdcIn, unbBurned) = this.poolBuy(buffer - reimbursed, type(uint256).max);
+        unchecked {
+            // The swap sold at most `buffer - reimbursed`, so this never underflows.
+            buffer -= usdcIn + reimbursed;
         }
-        try IBurnable(address(unb)).burn(got) {}
+        burnBuffer = buffer;
+        try IBurnable(address(unb)).burn(unbBurned) {}
         catch {
-            unb.safeTransfer(BURN, got);
+            unb.safeTransfer(BURN, unbBurned);
         }
-        emit BoughtAndBurned(usdcIn, got);
+        if (reimbursed != 0) usdc.safeTransfer(msg.sender, reimbursed);
+        emit BurnBatched(e, msg.sender, usdcIn, unbBurned, reimbursed, buffer);
     }
 
     // ─────────────────────────────────────────────────────────────── listing
@@ -1371,8 +1382,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         address contributor = e.contributor;
         if (contributor == address(0)) revert UnknownEntry();
 
-        // A line paid from trial credit draws on the credit alone and pays nobody (R3.35, R9.22): no contributor,
-        // website, server, burn or platform share. Its USDC goes back to whoever granted the credit.
+        // A line paid from fee credit draws on the credit alone and pays nobody (R3.35, R9.22): no contributor,
+        // website, server, burn or platform share. Its USDC goes to the platform whole, never back to the granter.
         if (line.credit) {
             _spendCredit(v.payer, amount);
             emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
@@ -1400,8 +1411,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 toContributor = amount * CONTRIB_PCT / 100;
         if (toContributor != 0) _earn(contributor, toContributor, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
-        // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves). It is bought and
-        // burned with the rest of the call's, once.
+        // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves). It joins the burn
+        // buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.
         o.burn += amount - site - platformCut - paidHolders - toContributor;
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);

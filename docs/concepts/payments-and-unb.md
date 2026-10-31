@@ -64,10 +64,11 @@ the rewards reserve, **50,000 UNB** per accepted route (spec §8).
 
 ## Getting started, in the papers
 
-The rewards reserve pays the gas for a new identity's first three writes. An identity that posts a **$5.00** deposit,
-which stays its own, may receive **$0.10** of trial credit, or five times that with a proof of personhood. A call paid
-from trial credit **pays nobody**: no contributor, site, server, burn or platform share, so farming credit gains nothing
-(R9.17 to R9.23, R3.35).
+Unbrowse's sponsor, not the reserve, pays for a new owner's start, in USDC, one sign-up per person, checked off chain.
+It pays the gas of the node's own Unbrowse writes up to **$0.25** a sign-up, and grants **$0.50** of fee credit in
+Settlement, with no deposit asked. A call paid from fee credit **pays nobody**: no contributor, site, server, burn or
+platform share, so farming credit gains nothing. The spent credit's USDC goes to the platform, never back to whoever
+granted it (R9.17, R9.21, R9.22, R3.35; spec §70).
 
 ## Supply and allocation, in the papers
 
@@ -109,8 +110,8 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 |---|---|---|
 | A failed use | costs a payer with the refund right only the serving share, burned; a payer without the right pays in full (R4.20 to R4.24) | the later spec's **free-failure cap** (§70.1): a failed line pays nobody and costs nothing while the payer's failed lines over 30 epochs stay within 25% of its lines, never fewer than 5; past it, it pays in full under the split (`FailureCap`, made by Settlement; `_claim` reverts a free one `LineFailed`). The node claims only the failures past the cap (`chain::claim`, `chargeableFailures`) |
 | A payer's failure rate | public, from `lines` and `passedLines` on each voucher (R3.13) | public: each voucher carries `lines` and `passedLines`, and `FailureCap.countsOf` sums them over the window. The counts are what the agent key signed; nothing on chain checks them against the lines ([MONEY.md §7](../MONEY.md#7-known-gaps)) |
-| Getting started | the reserve pays a new identity's first 3 writes; $0.10 of trial credit after a $5 deposit, five times with proof of personhood; a call paid from credit pays nobody (R9.20 to R9.23) | a sponsor on Unbrowse's site, reached by signing in with Privy, grants a **0.5 USDC fee credit** that pays contributors, the site and the burn like any fee (`grantCredit`, `creditOf`), and pays up to **0.25 USDC of gas** for the node's own writes through an EIP-7702 delegation to `UnbrowseAccount`, against an allowlist of selectors. One signup per Privy user, node and owner wallet. No deposit, no proof of personhood, nothing from a reserve ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start), [MONEY.md §5](../MONEY.md#5-sponsored-start)). Because credit pays out, an owner can steer it to their own listings ([MONEY.md §7](../MONEY.md#7-known-gaps)) |
-| The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | bought and burned **per claim**, once per `claim` or `claimBatch` (`_burnShare`), with a 1% price-impact guard (`MAX_IMPACT_BPS`); when the swap can't be made, the USDC goes to `0x…dEaD` instead |
+| Getting started | the sponsor grants $0.50 of fee credit with no deposit and pays up to $0.25 of gas a sign-up; credit is spent before the deposit, and a call paid from it pays nobody, its USDC going to the platform (R9.17, R9.21, R9.22) | the sponsor on Unbrowse's site, reached by signing in with Privy, grants the **0.5 USDC fee credit** (`grantCredit`, `creditOf`), and pays up to **0.25 USDC of gas** for the node's own writes through an EIP-7702 delegation to `UnbrowseAccount`, against an allowlist of selectors. One signup per Privy user, node and owner wallet. Settlement pays nobody from a credit line and sends its USDC to the platform, as the papers say. But the node writes no credit lines yet, so the credit is never spent and a node's fees come from its deposit alone ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start), [MONEY.md §5](../MONEY.md#5-sponsored-start), [MONEY.md §7](../MONEY.md#7-known-gaps)) |
+| The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | batched as specified: a claim adds it to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the pool's USDC reserve, repaying its caller a fixed 250,000 gas at the base fee plus 10% from the buffer; a batch that can't swap reverts and the buffer waits. The bought UNB is burned. The node runs it from its claim loop |
 | Withholding into the bond | always 50% of a claim while short (R6.9) | skipped, and the claim paid in full, when the pool swap can't be made (`WithholdSkipped`) |
 | Clean fees for the target | only from payers an audit can't link to the wallet (R6.22) | every claim counts: there is no audit (`_earn`) |
 | Vesting | each claim 14 epochs after it is made (R6.14) | held in per-epoch buckets, 14 of them, so a claim vests 14 epochs after the start of the epoch it was made in (`_vest`, `withdrawVested`) |
