@@ -604,6 +604,9 @@
             },
             "route_failed": {
               "$ref": "#/types/RouteFailure"
+            },
+            "explored": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -651,6 +654,51 @@
           "additionalProperties": false
         }
       ]
+    },
+    "EntryStanding": {
+      "title": "EntryStanding",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "contributor": {
+          "type": "string"
+        },
+        "fee": {
+          "type": "number"
+        },
+        "yours": {
+          "type": "boolean"
+        },
+        "default": {
+          "type": "boolean"
+        },
+        "unverified": {
+          "type": "boolean"
+        },
+        "unavailable": {
+          "type": "boolean"
+        },
+        "counted_uses": {
+          "type": "integer"
+        },
+        "pass_rate": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "contributor",
+        "fee",
+        "yours",
+        "default",
+        "unverified",
+        "unavailable",
+        "counted_uses",
+        "pass_rate"
+      ],
+      "additionalProperties": false
     },
     "FetchedFrom": {
       "title": "FetchedFrom",
@@ -1317,13 +1365,17 @@
             "what"
           ],
           "additionalProperties": false
+        },
+        "reputation": {
+          "$ref": "#/types/Reputation"
         }
       },
       "required": [
         "id",
         "contributor",
         "fee",
-        "listed_as"
+        "listed_as",
+        "reputation"
       ],
       "additionalProperties": false
     },
@@ -1807,6 +1859,39 @@
       ],
       "additionalProperties": false
     },
+    "Reputation": {
+      "title": "Reputation",
+      "type": "object",
+      "properties": {
+        "default": {
+          "type": "boolean"
+        },
+        "unverified": {
+          "type": "boolean"
+        },
+        "counted_uses": {
+          "type": "integer"
+        },
+        "pass_rate": {
+          "type": "number"
+        },
+        "unavailable": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "default",
+        "unverified",
+        "counted_uses",
+        "pass_rate",
+        "unavailable",
+        "version"
+      ],
+      "additionalProperties": false
+    },
     "Restored": {
       "title": "Restored",
       "type": "object",
@@ -1925,6 +2010,9 @@
             },
             "over_max": {
               "type": "string"
+            },
+            "reputation": {
+              "$ref": "#/types/Reputation"
             }
           },
           "required": [
@@ -1933,7 +2021,8 @@
             "contributor",
             "fee",
             "listed_as",
-            "unverified"
+            "unverified",
+            "reputation"
           ],
           "additionalProperties": false
         }
@@ -1965,6 +2054,37 @@
         "live",
         "fee",
         "held"
+      ],
+      "additionalProperties": false
+    },
+    "RouteEntries": {
+      "title": "RouteEntries",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string"
+        },
+        "what": {
+          "type": "string"
+        },
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/EntryStanding"
+          }
+        }
+      },
+      "required": [
+        "site",
+        "what",
+        "default",
+        "entries"
       ],
       "additionalProperties": false
     },
@@ -3654,6 +3774,30 @@
       "sdk": {
         "ts": "downloadBrowser",
         "py": "download_browser"
+      }
+    },
+    {
+      "command": "entries",
+      "description": "Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "string"
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "$ref": "#/types/RouteEntries"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "entries",
+        "py": "entries"
       }
     },
     {
