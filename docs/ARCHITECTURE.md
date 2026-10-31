@@ -362,15 +362,14 @@ name:
 ### The sponsor and `UnbrowseAccount`
 
 A new owner starts with no gas and no USDC, and is never sent USDC to spend as they like. Instead the site's sponsor
-(`{site}/sponsor`) grants the node a **fee credit** of 0.50 USDC in Settlement, with no deposit asked, that only
-credit lines can spend; a credit line pays nobody and its USDC goes to the platform (`grantCredit`, `creditOf`, never
-withdrawn). The sponsor also pays the gas of the node's own Unbrowse writes within a
-**budget** per signup. The owner signs up by signing in with Privy at `{site}/link`. The node's key then delegates to
+(`{site}/sponsor`) pays the gas of a new identity's **first three writes** (its registration, its metadata, its first
+deposit; R9.20). Every later write is the node's own gas. The owner signs up by signing in with Privy at `{site}/link`.
+The node's key then delegates to
 `UnbrowseAccount` under EIP-7702: it keeps its address, its identity and its Settlement roles, and a batch it signs
 (`Execute(calls, nonce, deadline)`) runs at its own address when the sponsor submits it. There is no ERC-4337, bundler
-or paymaster. The sponsor pays only calls with no value to the identity registry and Settlement on an allowlist (the
-identity's writes, listing, the fee, roots, holds, agent keys, claims, vested withdrawals), never one that moves the
-node's money in or out (`app/src/sponsor.rs`, `link.rs`). The owner's side: [ONBOARDING.md](ONBOARDING.md); the
+or paymaster. The sponsor pays only calls with no value on an allowlist (the identity's `register`, `setMetadata` and
+`setAgentURI`, and the deposit with its approval of Settlement), each of the three kinds of write once
+(`app/src/sponsor.rs`, `link.rs`). The owner's side: [ONBOARDING.md](ONBOARDING.md); the
 numbers: [MONEY.md §5](MONEY.md#5-sponsored-start).
 
 ### Decimals and claim timing
@@ -405,8 +404,8 @@ sequenceDiagram
     Owner->>SC: authorizeAgent(key, cap per epoch, expiry)
     Note over Agent: each paid fetch adds a receipt line,<br/>the agent key signs a running voucher
     Owner->>SC: claim / claimBatch(voucher, signature, lines, proofs)
-    SC->>SC: a credit line draws on the fee credit and sends it all to the platform
-    SC->>SC: a paid line draws on the deposit and splits 55 / 30 / 5 / 5 / 5
+    SC->>SC: draw each fee from the payer's deposit
+    SC->>SC: split each fee 55 / 30 / 5 / 5 / 5
     SC->>Pool: buy UNB for short bonds (the burn share waits in the buffer)
     Anyone->>SC: burnBatch(), once an epoch: buy UNB with the buffer and burn it
     Note over SC: earnings vest 14 epochs, then withdrawVested
@@ -432,7 +431,7 @@ pie showData
 | 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
 | 5% | bought-and-burned | the remainder, so the five always sum to the fee; waits in the burn buffer until `burnBatch`, once an epoch, buys UNB through the pool and burns it |
 
-**What the contract enforces:** credits move only against a voucher the payer's agent signed, capped by the key's cap
+**What the contract enforces:** a deposit moves only against a voucher the payer's agent signed, capped by the key's cap
 per epoch and the payer's deposit; a voucher for epoch `e` is claimable in `e` and `e + 1`; a withdrawal waits two
 epochs, so a payer can't leave ahead of vouchers it signed; each line is spent once. The split, vesting and bond
 parameters are constants; the tokens are fixed per deployment; only the platform may replace the pool. Every action

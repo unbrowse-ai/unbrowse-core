@@ -21,7 +21,7 @@ again on every pass; the table says which wait for the next start. A field an ol
 | `list_per_day` | unset: 5 for `used`, 20 for `all` | The most routes listed by itself in a day | Settings, Most routes listed in a day; `share per-day <n>` |
 | `share_notice_seen` | `false` | Whether the owner was told once that the node shares what it learns | the window |
 | `max_fetch_usdc` | `0.05` | The most the node pays, in USDC, to fetch one route another contributor lists. Agents spend up to it with nothing to approve; a route over it is passed over. `0`: free and own routes only. A value that isn't a sum of money pays nothing | Settings, Paying for routes; `max-fetch <usdc>` |
-| `deposit_floor_usdc` | `0.5` | On a live chain, USDC in the node's wallet moves into the deposit until credit and deposit reach this (`chain::top_up`). `0`: never | Keep this much in the deposit (web window) |
+| `deposit_floor_usdc` | `0.5` | On a live chain, USDC in the node's wallet moves into the deposit until it reaches this (`chain::top_up`). `0`: never | Keep this much in the deposit (web window) |
 | `gas_reserve_usdc` | `0.25` | Where USDC is also the gas, what a top-up leaves in the wallet; never less than a claim batch takes | no control |
 | `claim_gas_share` | `0.1` | The node claims a batch by itself once its gas is at most this share of what it pays (`chain::claim_due`) | no control |
 | `chain` | a new file: the build's `UNBROWSE_DEFAULT_CHAIN`, else `devnet`; a file without the field reads `devnet` | `devnet` or an Arc network's name. Next start. `UNBROWSE_CHAIN` wins over it | `chain <name>` |

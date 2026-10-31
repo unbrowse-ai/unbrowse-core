@@ -64,11 +64,10 @@ the rewards reserve, **50,000 UNB** per accepted route (spec §8).
 
 ## Getting started, in the papers
 
-Unbrowse's sponsor, not the reserve, pays for a new owner's start, in USDC, one sign-up per person, checked off chain.
-It pays the gas of the node's own Unbrowse writes up to **$0.25** a sign-up, and grants **$0.50** of fee credit in
-Settlement, with no deposit asked. A call paid from fee credit **pays nobody**: no contributor, site, server, burn or
-platform share, so farming credit gains nothing. The spent credit's USDC goes to the platform, never back to whoever
-granted it (R9.17, R9.21, R9.22, R3.35; spec §70).
+The rewards reserve pays the gas for a new identity's first three writes: registering its node, setting its metadata,
+and its first deposit, which is its own USDC (R9.17 to R9.20). There is no trial credit: the owner removed it on
+31 October 2026 (R3.35 and R9.21 to R9.23 are marked removed), so every fee is paid from a deposit and splits like any
+other.
 
 ## Supply and allocation, in the papers
 
@@ -110,7 +109,7 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 |---|---|---|
 | A failed use | costs a payer with the refund right only the serving share, burned; a payer without the right pays in full (R4.20 to R4.24) | pays **nothing**, whoever the payer: `_claim` reverts a line not marked passed (`LineFailed`), and the node's voucher counts passed lines only (`chain.rs` `running_voucher`, `cumulative`). There is no refund right and no record to earn it; contributors carry every false fail |
 | A payer's failure rate | public, from `lines` and `passedLines` on each voucher (R3.13) | not recorded: a voucher carries only `cumulative` and `receiptsRoot` |
-| Getting started | the sponsor grants $0.50 of fee credit with no deposit and pays up to $0.25 of gas a sign-up; credit is spent before the deposit, and a call paid from it pays nobody, its USDC going to the platform (R9.17, R9.21, R9.22) | the sponsor on Unbrowse's site, reached by signing in with Privy, grants the **0.5 USDC fee credit** (`grantCredit`, `creditOf`), and pays up to **0.25 USDC of gas** for the node's own writes through an EIP-7702 delegation to `UnbrowseAccount`, against an allowlist of selectors. One signup per Privy user, node and owner wallet. Settlement pays nobody from a credit line and sends its USDC to the platform, as the papers say. But the node writes no credit lines yet, so the credit is never spent and a node's fees come from its deposit alone ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start), [MONEY.md §5](../MONEY.md#5-sponsored-start), [MONEY.md §7](../MONEY.md#7-known-gaps)) |
+| Getting started | the reserve pays the gas of a new identity's first 3 writes (R9.20); no trial credit | a sponsor on Unbrowse's site, reached by signing in with Privy, pays the gas of the node's first three writes (its identity, its metadata, its first deposit, each at most **0.1 USDC** of gas) through an EIP-7702 delegation to `UnbrowseAccount`, against an allowlist of selectors. One signup per Privy user, node and owner wallet. No credit, nothing from a reserve: the sponsor's own wallet, under a daily cap ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start), [MONEY.md §5](../MONEY.md#5-sponsored-start)) |
 | The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | batched as specified: a claim adds it to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the pool's USDC reserve, repaying its caller a fixed 250,000 gas at the base fee plus 10% from the buffer; a batch that can't swap reverts and the buffer waits. The bought UNB is burned. The node runs it from its claim loop |
 | Withholding into the bond | always 50% of a claim while short (R6.9) | skipped, and the claim paid in full, when the pool swap can't be made (`WithholdSkipped`) |
 | Clean fees for the target | only from payers an audit can't link to the wallet (R6.22) | every claim counts: there is no audit (`_earn`) |

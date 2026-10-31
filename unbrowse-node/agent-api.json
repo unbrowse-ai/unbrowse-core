@@ -768,6 +768,9 @@
         "site": {
           "type": "string"
         },
+        "address": {
+          "type": "string"
+        },
         "sponsor": {
           "anyOf": [
             {
@@ -784,6 +787,7 @@
         "short",
         "funds",
         "site",
+        "address",
         "sponsor"
       ],
       "additionalProperties": false
@@ -2665,35 +2669,46 @@
         "delegated": {
           "type": "boolean"
         },
-        "credit_usdc": {
+        "signed_up": {
           "type": [
-            "number",
-            "null"
-          ]
-        },
-        "budget_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "budget_left_usdc": {
-          "type": [
-            "number",
+            "boolean",
             "null"
           ]
         },
         "writes": {
           "type": "integer"
         },
-        "pays_for": {
-          "type": [
-            "array",
-            "null"
-          ],
+        "writes_used": {
+          "type": "integer"
+        },
+        "writes_left": {
+          "type": "integer"
+        },
+        "left": {
+          "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "identity",
+              "metadata",
+              "deposit"
+            ]
           }
+        },
+        "deposit_floor_usdc": {
+          "type": "number"
+        },
+        "deposited_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fund_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "refused": {
           "type": [
@@ -2712,11 +2727,14 @@
         "site",
         "enabled",
         "delegated",
-        "credit_usdc",
-        "budget_usdc",
-        "budget_left_usdc",
+        "signed_up",
         "writes",
-        "pays_for",
+        "writes_used",
+        "writes_left",
+        "left",
+        "deposit_floor_usdc",
+        "deposited_usdc",
+        "fund_usdc",
         "refused",
         "error"
       ],
@@ -2939,9 +2957,6 @@
         "deposit": {
           "type": "number"
         },
-        "credit": {
-          "type": "number"
-        },
         "pending_withdrawal": {
           "type": "number"
         },
@@ -3030,7 +3045,6 @@
         "held",
         "unb_held",
         "deposit",
-        "credit",
         "pending_withdrawal",
         "withdraw_epoch",
         "bond_filled",
