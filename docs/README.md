@@ -36,8 +36,8 @@ code is what runs, and these docs describe the code.
 | | [Roadmap](ROADMAP.md) | Ten designs borrowed from systems that work (watchtowers, TUF updates, choking, finality, gossip, GC, reputation, ACME, versioning, rollouts), in build order |
 | **Start** | [Install and run](start/install.md) | Installing on each platform, what the node needs, running and pausing it |
 | | [Your first call](start/your-first-call.md) | An agent key, then `unbrowse do`, from a shell, an agent or code |
-| | [The app](start/the-app.md) | The window's screens, and what asks the owner |
-| | [ONBOARDING.md](ONBOARDING.md) | From install to first earnings: the node's address, the Privy sign-in and wallet link, the sponsored start, and when an owner needs USDC of their own |
+| | [The app](start/the-app.md) | The window's screens, and what the node asks the owner |
+| | [ONBOARDING.md](ONBOARDING.md) | From install to first earnings: the node's address, the Privy or own-wallet sign-in, paying its own way, and when an owner needs USDC of their own |
 | **Guides** | [Connect your agent](guides/connect-your-agent.md) | Claude Code and any MCP client, the tools, and the key's limits |
 | | [Unbrowse a site](guides/unbrowse-a-site.md) | Turning a site into a route, by asking or by driving the browser |
 | | [Learn a route while browsing](guides/learn-a-route.md) | Watching a walk, what makes a good route, healing, and sharing |
@@ -51,8 +51,8 @@ code is what runs, and these docs describe the code.
 | | [NETWORK.md](NETWORK.md) | The peer network: libp2p and its protocols, admission, joining, site keys, listings and bodies, NAT, light mode, what a node publishes, failure behaviour |
 | | [SHARING.md](SHARING.md) | What a route's body is and may never carry, signed listings, automatic sharing and its opt-outs, how a caller pays for and runs another's route, delisting |
 | | [LISTINGS.md](LISTINGS.md) | Listing peer to peer: signed listings credited at first claim from posted roots, earliest root wins, `correctCredit`; what Settlement has, what the node still needs, gas, migration |
-| | [MONEY.md](MONEY.md) | Every action that needs gas or tokens, measured; where a fee goes; the sponsored start's numbers; decimals; known gaps |
-| **Operating** | [OPERATIONS.md](OPERATIONS.md) | The operator's runbook: build flags, releases, deploying a network, the sponsor, the landing site, CI, running a node as a service, go-live checklists |
+| | [MONEY.md](MONEY.md) | Every action that needs gas or tokens, measured; where a fee goes; paying its own way; decimals; known gaps |
+| **Operating** | [OPERATIONS.md](OPERATIONS.md) | The operator's runbook: build flags, releases, deploying a network, the landing site, CI, running a node as a service, go-live checklists |
 | | [TESTING.md](TESTING.md) | Every test suite and how to run it: cargo, the Anvil tests, forge and gas scripts, the SDKs, the UI, zig, the landing worker, the Antithesis harness |
 
 ## Elsewhere in the repository
@@ -77,5 +77,5 @@ code is what runs, and these docs describe the code.
 | [skills/README.md](../skills/README.md) | The agent skills |
 | [antithesis/](../antithesis) | The Antithesis harness: [antithesis/AGENTS.md](../antithesis/AGENTS.md) for its layout, `antithesis/scratchbook/` for the system analysis and the property catalog |
 
-The landing site (`/link`, the relay, the sponsor, the node log) is the separate `unbrowse-landing` repository, with its
+The landing site (`/link`, the relay, the node log) is the separate `unbrowse-landing` repository, with its
 own `README.md`.

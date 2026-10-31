@@ -56,8 +56,8 @@ parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports
    allocation, team or treasury locks or trade tax. The mainnet UNB's source isn't here, so its supply
    and mint can't be checked (R9.1, R10.2).
 6. **Capacity isn't enforced** (R6.12). `Bond.capacity` is written and fuzzed; nothing calls it.
-7. **Writes aren't reimbursed** (R6.18, R6.19). The sponsor pays the first three writes' gas for free, and claimants pay
-   their own gas outside the payout.
+7. **Writes aren't reimbursed** (R6.18, R6.19). Every write is its writer's (spec §76), and claimants pay their own gas
+   outside the payout.
 8. **Liveness is each node's own** (R7.11, R7.21). A caller sets an entry aside from its own failed tries, at once and
    in memory. It takes a site's listings from one source when only one answers. Per-peer budgets bound
    what a node answers (R7.18, R7.26).
@@ -71,9 +71,8 @@ parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports
 | `Bond` | [`unbrowse-settlement/src/lean/Bond.sol`](../../unbrowse-settlement/src/lean/Bond.sol) |
 | `UnbPool` | [`unbrowse-settlement/src/lean/Pool.sol`](../../unbrowse-settlement/src/lean/Pool.sol) |
 | `UNB` | [`unbrowse-settlement/src/lean/UNB.sol`](../../unbrowse-settlement/src/lean/UNB.sol) |
-| `UnbrowseAccount` | [`unbrowse-settlement/src/lean/UnbrowseAccount.sol`](../../unbrowse-settlement/src/lean/UnbrowseAccount.sol) |
 | contract tests | [`unbrowse-settlement/test/lean/Settlement.t.sol`](../../unbrowse-settlement/test/lean/Settlement.t.sol), [`Bond.t.sol`](../../unbrowse-settlement/test/lean/Bond.t.sol) |
-| `chain::`, `share::`, `api::`, `network::`, `listing::`, `peers::`, `sponsor::`, `recipe::`, `autolist::`, `store::` | [`unbrowse-node/app/src/`](../../unbrowse-node/app/src) `<name>.rs` |
+| `chain::`, `share::`, `api::`, `network::`, `listing::`, `peers::`, `recipe::`, `autolist::`, `store::` | [`unbrowse-node/app/src/`](../../unbrowse-node/app/src) `<name>.rs` |
 | `node.rs`, `admission::`, `position::`, `providers::`, `site::`, `body::` | [`unbrowse-node/crates/net/src/`](../../unbrowse-node/crates/net/src) `<name>.rs` |
 
 ---
@@ -114,7 +113,7 @@ parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports
 | R6.15 | Provable fraud: two conflicting signed statements, or a body holding a credential; anyone submits; a node MUST scan a body for secrets before publishing | contract | **partly** | (a) is built: `FraudCourt.reveal` takes two listings of one route and version with different bodies, signed by the identity's key, about an entry of the signer's on the route. (b), the credential leak, isn't: how the contract decides a body holds a live secret is OPEN. The node's part is built: `recipe::of_route` refuses a recording that still carries a credential |
 | R6.16 | A committed, revealed fraud proof forfeits the whole bond, delegated UNB and every vesting claim; 25% of the own bond to the first commitment revealed, the rest burned | contract | **built** | `FraudCourt.commit`/`reveal`, `RouteStakes.convict`, `LeanSettlement.forfeit`; `test_fraud_forfeitsTheWholeBondAndPaysTheCommittedReporter`, `test_fraud_burnsExitsStillWaitingAndSparesFinishedOnes` |
 | R6.17 | Only a fraud proof forfeits; a vote only releases what a proof froze; forfeits are burned | contract | **built** | `LeanSettlement.forfeit` answers the route stakes alone, which act on a court conviction; `decide` only spares |
-| R6.18 | Bond writes and claim batches MAY be relayed; the relayer is reimbursed in USDC at gas plus 10% | contract | **differs** | Relaying is EIP-7702: the node key delegates to `UnbrowseAccount` and the sponsor submits `execute` and pays (`sponsor::relay`), within a per-signup budget and an allowlist. No reimbursement, no margin; past the budget the node pays its own gas |
+| R6.18 | Bond writes and claim batches MAY be relayed; the relayer is reimbursed in USDC at gas plus 10% | contract | **differs** | No relayer and no account contract (spec §76): each write is sent by the node's own key, and several calls go as one transaction through Arc's Multicall3From where the chain runs it (`rpc::batch`). No reimbursement, no margin |
 | R6.19 | A batch's write fees come out of its payout | contract | **differs** | The claimant pays gas itself; the node waits until a batch's gas is at most 10% of what it pays (`chain::CLAIM_GAS_SHARE`, `ClaimWhen`). Nothing is deducted on chain |
 | R6.21 | Settlement records `ownerOf(agentId)` and treats a change of owner as leaving; nothing of the record passes; clients check the owner before ranking | contract, client | **partly** | Client: `listing::verify` reads the identity's current owner (`identity_key`, `erc8004::owner_of`) and requires it to have signed the listing and be the entry's contributor, so a moved identity's listings stop checking. Contract: not built (Settlement reads no registry; `unbrowse-settlement/README.md` §12) |
 
@@ -203,16 +202,16 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | R9.12 | Team and treasury lines unlock by locks of 3, 3 and 6 months | contract | **not built** | |
 | R9.12a | Removed | | **n/a** | Removed |
 | R9.13 | Removed | | **n/a** | Removed |
-| R9.14 | The reserve pays only bounty rewards, the late match, onboarding and its roots; never earnings or a liquid airdrop | contract | **not built** | No reserve. The sponsored start's gas is paid from the sponsor's own wallet |
+| R9.14 | The reserve pays only bounty rewards, the late match and its roots; never earnings or a liquid airdrop | contract | **not built** | No reserve |
 | R9.15 | The reserve pays out at most its allocation | contract | **not built** | |
 | R9.16 | The reserve has no time limit; the pilot uses a test token | | **n/a** | Launch. The test token exists (`UNB`); the reserve doesn't |
-| R9.17 | Onboarding from the reserve under a UNB budget of 50,000 an epoch, all for sponsored first writes; help paid in USDC from reserve sales through the pool | contract | **differs** | The sponsor (the landing site's worker, outside this repo) pays the gas of the three writes from its own USDC, at most 0.1 USDC a write, under a daily cap in USDC (test `a_node_with_no_gas_starts_through_the_sponsor`). No UNB budget, no pool sales |
-| R9.18 | Onboarding over the network's life at most 20,000,000 UNB | contract | **not built** | No cap on chain |
-| R9.19 | Within a budget, identities are granted in order and the rest wait | contract | **unknown** | The rationing would be the worker's daily cap (`docs/ONBOARDING.md` §3), whose code is in unbrowse-landing. Decided by reading `worker/sponsor.js` there |
-| R9.20 | A new identity's first 3 writes gas-sponsored through a paymaster; later writes through a relayer | client | **differs** | EIP-7702 delegation to `UnbrowseAccount`, no paymaster: the sponsor relays exactly the three (registering, metadata, the first deposit; `sponsor::offer`, `Write::ALL`); then the node pays its own gas directly, not through a relayer (`rpc::mined!`) |
+| R9.17 | Retired (spec §76: no sponsor and no faucet) | | **n/a** | Retired. Every write is paid by its writer in USDC on Arc |
+| R9.18 | Retired (spec §76) | | **n/a** | Retired |
+| R9.19 | Retired (spec §76) | | **n/a** | Retired |
+| R9.20 | Retired (spec §76: no sponsored first writes) | | **n/a** | Retired. The node pays its own writes (`rpc::send_write`); a node that only earns needs a few cents of USDC once for its identity (`link::IDENTITY_USDC`), which the sign-in page offers the owner to send (`fund=`) |
 | R9.21 | Removed (trial credit removed by the owner, 2026-10-31) | | **n/a** | Removed. Settlement has no `grantCredit` or `creditOf` |
 | R9.22 | Removed (trial credit removed by the owner, 2026-10-31) | | **n/a** | Removed |
-| R9.23 | Removed (trial credit removed by the owner, 2026-10-31) | | **n/a** | Removed. No deposit is asked before the sponsored start; the first deposit is the third sponsored write |
+| R9.23 | Removed (trial credit removed by the owner, 2026-10-31) | | **n/a** | Removed. No deposit is asked before anything; the node deposits by itself when its owner sends it USDC |
 | R9.24 | Retired by spec §73: partner bonds | | **removed** | Delegation replaces them (R6.30) |
 | R9.25 | Retired by spec §73 | | **removed** | |
 | R9.26 | Retired by spec §73 | | **removed** | |
@@ -236,7 +235,7 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | R10.8 | The builders part never goes to the pool or Unbrowse | contract | **not built** | |
 | R10.9 | The reserve never matches earnings | contract | **not built** | No reserve. Nothing in the code matches earnings |
 | R10.10 | A bond is forfeited only for provable fraud, and burned | contract | **built** | As R6.17 |
-| R10.11 | Splits, withdrawal delay, bond rule, capacity, withheld share, vesting and unbonding, refund thresholds, relayer margin, onboarding budgets and bounty values change only by redeploy | contract | **partly** | Constants or constructor immutables: the split, `WITHDRAW_DELAY`, `bondOpen`, `bondFloor`, `ALPHA_BPS`, `FALL_BPS`, `MIN_MEAN_JOINS`, `JOIN_WINDOW`, `Bond.WITHHOLD_BPS`, `VEST_EPOCHS`, `unbondEpochs`. Not built: capacity, refund, relayer margin, bounties. Differs: onboarding budgets are the sponsor's terms, read again every 5 minutes (`sponsor::TERMS_FOR`) |
+| R10.11 | Splits, withdrawal delay, bond rule, capacity, withheld share, vesting and unbonding, refund thresholds, relayer margin, onboarding budgets and bounty values change only by redeploy | contract | **partly** | Constants or constructor immutables: the split, `WITHDRAW_DELAY`, `bondOpen`, `bondFloor`, `ALPHA_BPS`, `FALL_BPS`, `MIN_MEAN_JOINS`, `JOIN_WINDOW`, `Bond.WITHHOLD_BPS`, `VEST_EPOCHS`, `unbondEpochs`. Not built: capacity, refund, relayer margin, bounties. The onboarding budgets are retired with the sponsor (spec §76) |
 | R10.12 | Launch and proposed values are fixed at mainnet; open ones set before | | **n/a** | Launch |
 | R10.13 | Everything else, prices included, is set by the market or each client | | **built** | `setFee` per contributor; `peers::market_fee` repricing; `max_fetch_usdc` per owner |
 | R10.14 | No council, no vote; UNB carries no vote | | **built** | The lean contracts have no governance; UNB is a plain ERC-20. The Phase 1 `Settlement.sol` has a council (`approveEpoch`), and the node never deploys it |
@@ -250,7 +249,7 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 |---|---|---|---|---|
 | R11.1 | Pilot, token, handover, in order | | **n/a** | Launch |
 | R11.2 | Removed | | **n/a** | Removed |
-| R11.3 | The pilot runs the whole protocol on Arc testnet with a test token | | **n/a** | Launch. Not yet deployed. Of its list, built: settlement, claims, serving and liveness (locally), listing roots, bonds, site escrow, ranking with fallback, sponsored writes. Not built: the refund right, relays, onboarding as specified, builders releases, bounty rewards, ratings |
+| R11.3 | The pilot runs the whole protocol on Arc testnet with a test token | | **n/a** | Launch. Not yet deployed. Of its list, built: settlement, claims, serving and liveness (locally), listing roots, bonds, site escrow, ranking with fallback. Not built: the refund right, relays, builders releases, bounty rewards, ratings |
 | R11.4 | The pilot is closed, named operators, about 1,000 agents, test token free | | **n/a** | Launch |
 | R11.5 | The token launches when R11.8's gates hold; Settlement active from deployment | | **n/a** | Launch |
 | R11.6 | What MUST be disclosed at token launch | | **n/a** | Disclosure |
@@ -380,10 +379,6 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `bounty.match_daily` | not set | | not built |
 | `bounty.deadline_range` | not set | | not built |
 | `bounty.minimum` | not set | | not built |
-| `onboarding.daily` | 50,000 UNB, all for sponsored first writes | no UNB budget; the sponsor's daily gas cap in USDC (R9.17) | no |
-| `onboarding.lifetime_cap` | 20,000,000 UNB | | not built |
-| `onboarding.sponsored_writes` | 3 | 3 (`sponsor::Write::ALL`: identity, metadata, first deposit) | yes |
-| `onboarding.daily_alternative` | 20,000 UNB | | n/a |
 | `partner.loan_cap` | 30% | no partner bonds | not built |
 | `partner.idle_recall` | 14 epochs | | not built |
 | `pool.fee` | 4% | `UnbPool.FEE_BPS` 400, to liquidity providers | yes |
@@ -400,7 +395,7 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `launch.gate_payers` | 50 | | n/a |
 | `launch.pilot_agents` | 1,000 | | n/a |
 | `launch.pilot_length` | not set | | n/a |
-| `relay.margin` | 10% | `LeanSettlement.sol` `RELAY_MARGIN_BPS` 1,000, for the `burnBatch` caller only; the sponsor pays relayed gas with no margin | partly |
+| `relay.margin` | 10% | `LeanSettlement.sol` `RELAY_MARGIN_BPS` 1,000, for the `burnBatch` caller only | partly |
 | `listing.reserve_root_interval` | 1 hour | no reserve; each node posts its own roots (`listing::publish`) | not built |
 | `routes.description_max` | not set | no limit; a signed listing is at most 7 KiB (`peers::MAX_SIGNED_BYTES`) and an agent is shown 300 characters (`api::listed_text`) | n/a |
 | `routes.binding_window` | 30 epochs | | not built |
@@ -431,8 +426,6 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `bounty.match_daily` | Nothing |
 | `bounty.deadline_range` | Nothing |
 | `bounty.minimum` | Nothing |
-| `onboarding.lifetime_cap` | Nothing on chain; the sponsor's daily cap is in unbrowse-landing |
-| `onboarding.daily_alternative` | Nothing |
 | `partner.loan_cap` | Nothing; no partner bonds |
 | `pool.seed_lock` | The stand-in pool's seed shares are the deployer's, unlocked |
 | `pool.own_lp` | Nothing |
