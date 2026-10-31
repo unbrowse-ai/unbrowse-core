@@ -1,7 +1,9 @@
 # A release for every commit on main that CI passes: the next semantic version (.github/scripts/next-version.sh reads
 # it from the commits' `Release:` trailers), the programs for every machine (the Mac app on Apple silicon and Intel,
 # Linux on x64 and arm64, Windows on x64), and `unbrowse` for npm and PyPI, under a vX.Y.Z tag; `unbrowse` and each
-# machine's `@unbrowse/<platform>` go to npm. Run it by hand to force a major, minor or patch release of main's head. A
+# machine's `@unbrowse/<platform>` go to npm, then `@unbrowse/updates`, the signed metadata nodes update from
+# (.github/scripts/updates.mjs): each release goes to canary first, and updates.yml promotes, halts and refreshes it. Run
+# it by hand to force a major, minor or patch release of main's head. A
 # pull request that changes the release builds and packs everything without publishing.
 name: Release
 
@@ -24,6 +26,7 @@ on:
       - unbrowse-node/window/build.zig
       - unbrowse-sdk/typescript/src/cli.ts
       - unbrowse-sdk/python/hatch_build.py
+      - unbrowse-node/updates/**
 
 # One release at a time, each reading the tags the last one made; a pull request's dry run apart from them.
 concurrency:
@@ -275,10 +278,33 @@ jobs:
         run: node .github/scripts/sign-manifest.mjs dist/manifest.json unbrowse-node/app/src/update.rs
       - name: Pack unbrowse
         run: sh .github/scripts/pack-sdks.sh "$VERSION" dist
+      # The metadata the release script writes is the metadata the node checks, with test keys (its fixture).
+      - if: github.event_name == 'pull_request'
+        name: Test the update metadata script
+        run: node --test .github/scripts/test/*.test.mjs
+      # The update metadata: this release on canary, stable as it was, a fresh timestamp. Read from what npm has now,
+      # signed with the targets and timestamp keys (the release key until root 2 names others), and checked against
+      # the root nodes trust before anything is published. In this step alone, as with the manifest.
+      - name: Sign the update metadata
+        if: github.event_name != 'pull_request'
+        env:
+          UNBROWSE_RELEASE_KEY: ${{ secrets.UNBROWSE_RELEASE_KEY }}
+          UNBROWSE_TARGETS_KEY: ${{ secrets.UNBROWSE_TARGETS_KEY }}
+          UNBROWSE_TIMESTAMP_KEY: ${{ secrets.UNBROWSE_TIMESTAMP_KEY }}
+        run: |
+          node .github/scripts/updates.mjs release "$VERSION" dist --out "$RUNNER_TEMP/updates"
+          mkdir -p updates && (cd "$RUNNER_TEMP/updates" && npm pack --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null)
+          ls updates
       - uses: actions/upload-artifact@v7
         with:
           name: sdks
           path: dist/*
+          if-no-files-found: error
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: updates
+          path: updates/*.tgz
           if-no-files-found: error
 
   release:
@@ -295,6 +321,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: "{programs-*,sdks}"
           path: dist
           merge-multiple: true
       - name: Tag and publish
@@ -349,11 +376,13 @@ jobs:
             --generate-notes \
             --latest
 
-  # npm: each machine's programs first, then `unbrowse`, which names them. Published by trusted publishing: npm takes
-  # this workflow's GitHub identity (OIDC) for each package, set on npmjs.com, so no npm token is kept anywhere. That
-  # works from GitHub's own runners only. A version npm already has is left as it is, so a rerun finishes what an
-  # earlier run started. The job runs in the `release` environment, and npm's trusted publisher names it, so only a run
-  # of main GitHub lets into that environment can publish.
+  # npm: each machine's programs first, then `unbrowse`, which names them, then `@unbrowse/updates`, which sends nodes
+  # to them. Published by trusted publishing: npm takes this workflow's GitHub identity (OIDC) for each package, set on
+  # npmjs.com, so no npm token is kept anywhere. That works from GitHub's own runners only, and only for a package npm
+  # already has: a trusted publisher is set in a package's settings, so each package is published once by hand first
+  # (docs/OPERATIONS.md §10). A version npm already has is left as it is, so a rerun finishes what an earlier run
+  # started. The job runs in the `release` environment, and npm's trusted publisher names it, so only a run of main
+  # GitHub lets into that environment can publish.
   npm:
     name: Publish to npm
     needs: [version, sdks, release]
@@ -366,27 +395,27 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      # The publishing script only.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - uses: actions/download-artifact@v8
         with:
           name: sdks
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: updates
+          path: updates
+      # No registry-url: with one, setup-node writes an .npmrc whose token is a placeholder, and when npm's OIDC exchange
+      # fails npm publishes with that placeholder and npm answers 404, which hides why. Without it npm says it couldn't
+      # authenticate.
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
       # Trusted publishing needs npm 11.5.1 or later: this exact one, so the publisher is the npm this file names.
       - run: npm install -g npm@11.6.2
       - name: Publish
-        run: |
-          publish() {
-            name=$(tar -xzOf "$1" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).name')
-            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
-              echo "$name@$VERSION is on npm already"
-            elif ! npm publish "$1" --access public; then
-              echo "::error::npm refused $name (its error is above). If it says the package has no trusted publisher: on npmjs.com, give $name one (GitHub Actions, $GITHUB_REPOSITORY, workflow release.yml, environment release), then rerun this job"
-              return 1
-            fi
-          }
-          # A path npm is given must start with ./: npm 11 reads `dist/x.tgz` as the GitHub repository `dist`.
-          for p in ./dist/unbrowse-*-"$VERSION".tgz; do publish "$p"; done
-          publish "./dist/unbrowse-$VERSION.tgz"
+        run: sh .github/scripts/npm-publish.sh "$VERSION" release.yml ./dist/unbrowse-*-"$VERSION".tgz "./dist/unbrowse-$VERSION.tgz" ./updates/*.tgz

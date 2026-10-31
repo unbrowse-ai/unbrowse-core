@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
@@ -28,9 +29,11 @@ interface IBurnable {
 ///
 ///      Nothing here has an owner or an admin (R10.3, R1.10): every address is fixed at construction and no function
 ///      is callable only by one party. The two currencies meet only in the pool named at construction (R9.27): the
-///      withheld part of a claim buys UNB there for the bond (R6.8), and the burn share buys UNB there to burn (R4.6).
-///      A claim never waits on the pool: when a swap can't be made, the claim is paid in full, or the burn share goes
-///      to the burn address as USDC, and an event says why.
+///      withheld part of a claim buys UNB there for the bond (R6.8), and the burn buffer buys UNB there to burn (R4.6).
+///      A claim never waits on the pool: when a swap can't be made, the claim is paid in full, and an event says why.
+///      The burn share never swaps at a claim: it joins the burn buffer, which anyone may have `burnBatch` swap once an
+///      epoch, a capped share of the pool's USDC at a time; a batch that can't swap reverts, so nothing moves and the
+///      buffer waits. USDC is never sent to the burn address.
 ///
 ///      A site claims its domain's escrow by proving, with DNSSEC, a TXT record at `_unbrowse.<domain>` that names its
 ///      wallet (R4.14). The proof is checked by a verifier this contract makes in its own constructor, ENS's DNSSEC
@@ -134,7 +137,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     }
 
     /// @dev What one `claim` or `claimBatch` call owes, gathered over its lines and settled once at the end: each
-    ///      earner's USDC, withheld from and vested in one swap, and the burn share, bought and burned in one.
+    ///      earner's USDC, withheld from and vested in one swap, and the burn share, added to the burn buffer once.
     struct Owed {
         address[] who;
         uint256[] usdc;
@@ -164,8 +167,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint64 public constant CLAIM_WINDOW = 1;
 
     // The detail-fee split (spec §47.2, 27 Oct 2026): 55 contributor / 30 website escrow / 5 platform / 5 the
-    // holders that served / 5 bought-and-burned (the remainder). The fee is USDC (§41), so the burn share buys UNB
-    // through the pool and burns it.
+    // holders that served / 5 bought-and-burned (the remainder). The fee is USDC (§41), so the burn share waits in the
+    // burn buffer until `burnBatch` buys UNB with it through the pool and burns that (R4.6).
     /// @notice A claim vests this many epochs after it is made (§33, proofs §4 `vested`); only then is it
     ///         withdrawable, and until then a fraud proof can claw it back.
     uint64 public constant VEST_EPOCHS = 14;
@@ -188,6 +191,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         work either: what a claim does after a failed swap (vesting the share) costs more than the sixty-fourth
     ///         of its gas the swap leaves behind, so a claim sent too little gas for the swap reverts whole.
     uint256 private constant POOL_GAS = 1_000_000;
+    /// @notice The most of the pool's USDC reserve one `burnBatch` swaps, in basis points (R4.6,
+    ///         `fees.burn_batch_max_share`, 0.5%). What the cap leaves waits in the buffer for a later epoch.
+    uint256 private constant BURN_BATCH_BPS = 50;
+    /// @notice The relayer margin m over the gas a write's sender paid (R1.7, `relay.margin`, 10%). `burnBatch` repays
+    ///         its caller at it: W = g·(1 + m).
+    uint256 private constant RELAY_MARGIN_BPS = 1000;
+    /// @notice The gas a `burnBatch` is repaid for, whatever it used: a little over what one takes through the
+    ///         stand-in pool, the transaction's own 21,000 included. Fixed, so a caller can't raise it by spending more;
+    ///         priced at the base fee, which a caller can't set either (R1.7).
+    uint256 private constant BATCH_GAS = 250_000;
 
     // The entry bond (§33.2, §48, §49; params in protocol/params.toml [bond]). The price reacts to the join rate; it
     // never falls more than FALL_BPS an epoch and never below the floor. These are protocol constants, not knobs.
@@ -234,6 +247,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice How many epochs after a domain's wallet is proven its escrow is released to it and its later shares are
     ///         paid to it directly (R4.14, `escrow.wait`, OPEN in the spec; the node deploys with 14).
     uint64 public immutable escrowWait;
+    /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
+    ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
+    uint256 public burnBuffer;
+    /// @notice The first epoch `burnBatch` may swap in: the last batch's epoch plus one, so zero means none yet.
+    uint256 public nextBurnEpoch;
+    /// @dev The gas a transaction pays counts in the native unit, 18 decimals (on Arc the gas is USDC); this divides it
+    ///      into the USDC token's own units.
+    uint256 private immutable _gasPerUsdcUnit;
 
     mapping(address => Account) private _accounts;
     mapping(address => mapping(address => AgentKey)) private _agents;
@@ -310,10 +331,13 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice A short bond was due a withholding from a claim of `usdcClaimed`, but the swap couldn't be made, so the
     ///         claim was paid in full.
     event WithholdSkipped(address indexed identity, uint256 usdcClaimed, NoSwap why);
-    /// @notice The burn share bought `unbBurned` UNB with `usdcIn` and destroyed it.
-    event BoughtAndBurned(uint256 usdcIn, uint256 unbBurned);
-    /// @notice The burn share couldn't be swapped, so its USDC went to the burn address instead.
-    event BurnedAsUsdc(uint256 usdc, NoSwap why);
+    /// @notice The batch of `epoch` bought `unbBurned` UNB with `usdcIn` of the buffer and destroyed it, and repaid
+    ///         `caller` `reimbursed` from the buffer for its gas; `left` waits for a later epoch.
+    /// @notice A claim call put `usdc` of burn share into the burn buffer, which now holds `buffer`.
+    event BurnBuffered(uint256 usdc, uint256 buffer);
+    event BurnBatched(
+        uint256 indexed epoch, address indexed caller, uint256 usdcIn, uint256 unbBurned, uint256 reimbursed, uint256 left
+    );
     event UnbondRequested(address indexed identity, uint256 amount, uint64 availableAt);
     /// @notice The wallet left (R6.14): its entries left the live set and `released` UNB of bond began unbonding, all of
     ///         it waiting until `availableAt`.
@@ -398,6 +422,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
         if (bondOpen_ < bondFloor_) revert BadParam();
+        uint8 usdcDecimals = IERC20Metadata(address(usdc_)).decimals();
+        if (usdcDecimals > 18) revert BadParam();
+        // Gas counts in 18 decimals (on Arc it is USDC); `burnBatch` repays it in the token's own units.
+        _gasPerUsdcUnit = 10 ** (18 - usdcDecimals);
         // Unbonding must outlast vesting (R6.14), so a fraud found as a claim's vesting ends still finds the bond.
         if (unbondEpochs_ <= VEST_EPOCHS) revert BadParam();
         usdc = usdc_;
@@ -437,6 +465,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (unbCap != type(uint256).max) {
             uint256 need = p.quoteUsdcIn(unbCap);
             if (need < usdcIn) usdcIn = need;
+        } else {
+            // Only the burn batch buys without a UNB cap; it swaps at most BURN_BATCH_BPS of the pool's USDC (R4.6).
+            uint256 most = p.reserveUsdc() * BURN_BATCH_BPS / Bond.BPS;
+            if (most < usdcIn) usdcIn = most;
         }
         unbOut = usdcIn == 0 ? 0 : p.quoteUnbOut(usdcIn);
         if (unbOut == 0) revert Refused(NoSwap.NoLiquidity);
@@ -926,12 +958,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         o.usdc = new uint256[](earners);
     }
 
-    /// @dev Settles what a call owes: each earner's share, withheld from and vested once, then the burn share.
+    /// @dev Settles what a call owes: each earner's share, withheld from and vested once, then the burn share, into
+    ///      the burn buffer (R4.6). A claim never swaps to burn.
     function _settle(Owed memory o) private {
         for (uint256 i; i < o.n; ++i) {
             _withhold(o.who[i], o.usdc[i]);
         }
-        if (o.burn != 0) _burnShare(o.burn);
+        if (o.burn != 0) {
+            uint256 buffer = burnBuffer + o.burn;
+            burnBuffer = buffer;
+            emit BurnBuffered(o.burn, buffer);
+        }
     }
 
     /// @dev Withholds part of an earner's claim `c` into its bond while it is short of the target (R6.8, R6.9): up to
@@ -958,20 +995,37 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (c > w) _vest(who, c - w);
     }
 
-    /// @dev The burn share buys UNB through the pool and the UNB is destroyed (R4.6): burned, when the token can burn,
-    ///      else sent to the burn address. When the swap can't be made, the USDC itself goes to the burn address.
-    function _burnShare(uint256 amount) private {
-        (uint256 usdcIn, uint256 got, bool ok, NoSwap why) = _tryBuy(amount, type(uint256).max);
-        if (!ok) {
-            usdc.safeTransfer(BURN, amount);
-            emit BurnedAsUsdc(amount, why);
-            return;
+    // ─────────────────────────────────────────────────────────────── the burn (R4.6)
+
+    /// @notice Swaps the burn buffer for UNB through the pool and destroys the UNB (R4.6): burned, when the token can
+    ///         burn, else sent to the burn address. Anyone may call it, and it runs at most once an epoch. One swap
+    ///         takes at most BURN_BATCH_BPS of the pool's USDC reserve; what that leaves waits for a later epoch. The
+    ///         caller is repaid from the buffer at BATCH_GAS gas at the block's base fee, plus the relayer margin
+    ///         (R1.7). A batch whose swap can't be made (no pool, no liquidity, too much price impact, a pool that
+    ///         breaks its word) reverts with `Refused(why)`: nothing moves, and the epoch's batch is still to run. A
+    ///         buffer no bigger than the repayment is refused (`ZeroAmount`) and waits.
+    /// @dev Gas reads as USDC (on Arc the gas is USDC), so no price feed enters the repayment; on a chain whose gas is
+    ///      another token it is that token's count read as USDC, not a price. A gas estimate made at a base fee of zero
+    ///      skips the repayment's transfer and comes in about 25,000 short: send it with a limit of BATCH_GAS or more.
+    function burnBatch() external nonReentrant returns (uint256 usdcIn, uint256 unbBurned, uint256 reimbursed) {
+        uint256 e = epoch();
+        if (e < nextBurnEpoch) revert TooEarly();
+        nextBurnEpoch = e + 1;
+        reimbursed = block.basefee * (BATCH_GAS * (Bond.BPS + RELAY_MARGIN_BPS) / Bond.BPS) / _gasPerUsdcUnit;
+        uint256 buffer = burnBuffer;
+        if (reimbursed >= buffer) revert ZeroAmount();
+        (usdcIn, unbBurned) = this.poolBuy(buffer - reimbursed, type(uint256).max);
+        unchecked {
+            // The swap sold at most `buffer - reimbursed`, so this never underflows.
+            buffer -= usdcIn + reimbursed;
         }
-        try IBurnable(address(unb)).burn(got) {}
+        burnBuffer = buffer;
+        try IBurnable(address(unb)).burn(unbBurned) {}
         catch {
-            unb.safeTransfer(BURN, got);
+            unb.safeTransfer(BURN, unbBurned);
         }
-        emit BoughtAndBurned(usdcIn, got);
+        if (reimbursed != 0) usdc.safeTransfer(msg.sender, reimbursed);
+        emit BurnBatched(e, msg.sender, usdcIn, unbBurned, reimbursed, buffer);
     }
 
     // ─────────────────────────────────────────────────────────────── listing
@@ -1336,8 +1390,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint256 toContributor = amount * CONTRIB_PCT / 100;
         if (toContributor != 0) _earn(contributor, toContributor, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
-        // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves). It is bought and
-        // burned with the rest of the call's, once.
+        // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves). It joins the burn
+        // buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.
         o.burn += amount - site - platformCut - paidHolders - toContributor;
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);

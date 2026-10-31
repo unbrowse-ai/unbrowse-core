@@ -120,6 +120,28 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         ("Whoami", all(json!({ "agent": s(), "address": s(), "node": s() }))),
+        // A bug report (`report.rs`): the route's shape and the agent's last error are the node's additions, and
+        // `contents` is the report as the relay is sent it, without the install id.
+        ("ReportRoute", all(json!({ "method": s(), "host": s(), "path": s(), "inputs": list(s()), "write": yes(), "steps": int() }))),
+        ("ReportLastError", obj(json!({ "tool": one_of(crate::report::TOOLS), "class": s(), "error": s() }), &["tool", "class"])),
+        (
+            "ReportContents",
+            obj(
+                json!({ "kind": one_of(crate::report::KINDS), "summary": s(), "expected": s(), "got": s(), "goal": s(), "error": s(), "url": s(),
+                    "tool": one_of(crate::report::TOOLS), "route": r("ReportRoute"), "last_error": r("ReportLastError"), "version": s(), "os": s(),
+                    "source": one_of(&["agent", "node"]) }),
+                &["kind", "version", "os", "source"],
+            ),
+        ),
+        (
+            "ReportResult",
+            obj(
+                json!({ "report": one_of(&["sent", "queued", "already_sent", "limited", "off", "refused"]), "fingerprint": s(),
+                    "scrubbed": { "type": "object", "additionalProperties": int() }, "contents": r("ReportContents"), "public": s(), "next": s(),
+                    "why": s(), "issue": s(), "new_issue": yes(), "reports": int() }),
+                &["report", "fingerprint", "scrubbed", "contents", "public", "next"],
+            ),
+        ),
         ("Login", obj(json!({ "ref": s(), "site": s(), "code": s() }), &["ref", "site"])),
         (
             "Card",
@@ -239,7 +261,7 @@ pub fn types() -> Map<String, Value> {
         (
             "UpdateStatus",
             all(json!({ "running": s(), "enabled": yes(), "latest": s_null(), "min_version": s_null(), "outdated": yes(), "checking": yes(),
-                "ready": s_null(), "error": s_null() })),
+                "ready": s_null(), "error": s_null(), "channel": s_null(), "halted": s_null() })),
         ),
         (
             "Deployment",
@@ -312,6 +334,7 @@ pub fn settings(taking: bool) -> Value {
         "share_notice_seen": yes,
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes,
+        "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num,
         "gas_reserve_usdc": num, "claim_gas_share": num
     });

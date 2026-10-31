@@ -5,6 +5,12 @@
 //! (`mined!`), and the node's writes go out one at a time, each with the nonce the chain gives it then, so two writes
 //! made at once never take the same nonce.
 //!
+//! A write counts once its block is final, not when its receipt arrives (`finalized`): a block the chain may still drop
+//! takes the write with it, and the claim mark, deposit, hold or listing the node recorded for it would then stand for
+//! nothing. Arc's blocks are final as they are committed (Malachite BFT; its RPC serves `finalized` at the head or one
+//! block behind it), so on Arc this is a read or two after the receipt. On a chain whose blocks become final later,
+//! the write waits for its block to be.
+//!
 //! On a live network, a new node's first three writes (its identity, its metadata, its first deposit) go to the sponsor
 //! (`sponsor::relay`): the key signs each as one batch, and the sponsor submits it to the key's own address and pays its
 //! gas. Every other write is the node's own. That is decided here, as each write is sent (`mined!`, `batch`), so every
@@ -14,6 +20,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use alloy::consensus::{TxEnvelope, TypedTransaction};
+use alloy::eips::BlockNumberOrTag;
 use alloy::network::{Ethereum, EthereumWallet, NetworkWallet};
 use alloy::primitives::Address;
 use alloy::providers::fillers::BlobGasFiller;
@@ -29,6 +36,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a sent write is waited on to be mined. A chain makes a block every few seconds at most; a write not mined
 /// in this time is reported as failed, and whoever sent it decides whether to send it again.
 pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a mined write is waited on for its block to be final. Arc finalizes each block as it commits it, so this
+/// bound is reached only on a chain that has stopped finalizing; the write is then reported as not final yet.
+pub const FINALITY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a mined write's block is looked at while it isn't final yet: about half of Arc's testnet block time.
+const FINALITY_POLL: Duration = Duration::from_millis(250);
+/// The block a read is made at when what it reads decides that a write already happened: the chain's finalized block,
+/// so nothing the node marks done is in a block that can still be dropped.
+pub const SETTLED: alloy::eips::BlockId = alloy::eips::BlockId::Number(BlockNumberOrTag::Finalized);
 
 /// One HTTP client for every provider: the bounds above, and its connections kept for the next request.
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -115,8 +130,9 @@ impl Signing {
     }
 }
 
-/// Sends a contract write and waits, a bounded time, for it to be mined: its receipt, or the error, prefixed with what
-/// the write was, returned from the enclosing function. No other write the node makes is in flight meanwhile.
+/// Sends a contract write and waits, a bounded time, for it to be mined and its block to be final (`finalized`): its
+/// receipt as the final block has it, or the error, prefixed with what the write was, returned from the enclosing
+/// function. No other write the node makes is in flight meanwhile.
 ///
 /// On a live network a write that is one of a new node's three sponsored writes goes to the sponsor, which pays for it
 /// (`sponsor::offers`, `sponsor::relay`), whether or not the node could pay. Any other write the signer sends itself,
@@ -132,7 +148,8 @@ macro_rules! mined {
                 use alloy::providers::WalletProvider as _;
                 let payer = call.provider.default_signer_address();
                 let key = call.provider.wallet().key().clone();
-                $crate::rpc::send_write(call, payer, &key, &$what.to_string()).await?
+                let receipt = $crate::rpc::send_write(call, payer, &key, &$what.to_string()).await?;
+                $crate::rpc::finalized(&call.provider, receipt).await.map_err(|e| format!("{}: {}", $what, e))?
             }
         }
     }};
@@ -169,8 +186,8 @@ where
 
 /// Sends `calls` (each a contract and its calldata, with no value) as one write when they are one of the three the
 /// sponsor pays for, one relayed batch (a registration with its metadata, the metadata, a deposit with its approval);
-/// else one at a time, each a write of the node's own through `mined!`. Their receipts, or the error, prefixed with
-/// `what`.
+/// else one at a time, each a write of the node's own through `mined!`. Their receipts once their blocks are final
+/// (`finalized`), or the error, prefixed with `what`.
 pub async fn batch<P>(p: &P, calls: Vec<(Address, alloy::primitives::Bytes)>, what: &str) -> Result<Vec<TransactionReceipt>, String>
 where
     P: Provider + WalletProvider<Wallet = NodeWallet> + Clone,
@@ -184,7 +201,8 @@ where
         let _writing = write_turn().await;
         if let Ok(kind) = crate::sponsor::offer(me, &all).await {
             match crate::sponsor::relay(p, p.wallet().key(), all, kind).await {
-                Ok(r) => return Ok(vec![r]),
+                // Counted once its block is final, as `mined!` counts every other write.
+                Ok(r) => return Ok(vec![finalized(p, r).await.map_err(|e| format!("{what}: {e}"))?]),
                 Err(crate::sponsor::Relayed::Failed(e)) => return Err(format!("{what}: {e}")),
                 Err(crate::sponsor::Relayed::Refused(_)) => {}
             }
@@ -207,6 +225,55 @@ pub async fn write_turn() -> tokio::sync::MutexGuard<'static, ()> {
             sut_reachable!("an owner-key write waited for another to be mined");
             WRITING.lock().await
         }
+    }
+}
+
+/// Waits, at most `FINALITY_TIMEOUT`, for the block a mined write is in to be final, and gives the write's receipt as
+/// that final block has it: its status there is the one that counts. A block is final once the chain's `finalized`
+/// block has reached its height and it is still the block at that height.
+///
+/// A reorg before then may move the write into another block, which is then waited on in turn, or drop it. It is
+/// dropped once the block at its height is final and isn't the one it was mined in, and the chain neither has a
+/// receipt for it nor holds it to be mined: an error, so whatever follows the write (a claim mark, a hold's record) is
+/// never written, and the write is made again by whatever made it, on its next pass or when its owner asks again. An
+/// RPC that is only behind can't look like that: it has no final block at that height to differ.
+pub async fn finalized<P: Provider>(p: &P, mined: TransactionReceipt) -> Result<TransactionReceipt, String> {
+    let tx = mined.transaction_hash;
+    let at = mined.block_number.ok_or("the receipt names no block")?;
+    let t = std::time::Instant::now();
+    loop {
+        let head = p.get_block_by_number(BlockNumberOrTag::Finalized).await.map_err(|e| format!("reading the chain's finalized block: {e}"))?;
+        let head = head.ok_or("the chain's RPC doesn't say which of its blocks are final")?.header;
+        let (last, last_hash) = (head.number, head.hash);
+        // The hash of the block the chain has at height `n` now.
+        let canonical = move |n: u64| async move {
+            if n == last {
+                return Ok::<_, String>(Some(last_hash));
+            }
+            p.get_block_by_number(n.into()).await.map(|b| b.map(|b| b.header.hash)).map_err(|e| e.to_string())
+        };
+        let now = p.get_transaction_receipt(tx).await.map_err(|e| e.to_string())?;
+        match now.as_ref().and_then(|r| Some((r.block_number?, r.block_hash?))) {
+            Some((n, hash)) if n <= last && canonical(n).await? == Some(hash) => {
+                if n != at {
+                    eprintln!("chain: a reorg moved {tx:#x} from block {at} to block {n}, which is final");
+                }
+                return Ok(now.expect("matched above"));
+            }
+            Some(_) => {}
+            None if at <= last && canonical(at).await? != mined.block_hash && p.get_transaction_by_hash(tx).await.map_err(|e| e.to_string())?.is_none() => {
+                return Err(format!("it was mined in block {at}, but a reorg dropped that block and the write with it ({tx:#x})"));
+            }
+            None => {}
+        }
+        if t.elapsed() >= FINALITY_TIMEOUT {
+            return Err(format!(
+                "it was mined in block {at} ({tx:#x}) but isn't final after {}s: the chain's finalized block is {}. It may still count; look before sending it again",
+                FINALITY_TIMEOUT.as_secs(),
+                last
+            ));
+        }
+        tokio::time::sleep(FINALITY_POLL).await;
     }
 }
 
