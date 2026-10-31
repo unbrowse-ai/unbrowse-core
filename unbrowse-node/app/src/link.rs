@@ -50,10 +50,12 @@ fn sites_from(env: Option<&str>, built: Option<&str>) -> Vec<String> {
     all
 }
 
-/// The sign-in page for this node and nonce. All in the fragment: the page reads it, and it never reaches a server's
-/// log.
-pub fn page(site: &str, node: &str, nonce: &str) -> String {
-    format!("{site}/link/#node={}&nonce={nonce}", node.to_lowercase())
+/// The sign-in page for this node and nonce, and with `fund`, the chain on which the node's key can't pay its gas yet:
+/// the page then offers the owner one USDC transfer from their own wallet for it (spec §76). All in the fragment: the
+/// page reads it, and it never reaches a server's log.
+pub fn page(site: &str, node: &str, nonce: &str, fund: Option<u64>) -> String {
+    let fund = fund.map(|id| format!("&fund={id}")).unwrap_or_default();
+    format!("{site}/link/#node={}&nonce={nonce}{fund}", node.to_lowercase())
 }
 
 /// The first site whose sign-in page answers; the first site when none does, so the owner sees why in the browser.
@@ -220,9 +222,11 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
     let nonce = hex::encode(raw);
+    // A node that can't pay its gas on a live chain asks the page to offer the owner one transfer for it.
+    let fund = needs_funds(node).await.ok().flatten().map(|g| g.chain_id);
     // The relay is the page's own site, so the node waits on the site it opened.
     let site = reachable_site().await;
-    let url = page(&site, &me, &nonce);
+    let url = page(&site, &me, &nonce, fund);
     *waiting() = Waiting { nonce: Some(nonce.clone()), since: Some(Instant::now()), ..Waiting::default() };
     let opened = open(&url).is_ok();
     let n = node.clone();
@@ -480,14 +484,17 @@ mod tests {
         assert_eq!(sites_from(Some(""), None).len(), 2, "an empty one is none");
     }
 
-    /// The sign-in page names the node and the nonce, in the fragment only, and asks for nothing else: no sponsor and
-    /// no grant (spec §76).
+    /// The sign-in page names the node and the nonce, and the chain to fund the node on when it can't pay its gas,
+    /// in the fragment only. Nothing asks the site for money: no sponsor and no grant (spec §76).
     #[test]
-    fn the_sign_in_page_carries_the_node_and_nonce_alone() {
+    fn the_sign_in_page_carries_the_node_the_nonce_and_what_to_fund() {
         let node = "0xAbC0000000000000000000000000000000000001";
-        let url = page("https://unbrowse.ai", node, "n1");
+        let url = page("https://unbrowse.ai", node, "n1", None);
         assert_eq!(url, "https://unbrowse.ai/link/#node=0xabc0000000000000000000000000000000000001&nonce=n1");
-        assert!(!url.contains("sponsor") && !url.contains("grant"));
+        let short = page("https://unbrowse.ai", node, "n1", Some(5042002));
+        assert_eq!(short, "https://unbrowse.ai/link/#node=0xabc0000000000000000000000000000000000001&nonce=n1&fund=5042002");
+        assert!(!short.split('#').next().unwrap().contains("fund"), "nothing of it before the fragment");
+        assert!(!short.contains("sponsor") && !short.contains("grant"));
     }
 
     /// Before sign-in the node is local: it joins nothing and writes nothing to the chain, its first agent key working
