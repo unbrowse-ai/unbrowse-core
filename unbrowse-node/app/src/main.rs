@@ -654,6 +654,18 @@ async fn request_unbond(node: St<'_>, amount: f64) -> Result<String, String> {
     done(&node, chain::request_unbond(&node.chain, node.key()?, amount).await).await
 }
 
+async fn stake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
+    done(&node, chain::stake_route(&node.chain, node.key()?, &id, amount).await).await
+}
+
+async fn unstake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
+    done(&node, chain::unstake_route(&node.chain, node.key()?, &id, amount).await).await
+}
+
+async fn collect_pool(node: St<'_>, id: String) -> Result<String, String> {
+    done(&node, chain::collect_pool(&node.chain, node.key()?, &id).await).await
+}
+
 async fn unbond(node: St<'_>) -> Result<String, String> {
     done(&node, chain::unbond(&node.chain, node.key()?).await).await
 }
@@ -794,15 +806,32 @@ struct RouteChain {
     live: bool,
     fee: f64,
     held: bool,
+    /// This node's stake on the route (R6.24 to R6.27): UNB staked, whether it counts, USDC earned to collect, and its
+    /// entry's passed lines toward the gate.
+    staked: f64,
+    stake_counts: bool,
+    pool_earned: f64,
+    passed: u64,
 }
 
-/// What the chain says about each route: listed, its fee, held by this node.
+/// What the chain says about each route: listed, its fee, held by this node, and this node's stake on it.
 async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
     let mut out = Vec::new();
     for r in store::load_routes() {
         let e = chain::entry(&node.chain, &r.id).await?;
         let held = chain::holding(&node.chain, node.key()?, &r.id).await?;
-        out.push(RouteChain { id: r.id, listed: e.is_some(), live: e.as_ref().is_some_and(|e| e.live), fee: e.map(|e| e.fee).unwrap_or(0.0), held });
+        let st = chain::route_stake(&node.chain, node.key()?, &r.id).await.unwrap_or_default();
+        out.push(RouteChain {
+            id: r.id,
+            listed: e.is_some(),
+            live: e.as_ref().is_some_and(|e| e.live),
+            fee: e.map(|e| e.fee).unwrap_or(0.0),
+            held,
+            staked: st.staked,
+            stake_counts: st.counts,
+            pool_earned: st.earned,
+            passed: st.passed,
+        });
     }
     Ok(out)
 }

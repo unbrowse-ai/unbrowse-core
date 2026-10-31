@@ -312,14 +312,17 @@ JPEG. An unknown command is refused.
 | `withdraw` | | Withdraws what is due |
 | `withdraw_vested` | | Withdraws vested earnings |
 | `post_bond` | `{amount}` | Posts UNB to the bond |
-| `request_unbond` | `{amount}` | Asks to unbond bond above the target |
+| `request_unbond` | `{amount}` | Asks to unbond bond above the base price and the stake on routes |
+| `stake_route` | `{id, amount}` | Stakes UNB of the bond on a route; it earns from the route's pool once its entry has 20 paid lines, from the next epoch |
+| `unstake_route` | `{id, amount}` | Takes stake off a route at once |
+| `collect_pool` | `{id}` | Collects what the stake on a route earned; it vests |
 | `unbond` | | Unbonds what is due, 30 epochs later |
 | `advance_day` | | Devnet only: moves its clock an epoch |
 | `list_route` | `{id}` | Lists a route ([SHARING.md §2](SHARING.md#2-signed-listings-under-posted-roots)) |
 | `set_pricing` | `{fee, auto, floor, ceiling}` | The node's fee, and auto pricing |
 | `delist_route` | `{id}` | Delists one, and keeps it off |
 | `hold_route` | `{id, on}` | Holds or releases a route on chain |
-| `routes_on_chain` | | Each route's listing, fee and hold as the chain has them |
+| `routes_on_chain` | | Each route's listing, fee, hold and this node's stake as the chain has them |
 | `agents_spend` | | Each agent's spend this epoch against its cap |
 | `claim_now` | | Claims every line at once, the lines it holds as a watchtower for other payers included |
 | `board` | | The leaderboard |

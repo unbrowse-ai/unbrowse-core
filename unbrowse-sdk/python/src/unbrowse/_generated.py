@@ -640,6 +640,10 @@ class RouteChain(TypedDict):
     live: bool
     fee: float
     held: bool
+    staked: float
+    stake_counts: bool
+    pool_earned: float
+    passed: int
 
 
 class RouteEntries(TypedDict):
@@ -904,6 +908,7 @@ class Wallet(TypedDict):
     withdraw_epoch: int
     bond_filled: float
     bond_target: float
+    bond_assigned: float
     bond_base: float
     bond_unbonding: float
     bond_unbond_epoch: int
@@ -921,6 +926,7 @@ class Wallet(TypedDict):
 class WalletEarned(TypedDict):
     entries: float
     holding: float
+    pool: float
     lines: int
     by_day: List[List[float]]
 
@@ -1006,6 +1012,7 @@ OWNER_WEB: Dict[str, str] = {
     "chain_status": "sent",
     "choose_browser": "sent",
     "claim_now": "sent",
+    "collect_pool": "sent",
     "delete_route": "sent",
     "delist_all": "sent",
     "delist_route": "sent",
@@ -1045,8 +1052,10 @@ OWNER_WEB: Dict[str, str] = {
     "share_route": "sent",
     "share_status": "sent",
     "sites": "sent",
+    "stake_route": "sent",
     "unbond": "sent",
     "unlink": "sent",
+    "unstake_route": "sent",
     "update_now": "sent",
     "update_status": "sent",
     "vault_add": "sent",
@@ -1125,6 +1134,10 @@ class OwnerCommands:
     def claim_now(self) -> int:
         """Claims what the node's routes earned this epoch and the last, worth its gas or not, answering how many claims went through."""
         return self.command("claim_now")
+
+    def collect_pool(self, id: str) -> str:
+        """Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim."""
+        return self.command("collect_pool", {"id": id})
 
     def delete_route(self, id: str) -> None:
         """Deletes a kept route."""
@@ -1235,7 +1248,7 @@ class OwnerCommands:
         return self.command("post_bond", {"amount": amount})
 
     def request_unbond(self, amount: float) -> str:
-        """Asks to take UNB of bond above its target out, which unbond completes after the unbonding period."""
+        """Asks to take UNB of bond above its base price and its stake on routes out, which unbond completes after the unbonding period."""
         return self.command("request_unbond", {"amount": amount})
 
     def request_withdraw(self, amount: float) -> str:
@@ -1282,6 +1295,10 @@ class OwnerCommands:
         """The sites the node's browser has walked, the latest first."""
         return self.command("sites")
 
+    def stake_route(self, id: str, amount: float) -> str:
+        """Assigns UNB of the bond to a route, answering the transaction. It earns a share of the route's pool once this node's entry there has 20 paid lines, from the next epoch."""
+        return self.command("stake_route", {"id": id, "amount": amount})
+
     def unbond(self) -> str:
         """Completes an unbonding whose period has passed: the UNB comes back to the wallet."""
         return self.command("unbond")
@@ -1289,6 +1306,10 @@ class OwnerCommands:
     def unlink(self) -> Dict[str, Any]:
         """Forgets the owner's signature, leaving the wallet itself untouched."""
         return self.command("unlink")
+
+    def unstake_route(self, id: str, amount: float) -> str:
+        """Takes UNB of stake off a route at once, answering the transaction; what it earned stays to collect."""
+        return self.command("unstake_route", {"id": id, "amount": amount})
 
     def update_now(self) -> UpdateStatus:
         """Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way."""
