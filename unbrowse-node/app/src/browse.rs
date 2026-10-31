@@ -816,31 +816,6 @@ pub fn card_fill(args: &[String]) -> Option<crate::vault::CardRef> {
     (args.len() == 3 && args[0] == "fill").then(|| crate::vault::CardRef::parse(&args[2])).flatten()
 }
 
-/// How long the owner's approval of one checkout lasts: long enough to fill the number, expiry, code and name and
-/// send the form, short enough that a later purchase asks again.
-pub const CARD_GRANT_SECS: u64 = 600;
-
-/// The checkouts the owner approved: (the page's site, the card's label, the browsing session whose checkout they
-/// saw, until when). Kept in memory only, so a node that restarts asks again.
-static GRANTS: Mutex<Vec<(String, String, String, u64)>> = Mutex::new(Vec::new());
-
-/// Records the owner's approval of paying with `label` on `site`'s page, in `session`'s tab, for [`CARD_GRANT_SECS`].
-/// The approval is for the checkout the owner saw: another session's checkout on the same site, in a tab of its own,
-/// is another purchase and asks again.
-pub fn grant_card(site: &str, label: &str, session: &str) {
-    let now = store::now();
-    let mut g = GRANTS.lock().unwrap();
-    g.retain(|(s, l, w, until)| *until > now && !(s == site && l == label && w == session));
-    g.push((site.to_string(), label.to_string(), session.to_string(), now + CARD_GRANT_SECS));
-}
-
-/// Whether the owner approved paying with `label` on `site`'s page in `session`'s tab, and the approval hasn't run
-/// out.
-pub fn card_granted(site: &str, label: &str, session: &str) -> bool {
-    let now = store::now();
-    GRANTS.lock().unwrap().iter().any(|(s, l, w, until)| s == site && l == label && w == session && *until > now)
-}
-
 /// The site of the page `session`'s tab of `site`'s browser shows, if it came over https: the only page a card goes
 /// into.
 pub fn checkout_site(site: &str, session: &str) -> Result<(String, String), String> {
@@ -854,8 +829,8 @@ pub fn checkout_site(site: &str, session: &str) -> Result<(String, String), Stri
     Ok((site_of(host), page))
 }
 
-/// Fills a card field from the vault into `target`, for `who`, once the owner approved paying with that card on this
-/// page's site ([`grant_card`]; the agent API asks them first). The node types the value itself, and only into a field
+/// Fills a card field from the vault into `target`, for `who`, with no confirmation from the node (R1.31: what to ask
+/// its user before paying is the agent's call). Only into a page that came over https (`checkout_site`). The node types the value itself, and only into a field
 /// whose own frame is on the page's site: a frame from another site inside the checkout gets nothing. The value goes
 /// to the browser over its own socket, never on a command line; the walk record says the reference, and what the
 /// browser says back says the reference where the page shows the number, the expiry or the code.
@@ -873,9 +848,6 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     excluded(&settings, &site)?;
     let target = &args[1];
     let (on, page) = checkout_site(&site, session)?;
-    if !card_granted(&on, &r.label, session) {
-        return Err(format!("the owner hasn't approved paying with {} on {on}: fill it through the node's agent API, which asks them", r.shown()?));
-    }
     let keep = crate::vault_keep(Ok(keys))?;
     let value = crate::vault::card_value(&keep, &r)?;
     // The number, code and expiry go in under their reference, so the walk record and every request after say it
@@ -1667,29 +1639,6 @@ mod tests {
         assert!(holds_a_secret("f.example", page, || Some("0".into())));
         assert!(!holds_a_secret("f.example", "https://f.example/thanks", || Some("0".into())), "the card went with the page");
         assert_eq!(unsaid("f.example", "Card 4242 4242 4242 4242 (4242424242424242)".into()), "Card vault:card:visa:number (vault:card:visa:number)");
-    }
-
-    /// One approval covers one card on one site, in the session whose checkout the owner saw, and runs out.
-    #[test]
-    fn a_checkout_approval_is_for_one_card_on_one_site() {
-        assert!(!card_granted("g.example", "visa", "1:a"));
-        grant_card("g.example", "visa", "1:a");
-        assert!(card_granted("g.example", "visa", "1:a"));
-        assert!(!card_granted("g.example", "amex", "1:a"), "another card asks again");
-        assert!(!card_granted("h.example", "visa", "1:a"), "another site asks again");
-        GRANTS.lock().unwrap().iter_mut().filter(|(s, ..)| s == "g.example").for_each(|g| g.3 = store::now() - 1);
-        assert!(!card_granted("g.example", "visa", "1:a"), "a later purchase asks again");
-    }
-
-    /// The owner approves the checkout they were shown: another session's checkout on the same site, with the same
-    /// card, is in a tab of its own and asks them again, whichever key it runs under.
-    #[test]
-    fn a_checkout_approval_never_covers_another_sessions_checkout() {
-        grant_card("pay.example", "visa", "1:mcp:shown");
-        assert!(card_granted("pay.example", "visa", "1:mcp:shown"));
-        assert!(!card_granted("pay.example", "visa", "1:mcp:other"), "another session on the same key asks again");
-        assert!(!card_granted("pay.example", "visa", "2:mcp:shown"), "the same session name on another key asks again");
-        assert!(!card_granted("pay.example", "visa", "1:"), "a key's unnamed session asks again");
     }
 
     /// A card reference goes in only as `fill <target> <ref>`: anywhere else its name would go to the page as text.

@@ -11,8 +11,8 @@
 //! - the owner has signed in (R1.35), and the route was learned after: a route learned before the sign-in stays on
 //!   the node for good (R2.8, `Route::local`);
 //! - the owner has been shown which routes the node will share, before its first listing (`share_status`, R2.8);
-//! - it can be shared at all: not learned from the owner's own browsing, not another contributor's body, and its body
-//!   carries nothing of the session (`recipe::of_route` refuses one that would, and that refusal stands);
+//! - it can be shared at all: not another contributor's body, and its body carries nothing of the session (a route
+//!   learned from the owner's own browsing is shared as its recipe, with placeholders, spec §72.1) (`recipe::of_route` refuses one that would, and that refusal stands);
 //! - the node can list: its key is unlocked, it is on the peer network, Settlement is deployed on its chain, and its
 //!   key can pay the gas. When it can't pay, it says so once and waits; the funds arriving resume it.
 //!
@@ -104,7 +104,6 @@ pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>,
             (Some(l), _) if l.live => Some(Waiting::Listed),
             _ if r.local_since(since) => Some(Waiting::Local { signed_in: since.is_some() }),
             _ if r.fetched.is_some() => Some(Waiting::NotShareable { reason: "its body is another contributor's listing".into() }),
-            _ if r.yours => Some(Waiting::NotShareable { reason: "it was learned from your own browsing and acts as you".into() }),
             (_, Some(false)) => Some(Waiting::OptedOut),
             // Delisted before and never shared again since: the owner's delist stands.
             (Some(_), None) => Some(Waiting::OptedOut),
@@ -437,6 +436,18 @@ mod tests {
     /// Signed in before every route in these tests was learned (`learned_at` 1).
     const SIGNED_IN: Option<u64> = Some(0);
 
+    /// A route learned from the owner's own browsing is listed by default after sign-in like any other (spec §72.1),
+    /// and the owner can keep it private.
+    #[test]
+    fn the_owners_own_routes_list_by_default_after_sign_in() {
+        let s = mode(ShareMode::Used);
+        let mut yours = route("y", "d.example", 9, 9);
+        yours.yours = true;
+        assert_eq!(plan(&[yours.clone()], &s, SIGNED_IN).0, ["y"]);
+        yours.share = Some(false);
+        assert_eq!(plan(&[yours], &s, SIGNED_IN).1["y"], Waiting::OptedOut);
+    }
+
     /// No route is listed before the owner signs in, and a route learned before the sign-in never is, whatever the
     /// owner says of it; one learned after is, once the owner has seen what the node shares (R1.35, R2.8).
     #[test]
@@ -555,18 +566,15 @@ mod tests {
         delisted.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: false });
         let mut listed = route("l", "c.example", 9, 9);
         listed.listing = Some(Listing { entry_id: "0x3".into(), tx: "0x4".into(), listed_at: 1, live: true });
-        let mut yours = route("y", "d.example", 9, 9);
-        yours.yours = true;
         let mut session = route("s", "e.example", 9, 9);
         // A body that would carry the contributor's session value is refused, not scrubbed.
         session.graph.steps[0].fields.push(serde_json::from_value(serde_json::json!({ "loc": { "in": "header", "key": "authorization" }, "class": "constant", "value": "Bearer abc.def", "origin": null })).unwrap());
-        let (ready, standing) = plan(&[excluded, opted, delisted.clone(), listed, yours, session], &s, SIGNED_IN);
+        let (ready, standing) = plan(&[excluded, opted, delisted.clone(), listed, session], &s, SIGNED_IN);
         assert!(ready.is_empty(), "{ready:?}");
         assert_eq!(standing["x"], Waiting::Excluded { host: "api.private.example".into() });
         assert_eq!(standing["o"], Waiting::OptedOut);
         assert_eq!(standing["d"], Waiting::OptedOut, "a delist stands");
         assert_eq!(standing["l"], Waiting::Listed);
-        assert!(matches!(standing["y"], Waiting::NotShareable { .. }));
         assert!(matches!(&standing["s"], Waiting::NotShareable { reason } if !reason.is_empty()), "{:?}", standing["s"]);
         // Shared again by the owner, the delisted route is listed once more.
         delisted.share = Some(true);
