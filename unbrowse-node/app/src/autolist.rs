@@ -180,22 +180,13 @@ async fn blocked(node: &Node) -> Option<Blocked> {
     if let Err(error) = node.chain.deployed() {
         return Some(Blocked::NoSettlement { error });
     }
+    // A listing is never one of the sponsor's three writes: the node lists with its own gas.
     match chain::gas_short(node.key().ok()?).await {
-        // A key set up for sponsored writes lists with the sponsor's gas while its budget lasts.
-        Ok(Some(_)) if sponsored(node).await => None,
         Ok(Some(g)) => Some(Blocked::NoGas { have: g.have, need: g.need, message: g.why }),
         // A chain that didn't answer: this pass lists nothing, the next asks again.
         Err(error) => Some(Blocked::NoSettlement { error }),
         Ok(None) => None,
     }
-}
-
-/// Whether the sponsor pays for this node's listings now (`sponsor::budget_for`).
-async fn sponsored(node: &Node) -> bool {
-    use alloy::sol_types::SolCall;
-    let (Ok(keys), Ok(d)) = (node.key(), node.chain.deployed()) else { return false };
-    let Ok(me) = chain::owner_address(keys) else { return false };
-    crate::sponsor::budget_for(me, d.settlement, chain::LeanSettlement::listEntryCall::SELECTOR.into()).await.is_some()
 }
 
 /// One pass of the background loop: lists the routes this pass may, most used first. What it listed.

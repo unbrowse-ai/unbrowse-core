@@ -76,7 +76,7 @@ export function Settings() {
               if (!Number.isFinite(n) || n < 0) return setError("The deposit to keep is a sum of USDC, zero or more.");
               if (n !== (s.deposit_floor_usdc ?? 0.5)) save({ deposit_floor_usdc: n });
             }}
-            hint="On a live chain, USDC in your node's wallet (the start funds arrive there) moves into the deposit agents pay from, up to this; 0 never moves it"
+            hint="On a live chain, USDC you send your node's wallet moves into the deposit agents pay from, up to this; 0 never moves it"
           />
         </Section>
         <WalletSection />
