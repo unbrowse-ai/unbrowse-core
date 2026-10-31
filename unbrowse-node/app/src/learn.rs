@@ -1496,6 +1496,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         stats: Default::default(),
         listing: None,
         yours: true,
+        local: None,
         socket: Some(SocketRoute { url, headers, opening, server_first, frame: pieces }),
         fetched: None,
         share: None,

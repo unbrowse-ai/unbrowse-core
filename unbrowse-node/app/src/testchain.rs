@@ -178,6 +178,18 @@ impl Drop for Env {
 }
 
 /// A node with a fresh owner key and no network, its chain not started.
+/// Signs `node`'s owner in with a wallet of the test's own, as an owner bringing a wallet does (`link_message`,
+/// `link_wallet`): from here the node is on the network (R1.35). The wallet's key, to sign as the owner again.
+pub fn sign_in(node: &Arc<Node>) -> alloy::signers::local::PrivateKeySigner {
+    use alloy::signers::SignerSync;
+    let owner = alloy::signers::local::PrivateKeySigner::random();
+    crate::link::set_node(&crate::identity(node).unwrap().address);
+    let m = crate::link::link_message(node, &owner.address().to_string()).unwrap();
+    let sig = owner.sign_message_sync(m["message"].as_str().unwrap().as_bytes()).unwrap();
+    crate::link::link_wallet(node, &owner.address().to_string(), m["nonce"].as_str().unwrap(), &format!("0x{}", hex::encode(sig.as_bytes()))).unwrap();
+    owner
+}
+
 pub fn node(name: &str) -> Arc<Node> {
     let keys = unbrowse_core::MemoryStore::default();
     let id = unbrowse_core::load_or_create(&keys).unwrap();

@@ -89,6 +89,7 @@ type St<'a> = &'a Arc<Node>;
 
 fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
     let id = load_or_create(store).map_err(|e| e.to_string())?;
+    link::set_node(&id.address.to_checksum());
     Ok(IdentityView { address: id.address.to_checksum(), created: id.created })
 }
 
@@ -303,9 +304,14 @@ struct NewAgent {
     setup: String,
 }
 
-/// Creates the key and sets its cap and expiry on the chain (authorizeAgent), so the contract enforces them too.
+/// Creates the key and, once the owner has signed in, sets its cap and expiry on the chain (authorizeAgent), so the
+/// contract enforces them too. A local node writes nothing to the chain: signing in grants it (`agents::keep_granted`).
 async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64) -> Result<NewAgent, String> {
     let (mut agent, setup) = agents::create(node.key()?, &name, cap_unb, days, node.info.api_port)?;
+    if link::signed_in(node).is_none() {
+        let _ = node.events.emit("activity", ());
+        return Ok(NewAgent { agent, setup });
+    }
     match chain::authorize(&node.chain, node.key()?, agent.index, cap_unb, agent.expires).await {
         Ok(tx) => {
             agents::set_tx(agent.index, &tx);
@@ -638,12 +644,17 @@ async fn request_withdraw(node: St<'_>, amount: f64) -> Result<String, String> {
     done(&node, chain::request_withdraw(&node.chain, node.key()?, amount).await).await
 }
 
+/// The owner's linked wallet, where withdrawals go: earnings never wait at the node's own address.
+fn payout_wallet(node: St) -> Option<alloy::primitives::Address> {
+    link::signed_in(node).and_then(|l| l.owner.parse().ok())
+}
+
 async fn withdraw(node: St<'_>) -> Result<String, String> {
-    done(&node, chain::withdraw(&node.chain, node.key()?).await).await
+    done(&node, chain::withdraw_to(&node.chain, node.key()?, payout_wallet(node)).await).await
 }
 
 async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
-    let tx = chain::withdraw_vested(&node.chain, node.key()?).await?;
+    let tx = chain::withdraw_vested_to(&node.chain, node.key()?, payout_wallet(node)).await?;
     let _ = node.events.emit("activity", ());
     Ok(tx.unwrap_or_default())
 }
@@ -885,6 +896,13 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     if route.yours {
         return Err("this route was learned from your own browsing and acts as you, so it stays yours".into());
+    }
+    // Listing needs the owner's sign-in, and a route learned before it stays on this node for good (R1.35, R2.8).
+    let Some(link) = link::signed_in(node) else {
+        return Err("sign in first: until you do, routes stay on this node (`unbrowse-node sign-in`)".into());
+    };
+    if route.local_since(Some(link.linked)) {
+        return Err("this route was learned before you signed in, so it stays on this node".into());
     }
     if route.fetched.is_some() {
         return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
@@ -1554,6 +1572,65 @@ fn share_route_cli(id: &str, on: bool) -> Result<(), String> {
 /// sponsored actions. It says where the node stands (the sponsored writes it has left, whether its key is set up, its
 /// deposit), and when it isn't set up yet, prints the page to open (and opens it), waits for the owner to sign in and
 /// link this node, then for its key to be set up for sponsored writes; the node carries on by itself from there.
+/// `sign-in`: signs the owner in to the network (R1.35), on the website with Privy, or with a wallet of their own:
+/// - `sign-in` opens the website's sign-in and waits for it;
+/// - `sign-in --wallet <address>` prints the message that wallet signs, and its nonce;
+/// - `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` signs in with what it signed.
+///
+/// Then it says what signing in does and shows which routes the node will share, which the first listing waits for.
+fn sign_in_cli(args: &[String]) -> i32 {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let done = (|| -> Result<(), String> {
+        match a.as_slice() {
+            [] => {
+                let started = owner_call("link_start", serde_json::json!({}))?;
+                println!("sign in with email or Google at {}", started["url"].as_str().unwrap_or_default());
+                if started["opened"] == true {
+                    println!("(opened in your browser)");
+                }
+                println!("waiting for you to sign in…");
+                let mut linked = false;
+                for _ in 0..(15 * 60 / 2) {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let st = owner_call("link_status", serde_json::json!({}))?;
+                    if let Some(e) = st["error"].as_str() {
+                        return Err(e.to_string());
+                    }
+                    if st["owner"].is_string() {
+                        println!("signed in as {}", st["owner"].as_str().unwrap_or_default());
+                        linked = true;
+                        break;
+                    }
+                }
+                if !linked {
+                    return Err("the sign-in wasn't finished in 15 minutes; run `unbrowse-node sign-in` again".into());
+                }
+            }
+            ["--wallet", owner] => {
+                let m = owner_call("link_message", serde_json::json!({ "owner": owner }))?;
+                println!("sign this message with {} (as a plain message, personal_sign):\n\n{}\n", m["owner"].as_str().unwrap_or(owner), m["message"].as_str().unwrap_or_default());
+                println!("then: unbrowse-node sign-in --wallet {} --nonce {} --signature <0x…>", m["owner"].as_str().unwrap_or(owner), m["nonce"].as_str().unwrap_or_default());
+                return Ok(());
+            }
+            ["--wallet", owner, "--nonce", nonce, "--signature", sig] => {
+                let st = owner_call("link_wallet", serde_json::json!({ "owner": owner, "nonce": nonce, "signature": sig }))?;
+                println!("signed in as {}", st["owner"].as_str().unwrap_or(owner));
+            }
+            _ => return Err("usage: unbrowse-node sign-in [--wallet <address> [--nonce <nonce> --signature <0x…>]]".into()),
+        }
+        println!("{}", link::signed_in_note(store::load_settings().share_routes));
+        println!();
+        share_show()
+    })();
+    match done {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn start_funds_cli(args: &[String]) -> i32 {
     if !args.is_empty() {
         eprintln!("usage: unbrowse-node start-funds");
@@ -2164,6 +2241,7 @@ async fn join_peers(n: Arc<Node>, port: u16) {
                 tokio::select! {
                     _ = tokio::time::sleep(backoff(&mut wait)) => {}
                     _ = link::FUNDED.notified() => wait = BOOT_RETRY,
+                    _ = link::SIGNED_IN.notified() => wait = BOOT_RETRY,
                 }
             }
         }
@@ -2302,6 +2380,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("share") {
         std::process::exit(share_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("sign-in") {
+        std::process::exit(sign_in_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("start-funds") {
         std::process::exit(start_funds_cli(&args[2..]));
     }
@@ -2372,6 +2453,22 @@ fn main() {
             }
             if n.unlocked() {
                 link::tell(&n, "node_started");
+                // The first agent key, made by the node itself so agents connect with no key for the owner to make
+                // (`unb connect`); local, no chain write. Then its grants kept current, hourly.
+                if let Ok(keys) = n.key() {
+                    match agents::ensure_first(keys, n.info.api_port) {
+                        Ok(Some(a)) => eprintln!("agents: made the first agent key, {} (`unb connect` registers it with Claude Code)", a.name),
+                        Ok(None) => {}
+                        Err(e) => eprintln!("agents: couldn't make the first agent key: {e}"),
+                    }
+                }
+                loop {
+                    agents::keep_granted(&n).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(3_600)) => {}
+                        _ = link::SIGNED_IN.notified() => {}
+                    }
+                }
             }
         });
         // The chain: start it, then claim what agents paid for, once a minute (FR-6b: claimed automatically,

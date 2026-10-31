@@ -14,6 +14,12 @@ import {IUnbPool} from "./IUnbPool.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 import {Listings, IIdentityRegistry} from "./Listings.sol";
 
+/// @dev The EIP-3009 pull USDC has on Arc (Circle's FiatTokenV2_2), in its `bytes` form: an account with code (an
+///      EIP-7702 delegated key, a smart wallet) answers by ERC-1271, any other by ECDSA.
+interface IERC3009 {
+    function receiveWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, bytes calldata signature) external;
+}
+
 /// @dev A token that can burn its holder's own balance. UNB is burned this way when it can be; one without `burn` is
 ///      sent to the burn address instead.
 interface IBurnable {
@@ -536,6 +542,17 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _accounts[msg.sender].balance += amount;
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit Deposited(msg.sender, amount);
+    }
+
+    /// @notice Deposits `amount` for `to`, drawn from `from` under an EIP-3009 authorisation `from` signed with this
+    ///         contract as payee (`receiveWithAuthorization`, which Arc's USDC has): no approval first, and anyone may
+    ///         submit it. The authorisation's nonce is `keccak256(abi.encode(to, salt))`, so the account credited is
+    ///         part of what `from` signed and no submitter can credit another; USDC refuses a nonce used twice.
+    function depositWithAuthorization(address from, address to, uint256 amount, uint256 validBefore, bytes32 salt, bytes calldata sig) external {
+        if (amount == 0) revert ZeroAmount();
+        IERC3009(address(usdc)).receiveWithAuthorization(from, address(this), amount, 0, validBefore, keccak256(abi.encode(to, salt)), sig);
+        _accounts[to].balance += amount;
+        emit Deposited(to, amount);
     }
 
     /// @notice Asks to withdraw. Adds to any pending amount and restarts the delay, so every

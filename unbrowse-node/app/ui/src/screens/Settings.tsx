@@ -5,7 +5,8 @@ import { PageHeader, PageHeaderContent, PageHeaderDescription, PageHeaderRow, Pa
 import { Status } from "@/components/quartz/ui/status";
 import { Switch } from "@/components/quartz/ui/switch";
 import { SegmentedControl, SegmentedControlItem } from "@/components/quartz/ui/segmented-control";
-import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode, UpdateStatus } from "../core";
+import type { Browsers, OwnerLink, Settings as SettingsData, ShareMode, UpdateStatus, Wallet as WalletData } from "../core";
+import { amount } from "../lib/money";
 import { useAction, useLive, useNode } from "../node";
 import { Field } from "../parts/Input";
 import { Address } from "../parts/Address";
@@ -45,12 +46,14 @@ export function Settings() {
           <ToggleRow label="Map while browsing" hint="Walks the node's browser makes can be kept as routes" checked={s.map_while_browsing} onChange={(v) => save({ map_while_browsing: v })} />
           <ToggleRow label="Join the peer network" hint="Advertise this node and find other nodes' routes. Off: the node keeps to itself from its next start." checked={s.peer_network ?? true} onChange={(v) => save({ peer_network: v })} />
           <ToggleRow label="Reach private networks" hint="Let calls follow a public name to an address inside this network, for an intranet. Off: such a name is refused." checked={s.private_network ?? false} onChange={(v) => save({ private_network: v })} />
-          <ToggleRow label="Serve routes for others" hint={`Hold and serve other nodes' routes (up to ${s.storage_gb} GB) so you earn the 5% serving share when a caller fetches through you. Your bond backs it; holding locks nothing.`} checked={s.hold_routes} onChange={(v) => save({ hold_routes: v })} />
+          <ToggleRow label="Keep copies of others' routes" hint={`Keep up to ${s.storage_gb} GB of other nodes' routes on this Mac and hand them to callers, so the network has them when their contributor is offline. A caller that fetches through you pays you the serving share; it puts nothing at risk and is not the earning switch.`} checked={s.hold_routes} onChange={(v) => save({ hold_routes: v })} />
           <ToggleRow label="Keep up to date" hint={updates(update, s.auto_update ?? true)} checked={s.auto_update ?? true} onChange={(v) => save({ auto_update: v })} />
           <Field label="Agent API port" inputMode="numeric" defaultValue={String(s.api_port)} onBlur={(e) => { const p = Number(e.target.value); if (p > 1023 && p < 65536 && p !== s.api_port) save({ api_port: p }); }} hint="Takes effect the next time the app starts." />
         </Section>
 
         <ShareSection settings={s} save={save} />
+
+        <EarnSection settings={s} save={save} />
 
         <Section title="Paying for routes" description="Agents never wait for you. When another contributor's route does what an agent asks, the node fetches it and pays its fee itself, once; a route that costs more than this is passed over as if it weren't offered.">
           <Field
@@ -164,6 +167,33 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
         <span className="type-body-sm text-text-2">Turning sharing off delists nothing; this does, and keeps each off until you share it again.</span>
       </div>
       {act.error && <p className="type-body text-fail-text">{act.error}</p>}
+    </Section>
+  );
+}
+
+/** The one earning switch (spec §74, §75.3): "Earn from routes I use" turns on verifying by use. Sharing your own
+ *  routes earns with no switch; this is the step that puts part of the bond at risk, so the risk is said before it is
+ *  turned on. On, the node stakes up to the whole bond (`auto_stake_unb`), and only from bond that is free. */
+function EarnSection({ settings: s, save }: { settings: SettingsData; save: (patch: Partial<SettingsData>) => Promise<void> }) {
+  const w = useLive<WalletData>("wallet", undefined, 30000);
+  const budget = s.auto_stake_unb ?? 0;
+  const on = budget > 0;
+  // The default budget: the bond's target, so stake follows the bond as payouts fill it.
+  const whole = Math.max(w.data?.bond_target ?? 0, w.data?.bond_filled ?? 0);
+  return (
+    <Section
+      title="Earn from routes I use"
+      description="Verify routes, earn their fees. Your node backs the routes your agents pay for, by how often they use each, and earns a share of those routes' fees. A route they stop using drops out; its stake cools before it is free. Your own shared routes earn without this switch."
+    >
+      <Status status="warn">
+        This puts your bond behind the routes your agents use: a fraud proof on one of their entries can take that stake, and mark this wallet for 90 epochs, burning its pool earnings meanwhile.
+      </Status>
+      <ToggleRow
+        label="Earn from routes I use"
+        hint={on ? `On: stakes up to ${amount(budget, { decimals: 0 })} UNB of your bond` : whole > 0 ? `Off. On stakes up to your whole bond, ${amount(whole, { decimals: 0 })} UNB, as it fills` : "Off. Your bond fills from your first payouts; then this can stake it"}
+        checked={on}
+        onChange={(v) => save({ auto_stake_unb: v ? Math.max(whole, 1) : 0 })}
+      />
     </Section>
   );
 }

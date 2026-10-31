@@ -210,7 +210,7 @@ Two constants are declared and never read: `FRAUD_WEIGHT` (the `Bond` library ha
 | `lineLeaf(line)` | pure | a line's Merkle leaf, OpenZeppelin's double hash of `(index, entryId, amount, passed, keccak256(holders))` |
 
 A line is `Line { index, entryId, amount, passed, holders }`. There is no single-line `claim`: a second entry point
-carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is 24,021, and its creation code 44,967 of EIP-3860's 49,152).
+carried its own copy of the claim's code, and the contract has to stay inside EIP-170's 24,576 bytes (it is 24,496, and its creation code 45,449 of EIP-3860's 49,152).
 
 A claim is checked in this order (`_verify`, `_claim`). The signature must recover to `voucher.agent`. The key must be
 authorised, not revoked for that epoch, and not expired at the epoch's start. The current epoch must be inside the
@@ -385,7 +385,7 @@ one escrow (R4.13). A site claims it with `claimEscrow(domain, proof)` (R4.14):
 
 | Event | When |
 |---|---|
-| `Deposited(payer, amount)` | `deposit` |
+| `Deposited(payer, amount)` | `deposit`, and `depositWithAuthorization`: a deposit pulled under USDC's EIP-3009 `receiveWithAuthorization` (Arc's USDC has it) with no approval first, crediting the account the authorisation's nonce, `keccak256(abi.encode(to, salt))`, names |
 | `WithdrawRequested(payer, amount, availableAt)`, `Withdrawn(payer, amount)` | `requestWithdraw`, `withdraw` |
 | `AgentAuthorized(payer, agent, capPerEpoch, expiry)`, `AgentRevoked(payer, agent)` | the agent key calls |
 | `Joined(identity, epoch, joinPrice)` | a wallet's first listing |

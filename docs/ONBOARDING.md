@@ -4,6 +4,20 @@ What a new owner does, and what the node does for them, from installing it to th
 earns. Written for an owner, with the code named so an engineer can follow each step. Installing is in the root
 [README](../README.md#install); what each step costs is [MONEY.md](MONEY.md); the commands are [CLI.md](CLI.md).
 
+**Three steps, each only when the owner wants it** (spec §75, R1.35):
+
+1. **Local, with no account.** The node learns routes from the owner's browsing and their agents call them through
+   the CLI, SDK and MCP. It joins no network, writes nothing to any chain and lists nothing (`health::LOCAL`), and
+   needs no wallet, USDC or UNB. Its first agent key is made for it on its first run (`agents::ensure_first`), so
+   `unb connect` works at once.
+2. **Signed in, to use the network** (§2). From the sign-in on, the node joins the peer network and registers its
+   ERC-8004 identity in Arc's IdentityRegistry, grants its agents' capped keys on the chain and renews them
+   (`agents::keep_granted`), and lists the routes it learns from then on by default, after showing the owner which
+   (`share_status`). Routes learned before the sign-in stay on the node for good. The owner never names, sees or
+   registers an identity or a key; the window keeps them under Advanced. Withdrawals go to the owner's wallet.
+3. **Verifying, switched on.** "Earn from routes I use" (Settings, `auto_stake_unb`) is the one switch, because it
+   puts part of the bond at risk.
+
 - [1. Install and start](#1-install-and-start)
 - [2. Sign in and link your wallet](#2-sign-in-and-link-your-wallet)
 - [3. The sponsored start](#3-the-sponsored-start)
@@ -32,7 +46,7 @@ sequenceDiagram
     N->>Sp: relay 1, register, then relay 2, its metadata in one batch
     Sp->>Ch: execute(calls) at the node's address, the sponsor's gas
     O->>N: sends USDC of their own, and a little gas
-    N->>Sp: relay 3, approve and deposit up to deposit_floor_usdc, kept as its call deposit
+    N->>Sp: relay 3, depositWithAuthorization up to deposit_floor_usdc (no approval), kept as its call deposit
     Note over N,Ch: every later write is the node's own gas, fees are paid from the deposit, and listed routes earn
 ```
 
@@ -68,7 +82,9 @@ Both windows read it from the `identity` owner command, not the chain, so it sho
 ## 2. Sign in and link your wallet
 
 The owner signs in with Privy at the site's `/link` page, in their own browser, and the wallet Privy keeps for them
-signs one message naming the node (`app/src/link.rs`):
+signs one message naming the node (`app/src/link.rs`). Or the owner brings a wallet of their own and signs the same
+message with it: `unbrowse-node sign-in --wallet <address>` prints it and the nonce, and `--nonce … --signature …`
+signs in (`link_message`, `link_wallet`). The message is a plain EIP-191 one, so any wallet signs it on any chain:
 
 ```
 Unbrowse: link this node to my wallet.
@@ -107,6 +123,10 @@ on a devnet or a node with gas they have no way to link yet.
 
 ## 3. The sponsored start
 
+**Off by default** (`UNBROWSE_SPONSOR=1` turns it on): the site runs no sponsor today, and whether to keep it is the
+owner's decision. Off, the sign-in page carries only the node and the nonce, the node waits for the link alone, and a
+node on a live chain is sent its gas by its owner (`funding` says how much). What follows is the flow with it on.
+
 On a live chain a new node's key holds no gas, and a new owner is never sent USDC to spend as they like. The protocol
 spec gives a new identity one thing (R9.20, `app/src/sponsor.rs`; the sponsor is the site's worker,
 `{site}/sponsor`): **the gas of its first three writes**, registering its node, setting its on-chain metadata, and its
@@ -142,7 +162,7 @@ Setting the key up isn't one of the three writes; the sponsor pays for it once.
 **The three writes.** In the write layer, as each write is sent (`rpc::mined!`, `rpc::batch`), the node asks whether
 it is one of the three the sponsor still owes it (`sponsor::offer`): a registration (`erc8004::ensure`), its metadata
 (`erc8004::publish`: the registering block's pointer, its peer ID, addresses and version, and its registration file,
-in one batch), or its first deposit (`chain::deposit`: the approval and the deposit, in one batch). Those go to the
+in one batch), or its first deposit (`chain::deposit`: one `depositWithAuthorization` call under USDC's EIP-3009 authorisation, no approval). Those go to the
 sponsor whether or not the node could pay. The node signs an EIP-712 `Execute(Call[] calls, uint256 nonce, uint256
 deadline)` at the account's nonce, good for 10 minutes, and posts it to `/sponsor/v1/relay`. The sponsor reads the
 batch as one of the three, refuses a kind it already paid, simulates it, checks it against the day's caps, and sends
@@ -150,8 +170,8 @@ batch as one of the three, refuses a kind it already paid, simulates it, checks 
 there (the account's `Executed(nonce)` event). No code that makes a write knows whether it was sponsored.
 
 **The allowlist.** The sponsor pays only calls with no value, as part of one of the three writes: on the ERC-8004
-IdentityRegistry `register`, `setMetadata`, `setAgentURI`; on Settlement's USDC `approve` of Settlement; on Settlement
-`deposit`. `GET /sponsor/v1/terms` lists them as `{to, selector, name}`; the selectors are in
+IdentityRegistry `register`, `setMetadata`, `setAgentURI`; on Settlement `depositWithAuthorization` (and, for an older node,
+`deposit` with USDC's `approve` of Settlement). `GET /sponsor/v1/terms` lists them as `{to, selector, name}`; the selectors are in
 [MONEY.md §5](MONEY.md#5-sponsored-start).
 
 **After the three.** Every other write is the node's own gas: listing, pricing, agent keys, claims, holds,
@@ -179,9 +199,9 @@ off until the operator deploys and sets its contracts ([OPERATIONS.md](OPERATION
 
 ## 4. First routes, first listing, first earnings
 
-1. **Connect an agent.** `unbrowse-node agent new <name>` makes an agent key and authorises it to pay
-   (`authorizeAgent`, the node's own gas), or the window's Wallet, "New agent key". `unb connect` registers agent 0 with Claude
-   Code. [CLI.md](CLI.md#agent).
+1. **Connect an agent.** `unb connect` registers agent 0, which the node made on its first run, with Claude Code.
+   For another agent, `unbrowse-node agent new <name>` or the window's Wallet, Advanced, "New agent key". Each key is
+   granted on the chain (`authorizeAgent`) from sign-in on, and renewed by the node. [CLI.md](CLI.md#agent).
 2. **Learn routes.** The agent says what it wants with `unbrowse_do` and a page that does it; the node learns the
    route once and calls it after that ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-the-pipeline-browse-once-call-forever)).
 3. **Pay for others' routes.** When another node lists a route for the page's site, the node fetches its body and pays
@@ -189,8 +209,8 @@ off until the operator deploys and sets its contracts ([OPERATIONS.md](OPERATION
    ([SHARING.md §3](SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body)).
 4. **Join the network.** On the sponsor's gas the first time, the node registers its ERC-8004 identity once, publishes
    where it is, and joins ([NETWORK.md](NETWORK.md)).
-5. **List.** In the default `used` mode a route is listed once your agents have used it successfully on 3 days or 5
-   times, at most 5 a day; the first listing sets the node's fee to 0.01 USDC
+5. **List.** From sign-in on, after the node has shown you which routes it will share, in the default `used` mode a
+   route is listed once your agents have used it successfully on 3 days or 5 times, at most 5 a day; the first listing sets the node's fee to 0.01 USDC
    ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 6. **Earn.** Another node's agent fetches your body and its use passes. Its node claims the line once a claim is worth
    its gas, and always just after the epoch ends ([MONEY.md §2](MONEY.md#2-every-action-that-needs-funds)), and the

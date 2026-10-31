@@ -184,7 +184,8 @@ fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<Strin
 }
 
 /// Derive agent `index`'s token from the root key in the Keychain and hand it straight to `claude mcp add`, so the
-/// token never passes through a terminal, a clipboard or a chat. The agent must already exist and be live on the node.
+/// token never passes through a terminal, a clipboard or a chat. The agent must be live on the node: agent 0, the
+/// default, the node makes itself on its first run (`agents::ensure_first`), so connecting needs no key made by hand.
 fn connect(base: &str, index: u32) -> ExitCode {
     // The node's root key, where the node keeps it: the Keychain, or a dev build's 0600 file (see the node's root_store).
     let store = |k: KeychainStore| -> Box<dyn KeyStore> {
@@ -220,7 +221,7 @@ fn connect(base: &str, index: u32) -> ExitCode {
     match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
         Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("name").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
-            eprintln!("agent {index} isn't live on the node. Make a key in the Unbrowse app (Wallet, New agent key), then run this again.");
+            eprintln!("agent {index} isn't live on the node. The node makes agent 0 itself the first time it runs; for another agent, or one you revoked, make a key in the Unbrowse app (Wallet, Advanced, New agent key), then run this again.");
             return ExitCode::FAILURE;
         }
         Err(e) => {
