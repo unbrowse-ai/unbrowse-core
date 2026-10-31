@@ -139,7 +139,22 @@ impl Keep {
                 return String::from_utf8(plain.to_vec()).map_err(|_| damaged());
             }
         }
-        self.keystore(slot, site, account)?.get_password().map_err(|e| e.to_string())
+        match self.keystore(slot, site, account)?.get_password() {
+            Err(keyring::Error::NoEntry) => {
+                // Dev and release builds share `vault.json` but name their Keychain items apart, so a login imported
+                // by the other build is listed here with its secret under the other build's name: read it there.
+                let other = match slot {
+                    Slot::Password => entry(!self.dev, site, account),
+                    Slot::Code => code_entry(!self.dev, site, account),
+                }?;
+                let secret = other.get_password().map_err(|e| e.to_string())?;
+                // Kept where this build keeps its own from now on: macOS asks the owner each time a binary it hasn't
+                // seen (a rebuilt node) reads another program's Keychain item, so it should ask once, not every build.
+                let _ = self.put(slot, site, account, &secret);
+                Ok(secret)
+            }
+            got => got.map_err(|e| e.to_string()),
+        }
     }
 
     fn delete(&self, slot: Slot, site: &str, account: &str) {
