@@ -2146,6 +2146,13 @@
         },
         "secret": {
           "type": "boolean"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "text",
+            "file"
+          ]
         }
       },
       "required": [

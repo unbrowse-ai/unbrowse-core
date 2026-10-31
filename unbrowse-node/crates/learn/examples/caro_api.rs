@@ -70,7 +70,7 @@ fn main() {
     ];
     let mut chrome = ChromeFetch::new().unwrap();
     for (name, headers, body) in cases {
-        let req = Request { method: "POST".into(), url: url.clone(), exchange: 0, headers, body: Some(body.to_string()) };
+        let req = Request { method: "POST".into(), url: url.clone(), exchange: 0, headers, body: Some(body.to_string().into_bytes()) };
         match chrome.fetch(&req) {
             Ok(e) => {
                 let b = e.response_body.unwrap_or_default();

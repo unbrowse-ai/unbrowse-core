@@ -12,6 +12,9 @@
 //!          POST /v1/browse               {"do": ["open", "https://example.com"]}, then {"do": ["click", "@e3"]}
 //!          GET  /v1/routes?q=hn+search
 //!          POST /v1/routes/{id}/call     {"inputs": {"q": "tauri"}}
+//!                                        an input listed with "kind": "file" takes a path, inside the node's file
+//!                                        root (AGENT_BROWSER_FILE_ROOT, or ~/.agent-browser/files; a relative path is
+//!                                        taken from there): {"inputs": {"file": "reel.mp4", "caption": "hi"}}
 //!          GET  /v1/whoami, GET /v1/logins
 //!          POST /v1/report               {"kind": "wrong_data", "summary": "…", "expected": "…", "got": "…"}
 //!          GET  /v1/node/proof?challenge=…  the node proving it is itself, before a client sends it a token
@@ -61,7 +64,7 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
 fn route_json(r: &store::Route) -> Value {
     json!({ "id": r.id, "site": r.site, "what": r.what, "method": r.method, "path": r.path, "write": r.write,
             "listed": r.listing.as_ref().is_some_and(|l| l.live), "yours": r.yours,
-            "inputs": r.inputs.iter().map(|i| json!({ "name": i.name, "default": i.default, "secret": i.secret })).collect::<Vec<_>>() })
+            "inputs": r.inputs.iter().map(|i| json!({ "name": i.name, "default": i.default, "secret": i.secret, "kind": i.kind() })).collect::<Vec<_>>() })
 }
 
 /// What the node tells whoever watches it: the window, over `GET /owner/events`. Nobody listening costs nothing.
@@ -390,7 +393,14 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
     // What this browsing has learned so far, and a route that already does what the page was opened for: from here the
     // agent calls the route, no more clicking through that flow.
     let routes = store::load_routes();
-    let brief = |r: &store::Route| json!({ "route_id": r.id, "what": r.what, "inputs": r.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), "write": r.write });
+    let brief = |r: &store::Route| {
+        let mut b = json!({ "route_id": r.id, "what": r.what, "inputs": r.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), "write": r.write });
+        let files: Vec<&String> = r.inputs.iter().filter(|i| i.file).map(|i| &i.name).collect();
+        if !files.is_empty() {
+            b["file_inputs"] = json!(files);
+        }
+        b
+    };
     let learned: Vec<Value> = crate::browse::learned(&on, &session).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
     let site = unbrowse_learn::identity::site_of(&on);
     let for_goal = Some(opened_for.as_str())
@@ -936,7 +946,8 @@ fn call_inputs(step: &unbrowse_learn::Step, u: &url::Url) -> Option<HashMap<Stri
         let fits = match class(&Loc::Query(k.to_string())) {
             Some(Class::Input { name, .. }) => take(name, v.to_string()),
             Some(Class::Constant { value, .. } | Class::Unconfirmed { value }) => *value == v,
-            Some(Class::Derived { .. } | Class::Minted { .. } | Class::Computed) => true,
+            // A value an answer, the session, the page, the file or each call makes fits whatever it is.
+            Some(Class::Derived { .. } | Class::Minted { .. } | Class::Computed | Class::Fresh { .. } | Class::File { .. }) => true,
             None => at.query_pairs().any(|(ak, av)| ak == k && av == v),
         };
         if !fits {
@@ -1608,7 +1619,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/routes/{id}/call",
         renamed: &[("id", "route_id")],
-        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. Inputs go by the route's input names; a name the route doesn't take, and none of its calls sends, isn't sent, and comes back in ignored_inputs beside the route's inputs. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again.",
+        description: "Call a route with its inputs and get the site's JSON answer back, at once: nothing waits for the owner, except a call that pays with a card from the vault, which waits until the owner says yes in their window (up to 5 minutes; a no comes back as the call's error). A network route (remote: true from search) works the same: the node fetches its body from a node that holds it, pays its fee itself once, and runs it here under your owner's session, then reuses it free while it works; the reply's network says which entry, who served the body and whether it came from the cache. A network route whose fee is over the owner's per-fetch maximum is refused, naming both, and nothing is paid. Inputs go by the route's input names; an input of kind file (an upload) takes the path of the file to send, inside the node's file root (~/.agent-browser/files unless AGENT_BROWSER_FILE_ROOT says otherwise; a relative path is taken from there): the node reads it and uploads it, and a new upload id is made for every call. A name the route doesn't take, and none of its calls sends, isn't sent, and comes back in ignored_inputs beside the route's inputs. A failed write is never sent twice by the node: read possible_commit and retry. retry as_is means nothing reached the site and the call may be run again; check_first means the site may hold the write, so look before you run it again; never means the write landed and must not be sent again.",
         schema: || json!({
             "type": "object",
             "properties": {

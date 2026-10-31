@@ -262,14 +262,18 @@ impl BrowserMint {
             header_map.insert(k.clone(), serde_json::Value::String(v.clone()));
         }
         let headers = serde_json::to_string(&header_map).unwrap_or_default();
+        // The page's fetch is given text: a file's bytes don't go through a script, so an upload is never run here.
+        if req.body.is_some() && req.text().is_none() {
+            return Err(MintError::Browser("a file's bytes can't be sent from the page; the upload runs over plain HTTP only".into()));
+        }
         let expr = format!(
             "(async()=>{{const r=await fetch({url},{{method:{method},headers:{headers},body:{body}}});const t=await r.text();const sc=(r.headers.getSetCookie?r.headers.getSetCookie():[]).map(c=>c.split(';')[0]);return JSON.stringify([r.status,r.headers.get('content-type')||'',sc,t.slice(0,2000000)]);}})()",
             url = serde_json::to_string(req.url.as_str()).unwrap_or_default(),
             method = serde_json::to_string(&req.method).unwrap_or_default(),
-            body = req.body.as_deref().map(|b| serde_json::to_string(b).unwrap_or_default()).unwrap_or_else(|| "null".into()),
+            body = req.text().map(|b| serde_json::to_string(b).unwrap_or_default()).unwrap_or_else(|| "null".into()),
         );
         if std::env::var("UNBROWSE_MINT_DEBUG").is_ok() {
-            eprintln!("   [mint] {} {} body: {}", req.method, req.url.path(), req.body.as_deref().unwrap_or(""));
+            eprintln!("   [mint] {} {} body: {}", req.method, req.url.path(), req.text().unwrap_or(""));
         }
         let out = ab(&["eval", &expr])?;
         // The daemon prints the value as JSON: a string here, holding the array

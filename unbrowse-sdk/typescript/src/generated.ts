@@ -307,7 +307,7 @@ export type Route =
 export type RouteChain = { id: string; listed: boolean; live: boolean; fee: number; held: boolean };
 export type RouteEntries = { site: string; what: string; default: string | null; entries: EntryStanding[] };
 export type RouteFailure = { route_id: string; error: string | null } | { entry_id: string; error: string | null };
-export type RouteInput = { name: string; default: string | null; secret: boolean };
+export type RouteInput = { name: string; default: string | null; secret: boolean; kind?: "text" | "file" };
 export type Session = { host: string; cookies: number; updated: number | null };
 export type Settings = {
   map_while_browsing: boolean;
