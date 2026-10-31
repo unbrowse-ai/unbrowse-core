@@ -44,6 +44,8 @@ pub fn view(a: *App, c: *ui.Context) void {
     look.rule(c);
     paying(a, c, s.max_fetch_usdc);
     look.rule(c);
+    earning(a, c, s.auto_stake_unb);
+    look.rule(c);
     browser(a, c);
     look.rule(c);
     const sec = section(c, "Mapping", "Sites your node never learns from: a walk there is refused before the browser opens.");
@@ -127,6 +129,29 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
     const ok = if (n) |v| v != max else false;
     if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("max_fetch_usdc", .{ .float = n.? });
 }
+
+/// Earn from routes I use (spec §74): the most UNB of the bond the node stakes on the routes its agents pay for, rebalanced
+/// by use at each epoch close. The risk is said before it is turned on.
+fn earning(a: *App, c: *ui.Context, budget: f64) void {
+    const sec = section(c, "Earn from routes I use", "Your node stakes part of its bond on the routes your agents pay for, by how often they use each, and earns a share of those routes' fees. A route they stop using drops out; its stake cools for 30 days before it is free.");
+    defer sec.end();
+    if (!a.auto_stake_seeded) {
+        a.auto_stake_field.set(c.print("{d}", .{budget}));
+        a.auto_stake_seeded = true;
+    }
+    look.status(c, .warn, autoStakeRisk);
+    const f = kit.field(c, "Most of the bond to stake, UNB", .{ .hint = "0 turns it off" });
+    defer f.end();
+    const r = ui.div(c).row().gap(8).itemsCenter();
+    defer r.end();
+    const res = ui.textField(c, &a.auto_stake_field, .{ .width = .{ .px = 120 } });
+    const n = maxFetch(a.auto_stake_field.text());
+    const ok = if (n) |v| v != budget else false;
+    if ((look.secondary(c, "Save budget", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("auto_stake_unb", .{ .float = n.? });
+}
+
+/// What staking by use risks, said before it is turned on (the node's `autostake::RISK`).
+pub const autoStakeRisk = "This stake backs the routes your agents use: a fraud proof on one of their entries can take it and mark this wallet for 90 days, burning its pool earnings meanwhile.";
 
 /// A per-fetch maximum the owner typed: a sum of USDC, zero or more; anything else is none.
 pub fn maxFetch(text: []const u8) ?f64 {

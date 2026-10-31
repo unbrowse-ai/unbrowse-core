@@ -47,6 +47,22 @@ class AgentSpend(TypedDict):
     cap: float
 
 
+class Backed(TypedDict):
+    route: str
+    entry: str
+    staked: float
+    counts: bool
+    lapse: int
+    cooling: float
+    by_use: bool
+
+
+class Backing(TypedDict):
+    budget: float
+    risk: str
+    routes: List[Backed]
+
+
 class BoardRow(TypedDict):
     contributor: str
     entries: int
@@ -133,6 +149,32 @@ class CallResultNetwork(TypedDict):
     ran_on: str
 
 
+class Candidate(TypedDict):
+    route: str
+    entries: List[CandidateEntry]
+    counted: float
+    inflow: float
+    net_per_unb: float
+    check_price: float
+    staked: float
+    picked: bool
+
+
+class CandidateEntry(TypedDict):
+    entry: str
+    contributor: str
+    fee: float
+
+
+class Candidates(TypedDict):
+    budget: float
+    stake: float
+    check_budget: float
+    check_spent: float
+    risk: str
+    routes: List[Candidate]
+
+
 class Card(TypedDict):
     label: str
     last4: str
@@ -153,11 +195,33 @@ class ChainStatus(TypedDict):
     deployment: Optional[Deployment]
 
 
+class Checked(TypedDict):
+    route: str
+    entry: str
+    claim: Optional[str]
+    stake: RouteStake
+
+
 class Cut(TypedDict):
     at: str
     kept: int
     total: int
     unit: Literal["items", "chars"]
+
+
+class Delegation(TypedDict):
+    wallet: str
+    shares: str
+    unb: float
+    earned: float
+    exit: float
+    exit_epoch: int
+    vault_unb: float
+    commission: float
+    next_commission: float
+    commission_from: int
+    marked_until: int
+    marks: int
 
 
 class Deployment(TypedDict):
@@ -243,6 +307,11 @@ class FetchedFrom(TypedDict):
     content_id: str
     listed_as: str
     fetched_at: int
+
+
+class FraudCommitted(TypedDict):
+    tx: str
+    pair: str
 
 
 class Funding(TypedDict):
@@ -513,6 +582,23 @@ class Pricing(TypedDict):
     lines: int
 
 
+class ProofListing(TypedDict):
+    routeId: str
+    site: str
+    contentId: str
+    agentId: str
+    version: int
+    supersedes: str
+    terms: str
+
+
+class ProofListings(TypedDict):
+    a: ProofListing
+    sig_a: str
+    b: ProofListing
+    sig_b: str
+
+
 class _ReportArgsRequired(TypedDict):
     kind: Literal["wrong_data", "false_success", "failed", "slow", "confusing", "other"]
     """wrong_data: a result for another thing than asked. false_success: ok: true with a block, captcha, error page or no data. failed: a call failed or needed a workaround. slow, confusing, other."""
@@ -643,7 +729,9 @@ class RouteChain(TypedDict):
     staked: float
     stake_counts: bool
     pool_earned: float
-    passed: int
+    last_check: int
+    lapse: int
+    cooling: float
 
 
 class RouteEntries(TypedDict):
@@ -673,6 +761,17 @@ class RouteInput(_RouteInputRequired, total=False):
     kind: Literal["text", "file"]
 
 
+class RouteStake(TypedDict):
+    staked: float
+    counts: bool
+    earned: float
+    last_check: int
+    lapse: int
+    via: str
+    cooling: float
+    cool_until: int
+
+
 class _SaveSettingsSettingsRequired(TypedDict):
     map_while_browsing: bool
     hold_routes: bool
@@ -698,6 +797,8 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     chain: str
     max_fetch_usdc: float
     deposit_floor_usdc: float
+    auto_stake_unb: float
+    check_budget_usdc: float
     gas_reserve_usdc: float
     claim_gas_share: float
 
@@ -741,6 +842,8 @@ class _SettingsRequired(TypedDict):
     chain: str
     max_fetch_usdc: float
     deposit_floor_usdc: float
+    auto_stake_unb: float
+    check_budget_usdc: float
     gas_reserve_usdc: float
     claim_gas_share: float
 
@@ -892,6 +995,29 @@ class VaultLogin(TypedDict):
     code: bool
 
 
+class Verified(TypedDict):
+    route: str
+    entry: str
+    staked: float
+    stake_tx: Optional[str]
+    check: Any
+    note: str
+
+
+class VerifyArgs(TypedDict):
+    route: str
+    """The route's key, from unbrowse_verify_candidates."""
+    entry: str
+    """The entry to check through: one of the route's entries listed there."""
+    amount: float
+    """UNB to have staked on the route; 0 takes it off."""
+
+
+class VoteCommitted(TypedDict):
+    tx: str
+    salt: str
+
+
 class Wallet(TypedDict):
     address: str
     chain_id: int
@@ -915,6 +1041,12 @@ class Wallet(TypedDict):
     bond_join_epoch: int
     bond_left: bool
     join_price: float
+    bond_delegated: float
+    commission: float
+    next_commission: float
+    commission_from: int
+    marked_until: int
+    marks: int
     earned: WalletEarned
     vesting: float
     vested: float
@@ -970,6 +1102,8 @@ PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
+    "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},
+    "unbrowse_verify": {"tool": "unbrowse_verify", "method": "POST", "path": "/v1/verify", "renamed": [], "args": ["amount", "entry", "route"], "required": ["route", "entry", "amount"], "sdk": ["verify"], "cli": "verify"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
     "unbrowse_report": {"tool": "unbrowse_report", "method": "POST", "path": "/v1/report", "renamed": [], "args": ["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], "required": ["kind", "summary", "expected", "got"], "sdk": ["report"], "cli": "report"},
 }
@@ -1006,13 +1140,18 @@ OWNER_WEB: Dict[str, str] = {
     "agent_revoke": "sent",
     "agents_list": "sent",
     "agents_spend": "sent",
+    "backing": "sent",
     "board": "sent",
     "browsers": "sent",
     "call_route": "sent",
     "chain_status": "sent",
+    "check_route": "sent",
     "choose_browser": "sent",
     "claim_now": "sent",
+    "collect_delegation": "sent",
     "collect_pool": "sent",
+    "delegate": "sent",
+    "delegation": "sent",
     "delete_route": "sent",
     "delist_all": "sent",
     "delist_route": "sent",
@@ -1021,6 +1160,9 @@ OWNER_WEB: Dict[str, str] = {
     "entries": "sent",
     "faucet": "sent",
     "forget_session": "sent",
+    "fraud_close": "sent",
+    "fraud_commit": "never",
+    "fraud_reveal": "never",
     "funding": "sent",
     "hands": "sent",
     "hands_give_back": "sent",
@@ -1033,6 +1175,7 @@ OWNER_WEB: Dict[str, str] = {
     "link_start": "sent",
     "link_status": "sent",
     "list_route": "sent",
+    "mark_broken": "sent",
     "node_info": "sent",
     "passkey_enrol": "never",
     "passkey_never": "never",
@@ -1040,6 +1183,8 @@ OWNER_WEB: Dict[str, str] = {
     "passkey_use": "never",
     "passkeys": "never",
     "post_bond": "sent",
+    "register_backers": "sent",
+    "release_route": "sent",
     "request_unbond": "sent",
     "request_withdraw": "sent",
     "restart": "sent",
@@ -1047,6 +1192,7 @@ OWNER_WEB: Dict[str, str] = {
     "routes_on_chain": "sent",
     "save_settings": "sent",
     "sessions": "sent",
+    "set_commission": "sent",
     "set_pricing": "sent",
     "settings": "sent",
     "share_route": "sent",
@@ -1054,6 +1200,7 @@ OWNER_WEB: Dict[str, str] = {
     "sites": "sent",
     "stake_route": "sent",
     "unbond": "sent",
+    "undelegate": "sent",
     "unlink": "sent",
     "unstake_route": "sent",
     "update_now": "sent",
@@ -1065,10 +1212,13 @@ OWNER_WEB: Dict[str, str] = {
     "vault_remove": "sent",
     "vault_reveal": "asked",
     "vault_rotate": "sent",
+    "vote_commit": "never",
+    "vote_reveal": "never",
     "wallet": "sent",
     "wallet_phrase": "asked",
     "wallet_restore": "asked",
     "withdraw": "sent",
+    "withdraw_exit": "sent",
     "withdraw_vested": "sent",
 }
 
@@ -1111,6 +1261,10 @@ class OwnerCommands:
         """What each agent key has spent this epoch, against its cap."""
         return self.command("agents_spend")
 
+    def backing(self) -> Backing:
+        """The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: a fraud proof on one of those entries can take that stake and mark the wallet."""
+        return self.command("backing")
+
     def board(self) -> List[BoardRow]:
         """The contributors' leaderboard, from the chain's own logs."""
         return self.command("board")
@@ -1127,6 +1281,10 @@ class OwnerCommands:
         """Whether the chain is up, the network the node runs on, and the contracts it uses there."""
         return self.command("chain_status")
 
+    def check_route(self, id: str) -> Checked:
+        """Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse."""
+        return self.command("check_route", {"id": id})
+
     def choose_browser(self, path: Optional[str] = None) -> Browsers:
         """Uses one of the browsers found, by its path, or with null lets the node pick again."""
         return self.command("choose_browser", _args({}, path=path))
@@ -1135,9 +1293,21 @@ class OwnerCommands:
         """Claims what the node's routes earned this epoch and the last, worth its gas or not, answering how many claims went through."""
         return self.command("claim_now")
 
+    def collect_delegation(self, wallet: str) -> str:
+        """Collects what this wallet earned as a delegator to a wallet, answering the transaction; it vests like any claim."""
+        return self.command("collect_delegation", {"wallet": wallet})
+
     def collect_pool(self, id: str) -> str:
-        """Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim."""
+        """Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked."""
         return self.command("collect_pool", {"id": id})
+
+    def delegate(self, wallet: str, amount: float) -> str:
+        """Delegates UNB from this wallet to a bonded wallet, answering the transaction: it counts in that wallet's bond and may be staked, and earns this wallet its share of the wallet's pool earnings after its commission."""
+        return self.command("delegate", {"wallet": wallet, "amount": amount})
+
+    def delegation(self, wallet: str) -> Delegation:
+        """This wallet's delegation to a wallet: its shares and their UNB, earnings to collect, UNB leaving and when, and the wallet's vault, commission and mark."""
+        return self.command("delegation", {"wallet": wallet})
 
     def delete_route(self, id: str) -> None:
         """Deletes a kept route."""
@@ -1170,6 +1340,18 @@ class OwnerCommands:
     def forget_session(self, host: str) -> None:
         """Drops a site's kept session, so its next call walks the site again."""
         return self.command("forget_session", {"host": host})
+
+    def fraud_close(self, pair: str, id: str) -> str:
+        """Closes a fraud case once its vote is over and settles the route's frozen backers, answering the transaction."""
+        return self.command("fraud_close", {"pair": pair, "id": id})
+
+    def fraud_commit(self, proof: ProofListings) -> FraudCommitted:
+        """Commits to a fraud proof: two listings one key signed for one route and one version with different bodies. Answers the transaction and the case's pair id; reveal it with fraud_reveal from the next epoch."""
+        return self.command("fraud_commit", {"proof": proof})
+
+    def fraud_reveal(self, proof: ProofListings) -> str:
+        """Reveals a committed fraud proof, answering the transaction: the first reveal forfeits the signer's whole bond and freezes its route's backers while jurors vote."""
+        return self.command("fraud_reveal", {"proof": proof})
 
     def funding(self) -> Funding:
         """Whether the node needs the sponsored start: on a live chain, what its own key lacks for gas and where it stands with the sponsor."""
@@ -1219,6 +1401,10 @@ class OwnerCommands:
         """Lists a route on the network at the node's fee, so other nodes' agents can fetch it."""
         return self.command("list_route", {"id": id})
 
+    def mark_broken(self, id: str, version: float) -> str:
+        """Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers."""
+        return self.command("mark_broken", {"id": id, "version": version})
+
     def node_info(self) -> NodeInfo:
         """The node's name, its version, the port it answers on and whether it is a dev build."""
         return self.command("node_info")
@@ -1246,6 +1432,14 @@ class OwnerCommands:
     def post_bond(self, amount: float) -> str:
         """Posts UNB from the wallet to the wallet's one entry bond, answering the transaction."""
         return self.command("post_bond", {"amount": amount})
+
+    def register_backers(self, id: str) -> int:
+        """Freezes every backer of a route that an open fraud proof reaches, answering how many it judged."""
+        return self.command("register_backers", {"id": id})
+
+    def release_route(self, id: str) -> str:
+        """Frees stake taken off a route once it has cooled, answering the transaction."""
+        return self.command("release_route", {"id": id})
 
     def request_unbond(self, amount: float) -> str:
         """Asks to take UNB of bond above its base price and its stake on routes out, which unbond completes after the unbonding period."""
@@ -1275,6 +1469,10 @@ class OwnerCommands:
         """The sessions the node keeps for sites: how many cookies each holds and when it was last refreshed, never a value."""
         return self.command("sessions")
 
+    def set_commission(self, percent: float) -> str:
+        """Sets the commission this wallet keeps of its delegators' part of its pool earnings, in percent, answering the transaction; it takes effect after the unbonding delay."""
+        return self.command("set_commission", {"percent": percent})
+
     def set_pricing(self, fee: float, auto: bool, floor: float, ceiling: float) -> Pricing:
         """Sets the node's one fee for all its routes, in USDC, and whether demand may move it between a floor and a ceiling."""
         return self.command("set_pricing", {"fee": fee, "auto": auto, "floor": floor, "ceiling": ceiling})
@@ -1296,19 +1494,23 @@ class OwnerCommands:
         return self.command("sites")
 
     def stake_route(self, id: str, amount: float) -> str:
-        """Assigns UNB of the bond to a route, answering the transaction. It earns a share of the route's pool once this node's entry there has 20 paid lines, from the next epoch."""
+        """Assigns UNB of the bond, own and delegated, to any route, answering the transaction. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on."""
         return self.command("stake_route", {"id": id, "amount": amount})
 
     def unbond(self) -> str:
         """Completes an unbonding whose period has passed: the UNB comes back to the wallet."""
         return self.command("unbond")
 
+    def undelegate(self, wallet: str, amount: float) -> str:
+        """Takes UNB delegated to a wallet out, answering the transaction: it leaves the bond now and withdraw_exit pays it after the unbonding delay. The wallet's stake is trimmed to fit its bond."""
+        return self.command("undelegate", {"wallet": wallet, "amount": amount})
+
     def unlink(self) -> Dict[str, Any]:
         """Forgets the owner's signature, leaving the wallet itself untouched."""
         return self.command("unlink")
 
     def unstake_route(self, id: str, amount: float) -> str:
-        """Takes UNB of stake off a route at once, answering the transaction; what it earned stays to collect."""
+        """Takes UNB of stake off a route at once, answering the transaction: it stops earning and cools for the unbonding delay, still reachable by a fraud proof about the route, before release_route frees it; what it earned stays to collect."""
         return self.command("unstake_route", {"id": id, "amount": amount})
 
     def update_now(self) -> UpdateStatus:
@@ -1347,6 +1549,14 @@ class OwnerCommands:
         """Moves a derived login on to its next password; the old one is gone."""
         return self.command("vault_rotate", {"site": site, "account": account})
 
+    def vote_commit(self, pair: str, accidental: bool) -> VoteCommitted:
+        """Commits this wallet's juror vote on a fraud case, answering the transaction and the salt to reveal it with."""
+        return self.command("vote_commit", {"pair": pair, "accidental": accidental})
+
+    def vote_reveal(self, pair: str, accidental: bool, salt: str) -> str:
+        """Reveals a committed juror vote in the vote's last epoch, answering the transaction."""
+        return self.command("vote_reveal", {"pair": pair, "accidental": accidental, "salt": salt})
+
     def wallet(self) -> Wallet:
         """The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split."""
         return self.command("wallet")
@@ -1362,6 +1572,10 @@ class OwnerCommands:
     def withdraw(self) -> str:
         """Completes a withdrawal whose two epochs have passed, answering the transaction."""
         return self.command("withdraw")
+
+    def withdraw_exit(self, wallet: str) -> str:
+        """Withdraws UNB that finished leaving a wallet's delegation, answering the transaction."""
+        return self.command("withdraw_exit", {"wallet": wallet})
 
     def withdraw_vested(self) -> str:
         """Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested."""

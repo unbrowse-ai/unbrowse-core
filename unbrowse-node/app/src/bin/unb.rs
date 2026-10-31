@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
@@ -78,6 +78,11 @@ enum Req {
 fn request(args: &[String]) -> Option<Req> {
     Some(match args.first().map(String::as_str) {
         Some("whoami") => Req::Get("/v1/whoami".into(), None),
+        Some("verify-candidates") => Req::Get("/v1/verify".into(), None),
+        Some("verify") if args.len() >= 3 => {
+            let amount: f64 = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(0.0);
+            Req::Post("/v1/verify".into(), json!({ "route": args[1], "entry": args[2], "amount": amount }))
+        }
         Some("logins") => Req::Get("/v1/logins".into(), None),
         Some("browse") if args.len() >= 2 => {
             let (mut steps, mut site, mut goal, mut session) = (Vec::new(), String::new(), String::new(), env_session());

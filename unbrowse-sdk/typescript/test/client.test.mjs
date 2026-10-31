@@ -384,6 +384,8 @@ test("every primitive the node has is reachable from the SDK", async () => {
     cards: () => node.cards(),
     call: () => node.call("hn-search", { q: "x" }),
     whoami: () => node.whoami(),
+    candidates: () => node.candidates(),
+    verify: () => node.verify("0x01", "0x02", 1),
     report: () => node.report({ kind: "wrong_data", summary: "x", expected: "x", got: "y" }),
   };
   for (const p of manifest.primitives) {

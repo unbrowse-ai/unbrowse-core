@@ -376,6 +376,8 @@ class ClientTest(unittest.TestCase):
             "cards": node.cards,
             "call": lambda: node.call("hn-search", {"q": "x"}),
             "whoami": node.whoami,
+            "candidates": node.candidates,
+            "verify": lambda: node.verify("0x01", "0x02", 1),
             "report": lambda: node.report("wrong_data", "x", "x", "y"),
         }
         for p in manifest["primitives"]:

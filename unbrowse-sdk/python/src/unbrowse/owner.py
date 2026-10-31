@@ -57,6 +57,14 @@ class UnbrowseOwner(OwnerCommands):
         settings["max_fetch_usdc"] = usdc
         return self.save_settings(settings)  # type: ignore[arg-type]
 
+    def set_auto_stake(self, unb: float) -> wire.Settings:
+        """Earn from routes I use (spec §74): the most UNB of the bond the node stakes on the routes its agents pay for, or
+        pick to verify; 0 turns it off, the default. The stake is backing: a fraud proof on an entry the agents checked
+        through can take it and mark the wallet (``backing()`` lists what it backs, and says so)."""
+        settings: Dict[str, Any] = dict(self.settings())
+        settings["auto_stake_unb"] = unb
+        return self.save_settings(settings)  # type: ignore[arg-type]
+
     def frame(self, walk: str = "") -> bytes:
         """The latest picture of a walk as JPEG bytes; the newest walk's when ``walk`` is left out."""
         res = _send(self.base_url, self._token, "GET", f"/owner/frame?walk={urllib.parse.quote(walk, safe='')}", None, self.timeout, raw=True)
