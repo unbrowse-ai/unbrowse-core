@@ -250,14 +250,16 @@ fn named_by_env(mut f: NetworkFile, net: &arc::Network, var: impl Fn(&str) -> Op
 }
 
 fn read_network_file(net: &arc::Network, home: &Path, shipped: &str) -> Result<NetworkFile, String> {
-    let (text, from) = match std::fs::read(home) {
-        Ok(t) => (t, home.display().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (shipped.as_bytes().to_vec(), format!("the built-in networks/{}.json", net.name)),
+    // The owner's copy is a file the node keeps, so one read forward leaves its old bytes beside it; the built-in one
+    // is part of the build.
+    let (read, from) = match std::fs::read(home) {
+        Ok(t) => (unbrowse_files::NETWORK.read_from(home, &t), home.display().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (unbrowse_files::NETWORK.read(shipped.as_bytes()), format!("the built-in networks/{}.json", net.name)),
         Err(e) => return Err(format!("{} doesn't read ({e})", home.display())),
     };
-    let f: NetworkFile = unbrowse_files::NETWORK.read(&text).map_err(|r| match r {
-        unbrowse_files::Refusal::Newer { .. } => r.message(Path::new(&from)),
+    let f: NetworkFile = read.map_err(|r| match r {
         unbrowse_files::Refusal::Unreadable(e) => format!("{from} doesn't read ({e}); fix or remove it"),
+        r => r.message(Path::new(&from)),
     })?;
     let chain_ids = std::iter::once(f.chain_id).chain(f.deployment.as_ref().map(|d| d.chain_id));
     if let Some(other) = chain_ids.into_iter().find(|id| *id != net.chain_id) {

@@ -157,7 +157,7 @@ pub fn load_kept<T: DeserializeOwned>(path: &Path, format: &unbrowse_files::Form
     if file.take(MAX_KEPT_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_KEPT_BYTES {
         return vec![];
     }
-    format.read::<Vec<T>>(&bytes).map(|items| items.into_iter().take(MAX_KEPT).collect()).unwrap_or_default()
+    format.read_from::<Vec<T>>(path, &bytes).map(|items| items.into_iter().take(MAX_KEPT).collect()).unwrap_or_default()
 }
 
 /// Keeps `items` at `path`, whole or not at all: written beside it and renamed over it, so a node stopped mid-write

@@ -452,7 +452,7 @@ const KEPT: &str = "kept-manifest.json";
 fn kept_manifest(key: &str, dir: &Path) -> Option<Manifest> {
     let (m, sig) = match std::fs::read(dir.join(KEPT)) {
         Ok(text) => {
-            let k: KeptManifest = unbrowse_files::KEPT_MANIFEST.read(&text).ok()?;
+            let k: KeptManifest = unbrowse_files::KEPT_MANIFEST.read_from(&dir.join(KEPT), &text).ok()?;
             (hex::decode(k.manifest).ok()?, k.sig)
         }
         Err(_) => (std::fs::read(dir.join("manifest.json")).ok()?, std::fs::read_to_string(dir.join("manifest.sig")).ok()?),
