@@ -1534,10 +1534,13 @@ pub fn start(version: &str, dev: bool, node_name: &str) {
     let wake = Arc::new(tokio::sync::Notify::new());
     let _ = WAKE.set(wake.clone());
     tokio::spawn(async move {
-        // Once the node is up, then on every report the node queues itself, and every quarter hour.
+        // Once the node is up, then on every report the node queues itself, and every quarter hour. Nothing is sent
+        // until the owner has signed in: a local node sends nothing (R1.35), and what it queued waits.
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
-            flush(&cfg, store::now()).await;
+            if crate::link::signed_in_now().is_some() {
+                flush(&cfg, store::now()).await;
+            }
             let _ = tokio::time::timeout(Duration::from_secs(900), wake.notified()).await;
         }
     });
