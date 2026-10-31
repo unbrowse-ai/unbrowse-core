@@ -715,8 +715,9 @@ pub(crate) struct Checked {
     stake: chain::RouteStake,
 }
 
-/// Checks route `id` now (R6.27): a paid fetch of another identity's entry on it, at its price, made by this node's
-/// first agent key and claimed by this node itself at once, so no payee can hold the check back (R6.29).
+/// Checks route `id` now (R6.27): a paid fetch of another identity's entry on it, at least at the price its signed
+/// listing lists, made by this node's first agent key and submitted by this node itself at once through the court's
+/// `check`, carrying that listing and its terms, so no payee can hold the check back (R6.29).
 async fn check_route(node: St<'_>, id: String) -> Result<Checked, String> {
     run_check(&node, &id).await
 }
@@ -740,10 +741,17 @@ pub(crate) async fn run_check_through(node: &Arc<Node>, id: &str, through: alloy
     if !ev.live {
         return Err("the route's entry is delisted".into());
     }
-    let a = agents::list().into_iter().find(|a| !a.revoked).ok_or("no agent key to pay with: make one first")?;
+    // The key that lasts longest (zero never expires): one that has expired pays nobody, and a provider refuses it.
+    let a = agents::list()
+        .into_iter()
+        .filter(|a| !a.revoked)
+        .max_by_key(|a| if a.expires == 0 { u64::MAX } else { a.expires })
+        .ok_or("no agent key to pay with: make one first")?;
+    // The entry's signed listing: the check carries it, and the fetch pays at least the price it lists.
+    let listed = share::listing_of(node, through).await?;
     api::call_entry(node, &a, &entry, HashMap::new(), "", true).await.map_err(|(_, m)| m)?;
     let epoch = chain::current_epoch(&node.chain).await?;
-    let claim = chain::claim(&node.chain, node.key()?, a.index, epoch, chain::ClaimWhen::Now).await?;
+    let claim = chain::check_lines(&node.chain, node.key()?, a.index, epoch, through, &listed.proven.listing).await?;
     let stake = chain::route_stake(&node.chain, node.key()?, id).await?;
     Ok(Checked { route: id.to_string(), entry, claim, stake })
 }
@@ -760,8 +768,9 @@ async fn verify_pass(node: &Arc<Node>) {
         let mut book = autostake::load();
         // Checked through the entry the agent picked, if it picked the route, else the route's own.
         let through = book.picks.get(&format!("{key:#x}")).and_then(|p| p.entry.parse().ok()).unwrap_or(key);
-        let price = match chain::entry_by_hash(&node.chain, through).await {
-            Ok(Some((_, e))) => e.fee,
+        // A check pays the fee, never under the listed price (R6.29).
+        let price = match share::listing_of(node, through).await {
+            Ok(v) => v.fee,
             _ => continue,
         };
         // What this stake can expect from the pool over the next window, from what a unit of stake earned over the last.

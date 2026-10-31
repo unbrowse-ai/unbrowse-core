@@ -55,7 +55,7 @@ sol!(
 );
 sol! {
     /// What the node calls of the fraud court (`FraudCourt`, made by RouteStakes's own constructor, so its code is part
-    /// of RouteStakes's): committed proofs, the vote and `markBroken`.
+    /// of RouteStakes's): committed proofs, the vote, `markBroken`, and checks that carry the entry's signed listing.
     #[sol(rpc)]
     #[allow(clippy::too_many_arguments)]
     interface FraudCourt {
@@ -68,6 +68,26 @@ sol! {
             string supersedes;
             bytes32 terms;
         }
+        struct Voucher {
+            address payer;
+            address agent;
+            uint64 epoch;
+            uint256 cumulative;
+            bytes32 receiptsRoot;
+        }
+        struct Line {
+            uint256 index;
+            bytes32 entryId;
+            uint256 amount;
+            bool passed;
+            address[] holders;
+        }
+        function check(
+            Voucher calldata v, bytes calldata agentSig, Line calldata l, bytes32[] calldata proof, address staker,
+            bytes calldata stakerSig, Listing calldata listing, bytes calldata listingSig, bytes calldata terms
+        ) external;
+        function listedPrice(bytes32 entryId, Listing calldata l, bytes calldata sig, bytes calldata terms) external view returns (uint256);
+        function priceOf(bytes calldata terms) external pure returns (uint256);
         function commit(bytes32 c) external;
         function reveal(Listing calldata a, bytes calldata sigA, Listing calldata b, bytes calldata sigB) external;
         function markBroken(string calldata routeId, uint64 version) external;
@@ -1741,8 +1761,9 @@ pub fn route_key(route_id: &str) -> Result<FixedBytes<32>, String> {
 }
 
 /// This wallet's stake on a route: UNB staked (warm or not), whether any counts now, USDC its stake has earned there
-/// to collect, the epoch of its last check and the one its stake lapses at (zero: never checked), the entry that check
-/// went through, and stake taken off and cooling (R6.24 to R6.27).
+/// to collect, the epoch of its last check and the one its stake lapses at (zero: never checked), the entries its checks
+/// on the route went through in the last `route_pool.check_every` epochs (a fraud proof about any of them reaches its
+/// stake, R6.31), and stake taken off and cooling (R6.24 to R6.27).
 #[derive(Clone, Default, Serialize)]
 pub struct RouteStake {
     pub staked: f64,
@@ -1750,7 +1771,7 @@ pub struct RouteStake {
     pub earned: f64,
     pub last_check: u64,
     pub lapse: u64,
-    pub via: String,
+    pub checked: Vec<String>,
     pub cooling: f64,
     pub cool_until: u64,
 }
@@ -1763,16 +1784,47 @@ pub async fn route_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: 
     let id = route_key(route_id)?;
     let v = st.stakeOf(id, me).call().await.map_err(|e| e.to_string())?;
     let c = st.checkOf(id, me).call().await.map_err(|e| e.to_string())?;
+    let now: u64 = st.epoch().call().await.map_err(|e| e.to_string())?;
     Ok(RouteStake {
         staked: unb_f(v.staked),
         counts: v.counted,
         earned: d.usdc_f(v.earned),
         last_check: c.lastCheck,
         lapse: c.lapse,
-        via: format!("{:#x}", c.via),
+        checked: checked_through(&p, &st, d.block, id, me, now).await?.iter().map(|e| format!("{e:#x}")).collect(),
         cooling: unb_f(c.cool),
         cool_until: c.coolUntil,
     })
+}
+
+/// The entries `who`'s checks on route `r` went through in the last `CHECK_EVERY` epochs, from its `Checked` events and
+/// the record the stakes keep per entry (R6.31): what a fraud proof could reach its stake there by.
+async fn checked_through<P: Provider>(
+    p: &P,
+    st: &RouteStakes::RouteStakesInstance<&P>,
+    from: u64,
+    r: FixedBytes<32>,
+    who: Address,
+    now: u64,
+) -> Result<Vec<FixedBytes<32>>, String> {
+    use alloy::sol_types::SolEvent;
+    let f = alloy::rpc::types::Filter::new()
+        .address(*st.address())
+        .event_signature(RouteStakes::Checked::SIGNATURE_HASH)
+        .topic1(who.into_word())
+        .topic2(r);
+    let mut out = Vec::new();
+    for l in logs(p, f, from, None).await? {
+        let Ok(ev) = RouteStakes::Checked::decode_log(&l.inner) else { continue };
+        if out.contains(&ev.entry) {
+            continue;
+        }
+        // Kept as `epoch + CHECK_EVERY`: past now, the check is within the window.
+        if st.seenOf(r, who, ev.entry).call().await.map_err(|e| e.to_string())?.last > now {
+            out.push(ev.entry);
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a verifier should check `r` now (R6.27, R6.35): stake never checked gets its first check; stake that would
@@ -2073,19 +2125,29 @@ pub async fn fraud_reveal(chain: &Chain, keys: &(dyn KeyStore + Sync), pr: &Proo
     Ok(tx)
 }
 
-/// Freezes, for the open proofs on a route, every backer the proof reaches (anyone may): its stake whose last check
-/// went through the fraudulent entry. Answers how many backers it judged.
+/// Freezes, for each proof on a route whose vote still runs, every backer the proof reaches (anyone may): its stake on
+/// the route, when one of its checks in the window before the fraud went through the fraudulent entry, whatever its
+/// later checks went through (R6.31). Answers how many it froze.
 pub async fn register_backers(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<u32, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let st_addr = stakes_of(&p, &d).await?;
     let st = RouteStakes::new(st_addr, &p);
     let r = route_key(route_id)?;
+    let now: u64 = st.epoch().call().await.map_err(|e| e.to_string())?;
+    let proofs = st.proofsOn(r, FixedBytes::ZERO).call().await.map_err(|e| e.to_string())?.count;
+    let stakers = route_stakers(&p, st_addr, d.block, r).await?;
     let mut n = 0;
-    for w in route_stakers(&p, st_addr, d.block, r).await? {
-        if st.frozenOf(r, 0, w).call().await.map_err(|e| e.to_string())?.pending {
-            send!(st.register(r, w), "freezing a backer");
-            n += 1;
+    for k in 1..=proofs {
+        let pr = st.proofOf(r, k).call().await.map_err(|e| e.to_string())?;
+        if pr.state != 0 || pr.until <= now {
+            continue;
+        }
+        for &w in &stakers {
+            if st.frozenOf(r, k, w).call().await.map_err(|e| e.to_string())?.pending {
+                send!(st.register(r, w, k), "freezing a backer");
+                n += 1;
+            }
         }
     }
     Ok(n)
@@ -2725,6 +2787,70 @@ pub fn line_leaf(l: &LeanSettlement::Line) -> FixedBytes<32> {
     use alloy::sol_types::SolValue;
     let packed: Vec<u8> = l.holders.iter().flat_map(|h| h.into_word().0).collect();
     keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed)).abi_encode_params()))
+}
+
+/// Submits this node's own passed, unclaimed lines on `entry` in agent `agent`'s stream for `epoch` as checks (R6.29):
+/// each through the court's `check`, which claims it for its payees exactly as a claim does and counts it as this
+/// wallet's check on the entry's route, carrying the entry's signed listing `listing` and its terms in full, so the
+/// contract reads the listed price from them. A line under that price, or one the court refuses, is left for the
+/// ordinary claim pass. Answers the last transaction sent.
+pub async fn check_lines(
+    chain: &Chain,
+    keys: &(dyn KeyStore + Sync),
+    agent: u32,
+    epoch: u64,
+    entry: FixedBytes<32>,
+    listing: &crate::listing::SignedListing,
+) -> Result<Option<String>, String> {
+    let _claiming = CLAIMING.lock().await;
+    let d = chain.deployed()?;
+    let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
+    let lines: Vec<Receipt> = receipts(agent, epoch)?.into_iter().take(run.lines.len()).collect();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
+    let court = FraudCourt::new(st.court().call().await.map_err(|e| e.to_string())?, &p);
+    let terms = alloy::primitives::Bytes::from(listing.terms_bytes());
+    let l = FraudCourt::Listing {
+        routeId: listing.route_id.clone(),
+        site: listing.site.clone(),
+        contentId: listing.content_id.clone(),
+        agentId: listing.agent_id.clone(),
+        version: listing.version,
+        supersedes: listing.supersedes.clone().unwrap_or_default(),
+        terms: listing.terms_hash(),
+    };
+    let lsig = sig_bytes(&listing.sig)?;
+    let price = court.listedPrice(entry, l.clone(), lsig.clone(), terms.clone()).call().await.map_err(|e| format!("the entry's signed listing lists no price a check can be held to: {e}"))?;
+    // This wallet links its own payer wallet to itself: the payer is the staker (§73.5 item 5).
+    let digest = st.payerDigest(me, me).call().await.map_err(|e| e.to_string())?;
+    let staker_sig = alloy::primitives::Bytes::from(owner_signer(keys)?.sign_hash_sync(&digest).map_err(|e| e.to_string())?.as_bytes().to_vec());
+    let v = &run.voucher;
+    let fv = FraudCourt::Voucher { payer: v.payer, agent: v.agent, epoch: v.epoch, cumulative: v.cumulative, receiptsRoot: v.receiptsRoot };
+    let mut tx = None;
+    let mut done = Vec::new();
+    for i in 0..lines.len() {
+        let r = &run.lines[i];
+        if !lines[i].passed || lines[i].claimed || r.entryId != entry || r.amount < price {
+            continue;
+        }
+        let fl = FraudCourt::Line { index: r.index, entryId: r.entryId, amount: r.amount, passed: r.passed, holders: r.holders.clone() };
+        let call = court.check(fv.clone(), run.sig.clone(), fl, run.proofs[i].clone(), me, staker_sig.clone(), l.clone(), lsig.clone(), terms.clone());
+        if call.call().await.is_err() {
+            continue;
+        }
+        tx = Some(send!(call, "checking the route"));
+        done.push(i);
+    }
+    edit_receipts(agent, epoch, |all| {
+        for &i in &done {
+            if let Some(r) = all.get_mut(i) {
+                r.claimed = true;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(tx)
 }
 
 /// One line as a batch of one, the one way Settlement takes a single line (`claimBatch`).
