@@ -11,7 +11,8 @@ finds the rest through a Kademlia table keyed by site, and each route's body by 
 | `admission` | Which peers count: the registry lists the peer ID under the identity it names, and the peer sits where that identity's node must |
 | `body` | Route bodies as opaque bytes: the key a body's providers are recorded under, `/unbrowse/body/<content id>`, and `/unbrowse/body/1`, where a caller asks a provider for one and pays for it |
 | `providers` | Which of a body's providers a caller still tries: one that failed is set aside for that body on the doubling schedule, `min(2^(k-1), 32)` epochs on its `k`-th failure; kept on disk across restarts (`Providers::open`, `load_kept`, `save_kept`) |
-| `node` | The running swarm, and the handle the node uses: `provide` a site, `find` a site's listings; `provide_body`, `find_body_providers`, `fetch_body`; `stop`, a clean goodbye; the table's own liveness check |
+| `tower` | `/unbrowse/tower/1`: a node hands a peer one stream's signed running voucher and lines, as opaque bytes, for the peer to claim if the node doesn't; the peer's node keeps them through the `Towers` trait (`Net::start_with`) or says why not (`HandError::Refused`). 256 KiB a hand-over, 8 checked at once, each peer a burst of 16 then one every 5 s |
+| `node` | The running swarm, and the handle the node uses: `provide` a site, `find` a site's listings; `provide_body`, `find_body_providers`, `fetch_body`; `hand_over`; `stop`, a clean goodbye; the table's own liveness check |
 
 ## How a lookup runs
 

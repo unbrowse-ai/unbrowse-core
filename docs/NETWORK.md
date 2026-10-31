@@ -32,7 +32,7 @@ page.
 
 ## 1. The swarm and its protocols
 
-`Net::start_with_bodies` (`crates/net/src/node.rs`) builds one libp2p 0.57 swarm under the node's Ed25519 key. The
+`Net::start_with` (`crates/net/src/node.rs`) builds one libp2p 0.57 swarm under the node's Ed25519 key. The
 transports are TCP with Noise and Yamux, and QUIC. Connections idle for 120 s are closed.
 
 | Protocol | Name | What it carries | Bounds |
@@ -42,6 +42,7 @@ transports are TCP with Noise and Yamux, and QUIC. Connections idle for 120 s ar
 | Hello | `/unbrowse/hello/1` | the peer's `Claim`: its identity and which of the identity's nodes it is (`index`) | 4 KiB each way |
 | Listings | `/unbrowse/listings/1` | a site's signed listings, JSON | ask 4 KiB, answer 256 KiB, §5 |
 | Body | `/unbrowse/body/1` (`BODY_PROTOCOL`) | one body by content id, with its payment, raw bytes | §6 |
+| Tower | `/unbrowse/tower/1` (`TOWER_PROTOCOL`) | one stream's signed running voucher and passed lines, handed to a watchtower, raw bytes (JSON `PaidLine`s to the node) | 256 KiB a hand-over; answer 1 byte and a reason of at most 512; 8 checked at once; each peer a burst of 16, then one every 5 s; §14 |
 | Leaving | `/unbrowse/leaving/1` | a stopping node's signed goodbye, JSON (§4a) | 4 KiB each way; answered within `goodbye_within` |
 | Ping | libp2p's | a liveness check on every connection as it opens and every `check_after` (§4a) | `ping_timeout` 10 s; holds no connection open |
 | AutoNAT | libp2p's | dial-back probes | §9 |
@@ -54,7 +55,7 @@ and announced again every 20 minutes (`provider_ttl`, `provider_refresh`, R7.18)
 inserts filtered (`StoreInserts::FilterBoth`), so neither happens until admission (§2) says yes.
 
 The node-side handle is `Net`: `provide(site)`, `find(site)`, `provide_body`, `stop_providing_body`,
-`find_body_providers`, `fetch_body`, `admit`, `table`, `published`, `stop` (a clean goodbye, §4a), and for checks and
+`find_body_providers`, `fetch_body`, `hand_over`, `admit`, `table`, `published`, `stop` (a clean goodbye, §4a), and for checks and
 tests `recorded_site_providers`, `recorded_body_providers`, `load` and `vanish` (an exit that says nothing). `peers::start` makes it and puts it in `Node::net`.
 
 ---
@@ -515,4 +516,34 @@ each other's route by site) and `erc8004 -- --ignored` (one identity per owner).
 - One identity with several nodes publishing at once: the node writes index 0 of its identity's metadata.
 - Holding by DHT position: holding takes routes for sites the node already touches (§26, §53).
 - Receipts still go to the contributor's node over HTTP, found through the node ads folder on this machine
-  (`network::send_receipt`). On another machine the receipt doesn't arrive, and the payer's own claim pays the line.
+  (`network::send_receipt`). On another machine the receipt doesn't arrive, and the payer's own claim pays the line,
+  or, if the payer's node is away, its watchtowers do (§14).
+
+---
+
+## 14. Watchtowers
+
+A voucher for epoch e can be claimed only through e + 1, and receipt lines live on the payer's machine, so a payer whose
+node is off for two epochs would lose the contributor, the site and the server what its lines pay. A claim is
+authorised by the agent's signature on the voucher, never by who sends it (`claimBatch` checks no sender and pays the
+lines' own payees), so any node may submit one (R3.28). This is Lightning's watchtower (`app/src/watchtower.rs`,
+`crates/net/src/tower.rs`).
+
+- **Hand over.** Each pass of the claim loop, `watchtower::hand_over` takes every agent's stream for this epoch and the
+  last (`chain::stream`: the signed running voucher and each passed, unclaimed line with its proof) and, if it has
+  changed since it was last handed over, hands it in parts of 128 lines to the site's sponsor (`{site}/tower/v1`, on a
+  live network) and to the first two peers of distinct identities in the routing table (`Net::hand_over`). A node
+  stopped mid-epoch has handed over every line it signed up to its last pass.
+- **Hold.** Every node is a watchtower for its peers (`watchtower::Watch`, the `Towers` the network is started with),
+  except one in light mode. A hand-over is one stream; `chain::check_stream` checks the agent's signature under
+  Settlement's domain, each line's proof, that it passed and is within its voucher's total, that the window is open and
+  that the payer authorised the agent. The store (`watching.json`) holds 4,096 lines, 512 for any one payer; the same
+  line under a newer voucher replaces the one held, and lines past their window are let go.
+- **Claim.** `watchtower::claim_watched`, in the claim loop, does nothing until the last quarter of the window's last
+  epoch (`watchtower::due`, `TOWER_LEAD`), after the payer's claim (the first pass of e + 1) and the serving node's (half
+  way through it). Then it claims what is still unclaimed from its own gas, only when that gas is no more than the
+  lines pay out. A line already claimed is seen spent and let go without a transaction.
+
+A tower can only cause a claim. It can't redirect a payment or change a line: the contract checks the signature and
+the proof. Tested on Anvil (`watchtower::tests::a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes`)
+and, for the sponsor's tower, in unbrowse-landing's `test/tower.test.mjs`.
