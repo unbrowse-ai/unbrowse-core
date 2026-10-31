@@ -44,8 +44,8 @@ contract SettlementHandler is Test {
     /// The routes the entries are listed for: each entry is listEntry's, under its route's key, so its contributor's
     /// signed listing of the route prices it (R6.29).
     string[3] public routeIds = ["inv-route-0", "inv-route-1", "inv-route-2"];
-    /// The contributors' owner keys, and the listed price in their listings: half a USDC, so some of the verifier's lines
-    /// are under it.
+    /// The contributors' owner keys. Their listings list one unit, so every line the verifier pays is a check, as every
+    /// one was before checks carried the listing (the price a check is held to is tested on its own, in Listings.t.sol).
     uint256[3] internal _contribPks;
 
     /// The next unused line index under the current epoch's vouchers.
@@ -281,6 +281,9 @@ contract SettlementHandler is Test {
 
     function topUp(uint256 who, uint256 amount) external {
         address w = wallets[who % 6];
+        // The two contributors that start empty are topped up only once a claim has withheld into a bond, so every run
+        // withholds: a top-up that filled both first would leave nothing for a claim to withhold.
+        if (withheldClaims == 0 && (w == wallets[1] || w == wallets[2])) return;
         amount = bound(amount, 1, 20 ether);
         unb.faucet(w, amount);
         vm.prank(w);
@@ -320,6 +323,8 @@ contract SettlementHandler is Test {
     /// so every run has stake that passes the gate and earns from a pool; the other contributors and the servers leave.
     function leave(uint256 who) external {
         address w = wallets[1 + who % 5];
+        // As for top-ups: the contributors that start empty stay until a claim has withheld into a bond.
+        if (withheldClaims == 0 && (w == wallets[1] || w == wallets[2])) return;
         _unstakeAll(w);
         // Stake taken off cools for the unbonding delay before the bond may leave (R6.24). The run's first leaving
         // waits it out and frees it, so every run has one; later ones leave only when nothing is cooling.
@@ -389,6 +394,13 @@ contract SettlementHandler is Test {
     /// Wallets collect what their stake earned on the routes: a claim, withheld and vested like any other. Each wallet
     /// with anything to collect on a route does, starting from a random one.
     function collect(uint256 seed) external {
+        uint256 before = _contributorsFilled();
+        _collect(seed);
+        // Pool earnings collected are a claim (R6.26), withheld from like any.
+        if (_contributorsFilled() > before) withheldClaims += 1;
+    }
+
+    function _collect(uint256 seed) private {
         RouteStakes st = s.stakes();
         for (uint256 k; k < 21; ++k) {
             uint256 j = (seed % 21 + k) % 21;
@@ -462,22 +474,19 @@ contract SettlementHandler is Test {
         }
     }
 
-    /// The verifier pays for one line on a route and claims it itself: through the court, carrying the entry's signed
-    /// listing and its terms, its check when it paid at least the listed price (R6.29); under it, a plain claim.
+    /// The verifier pays for one line on a route and claims it itself through the court, carrying the entry's signed
+    /// listing and its terms: its check (R6.29).
     function verify(uint256 route, uint256 amount) external {
         uint64 e = s.epoch();
         amount = bound(amount, 1, 5 * ONE);
         (uint256 balance,,) = s.account(verifier);
         if (balance < amount) return;
         uint256 i = route % 3;
-        LeanSettlement.Line memory l =
-            LeanSettlement.Line(1_000_000 + _nextIndex[e]++, entries[i], amount, true, new address[](0));
-        if (amount >= ONE / 2) {
-            _courtCheck(e, i, l);
-            checks += 1;
-        } else {
-            _check(e, l);
-        }
+        uint256 before = _contributorsFilled();
+        _courtCheck(e, i, LeanSettlement.Line(1_000_000 + _nextIndex[e]++, entries[i], amount, true, new address[](0)));
+        checks += 1;
+        // A check is a claim like any: when it withholds into a contributor's bond, the run has done that too.
+        if (_contributorsFilled() > before) withheldClaims += 1;
     }
 
     /// One line alone under its voucher (its leaf is the root).
@@ -496,15 +505,9 @@ contract SettlementHandler is Test {
         return abi.encodePacked(sr, ss, sv);
     }
 
-    /// The listing's terms in full, listing half a USDC.
-    function _terms() private view returns (bytes memory) {
-        return bytes(
-            string.concat(
-                '{"description":"a route","price":{"amount":"',
-                vm.toString(ONE / 2),
-                '","currency":"USDC","kind":"detail_fee"},"response":null}'
-            )
-        );
+    /// The listing's terms in full, listing one unit.
+    function _terms() private pure returns (bytes memory) {
+        return '{"description":"a route","price":{"amount":"1","currency":"USDC","kind":"detail_fee"},"response":null}';
     }
 
     /// The line, submitted through the court's `check` by the verifier that paid it, with entry `i`'s signed listing.
@@ -520,19 +523,6 @@ contract SettlementHandler is Test {
         FraudCourt court = st.court();
         vm.prank(verifier);
         court.check(v, sig, l, new bytes32[](0), verifier, stakerSig, listing, lsig, terms);
-    }
-
-    /// The line, claimed by the verifier that paid it with no listing: a claim, not a check.
-    function _check(uint64 e, LeanSettlement.Line memory l) private {
-        (LeanSettlement.Voucher memory v, bytes memory sig) = _voucher(e, l);
-        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
-        vs[0] = v;
-        bytes[] memory sigs = new bytes[](1);
-        sigs[0] = sig;
-        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = l;
-        vm.prank(verifier);
-        s.claimBatch(vs, sigs, ls, new bytes32[][](1));
     }
 
     /// A delegator delegates to one of the wallets (R6.30): the first contributor or the verifier, whose bonds are full.
