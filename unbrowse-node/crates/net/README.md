@@ -72,9 +72,9 @@ table and its provider records are dropped.
 ## Joining
 
 The saved routing table first; the registry's seeds only if none of those peers counts any more; then a lookup of the
-node's own ID, which fills its buckets. Every dial the node makes opens a port of its own, so two nodes that dial each
-other at the same moment, as nodes that boot together do, get two connections rather than one neither can secure. The registry is a trait: the node implements it with ERC-8004 identities and
-their metadata (`app/src/erc8004.rs`), and with a folder of node ads on a devnet that forks nothing.
+node's own ID, which fills its buckets. Every dial the node makes, and every dial the table and the request
+protocols make by peer, opens a port of its own, so two nodes that dial each other at the same moment, as nodes that
+boot together do, get two connections rather than one neither can secure.
 
 ## Being reached
 

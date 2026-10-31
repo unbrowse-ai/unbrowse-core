@@ -145,7 +145,12 @@ There is no bootstrap list (R7.24). `join` and `first_contact` (`node.rs`) run a
    it on the same schedule and dial each other at the same moment, so every dial the node makes opens a port of its
    own (`allocate_new_port`): dialled from the port each listens on, the two dials would be one TCP connection opened
    from both ends, which neither side can secure, and every retry would collide again.
-4. Bootstrap: a lookup of the node's own ID, which fills its buckets.
+4. Bootstrap: a lookup of the node's own ID, which fills its buckets. Nodes that boot together and first meet the one
+   that dialled them all meet each other here, through the table, on one schedule, so the table's own dials cross too.
+   Every dial a behaviour asks for by peer (Kademlia's, and the request protocols' to a peer not connected) also opens
+   a port of its own (`dial::OwnPort`). From the listening port, one crossing would leave the pair's ports taken
+   (`AddrInUse`) for every later dial until the operating system let the dead connection go. Hole punching (DCUtR),
+   AutoNAT and the relay client still dial from the listening port, which hole punching needs.
 
 After that the node bootstraps again and saves its table 3 s later, then on a doubling wait up to every 10 minutes
 (`BOOTSTRAP_EVERY`). First contact ends at the first peer that counts, and that peer may not have met the others yet
@@ -211,7 +216,8 @@ notice is its public key, the peer it tells, the time, and its signature over th
 minutes of its own clock (`goodbye_from`), so nobody can say another node's goodbye or pass on one said to someone
 else. Then it drops every provider record it holds for that node, for every key (`said_goodbye`, from the keys it
 noted as it kept them, `State::recorded`), takes it out of the routing table and its admission, and answers
-`Unreachable` for it until it connects anew, its old connections gone, and is admitted again. The node then saves its
+`Unreachable` for it until it opens a connection after the goodbye and is admitted again. Its old connections need not
+have closed by then: a node that stops and starts again at once can connect before the peer has seen the old ones end. The node then saves its
 table and ends its swarm. Graceful stops: SIGTERM (a service stop, a logout), SIGINT, SIGHUP, and on Windows Ctrl-C,
 console close and shutdown (`main.rs` `stop_asked`); and an update's hand-over to the next release (`update::run`).
 The window's quit leaves the node running, by design.
