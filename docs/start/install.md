@@ -96,7 +96,7 @@ commands (`unbrowse agent new`, `vault`, `session`, `wallet restore` and the res
 - **What happens at start**, in order: [ARCHITECTURE.md §5](../ARCHITECTURE.md#5-runtime-agent-node-site-window).
 - **Pausing.** A paused node answers agents with HTTP 503, "the node is paused by its owner" (`api.rs` `do_goal`,
   `do_call`; `browse.rs`), and lists nothing by itself (`share.rs`). Pause and resume it in Settings.
-- **Restarting.** Stop it and start it again; there is no `unbrowse restart` ([OPERATIONS.md §10](../OPERATIONS.md#10-known-gaps)).
+- **Restarting.** `unbrowse restart` restarts the running node once no call is under way ([CLI.md §2](../CLI.md)).
 - **Staying current.** A release build updates itself; a build from source never does ([updates.md](../guides/updates.md)).
 
 ---

@@ -118,6 +118,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `the_table_matches_the_live_chains` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `arc_blocks_are_final_as_they_are_made` | `app/src/arc.rs` | every Arc RPC, read only | |
 | `a_node_with_no_gas_starts_through_the_sponsor` | `app/src/sponsor.rs` | Anvil, a stand-in registry and sponsor | free |
+| `a_node_with_no_settlement_is_alive_but_not_ready_and_does_not_serve` | `app/src/health.rs` | Anvil | free |
 | `one_erc8004_identity_per_owner` | `app/src/erc8004.rs` | Anvil and a stand-in registry | free |
 | `node_on_network_after_first_publish_fails` | `app/src/peers.rs` | the same | free |
 | `holding_on_chain_converges_to_held_json` | `app/src/peers.rs` | Anvil | free |
@@ -251,6 +252,11 @@ it on Linux and Windows.
 ## 7. The workers and the rest
 
 **Telemetry** (`unbrowse-telemetry`): `node --test test/*.test.mjs`, 9 tests, all passed.
+
+**The update metadata script** (`.github/scripts/updates.mjs`): `node --test .github/scripts/test/*.test.mjs`, 6 tests,
+with test keys from fixed seeds. It writes the fixture the node's `the_node_reads_the_metadata_the_release_script_signs`
+checks (`unbrowse-node/app/tests/fixtures/updates`); `UNBROWSE_WRITE_FIXTURES=1` writes it again. The release's dry run
+on a pull request runs it.
 
 **The landing site's worker** (the unbrowse-landing repository; its `README.md` has the detail): `npm test`, which is
 `node --import ./test/workers-stub.mjs --test test/*.test.mjs`. 34 tests in `worker.test.mjs`, `sponsor.test.mjs` and

@@ -93,12 +93,14 @@ ground for (`peers::key_for`). A node always runs as index 0 (`peers::INDEX`).
 
 **One owner is one source.** Several nodes of one identity answering a lookup count once (`Net::find`, `counted`).
 
-**The version gate.** Each release's signed manifest carries `min_version`, from
+**The version gate.** Each release's signed update targets carry `min_version`, from
 [`unbrowse-node/MIN_VERSION`](../unbrowse-node/MIN_VERSION) (13.0.0 now). A released node takes it as the network's
 minimum (`update::network_minimum`). Identify tells each peer the other's release; one older than the minimum, or one
 that doesn't say, is refused and disconnected, whatever its admission said, until Identify says it is new enough
 (`too_old`, `event_of`). A node that is itself older stays off the network until it has updated (`main.rs`
-`join_peers`, `update::below_minimum`). A build the release didn't make (`UNBROWSE_RELEASE` unset, as on a devnet)
+`join_peers`, `update::below_minimum`). Nor does a node join before its chain, Settlement and root key are ready
+(`health::to_join`), so it announces and serves nothing it couldn't be paid for; `GET /v1/health` says which part it
+waits on. A build the release didn't make (`UNBROWSE_RELEASE` unset, as on a devnet)
 takes any version.
 
 **The registry read is bounded.** Reading a peer's identity may take 30 s (`registry_timeout`). A read that times out
@@ -124,7 +126,10 @@ There is no bootstrap list (R7.24). `join` and `first_contact` (`node.rs`) run a
    registry before the others have said where they are, and find them once they have.
 4. Bootstrap: a lookup of the node's own ID, which fills its buckets.
 
-After that, every 10 minutes the node bootstraps again and saves its table. The table is saved whole or not at all
+After that the node bootstraps again and saves its table 3 s later, then on a doubling wait up to every 10 minutes
+(`BOOTSTRAP_EVERY`). First contact ends at the first peer that counts, and that peer may not have met the others yet
+when it is first asked; the early repeats bound how long nodes that boot together take to meet. A peer the table hears
+of that already counts but isn't in it (the table takes peers only by hand) is put back as soon as it is heard of. The table is saved whole or not at all
 (written beside the file and renamed over it), and an empty table is never saved. If the table empties, the node
 makes first contact again.
 
@@ -482,8 +487,8 @@ to answer with, 15 s when it has none (`api.rs` `NETWORK_WAIT`, `NETWORK_WAIT_AL
 **Peers that go offline** drop out of lookups as §4a describes: at once when they stop cleanly, within an hour when
 they crash, and a lookup never waits on one longer than `connect_timeout`.
 
-**Writes that must converge.** The saved peer table, the kept schedules (§4a) and the kept release manifest are written
-whole. Holds converge
+**Writes that must converge.** The saved peer table, the kept schedules (§4a) and the kept update metadata
+(`versions/trust.json`) are written whole. Holds converge
 with the chain (§8).
 
 The tests: `cargo test -p unbrowse-net` runs `tests/liveness.rs` (nodes booting together, a registry that stalls or
