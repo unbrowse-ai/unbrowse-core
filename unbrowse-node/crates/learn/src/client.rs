@@ -222,7 +222,13 @@ impl RouteClient {
         // chain runs instead — so the fast path only wins when it can, and a
         // route's side effects (a login POST that refreshes the session) are
         // only skipped when the minted values already answer.
-        if self.graph.steps.len() > 1 {
+        //
+        // A route that uploads, or sends an id made up for the call, has no target to run alone: the target names a
+        // file the earlier steps send, under an id they make, and alone it would name one the site never got.
+        let tied = self.graph.steps.iter().any(|s| {
+            matches!(s.body, Some(crate::graph::Body::Upload { .. })) || s.fields.iter().any(|f| matches!(f.class, crate::graph::Class::Fresh { .. }))
+        });
+        if self.graph.steps.len() > 1 && !tied {
             let mut target_only = self.graph.clone();
             let target = target_only.steps.pop().expect("steps.len() > 1");
             target_only.steps = vec![target];
@@ -534,7 +540,7 @@ impl Fetch for Runner {
             if plain.status >= 400 {
                 eprintln!("   [debug] step {} {} -> {} ({} bytes sent)",
                     req.exchange, req.url.path(), plain.status,
-                    req.body.as_deref().map_or(0, str::len));
+                    req.body.as_ref().map_or(0, Vec::len));
             }
             return Ok(plain);
         }
