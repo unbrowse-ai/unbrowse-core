@@ -636,7 +636,7 @@ test "routes say whether each is shared and why one waits; a route can be kept o
     try std.testing.expectEqualStrings("share_route {\"id\":\"r1\",\"on\":false}", a.store.lastLog());
 }
 
-test "a node that can't pay its gas offers the sign-up for sponsored actions; sharing is announced once" {
+test "a node that can't pay its gas says plainly what USDC it needs; sharing is announced once" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -650,33 +650,29 @@ test "a node that can't pay its gas offers the sign-up for sponsored actions; sh
     defer t.deinit();
     t.settle(1);
     try std.testing.expect(t.hasText("Sharing is on"));
-    try std.testing.expect(t.hasText("Sponsored start"));
-    try t.clickText("Get started: sign up for sponsored actions");
-    try std.testing.expectEqualStrings("link_start {}", a.store.lastLog());
-    a.store.busy_len = 0;
+    try std.testing.expect(t.hasText("USDC for your node"));
+    try std.testing.expect(t.hasText("needs about 0.05 USDC once, to register its identity"));
     try t.clickText("Got it");
     try std.testing.expect(std.mem.indexOf(u8, a.store.lastLog(), "\"share_notice_seen\":true") != null);
 }
 
-test "a node set up for sponsored actions shows its writes left and its deposit to make, and offers no sign-up" {
+test "a node whose agents pay others is told the deposit to send" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"funds\":null,\"site\":\"https://unbrowse.ai\",\"sponsor\":{\"enabled\":true,\"delegated\":true,\"writes\":3,\"writes_left\":1,\"deposit_floor_usdc\":0.5,\"deposited_usdc\":0,\"fund_usdc\":0.75}}");
+    a.store.put(.funding, "{\"live\":\"arc-testnet\",\"short\":{\"have\":0,\"need\":0.04,\"why\":\"no gas\",\"chain_id\":5042002},\"site\":\"https://unbrowse.ai\",\"identity_usdc\":0.05,\"deposit_floor_usdc\":0.5,\"deposited_usdc\":0,\"fund_usdc\":0.75}");
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null,\"funds\":null}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
     t.settle(1);
-    try std.testing.expect(t.hasText("Sponsored start"));
-    try std.testing.expect(t.hasText("1 of 3 sponsored writes left"));
-    try std.testing.expect(t.hasText("Send about 0.75 USDC of your own to this node: it deposits 0.50 of it as your call deposit, which stays yours, and keeps the rest for gas"));
-    try std.testing.expect(!t.hasText("Get started: sign up for sponsored actions"));
+    try std.testing.expect(t.hasText("USDC for your node"));
+    try std.testing.expect(t.hasText("Your agents pay others from a deposit: send about 0.75 USDC and the node deposits 0.50 of it, keeping the rest for gas."));
 }
 
-test "the node's address shows and copies with no Settlement deployed, from the wallet, the sidebar and the sponsored start" {
+test "the node's address shows and copies with no Settlement deployed, from the wallet, the sidebar and the USDC step" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -693,7 +689,7 @@ test "the node's address shows and copies with no Settlement deployed, from the 
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
     defer t.deinit();
     t.settle(1);
-    // The sponsored start on the overview names the address to fund, and the sidebar shows it shortened.
+    // The USDC step on the overview names the address to fund, and the sidebar shows it shortened.
     try std.testing.expect(t.hasText(me));
     try std.testing.expect(t.hasText("0x1234…5678"));
     try t.clickText("Copy address");

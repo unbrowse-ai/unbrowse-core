@@ -58,7 +58,7 @@ fn the_wallet_says_the_address_owner_network_and_gas() {
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
     assert!(s.contains(&format!("this node's address: {ADDRESS}")), "{s}");
-    assert!(s.contains("owner wallet: not linked"), "{s}");
+    assert!(s.contains("owner wallet: not signed in"), "{s}");
     assert!(s.contains("network: devnet"), "{s}");
     assert!(s.contains("gas: couldn't read it"), "{s}");
     assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
