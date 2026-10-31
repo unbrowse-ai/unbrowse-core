@@ -107,7 +107,7 @@ bond base price (§3).
 
 | Action | Call | Gas (measured) | ≈ USDC | Token | When | Sponsored |
 |---|---|---:|---:|---|---|---|
-| Allow Settlement to take USDC | `USDC.approve(max)` | 46,269 | 0.0012 | | Node, with the first deposit, in one batch (`chain::deposit`) | the first time |
+| Allow Settlement to take USDC | none: a deposit is pulled under USDC's EIP-3009 authorisation (`depositWithAuthorization`), so no `approve` is sent | 0 | 0 | | | never |
 | Deposit | `deposit(amount)` | 83,130 first, 48,930 after | 0.0021 / 0.0012 | the amount, Settlement USDC | Owner (window Wallet, `deposit`); the node, by itself, up to `deposit_floor_usdc` (`chain::top_up`, §5) | the first time |
 | Ask to withdraw | `requestWithdraw` | 70,363 | 0.0018 | | Owner; it waits 2 epochs (`WITHDRAW_DELAY`) | no |
 | Withdraw | `withdraw` | 47,131 | 0.0012 | the amount comes back | Owner, 2 epochs later | no |
@@ -350,7 +350,7 @@ A new owner on a live network holds no gas and no USDC. It is never sent USDC to
 gives it one thing (R9.17 to R9.20), and it can't leave as money:
 
 - **Its first three writes' gas** (R9.20): registering its node (`register`), setting its on-chain metadata
-  (`setMetadata` and `setAgentURI`, every key in one batch), and its first deposit (`approve` and `deposit`, one batch).
+  (`setMetadata` and `setAgentURI`, every key in one batch), and its first deposit (`depositWithAuthorization`, one call, no approval).
   Each is one relayed `UnbrowseAccount.execute`, and each kind is paid once, so three is the most. **After those the
   node pays its own gas**, for every write: listing, pricing, agent keys, claims, holds, republishing its addresses.
   The relay takes none of them. R1.7 lets any relayer submit a later write and be repaid by the writer in USDC; this
@@ -386,7 +386,7 @@ sequenceDiagram
     N->>W: relay 1: register
     N->>W: relay 2: its metadata, one batch
     Note over N: the owner sends the node USDC of their own
-    N->>W: relay 3: approve and deposit, one batch
+    N->>W: relay 3: depositWithAuthorization, one call
     W->>C: execute(calls, deadline, signature) at the node's address, each time
 ```
 
@@ -435,7 +435,8 @@ checked against Arc testnet's real registry on a fork (§8).
 | ERC-8004 IdentityRegistry (`arc::Network::identity`) | `register(string)` | `0xf2c298be` | registering its node |
 | | `setMetadata(uint256,string,bytes)` | `0x466648da` | its metadata (or beside the registration) |
 | | `setAgentURI(uint256,string)` | `0x0af28bd3` | its metadata (or beside the registration) |
-| Settlement's USDC | `approve(address,uint256)`, of Settlement only | `0x095ea7b3` | its first deposit |
+| Settlement | `depositWithAuthorization(address,address,uint256,uint256,bytes32,bytes)` | `0xebb77f1a` | its first deposit, with no approval |
+| Settlement's USDC | `approve(address,uint256)`, of Settlement only | `0x095ea7b3` | an older node's first deposit |
 | Settlement | `deposit(uint256)` | `0xb6b55f25` | its first deposit |
 
 Never a listing, a price, an agent key, a claim, a hold, a withdrawal, a bond, the escrow, a transfer, or an approval of
