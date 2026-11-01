@@ -139,10 +139,10 @@ fn kind_of(v: &Value) -> (&'static str, Option<String>) {
             } else {
                 "text"
             };
-            (kind, Some(cut(s, 48)))
+            (kind, Some(cut(s, 24)))
         }
         Value::Array(a) if a.is_empty() => ("empty", None),
-        Value::Array(a) => ("list", Some(cut(&Value::Array(a.iter().take(4).cloned().collect()).to_string(), 48))),
+        Value::Array(a) => ("list", Some(cut(&Value::Array(a.iter().take(3).cloned().collect()).to_string(), 24))),
         Value::Object(_) => ("object", None),
     }
 }
@@ -393,9 +393,32 @@ pub struct Shown {
 }
 
 /// The most left-out fields a reply lists.
-pub const MORE_LISTED: usize = 60;
+pub const MORE_LISTED: usize = 20;
 
 const ADD: &str = "data holds the fields in returned. To get others, call again with fields: the paths you want from more (a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer.";
+
+/// The records of `answer`'s lists that name one of `subject` (at the start of a word, any case), when some do and
+/// some don't: a page for one thing (`/prices/bitcoin`) answered by a list of every thing gets back its own.
+/// Lists that name none of them, or only them, are left as they are.
+pub fn about(answer: &Value, subject: &[String]) -> Value {
+    fn names(v: &Value, subject: &[String]) -> bool {
+        let text = v.to_string().to_lowercase();
+        subject.iter().any(|t| text.match_indices(t.as_str()).any(|(at, _)| at == 0 || !text[..at].chars().next_back().is_some_and(char::is_alphanumeric)))
+    }
+    match answer {
+        Value::Array(items) if items.len() >= 3 && items.iter().all(Value::is_object) => {
+            let kept: Vec<Value> = items.iter().filter(|i| names(i, subject)).cloned().collect();
+            if kept.is_empty() || kept.len() == items.len() {
+                Value::Array(items.iter().map(|i| about(i, subject)).collect())
+            } else {
+                Value::Array(kept)
+            }
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|i| about(i, subject)).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), about(v, subject))).collect()),
+        _ => answer.clone(),
+    }
+}
 
 /// The part of `answer` a call hands back: the whole of it when it is small or `asked_for` holds `*`; else the
 /// route's `defaults` and the fields the caller added in `asked_for`. A path the caller added that the answer
@@ -500,6 +523,17 @@ mod tests {
         // A small answer comes back whole.
         let (kept, s) = shown(&json!({"price": "1"}), &d, &[]);
         assert!(s.whole && kept == json!({"price": "1"}));
+    }
+
+    #[test]
+    fn a_page_for_one_thing_gets_its_own_records() {
+        let all = json!({"result": {"data": [{"symbol": "BTC", "name": "Bitcoin", "price": "1"}, {"symbol": "ETH", "name": "Ethereum", "price": "2"},
+            {"symbol": "WBTC", "name": "Wrapped Bitcoin", "price": "3"}, {"symbol": "DOGE", "name": "Dogecoin", "price": "4"}]}});
+        let got = about(&all, &["bitcoin".into()]);
+        // Bitcoin and Wrapped Bitcoin both name it; Ether and Dogecoin don't.
+        let names: Vec<&str> = got["result"]["data"].as_array().unwrap().iter().map(|r| r["symbol"].as_str().unwrap()).collect();
+        assert_eq!(names, ["BTC", "WBTC"], "{got}");
+        assert_eq!(about(&all, &["solana".into()]), all, "none named: left whole");
     }
 
     #[test]
