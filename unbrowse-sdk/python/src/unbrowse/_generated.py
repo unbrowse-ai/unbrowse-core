@@ -484,6 +484,11 @@ class LearnedRoute(TypedDict):
     write: bool
 
 
+class LeftNetwork(TypedDict):
+    tx: str
+    back_at: int
+
+
 class LinkMessage(TypedDict):
     message: str
     nonce: str
@@ -1177,6 +1182,7 @@ OWNER_WEB: Dict[str, str] = {
     "hold_route": "sent",
     "identity": "sent",
     "import_session": "never",
+    "leave": "sent",
     "link_message": "sent",
     "link_start": "sent",
     "link_status": "sent",
@@ -1395,6 +1401,10 @@ class OwnerCommands:
     def import_session(self, host: str) -> ImportSessionResult:
         """Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept."""
         return self.command("import_session", {"host": host})
+
+    def leave(self) -> LeftNetwork:
+        """Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves, so its whole bond comes back after the unbonding delay (claims.unbond), which the node collects by itself. Stake frozen by a fraud proof must be settled first."""
+        return self.command("leave")
 
     def link_message(self, owner: str) -> LinkMessage:
         """Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it."""
