@@ -7,7 +7,9 @@ import {V4UnbPool, V4PoolKey, IV4PoolManager} from "../../src/lean/V4UnbPool.sol
 import {USDC} from "../../src/lean/USDC.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {IIdentityRegistry, Listings} from "../../src/lean/Listings.sol";
-import {stakesFor} from "../utils/Stakes.sol";
+import {booksFor} from "../utils/Stakes.sol";
+import {RouteStakes} from "../../src/lean/RouteStakes.sol";
+import {Domains} from "../../src/lean/Domains.sol";
 import {Merkle} from "../utils/Merkle.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 
@@ -324,9 +326,9 @@ contract SettlementOnV4ForkTest is V4Fork {
     function setUp() public override {
         super.setUp();
         // The fork keeps its own clock: the hook refuses a swap timed before the pool launched.
+        (RouteStakes books, Domains dm) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         s = new LeanSettlement(
-            usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, adapter, TestZone.anchors(), ESCROW_WAIT,
-            IIdentityRegistry(address(0)), stakesFor(address(this), EPOCH)
+            usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, adapter, IIdentityRegistry(address(0)), books, dm
         );
         agent = vm.addr(agentPk);
         vm.startPrank(payer);

@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Vm} from "forge-std/Vm.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
+import {Domains} from "../../src/lean/Domains.sol";
 import {ISP1Verifier, SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 
 Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
@@ -22,4 +23,26 @@ function stakesFor(address deployer, uint64 epochLength) returns (RouteStakes) {
 function stakesWith(address deployer, uint64 epochLength, ISP1Verifier verifier, bytes32 program) returns (RouteStakes) {
     address next = VM.computeCreateAddress(deployer, VM.getNonce(deployer) + 1);
     return new RouteStakes(LeanSettlement(next), epochLength, verifier, program);
+}
+
+/// The route stakes and the domain proofs for the next contract `deployer` creates after them, as the node's
+/// `chain::deploy_as` makes them: the stakes, then the domains, then Settlement, which finds itself named by both.
+function booksFor(address deployer, uint64 epochLength, bytes memory anchors, uint64 escrowWait)
+    returns (RouteStakes, Domains)
+{
+    return booksWith(deployer, epochLength, new SP1MockVerifier(), LEAK_PROGRAM, anchors, escrowWait);
+}
+
+// The same, with the leak proof checked by `verifier` against `program`.
+function booksWith(
+    address deployer,
+    uint64 epochLength,
+    ISP1Verifier verifier,
+    bytes32 program,
+    bytes memory anchors,
+    uint64 escrowWait
+) returns (RouteStakes st, Domains dm) {
+    address next = VM.computeCreateAddress(deployer, VM.getNonce(deployer) + 2);
+    st = new RouteStakes(LeanSettlement(next), epochLength, verifier, program);
+    dm = new Domains(LeanSettlement(next), anchors, escrowWait, epochLength);
 }

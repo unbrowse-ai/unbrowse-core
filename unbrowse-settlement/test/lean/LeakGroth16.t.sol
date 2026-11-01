@@ -5,8 +5,10 @@ import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {FraudCourt} from "../../src/lean/FraudCourt.sol";
 import {Listings} from "../../src/lean/Listings.sol";
 import {SP1Verifier} from "../../src/lean/sp1/v6.1.0/SP1VerifierGroth16.sol";
-import {stakesWith} from "../utils/Stakes.sol";
+import {booksWith} from "../utils/Stakes.sol";
+import {Domains} from "../../src/lean/Domains.sol";
 import {ListingsBase} from "./Listings.t.sol";
+import {TestZone} from "./fixtures/TestZone.sol";
 
 /// A real leak proof (R6.15 (b)), made on 1 November 2026 by `unbrowse-leak-prover` (SP1 v6.10.0, Groth16, circuit
 /// v6.1.0) for a made-up body holding a made-up credential of pattern 5. The body is not here: only its
@@ -21,9 +23,9 @@ contract LeakGroth16Test is ListingsBase {
     SP1Verifier verifier;
 
     /// A court that checks proofs with SP1's real Groth16 verifier and the pinned leak program.
-    function _stakes() internal override returns (RouteStakes) {
+    function _books() internal override returns (RouteStakes, Domains) {
         verifier = new SP1Verifier();
-        return stakesWith(address(this), EPOCH, verifier, PROGRAM);
+        return booksWith(address(this), EPOCH, verifier, PROGRAM, TestZone.anchors(), 14);
     }
 
     /// SP1's verifier accepts the real proof, and what it costs to check one.

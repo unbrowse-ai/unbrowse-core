@@ -5,7 +5,8 @@ import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {FraudCourt} from "../../src/lean/FraudCourt.sol";
-import {stakesFor} from "../utils/Stakes.sol";
+import {booksFor} from "../utils/Stakes.sol";
+import {Domains} from "../../src/lean/Domains.sol";
 import {Listings, IIdentityRegistry} from "../../src/lean/Listings.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
@@ -13,6 +14,7 @@ import {UnbPool} from "../../src/lean/Pool.sol";
 import {Merkle} from "../utils/Merkle.sol";
 import {PosMerkle} from "../utils/PosMerkle.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
+import {FixedDNSSEC} from "../../src/lean/dnssec/FixedDNSSEC.sol";
 
 /// An ERC-8004 IdentityRegistry as far as listings read one: who owns an identity, and moving it.
 contract MockIdentityRegistry is IIdentityRegistry {
@@ -72,8 +74,8 @@ abstract contract ListingsBase is Test {
 
     /// The route stakes Settlement is made with, as the deployer's next contract but one; their court checks leak
     /// proofs with SP1's mock verifier unless a suite names another.
-    function _stakes() internal virtual returns (RouteStakes) {
-        return stakesFor(address(this), EPOCH);
+    function _books() internal virtual returns (RouteStakes, Domains) {
+        return booksFor(address(this), EPOCH, TestZone.anchors(), 14);
     }
 
     function setUp() public virtual {
@@ -87,7 +89,9 @@ abstract contract ListingsBase is Test {
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(SEED, SEED, 0, address(this));
-        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, TestZone.anchors(), 14, _registry(), _stakes());
+        IIdentityRegistry registry = _registry();
+        (RouteStakes books, Domains dm) = _books();
+        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, registry, books, dm);
         ls = s.listings();
         agent = vm.addr(AGENT_PK);
         alice = vm.addr(ALICE_PK);
@@ -472,7 +476,7 @@ contract ListingsTest is ListingsBase {
         l[0].site = "not a host/";
         pks[0] = ALICE_PK;
         Listings.Shown memory a = _post(l, pks)[0];
-        vm.expectRevert(LeanSettlement.BadDomain.selector);
+        vm.expectRevert(FixedDNSSEC.BadDomain.selector);
         ls.show(_one(a));
     }
 
