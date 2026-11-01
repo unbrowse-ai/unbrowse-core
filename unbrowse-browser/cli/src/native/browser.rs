@@ -969,6 +969,19 @@ impl BrowserManager {
         self.client
             .send_command_no_params("Network.enable", Some(session_id))
             .await?;
+        // A headless tab behind another reports itself hidden, and Chrome then
+        // runs no animation frames in it: a page that waits on one to move to its
+        // next screen (Google's sign-in sliding to "Verifying it's you") stalls
+        // there for good, and WebAuthn answers only a focused page. Every page we
+        // drive reads as the focused, visible one.
+        let _ = self
+            .client
+            .send_command(
+                "Emulation.setFocusEmulationEnabled",
+                Some(serde_json::json!({ "enabled": true })),
+                Some(session_id),
+            )
+            .await;
         // The browser reports the product it is, not the switch it was started
         // with: a page that reads the launch mode knows the session is
         // machine-driven before any script runs.
@@ -1365,20 +1378,25 @@ impl BrowserManager {
     }
 
     pub async fn evaluate(&self, script: &str, _args: Option<Value>) -> Result<Value, String> {
+        self.evaluate_within(script, super::cdp::client::COMMAND_TIMEOUT).await
+    }
+
+    /// Unbrowse fork: [`evaluate`](Self::evaluate), waiting up to `within` for the script's answer.
+    pub async fn evaluate_within(&self, script: &str, within: std::time::Duration) -> Result<Value, String> {
         let session_id = self.active_session_id()?.to_string();
 
-        let result: EvaluateResult = self
-            .client
-            .send_command_typed(
-                "Runtime.evaluate",
-                &EvaluateParams {
-                    expression: script.to_string(),
-                    return_by_value: Some(true),
-                    await_promise: Some(true),
-                },
-                Some(&session_id),
-            )
-            .await?;
+        let params = serde_json::to_value(EvaluateParams {
+            expression: script.to_string(),
+            return_by_value: Some(true),
+            await_promise: Some(true),
+        })
+        .map_err(|e| format!("Failed to serialize params: {}", e))?;
+        let result: EvaluateResult = serde_json::from_value(
+            self.client
+                .send_command_within("Runtime.evaluate", Some(params), Some(&session_id), within)
+                .await?,
+        )
+        .map_err(|e| format!("Failed to deserialize CDP response for Runtime.evaluate: {}", e))?;
 
         if let Some(ref details) = result.exception_details {
             let msg = details
@@ -1707,6 +1725,36 @@ impl BrowserManager {
     /// Returns true iff a tab already carries the given label.
     pub fn has_label(&self, label: &str) -> bool {
         self.pages.iter().any(|p| p.label.as_deref() == Some(label))
+    }
+
+    /// Unbrowse fork: the active tab's label, if it has one.
+    pub fn active_label(&self) -> Option<&str> {
+        self.pages.get(self.active_page_index).and_then(|p| p.label.as_deref())
+    }
+
+    /// Unbrowse fork: names the active tab `label` when nobody has it yet: an unlabelled tab showing
+    /// nothing (the blank page a browser starts with). True when it did.
+    pub fn adopt_blank_active(&mut self, label: &str) -> bool {
+        if !is_valid_label(label) || self.has_label(label) {
+            return false;
+        }
+        let Some(page) = self.pages.get_mut(self.active_page_index) else { return false };
+        let blank = matches!(page.url.as_str(), "" | "about:blank" | "chrome://newtab/" | "chrome://new-tab-page/");
+        if page.label.is_some() || !blank {
+            return false;
+        }
+        page.label = Some(label.to_string());
+        true
+    }
+
+    /// Unbrowse fork: makes the tab `tab_id` the active one again, without switching to it over DevTools: a page
+    /// found by event (a popup) while sessions share the browser never takes the page from under another
+    /// session's command; the session it belongs to enters it with its own next command.
+    pub fn keep_active(&mut self, tab_id: u32) {
+        if let Some(index) = self.pages.iter().position(|p| p.tab_id == tab_id) {
+            self.active_page_index = index;
+            self.bind_active_target();
+        }
     }
 
     pub async fn tab_new(
@@ -2882,6 +2930,7 @@ mod tests {
             url: String::new(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(should_track_target(&target));
@@ -2896,6 +2945,7 @@ mod tests {
             url: "chrome://newtab/".to_string(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(!should_track_target(&target));
@@ -2919,6 +2969,7 @@ mod tests {
             url: "https://example.com/popup".to_string(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(update_page_target_info_in_pages(&mut pages, &target));

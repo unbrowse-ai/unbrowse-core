@@ -105,6 +105,7 @@ fn sidebar(a: *App, c: *ui.Context) void {
     defer words.end();
     ui.text(c, a.stateWord(), .{ .size = 13, .weight = .medium });
     look.mono(c, a.nodeName(), null);
+    wallet.shortAddress(a, c);
     const version = if (a.store.get(.node_info)) |i| i.version else "";
     if (version.len > 0) ui.text(c, c.print("Version {s}", .{version}), .{ .size = 11.5, .color = x.text3 });
 }
@@ -118,7 +119,7 @@ fn topbar(a: *App, c: *ui.Context) void {
     ui.text(c, app_mod.screen_labels[@intFromEnum(a.screen)], .{ .size = 13, .weight = .medium });
     ui.spacer(c);
     const ch = a.store.get(.chain_status);
-    const word = if (ch) |s| (if (s.up) "Local devnet, test UNB" else if (s.@"error" != null) "Chain unavailable" else "Starting the chain") else "Starting the chain";
+    const word = if (ch) |s| (if (s.up) "Local devnet, test tokens" else if (s.@"error" != null) "Chain unavailable" else "Starting the chain") else "Starting the chain";
     look.chip(c, word, a.chainError() != null);
     // An agent waits on the owner for a page, or the owner holds one: one click to it from anywhere.
     if (a.screen != .hands) {

@@ -81,7 +81,7 @@ async fn speak(s: &SocketRoute, frame: &str, sent: &[String]) -> Result<serde_js
             req.headers_mut().insert(k, v);
         }
     }
-    let jar: std::collections::BTreeMap<String, String> = store::read_json(&store::home().join("jars").join(format!("{host}.json")));
+    let jar: std::collections::BTreeMap<String, String> = store::read_json(&store::home().join("jars").join(format!("{host}.json")), &unbrowse_files::JAR);
     if let Some(cookie) = jar_cookie(&s.url, &jar) {
         if let Ok(v) = HeaderValue::from_str(&cookie) {
             req.headers_mut().insert("cookie", v);
@@ -224,11 +224,14 @@ pub fn call(route: &mut Route, values: &HashMap<String, String>, who: &str) -> S
                 return SocketCall { answer: Err(first.why), possible_commit };
             };
             let site = unbrowse_learn::identity::site_of(&route.site);
-            let healed = crate::browse::act(&["open".to_string(), route.root.clone()], Some(&site), who)
+            // The node's own tab of the site's browser: never the page an agent is driving there.
+            let healed = crate::browse::act(&["open".to_string(), route.root.clone()], Some(&site), who, crate::browse::HEAL)
                 .and_then(|_| {
                     std::thread::sleep(Duration::from_secs(6));
                     freshest(&site, &origin).ok_or_else(|| format!("the page opened no socket to {}", origin.ascii_serialization()))
                 });
+            // The socket is read off the walk record; the page that opened it isn't needed any more.
+            crate::browse::heal_done(&site);
             let (url, headers) = match healed {
                 Ok(socket) => socket,
                 Err(e) => return SocketCall { answer: Err(format!("{}; and {e}", first.why)), possible_commit },

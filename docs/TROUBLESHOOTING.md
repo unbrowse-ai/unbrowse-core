@@ -6,6 +6,7 @@ The node's messages go to its standard error: the terminal you started `unbrowse
 log (for a systemd user service, `journalctl --user -u <unit>`). The window logs to its own standard error.
 
 - [The window or an agent says "the owner's token only"](#the-window-or-an-agent-says-the-owners-token-only)
+- ["this needs the node's browser" (`browser_missing`)](#this-needs-the-nodes-browser-browser_missing)
 - [The node logs "port 7788: Address already in use"](#the-node-logs-port-7788-address-already-in-use)
 - ["the stored root key is unreadable"](#the-stored-root-key-is-unreadable)
 - [The window crashes when importing passwords (Linux)](#the-window-crashes-when-importing-passwords-linux)
@@ -44,6 +45,13 @@ unbrowse-node                    # or open the app, or start your service
 
 Fixed on `main` (#56): a node that can't take the port no longer touches the running node's token.
 
+## "this needs the node's browser" (`browser_missing`)
+
+The goal needs a browser (to learn a page, or to drive one) and the node has none, or the call said `browser: never`.
+Everything else works without it. Run `unbrowse browser install` on the node's machine, or `unbrowse browser fetch on`
+to let the node fetch it the first time a goal needs it; `unbrowse browser status` says what it lacks. `browser:
+installing` means it is fetching it now: try again in a minute. See [guides/the-browser.md](guides/the-browser.md).
+
 ## The node logs "port 7788: Address already in use"
 
 **Why.** Another node — often an older one still running — already serves `127.0.0.1:7788`. The new one exits; a
@@ -66,6 +74,8 @@ stored; when it doesn't, the key is kept in `~/.unbrowse/root.key` (readable by 
 
 - **If you saved the 24-word recovery phrase:** back up `~/.unbrowse`, then restore —
   `unbrowse-node wallet restore` and paste the words (they're read from standard input, never from the command line).
+- **If you exported an encrypted backup:** `unbrowse-node wallet import <file>`, with the node stopped, and type its
+  passphrase.
 - **If you didn't:** the old key is gone. Back up `~/.unbrowse` (`cp -a ~/.unbrowse ~/.unbrowse.bak`), remove the
   keyring entry (service `network.unbrowse.node`, username `root-key`: `secret-tool clear service
   network.unbrowse.node username root-key`), and start fresh. Logins imported into the old vault were sealed under the old key; import them again from
@@ -122,10 +132,14 @@ Anvil in `~/.unbrowse/devnet` and deploys the contracts itself.
 
 ## "couldn't join the peer network ... 0 USDC for gas"
 
-**Why.** On a live Arc network every signer pays its own gas, in USDC, and registering the node's identity is a write.
+**Why.** On a live Arc network registering the node's identity is a write, and the node's key holds no gas to pay for
+it. There is no sponsor (spec §76): every write is the node's own.
 
-**Fix.** Fund the address the message names with testnet USDC from Circle's faucet (https://faucet.circle.com), then
-restart the node. The node works without the peer network; it only won't find other nodes' routes.
+**Fix.** Send a few cents of USDC to the node's address, or accept the sign-in page's offer to send it from your own
+wallet ([ONBOARDING.md](ONBOARDING.md#3-paying-your-own-way)). The node joins by itself once it can pay, with no
+restart. To send it by hand, use the node's address (`unbrowse-node wallet address --copy`): on Arc testnet it is free from Circle's faucet,
+https://faucet.circle.com. The node keeps trying to join meanwhile, and works without the peer network; it only won't
+find other nodes' routes.
 
 ## `npm install -g unbrowse` installs an old version
 

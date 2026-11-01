@@ -25,8 +25,11 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 | Build from this repo | [Run from source](#run-from-source) |
 | Connect an agent (Claude Code, Cursor, …) | [Connect an agent](#connect-an-agent) |
 | Change the code | The [repository map](#whats-here), then the `README.md` in the directory you are touching |
+| Understand the idea | [docs/concepts/](docs/concepts/why-unbrowse.md): the concepts in plain words, from the papers, each ending with what the code does today and where it differs |
+| Read the design | [papers/](papers/README.md): the whitepaper, the economy, selection and the protocol specification, which is normative for the design |
 | Understand how it works | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the whole system with diagrams — pipeline, keys, peer network, on-chain settlement; [AGENTS.md](AGENTS.md) for the pattern and rules |
-| Know what it costs, and where fees go | [docs/MONEY.md](docs/MONEY.md): every action that needs gas or tokens, measured; the fee split; the start grant |
+| Know what it costs, and where fees go | [docs/MONEY.md](docs/MONEY.md): every action that needs gas or tokens, measured; the fee split; paying your own way |
+| Start as a new owner, from install to first earnings | [docs/ONBOARDING.md](docs/ONBOARDING.md); every command in [docs/CLI.md](docs/CLI.md); all the docs, and the order to read them, in [docs/README.md](docs/README.md) |
 | Fix something that broke | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): symptom, cause, fix |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md); report vulnerabilities privately per [SECURITY.md](SECURITY.md) |
 
@@ -37,8 +40,10 @@ date; every install needs Foundry's Anvil (`foundryup`), since the node runs a l
 
 - **Any machine with Node 20.3+:** `npm install -g unbrowse`, then `unbrowse app` opens the window (or `unbrowse start`
   runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
-  Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, its browser, `unb`, the
-  agent skill and the client. `pip install` with the release's wheel for your machine does the same.
+  Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, `unb`, the agent skill
+  and the client, and no browser: the node fetches its browser the first time a goal needs one (or `unbrowse browser
+  install` fetches it now; [docs/guides/the-browser.md](docs/guides/the-browser.md)). `pip install` with the release's
+  wheel for your machine does the same.
 - **macOS, without npm:** download the disk image,
   [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) or
   [Intel](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-x64.dmg), open it and
@@ -54,7 +59,7 @@ date; every install needs Foundry's Anvil (`foundryup`), since the node runs a l
 The node runs on macOS, Linux and Windows. Its root key lives in the system's keystore (the Keychain, Windows'
 Credential Manager, or the Secret Service on Linux; on a Linux machine with no desktop session,
 `~/.unbrowse/root.key`, readable by its user alone). The node browses in Chrome or any other Chromium browser on the
-machine, and downloads Chrome for Testing when there's none.
+machine, and downloads Chrome for Testing the first time a goal needs a browser and there's none.
 
 Toolchain, the versions CI pins ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
 
@@ -128,6 +133,8 @@ A polyglot repository, not a single-language monorepo. Each directory is its own
 | [`unbrowse-settlement/`](unbrowse-settlement) | The settlement contracts that pay contributors, sites and the network for each call | Solidity | [README](unbrowse-settlement/README.md) |
 | [`unbrowse-telemetry/`](unbrowse-telemetry) | The worker that takes nodes' anonymous usage events ([what is sent](#usage-telemetry)) | JavaScript | [README](unbrowse-telemetry/README.md) |
 | [`skills/`](skills) | Agent skills that teach an agent to use the node | Markdown | [README](skills/README.md) |
+| [`papers/`](papers) | The design: the whitepaper, the economy, selection and the protocol specification, as Markdown and PDF | Markdown, PDF | [README](papers/README.md) |
+| [`docs/`](docs) | The docs: concepts, getting started, guides, reference, and the system docs | Markdown | [README](docs/README.md) |
 
 The architecture, with diagrams of the pipeline, keys, peer network and on-chain settlement, is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); what each action costs and where the money goes is in
@@ -139,8 +146,8 @@ that passes is released with a semantic version ([CONTRIBUTING.md](CONTRIBUTING.
 ## Usage telemetry
 
 The node tells Unbrowse how it is used, so we can show the network is used and fix what breaks. It is on by default
-in a release (a build from source sends nothing unless `UNBROWSE_TELEMETRY=1`), it says so when it starts, and one
-command turns it off:
+in a release once you sign in (before that the node is local and sends nothing; a build from source sends nothing
+unless `UNBROWSE_TELEMETRY=1`), it says so when it starts, and one command turns it off:
 
 ```bash
 unbrowse-node telemetry off      # kept in ~/.unbrowse/telemetry.json; `unbrowse-node telemetry` shows the state
@@ -164,8 +171,63 @@ value is checked against a fixed list before it is queued, and again by the work
 other field or anything that looks like an address. The worker keeps each event and the hour it arrived; it never
 reads or keeps the caller's IP address.
 
+**Your wallet is your account.** Unbrowse uses no API keys. Once you sign in with Privy and link your wallet to the
+node, the node also sends the site three events while telemetry is on: `node_started`, `owner_linked` and
+`owner_unlinked`. Each is signed by the node's key and names the node's address and your wallet, so a count belongs
+to a node that really sent it and the wallet that owns it (`unbrowse-node/app/src/link.rs`, `link::tell`). They never
+name a site, route or input. A node you haven't linked sends none, and `telemetry off` stops them too. The usage
+counts above stay as they are: no wallet, only the random install id.
+
 Telemetry never slows the node: an event is queued without waiting, a full queue drops it, and a batch the worker
 doesn't take within a few seconds is dropped, never retried. With the worker down, everything works the same.
+
+## Bug reports
+
+Agents notice what the node can't: a result for another repository than the one asked for, a block page answered as
+`ok: true`, a call that only worked with a workaround. So an agent reports it, with `unbrowse_report` (MCP),
+`POST /v1/report`, `unb report` or `report()` in the SDKs, and carries on. The node scrubs the report, adds what it
+knows, and sends it to the relay at `telemetry.unbrowse.ai` ([`unbrowse-telemetry/`](unbrowse-telemetry)), which files
+it as a **public issue** on [unbrowse-ai/unbrowse](https://github.com/unbrowse-ai/unbrowse/issues) labelled
+`agent-report`. Reports of the same problem share one issue, which counts them: the same kind, tool, route shape,
+page host and last failed call, as the node says them (an agent's own words never split or join problems). A problem
+whose issue was closed opens a new one. The node also reports a few problems it notices itself: a crash, an internal error, a route that still failed
+after its page was walked again.
+
+Reports follow telemetry: on in a release, off in a build from source unless `UNBROWSE_REPORTS=1`, and off whenever
+telemetry is.
+
+```bash
+unbrowse-node reports off        # kept in ~/.unbrowse/reports.json, and a running node stops at once; `unbrowse-node reports` shows the state
+UNBROWSE_REPORTS=0               # in the environment: off, whatever the file says
+```
+
+**What a report holds**, and nothing else (the relay refuses any other field):
+
+| Field | What it is |
+|---|---|
+| `kind` | `wrong_data`, `false_success`, `failed`, `slow`, `confusing` or `other` |
+| `summary`, `expected`, `got`, `goal`, `error` | the agent's words, scrubbed and cut to 140 to 1,500 characters |
+| `url` | the page's scheme, site and path template (below); never its query or fragment |
+| `tool` | which agent tool gave the wrong answer |
+| `route` | the route's shape: method, site, path template, input names, whether it writes, its step count |
+| `last_error` | the agent's last failed call in the past ten minutes: its tool, class, and the status or kind of error the node saw (`Failed: step 2 of 2 answered 403`); never what the site said |
+| `version`, `os`, `source` | the node's version and OS, and whether an agent or the node filed it |
+| `install_id` | for the relay's limit of 20 reports an install a day; never published, kept only hashed with the day |
+
+**Scrubbed before it leaves**, then again by the relay, after decoding what is encoded (`%40`, `\/`, `&#64;`) and
+dropping hidden characters (zero-width, bidi): query strings and fragments, logins in URLs, emails, IP addresses,
+numbers of nine digits or more however they are spaced (cards, phone numbers, national ids; four or more in a path),
+hex, tokens and keys, the value of any field whose name says it's a secret (`password=`, `"api_key": …`, `code:`),
+vault references, your home folder, user name, machine name and vault account names. A host keeps only the site's
+own name: the names in front of it are `*` (`*.atlassian.net`), a machine on your network is `[internal]`, an
+address `[ip]`. A route's or page's path keeps only plain lowercase words, templates and versions; anything else (a
+handle, an id, a file name) is `{id}`. A route's input values and defaults, cookies, headers and bodies are never
+read into a report, and nor is anything a site said: the node's own reports and `last_error` carry only the error's
+kind and status. A report says which site the agent was using, never whose account.
+
+The reply tells the agent what happened (`sent` with the issue's URL, `queued` while the relay can't be reached,
+`already_sent` for a problem this node reported today, or `off`), what was scrubbed, and the report exactly as filed.
+A queued report is sent within the next quarter hour, for up to a week.
 
 ## When a page needs you
 

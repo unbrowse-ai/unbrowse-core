@@ -5,7 +5,7 @@
 //!
 //! - `UNBROWSE_DEFAULT_CHAIN`: the chain a fresh install runs on, by its network file's name (`chain::names`). The
 //!   devnet when unset.
-//! - `UNBROWSE_SITE`: the website tried first for the owner's sign-in, its relay and the start grant (`link::sites`).
+//! - `UNBROWSE_SITE`: the website tried first for the owner's sign-in, and its relay (`link::sites`).
 //!   None when unset: the public sites are tried.
 //! - `UNBROWSE_SHARE_DEFAULT`: how a fresh install shares the routes it learns (`store::ShareMode`): `used`, `all`
 //!   or `off`. `used` when unset.

@@ -158,10 +158,17 @@ export const on = (event: keyof OwnerEvents, fn: () => void) => Promise.resolve(
 export const onPayload = <T>(event: keyof OwnerEvents, fn: (payload: T) => void) => Promise.resolve(events().on(event, (p) => fn(p as T)));
 
 export type {
+  Earnings,
+  EarningsLine,
+  WalletRenew,
+  OwnerNodes,
+  WalletGrant,
   Activity,
   Agent,
   AgentSpend,
   BoardRow,
+  EntryStanding,
+  RouteEntries,
   CallEvent,
   ChainStatus,
   Deployment,

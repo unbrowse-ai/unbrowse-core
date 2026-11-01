@@ -10,6 +10,8 @@ export const DEFAULT_NODE = "http://127.0.0.1:7788";
  * - `not_found` (404): no such route, owner command or walk picture; or nothing does the goal yet and no `url` was given
  * - `conflict` (409): routes on more than one site do the goal: give `url` to say which
  * - `unprocessable` (422): the browser or the learner couldn't do it; `message` says why
+ * - `browser_missing` (422, named by the node): the goal needs the node's browser and the node has none (or the call
+ *   said `browser: "never"`); `BrowserMissingError` says what's missing and how to get it
  * - `unavailable` (503): the node is paused by its owner, or waiting for Keychain access
  * - `unreachable` / `timeout` (status 0): the node isn't running, or didn't answer in time
  */
@@ -45,6 +47,34 @@ export class NotFoundError extends UnbrowseError {}
 export class ConflictError extends UnbrowseError {}
 /** 422: the browser or the learner couldn't do it; `message` says why. */
 export class UnprocessableEntityError extends UnbrowseError {}
+/**
+ * 422 with the node's code `browser_missing`: what was asked needs the node's browser (to learn a page, or to drive one by
+ * hand), and the node lacks it or the call said `browser: "never"`. Everything else works without it: search, calls of
+ * routes the node holds or fetches, whoami. `install` says how to get it (`unbrowse browser install`); `fetches` is
+ * whether the node fetches it by itself when a goal needs it. Also an `UnprocessableEntityError`, which is what code
+ * written before the browser was optional catches.
+ */
+export class BrowserMissingError extends UnprocessableEntityError {
+  /** The browser as the node saw it: `missing`, `installing` (fetching it now: try again in a minute) or `present`. */
+  get browser(): "present" | "missing" | "installing" {
+    const b = (this.body as { browser?: unknown } | undefined)?.browser;
+    return b === "present" || b === "installing" ? b : "missing";
+  }
+  /** The parts missing: `program` (the browser program, for driving a page) and `chromium` (for any page). */
+  get missing(): string[] {
+    const m = (this.body as { missing?: unknown } | undefined)?.missing;
+    return Array.isArray(m) ? m.map(String) : [];
+  }
+  /** How to get it, on the node's machine. */
+  get install(): string {
+    const i = (this.body as { install?: unknown } | undefined)?.install;
+    return typeof i === "string" ? i : "unbrowse browser install";
+  }
+  /** Whether the node fetches the browser itself the first time a goal needs it. */
+  get fetches(): boolean {
+    return (this.body as { fetch?: unknown } | undefined)?.fetch === true;
+  }
+}
 /** 503: the node is paused by its owner, or waiting for Keychain access. */
 export class NodeUnavailableError extends UnbrowseError {}
 /** Status 0: the node isn't running, or nothing answers at its address. */
@@ -60,6 +90,7 @@ const CLASSES: Record<string, typeof UnbrowseError> = {
   not_found: NotFoundError,
   conflict: ConflictError,
   unprocessable: UnprocessableEntityError,
+  browser_missing: BrowserMissingError,
   unavailable: NodeUnavailableError,
   unreachable: NodeConnectionError,
   timeout: NodeTimeoutError,
@@ -134,7 +165,9 @@ export async function send(line: Line, method: "GET" | "POST", path: string, opt
   }
   if (!res.ok) {
     const why = typeof parsed?.error === "string" ? parsed.error : text || res.statusText;
-    throw errorFor(why, res.status, CODES[res.status] ?? `http_${res.status}`, parsed ?? text);
+    // A code the node names (`browser_missing`) says more than the status; a node from before codes names none.
+    const code = typeof parsed?.code === "string" && parsed.code in CLASSES ? parsed.code : CODES[res.status] ?? `http_${res.status}`;
+    throw errorFor(why, res.status, code, parsed ?? text);
   }
   return parsed;
 }

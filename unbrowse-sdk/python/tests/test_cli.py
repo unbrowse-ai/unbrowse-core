@@ -30,12 +30,19 @@ class Cli(unittest.TestCase):
         self.assertEqual(route(["vault", "import", "export.csv"]), ("unbrowse-node", ["vault", "import", "export.csv"]))
         self.assertEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), ("unbrowse-node", ["session", "import", "github.com", "--from", "cookies.txt"]))
         self.assertEqual(route(["terms", "accept"]), ("unbrowse-node", ["terms", "accept"]))
+        # The browser add-on is the node's to fetch and keep.
+        self.assertEqual(route(["browser", "install"]), ("unbrowse-node", ["browser", "install"]))
+        self.assertEqual(route(["browser", "status"]), ("unbrowse-node", ["browser", "status"]))
         self.assertEqual(route(["network", "off"]), ("unbrowse-node", ["network", "off"]))
         self.assertEqual(route(["share", "all"]), ("unbrowse-node", ["share", "all"]))
-        self.assertEqual(route(["start-funds"]), ("unbrowse-node", ["start-funds"]))
+        self.assertEqual(route(["sign-in"]), ("unbrowse-node", ["sign-in"]))
         # The most the node pays to fetch one route is the owner's setting, shown or set on the node.
         self.assertEqual(route(["max-fetch"]), ("unbrowse-node", ["max-fetch"]))
         self.assertEqual(route(["max-fetch", "0.1"]), ("unbrowse-node", ["max-fetch", "0.1"]))
+        # The commands the node tells its owner to run.
+        self.assertEqual(route(["update"]), ("unbrowse-node", ["update"]))
+        self.assertEqual(route(["update", "channel", "canary"]), ("unbrowse-node", ["update", "channel", "canary"]))
+        self.assertEqual(route(["restart"]), ("unbrowse-node", ["restart"]))
         # Which chain the node runs on, and deploying the shared contracts to it, are the node's.
         self.assertEqual(route(["chain", "arc-testnet"]), ("unbrowse-node", ["chain", "arc-testnet"]))
         self.assertEqual(route(["chain", "deploy"]), ("unbrowse-node", ["chain", "deploy"]))

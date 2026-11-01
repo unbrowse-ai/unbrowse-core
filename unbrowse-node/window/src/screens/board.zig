@@ -19,7 +19,7 @@ const cols = [_]look.Col{
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     {
-        const h = look.header(c, "Leaderboard", "Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Test UNB on the local chain.");
+        const h = look.header(c, "Leaderboard", "Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Test USDC on the local chain.");
         h.end();
     }
     const rows = a.store.list(.board);
@@ -65,10 +65,89 @@ pub fn view(a: *App, c: *ui.Context) void {
             }
             const cell = look.cellBox(c, cols[5]);
             defer cell.end();
-            look.figure(c, c.print("{s} UNB", .{fmt.unbd(fa, r.earned, 3)}), false);
+            look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, r.earned, 3)}), false);
         }
     }
-    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; pledges and holdings never enter it.");
+    look.small(c, "Past amounts only, never a projection. Ranking counts paid fetches that passed; bonds and holdings never enter it.");
+    entries(a, c);
+}
+
+const entry_cols = [_]look.Col{
+    .{ .name = "Route" },
+    .{ .name = "Entry", .w = 260 },
+    .{ .name = "Contributor", .w = 120 },
+    .{ .name = "Counted uses", .w = 96, .end = true },
+    .{ .name = "Pass rate", .w = 80, .end = true },
+    .{ .name = "Fee", .w = 110, .end = true },
+};
+
+/// R3.36: every live entry of every route on the chain, the default first, as the node ranks them from the chain's
+/// own record of paid, passed uses. An entry under the evidence floor is tagged unverified; one no node served lately
+/// is unavailable and isn't called.
+fn entries(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const routes = a.store.list(.entries);
+    var n: usize = 0;
+    for (routes) |r| n += r.entries.len;
+    {
+        const t = look.tableHead(c, "Routes on the network", fmt.count(fa, @floatFromInt(n)), &entry_cols);
+        defer t.end();
+        if (a.store.err(.entries)) |e| if (!a.store.loaded(.entries)) {
+            look.rule(c);
+            const d = ui.div(c).wFull().p(16);
+            defer d.end();
+            look.failText(c, e);
+        };
+        if (routes.len == 0 and a.store.loaded(.entries)) {
+            look.rule(c);
+            look.empty(c, "No live entries on this chain yet.");
+        }
+        for (routes) |r| {
+            for (r.entries, 0..) |e, i| {
+                var tr = look.tableRow(c, e.id, false);
+                if (e.yours) tr = tr.bg(look.x(c).selected);
+                defer tr.end();
+                {
+                    const cell = look.cellBox(c, entry_cols[0]);
+                    defer cell.end();
+                    if (i == 0) {
+                        look.label(c, r.what);
+                        look.small(c, r.site);
+                    }
+                }
+                {
+                    const cell = look.cellBox(c, entry_cols[1]);
+                    defer cell.end();
+                    const rr = ui.div(c).row().gap(6).itemsCenter();
+                    defer rr.end();
+                    look.mono(c, fmt.short(fa, e.id), c.theme.text);
+                    if (e.default) look.chip(c, "Default", false);
+                    if (e.unverified) look.chip(c, "Unverified", false);
+                    if (e.unavailable) look.chip(c, "Unavailable", true);
+                    if (e.yours) look.chip(c, "You", false);
+                }
+                {
+                    const cell = look.cellBox(c, entry_cols[2]);
+                    defer cell.end();
+                    look.mono(c, fmt.short(fa, e.contributor), c.theme.text);
+                }
+                {
+                    const cell = look.cellBox(c, entry_cols[3]);
+                    defer cell.end();
+                    look.figure(c, fmt.count(fa, e.counted_uses), false);
+                }
+                {
+                    const cell = look.cellBox(c, entry_cols[4]);
+                    defer cell.end();
+                    look.figure(c, fmt.pct(fa, e.pass_rate, 0), false);
+                }
+                const cell = look.cellBox(c, entry_cols[5]);
+                defer cell.end();
+                look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, e.fee, 3)}), false);
+            }
+        }
+    }
+    look.small(c, "Each route's default is the entry agents are sent to first: the first to pass 30 counted uses keeps it until another is clearly better. A use counts when it was paid and passed, from a payer with a record that the entry's contributor doesn't fund or hold keys for. Unverified entries still get a small share of picks. Your node computes this from the chain itself; stake never enters it.");
 }
 
 pub fn dialogs(a: *App, c: *ui.Context) void {

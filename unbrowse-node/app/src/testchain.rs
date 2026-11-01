@@ -49,17 +49,34 @@ pub struct Anvil {
 
 impl Anvil {
     pub async fn start(chain_id: u64) -> Anvil {
+        Self::started(chain_id, None).await
+    }
+
+    /// An Anvil on a copy of the chain behind `rpc`, from its latest block: it only reads from that chain, and every
+    /// write lands on the copy.
+    pub async fn fork(chain_id: u64, rpc: &str) -> Anvil {
+        Self::started(chain_id, Some(rpc)).await
+    }
+
+    async fn started(chain_id: u64, fork: Option<&str>) -> Anvil {
         let port = free_port();
         let bin = store::user_home().join(".foundry").join("bin").join(format!("anvil{}", std::env::consts::EXE_SUFFIX));
-        let child = Command::new(bin)
+        let mut cmd = Command::new(bin);
+        if let Some(rpc) = fork {
+            cmd.args(["--fork-url", rpc]);
+        }
+        let child = cmd
             .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--silent", "--chain-id", &chain_id.to_string(), "--base-fee", &arc::BASE_FEE_FLOOR.to_string()])
+            // Each block final as it is made, as Arc's are: the node's writes count once final (`rpc::finalized`).
+            .args(["--slots-in-an-epoch", "0"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("Anvil (~/.foundry/bin/anvil)");
         let a = Anvil { child, port };
         let p = ProviderBuilder::new().connect_http(a.url().parse().unwrap());
-        for _ in 0..100 {
+        // A fork reads its first block over the network, so it is given longer to answer.
+        for _ in 0..if fork.is_some() { 600 } else { 100 } {
             if p.get_chain_id().await.is_ok() {
                 return a;
             }
@@ -176,6 +193,24 @@ impl Drop for Env {
 }
 
 /// A node with a fresh owner key and no network, its chain not started.
+/// Signs `node`'s owner in with a wallet of the test's own, as an owner bringing a wallet does (`link_message`,
+/// `link_wallet`): from here the node is on the network (R1.35). The wallet's key, to sign as the owner again.
+pub fn sign_in(node: &Arc<Node>) -> alloy::signers::local::PrivateKeySigner {
+    let owner = alloy::signers::local::PrivateKeySigner::random();
+    sign_in_as(node, &owner);
+    owner
+}
+
+/// Signs `node` in with `owner`'s own wallet, as `sign_in` does: several nodes signed in with one wallet.
+pub fn sign_in_as(node: &Arc<Node>, owner: &alloy::signers::local::PrivateKeySigner) {
+    use alloy::signers::SignerSync;
+    let owner = owner.clone();
+    crate::link::set_node(&crate::identity(node).unwrap().address);
+    let m = crate::link::link_message(node, &owner.address().to_string()).unwrap();
+    let sig = owner.sign_message_sync(m["message"].as_str().unwrap().as_bytes()).unwrap();
+    crate::link::link_wallet(node, &owner.address().to_string(), m["nonce"].as_str().unwrap(), &format!("0x{}", hex::encode(sig.as_bytes()))).unwrap();
+}
+
 pub fn node(name: &str) -> Arc<Node> {
     let keys = unbrowse_core::MemoryStore::default();
     let id = unbrowse_core::load_or_create(&keys).unwrap();
@@ -198,3 +233,4 @@ pub fn on_arc_devnet(node: &Node, anvil_port: u16) {
     std::env::set_var("UNBROWSE_DEVNET_PORT", anvil_port.to_string());
     *node.chain.deployment.lock().unwrap() = Some(chain::Deployment { chain_id: arc::ARC_TESTNET.chain_id, ..Default::default() });
 }
+

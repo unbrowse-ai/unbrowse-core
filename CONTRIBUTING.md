@@ -39,6 +39,14 @@ Each part builds and tests on its own. CI runs the same commands ([.github/workf
 - Never commit a capture, HAR, jar or `.env`: walks carry live cookies and tokens. `.gitignore` keeps them out; check
   fixtures by hand.
 
+## Papers and docs
+
+The papers in [`papers/`](papers/README.md) describe a design, as PDF and, for most, Markdown beside it. They change
+through pull requests like the code. Where a paper and the code differ, the code is what runs, and the docs in
+[`docs/`](docs/README.md) describe the code: every "built" claim names the file and function that does it, and what
+isn't built says so in a line. Write plainly: say what a thing does, read from its own behaviour, with no promise
+of returns and no claim the code doesn't make good.
+
 ## Review and QA by Claude
 
 Every pull request that isn't a draft gets two more checks, beside CI:

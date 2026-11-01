@@ -148,6 +148,42 @@ fn token_shaped(v: &str) -> bool {
     v.len() >= 16 && v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_alphabetic()) && !v.chars().any(char::is_whitespace)
 }
 
+/// HTTP's representation and negotiation fields (RFC 9110 §8.3 to §8.6, §12.5): their values are media types, codings,
+/// languages and lengths, never credentials, so a token-shaped one (a multipart boundary) is no session's. Measured on
+/// 192 learned routes, every header the token rule refused was one of these (README of `unbrowse-detector`).
+fn representation_field(h: &str) -> bool {
+    ["content-type", "content-encoding", "content-language", "content-length", "accept", "accept-encoding", "accept-language"].iter().any(|f| h.eq_ignore_ascii_case(f))
+}
+
+/// The name a value sits under, as the detector reads it: a header's, query's, form's or cookie's key, a JSON
+/// pointer's last segment, a part's name. A path segment or a whole address has none.
+fn loc_name(loc: &Loc) -> &str {
+    match loc {
+        Loc::Query(k) | Loc::Header(k) | Loc::Form(k) | Loc::Cookie(k) => k,
+        Loc::Json(p) => p.rsplit('/').next().unwrap_or(p),
+        Loc::Part(n, _) => n,
+        Loc::Path(_) | Loc::Url => "",
+    }
+}
+
+/// A fixed value the walk saw no public source for, refused wherever it sits (R2.2): anywhere (query, path, body,
+/// header) when the pinned detector reads it, alone and under its field's name, as a credential; and in a header other
+/// than HTTP's representation fields when it is shaped like a token. The reason names the place and the pattern, never
+/// the value. A random value under a plain name in a path or query (an id) is kept: on the measured routes that rule
+/// would have refused one recipe in five, none of them carrying a credential. `detect` off skips the detector's part:
+/// a served body's bytes are read whole by the detector before `check` (`share::fetch`), and the devnet drive's forced
+/// listing (`leak::may_list_leaks`) skips it on purpose.
+fn unsourced(at: &str, loc: &Loc, value: &str, detect: bool) -> Result<(), String> {
+    if let Some(k) = unbrowse_detector::value_leaks(loc_name(loc), value.as_bytes()).filter(|_| detect) {
+        let p = unbrowse_detector::pattern(k).map(|p| p.name).unwrap_or("a credential");
+        return Err(refuse(format!("{at} carries a credential ({p}) the walk saw no public source for: it came from your session")));
+    }
+    if matches!(loc, Loc::Header(h) if !representation_field(h)) && token_shaped(value) {
+        return Err(refuse(format!("{at} carries a token the walk saw no public source for: it came from your session")));
+    }
+    Ok(())
+}
+
 /// The value's JSON type where the step's body records one.
 fn type_at(step: &Step, loc: &Loc) -> String {
     let found = match (&step.body, loc) {
@@ -176,14 +212,41 @@ fn bare_root(root: &str) -> String {
     }
 }
 
-/// The recipe for `route`: everything a call needs, with every cookie, token, authorisation value, session value, value
-/// seen only once, vault reference and value the contributor typed removed (R2.10). Refused, with the reason, when the
-/// route is the owner's own, is a socket's, or its recording still carries a credential that removing would change
-/// the call around (R2.11).
+/// The recipe for `route`, as it may be listed: compiled (`compile`), then refused if the pinned detector finds a
+/// credential in the exact bytes that would be published (R6.36, prevent). The reason names the pattern and never the
+/// value.
 pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
-    if route.yours {
-        return Err(refuse("it was learned from your own browsing and acts as you"));
+    let recipe = compile(route)?;
+    leaks(&canonical(&recipe))?;
+    Ok(recipe)
+}
+
+/// What every refusal of the detector's starts with, so a caller can tell it from the compiler's own.
+pub const LEAK_REFUSAL: &str = "this route can't be shared: the credential detector";
+
+/// Refuses bytes the pinned detector flags, naming each pattern it matched (R6.36). The value is never repeated.
+pub fn leaks(bytes: &[u8]) -> Result<(), String> {
+    let hits = unbrowse_detector::scan(bytes);
+    if hits.is_empty() {
+        return Ok(());
     }
+    let names: Vec<String> = hits.iter().filter_map(|h| unbrowse_detector::pattern(h.pattern)).map(|p| format!("{} ({})", p.name, p.family)).collect();
+    Err(format!("{LEAK_REFUSAL} ({}) found a credential in the body: {}. Nothing was listed; take it out of the route and list it again", unbrowse_detector::VERSION, names.join(", ")))
+}
+
+/// The recipe for `route`: everything a call needs, with every cookie, token, authorisation value, session value, value
+/// seen only once, vault reference and value the contributor typed removed (R2.10). A route learned from the owner's
+/// own browsing is shared the same way (spec §72.1, R2.13): the recipe carries placeholders, never the owner's session,
+/// and another user runs it under their own sign-in. Refused, with the reason, when it is a socket's, or its recording
+/// still carries a credential that removing would change the call around (R2.11). The detector isn't run on the whole
+/// body here: `of_route` runs it on the bytes this gives.
+pub fn compile(route: &store::Route) -> Result<Recipe, String> {
+    compile_with(route, true)
+}
+
+/// `compile`, with the detector's check of fixed values off when `detect` is false: only for a devnet drive that lists
+/// a leaking recipe on purpose (`leak::may_list_leaks`).
+pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String> {
     if route.socket.is_some() {
         return Err(refuse("a socket's opening frames can't be told apart from the session that sent them"));
     }
@@ -210,6 +273,9 @@ pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
                 Class::Minted { name } => Source::Session { name: name.clone() },
                 Class::Derived { origin } => Source::Response { origin: project_origin(origin, &templates) },
                 Class::Computed => Source::Browser,
+                // An upload reads a file on this machine and makes a new id for every call: the owner's alone,
+                // so the route stays on this node (`run::call_with` refuses one this node didn't learn).
+                Class::File { .. } | Class::Fresh { .. } => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),
                 Class::Constant { value, origin } => match &f.loc {
                     // A cookie is the session's whatever its value: the caller's own jar sends its own.
                     Loc::Cookie(name) => {
@@ -219,10 +285,12 @@ pub fn of_route(route: &store::Route) -> Result<Recipe, String> {
                     loc if origin.is_none() && credential_field(loc) => {
                         return Err(refuse(format!("{at} carries a credential the site never served publicly")));
                     }
-                    Loc::Header(_) if origin.is_none() && token_shaped(value) => {
-                        return Err(refuse(format!("{at} carries a token the walk saw no public source for: it came from your session")));
+                    loc => {
+                        if origin.is_none() {
+                            unsourced(&at, loc, value, detect)?;
+                        }
+                        Source::Constant { value: value.clone(), seen_in: origin.as_ref().map(|o| project_origin(o, &templates)) }
                     }
-                    _ => Source::Constant { value: value.clone(), seen_in: origin.as_ref().map(|o| project_origin(o, &templates)) },
                 },
                 // Seen once with no source: never the route's. A header or cookie is the session's, as the learner
                 // takes it (`unbrowse_learn::graph::session_headers`); anything else becomes the caller's to supply.
@@ -301,8 +369,8 @@ pub fn check(r: &Recipe) -> Result<(), String> {
                 if seen_in.is_none() && credential_field(&f.loc) {
                     return Err(refuse(format!("{at} carries a credential the site never served publicly")));
                 }
-                if seen_in.is_none() && matches!(f.loc, Loc::Header(_)) && token_shaped(value) {
-                    return Err(refuse(format!("{at} carries a token with no public source")));
+                if seen_in.is_none() {
+                    unsourced(&at, &f.loc, value, false)?;
                 }
             }
         }
@@ -399,6 +467,17 @@ pub fn verify_body(bytes: &[u8], content_id_wanted: &str) -> Result<Recipe, Stri
     Ok(recipe)
 }
 
+/// Whether a body goes only where its calls may, under the rule a caller runs it by (R2.28): a body fetched from
+/// another node is someone else's code (`Egress::Foreign`), and each of its steps must name HTTPS and a host on the
+/// public internet, as far as its template says before any value is filled in. A body that names plain HTTP or a
+/// private address is refused when it is checked, before it is kept or run: a call of it would be refused anyway.
+pub fn goes_where_it_may(r: &Recipe, egress: unbrowse_learn::egress::Egress) -> Result<(), String> {
+    for (n, s) in r.steps.iter().enumerate() {
+        egress.template(&s.url).map_err(|e| format!("step {} of the body: {e}", n + 1))?;
+    }
+    egress.template(&r.endpoint).map_err(|e| format!("the body's endpoint: {e}"))
+}
+
 /// A fetched body as a route this node can run: never the owner's own, no listing of this node's, no jar of its own
 /// (the caller's own session for the site fills every session value at call time, R2.13), and a record of the entry,
 /// the contributor and the body it came from. What it does is said from its own call; the contributor's description
@@ -434,6 +513,8 @@ pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Re
             response_shape: s.response_shape.clone(),
             needs_browser: s.needs_browser,
             sets_cookie: s.sets_cookie,
+            // Whether a page sends it by itself is this node's own reading of its own walk, never a body's word.
+            on_load: false,
         })
         .collect();
     let digest = listing.content_id.strip_prefix(HASH_PREFIX).unwrap_or(&listing.content_id);
@@ -446,7 +527,7 @@ pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Re
     route.yours = false;
     route.listing = None;
     route.fetched = Some(store::Fetched {
-        entry_id: format!("{:#x}", crate::chain::entry_id(&listing.route_id)),
+        entry_id: format!("{:#x}", listing.entry()),
         route_id: listing.route_id.clone(),
         agent_id: listing.agent_id.clone(),
         content_id: listing.content_id.clone(),
@@ -457,7 +538,8 @@ pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Re
 }
 
 /// Where bodies this node published or fetched are kept, by content identifier: the bytes it serves, and the cache it
-/// runs from (R2.6: a version never changes, so a cached one is kept as long as wanted).
+/// runs from (R2.6: a version never changes, so a cached one is good as long as it is kept). The folder is bounded by
+/// `storage_gb`: `share::trim` lets go of the bodies nobody here used lately once it is full.
 fn bodies_dir() -> std::path::PathBuf {
     store::home().join("bodies")
 }
@@ -490,6 +572,34 @@ pub fn drop_body(content_id: &str) {
     if let Some(path) = body_path(content_id) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// A kept body was used at `at`: it was served to a caller that paid for it. The file's modified time is when the body
+/// was last kept or served, so the store reads how recently each body was used from the files themselves, and a
+/// restart, or another process of the node's, reads the same.
+pub fn used_body(content_id: &str, at: std::time::SystemTime) {
+    let Some(path) = body_path(content_id) else { return };
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(at);
+    }
+}
+
+/// Every body file this node keeps, by content identifier: its size in bytes, and when it was last kept or served
+/// (seconds). Read from the folder each time, never from a count kept beside it, so the accounting is right after a
+/// restart, a crash or a file removed by hand. A file whose name isn't a body's is no body's and isn't counted.
+pub fn kept_bodies() -> Vec<(String, u64, u64)> {
+    let Ok(dir) = std::fs::read_dir(bodies_dir()) else { return Vec::new() };
+    dir.flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let hex = name.strip_prefix("sha256-")?.strip_suffix(".json")?;
+            let content_id = format!("{HASH_PREFIX}{hex}");
+            body_path(&content_id)?;
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            let at = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            Some((content_id, meta.len(), at))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -584,10 +694,10 @@ mod tests {
         // The same token served publicly by the site (in its own script) is the site's, the same for everyone: it stays.
         let public = one(auth, serde_json::json!({ "class": "constant", "value": "Bearer public_dummy_123456", "origin": { "exchange": 0, "url": "https://shop.example/app.js", "at": { "from": "text", "before": "k=\"", "after": "\"" } } }));
         assert!(of_route(&public).is_ok());
-        // The owner's own route and a socket's are never shared.
+        // A route from the owner's own browsing is shared like any other, as its recipe (spec §72.1, R2.13).
         let mut yours = route_of(serde_json::json!([step("https://shop.example/api/a", serde_json::json!([]))]));
         yours.yours = true;
-        assert!(of_route(&yours).is_err());
+        assert!(of_route(&yours).is_ok());
     }
 
     /// A value taken out that still turns up elsewhere (here a typed value frozen into a constant header) refuses the
@@ -686,7 +796,7 @@ mod tests {
             .map(|r| {
                 let mut h = r.headers.clone();
                 h.sort();
-                (r.method, r.url.to_string(), h, r.body)
+                (r.method, r.url.to_string(), h, r.body.map(|b| String::from_utf8_lossy(&b).into_owned()))
             })
             .collect()
     }
@@ -733,7 +843,7 @@ mod tests {
         assert!(!back.yours && back.listing.is_none() && !back.provisional);
         let f = back.fetched.as_ref().unwrap();
         assert_eq!((f.route_id.as_str(), f.agent_id.as_str(), f.content_id.as_str()), ("r1", "7", listing.content_id.as_str()));
-        assert_eq!(f.entry_id, format!("{:#x}", crate::chain::entry_id("r1")));
+        assert_eq!(f.entry_id, format!("{:#x}", crate::chain::content_entry_id(&listing.content_id)), "the entry its body is paid under");
         assert_ne!(back.id, r.id, "kept beside a route of the node's own for the same call, never over it");
         // A recipe made again from the fetched route is the same body.
         let mut again = back.clone();

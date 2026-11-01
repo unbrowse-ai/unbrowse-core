@@ -21,9 +21,12 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
     args: ["session", "import", "github.com", "--from", "cookies.txt"],
   });
   assert.deepEqual(route(["terms", "accept"]), { program: "unbrowse-node", args: ["terms", "accept"] });
+  // The browser add-on is the node's to fetch and keep.
+  assert.deepEqual(route(["browser", "install"]), { program: "unbrowse-node", args: ["browser", "install"] });
+  assert.deepEqual(route(["browser", "remove", "--chromium"]), { program: "unbrowse-node", args: ["browser", "remove", "--chromium"] });
   assert.deepEqual(route(["network", "off"]), { program: "unbrowse-node", args: ["network", "off"] });
   assert.deepEqual(route(["share", "used"]), { program: "unbrowse-node", args: ["share", "used"] });
-  assert.deepEqual(route(["start-funds"]), { program: "unbrowse-node", args: ["start-funds"] });
+  assert.deepEqual(route(["sign-in"]), { program: "unbrowse-node", args: ["sign-in"] });
   // Which chain the node runs on, and deploying the shared contracts to it, are the node's.
   assert.deepEqual(route(["chain", "arc-testnet"]), { program: "unbrowse-node", args: ["chain", "arc-testnet"] });
   assert.deepEqual(route(["chain", "deploy"]), { program: "unbrowse-node", args: ["chain", "deploy"] });
@@ -31,6 +34,11 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
   assert.deepEqual(route(["passkey", "list"]), { program: "unbrowse-node", args: ["passkey", "list"] });
   assert.deepEqual(route(["session", "import", "github.com"]), { program: "unbrowse-node", args: ["session", "import", "github.com"] });
   assert.deepEqual(route(["telemetry", "off"]), { program: "unbrowse-node", args: ["telemetry", "off"] });
+  assert.deepEqual(route(["reports", "off"]), { program: "unbrowse-node", args: ["reports", "off"] });
+  // The commands the node tells its owner to run.
+  assert.deepEqual(route(["update"]), { program: "unbrowse-node", args: ["update"] });
+  assert.deepEqual(route(["update", "channel", "canary"]), { program: "unbrowse-node", args: ["update", "channel", "canary"] });
+  assert.deepEqual(route(["restart"]), { program: "unbrowse-node", args: ["restart"] });
   // The most the node pays to fetch one route is the owner's setting, shown or set on the node.
   assert.deepEqual(route(["max-fetch"]), { program: "unbrowse-node", args: ["max-fetch"] });
   assert.deepEqual(route(["max-fetch", "0.1"]), { program: "unbrowse-node", args: ["max-fetch", "0.1"] });

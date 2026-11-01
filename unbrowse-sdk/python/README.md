@@ -1,11 +1,12 @@
 # unbrowse
 
-Unbrowse on your machine: the node, its browser, the agent skill, and the Python client for the node. Say what you want
+Unbrowse on your machine: the node, the agent skill, and the Python client for the node. Say what you want
 from a website and get the site's own answer back. The client has no browser on the calling side and no dependencies.
 Python 3.9+.
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
-The node keeps the routes, the logins and the browser; the client is how an agent or a script talks to it.
+The node keeps the routes, the logins and, once something needs it, the browser; the client is how an agent or a
+script talks to it.
 
 ```bash
 pip install unbrowse
@@ -14,8 +15,44 @@ unbrowse start        # or runs the node without the window
 unbrowse skill        # puts the agent skill in ~/.claude/skills/unbrowse
 ```
 
-On macOS, Linux and Windows the wheel for the machine carries the window, the node, `unb` and the node's browser (on a Mac as Unbrowse.app); `unbrowse do …`, `unbrowse browse …`
-and the rest are `unb`'s commands. Elsewhere it is the client alone.
+On macOS, Linux and Windows the wheel for the machine carries the window, the node and `unb` (on a Mac as
+Unbrowse.app); `unbrowse do …`, `unbrowse browse …` and the rest are `unb`'s commands. Elsewhere it is the client alone.
+No wheel brings the browser: see below.
+
+## Start with no browser
+
+The install brings no browser and downloads no Chrome. The node serves search, calls, whoami and its owner's commands
+without one, and `Unbrowse.start()` starts it for you when none is running:
+
+```python
+from unbrowse import BrowserMissingError, Unbrowse
+
+with Unbrowse.start() as node:  # starts unbrowse-node with no window, waits, reads an agent token; stops it at the end
+    print(node.capabilities())  # Capabilities(browser='missing', fetches_browser=True, browser_option=True)
+    routes = node.search("hn.algolia.com")  # other nodes' routes too, with their fee
+    if routes:
+        print(node.call(routes[0].id, {"q": "rust"}).data)  # a plain HTTP call: no browser
+    try:
+        node.do("list new arrivals", url="https://shop.example/new", browser="never")
+    except BrowserMissingError as e:
+        print(e.missing, e.install)  # ['program', 'chromium'] unbrowse browser install
+```
+
+`Unbrowse.start(home=, port=, program=, token=, ready_timeout=, env=, output=)` finds the `unbrowse-node` the wheel
+brought (or `UNBROWSE_BIN`'s, or `program`), uses a node that already answers instead of starting a second, and says
+how to install one when there's none. `close()` (or leaving the `with`) stops a node it started and leaves one that was
+running. `Unbrowse(auto_start=True)` does the same on the first request.
+
+The browser is an add-on, needed only to learn a page (`do` with a `url` no route does yet) or to drive one by hand.
+The node fetches it the first time a goal needs it, unless its owner turned that off: the browser program from this
+release, checked against its signature, and Chrome for Testing when there's no Chromium on the machine. Or get it now:
+
+```bash
+unbrowse browser install   # the browser program, and Chrome for Testing when there's no Chromium
+unbrowse browser status    # present, missing or installing, and what it lacks
+unbrowse browser remove    # the program the node installed (--chromium: Chrome for Testing too)
+unbrowse browser fetch off # never fetch it by itself: a goal that needs it raises BrowserMissingError
+```
 
 ## Connect
 
@@ -52,7 +89,11 @@ else:
 node.do("search Hacker News stories", inputs={"q": "tauri"})
 ```
 
-`do(goal, url=None, inputs=None)` takes the fastest way there is:
+`do(goal, url=None, inputs=None, browser=None)` takes the fastest way there is. `browser` says whether it may use the
+node's browser: `"auto"` (the default: when the goal needs it, fetched first if the node lacks it and its owner lets
+it), `"if_present"` (only a browser the node has already) or `"never"` (only a route, another contributor's route or a
+plain request). A goal that needs a browser it can't use raises `BrowserMissingError`. A node from before the option
+can't keep a call off its browser, so `"never"` raises `unsupported` there before anything is sent.
 
 | `how` | What the node did |
 |---|---|
@@ -151,6 +192,10 @@ has `learned`, and the latest `route_for_goal`.
 
 The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.
 
+Each client browses in its own session (`node.session`, drawn fresh unless you pass `session=`): its own tab in a
+site's browser on the node, so two agents on the same site at once each read and drive their own page. Tabs share the
+site's profile, so a login holds across them.
+
 ## Logins
 
 ```python
@@ -173,6 +218,47 @@ A route learned from that sign-in keeps the reference as its secret input, so `d
 the vault with no browser. You can pass a reference yourself for a route's secret input on the login's own site;
 any other input refuses it (`forbidden`).
 
+## Agent frameworks
+
+An agent built on LangChain or the OpenAI Agents SDK gets the node's tools as its framework's own tool objects. Each has
+the MCP server's name, description and input schema, so a framework agent sees what an MCP client sees.
+`unbrowse_tools(node=None, include=None)` gives `unbrowse_do`, `unbrowse_search`, `unbrowse_call`, `unbrowse_logins` and
+`unbrowse_whoami`; `include` picks others, such as `[*DEFAULT_TOOLS, "browse"]` for pages that need clicks or typing.
+`node` defaults to `Unbrowse()`.
+
+| Framework | Module | Gives | Install |
+|---|---|---|---|
+| LangChain | `unbrowse.adapters.langchain` | `StructuredTool`s for `create_agent` or `bind_tools` | `pip install "unbrowse[langchain]"` |
+| OpenAI Agents | `unbrowse.adapters.openai_agents` | `FunctionTool`s for `Agent(tools=...)` | `pip install "unbrowse[openai-agents]"` |
+
+The frameworks are optional extras, so `pip install unbrowse` installs neither. They need Python 3.10 or later. A tool
+answers what the MCP server would, as JSON text: the node's answer, or `{"error", "code"}` when a call fails, so the
+model reads what went wrong and the run doesn't crash. A node without a browser answers `"code": "browser_missing"` with
+a hint; it can still call the routes it has.
+
+```python
+# pip install "unbrowse[langchain]" langchain langchain-openai
+from langchain.agents import create_agent
+from langchain_openai import ChatOpenAI
+from unbrowse.adapters.langchain import unbrowse_tools
+
+agent = create_agent(ChatOpenAI(model="gpt-5-mini"), tools=unbrowse_tools())
+question = "What are the top Hacker News stories about Rust? https://hn.algolia.com/api/v1/search?query=rust answers it."
+print(agent.invoke({"messages": [{"role": "user", "content": question}]})["messages"][-1].content)
+```
+
+```python
+# pip install "unbrowse[openai-agents]"
+from agents import Agent, Runner
+from unbrowse.adapters.openai_agents import unbrowse_tools
+
+agent = Agent(name="HN reader", instructions="Answer from websites with Unbrowse.", tools=unbrowse_tools())
+print(Runner.run_sync(agent, "What are the top Hacker News stories about Rust?").final_output)
+```
+
+[`unbrowse-sdk/examples/`](../examples) has each one ready to run; `UNBROWSE_STUB_MODEL=1` runs it with a scripted model
+that calls no model API.
+
 ## MCP
 
 The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
@@ -183,6 +269,39 @@ node.mcp_server()  # {"type": "http", "url": "http://127.0.0.1:7788/mcp", "heade
 ```
 
 It carries the token: keep it out of logs. (`repr(node)` never shows it.)
+
+## The owner
+
+`UnbrowseOwner` is the node as its owner sees it: everything the Unbrowse window does, over `POST /owner/{command}`.
+Routes, agent keys, the vault, settings (the per-fetch maximum among them), the wallet and the chain, and the node's
+live events.
+
+```python
+from unbrowse import UnbrowseOwner
+from unbrowse.local import owner_token
+
+owner = UnbrowseOwner(token=owner_token())  # or UNBROWSE_OWNER_TOKEN
+
+new = owner.agent_create("claude", cap_unb=5, days=30)  # spends up to 5 USDC an epoch
+# new["setup"] carries the agent's token and is shown once: hand it to the agent.
+owner.set_max_fetch(0.1)  # the most the node pays to fetch one route, in USDC
+
+for name, payload in owner.events():  # ("open", None) first; ends when the node restarts
+    print(name, payload)
+```
+
+The owner's token can do anything on the node, the vault included. The node writes a fresh one to
+`~/.unbrowse/owner.token` (mode 0600) every time it starts, so read it with `owner_token()` when you need it.
+
+There is one method per owner command, named as the node names it (`agents_list()`, `vault_add(site, account, kind,
+password=None)`, `wallet()`, ...), generated from the node's `agent-api.json`: every command the node answers is here,
+with its arguments in order, required ones first. An optional argument left as None isn't sent. Records come back as
+the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a record goes back as it came:
+`owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
+`address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
+
+`unbrowse.local` reads what the node keeps on this machine: `node_home()` (`UNBROWSE_HOME`, else `~/.unbrowse`),
+`owner_token()`, `node_port()`, `node_address()`.
 
 ## Errors
 
@@ -212,6 +331,7 @@ except NodeConnectionError:
 | `NotFoundError` | `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
 | `ConflictError` | `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
 | `UnprocessableEntityError` | `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
+| `BrowserMissingError` (an `UnprocessableEntityError`) | `browser_missing` | 422 | The goal needs the node's browser and the node lacks it (or the call said `browser="never"`): `missing` (`program`, `chromium`), `install` (`unbrowse browser install`), `browser` (`missing`, `installing`) and `fetches` say what and how |
 | `NodeUnavailableError` | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
 | `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `base_url` |
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeout` |
@@ -226,15 +346,21 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 | `search(query)` | `GET /v1/routes?q=` |
 | `do(goal, url=None, inputs=None, pays_usd=None, pays=False)` | `POST /v1/do` |
 | `call(id, inputs, pays_usd=None, pays=False)` | `POST /v1/routes/:id/call` |
-| `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal"}`) |
-| `logins()` | `GET /v1/logins` |
+| `browser().*`, `browse(args, site, goal)` | `POST /v1/browse` (`{"do": [...], "site", "goal", "session"}`) |
+| `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
+| `report(kind, summary, expected, got, route_id=None, goal=None, url=None, tool=None, error=None)` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcp_server()` | `POST /mcp` |
+| `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
 ## Develop
 
 ```bash
-python3 -m unittest discover -s tests   # against a fake node that answers in the API's shapes
+python3 -m unittest discover -s tests   # against fake nodes that answer in the API's shapes
+pip install -e ".[langchain,openai-agents]"   # Python 3.10+: the adapters' tests skip a framework that isn't installed
 ```
+
+`src/unbrowse/_generated.py` and `src/unbrowse/adapters/_tools.py` are written from the node's `agent-api.json` by
+`../codegen/generate.py`: never edit them by hand, rerun the generator.
 
 ## Licence
 

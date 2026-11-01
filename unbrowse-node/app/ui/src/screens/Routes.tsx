@@ -153,7 +153,7 @@ export function Routes() {
 function ShareCell({ standing: r, busy, onToggle }: { standing: ShareRoute | undefined; busy: boolean; onToggle: (on: boolean) => void }) {
   if (!r) return <span className="type-label-sm text-text-3">…</span>;
   const [status, word, note] = shareWords(r);
-  const canShare = r.why !== "not_shareable" && r.why !== "excluded";
+  const canShare = r.why !== "not_shareable" && r.why !== "excluded" && r.why !== "local";
   const shared = r.why === "listed" || (r.share !== false && !["off", "opted_out", "not_shareable", "excluded"].includes(r.why));
   return (
     <div className="flex flex-col items-start gap-1">
@@ -172,6 +172,10 @@ function shareWords(r: ShareRoute): ["ok" | "idle" | "warn" | "running" | "waiti
   switch (r.why) {
     case "listed":
       return ["ok", "Shared", null];
+    case "local":
+      return ["idle", "On this Mac", r.signed_in ? "Learned before you signed in, so it stays here" : "Routes stay here until you sign in"];
+    case "preview":
+      return ["waiting", "Will be shared", "Shared from your next listing pass; keep it off the network if it's private"];
     case "queued":
       return ["running", "Listing next", null];
     case "below_threshold":
@@ -181,7 +185,7 @@ function shareWords(r: ShareRoute): ["ok" | "idle" | "warn" | "running" | "waiti
     case "cap_reached":
       return ["waiting", "Waiting", `Today's ${r.per_day} listings are made; it goes tomorrow`];
     case "blocked":
-      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Your node needs gas to list: get the funds to start on Welcome" : r.reason.kind === "network_off" ? "The node is off the peer network" : r.reason.kind === "locked" ? "The node's key isn't unlocked yet" : "Settlement isn't usable on this chain yet"];
+      return ["warn", "Waiting", r.reason.kind === "no_gas" ? "Your node needs a few cents of USDC on Arc to write: see Welcome" : r.reason.kind === "network_off" ? "The node is off the peer network" : r.reason.kind === "locked" ? "The node's key isn't unlocked yet" : "Settlement isn't usable on this chain yet"];
     case "failed":
       return ["warn", "Waiting", `The last try failed, tried again later: ${r.error}`];
     case "off":

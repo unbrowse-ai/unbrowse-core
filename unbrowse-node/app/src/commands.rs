@@ -1,0 +1,1490 @@
+//! The owner's commands: everything the window does, over `POST /owner/{command}` behind the owner's token. Each is
+//! one entry here, with what it takes and what it answers (`apischema`), whether the web window's page may send it
+//! (`window/src/door_commands.zig` is written from that), and the SDK methods that reach it. `owner()` runs them from
+//! this list and `agent-api.json` is written from it, so a command added here is in the file the SDKs and the window
+//! are made from.
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use super::*;
+use crate::apischema::{list, r};
+
+/// A command's run, as `owner()` awaits it.
+type Owning<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, OwnerError>> + Send + 'a>>;
+
+/// Whether the web window's page may send a command over the app's bridge, which signs with the owner's token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Web {
+    /// It sends it as it is.
+    Sent,
+    /// Only once the owner says yes to this question in a native dialog: the command hands the page a secret, or
+    /// puts a new key in the node's place.
+    Asked(&'static str),
+    /// Never: only the owner's own tools (the SDK, `unbrowse-node`) send it.
+    Never,
+}
+
+/// One owner command. The node runs it by its name alone; the rest is for `api::manifest`, which a test writes out.
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct OwnerCommand {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Its arguments, as a JSON object: what `arg` reads.
+    pub input: fn() -> Value,
+    /// What it answers when it succeeds.
+    pub returns: fn() -> Value,
+    pub web: Web,
+    /// The TypeScript SDK's method for it (`UnbrowseOwner`), and the Python one's.
+    pub sdk_ts: &'static str,
+    pub sdk_py: &'static str,
+    run: for<'a> fn(&'a Arc<Node>, &'a Value) -> Owning<'a>,
+}
+
+impl OwnerCommand {
+    pub async fn run(&self, node: &Arc<Node>, a: &Value) -> Result<Value, OwnerError> {
+        (self.run)(node, a).await
+    }
+}
+
+/// The arguments object: these properties, `required` among them always given. Anything else is read past.
+fn args(properties: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": properties, "required": required })
+}
+
+fn none() -> Value {
+    args(json!({}), &[])
+}
+
+fn s() -> Value {
+    json!({ "type": "string" })
+}
+
+fn num() -> Value {
+    json!({ "type": "number" })
+}
+
+fn yes() -> Value {
+    json!({ "type": "boolean" })
+}
+
+fn nothing() -> Value {
+    json!({ "type": "null" })
+}
+
+fn empty() -> Value {
+    json!({ "type": "object", "properties": {}, "additionalProperties": false })
+}
+
+/// A transaction's hash.
+fn tx() -> Value {
+    s()
+}
+
+/// The arguments of the commands that name a login.
+fn login() -> Value {
+    args(json!({ "site": s(), "account": s() }), &["site", "account"])
+}
+
+fn route_id() -> Value {
+    args(json!({ "id": s() }), &["id"])
+}
+
+fn amount() -> Value {
+    args(json!({ "amount": num() }), &["amount"])
+}
+
+fn passkey_browser_args() -> Value {
+    args(json!({ "site": s(), "cdp": { "type": ["string", "null"] }, "minutes": { "type": ["integer", "null"] } }), &["site"])
+}
+
+pub static OWNER_COMMANDS: &[OwnerCommand] = &[
+    // ---- the node ----
+    OwnerCommand {
+        name: "identity",
+        description: "This node's own address, the key that signs its writes and pays their gas, and whether this run made it.",
+        input: none,
+        returns: || r("Identity"),
+        web: Web::Sent,
+        sdk_ts: "identity",
+        sdk_py: "identity",
+        run: |node, _| Box::pin(async move { out(identity(node)?) }),
+    },
+    OwnerCommand {
+        name: "link_status",
+        description: "The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on.",
+        input: none,
+        returns: || r("OwnerLink"),
+        web: Web::Sent,
+        sdk_ts: "linkStatus",
+        sdk_py: "link_status",
+        run: |node, _| Box::pin(async move { out(link::status(node)?) }),
+    },
+    OwnerCommand {
+        name: "link_start",
+        description: "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
+        input: none,
+        returns: || r("LinkStart"),
+        web: Web::Sent,
+        sdk_ts: "linkStart",
+        sdk_py: "link_start",
+        run: |node, _| Box::pin(async move { out(link::start(node).await?) }),
+    },
+    OwnerCommand {
+        name: "link_message",
+        description: "Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it.",
+        input: || args(json!({ "owner": s() }), &["owner"]),
+        returns: || r("LinkMessage"),
+        web: Web::Sent,
+        sdk_ts: "linkMessage",
+        sdk_py: "link_message",
+        run: |node, a| Box::pin(async move { out(link::link_message(node, &arg::<String>(a, "owner")?)?) }),
+    },
+    OwnerCommand {
+        name: "link_wallet",
+        description: "Signs the owner in with what their own wallet signed of link_message's message: from then on the node is on the network, registers its identity, grants its agents' keys and lists what it learns.",
+        input: || args(json!({ "owner": s(), "nonce": s(), "signature": s() }), &["owner", "nonce", "signature"]),
+        returns: || r("OwnerLink"),
+        web: Web::Sent,
+        sdk_ts: "linkWallet",
+        sdk_py: "link_wallet",
+        run: |node, a| Box::pin(async move { out(link::link_wallet(node, &arg::<String>(a, "owner")?, &arg::<String>(a, "nonce")?, &arg::<String>(a, "signature")?)?) }),
+    },
+    OwnerCommand {
+        name: "unlink",
+        description: "Forgets the owner's signature, leaving the wallet itself untouched.",
+        input: none,
+        returns: empty,
+        web: Web::Sent,
+        sdk_ts: "unlink",
+        sdk_py: "unlink",
+        run: |node, _| Box::pin(async move { out(link::unlink(node)?) }),
+    },
+    OwnerCommand {
+        name: "funding",
+        description: "What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps.",
+        input: none,
+        returns: || r("Funding"),
+        web: Web::Sent,
+        sdk_ts: "funding",
+        sdk_py: "funding",
+        run: |node, _| Box::pin(async move { out(link::funding(node).await?) }),
+    },
+    OwnerCommand {
+        name: "share_status",
+        description: "Which routes the node lists by itself, today's listings against the day's cap, and where each route stands.",
+        input: none,
+        returns: || r("ShareStatus"),
+        web: Web::Sent,
+        sdk_ts: "shareStatus",
+        sdk_py: "share_status",
+        // Reading it is how the owner sees which routes the node will share; the first listing waits for that (R2.8).
+        // It counts only once the owner has signed in and a route is waiting to be shared: before sign-in every route
+        // reads as local, which shows nothing about what will be shared.
+        run: |_, _| Box::pin(async move {
+            let v = autolist::view();
+            if crate::link::signed_in_now().is_some() && v.routes.iter().any(|r| r.standing == autolist::Waiting::Preview) {
+                autolist::previewed();
+            }
+            out(v)
+        }),
+    },
+    OwnerCommand {
+        name: "share_route",
+        description: "Shares one route, even one delisted before, or keeps it off the network, delisting it if it is listed.",
+        input: || args(json!({ "id": s(), "on": yes() }), &["id", "on"]),
+        returns: || r("KeptRoute"),
+        web: Web::Sent,
+        sdk_ts: "shareRoute",
+        sdk_py: "share_route",
+        run: |node, a| Box::pin(async move { out(autolist::share_route(node, arg(a, "id")?, arg(a, "on")?).await?) }),
+    },
+    OwnerCommand {
+        name: "delist_all",
+        description: "Delists every route this node lists and keeps each off the network until it is shared again, answering the ids delisted.",
+        input: none,
+        returns: || list(s()),
+        web: Web::Sent,
+        sdk_ts: "delistAll",
+        sdk_py: "delist_all",
+        run: |node, _| Box::pin(async move { out(autolist::delist_all(node).await?) }),
+    },
+    OwnerCommand {
+        name: "node_info",
+        description: "The node's name, its version, the port it answers on and whether it is a dev build.",
+        input: none,
+        returns: || r("NodeInfo"),
+        web: Web::Sent,
+        sdk_ts: "nodeInfo",
+        sdk_py: "node_info",
+        run: |node, _| Box::pin(async move { out(node_info(node)) }),
+    },
+    OwnerCommand {
+        name: "sites",
+        description: "The sites the node's browser has walked, the latest first.",
+        input: none,
+        returns: || list(r("Site")),
+        web: Web::Sent,
+        sdk_ts: "sites",
+        sdk_py: "sites",
+        run: |_, _| Box::pin(async move { out(sites()) }),
+    },
+    OwnerCommand {
+        name: "sessions",
+        description: "The sessions the node keeps for sites: how many cookies each holds and when it was last refreshed, never a value.",
+        input: none,
+        returns: || list(r("Session")),
+        web: Web::Sent,
+        sdk_ts: "sessions",
+        sdk_py: "sessions",
+        run: |_, _| Box::pin(async move { out(sessions()) }),
+    },
+    OwnerCommand {
+        name: "forget_session",
+        description: "Drops a site's kept session, so its next call walks the site again.",
+        input: || args(json!({ "host": s() }), &["host"]),
+        returns: nothing,
+        web: Web::Sent,
+        sdk_ts: "forgetSession",
+        sdk_py: "forget_session",
+        run: |_, a| Box::pin(async move { out(forget_session(arg(a, "host")?)?) }),
+    },
+    OwnerCommand {
+        name: "settings",
+        description: "The owner's settings.",
+        input: none,
+        returns: || r("Settings"),
+        web: Web::Sent,
+        sdk_ts: "settings",
+        sdk_py: "settings",
+        run: |_, _| Box::pin(async move { out(settings()) }),
+    },
+    OwnerCommand {
+        name: "save_settings",
+        description: "Checks and keeps the owner's settings, answering them as kept.",
+        input: || args(json!({ "settings": apischema::settings(true) }), &["settings"]),
+        returns: || r("Settings"),
+        web: Web::Sent,
+        sdk_ts: "saveSettings",
+        sdk_py: "save_settings",
+        run: |_, a| Box::pin(async move { out(save_settings(arg(a, "settings")?)?) }),
+    },
+    // ---- routes ----
+    OwnerCommand {
+        name: "routes",
+        description: "Every route the node keeps, with its steps, its record of calls and its listing.",
+        input: none,
+        returns: || list(r("KeptRoute")),
+        web: Web::Sent,
+        sdk_ts: "routes",
+        sdk_py: "routes",
+        run: |_, _| Box::pin(async move { out(routes()) }),
+    },
+    OwnerCommand {
+        name: "delete_route",
+        description: "Deletes a kept route.",
+        input: route_id,
+        returns: nothing,
+        web: Web::Sent,
+        sdk_ts: "deleteRoute",
+        sdk_py: "delete_route",
+        run: |_, a| Box::pin(async move { out(delete_route(arg(a, "id")?)?) }),
+    },
+    OwnerCommand {
+        name: "call_route",
+        description: "Runs a kept route as the owner, with no fee.",
+        input: || args(json!({ "id": s(), "inputs": { "type": ["object", "null"], "additionalProperties": s() } }), &["id"]),
+        returns: || r("OwnerCallResult"),
+        web: Web::Sent,
+        sdk_ts: "callRoute",
+        sdk_py: "call_route",
+        run: |node, a| Box::pin(async move { out(call_route(node, arg(a, "id")?, arg::<Option<_>>(a, "inputs")?.unwrap_or_default()).await?) }),
+    },
+    OwnerCommand {
+        name: "activity",
+        description: "What happened on the node, the latest first: the last 200 lines unless limit says how many.",
+        input: || args(json!({ "limit": { "type": ["integer", "null"] } }), &[]),
+        returns: || list(r("Activity")),
+        web: Web::Sent,
+        sdk_ts: "activity",
+        sdk_py: "activity",
+        run: |_, a| Box::pin(async move { out(activity(arg(a, "limit")?)) }),
+    },
+    // ---- agents ----
+    OwnerCommand {
+        name: "agents_list",
+        description: "The agent keys made on this node.",
+        input: none,
+        returns: || list(r("Agent")),
+        web: Web::Sent,
+        sdk_ts: "agents",
+        sdk_py: "agents_list",
+        run: |_, _| Box::pin(async move { out(agents_list()) }),
+    },
+    OwnerCommand {
+        name: "agent_create",
+        description: "Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once.",
+        input: || args(json!({ "name": s(), "cap_unb": num(), "days": { "type": "integer" } }), &["name", "cap_unb", "days"]),
+        returns: || r("NewAgent"),
+        web: Web::Sent,
+        sdk_ts: "createAgent",
+        sdk_py: "agent_create",
+        run: |node, a| Box::pin(async move { out(agent_create(node, arg(a, "name")?, arg(a, "cap_unb")?, arg(a, "days")?).await?) }),
+    },
+    OwnerCommand {
+        name: "agent_revoke",
+        description: "Revokes an agent key here at once, then on the chain.",
+        input: || args(json!({ "index": { "type": "integer" } }), &["index"]),
+        returns: || r("Agent"),
+        web: Web::Sent,
+        sdk_ts: "revokeAgent",
+        sdk_py: "agent_revoke",
+        run: |node, a| Box::pin(async move { out(agent_revoke(node, arg(a, "index")?).await?) }),
+    },
+    OwnerCommand {
+        name: "agent_set_cap",
+        description: "Sets what an agent key may spend an epoch, in USDC, under Advanced: the node keeps it at every renewal and grants it on the chain at once. The node's own key starts at 5 USDC an epoch (agent.key_cap).",
+        input: || args(json!({ "index": { "type": "integer" }, "cap_usdc": num() }), &["index", "cap_usdc"]),
+        returns: || r("Agent"),
+        web: Web::Asked("Change what this agent key may spend an epoch?"),
+        sdk_ts: "setAgentCap",
+        sdk_py: "agent_set_cap",
+        run: |node, a| Box::pin(async move { out(agent_set_cap(node, arg(a, "index")?, arg(a, "cap_usdc")?)?) }),
+    },
+    OwnerCommand {
+        name: "wallet_grant",
+        description: "One wallet owning several nodes (spec §76.1): the calls the owner's wallet sends so this node's agent keys pay from the wallet's deposit, one authorizeAgent each at the key's cap and expiry, and the wallet's deposit. The node can't send them, since a grant is the wallet's own; once the chain has them, the node's vouchers name the wallet as payer.",
+        input: none,
+        returns: || r("WalletGrant"),
+        web: Web::Sent,
+        sdk_ts: "walletGrant",
+        sdk_py: "wallet_grant",
+        run: |node, _| Box::pin(async move { out(owner_nodes::grant(node).await?) }),
+    },
+    OwnerCommand {
+        name: "wallet_renew",
+        description: "Renews the owner's wallet's grants to this node's agent keys in one step before they run out (spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and answers its url and the same calls for a wallet of the owner's own. Each grant runs to its key's expiry, 30 days on; none is made without one.",
+        input: none,
+        returns: || r("WalletRenew"),
+        web: Web::Sent,
+        sdk_ts: "walletRenew",
+        sdk_py: "wallet_renew",
+        run: |node, _| Box::pin(async move { out(link::renew(node).await?) }),
+    },
+    OwnerCommand {
+        name: "owner_nodes",
+        description: "The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked.",
+        input: none,
+        returns: || r("OwnerNodes"),
+        web: Web::Sent,
+        sdk_ts: "ownerNodes",
+        sdk_py: "owner_nodes",
+        run: |node, _| Box::pin(async move { out(owner_nodes::list(node).await?) }),
+    },
+    // ---- the vault ----
+    OwnerCommand {
+        name: "vault_list",
+        description: "The logins in the vault, never a password.",
+        input: none,
+        returns: || list(r("VaultLogin")),
+        web: Web::Sent,
+        sdk_ts: "vaultList",
+        sdk_py: "vault_list",
+        run: |_, _| Box::pin(async move { out(vault_list()) }),
+    },
+    OwnerCommand {
+        name: "vault_add",
+        description: "Saves a login: a derived one's password is made from the root key, a stored one keeps the password given.",
+        input: || {
+            args(json!({ "site": s(), "account": s(), "kind": { "type": "string", "enum": ["derived", "stored"] }, "password": { "type": ["string", "null"] } }), &[
+                "site", "account", "kind",
+            ])
+        },
+        returns: || r("VaultLogin"),
+        web: Web::Sent,
+        sdk_ts: "vaultAdd",
+        sdk_py: "vault_add",
+        run: |node, a| Box::pin(async move { out(vault_add(node, arg(a, "site")?, arg(a, "account")?, arg(a, "kind")?, arg(a, "password")?)?) }),
+    },
+    OwnerCommand {
+        name: "vault_remove",
+        description: "Removes a login from the vault.",
+        input: login,
+        returns: nothing,
+        web: Web::Sent,
+        sdk_ts: "vaultRemove",
+        sdk_py: "vault_remove",
+        run: |node, a| Box::pin(async move { out(vault_remove(node, arg(a, "site")?, arg(a, "account")?)?) }),
+    },
+    OwnerCommand {
+        name: "vault_reveal",
+        description: "A login's password, in the clear.",
+        input: login,
+        returns: s,
+        web: Web::Asked("Show this saved password in the window?"),
+        sdk_ts: "vaultReveal",
+        sdk_py: "vault_reveal",
+        run: |node, a| Box::pin(async move { out(vault_reveal(node, arg(a, "site")?, arg(a, "account")?)?) }),
+    },
+    OwnerCommand {
+        name: "vault_rotate",
+        description: "Moves a derived login on to its next password; the old one is gone.",
+        input: login,
+        returns: || r("VaultLogin"),
+        web: Web::Sent,
+        sdk_ts: "vaultRotate",
+        sdk_py: "vault_rotate",
+        run: |_, a| Box::pin(async move { out(vault_rotate(arg(a, "site")?, arg(a, "account")?)?) }),
+    },
+    OwnerCommand {
+        name: "vault_code",
+        description: "Keeps a login's one-time code key, so agents fill its codes and no one reads them.",
+        input: || args(json!({ "site": s(), "account": s(), "key": s() }), &["site", "account", "key"]),
+        returns: || r("VaultLogin"),
+        web: Web::Sent,
+        sdk_ts: "vaultCode",
+        sdk_py: "vault_code",
+        run: |node, a| {
+            Box::pin(async move {
+                out(vault::set_code(&node_vault(node)?, &arg::<String>(a, "site")?, &arg::<String>(a, "account")?, &arg::<String>(a, "key")?, "You")?)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "vault_import",
+        description: "Imports the logins of a browser's or a password manager's export, counting the rows it left out by why.",
+        input: || args(json!({ "csv": s() }), &["csv"]),
+        returns: || r("VaultImport"),
+        web: Web::Sent,
+        sdk_ts: "vaultImport",
+        sdk_py: "vault_import",
+        run: |node, a| Box::pin(async move { out(vault::import(&node_vault(node)?, &arg::<String>(a, "csv")?, "You")?) }),
+    },
+    // ---- passkeys ----
+    OwnerCommand {
+        name: "passkeys",
+        description: "The passkeys the node keeps, whether it makes them, and the sites it never does.",
+        input: none,
+        returns: || r("Passkeys"),
+        web: Web::Never,
+        sdk_ts: "passkeys",
+        sdk_py: "passkeys",
+        run: |_, _| Box::pin(async move { out(serde_json::json!({ "on": passkey::enabled(), "never": passkey::never(), "passkeys": passkey::list() })) }),
+    },
+    OwnerCommand {
+        name: "passkey_never",
+        description: "Keeps passkeys off one site, or allows them there again, answering the site as the node keeps it.",
+        input: || args(json!({ "site": s(), "never": { "type": ["boolean", "null"] } }), &["site"]),
+        returns: s,
+        web: Web::Never,
+        sdk_ts: "passkeyNever",
+        sdk_py: "passkey_never",
+        run: |_, a| Box::pin(async move { out(passkey::set_never(&arg::<String>(a, "site")?, arg::<Option<bool>>(a, "never")?.unwrap_or(true))?) }),
+    },
+    OwnerCommand {
+        name: "passkey_remove",
+        description: "Deletes a kept passkey by its id.",
+        input: || args(json!({ "id": s() }), &["id"]),
+        returns: s,
+        web: Web::Never,
+        sdk_ts: "passkeyRemove",
+        sdk_py: "passkey_remove",
+        run: |_, a| Box::pin(async move { out(passkey::remove(&arg::<String>(a, "id")?, "You")?) }),
+    },
+    OwnerCommand {
+        name: "passkey_enrol",
+        description: "Keeps the next passkey a site makes for some minutes, in the node's browser for it or in another one at a DevTools address.",
+        input: passkey_browser_args,
+        returns: || r("PasskeyArmed"),
+        web: Web::Never,
+        sdk_ts: "passkeyEnrol",
+        sdk_py: "passkey_enrol",
+        run: |node, a| {
+            Box::pin(async move {
+                let (site, cdp, minutes) = (arg::<String>(a, "site")?, arg::<Option<String>>(a, "cdp")?, arg::<Option<u64>>(a, "minutes")?.unwrap_or(10));
+                in_passkey_browser(node, site, cdp, minutes, true).await
+            })
+        },
+    },
+    OwnerCommand {
+        name: "passkey_use",
+        description: "Holds a site's passkeys in a browser the node doesn't run, at a DevTools address, answering how many it holds.",
+        input: passkey_browser_args,
+        returns: || json!({ "type": "object", "properties": { "held": { "type": "integer" } }, "required": ["held"], "additionalProperties": false }),
+        web: Web::Never,
+        sdk_ts: "passkeyUse",
+        sdk_py: "passkey_use",
+        run: |node, a| {
+            Box::pin(async move {
+                let (site, cdp, minutes) = (arg::<String>(a, "site")?, arg::<Option<String>>(a, "cdp")?, arg::<Option<u64>>(a, "minutes")?.unwrap_or(10));
+                in_passkey_browser(node, site, cdp, minutes, false).await
+            })
+        },
+    },
+    // ---- the recovery phrase ----
+    OwnerCommand {
+        name: "wallet_phrase",
+        description: "The root key as 24 words, for the owner to write down and keep off this machine.",
+        input: none,
+        returns: s,
+        web: Web::Asked("Show your recovery phrase in the window?"),
+        sdk_ts: "walletPhrase",
+        sdk_py: "wallet_phrase",
+        run: |node, _| Box::pin(async move { out(wallet_phrase(node)?) }),
+    },
+    OwnerCommand {
+        name: "wallet_restore",
+        description: "Brings back the root key its 24 words write out, keeping the key it replaces.",
+        input: || args(json!({ "words": s() }), &["words"]),
+        returns: || r("Restored"),
+        web: Web::Asked("Replace this node's key with the one from these words?"),
+        sdk_ts: "walletRestore",
+        sdk_py: "wallet_restore",
+        run: |node, a| Box::pin(async move { out(wallet_restore(node, arg(a, "words")?)?) }),
+    },
+    OwnerCommand {
+        name: "wallet_export",
+        description: "An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens.",
+        input: || args(json!({ "passphrase": s() }), &["passphrase"]),
+        returns: || r("KeyBackup"),
+        web: Web::Asked("Export an encrypted backup of this node's key?"),
+        sdk_ts: "walletExport",
+        sdk_py: "wallet_export",
+        run: |node, a| Box::pin(async move { out(wallet_export(node, arg(a, "passphrase")?)?) }),
+    },
+    OwnerCommand {
+        name: "wallet_import",
+        description: "Brings back the key an encrypted backup holds, opened with its passphrase, on this machine or a new one, keeping the key it replaces. Sign in again after: a sign-in names the key it was made for.",
+        input: || args(json!({ "backup": s(), "passphrase": s() }), &["backup", "passphrase"]),
+        returns: || r("Restored"),
+        web: Web::Asked("Replace this node's key with the one in this backup?"),
+        sdk_ts: "walletImport",
+        sdk_py: "wallet_import",
+        run: |node, a| Box::pin(async move { out(wallet_import(node, arg(a, "backup")?, arg(a, "passphrase")?)?) }),
+    },
+    // ---- the chain and the wallet ----
+    OwnerCommand {
+        name: "chain_status",
+        description: "Whether the chain is up, the network the node runs on, and the contracts it uses there.",
+        input: none,
+        returns: || r("ChainStatus"),
+        web: Web::Sent,
+        sdk_ts: "chainStatus",
+        sdk_py: "chain_status",
+        run: |node, _| Box::pin(async move { out(chain_status(node)) }),
+    },
+    OwnerCommand {
+        name: "wallet",
+        description: "The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split.",
+        input: none,
+        returns: || r("Wallet"),
+        web: Web::Sent,
+        sdk_ts: "wallet",
+        sdk_py: "wallet",
+        run: |node, _| Box::pin(async move { out(wallet(node).await?) }),
+    },
+    OwnerCommand {
+        name: "faucet",
+        description: "Mints test USDC and test UNB to the owner, answering the transaction.",
+        input: amount,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "faucet",
+        sdk_py: "faucet",
+        run: |node, a| Box::pin(async move { out(faucet(node, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "deposit",
+        description: "Moves USDC from the wallet into the agents' deposit in Settlement, answering the transaction.",
+        input: amount,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "deposit",
+        sdk_py: "deposit",
+        run: |node, a| Box::pin(async move { out(deposit(node, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "request_withdraw",
+        description: "Asks to take USDC out of the deposit, which withdraw completes two epochs later.",
+        input: amount,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "requestWithdraw",
+        sdk_py: "request_withdraw",
+        run: |node, a| Box::pin(async move { out(request_withdraw(node, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "withdraw",
+        description: "Completes a withdrawal whose two epochs have passed, answering the transaction.",
+        input: none,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "withdraw",
+        sdk_py: "withdraw",
+        run: |node, _| Box::pin(async move { out(withdraw(node).await?) }),
+    },
+    OwnerCommand {
+        name: "withdraw_vested",
+        description: "Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested.",
+        input: none,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "withdrawVested",
+        sdk_py: "withdraw_vested",
+        run: |node, _| Box::pin(async move { out(withdraw_vested(node).await?) }),
+    },
+    OwnerCommand {
+        name: "post_bond",
+        description: "Posts UNB from the wallet to the wallet's one entry bond, answering the transaction.",
+        input: amount,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "postBond",
+        sdk_py: "post_bond",
+        run: |node, a| Box::pin(async move { out(post_bond(node, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "request_unbond",
+        description: "Asks to take UNB of bond above its base price and its stake on routes out, which unbond completes after the unbonding period.",
+        input: amount,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "requestUnbond",
+        sdk_py: "request_unbond",
+        run: |node, a| Box::pin(async move { out(request_unbond(node, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "stake_route",
+        description: "Assigns UNB of the bond, own and delegated, to any route, answering the transaction. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on.",
+        input: || args(json!({ "id": s(), "amount": num() }), &["id", "amount"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "stakeRoute",
+        sdk_py: "stake_route",
+        run: |node, a| Box::pin(async move { out(stake_route(node, arg(a, "id")?, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "unstake_route",
+        description: "Takes UNB of stake off a route at once, answering the transaction: it stops earning and cools for the unbonding delay, still reachable by a fraud proof about the route, before release_route frees it; what it earned stays to collect.",
+        input: || args(json!({ "id": s(), "amount": num() }), &["id", "amount"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "unstakeRoute",
+        sdk_py: "unstake_route",
+        run: |node, a| Box::pin(async move { out(unstake_route(node, arg(a, "id")?, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "collect_pool",
+        description: "Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked.",
+        input: route_id,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "collectPool",
+        sdk_py: "collect_pool",
+        run: |node, a| Box::pin(async move { out(collect_pool(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "release_route",
+        description: "Frees stake taken off a route once it has cooled, answering the transaction.",
+        input: route_id,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "releaseRoute",
+        sdk_py: "release_route",
+        run: |node, a| Box::pin(async move { out(release_route(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "check_route",
+        description: "Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2).",
+        input: || args(json!({ "id": s(), "inputs": { "type": ["object", "null"], "additionalProperties": s() } }), &["id"]),
+        returns: || r("Checked"),
+        web: Web::Sent,
+        sdk_ts: "checkRoute",
+        sdk_py: "check_route",
+        run: |node, a| Box::pin(async move { out(check_route(node, arg(a, "id")?, arg::<Option<_>>(a, "inputs")?.unwrap_or_default()).await?) }),
+    },
+    OwnerCommand {
+        name: "earnings",
+        description: "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, from verifying (route pools) and from delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+        input: none,
+        returns: || r("Earnings"),
+        web: Web::Sent,
+        sdk_ts: "earnings",
+        sdk_py: "earnings",
+        run: |node, _| Box::pin(async move { out(earnings::of(&node.chain, chain::owner_address(node.key()?)?).await?) }),
+    },
+    OwnerCommand {
+        name: "collect_earnings",
+        description: "Collects everything still to collect: what this wallet's stake earned on each route's pool, and what each delegation earned. Each collection vests like a claim. Answers the transactions.",
+        input: none,
+        returns: || list(s()),
+        web: Web::Sent,
+        sdk_ts: "collectEarnings",
+        sdk_py: "collect_earnings",
+        run: |node, _| {
+            Box::pin(async move {
+                let txs = earnings::collect_all(&node.chain, node.key()?).await?;
+                let _ = node.events.emit("activity", ());
+                out(txs)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "earn_from_use",
+        description: "Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks.",
+        input: || args(json!({ "on": yes(), "budget_unb": { "type": ["number", "null"] } }), &["on"]),
+        returns: || r("Earning"),
+        web: Web::Sent,
+        sdk_ts: "earnFromUse",
+        sdk_py: "earn_from_use",
+        run: |node, a| {
+            Box::pin(async move {
+                let e = earn_from_use(arg(a, "on")?, arg(a, "budget_unb")?)?;
+                let _ = node.events.emit("activity", ());
+                out(e)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "backing",
+        description: "The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: a fraud proof on one of those entries can take that stake and mark the wallet.",
+        input: none,
+        returns: || r("Backing"),
+        web: Web::Sent,
+        sdk_ts: "backing",
+        sdk_py: "backing",
+        run: |node, _| Box::pin(async move { out(backing(node).await?) }),
+    },
+    OwnerCommand {
+        name: "delegate",
+        description: "Delegates UNB from this wallet to a bonded wallet, answering the transaction: it counts in that wallet's bond and may be staked, and earns this wallet its share of the wallet's pool earnings after its commission.",
+        input: || args(json!({ "wallet": s(), "amount": num() }), &["wallet", "amount"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "delegate",
+        sdk_py: "delegate",
+        run: |node, a| Box::pin(async move { out(delegate(node, arg(a, "wallet")?, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "undelegate",
+        description: "Takes UNB delegated to a wallet out, answering the transaction: it leaves the bond now and withdraw_exit pays it after the unbonding delay. The wallet's stake is trimmed to fit its bond.",
+        input: || args(json!({ "wallet": s(), "amount": num() }), &["wallet", "amount"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "undelegate",
+        sdk_py: "undelegate",
+        run: |node, a| Box::pin(async move { out(undelegate(node, arg(a, "wallet")?, arg(a, "amount")?).await?) }),
+    },
+    OwnerCommand {
+        name: "withdraw_exit",
+        description: "Withdraws UNB that finished leaving a wallet's delegation, answering the transaction.",
+        input: || args(json!({ "wallet": s() }), &["wallet"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "withdrawExit",
+        sdk_py: "withdraw_exit",
+        run: |node, a| Box::pin(async move { out(withdraw_exit(node, arg(a, "wallet")?).await?) }),
+    },
+    OwnerCommand {
+        name: "set_commission",
+        description: "Sets the commission this wallet keeps of its delegators' part of its pool earnings, in percent, answering the transaction; it takes effect after the unbonding delay.",
+        input: || args(json!({ "percent": num() }), &["percent"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "setCommission",
+        sdk_py: "set_commission",
+        run: |node, a| Box::pin(async move { out(set_commission(node, arg(a, "percent")?).await?) }),
+    },
+    OwnerCommand {
+        name: "collect_delegation",
+        description: "Collects what this wallet earned as a delegator to a wallet, answering the transaction; it vests like any claim.",
+        input: || args(json!({ "wallet": s() }), &["wallet"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "collectDelegation",
+        sdk_py: "collect_delegation",
+        run: |node, a| Box::pin(async move { out(collect_delegation(node, arg(a, "wallet")?).await?) }),
+    },
+    OwnerCommand {
+        name: "delegation",
+        description: "This wallet's delegation to a wallet: its shares and their UNB, earnings to collect, UNB leaving and when, and the wallet's vault, commission and mark.",
+        input: || args(json!({ "wallet": s() }), &["wallet"]),
+        returns: || r("Delegation"),
+        web: Web::Sent,
+        sdk_ts: "delegation",
+        sdk_py: "delegation",
+        run: |node, a| Box::pin(async move { out(delegation(node, arg(a, "wallet")?).await?) }),
+    },
+    OwnerCommand {
+        name: "fraud_commit",
+        description: "Commits to a fraud proof: two listings one key signed for one route and one version with different bodies. Answers the transaction and the case's pair id; reveal it with fraud_reveal from the next epoch.",
+        input: || args(json!({ "proof": r("ProofListings") }), &["proof"]),
+        returns: || r("FraudCommitted"),
+        web: Web::Never,
+        sdk_ts: "fraudCommit",
+        sdk_py: "fraud_commit",
+        run: |node, a| Box::pin(async move { out(fraud_commit(node, arg(a, "proof")?).await?) }),
+    },
+    OwnerCommand {
+        name: "fraud_reveal",
+        description: "Reveals a committed fraud proof, answering the transaction: the first reveal forfeits the signer's whole bond and freezes its route's backers while jurors vote.",
+        input: || args(json!({ "proof": r("ProofListings") }), &["proof"]),
+        returns: tx,
+        web: Web::Never,
+        sdk_ts: "fraudReveal",
+        sdk_py: "fraud_reveal",
+        run: |node, a| Box::pin(async move { out(fraud_reveal(node, arg(a, "proof")?).await?) }),
+    },
+    OwnerCommand {
+        name: "register_backers",
+        description: "Freezes every backer of a route that an open fraud proof reaches, answering how many it judged.",
+        input: route_id,
+        returns: || json!({ "type": "integer" }),
+        web: Web::Sent,
+        sdk_ts: "registerBackers",
+        sdk_py: "register_backers",
+        run: |node, a| Box::pin(async move { out(register_backers(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "fraud_close",
+        description: "Closes a fraud case once its vote is over and settles the route's frozen backers, answering the transaction.",
+        input: || args(json!({ "pair": s(), "id": s() }), &["pair", "id"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "fraudClose",
+        sdk_py: "fraud_close",
+        run: |node, a| Box::pin(async move { out(fraud_close(node, arg(a, "pair")?, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "mark_broken",
+        description: "Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers.",
+        input: || args(json!({ "id": s(), "version": num() }), &["id", "version"]),
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "markBroken",
+        sdk_py: "mark_broken",
+        run: |node, a| Box::pin(async move { out(mark_broken(node, arg(a, "id")?, arg(a, "version")?).await?) }),
+    },
+    OwnerCommand {
+        name: "vote_commit",
+        description: "Commits this wallet's juror vote on a fraud case, answering the transaction and the salt to reveal it with.",
+        input: || args(json!({ "pair": s(), "accidental": yes() }), &["pair", "accidental"]),
+        returns: || r("VoteCommitted"),
+        web: Web::Never,
+        sdk_ts: "voteCommit",
+        sdk_py: "vote_commit",
+        run: |node, a| Box::pin(async move { out(vote_commit(node, arg(a, "pair")?, arg(a, "accidental")?).await?) }),
+    },
+    OwnerCommand {
+        name: "vote_reveal",
+        description: "Reveals a committed juror vote in the vote's last epoch, answering the transaction.",
+        input: || args(json!({ "pair": s(), "accidental": yes(), "salt": s() }), &["pair", "accidental", "salt"]),
+        returns: tx,
+        web: Web::Never,
+        sdk_ts: "voteReveal",
+        sdk_py: "vote_reveal",
+        run: |node, a| Box::pin(async move { out(vote_reveal(node, arg(a, "pair")?, arg(a, "accidental")?, arg(a, "salt")?).await?) }),
+    },
+    OwnerCommand {
+        name: "unbond",
+        description: "Completes an unbonding whose period has passed: the UNB comes back to the wallet.",
+        input: none,
+        returns: tx,
+        web: Web::Sent,
+        sdk_ts: "unbond",
+        sdk_py: "unbond",
+        run: |node, _| Box::pin(async move { out(unbond(node).await?) }),
+    },
+    OwnerCommand {
+        name: "leave",
+        description: "Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves, so its whole bond comes back after the unbonding delay (claims.unbond), which the node collects by itself. Stake frozen by a fraud proof must be settled first.",
+        input: none,
+        returns: || r("LeftNetwork"),
+        web: Web::Sent,
+        sdk_ts: "leave",
+        sdk_py: "leave",
+        run: |node, _| Box::pin(async move { out(leave_network(node).await?) }),
+    },
+    OwnerCommand {
+        name: "advance_day",
+        description: "Moves the devnet's clock one epoch forward.",
+        input: none,
+        returns: nothing,
+        web: Web::Sent,
+        sdk_ts: "advanceDay",
+        sdk_py: "advance_day",
+        run: |node, _| Box::pin(async move { out(advance_day(node).await?) }),
+    },
+    OwnerCommand {
+        name: "list_route",
+        description: "Lists a route on the network at the node's fee, so other nodes' agents can fetch it.",
+        input: route_id,
+        returns: || r("KeptRoute"),
+        web: Web::Sent,
+        sdk_ts: "listRoute",
+        sdk_py: "list_route",
+        run: |node, a| Box::pin(async move { out(list_route(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "set_pricing",
+        description: "Sets the node's one fee for all its routes, in USDC, and whether demand may move it between a floor and a ceiling.",
+        input: || args(json!({ "fee": num(), "auto": yes(), "floor": num(), "ceiling": num() }), &["fee", "auto", "floor", "ceiling"]),
+        returns: || r("Pricing"),
+        web: Web::Sent,
+        sdk_ts: "setPricing",
+        sdk_py: "set_pricing",
+        run: |node, a| Box::pin(async move { out(set_pricing(node, arg(a, "fee")?, arg(a, "auto")?, arg(a, "floor")?, arg(a, "ceiling")?).await?) }),
+    },
+    OwnerCommand {
+        name: "delist_route",
+        description: "Delists a route and keeps it off the network until it is shared again.",
+        input: route_id,
+        returns: || r("KeptRoute"),
+        web: Web::Sent,
+        sdk_ts: "delistRoute",
+        sdk_py: "delist_route",
+        run: |node, a| Box::pin(async move { out(delist_route(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "hold_route",
+        description: "Says on the chain that this node holds a route, or no longer does.",
+        input: || args(json!({ "id": s(), "on": yes() }), &["id", "on"]),
+        returns: nothing,
+        web: Web::Sent,
+        sdk_ts: "holdRoute",
+        sdk_py: "hold_route",
+        run: |node, a| Box::pin(async move { out(hold_route(node, arg(a, "id")?, arg(a, "on")?).await?) }),
+    },
+    OwnerCommand {
+        name: "routes_on_chain",
+        description: "What the chain says of each kept route: whether it is listed and live, its fee, and whether this node holds it.",
+        input: none,
+        returns: || list(r("RouteChain")),
+        web: Web::Sent,
+        sdk_ts: "routesOnChain",
+        sdk_py: "routes_on_chain",
+        run: |node, _| Box::pin(async move { out(routes_on_chain(node).await?) }),
+    },
+    OwnerCommand {
+        name: "agents_spend",
+        description: "What each agent key has spent this epoch, against its cap.",
+        input: none,
+        returns: || list(r("AgentSpend")),
+        web: Web::Sent,
+        sdk_ts: "agentsSpend",
+        sdk_py: "agents_spend",
+        run: |node, _| Box::pin(async move { out(agents_spend(node).await?) }),
+    },
+    OwnerCommand {
+        name: "claim_now",
+        description: "Claims what the node's routes earned this epoch and the last, worth its gas or not, answering how many claims went through.",
+        input: none,
+        returns: || json!({ "type": "integer" }),
+        web: Web::Sent,
+        sdk_ts: "claimNow",
+        sdk_py: "claim_now",
+        run: |node, _| Box::pin(async move { out(claim_now(node).await?) }),
+    },
+    OwnerCommand {
+        name: "board",
+        description: "The contributors' leaderboard, from the chain's own logs.",
+        input: none,
+        returns: || list(r("BoardRow")),
+        web: Web::Sent,
+        sdk_ts: "board",
+        sdk_py: "board",
+        run: |node, _| Box::pin(async move { out(board(node).await?) }),
+    },
+    OwnerCommand {
+        name: "entries",
+        description: "Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's.",
+        input: || args(json!({ "site": s() }), &[]),
+        returns: || list(r("RouteEntries")),
+        web: Web::Sent,
+        sdk_ts: "entries",
+        sdk_py: "entries",
+        run: |node, a| Box::pin(async move { out(crate::api::entries(node, arg::<Option<String>>(a, "site")?.as_deref()).await?) }),
+    },
+    // ---- the owner's hands on a site's browser: its live picture, clicks and keys passed on, and giving it back ----
+    OwnerCommand {
+        name: "hands",
+        description: "The sites' browsers the owner can take over, the agents' asks waiting on them, and the site being watched.",
+        input: none,
+        returns: || r("Hands"),
+        web: Web::Sent,
+        sdk_ts: "hands",
+        sdk_py: "hands",
+        run: |_, _| Box::pin(async move { out(hands::list().await) }),
+    },
+    OwnerCommand {
+        name: "hands_watch",
+        description: "Shows a site's page: its pictures come as hands_frame events.",
+        input: || args(json!({ "site": s() }), &["site"]),
+        returns: || r("HandsPage"),
+        web: Web::Sent,
+        sdk_ts: "handsWatch",
+        sdk_py: "hands_watch",
+        run: |node, a| Box::pin(async move { out(hands::watch(&arg::<String>(a, "site")?, &node.events).await?) }),
+    },
+    OwnerCommand {
+        name: "hands_stop",
+        description: "Stops the pictures; a page the owner has stays theirs.",
+        input: none,
+        returns: empty,
+        web: Web::Sent,
+        sdk_ts: "handsStop",
+        sdk_py: "hands_stop",
+        run: |_, _| {
+            Box::pin(async move {
+                hands::stop();
+                out(serde_json::json!({}))
+            })
+        },
+    },
+    OwnerCommand {
+        name: "hands_input",
+        description: "A click, scroll, text or key on the watched page; the first click or key takes the page from the agents until it is given back.",
+        // The input's own fields sit beside the site, as `hands::input` reads them.
+        input: || json!({ "allOf": [args(json!({ "site": s() }), &["site"]), r("HandsInput")] }),
+        returns: || r("HandsPage"),
+        web: Web::Sent,
+        sdk_ts: "handsInput",
+        sdk_py: "hands_input",
+        run: |node, a| Box::pin(async move { out(hands::input(&arg::<String>(a, "site")?, a, &node.events).await?) }),
+    },
+    OwnerCommand {
+        name: "hands_give_back",
+        description: "Gives a page back to the agents, telling the one that asked whether the owner did what it needed.",
+        input: || args(json!({ "site": s(), "done": { "type": ["boolean", "null"] } }), &["site"]),
+        returns: || {
+            json!({ "type": "object", "properties": { "site": s(), "answered": { "type": "integer" } }, "required": ["site", "answered"], "additionalProperties": false })
+        },
+        web: Web::Sent,
+        sdk_ts: "handsGiveBack",
+        sdk_py: "hands_give_back",
+        run: |node, a| {
+            Box::pin(async move {
+                let how = if arg::<Option<bool>>(a, "done")?.unwrap_or(true) { hands::Answer::Done } else { hands::Answer::Declined };
+                out(hands::give_back(&arg::<String>(a, "site")?, how, &node.events).await?)
+            })
+        },
+    },
+    // ---- the browser and updates ----
+    OwnerCommand {
+        name: "browsers",
+        description: "The browser the node walks and browses in, the Chromium browsers on this machine it could use instead, its browser program, and whether it has its browser (state) and fetches it when needed (fetch).",
+        input: none,
+        returns: || r("Browsers"),
+        web: Web::Sent,
+        sdk_ts: "browsers",
+        sdk_py: "browsers",
+        run: |_, _| Box::pin(async move { out(browsers::view()) }),
+    },
+    OwnerCommand {
+        name: "import_session",
+        description: "Takes a site's cookies from the browser the node uses into the node's session for it, answering how many it kept.",
+        input: || args(json!({ "host": s() }), &["host"]),
+        returns: || json!({ "type": "object", "properties": { "cookies": { "type": "integer" } }, "required": ["cookies"], "additionalProperties": false }),
+        web: Web::Never,
+        sdk_ts: "importSession",
+        sdk_py: "import_session",
+        run: |_, a| Box::pin(async move { out(serde_json::json!({ "cookies": import::session(&arg::<String>(a, "host")?)?.cookies })) }),
+    },
+    OwnerCommand {
+        name: "update_status",
+        description: "The node's own updates: the version running, the newest out, and one waiting to restart into.",
+        input: none,
+        returns: || r("UpdateStatus"),
+        web: Web::Sent,
+        sdk_ts: "updateStatus",
+        sdk_py: "update_status",
+        run: |_, _| Box::pin(async move { out(update::status()) }),
+    },
+    OwnerCommand {
+        name: "update_now",
+        description: "Checks for a newer release on the node's channel now, whether or not updates are on, and restarts into it once no call is under way.",
+        input: none,
+        returns: || r("UpdateStatus"),
+        web: Web::Sent,
+        sdk_ts: "updateNow",
+        sdk_py: "update_now",
+        run: |node, _| {
+            Box::pin(async move {
+                let n = node.clone();
+                out(tokio::task::spawn_blocking(move || update::update_now(&n)).await.map_err(|e| e.to_string())??)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "restart",
+        description: "Restarts the node once no call is under way: into the newest release unpacked here, else the same one.",
+        input: none,
+        returns: || json!({ "type": "object", "properties": { "into": { "type": "string" } }, "required": ["into"], "additionalProperties": false }),
+        web: Web::Sent,
+        sdk_ts: "restart",
+        sdk_py: "restart",
+        run: |node, _| Box::pin(async move { out(serde_json::json!({ "into": update::restart(node)? })) }),
+    },
+    OwnerCommand {
+        name: "choose_browser",
+        description: "Uses one of the browsers found, by its path, or with null lets the node pick again.",
+        input: || args(json!({ "path": { "type": ["string", "null"] } }), &[]),
+        returns: || r("Browsers"),
+        web: Web::Sent,
+        sdk_ts: "chooseBrowser",
+        sdk_py: "choose_browser",
+        run: |_, a| Box::pin(async move { out(browsers::choose(arg(a, "path")?)?) }),
+    },
+    OwnerCommand {
+        name: "download_browser",
+        description: "Starts fetching what the node's browser lacks: its browser program, from the release the node is, and Chrome for Testing when there's no Chromium; a browser event says when it ends.",
+        input: none,
+        returns: || r("Browsers"),
+        web: Web::Sent,
+        sdk_ts: "downloadBrowser",
+        sdk_py: "download_browser",
+        run: |node, _| {
+            Box::pin(async move {
+                browsers::download(node.clone());
+                out(browsers::view())
+            })
+        },
+    },
+];
+
+/// `passkey_enrol` and `passkey_use`: the browser the owner named, or the node's own for the site, made to keep the
+/// next passkey the site makes (`enrol`), or to hold the site's passkeys.
+async fn in_passkey_browser(node: &Arc<Node>, site: String, cdp: Option<String>, minutes: u64, enrol: bool) -> Result<Value, OwnerError> {
+    node.key()?;
+    let n = node.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let keys = n.key()?;
+        let browser = passkey_browser(cdp);
+        if enrol {
+            passkey::enrol(&site, &browser, minutes, keys).and_then(|armed| serde_json::to_value(armed).map_err(|e| e.to_string()))
+        } else {
+            passkey::use_in(&site, &browser, keys).map(|held| serde_json::json!({ "held": held }))
+        }
+    })
+    .await
+    .map_err(|e| OwnerError::Failed(e.to_string()))?;
+    out(done?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apischema::{check, types};
+
+    /// Every command is one entry, named as the window and the SDKs send it.
+    #[test]
+    fn every_command_is_one_entry() {
+        let mut names: Vec<&str> = OWNER_COMMANDS.iter().map(|c| c.name).collect();
+        let n = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), n, "a command is listed twice");
+        let ts: std::collections::BTreeSet<&str> = OWNER_COMMANDS.iter().map(|c| c.sdk_ts).collect();
+        assert_eq!(ts.len(), n, "two commands share a TypeScript method");
+        for c in OWNER_COMMANDS {
+            assert!(c.name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{}", c.name);
+            assert!(!c.description.is_empty() && c.description.ends_with('.'), "{}", c.name);
+            assert!(c.sdk_ts.bytes().all(|b| b.is_ascii_alphabetic()) && c.sdk_ts.as_bytes()[0].is_ascii_lowercase(), "{}", c.name);
+            assert!(c.sdk_py.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{}", c.name);
+        }
+    }
+
+    /// The quoted strings of the Zig array `const <name> = …};` in `door`, in order.
+    fn zig_strings(door: &str, name: &str) -> Vec<String> {
+        let from = format!("const {name} = ");
+        let start = door.find(&from).unwrap_or_else(|| panic!("door_commands.zig has no {name}")) + from.len();
+        let end = start + door[start..].find("};").unwrap();
+        door[start..end].split('"').skip(1).step_by(2).map(String::from).collect()
+    }
+
+    /// The web window's page reaches the node only through the app's bridge, which sends the commands
+    /// `door_commands.zig` lists, asks the owner first before the ones it lists with a question, and refuses the rest:
+    /// that is each command's `web` here, word for word, so neither can drift from the other. The lists are written
+    /// from agent-api.json (`unbrowse-sdk/codegen/generate.py`), and `door.zig` judges by them, never by its own.
+    #[test]
+    fn the_bridge_sends_and_asks_exactly_what_the_registry_says() {
+        let judge = include_str!("../../window/src/door.zig");
+        assert!(judge.contains("@import(\"door_commands.zig\")"), "door.zig judges by the generated lists");
+        assert!(!judge.contains("const sent = [") && !judge.contains("const asked = ["), "door.zig keeps no list of its own");
+        let door = include_str!("../../window/src/door_commands.zig");
+        let mut sent = zig_strings(door, "sent");
+        sent.sort();
+        let asked: Vec<(String, String)> = zig_strings(door, "asked").chunks(2).map(|q| (q[0].clone(), q[1].clone())).collect();
+        assert!(sent.len() > 40 && asked.len() >= 3, "door_commands.zig was read: {sent:?} {asked:?}");
+        let mut want_sent: Vec<String> = OWNER_COMMANDS.iter().filter(|c| c.web == Web::Sent).map(|c| c.name.to_string()).collect();
+        want_sent.sort();
+        assert_eq!(sent, want_sent, "door_commands.zig's sent list");
+        let mut want_asked: Vec<(String, String)> =
+            OWNER_COMMANDS.iter().filter_map(|c| if let Web::Asked(q) = c.web { Some((c.name.to_string(), q.to_string())) } else { None }).collect();
+        let mut asked = asked;
+        asked.sort();
+        want_asked.sort();
+        assert_eq!(asked, want_asked, "door_commands.zig's asked list and its questions");
+    }
+
+    /// Each command's input names the arguments its run reads (`arg(a, "…")` in this file), and only those: the
+    /// entry's source is read, so an argument added to a run without its schema fails here. `hands_input` also takes
+    /// the input's own fields, which `hands::input` reads from the whole object.
+    #[test]
+    fn each_input_names_the_arguments_its_run_reads() {
+        let source = include_str!("commands.rs");
+        let list = &source[source.find("pub static OWNER_COMMANDS").unwrap()..];
+        let list = &list[..list.find("\n];").unwrap()];
+        let mut seen = 0;
+        for entry in list.split("OwnerCommand {").skip(1) {
+            let name = entry.split("name: \"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+            let c = OWNER_COMMANDS.iter().find(|c| c.name == name).unwrap();
+            let reads: std::collections::BTreeSet<String> = entry.split("(a, \"").skip(1).filter_map(|s| s.split('"').next()).map(String::from).collect();
+            let input = (c.input)();
+            let mut named: std::collections::BTreeSet<String> = input["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+            if let Some(parts) = input["allOf"].as_array() {
+                named.extend(parts.iter().filter_map(|p| p["properties"].as_object()).flat_map(|o| o.keys().cloned()));
+            }
+            assert_eq!(reads, named, "{name}'s input against what its run reads");
+            seen += 1;
+        }
+        assert_eq!(seen, OWNER_COMMANDS.len(), "every entry was read");
+    }
+
+    fn scratch_node(home: &std::path::Path) -> (tokio::runtime::Runtime, Arc<Node>) {
+        let h = home.to_path_buf();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: api::Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: share::Share::default(),
+        });
+        (rt, node)
+    }
+
+    /// A command missing an argument its input requires is refused, naming one its input requires, before it does
+    /// anything.
+    #[test]
+    fn a_missing_required_argument_is_refused_by_its_name() {
+        let home = store::scratch_home("owner-required");
+        let (rt, node) = scratch_node(&home);
+        for c in OWNER_COMMANDS {
+            let input = (c.input)();
+            let parts = input["allOf"].as_array().cloned().unwrap_or_else(|| vec![input.clone()]);
+            let required: Vec<String> = parts.iter().filter_map(|p| p["required"].as_array()).flatten().filter_map(|k| k.as_str().map(String::from)).collect();
+            if required.is_empty() {
+                continue;
+            }
+            match rt.block_on(c.run(&node, &json!({}))) {
+                Err(OwnerError::Failed(m)) => assert!(required.iter().any(|k| m.starts_with(&format!("{k}: "))), "{}: {m} names none of {required:?}", c.name),
+                Err(OwnerError::Unknown) => panic!("{} is unknown", c.name),
+                Ok(v) => panic!("{} answered {v} with none of {required:?}", c.name),
+            }
+        }
+    }
+
+    /// The commands that needn't reach a chain, a browser or the network, run on a scratch node, answer what their
+    /// `returns` says. The rest are named in `UNEXERCISED`, with why, so a new command is put in one list or the other.
+    #[test]
+    fn what_each_command_answers_is_what_its_schema_says() {
+        const UNEXERCISED: &[(&str, &str)] = &[
+            ("link_start", "opens the owner's browser and waits on the website"),
+            ("unlink", "tells the website, when telemetry is on"),
+            ("call_route", "calls the route's site"),
+            ("passkey_remove", "needs a passkey, which only a browser makes"),
+            ("passkey_enrol", "drives a browser"),
+            ("passkey_use", "drives a browser"),
+            ("wallet", "reads the chain"),
+            ("faucet", "writes to the chain"),
+            ("deposit", "writes to the chain"),
+            ("request_withdraw", "writes to the chain"),
+            ("withdraw", "writes to the chain"),
+            ("withdraw_vested", "writes to the chain"),
+            ("post_bond", "writes to the chain"),
+            ("request_unbond", "writes to the chain"),
+            ("unbond", "writes to the chain"),
+            ("leave", "writes to the chain"),
+            ("stake_route", "writes to the chain"),
+            ("unstake_route", "writes to the chain"),
+            ("collect_pool", "writes to the chain"),
+            ("release_route", "writes to the chain"),
+            ("check_route", "pays for a route on the chain"),
+            ("backing", "reads the chain"),
+            ("wallet_grant", "reads the chain"),
+            ("earnings", "reads the chain"),
+            ("collect_earnings", "writes to the chain"),
+            ("wallet_renew", "opens the owner's browser"),
+            ("owner_nodes", "reads the chain"),
+            ("delegate", "writes to the chain"),
+            ("undelegate", "writes to the chain"),
+            ("withdraw_exit", "writes to the chain"),
+            ("set_commission", "writes to the chain"),
+            ("collect_delegation", "writes to the chain"),
+            ("delegation", "reads the chain"),
+            ("fraud_commit", "writes to the chain"),
+            ("fraud_reveal", "writes to the chain"),
+            ("register_backers", "writes to the chain"),
+            ("fraud_close", "writes to the chain"),
+            ("mark_broken", "writes to the chain"),
+            ("vote_commit", "writes to the chain"),
+            ("vote_reveal", "writes to the chain"),
+            ("advance_day", "writes to the chain"),
+            ("list_route", "writes to the chain"),
+            ("set_pricing", "reads and writes the chain"),
+            ("delist_route", "writes to the chain"),
+            ("hold_route", "writes to the chain"),
+            ("routes_on_chain", "reads the chain"),
+            ("agents_spend", "reads the chain"),
+            ("claim_now", "reads and writes the chain"),
+            ("board", "reads the chain"),
+            ("entries", "reads the chain"),
+            ("hands_watch", "drives a browser"),
+            ("update_now", "reads the package registry"),
+            ("restart", "replaces the process it runs in"),
+            ("hands_input", "drives a browser"),
+            ("import_session", "reads the cookies of the browser on this machine"),
+            ("choose_browser", "changes the browser every test on this machine launches"),
+            ("download_browser", "downloads Chrome for Testing"),
+        ];
+        let home = store::scratch_home("owner-answers");
+        let (rt, node) = scratch_node(&home);
+        // What the commands read: a walked site, a kept session, two routes, a line of activity and an agent key.
+        std::fs::create_dir_all(home.join("profiles").join("a.example")).unwrap();
+        std::fs::create_dir_all(home.join("jars")).unwrap();
+        std::fs::write(home.join("jars").join("a.example.json"), r#"{"sid":"x"}"#).unwrap();
+        std::fs::write(home.join("jars").join("b.example.json"), r#"{"sid":"y"}"#).unwrap();
+        for id in ["kept", "dropped"] {
+            let route: store::Route = serde_json::from_value(json!({
+                "id": id, "site": "a.example", "what": "Search items", "method": "GET", "path": "/api/items", "root": "https://a.example/?q=lamps",
+                "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "write": false,
+                "provisional": false, "learned_at": 1,
+                "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://a.example/api/items?q={q}",
+                    "needs_browser": false, "response_shape": { "items": [] },
+                    "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
+            }))
+            .unwrap();
+            store::save_route(&route).unwrap();
+        }
+        store::log_activity(&store::Activity {
+            at: 1,
+            who: "You".into(),
+            site: "a.example".into(),
+            what: "Learned a route".into(),
+            kind: "learn".into(),
+            result: "done".into(),
+            ms: Some(3),
+            unb: None,
+            tx: None,
+            note: None,
+        });
+        agents::create(node.key().unwrap(), "first", 1.0, 30, 7788).unwrap();
+        let phrase = rt.block_on(owner(&node, "wallet_phrase", json!({}))).ok().unwrap();
+        let passphrase = ["a long ", "pass", "phrase"].concat();
+        let backup = rt.block_on(owner(&node, "wallet_export", json!({ "passphrase": passphrase }))).ok().unwrap()["backup"].clone();
+        let exercised: Vec<(&str, Value)> = vec![
+            ("identity", json!({})),
+            ("link_status", json!({})),
+            ("funding", json!({})),
+            ("share_status", json!({})),
+            ("share_route", json!({ "id": "kept", "on": true })),
+            ("delist_all", json!({})),
+            ("node_info", json!({})),
+            ("sites", json!({})),
+            ("sessions", json!({})),
+            ("forget_session", json!({ "host": "b.example" })),
+            ("settings", json!({})),
+            ("save_settings", json!({ "settings": serde_json::to_value(store::load_settings()).unwrap() })),
+            ("routes", json!({})),
+            ("delete_route", json!({ "id": "dropped" })),
+            ("activity", json!({ "limit": 5 })),
+            ("agents_list", json!({})),
+            ("agent_create", json!({ "name": "second", "cap_unb": 2.5, "days": 7 })),
+            ("agent_revoke", json!({ "index": 0 })),
+            ("agent_set_cap", json!({ "index": 1, "cap_usdc": 20.0 })),
+            ("earn_from_use", json!({ "on": true, "budget_unb": 1000.0 })),
+            ("earn_from_use", json!({ "on": false })),
+            ("wallet_export", json!({ "passphrase": passphrase })),
+            ("wallet_import", json!({ "backup": backup, "passphrase": passphrase })),
+            ("vault_add", json!({ "site": "a.example", "account": "me", "kind": "stored", "password": "hunter2" })),
+            ("vault_add", json!({ "site": "b.example", "account": "me", "kind": "derived", "password": null })),
+            ("vault_list", json!({})),
+            ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
+            ("vault_rotate", json!({ "site": "b.example", "account": "me" })),
+            ("vault_code", json!({ "site": "a.example", "account": "me", "key": "JBSWY3DPEHPK3PXP" })),
+            ("vault_import", json!({ "csv": "url,username,password\nhttps://c.example/login,you,pw\nnot a row\n" })),
+            ("vault_remove", json!({ "site": "b.example", "account": "me" })),
+            ("passkeys", json!({})),
+            ("passkey_never", json!({ "site": "a.example" })),
+            ("wallet_phrase", json!({})),
+            ("wallet_restore", json!({ "words": phrase })),
+            ("chain_status", json!({})),
+            ("hands", json!({})),
+            ("hands_stop", json!({})),
+            ("hands_give_back", json!({ "site": "a.example", "done": false })),
+            ("browsers", json!({})),
+            ("update_status", json!({})),
+        ];
+        let t = types();
+        for (name, a) in &exercised {
+            let c = OWNER_COMMANDS.iter().find(|c| c.name == *name).unwrap_or_else(|| panic!("no command {name}"));
+            check(&(c.input)(), a, &t).unwrap_or_else(|e| panic!("{name}'s arguments against its input: {e}"));
+            let answer = match rt.block_on(owner(&node, name, a.clone())) {
+                Ok(v) => v,
+                Err(OwnerError::Failed(m)) => panic!("{name}: {m}"),
+                Err(OwnerError::Unknown) => panic!("{name} is unknown"),
+            };
+            check(&(c.returns)(), &answer, &t).unwrap_or_else(|e| panic!("{name} answered {answer}: {e}"));
+        }
+        // Signing in with the owner's own wallet: the message, then what the wallet signed of it.
+        {
+            use alloy::signers::SignerSync;
+            let wallet = alloy::signers::local::PrivateKeySigner::random();
+            let a = json!({ "owner": wallet.address().to_string() });
+            let m = rt.block_on(owner(&node, "link_message", a.clone())).ok().unwrap();
+            let c = OWNER_COMMANDS.iter().find(|c| c.name == "link_message").unwrap();
+            check(&(c.input)(), &a, &t).unwrap();
+            check(&(c.returns)(), &m, &t).unwrap_or_else(|e| panic!("link_message answered {m}: {e}"));
+            let sig = wallet.sign_message_sync(m["message"].as_str().unwrap().as_bytes()).unwrap();
+            let a = json!({ "owner": wallet.address().to_string(), "nonce": m["nonce"], "signature": format!("0x{}", hex::encode(sig.as_bytes())) });
+            let linked = rt.block_on(owner(&node, "link_wallet", a.clone())).ok().unwrap();
+            let c = OWNER_COMMANDS.iter().find(|c| c.name == "link_wallet").unwrap();
+            check(&(c.input)(), &a, &t).unwrap();
+            check(&(c.returns)(), &linked, &t).unwrap_or_else(|e| panic!("link_wallet answered {linked}: {e}"));
+            assert_eq!(linked["owner"], json!(wallet.address().to_checksum(None)));
+        }
+        // What was read is what was set up: the answers weren't empty by accident.
+        let routes = rt.block_on(owner(&node, "routes", json!({}))).ok().unwrap();
+        assert_eq!(routes.as_array().map(Vec::len), Some(1), "{routes}");
+        assert_eq!(routes[0]["share"], json!(true));
+        let agents = rt.block_on(owner(&node, "agents_list", json!({}))).ok().unwrap();
+        assert_eq!(agents.as_array().map(Vec::len), Some(2), "{agents}");
+        let vault = rt.block_on(owner(&node, "vault_list", json!({}))).ok().unwrap();
+        assert!(vault.as_array().is_some_and(|v| v.iter().any(|l| l["code"] == true)), "{vault}");
+
+        let mut covered: Vec<&str> = exercised.iter().map(|(n, _)| *n).chain(UNEXERCISED.iter().map(|(n, _)| *n)).chain(["link_message", "link_wallet"]).collect();
+        covered.sort();
+        covered.dedup();
+        let mut all: Vec<&str> = OWNER_COMMANDS.iter().map(|c| c.name).collect();
+        all.sort();
+        assert_eq!(covered, all, "every command is exercised here or named in UNEXERCISED");
+        assert!(UNEXERCISED.iter().all(|(n, _)| !exercised.iter().any(|(e, _)| e == n)), "a command is in both lists");
+    }
+
+    /// A name the registry doesn't list is unknown, as it always was.
+    #[test]
+    fn an_unknown_command_is_unknown() {
+        let home = store::scratch_home("owner-unknown");
+        let (rt, node) = scratch_node(&home);
+        assert!(matches!(rt.block_on(owner(&node, "pledge", json!({}))), Err(OwnerError::Unknown)));
+        assert!(matches!(rt.block_on(owner(&node, "", json!({}))), Err(OwnerError::Unknown)));
+    }
+}

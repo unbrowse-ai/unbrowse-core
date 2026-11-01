@@ -13,6 +13,12 @@
 //!
 //! From a single trace, a value with no source can't yet be told apart as constant or
 //! computed: it is `Unconfirmed`, and the graph is provisional until a second sighting.
+//!
+//! Two kinds of value are read from the walk as a whole rather than one slot at a time. An id the
+//! page's own code made up for the call (an upload's id read off the clock) is `Fresh`: made anew on
+//! every call, the same in every step. And an upload (a file's bytes, sent in chunks the recording
+//! holds none of) is one step whose body is the file the caller passes, with what the walk said
+//! about that file (its size, its name) read from the new file as `File`.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -47,6 +53,11 @@ pub enum Class {
     /// use the provisional value (the graph is marked provisional); a published
     /// route is not allowed to stay in this state.
     Unconfirmed { value: String },
+    /// An id the page's code made up for the call from the clock (see [`crate::fresh`]): the recorded value with
+    /// `id` in it, which every call replaces with a new reading of the same clock, the same one in every step.
+    Fresh { value: String, id: String, clock: crate::fresh::Clock },
+    /// A fact about the file the caller passes as input `name` (its size, its file name), read from that file.
+    File { name: String, of: crate::upload::FileFact },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -81,6 +92,10 @@ pub struct Step {
     /// the write was a sign-in rather than the route's own state change.
     #[serde(default)]
     pub sets_cookie: bool,
+    /// The page sent this call by itself as it loaded, before anything was done on it, and it answered with data:
+    /// every visit to the page sends it again. Set by the learner from the walk; never on a step another node sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_load: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,6 +110,14 @@ pub enum Body {
     Multipart { boundary: String, parts: Vec<PartTemplate> },
     /// A body that is neither JSON nor a form; not replayable yet.
     Other,
+    /// A file's bytes, sent by `protocol`: the file is the one the caller passes, by path, as input `input`. The
+    /// recording holds none of the bytes; a replay reads them from the new file.
+    Upload {
+        input: String,
+        protocol: crate::upload::Protocol,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_type: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -166,18 +189,27 @@ fn build_with(
     // page); every other document is minted, never replayed.
     let goal = first.exchanges.iter().rposition(|e| is_target(e)).ok_or(GraphError::NoTarget)?;
     let read = if full { BTreeSet::new() } else { pages_read(first, goal) };
+    // An upload is one step: its chunks, and the status probes and preflights to the same address among them, are
+    // its parts, and its last chunk (the answer later steps read) stands for the whole. The ids the page made up for
+    // the call are read from the whole walk, every page and answer in it, before anything is set aside.
+    let runs = crate::upload::runs(first, &first.inputs);
+    let fresh = crate::fresh::ids(first, cleaned.get(1));
+    let parts: BTreeSet<usize> = runs.iter().flat_map(|r| r.members.iter().copied().filter(|&m| m != r.last)).filter(|&m| m != goal).collect();
+    let ends: BTreeSet<usize> = runs.iter().map(|r| r.last).collect();
     let kept: Vec<usize> = if full {
         // The browser's own sequence: everything it did, in order, up to and
         // including the goal — assets aside. This is what "trace from the
         // root" means: the same calls in the same order, not a dependency
         // closure that discards the steps a door lives in.
-        (0..=goal).filter(|&i| !first.exchanges[i].is_asset()).collect()
+        (0..=goal).filter(|&i| !first.exchanges[i].is_asset() && !parts.contains(&i)).collect()
     } else {
+        // An upload's answer may be a page's type (a finished upload answers with a little HTML); it is still a call.
         (0..first.exchanges.len())
-            .filter(|&i| i == goal || !is_document(&first.exchanges[i]) || read.contains(&i))
+            .filter(|&i| !parts.contains(&i))
+            .filter(|&i| i == goal || !is_document(&first.exchanges[i]) || read.contains(&i) || ends.contains(&i))
             .collect()
     };
-    let remap = |i: usize| kept.iter().position(|&k| k == i).unwrap_or(usize::MAX);
+    let remap = |i: usize| kept.iter().position(|&k| k == i);
     let reduce = |t: &Trace| Trace {
         exchanges: kept.iter().filter_map(|&i| t.exchanges.get(i).cloned()).collect(),
         inputs: t.inputs.clone(),
@@ -186,9 +218,9 @@ fn build_with(
     let traces = cleaned.as_slice();
     // From here the traces are fixed until the graph is built: each response's values are read once.
     let _memo = crate::provenance::Memo::start();
-    let _ = (goal, remap);
     let a = traces.first().ok_or(GraphError::NoTrace)?;
     let b = traces.get(1);
+    let walk = Walk::of(a, fresh, runs.into_iter().filter_map(|r| Some((remap(r.last)?, r))));
     let target = a.exchanges.iter().rposition(is_target).ok_or(GraphError::NoTarget)?;
     // The route's own site: a value seen on both it and a third party's (ad tech,
     // metrics) derives from the site, so the graph doesn't grow steps elsewhere.
@@ -202,25 +234,62 @@ fn build_with(
     };
     let mut queue: Vec<usize> = needed.iter().copied().collect();
     let mut fields_by_step = HashMap::new();
-    while let Some(i) = queue.pop() {
-        let mut fields = classify(a, b, i, pairs.get(&i).copied(), host);
-        // A cookie issued by a step plain HTTP cannot make is the browser's
-        // to earn: the jar supplies it, and the step stays out of the route.
-        for f in &mut fields {
-            if let (Loc::Cookie(name), Class::Derived { origin }) = (&f.loc, &f.class) {
-                if browser_made(a, b, origin.exchange, pairs.get(&origin.exchange).copied(), host) {
-                    f.class = Class::Minted { name: name.clone() };
+    // What each step must run after: the steps its values come from, and the steps that sent first an id it sends.
+    let mut after: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    loop {
+        while let Some(i) = queue.pop() {
+            let mut fields = classify(a, b, i, pairs.get(&i).copied(), host, &walk);
+            // A cookie issued by a step plain HTTP cannot make is the browser's
+            // to earn: the jar supplies it, and the step stays out of the route.
+            for f in &mut fields {
+                if let (Loc::Cookie(name), Class::Derived { origin }) = (&f.loc, &f.class) {
+                    if browser_made(a, b, origin.exchange, pairs.get(&origin.exchange).copied(), host, &walk) {
+                        f.class = Class::Minted { name: name.clone() };
+                    }
                 }
             }
-        }
-        for f in &fields {
-            if let Class::Derived { origin } = &f.class {
-                if needed.insert(origin.exchange) {
-                    queue.push(origin.exchange);
+            let mut prior = BTreeSet::new();
+            for f in &fields {
+                match &f.class {
+                    Class::Derived { origin } => {
+                        prior.insert(origin.exchange);
+                    }
+                    // The site knows an id the page made up only from the steps that sent it first (the upload it
+                    // names): those run first, and a preflight is the browser's own.
+                    Class::Fresh { id, .. } => {
+                        prior.extend((0..i).filter(|&j| a.exchanges[j].method != "OPTIONS" && crate::fresh::carries(&a.exchanges[j], id)));
+                    }
+                    _ => {}
                 }
             }
+            for &j in &prior {
+                if needed.insert(j) {
+                    queue.push(j);
+                }
+            }
+            after.insert(i, prior);
+            fields_by_step.insert(i, fields);
         }
-        fields_by_step.insert(i, fields);
+        // An upload whose session a step of the route opened goes with that step: the session was opened for the
+        // file, and what the route does next refers to the file only through ids the site keeps.
+        let opened: Vec<usize> = walk
+            .uploads
+            .keys()
+            .copied()
+            .filter(|u| !needed.contains(u))
+            .filter(|&u| {
+                classify(a, b, u, pairs.get(&u).copied(), host, &walk)
+                    .iter()
+                    .any(|f| matches!(&f.class, Class::Derived { origin } if needed.contains(&origin.exchange)))
+            })
+            .collect();
+        if opened.is_empty() {
+            break;
+        }
+        for u in opened {
+            needed.insert(u);
+            queue.push(u);
+        }
     }
 
     let mut steps: Vec<Step> = needed
@@ -233,10 +302,14 @@ fn build_with(
                 method: ex.method.clone(),
                 status: ex.status,
                 url: url_template(ex, &fields),
-                body: body_template(ex, &fields),
+                body: match walk.uploads.get(&i) {
+                    Some(u) => Some(Body::Upload { input: u.input.clone(), protocol: u.protocol.clone(), content_type: u.content_type.clone() }),
+                    None => body_template(ex, &fields),
+                },
                 response_shape: ex.json_body().map(|v| shape(&v)),
                 needs_browser: fields.iter().any(|f| f.class == Class::Computed),
                 sets_cookie: !ex.set_cookies().is_empty(),
+                on_load: false,
                 fields,
             }
         })
@@ -261,12 +334,14 @@ fn build_with(
     // play before the calls whose recorded answers assume that belief.
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for (pos, st) in steps.iter().enumerate() {
-        for f in &st.fields {
-            if let Class::Derived { origin } = &f.class {
-                if let Some(&from) = pos_of_exchange.get(&origin.exchange) {
-                    edges.push((from, pos));
-                }
+        for prior in after.get(&st.exchange).into_iter().flatten() {
+            if let Some(&from) = pos_of_exchange.get(prior) {
+                edges.push((from, pos));
             }
+        }
+        // A file goes up before anything the walk did after it: what follows (publishing it) needs it there.
+        if matches!(st.body, Some(Body::Upload { .. })) {
+            edges.extend(steps.iter().enumerate().filter(|(_, later)| later.exchange > st.exchange).map(|(to, _)| (pos, to)));
         }
     }
     let mut order: Vec<usize> = Vec::with_capacity(steps.len());
@@ -352,8 +427,8 @@ fn without_its_door(t: &Trace, is_target: &impl Fn(&Exchange) -> bool) -> Trace 
 /// Whether a step is one only a browser makes: it takes nothing from the caller, and sends what plain HTTP cannot
 /// reproduce, a value with no source the walk can show (a challenge's answer, a sensor's reading) or a body it
 /// cannot read. Such a step is the door's, wherever it sits: what it issues is the session's.
-fn browser_made(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>) -> bool {
-    let fields = classify(a, b, i, j, host);
+fn browser_made(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>, walk: &Walk) -> bool {
+    let fields = classify(a, b, i, j, host, walk);
     if fields.iter().any(|f| matches!(f.class, Class::Input { .. })) {
         return false;
     }
@@ -363,36 +438,123 @@ fn browser_made(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: 
     opaque || fields.iter().any(|f| matches!(f.class, Class::Computed | Class::Unconfirmed { .. }))
 }
 
-fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>) -> Vec<Field> {
+/// What the walk as a whole says about its values: its uploads, by the exchange that stands for each, and the ids
+/// the page's code made up for the call.
+#[derive(Default)]
+struct Walk {
+    uploads: BTreeMap<usize, Upload>,
+    fresh: Vec<(String, crate::fresh::Clock)>,
+}
+
+struct Upload {
+    protocol: crate::upload::Protocol,
+    size: u64,
+    content_type: Option<String>,
+    file_name: Option<String>,
+    /// The route input the file comes in by.
+    input: String,
+}
+
+impl Walk {
+    /// Names each upload's file: the walk's own input whose file is that size, or `file`, `file_2`, ... in order.
+    fn of(a: &Trace, fresh: Vec<(String, crate::fresh::Clock)>, runs: impl Iterator<Item = (usize, crate::upload::Run)>) -> Self {
+        let mut uploads = BTreeMap::new();
+        let mut used: Vec<String> = Vec::new();
+        for (i, r) in runs {
+            let named = a
+                .inputs
+                .iter()
+                .find(|inp| !used.contains(&inp.name) && crate::files::size_of(&inp.value) == Some(r.size))
+                .map(|inp| inp.name.clone());
+            let input = named.unwrap_or_else(|| {
+                (1..)
+                    .map(|n| if n == 1 { "file".to_string() } else { format!("file_{n}") })
+                    .find(|n| !used.contains(n) && !a.inputs.iter().any(|inp| &inp.name == n))
+                    .expect("an unused name")
+            });
+            used.push(input.clone());
+            uploads.insert(i, Upload { protocol: r.protocol, size: r.size, content_type: r.content_type, file_name: r.file_name, input });
+        }
+        Walk { uploads, fresh }
+    }
+
+    /// A value's class read from the walk as a whole, before it is traced: an id made up for the call, a fact of a
+    /// file the route uploads at this step or after it, or a header of an upload protocol, which is route data.
+    fn class_of(&self, i: usize, slot: &Slot) -> Option<Class> {
+        if matches!(slot.loc, Loc::Cookie(_)) {
+            return None;
+        }
+        if let Some((id, clock)) = self.fresh.iter().find(|(id, _)| slot.value.contains(id.as_str())) {
+            return Some(Class::Fresh { value: slot.value.clone(), id: id.clone(), clock: *clock });
+        }
+        if !matches!(slot.loc, Loc::Path(_)) {
+            for u in self.uploads.range(i..).map(|(_, u)| u) {
+                // A length too short to be told from any other number is never taken for the file's.
+                if u.size >= 1000 && slot.value == u.size.to_string() {
+                    return Some(Class::File { name: u.input.clone(), of: crate::upload::FileFact::Size });
+                }
+                if u.file_name.as_deref().is_some_and(|n| !n.is_empty() && slot.value == n) {
+                    return Some(Class::File { name: u.input.clone(), of: crate::upload::FileFact::Name });
+                }
+            }
+        }
+        match &slot.loc {
+            Loc::Header(h) if crate::upload::protocol_header(h) => Some(Class::Constant { value: slot.value.clone(), origin: None }),
+            _ => None,
+        }
+    }
+}
+
+/// The earlier answer that handed over a request's whole address: a header, or a JSON leaf, holding exactly it.
+fn handed_over(a: &Trace, i: usize) -> Option<Origin> {
+    let want = &a.exchanges[i].url;
+    let same = |v: &str| url::Url::parse(v.trim()).is_ok_and(|u| &u == want);
+    (0..i).rev().find_map(|j| {
+        let e = &a.exchanges[j];
+        let at = e
+            .response_headers
+            .iter()
+            .find(|(k, v)| !k.eq_ignore_ascii_case("set-cookie") && same(v))
+            .map(|(k, _)| At::Header { name: k.to_ascii_lowercase() })
+            .or_else(|| {
+                let json = e.json_body()?;
+                crate::slots::json_leaves(&json).into_iter().find(|(_, v)| same(v)).map(|(pointer, _)| At::Json { pointer })
+            })?;
+        let url = format!("{}://{}{}", e.url.scheme(), e.url.host_str().unwrap_or_default(), e.url.path());
+        Some(Origin { exchange: j, url, at, wrap: None })
+    })
+}
+
+fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>, walk: &Walk) -> Vec<Field> {
     let b_slots: Option<Vec<Slot>> = b.map(|b| j.map(|j| slots(&b.exchanges[j])).unwrap_or_default());
-    slots(&a.exchanges[i])
-        .into_iter()
-        .map(|slot| {
-            // A caller's value sitting in a path segment is an input wherever it sits. In the path it is matched
-            // case-insensitively: a site may canonicalise the case on a redirect (?search=planet -> /wiki/Planet),
-            // and the value must still bind as the input, not freeze as the route's address (#23).
-            if matches!(slot.loc, Loc::Path(_)) {
-                if let Some(inp) = a.inputs.iter().find(|inp| inp.value.eq_ignore_ascii_case(&slot.value)) {
-                    return Field {
-                        class: Class::Input { name: inp.name.clone(), secret: inp.secret, default: Some(inp.value.clone()) },
-                        loc: slot.loc,
-                    };
+    let all = slots(&a.exchanges[i]);
+    let mut fields: Vec<Field> = all
+        .iter()
+        .enumerate()
+        .map(|(n, slot)| (input_at(&a.inputs, &all, n), slot.clone()))
+        .map(|(chosen, slot)| {
+            // A caller's value is an input wherever it sits, and the input it is the one its own place names
+            // (`input_at`). In a path segment it is matched case-insensitively: a site may canonicalise the case on a
+            // redirect (?search=planet -> /wiki/Planet), and the value must still bind as the input, not freeze as the
+            // route's address (#23).
+            if let Some(inp) = chosen {
+                return Field {
+                    class: Class::Input { name: inp.name.clone(), secret: inp.secret, default: Some(inp.value.clone()) },
+                    loc: slot.loc,
+                };
+            }
+            if !a.inputs.iter().any(|inp| inp.value == slot.value) {
+                if let Some(class) = walk.class_of(i, &slot) {
+                    return Field { class, loc: slot.loc };
                 }
             }
             // With a second trace: the value there, or `Some(None)` if it's missing there.
             let other = b_slots.as_ref().map(|b| b.iter().find(|s| s.loc == slot.loc).map(|s| s.value.as_str()));
-            // A path segment that doesn't change is part of the route's address, not a value; unless it is a value
-            // the caller asked for (`/search/iphone%2015/`), which is an input wherever it sits.
-            let path_input = matches!(slot.loc, Loc::Path(_))
-                .then(|| a.inputs.iter().find(|inp| inp.value.eq_ignore_ascii_case(&slot.value)))
-                .flatten();
-            let asked = path_input.is_some() || a.inputs.iter().any(|inp| inp.value == slot.value);
-            let address = !asked
-                && matches!(slot.loc, Loc::Path(_))
+            // A path segment that doesn't change is part of the route's address, not a value (a value the caller
+            // asked for, `/search/iphone%2015/`, was bound as an input above).
+            let address = matches!(slot.loc, Loc::Path(_))
                 && (other == Some(Some(slot.value.as_str())) || (other.is_none() && find_origin_on(a, i, &slot.value, host).is_none()));
-            let class = if let Some(input) = path_input {
-                Class::Input { name: input.name.clone(), secret: input.secret, default: Some(input.value.clone()) }
-            } else if address {
+            let class = if address {
                 Class::Constant { value: slot.value.clone(), origin: None }
             } else {
                 classify_value(a, i, &slot.value, other, host)
@@ -418,7 +580,50 @@ fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Opti
             };
             Field { class, loc: slot.loc }
         })
-        .collect()
+        .collect();
+    // An upload's chunk headers are the protocol's to set for the file it sends, and an address an earlier answer
+    // handed over (a resumable session's) is taken from that answer whole.
+    if let Some(u) = walk.uploads.get(&i) {
+        fields.retain(|f| !matches!(&f.loc, Loc::Header(h) if u.protocol.sets(h)));
+        if let Some(origin) = handed_over(a, i) {
+            fields.retain(|f| !matches!(f.loc, Loc::Path(_) | Loc::Query(_)));
+            fields.push(Field { loc: Loc::Url, class: Class::Derived { origin } });
+        }
+    }
+    fields
+}
+
+/// The caller's input that slot `n` of a request holds, if it holds one. Two inputs may hold the same value
+/// (`?limit=25&offset=25`), so the value alone never decides: the input the slot's own key names comes first, then
+/// one no other slot of the request is named for. Path pieces have no key, and keep their order: the k-th piece
+/// holding a value is the k-th input holding it, so `/firecrawl/firecrawl` asked as two inputs stays two.
+fn input_at<'t>(inputs: &'t [crate::trace::Input], all: &[Slot], n: usize) -> Option<&'t crate::trace::Input> {
+    let slot = &all[n];
+    let path = matches!(slot.loc, Loc::Path(_));
+    let same = |v: &str| if path { v.eq_ignore_ascii_case(&slot.value) } else { v == slot.value };
+    let holding: Vec<&crate::trace::Input> = inputs.iter().filter(|i| same(&i.value)).collect();
+    if holding.len() <= 1 {
+        return holding.first().copied();
+    }
+    if path {
+        let before = all[..n].iter().filter(|s| matches!(s.loc, Loc::Path(_)) && same(&s.value)).count();
+        return holding.get(before).or(holding.last()).copied();
+    }
+    let key = |loc: &Loc| -> Option<String> {
+        match loc {
+            Loc::Query(k) | Loc::Form(k) | Loc::Header(k) | Loc::Cookie(k) => Some(k.clone()),
+            Loc::Part(k, p) if p.is_empty() => Some(k.clone()),
+            Loc::Json(p) | Loc::Part(_, p) => p.rsplit('/').next().map(|k| k.replace("~1", "/").replace("~0", "~")),
+            // A whole URL an earlier answer handed over names no field.
+            Loc::Path(_) | Loc::Url => None,
+        }
+    };
+    let own = key(&slot.loc);
+    if let Some(named) = holding.iter().find(|i| own.as_deref() == Some(i.name.as_str())) {
+        return Some(named);
+    }
+    let others: Vec<String> = all.iter().enumerate().filter(|(m, _)| *m != n).filter_map(|(_, s)| key(&s.loc)).collect();
+    holding.iter().find(|i| !others.contains(&i.name)).or(holding.first()).copied()
 }
 
 /// `in_b` is `None` with a single trace, else the value in the second trace if it has one.
@@ -705,6 +910,9 @@ impl Graph {
         for (n, step) in self.steps.iter().enumerate() {
             let browser = if step.needs_browser { "  [needs browser]" } else { "" };
             out.push_str(&format!("{}. {} {}{}\n", n + 1, step.method, step.url, browser));
+            if let Some(Body::Upload { input, protocol, .. }) = &step.body {
+                out.push_str(&format!("     {:<22} the file input `{input}`, sent as {protocol:?}\n", "body"));
+            }
             for f in step.fields.iter().filter(|f| !(matches!(f.loc, Loc::Path(_)) && matches!(f.class, Class::Constant { .. }))) {
                 let what = match &f.class {
                     Class::Input { name, secret: true, .. } => format!("input `{name}` (secret: from the vault)"),
@@ -725,6 +933,11 @@ impl Graph {
                     Class::Computed => "computed by the page".into(),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),
+                    Class::Fresh { id, .. } => format!("made anew each call (the walk's was {id})"),
+                    Class::File { name, of } => format!("the {} of file input `{name}`", match of {
+                        crate::upload::FileFact::Size => "size",
+                        crate::upload::FileFact::Name => "name",
+                    }),
                 };
                 out.push_str(&format!("     {:<22} {what}\n", f.loc.to_string()));
             }
@@ -836,7 +1049,7 @@ mod tests {
                 self.seen.push(format!("{} {} {status}", req.method, path));
                 Ok(Exchange {
                     method: req.method.clone(), url: req.url.clone(), request_headers: req.headers.clone(),
-                    request_body: req.body.clone(), status, response_headers: vec![],
+                    request_body: req.text().map(String::from), status, response_headers: vec![],
                     response_body: Some(if status == 401 { r#"{"error":"sign in"}"# } else { r#"{"items":[{"id":1}]}"# }.into()),
                     response_mime: "application/json".into(), resource_type: Some("Fetch".into()), main_frame: Some(true),
                 })
@@ -1008,9 +1221,45 @@ mod page_read_tests {
     fn a_redirect_canonicalised_path_value_binds_as_the_input() {
         let get = ex("GET", "https://en.wikipedia.org/wiki/Planet", "text/html", "<html><body>planet, the astronomical body</body></html>", None);
         let a = Trace { exchanges: vec![get], inputs: vec![crate::trace::Input::new("search", "planet")] };
-        let fields = classify(&a, None, 0, None, None);
+        let fields = classify(&a, None, 0, None, None, &Walk::default());
         let seg = fields.iter().find(|f| f.loc == Loc::Path(1)).expect("the /wiki/{x} segment");
         assert!(matches!(&seg.class, Class::Input { name, .. } if name == "search"), "Planet binds to input search case-insensitively, got {:?}", seg.class);
+    }
+
+    /// Two inputs that happen to hold the same value each bind to the slot their own name says, never both to the
+    /// first: `?limit=25&offset=25` keeps `{offset}` filled from `offset`, so a later `offset=48` reaches the site.
+    #[test]
+    fn inputs_sharing_a_value_bind_to_the_slot_their_name_says() {
+        // From the walk that exposed it: api.apify.com/v2/store?limit=25&offset=25&sortBy=popularity.
+        let get = ex("GET", "https://api.apify.com/v2/store?limit=25&offset=25&sortBy=popularity", "application/json", r#"{"data":{"total":1,"items":[]}}"#, None);
+        let inputs = vec![crate::trace::Input::new("limit", "25"), crate::trace::Input::new("offset", "25"), crate::trace::Input::new("sortBy", "popularity")];
+        let fields = classify(&Trace { exchanges: vec![get], inputs }, None, 0, None, None, &Walk::default());
+        let bound = |key: &str| match &fields.iter().find(|f| f.loc == Loc::Query(key.into())).unwrap().class {
+            Class::Input { name, .. } => name.clone(),
+            other => panic!("{key} isn't an input: {other:?}"),
+        };
+        assert_eq!(bound("limit"), "limit");
+        assert_eq!(bound("offset"), "offset");
+        // A body field binds the same way, by its own key.
+        let post = ex("POST", "https://shop.example/api/search", "application/json", r#"{"items":[]}"#, Some(r#"{"page":2,"size":2}"#));
+        let inputs = vec![crate::trace::Input::new("size", "2"), crate::trace::Input::new("page", "2")];
+        let fields = classify(&Trace { exchanges: vec![post], inputs }, None, 0, None, None, &Walk::default());
+        let page = fields.iter().find(|f| f.loc == Loc::Json("/page".into())).unwrap();
+        assert!(matches!(&page.class, Class::Input { name, .. } if name == "page"), "{:?}", page.class);
+    }
+
+    /// Path pieces holding the same value keep their order: the page `/repos/firecrawl/firecrawl` asked as two
+    /// inputs is a call that takes two, so another owner's other repo fills both.
+    #[test]
+    fn path_pieces_sharing_a_value_stay_separate_inputs() {
+        let get = ex("GET", "https://api.github.com/repos/firecrawl/firecrawl", "application/json", r#"{"name":"firecrawl","owner":{"login":"firecrawl"}}"#, None);
+        let inputs = vec![crate::trace::Input::new("repos", "firecrawl"), crate::trace::Input::new("part2", "firecrawl")];
+        let fields = classify(&Trace { exchanges: vec![get], inputs }, None, 0, None, None, &Walk::default());
+        let at = |k: usize| match &fields.iter().find(|f| f.loc == Loc::Path(k)).unwrap().class {
+            Class::Input { name, .. } => name.clone(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!((at(1), at(2)), ("repos".to_string(), "part2".to_string()));
     }
 
     /// An item's internal id that only its page carries is read from the page: the page becomes the route's first

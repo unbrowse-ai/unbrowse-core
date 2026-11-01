@@ -1,11 +1,12 @@
 # unbrowse
 
-Unbrowse on your machine: the node, its browser, the agent skill, and the TypeScript client for the node. Say what you
+Unbrowse on your machine: the node, the agent skill, and the TypeScript client for the node. Say what you
 want from a website and get the site's own answer back, and run the node as its owner. The client has no browser on the
 calling side and no dependencies: Node 20.3+, Bun, Deno, or any runtime with `fetch`.
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
-The node keeps the routes, the logins and the browser; the client is how an agent or a script talks to it.
+The node keeps the routes, the logins and, once something needs it, the browser; the client is how an agent or a
+script talks to it.
 
 > This is the client for the **local node** (`http://127.0.0.1:7788`). For the hosted API at unbrowse.ai, use
 > [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk).
@@ -16,11 +17,47 @@ unbrowse app          # opens the window, which starts the node
 unbrowse start        # or runs the node without the window
 ```
 
-On macOS, Linux and Windows it brings the window, the node, `unb` and the node's browser (in the machine's own
+On macOS, Linux and Windows it brings the window, the node and `unb` (in the machine's own
 package, `@unbrowse/darwin-arm64`, `@unbrowse/linux-x64`, `@unbrowse/win32-x64` and so on, which npm fetches only
 there; on a Mac as Unbrowse.app), and a global install puts the agent skill in
 `~/.claude/skills/unbrowse` (`unbrowse skill [dir]` puts it anywhere). `unbrowse do …`, `unbrowse browse …` and the rest are `unb`'s commands. `npm install unbrowse` in a
-project gives you the client.
+project gives you the client. No install brings the browser: see below.
+
+## Start with no browser
+
+The install brings no browser and downloads no Chrome. The node serves search, calls, whoami and its owner's commands
+without one, and `Unbrowse.start()` starts it for you when none is running:
+
+```ts
+import { Unbrowse, BrowserMissingError } from "unbrowse";
+
+const node = await Unbrowse.start(); // starts unbrowse-node with no window, waits, reads an agent token
+console.log(await node.capabilities()); // { browser: "missing", fetchesBrowser: true, browserOption: true }
+const [route] = await node.search("hn.algolia.com"); // other nodes' routes too, with their fee
+if (route) console.log((await node.call(route.id, { q: "rust" })).data); // a plain HTTP call: no browser
+try {
+  await node.do("list new arrivals", { url: "https://shop.example/new", browser: "never" });
+} catch (e) {
+  if (e instanceof BrowserMissingError) console.log(e.missing, e.install); // ["program", "chromium"] "unbrowse browser install"
+}
+await node.close(); // stops the node it started; one that was running already keeps running
+```
+
+`Unbrowse.start({ home, port, program, token, readyTimeoutMs, env, output })` finds the `unbrowse-node` the package
+brought (or `UNBROWSE_BIN`'s, or `program`), uses a node that already answers instead of starting a second, and says
+how to install one when there's none. `new Unbrowse({ autoStart: true })` does the same on the first request. Node.js
+only; a page in a browser talks to a node that's running.
+
+The browser is an add-on, needed only to learn a page (`do` with a `url` no route does yet) or to drive one by hand.
+The node fetches it the first time a goal needs it, unless its owner turned that off: the browser program from this
+release, checked against its signature, and Chrome for Testing when there's no Chromium on the machine. Or get it now:
+
+```bash
+unbrowse browser install   # the browser program, and Chrome for Testing when there's no Chromium
+unbrowse browser status    # present, missing or installing, and what it lacks
+unbrowse browser remove    # the program the node installed (--chromium: Chrome for Testing too)
+unbrowse browser fetch off # never fetch it by itself: a goal that needs it throws BrowserMissingError
+```
 
 ## Connect
 
@@ -58,7 +95,11 @@ if (r.how === "browse") {
 await node.do("search Hacker News stories", { inputs: { q: "tauri" } });
 ```
 
-`do(goal, { url?, inputs? })` takes the fastest way there is:
+`do(goal, { url?, inputs?, browser? })` takes the fastest way there is. `browser` says whether it may use the node's
+browser: `"auto"` (the default: when the goal needs it, fetched first if the node lacks it and its owner lets it),
+`"if_present"` (only a browser the node has already) or `"never"` (only a route, another contributor's route or a
+plain request). A goal that needs a browser it can't use throws `BrowserMissingError`. A node from before the option
+can't keep a call off its browser, so `"never"` throws `unsupported` there before anything is sent.
 
 | `how` | What the node did |
 |---|---|
@@ -161,6 +202,10 @@ never comes back). The `Browser` also keeps `site`, `goal`, every route it has
 
 The node takes page-driving commands only. It refuses flags that would pick another browser, profile or session.
 
+Each client browses in its own session (`node.session`, drawn fresh unless you pass `{ session }`): its own tab in a
+site's browser on the node, so two agents on the same site at once each read and drive their own page. Tabs share the
+site's profile, so a login holds across them.
+
 ## Logins
 
 ```ts
@@ -182,6 +227,74 @@ makes a login with a fresh derived password, for signing up.
 A route learned from that sign-in keeps the reference as its secret input, so `do` and `call` sign in again from
 the vault with no browser. You can pass a reference yourself for a route's secret input on the login's own site;
 any other input refuses it (`forbidden`).
+
+## Agent frameworks
+
+An agent built on the Vercel AI SDK, LangChain, Mastra or the OpenAI Agents SDK gets the node's tools as its framework's
+own tool objects. Each has the MCP server's name, description and input schema, so a framework agent sees what an MCP
+client sees. Each adapter's `unbrowseTools(node?, { include? })` gives `unbrowse_do`, `unbrowse_search`,
+`unbrowse_call`, `unbrowse_logins` and `unbrowse_whoami`; `include` picks others, such as `[...DEFAULT_TOOLS, "browse"]`
+for pages that need clicks or typing. `node` defaults to `new Unbrowse()`.
+
+| Framework | Import | Gives | Peer dependency |
+|---|---|---|---|
+| Vercel AI SDK | `unbrowse/ai-sdk` | a tool set for `generateText` and `streamText` | `ai` 5, 6 or 7 |
+| LangChain | `unbrowse/langchain` | `DynamicStructuredTool[]` for `createAgent` or `bindTools` | `@langchain/core` 1 |
+| Mastra | `unbrowse/mastra` | tools for `new Agent({ tools })` | `@mastra/core` 1 |
+| OpenAI Agents | `unbrowse/openai-agents` | `FunctionTool[]` for `new Agent({ tools })` | `@openai/agents` 0.20 or later |
+
+The frameworks are optional peer dependencies, so `npm i unbrowse` installs none of them. A tool answers what the MCP
+server would: the node's JSON, or `{ error, code }` when a call fails, so the model reads what went wrong and the run
+doesn't crash. A node without a browser answers `code: "browser_missing"` with a hint; it can still call the routes it
+has.
+
+```ts
+// npm i unbrowse ai @ai-sdk/openai
+import { generateText, stepCountIs } from "ai";
+import { openai } from "@ai-sdk/openai";
+import { unbrowseTools } from "unbrowse/ai-sdk";
+
+const { text } = await generateText({
+  model: openai("gpt-5-mini"),
+  tools: unbrowseTools(),
+  stopWhen: stepCountIs(5),
+  prompt: "What are the top Hacker News stories about Rust? https://hn.algolia.com/api/v1/search?query=rust answers it.",
+});
+console.log(text);
+```
+
+```ts
+// npm i unbrowse langchain @langchain/core @langchain/openai
+import { createAgent } from "langchain";
+import { ChatOpenAI } from "@langchain/openai";
+import { unbrowseTools } from "unbrowse/langchain";
+
+const agent = createAgent({ model: new ChatOpenAI({ model: "gpt-5-mini" }), tools: unbrowseTools() });
+const { messages } = await agent.invoke({ messages: [{ role: "user", content: "What are the top Hacker News stories about Rust?" }] });
+console.log(messages.at(-1).content);
+```
+
+```ts
+// npm i unbrowse @mastra/core
+import { Agent } from "@mastra/core/agent";
+import { unbrowseTools } from "unbrowse/mastra";
+
+const agent = new Agent({ id: "hn", name: "HN reader", instructions: "Answer from websites with Unbrowse.", model: "openai/gpt-5-mini", tools: unbrowseTools() });
+const { text } = await agent.generate("What are the top Hacker News stories about Rust?", { maxSteps: 5 });
+console.log(text);
+```
+
+```ts
+// npm i unbrowse @openai/agents
+import { Agent, run } from "@openai/agents";
+import { unbrowseTools } from "unbrowse/openai-agents";
+
+const agent = new Agent({ name: "HN reader", instructions: "Answer from websites with Unbrowse.", tools: unbrowseTools() });
+console.log((await run(agent, "What are the top Hacker News stories about Rust?")).finalOutput);
+```
+
+[`unbrowse-sdk/examples/`](../examples) has each one ready to run; `UNBROWSE_STUB_MODEL=1` runs it with a scripted model
+that calls no model API.
 
 ## MCP
 
@@ -224,6 +337,11 @@ at startup. A page in a browser can't read it: serve the page beside a proxy tha
 Records come back in the node's own snake case (`map_while_browsing`), so a record goes back as it came:
 `saveSettings({ ...await owner.settings(), paused: true })`. Method arguments are camel case.
 
+Every command the node answers has its method, generated from the node's `agent-api.json` (`OwnerCommands`, which
+`UnbrowseOwner` extends), with its arguments in order, required ones first; its records are typed as the node sends
+them (`wire.KeptRoute`, re-exported under the names below). `createAgent`, `vaultAdd`, `setPricing` and
+`passkeyEnrol` also take the object forms shown.
+
 Fees, deposits, caps and earnings are USDC; the bond is UNB. Two field names are older than that and say UNB for a USDC
 amount: an agent key's `cap_unb` and an activity line's `unb` (USDC on every line but a `bond` one, which is UNB).
 
@@ -235,7 +353,7 @@ amount: an agent key's `cap_unb` and an activity line's `unb` (USDC on every lin
 | Agents | `agents()`, `createAgent({ name, capUsdc, days })`, `revokeAgent(index)`, `agentsSpend()` |
 | Vault | `vaultList()`, `vaultAdd({ site, account, kind, password? })`, `vaultRemove(site, account)`, `vaultReveal(site, account)`, `vaultRotate(site, account)`, `vaultImport(csv)`: a browser's or password manager's CSV export |
 | Passkeys | `passkeys()`, `passkeyNever(site, never?)`, `passkeyRemove(id)`, `passkeyEnrol(site, { cdp?, minutes? })`, `passkeyUse(site, cdp)` |
-| Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings: `claimNow()`, `withdrawVested()`; the entry bond, in UNB: `postBond(n)`, `requestUnbond(n)`, `unbond()`; `board()`, `funding()` |
+| Chain and wallet | `chainStatus()`, `wallet()`; the agents' deposit, in USDC: `deposit(n)`, `requestWithdraw(n)`, `withdraw()`; earnings: `claimNow()`, `withdrawVested()`; the entry bond, in UNB: `postBond(n)`, `requestUnbond(n)`, `unbond()`; `board()`, `entries({ site })` (every route on the chain with its live entries, the default first), `funding()` |
 | The network | `listRoute(id)`, `delistRoute(id)`, `shareStatus()`, `shareRoute(id, on)`, `delistAll()`, `holdRoute(id, on)`, `setPricing({ fee, auto, floor, ceiling })`: the node's one fee in USDC, `routesOnChain()` |
 | The owner's hands | `hands()`, `handsWatch(site)`, `handsInput(site, input)`, `handsGiveBack(site, done?)`, `handsStop()` |
 | Devnet | `faucet(n)`, `advanceDay()` |
@@ -277,6 +395,7 @@ try {
 | `NotFoundError` | `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
 | `ConflictError` | `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
 | `UnprocessableEntityError` | `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
+| `BrowserMissingError` (an `UnprocessableEntityError`) | `browser_missing` | 422 | The goal needs the node's browser and the node lacks it (or the call said `browser: "never"`): `missing` (`program`, `chromium`), `install` (`unbrowse browser install`), `browser` (`missing`, `installing`) and `fetches` say what and how |
 | `NodeUnavailableError` | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
 | `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `baseUrl` |
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeoutMs` |
@@ -292,8 +411,9 @@ bodies use the API's snake case; results come back camel-cased.
 | `search(query)` | `GET /v1/routes?q=` |
 | `do(goal, { url?, inputs? })` | `POST /v1/do` (`goal`, `url`, `inputs`) |
 | `call(id, inputs)` | `POST /v1/routes/:id/call` (`inputs`) |
-| `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal }`) |
-| `logins()` | `GET /v1/logins` |
+| `browser().*` | `POST /v1/browse` (`{ do: [...], site, goal, session }`) |
+| `logins()`, `cards()` | `GET /v1/logins` (`logins`, `cards`: references only) |
+| `report({ kind, summary, expected, got, ... })` | `POST /v1/report` (scrubbed by the node, filed as a public GitHub issue) |
 | `mcpServer()` | `POST /mcp` |
 | `UnbrowseOwner` methods | `POST /owner/:command`, `GET /owner/events`, `GET /owner/frame?walk=` (owner's token) |
 
@@ -302,7 +422,13 @@ bodies use the API's snake case; results come back camel-cased.
 ```bash
 npm install
 npm test   # builds, then runs the tests against fake nodes that answer in the API's shapes
+npm run gen   # rewrites src/generated.ts from the node's agent-api.json (gen:check fails when it's stale)
 ```
+
+`src/generated.ts` and `src/adapters/tools.ts` are written from the node's `agent-api.json` by `../codegen/generate.py`:
+never edit them by hand. The frameworks are dev dependencies here, so `npm test` runs each adapter against the fake node
+and through its framework's own tool-calling path with a scripted model. The
+node's records as they cross the wire are exported as `wire` (`import type { wire } from "unbrowse"`).
 
 ## Licence
 
