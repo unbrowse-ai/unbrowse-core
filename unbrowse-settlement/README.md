@@ -579,8 +579,10 @@ Settlement's part is one call per claimed line (`line`), `collect`, the `forfeit
 | `markBroken(routeId, version)` | the contributor | spares backers of a later proof on that version |
 | `commitVote(pair, c)`, `revealVote(pair, accidental, salt)` | eligible jurors (`isJuror`) | the accident vote |
 | `close(pair)` | anyone, after the vote | decides the proof and pays or burns the reporter's share |
-| `check(...)` | the payer wallet | a check for a staker, from its own wallet or a fresh one, carrying the entry's signed listing and terms |
+| `check(...)` | anyone when the staker is the payer (a line paid from a wallet's deposit is that wallet's check, whichever key it granted signed it, spec §76.2 item 2); the payer wallet otherwise | a check for a staker, carrying the entry's signed listing and terms |
 | `listedPrice(entry, listing, sig, terms)`, `priceOf(terms)` | view | the price an entry's signed listing lists |
+| `signedFor(wallet, digest, sig, live)` | view | whether a signature speaks for a wallet: its own, or an agent key it granted in Settlement (spec §76.2 item 1); live, as a listing's first claim needs, or ever granted, as a fraud proof and the listed price take it |
+| `skillCommitment(entry, submitter)`, `revealSkill(contentId, body, at)` | anyone | R6.15 (c): the body whose SHA-256 is a skill's content id, holding `"endpoint":"http` or `"url":"http` at byte `at`, revealed at least an epoch after its commitment, forfeits the author's own bond (`RouteStakes.convictAlone`): 25% to the reporter, no backer reached, nobody marked; once a skill |
 
 ---
 
