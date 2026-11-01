@@ -280,6 +280,11 @@ every node that kept the body, not only those that fetch it afresh (`share::stil
 A delisted entry's listing stops spreading at once: seekers are answered from the chain as it is
 (`peers::listings_changed`).
 
+A site delists its own routes two ways: a robots group naming `Unbrowse` (R4.32), which needs no proof, or its site
+policy (`Domains.setSitePolicy`, R4.17), which needs its domain's wallet proven by DNSSEC or bound by HTTP witnesses
+(R4.15). The chain stores the policy, its fee floor and the hosts it declares (an HTTP-bound owner declares hosts and
+sets an execute price only once its binding has stood 90 epochs); the node doesn't read the policy yet.
+
 ---
 
 ## 6. Fees and pricing

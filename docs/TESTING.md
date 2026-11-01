@@ -83,7 +83,7 @@ guide is [`unbrowse-browser/AGENTS.md`](../unbrowse-browser/AGENTS.md); its test
 
 ## 3. The ignored tests
 
-Thirty-three tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, the machine's
+Thirty-four tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, the machine's
 real keystore, or its real learned routes. CI runs none of them.
 
 **Run them one per process**, one exact name per `cargo test`:
@@ -131,6 +131,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read` | `app/src/share.rs` | Anvil and a relay it cuts | free |
 | `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share.rs` | Anvil and DNS for `localtest.me` | 8597 |
 | `a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes` | `app/src/watchtower.rs` | Anvil | 8593 |
+| `witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid` | `app/src/witness.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test), and a site the test serves on loopback, which only a test build may fetch from (`witness::tests::ORIGIN`) | free |
 | `owner_key_writes_never_share_a_nonce` | `app/src/rpc.rs` | Anvil | free |
 | `background_pass_completes_after_chain_faults_stop` | `app/src/rpc.rs` | Anvil | free |
 | `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |
@@ -167,31 +168,51 @@ The suites, the invariants and the 6-decimal runs are described in the
 
 ```sh
 cd unbrowse-settlement
-forge test                                    # every suite: 312 tests
-forge test --match-path 'test/lean/*'         # the lean contracts the node uses: 263
+forge test                                    # every suite: 531 tests
+forge test --match-path 'test/lean/*'         # the lean contracts the node uses
 forge test --match-contract SixDecimal        # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
+forge test --match-test http                  # the HTTP domain proofs (R4.15), in both decimals
+forge test --match-path test/lean/DomainsInvariants.t.sol
 ```
 
 | Suite | Tests |
 |---|---:|
-| `test/lean/Settlement.t.sol:LeanSettlementTest` | 98 |
-| `test/lean/Settlement.t.sol:LeanSettlementSixDecimalTest` | 98 |
-| `test/lean/Bond.t.sol:BondTest` | 29 |
+| `test/lean/Settlement.t.sol:LeanSettlementTest` | 170 |
+| `test/lean/Settlement.t.sol:LeanSettlementSixDecimalTest` | 170 |
+| `test/lean/Bond.t.sol:BondTest` | 27 |
 | `test/lean/DepositWithAuthorization.t.sol:DepositWithAuthorizationTest` | 7 |
+| `test/lean/Granted.t.sol:GrantedKeysTest` | 7 |
+| `test/lean/Leak.t.sol:LeakTest`, `LeakGroth16.t.sol:LeakGroth16Test` | 11, 3 |
+| `test/lean/Listings.t.sol` (`ListingsTest`, `ListingsFraudTest`, `ListingsVoteTest`, `ListingsErc8004Test`) | 20, 17, 6, 4 |
+| `test/lean/ListingsInvariants.t.sol:ListingsInvariants` | 2 invariants |
 | `test/lean/Pool.t.sol:UnbPoolTest` | 9 |
 | `test/lean/Pool.t.sol:UnbPoolSixDecimalTest` | 9 |
-| `test/lean/Invariants.t.sol:SettlementInvariants` | 7 invariants |
-| `test/lean/Invariants.t.sol:SettlementInvariantsSixDecimals` | 7 invariants |
+| `test/lean/RoutePool.t.sol:RoutePoolTest` | 18 |
+| `test/lean/Invariants.t.sol:SettlementInvariants` | 13 invariants |
+| `test/lean/Invariants.t.sol:SettlementInvariantsSixDecimals` | 13 invariants |
+| `test/lean/DomainsInvariants.t.sol:DomainsInvariants` | 5 invariants |
 | `test/Settlement.t.sol:SettlementTest` (the Phase 1 contract) | 47 |
 | `test/EpochGate.t.sol:EpochGateTest` (the Phase 1 contract) | 2 |
 
-All passed on 30 October 2026 (forge 1.8.5, 855 s). The invariant suites are most of that, about 13 minutes each: 512
+All 531 tests forge ran passed on 2 November 2026 on branch `domain-proof` (forge 1.8.5, 2,062 s; `--list` counts
+inherited tests again, so its rows add up to more). The invariant suites are most of that: 512
 runs of 256,000 calls (`[fuzz] runs = 512` in `foundry.toml`; with no `[invariant]` section, forge's depth of 500
 applies), every invariant with no reverts. `forge test` needs no network: no test forks.
 
 **The 6-decimal suites** inherit every test of the 18-decimal one and override `_usdcDecimals()` to return 6, as Arc's
 USDC counts as an ERC-20.
+
+**Domain proofs (R4.15).** `LeanSettlementTest` (and its 6-decimal twin) carries `test_http_*` and
+`testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`: three honest witnesses of five bind a domain and two
+don't; witnesses who named a wallet the site doesn't serve are overturned by a re-check and lose their stake; a DNSSEC
+proof overrides a binding during its window, after it and over a pending request; an HTTP binding never releases the
+backlog; an execute price and hosts wait for seasoning or DNSSEC; and the claimer can't pick its witnesses (the seed
+block is fixed by the request, the same five are drawn whoever draws and whenever, later enlisters are never drawn, and
+a hash that is gone burns the deposit). `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
+that a witness's stake never exceeds its bond, and that the backlog moves only on DNSSEC. In the node, `witness.rs` has
+`a_file_names_one_wallet_or_none`, `a_domain_is_keyed_as_the_chain_keys_it`, `a_witness_fetches_only_public_hosts_over_https`
+and the ignored Anvil test above.
 
 **The gas scripts** start their own Anvil, deploy the node's embedded artifacts, and print each receipt's `gasUsed`.
 The contracts reference §9 says what each measures, and [MONEY.md](MONEY.md) §8 how the figures are used.

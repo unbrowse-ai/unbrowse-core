@@ -167,8 +167,11 @@ for auto pricing (`paid_since` reads claims) that much later. Batching never wit
 | Set the delegators' commission | `RouteStakes.setCommission(bps)` | 50,798 | 0.0013 | | Owner (`set_commission`); applies 30 epochs later |
 | Unbond | `unbond` | 43,210 | 0.0011 | the amount comes back | Owner, 30 epochs later |
 | Leave the network | `leave` | 128,267 median in the forge tests; 1,041,051 as the first write after 30 quiet epochs | 0.0032–0.026 | the whole bond, back 30 epochs later | Owner (R6.14). Its entries leave the live set; listing again is a new join |
-| Prove a domain's wallet | `claimEscrow(domain, proof)` | about 540,000 for a four-set chain (forge, a signed test zone); more for a longer one | 0.0135 | | Anyone, with the domain's DNSSEC proof (R4.14) |
-| Release a domain's escrow | `releaseEscrow(domain)` | 38,969 median | 0.0010 | the escrow, Settlement USDC, to the proven wallet | Anyone, 14 epochs after the proof (`escrowWait`) |
+| Prove a domain's wallet | `Domains.claimEscrow(domain, proof)` | 571,394 for a four-set chain (forge, a signed test zone, on `Domains`); more for a longer one | 0.0143 | | Anyone, with the domain's DNSSEC proof (R4.14) |
+| Ask for a domain by HTTP | `Domains.requestDomain(domain, wallet)`, after approving `Domains` for UNB | 246,176 | 0.0062 | 1,000 UNB deposit (2% of the bond floor): back less 100 UNB a witness that answered once bound; burned less those fees if it fails | Anyone; the node's owner with `domain prove-http --send` (R4.15) |
+| Draw, commit, reveal, settle, free | `Domains.draw`, `commit`, `reveal`, `settle`, `release` | draw 559,392; commit 118,844; reveal 45,978; settle 294,088 (530,994 with an overturn's slashing); release 25,980 (medians) | 0.0140; 0.0030; 0.0011; 0.0074; 0.0006 | a witness's 5,000 UNB of bond on the line per answer; 100 UNB paid per answer | The witness duty, every pass ([NETWORK.md](NETWORK.md)); anyone may draw and settle |
+| Re-check a binding | `Domains.recheck(domain)` | 233,932 | 0.0058 | 5,000 UNB deposit | Anyone, during the binding's 14-epoch window |
+| Release a domain's escrow | `Domains.releaseEscrow(domain)` | 71,495 median (on `Domains`, through `Settlement.payEscrow`) | 0.0018 | the escrow, Settlement USDC, to the domain's wallet; an HTTP-bound wallet only what accrued after its binding | Anyone, 14 epochs after the proof or binding (`escrowWait`) |
 
 Every write that reads the bond price first closes the epochs since the last write (`_accrue`), up to 120 of them. On
 a quiet network the first write of an epoch pays for that: the forge tests' dearest `postBond` and `requestUnbond` ran
@@ -178,7 +181,7 @@ to about 2.8 million gas after a long quiet spell.
 
 | Action | Call | Gas (measured) | ≈ USDC | When |
 |---|---|---:|---:|---|
-| Deploy a network's contracts | on Arc testnet: test UNB, the pool, mint UNB, approve both, seed the pool from the deployer's USDC, the route stakes, and Settlement on Arc's USDC (its constructor makes the DNSSEC verifier) (`chain::deploy_as`). On Arc mainnet the test UNB's deploy and mint drop out: the seed's UNB comes from the deployer's own | 8,070,671 before the verifier; Settlement alone is now 7,922,753 | 0.202 before; about 0.33 now | Operator, once per network, by hand (`unbrowse-node chain deploy --pool <usdc> <unb>`, [OPERATIONS.md](OPERATIONS.md)) |
+| Deploy a network's contracts | on Arc testnet: test UNB, the pool, mint UNB, approve both, seed the pool from the deployer's USDC, the route stakes, the domain proofs (whose constructor makes the DNSSEC verifier), and Settlement on Arc's USDC (`chain::deploy_as`). On Arc mainnet the test UNB's deploy and mint drop out: the seed's UNB comes from the deployer's own | 8,070,671 before the verifier; Settlement alone was 7,922,753 with the verifier inside it, which `Domains` now carries (not re-measured) | 0.202 before; about 0.33 then | Operator, once per network, by hand (`unbrowse-node chain deploy --pool <usdc> <unb>`, [OPERATIONS.md](OPERATIONS.md)) |
 | Deploy a devnet's contracts | test USDC too, both tokens minted for the seed | 8,727,294 | 0.218 | The devnet, by itself, when it starts |
 | Deploy a replacement stand-in pool | `new UnbPool` | 1,241,575 | 0.031 | Operator |
 | Add liquidity (first) | `addLiquidity` | 200,046 | 0.0050 | Anyone; the deploy seeds the pool with what `--pool <usdc> <unb>` names, the USDC from the deployer's own (never assumed beside Arc's USDC), and a devnet with 1,000,000 of each |
@@ -186,8 +189,8 @@ to about 2.8 million gas after a long quiet spell.
 | Remove liquidity | `removeLiquidity` | 76,223 | 0.0019 | A share holder |
 | Mint test tokens | `faucet(to, amount)` | 36,122–70,366 | | Only the token's owner: the devnet's deployer, or whoever deployed it on a live network (`chain::faucet`). Arc's USDC and mainnet's UNB have no faucet |
 
-Nobody can name another pool or bind a domain: the pool is fixed at deployment, and a domain's wallet is proven with
-DNSSEC (`claimEscrow`, above).
+Nobody can name another pool or bind a domain by hand: the pool is fixed at deployment, and a domain's wallet is proven
+with DNSSEC (`claimEscrow`) or bound by HTTP witnesses (`requestDomain`, above).
 
 ---
 
@@ -213,7 +216,7 @@ flowchart TB
     earn -->|the rest| vest["Vesting, 14 epochs"]
     vest -->|withdrawVested| wallet["Earner's wallet"]
     bond -->|"requestUnbond above base and stake, or leave,<br/>then unbond after 30 epochs"| wallet
-    escrow -->|"releaseEscrow, 14 epochs after a DNSSEC proof"| site["The domain's proven wallet"]
+    escrow -->|"releaseEscrow, 14 epochs after a DNSSEC proof or an HTTP binding<br/>(an HTTP binding: only what accrued after it)"| site["The domain's proven wallet"]
     burn -->|"into the burn buffer"| buffer["Burn buffer in Settlement"]
     buffer -->|"burnBatch, once an epoch, anyone:<br/>at most 0.5% of the pool's USDC,<br/>caller repaid gas + 10%"| gone["UNB bought through the pool<br/>and burned (waits if no swap)"]
 ```
@@ -244,10 +247,11 @@ the sender. Each fee splits:
   `(1 − κ)` of that in proportion of delegated to total bond. Pool earnings are not detail fees: they count in no payer
   record and toward no capacity.
 - **30% to the website's escrow**, kept per domain in its canonical form. A site proves the wallet it is paid to with
-  a DNSSEC proof of a TXT record at `_unbrowse.<domain>` reading `wallet=0x…` (`claimEscrow`, R4.14); 14 epochs later
-  (`escrowWait`, OPEN in the spec) `releaseEscrow` pays it what accrued, and later shares go to that wallet as they are
-  claimed. Each host proves its own name. Until a domain proves, its escrow stays in the contract; nothing expires it
-  (R4.16, OPEN).
+  a DNSSEC proof of a TXT record at `_unbrowse.<domain>` reading `wallet=0x…` (`Domains.claimEscrow`, R4.14), or, with
+  no DNSSEC, by HTTP witnesses who find the same line at `https://<domain>/.well-known/unbrowse-escrow` (R4.15, below);
+  14 epochs later (`escrow.wait`) `releaseEscrow` pays it what accrued, and later shares go to that wallet as they are
+  claimed (Settlement asks `Domains.payee`). Each host proves its own name. Until a domain proves, its escrow stays in
+  the contract; nothing expires it (R4.16, OPEN).
 - **5% to the platform**, sent at once to the platform address (the deployer, on a node's own deploy).
 - **5% to the servers** the line names, split equally among the distinct ones. A server that is the payer, the agent,
   or any key the payer has authorised is paid nothing, so a payer can't name itself to win the share back. Holding a
@@ -306,6 +310,19 @@ is the one place the two meet. It is fixed at deployment, like everything else i
 can name another, so a real pool comes with a new deployment. Settlement never leaves a balance approved to the pool.
 
 ---
+
+**A domain proven by HTTP witnesses** (R4.15, `Domains.sol`). Every amount is a share of the bond floor, so at the
+launch floor of 50,000 UNB:
+
+| Who | Puts in | Gets back or loses |
+|---|---|---|
+| The requester (anyone, usually the site's owner) | a 1,000 UNB deposit | bound: the deposit less 100 UNB for each witness that answered; failed (fewer than 3 of 5 named the wallet): those fees paid, the rest burned; too few witnesses to draw: all of it back; the seed block's hash gone before anyone drew: burned; a DNSSEC proof first: back less the fees |
+| Each of the 5 witnesses | 5,000 UNB of its own filled bond on the line per answer, never more than its bond | 100 UNB per answer, whatever it said; a witness that doesn't answer is paid nothing and loses nothing. Those who named a bound wallet stay at stake through its 14-epoch window, then `release` frees it |
+| A challenger | a 5,000 UNB re-check deposit, in the window | overturned (3 of 5 fresh witnesses don't name the wallet): its deposit back less the re-check witnesses' fees, plus 25% of the stake the first witnesses lose; the other 75% is burned. Stands: the deposit, less the fees, goes in equal parts to the first witnesses still at stake |
+| The bound wallet | nothing | the site shares claimed after its binding: those of the window once it has passed with no re-check open (`releaseEscrow`), later ones as they are claimed. Never the backlog, the escrow that accrued before its binding, which waits for a DNSSEC proof and is then released 14 epochs after it |
+
+A witness's lost stake is taken from its bond, filled then unbonding, by Settlement's `forfeit`, which only the route
+stakes and `Domains` may call.
 
 ## 4. Sharing routes, and what a day of it costs
 
