@@ -83,6 +83,12 @@ impl Share {
         all.values().filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str())).cloned().collect()
     }
 
+    /// An entry of route `key` (`chain::route_key`) whose signed listing this node read.
+    pub(crate) fn entry_on(&self, key: FixedBytes<32>) -> Option<FixedBytes<32>> {
+        let all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter().find(|(_, p)| chain::route_key(&p.listing.route_id).ok() == Some(key)).map(|(e, _)| *e)
+    }
+
     pub(crate) fn known(&self, entry: FixedBytes<32>) -> Option<listing::Proven> {
         self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(&entry).cloned()
     }
