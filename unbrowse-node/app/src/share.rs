@@ -937,8 +937,10 @@ pub fn bound(route: &store::Route) -> Result<(), String> {
         // The authority as the template writes it: a slot in it is a host made at call time.
         let authority = s.url.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default()).unwrap_or_default();
         let host = (!authority.is_empty() && !authority.contains(['{', '}'])).then(|| url::Url::parse(&s.url.replace('{', "%7B").replace('}', "%7D")).ok()).flatten();
+        // A host is the site's own when it is on the site (R2.27 (a)), or the site's policy declares it (R2.27 (b)).
+        let declared = host.as_ref().is_some_and(|u| crate::sitepolicy::declares(&route.site, u));
         match host.as_ref().and_then(|u| u.host_str()) {
-            Some(h) if unbrowse_learn::identity::same_site(h, &route.site) => {}
+            Some(h) if declared || unbrowse_learn::identity::same_site(h, &route.site) => {}
             Some(h) => {
                 return Err(format!("step {} of this route's body sends a session value to {h}, which isn't on {}: the node sends one only to the site's own hosts", n + 1, route.site))
             }
@@ -1092,6 +1094,20 @@ mod tests {
         let mut own = elsewhere.clone();
         own.fetched = None;
         assert!(bound(&own).is_ok(), "a route this node learned is its own walk of the site");
+    }
+
+    /// A host the site's own policy declares (R2.27 (b)) is the site's for a body's session values: exactly that host,
+    /// under the path prefix it lists, and no other.
+    #[test]
+    fn a_host_the_sites_policy_declares_may_take_the_session() {
+        let mut r = fetched_route(serde_json::json!([step("https://data.partner.example/v2/items", sid()), step("https://policy-site.example/api", sid())]));
+        r.site = "policy-site.example".into();
+        assert!(bound(&r).is_err(), "undeclared, the partner host is another site's");
+        crate::sitepolicy::set_for_tests("policy-site.example", crate::sitepolicy::Policy { hosts: vec!["data.partner.example/v2/".into()], read_at: 1, ..Default::default() });
+        assert!(bound(&r).is_ok(), "declared, with its path");
+        let mut off_path = fetched_route(serde_json::json!([step("https://data.partner.example/v1/items", sid())]));
+        off_path.site = "policy-site.example".into();
+        assert!(bound(&off_path).is_err(), "outside the path the policy lists");
     }
 
     /// A route made from another contributor's body runs under someone else's rule, HTTPS and the public internet
