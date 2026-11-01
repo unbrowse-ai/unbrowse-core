@@ -84,7 +84,8 @@ pub fn types() -> Map<String, Value> {
         (
             "CallResult",
             obj(
-                json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(), "paid_unb": num_null(),
+                json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "paid_usdc": num_null(),
+                    "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")),
                     "ignored_inputs": list(s()), "inputs": list(s()),
                     "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
@@ -252,9 +253,11 @@ pub fn types() -> Map<String, Value> {
         (
             "Agent",
             obj(
-                json!({ "index": int(), "name": s(), "address": s(), "cap_unb": num(), "expires": int(), "created": int(), "revoked": yes(), "tx": s_null(),
+                json!({ "index": int(), "name": s(), "address": s(), "cap_usdc": { "type": "number", "description": "The most the key spends a day, in USDC." },
+                    "cap_unb": { "type": "number", "description": "@deprecated The same as cap_usdc, under its name from before fees were USDC." },
+                    "expires": int(), "created": int(), "revoked": yes(), "tx": s_null(),
                     "salt": s(), "auto": yes(), "cap_set": yes(), "payers": list(json!({ "type": "array" })) }),
-                &["index", "name", "address", "cap_unb", "expires", "created", "revoked", "tx"],
+                &["index", "name", "address", "cap_usdc", "cap_unb", "expires", "created", "revoked", "tx"],
             ),
         ),
         ("NewAgent", all(json!({ "agent": r("Agent"), "setup": s() }))),

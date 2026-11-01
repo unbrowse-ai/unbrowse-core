@@ -76,8 +76,13 @@
         "address": {
           "type": "string"
         },
+        "cap_usdc": {
+          "type": "number",
+          "description": "The most the key spends a day, in USDC."
+        },
         "cap_unb": {
-          "type": "number"
+          "type": "number",
+          "description": "@deprecated The same as cap_usdc, under its name from before fees were USDC."
         },
         "expires": {
           "type": "integer"
@@ -114,6 +119,7 @@
         "index",
         "name",
         "address",
+        "cap_usdc",
         "cap_unb",
         "expires",
         "created",
@@ -392,7 +398,8 @@
           "type": [
             "number",
             "null"
-          ]
+          ],
+          "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC."
         },
         "possible_commit": {
           "type": "boolean"
@@ -4373,16 +4380,20 @@
           "name": {
             "type": "string"
           },
-          "cap_unb": {
+          "cap_usdc": {
             "type": "number"
           },
           "days": {
             "type": "integer"
+          },
+          "cap_unb": {
+            "type": "number",
+            "description": "@deprecated The same cap as cap_usdc, under its name from before fees were USDC: send cap_usdc."
           }
         },
         "required": [
           "name",
-          "cap_unb",
+          "cap_usdc",
           "days"
         ]
       },

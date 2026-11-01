@@ -509,7 +509,7 @@ fn keys(a: *App, c: *ui.Context) void {
         {
             const cell = look.cellBox(c, key_cols[2]);
             defer cell.end();
-            look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, ag.cap_unb, 2)}), false);
+            look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, ag.cap_usdc, 2)}), false);
         }
         {
             const cell = look.cellBox(c, key_cols[3]);
@@ -641,7 +641,7 @@ fn newKey(a: *App, c: *ui.Context) void {
             a.target.set(name);
             a.store.actWith(.agent_create, "create", "agent_create", .{
                 .name = name,
-                .cap_unb = a.number(1) orelse 0,
+                .cap_usdc = a.number(1) orelse 0,
                 .days = @as(u64, @intFromFloat(@max(0, a.number(2) orelse 0))),
             });
         }

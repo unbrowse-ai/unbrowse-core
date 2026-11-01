@@ -269,7 +269,7 @@ export function Wallet() {
                       <div className="type-code-sm text-text-3">{short(a.address)}</div>
                     </TableCell>
                     <TableCell className="text-end data">{s ? `${amount(s.spent)} USDC` : <span className="text-text-3">None</span>}</TableCell>
-                    <TableCell className="text-end data">{amount(a.cap_unb, { decimals: 0 })} USDC</TableCell>
+                    <TableCell className="text-end data">{amount(a.cap_usdc, { decimals: 0 })} USDC</TableCell>
                     <TableCell className="text-end data">{a.revoked ? <Badge status="warn">Revoked</Badge> : date(a.expires)}</TableCell>
                     <TableCell className="text-end">{!a.revoked && <Button size="xs" variant="ghost" onClick={() => setRevoking(a)}>Revoke</Button>}</TableCell>
                   </TableRow>
@@ -445,7 +445,7 @@ function NewKeyDialog({ onClose }: { onClose: () => void }) {
   const [setup, setSetup] = useState<string | null>(null);
   const act = useAction();
   async function create() {
-    const r = await act.run<{ agent: Agent; setup: string }>("create", "agent_create", { name, cap_unb: Number(cap), days: Number(days) });
+    const r = await act.run<{ agent: Agent; setup: string }>("create", "agent_create", { name, cap_usdc: Number(cap), days: Number(days) });
     if (r) setSetup(r.setup);
   }
   if (setup) {
