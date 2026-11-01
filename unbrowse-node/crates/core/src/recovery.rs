@@ -61,18 +61,24 @@ pub enum Restored {
 /// Puts the key the words write out into `store`. The key already there is never dropped: it may be the only copy of
 /// someone's key, so it goes into `aside` first, and if that fails nothing changes.
 pub fn restore(store: &dyn KeyStore, aside: impl FnOnce(&Address) -> Result<Box<dyn KeyStore>, RecoveryError>, words: &str) -> Result<Restored, RecoveryError> {
-    let key = key_of(words)?;
-    let address = address_of(&key);
+    restore_key(store, aside, &*key_of(words)?)
+}
+
+/// Puts `key` into `store`, as `restore` does with the words' key: the key already there goes into `aside` first. Used
+/// by a restore from the encrypted backup too (`backup::key_of`).
+pub fn restore_key(store: &dyn KeyStore, aside: impl FnOnce(&Address) -> Result<Box<dyn KeyStore>, RecoveryError>, key: &[u8; 32]) -> Result<Restored, RecoveryError> {
+    k256::SecretKey::from_slice(key).map_err(|_| RecoveryError::Phrase("that isn't a key this node can use".into()))?;
+    let address = address_of(key);
     if let Some(current) = store.get()? {
         if current.as_slice() == key.as_slice() {
             return Ok(Restored::Same(address));
         }
         let previous = RootKey::load(store)?.address();
         aside(&previous)?.set(&current)?;
-        store.set(&*key)?;
+        store.set(key)?;
         return Ok(Restored::Replaced { address, previous });
     }
-    store.set(&*key)?;
+    store.set(key)?;
     Ok(Restored::Same(address))
 }
 
