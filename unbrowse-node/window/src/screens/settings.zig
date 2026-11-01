@@ -89,7 +89,7 @@ pub fn shareHint(mode: []const u8) []const u8 {
 
 /// Share routes I learn: which routes the node lists by itself, and delisting them all.
 fn sharing(a: *App, c: *ui.Context, mode: []const u8, per_day: ?f64) void {
-    const sec = section(c, "Share routes I learn", "Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing a route costs gas, so the node lists a few at a time and a bounded number a day.");
+    const sec = section(c, "Share routes I learn", "Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs you nothing: the node signs each listing, and the first payment for it puts it on the chain. It shares a bounded number a day.");
     defer sec.end();
     {
         const r = ui.div(c).row().gap(4).itemsCenter();
