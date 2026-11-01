@@ -440,7 +440,9 @@ kept under the node's home and survive a restart (§4a).
 ## 9. Being reached: NAT, relays, addresses, the peer port
 
 **A devnet** lives on one machine: its nodes listen on `127.0.0.1` and every address they listen on counts as reachable
-(`announce_listen`), loopback included.
+(`announce_listen`), loopback included. They keep their peer port across restarts as a live node does (below): a peer
+keeps a node's last address until it finds the node silent, and the table hands that address out even after it
+refuses, so a node that came back on a new port would go unfound by every peer it hadn't met again.
 
 **A live chain** (an ERC-8004 registry on a chain that isn't local, `peers::live`): the node listens on every interface,
 IPv4 and IPv6, TCP and QUIC, on one port (`reach::listen_all`).
@@ -639,11 +641,19 @@ of a delist only at its next read of the chain, up to 10 minutes later (`share::
   `delisted` notice for the entry, and a fee change (`set_pricing`, auto pricing's `reprice`) a `repriced` notice for
   every entry it lists live, one notice a site and at most 32 entries each (`share::announce`). A notice names the
   site, the kind, the entries and the time; gossipsub signs it with the node's key.
-- **What a notice does.** The node reads the chain again, at once, for each entry it names that it keeps or holds, at
-  most once every 2 s an entry (`share::on_change`): a kept copy of a delisted entry is dropped (`still_listed`), a held
-  route of one is released, and a held route still live takes the fee the chain shows. Nothing else changes: the chain
-  stays the truth, so a notice for an entry still live changes nothing, and a node that heard nothing still reads the
-  chain within `LIVE_FOR`.
+- **What a notice does.** The node reads the chain again, at once, for each entry it names that it keeps or holds,
+  unless a read of that entry began after the notice arrived, which answers it already (`share::on_change`). A second
+  notice soon after a first is read again, since the first read may have come before its change. A kept copy of a
+  delisted entry is dropped (`still_listed`), a held route of one is released, and a held route still live takes the
+  fee the chain shows. Nothing else changes: the chain stays the truth, so a notice for an entry still live changes
+  nothing, and a node that heard nothing still reads the chain within `LIVE_FOR`.
+- **A withdrawal the chain can't show.** The chain holds an entry only once a claim has credited it, so a delist of
+  one no claim has shown yet changes nothing there. Its notice then carries the contributor's signed withdrawal
+  (`Change::signed`, `share::announce_delist`, `listing::sign_withdrawal`): the entry, its body's content id and the
+  notice's time, signed by the key that signed the listing, under Settlement's domain. A node that keeps the body and
+  finds no entry on the chain drops its copy only if that signature recovers to the signer of the listing it read for
+  it (`share::withdrawn_by_lister`), and calls naming the entry are refused until a later version is listed (R2.16:
+  republishing restores a withdrawn listing). A notice without one, or with one another key signed, changes nothing.
 - **What is read.** Only a notice signed by its source's key (`ValidationMode::Strict`), for a registrable site, on
   that site's own topic, naming 1 to 32 well-formed entry ids, made within 10 minutes of the reader's clock, whose
   source is within its rate (64, then 1 a second) and counts by admission (§2). A source not judged yet is met and

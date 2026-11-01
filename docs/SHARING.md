@@ -275,7 +275,9 @@ every node that kept the body, not only those that fetch it afresh (`share::stil
   (`share::announce`), and every node that keeps a copy watches that topic and reads the chain again at once when a
   notice names one of its entries (`share::on_change`): the copy is dropped within seconds. A reprice is told the same
   way, and a node holding the route takes the new fee. The notice only makes the node read the chain; the chain decides
-  ([NETWORK.md §15](NETWORK.md#15-change-notices)).
+  ([NETWORK.md §15](NETWORK.md#15-change-notices)). For an entry no claim has put on the chain yet, which the chain
+  can't show delisted, the notice carries the delist signed by the key that signed the listing, and a node that kept
+  the body drops it on that signature alone (R2.16).
 
 A delisted entry's listing stops spreading at once: seekers are answered from the chain as it is
 (`peers::listings_changed`).

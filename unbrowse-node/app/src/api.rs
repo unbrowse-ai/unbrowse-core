@@ -1155,6 +1155,10 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
             return Err((StatusCode::NOT_FOUND, "entry has been delisted".into()));
         }
     }
+    // One no claim has put on the chain is withdrawn by its contributor's signature (R2.16, `share::on_change`).
+    if node.share.withdrawn(entry) {
+        return Err((StatusCode::NOT_FOUND, "entry has been delisted: its contributor signed its withdrawal".into()));
+    }
     // A body kept from this fetch runs from the copy for a while on this answer (`share::still_listed`).
     node.share.saw_live(entry, std::time::Instant::now());
     let epoch = chain::current_epoch(&node.chain).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;

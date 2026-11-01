@@ -24,6 +24,8 @@ use crate::budget::Rate;
 pub const CHANGES_PROTOCOL: &str = "/unbrowse/changes/1.1.0";
 /// A notice is a site, a word, a time and at most `MAX_CHANGED` entry ids: well under this.
 pub const MAX_CHANGE_BYTES: usize = 4 * 1024;
+/// A signed withdrawal is a signature in hex, well under this.
+pub const MAX_WITHDRAWAL_CHARS: usize = 200;
 /// Entries one notice names, at most. A node that changes more on one site sends more notices.
 pub const MAX_CHANGED: usize = 32;
 /// How far a notice's time may be from the reader's clock. One older is from another time, and is read from the chain
@@ -56,6 +58,11 @@ pub struct Change {
     pub kind: ChangeKind,
     pub entries: Vec<String>,
     pub at: u64,
+    /// For each entry, in order, its contributor's signed withdrawal of its listing, or none at all. The chain holds an
+    /// entry only once a claim has credited it; until then the contributor's signature is the only word that it is
+    /// withdrawn (R2.16), and the node that reads the notice checks it against the listing it keeps. Opaque here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed: Vec<String>,
 }
 
 /// A notice this node read: what it says, and the node that published it, with the identity it counts under.
@@ -93,7 +100,7 @@ impl Change {
     /// A notice of `kind` for `entries` on `site`, now.
     pub fn now(site: &str, kind: ChangeKind, entries: Vec<String>) -> Change {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        Change { site: site.to_string(), kind, entries, at }
+        Change { site: site.to_string(), kind, entries, at, signed: vec![] }
     }
 
     /// Whether the notice is one a node reads: for a registrable site, naming 1 to `MAX_CHANGED` entry ids, made within
@@ -111,6 +118,9 @@ impl Change {
         }
         if self.at.abs_diff(now) > CHANGE_SKEW {
             return Err("a notice from another time");
+        }
+        if !self.signed.is_empty() && (self.signed.len() != self.entries.len() || self.signed.iter().any(|w| w.is_empty() || w.len() > MAX_WITHDRAWAL_CHARS)) {
+            return Err("a notice signs a withdrawal for each entry it names, or for none");
         }
         Ok(())
     }
@@ -231,10 +241,12 @@ mod tests {
     #[test]
     fn only_a_notice_that_reads_is_read() {
         let now = 1_000_000;
-        let good = Change { site: "example.com".into(), kind: ChangeKind::Delisted, entries: vec![entry(1)], at: now };
+        let good = Change { site: "example.com".into(), kind: ChangeKind::Delisted, entries: vec![entry(1)], at: now, signed: vec![] };
         let on = topic("example.com").hash();
         let bytes = serde_json::to_vec(&good).unwrap();
         assert_eq!(Change::read(&bytes, &on, now), Some(good.clone()));
+        let withdrawn = Change { signed: vec![format!("0x{}", "ab".repeat(65))], ..good.clone() };
+        assert_eq!(Change::read(&serde_json::to_vec(&withdrawn).unwrap(), &on, now), Some(withdrawn), "with its withdrawal");
         assert!(Change::read(&bytes, &topic("other.example").hash(), now).is_none(), "on another site's topic");
         assert_eq!(Change::read(&bytes, &topic_of("example.com", 2).hash(), now), Some(good.clone()), "or another version's topic of its site");
         assert_eq!(version_on("example.com", &topic_of("example.com", 2).hash()), Some(2));
@@ -245,6 +257,8 @@ mod tests {
             Change { entries: vec![], ..good.clone() },
             Change { entries: vec!["route-1".into()], ..good.clone() },
             Change { entries: (0..=MAX_CHANGED as u8).map(entry).collect(), ..good.clone() },
+            Change { signed: vec!["0xab".into(), "0xcd".into()], ..good.clone() },
+            Change { signed: vec!["0x".to_string() + &"a".repeat(MAX_WITHDRAWAL_CHARS)], ..good.clone() },
         ] {
             assert!(Change::read(&serde_json::to_vec(&bad).unwrap(), &topic(&bad.site).hash(), now).is_none(), "{bad:?}");
         }
