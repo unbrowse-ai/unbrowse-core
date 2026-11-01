@@ -73,6 +73,12 @@ also serves other nodes and joins a peer network should not hold every account y
   wallet as payer from the next voucher epoch it hasn't begun, so the nodes share one deposit, each key with its own
   cap. `unbrowse-node nodes` (`owner_nodes`) lists the wallet's deposit and every key it granted, this node's marked
   (`app/src/owner_nodes.rs`).
+- The sign-in page sends those grants in the same flow as the sign-in signature (spec §76.2 item 4): the node names its
+  live keys in the page's fragment (`link::page_with`, `grants=`), and the page (`unbrowse-landing` `src/link/grants.ts`)
+  sends `authorizeAgent` for each from the owner's wallet, as one batch where the wallet takes one. A week before a
+  wallet's grant runs out, the node asks once in the activity log and both windows show Renew, which opens the page in
+  its renewal mode (`wallet_renew`, `nodes renew`): one step for all of them (§76.2 item 3). Grants keep their 30-day
+  expiry, and the node never asks for one without an expiry (`chain::authorize_call`).
 - The vault, sessions and session import: `app/src/vault.rs`, `jars/<host>.json`, `app/src/import.rs` (`session`,
   `session_from`), passkeys in `app/src/passkey.rs`. The root [README](../../README.md#website-passkeys-on-by-default)
   states the passkey risk and how to turn it off.
