@@ -1214,7 +1214,11 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
     let marks = Marks::read(&site);
     let id = walk_id(&site);
     let goal = crate::browse::goal_of(&site);
-    let outcome = from_log(&site, marks.at, |session| learn_from_session(session, &site, goal.as_deref(), marks.flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}));
+    // The page the browsing is on, when the part of the log read starts after it was opened: kept beside the log.
+    let known_page = std::fs::read_to_string(crate::browse::page_file(&site)).ok().filter(|p| !p.trim().is_empty());
+    let outcome = from_log(&site, marks.at, |session| {
+        learn_from_session(session, &site, goal.as_deref(), marks.flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}, known_page.as_deref())
+    });
     let ended = |m: &Marks| if let Some(end) = until { Marks::ended(&site, end).write(&site) } else { m.write(&site) };
     eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(Outcome::Nothing(w)) => format!("nothing: {w}"), Err(e) => format!("err: {e}") });
     let learned = match outcome {
@@ -1675,9 +1679,12 @@ fn learn_from_session(
     until: f64,
     id: &str,
     eye: Sink,
+    known_page: Option<&str>,
 ) -> Result<Outcome, String> {
     let trace = &session.trace;
     let within = |t: f64| t > since && t <= until;
+    // The page the flow is on: the last one opened, in the part of the log read, else the one the node noted when it
+    // was opened (`known_page`); the site's front page only when neither is known.
     let page = session
         .actions
         .iter()
@@ -1685,6 +1692,7 @@ fn learn_from_session(
         .find(|a| a.kind == "navigate" && within(a.t))
         .or_else(|| session.actions.iter().rev().find(|a| a.kind == "navigate" && a.t <= until))
         .and_then(|a| a.value.clone())
+        .or_else(|| known_page.map(String::from))
         .unwrap_or_else(|| format!("https://{site}/"));
     let door = trace.door(site);
     let in_flow = |i: usize| within(session.time_of(i));
@@ -2238,7 +2246,7 @@ mod tests {
                      "text/plain", ""),
         ].join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", Some("search dictionary"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("expected route") };
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", Some("search dictionary"), 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("expected route") };
         assert_eq!(by, "what was typed");
         assert_eq!(route.method, "GET");
         assert_eq!(route.site, "www.shop.example");
@@ -2336,7 +2344,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
         assert_eq!(route.site, "www.shop.example", "the page sent the search, not the ad bid: {}", route.path);
     }
@@ -2365,7 +2373,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, by, .. } = learn_from_session(&session, "merriam-webster.com", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "merriam-webster.com", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
         assert_eq!(route.site, "www.merriam-webster.com", "the site's search, not the beacon event.ay.delivery: {}", route.path);
         assert!(!route.write, "a search is a read");
@@ -2518,7 +2526,7 @@ mod tests {
         .join("\n");
         let session = browsed_session(&log).unwrap();
         assert!(session.trace.inputs.iter().any(|i| i.secret && i.value == "381191"), "the code is a secret input");
-        let Outcome::Route { route, by, notes, secrets, .. } = learn_from_session(&session, "shop.example", Some("send a chat message"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, by, notes, secrets, .. } = learn_from_session(&session, "shop.example", Some("send a chat message"), 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
         assert_eq!(secrets, ["381191"], "the code the record still holds as typed is the one to forget, never the message");
         assert!(notes.is_empty());
@@ -2536,7 +2544,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&more).unwrap();
-        let Outcome::Unsent(err) = learn_from_session(&session, "shop.example", Some("reply to a buyer"), 6.0, 6.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("unsent") };
+        let Outcome::Unsent(err) = learn_from_session(&session, "shop.example", Some("reply to a buyer"), 6.0, 6.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("unsent") };
         assert!(err.contains("Type a message") && err.contains("never sent"), "{err}");
     }
 
@@ -2569,15 +2577,15 @@ mod tests {
         .join("\n");
         let session = browsed_session(&log).unwrap();
         // Mid-flow, before the form went: the suggestion carried what was typed.
-        let Outcome::Route { route, by, at, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, 4.0, "w", &no_eye).unwrap() else { panic!() };
+        let Outcome::Route { route, by, at, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, 4.0, "w", &no_eye, None).unwrap() else { panic!() };
         assert_eq!((by, route.path.starts_with("/brands/suggest"), at), ("what was typed", true, 3.2));
         // After it, the form: the title typed before the suggestion is still its input.
-        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", None, 0.0, 3.2, 9.9, "w", &no_eye).unwrap() else { panic!() };
+        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", None, 0.0, 3.2, 9.9, "w", &no_eye, None).unwrap() else { panic!() };
         assert_eq!((route.method.as_str(), route.path.as_str()), ("POST", "/listings"));
         assert!(route.inputs.iter().any(|i| i.default.as_deref() == Some("Green lamp, barely used")));
         assert_eq!(route.what, "Send listings on shop.example", "named from its own call when nobody named it");
         // The search page, read and left: its query is the input, and the call that sent it is the route.
-        let Outcome::Route { route, by, carries_page, .. } = learn_from_session(&session, "shop.example", None, 9.9, 9.9, 19.9, "w", &no_eye).unwrap() else { panic!() };
+        let Outcome::Route { route, by, carries_page, .. } = learn_from_session(&session, "shop.example", None, 9.9, 9.9, 19.9, "w", &no_eye, None).unwrap() else { panic!() };
         assert_eq!((by, carries_page, route.method.as_str()), ("the rule", true, "GET"));
         assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["q"]);
     }
@@ -2607,7 +2615,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("read my inbox: each chat's latest message"), 0.0, 0.0, 9.0, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("read my inbox: each chat's latest message"), 0.0, 0.0, 9.0, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(route.path.split('?').next().unwrap(), "/api/me/offers");
     }
 
@@ -2633,7 +2641,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("message a seller"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("message a seller"), 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(route.graph.steps.len(), 2, "{:?}", route.graph.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
         assert_eq!(route.graph.steps[0].url, "https://www.shop.example/p/{path[1]}/");
         let mut names: Vec<&str> = route.inputs.iter().map(|i| i.name.as_str()).collect();
@@ -2666,7 +2674,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!((by, route.method.as_str(), route.write, route.yours), ("what was typed", "WS", true, true));
         assert_eq!(route.what, "Send MESG over the socket on shop.example");
         let s = route.socket.unwrap();
