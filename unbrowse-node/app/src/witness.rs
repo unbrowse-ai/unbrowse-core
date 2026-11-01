@@ -727,4 +727,103 @@ pub(crate) mod tests {
         *ORIGIN.lock().unwrap() = None;
     }
 
+    /// Binds `domain` on this devnet to a new wallet by five witness nodes, as `witnesses_bind_a_site…` does step by
+    /// step: the wallet's keys.
+    async fn bound_on_devnet(chain: &chain::Chain, d: &Deployment, name: &str) -> unbrowse_core::MemoryStore {
+        use crate::chain::*;
+        let wallet = || {
+            let k = unbrowse_core::MemoryStore::default();
+            unbrowse_core::load_or_create(&k).unwrap();
+            k
+        };
+        let read = ProviderBuilder::new().connect_http(url());
+        let s = LeanSettlement::new(d.settlement, &read);
+        let site = wallet();
+        let port = serve(file_for(owner_address(&site).unwrap()));
+        *ORIGIN.lock().unwrap() = Some(format!("http://127.0.0.1:{port}"));
+        let ws: Vec<_> = (0..5).map(|_| wallet()).collect();
+        for (i, w) in ws.iter().enumerate() {
+            faucet(chain, w, 2_000_000.0).await.unwrap();
+            list_entry(chain, w, &format!("policy-witness-{i}"), "w.example", "a route").await.unwrap();
+            let base = s.bondOf(owner_address(w).unwrap()).call().await.unwrap().base;
+            post_bond(chain, w, unb_f(base) + 1.0).await.unwrap();
+            tick(w, d, true).await.unwrap();
+        }
+        faucet(chain, &site, 10_000.0).await.unwrap();
+        request(chain, &site, name).await.unwrap();
+        let p = ProviderBuilder::new().connect_http(url());
+        for _ in 0..10 {
+            let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        }
+        for _ in 0..4 {
+            tick(&site, d, false).await.unwrap();
+            for w in &ws {
+                tick(w, d, true).await.unwrap();
+            }
+        }
+        assert_eq!(Domains::new(d.domains, &read).siteOf(name.into()).call().await.unwrap().wallet, owner_address(&site).unwrap());
+        site
+    }
+
+    /// The node honours a site's own policy as the chain has it (R4.17, R2.27 (b)), read at most once an epoch: an
+    /// entry under the site's floor is refused, saying the floor; a delisting takes the site's routes out of the live
+    /// set; and once the binding has seasoned, a host the owner declares is the site's own.
+    /// `cargo test -p unbrowse-node-app the_node_honours_a_sites_policy -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn the_node_honours_a_sites_policy_from_the_chain() {
+        use crate::chain::*;
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("site-policy-anvil");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let chain = Chain::default();
+        let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+        let site_name = "policy.example";
+        let site = bound_on_devnet(&chain, &d, site_name).await;
+        let p = ProviderBuilder::new().connect_http(url());
+        let owner = as_signer(owner_signer(&site).unwrap()).await.unwrap();
+        let dm = Domains::new(d.domains, &owner);
+        let set = |floor: f64, delisted: bool, hosts: Vec<String>| {
+            let dm = dm.clone();
+            let d = d.clone();
+            async move {
+                let r = crate::rpc::mined!(dm.setSitePolicy(site_name.into(), d.usdc_units(floor), U256::ZERO, delisted, hosts), "setting the site policy");
+                Ok::<bool, String>(r.status())
+            }
+        };
+        let next_epoch = || async {
+            let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH,)).await.unwrap();
+            let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        };
+
+        // A floor, set at once by an HTTP-proven owner, and read by the node.
+        assert!(set(0.5, false, vec![]).await.unwrap());
+        crate::sitepolicy::refresh(&chain, site_name).await.unwrap();
+        assert!(crate::sitepolicy::refuses(site_name, 0.1).is_some_and(|w| w.contains("0.5")), "under the floor, with the floor said");
+        assert_eq!(crate::sitepolicy::refuses(site_name, 0.5), None);
+
+        // A delisting is read in the next epoch, not again in this one.
+        assert!(set(0.5, true, vec![]).await.unwrap());
+        crate::sitepolicy::refresh(&chain, site_name).await.unwrap();
+        assert!(!crate::sitepolicy::delisted(site_name), "read at most once an epoch");
+        next_epoch().await;
+        crate::sitepolicy::refresh(&chain, site_name).await.unwrap();
+        assert!(crate::sitepolicy::delisted(site_name) && crate::sitepolicy::refuses(site_name, 1.0).is_some(), "a delisted site's routes leave the live set");
+
+        // Hosts only once the binding has seasoned; then a declared host is the site's own.
+        let host = "data.partner-of-policy.example/v1/".to_string();
+        let early = async { Ok::<_, String>(crate::rpc::mined!(dm.setSitePolicy(site_name.into(), U256::ZERO, U256::ZERO, false, vec![host.clone()]), "declaring a host early")) }.await;
+        assert!(early.is_err() || !early.unwrap().status(), "no hosts before seasoning");
+        let seasoning = Domains::new(d.domains, &p).SEASONING().call().await.unwrap();
+        let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (EPOCH * seasoning,)).await.unwrap();
+        let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        assert!(set(0.0, false, vec![host]).await.unwrap());
+        crate::sitepolicy::refresh(&chain, site_name).await.unwrap();
+        let declared = |u: &str| crate::sitepolicy::declares(site_name, &url::Url::parse(u).unwrap());
+        assert!(declared("https://data.partner-of-policy.example/v1/items"));
+        assert!(!declared("https://data.partner-of-policy.example/v2/items"));
+        assert!(!crate::sitepolicy::delisted(site_name), "the owner listed its routes again");
+        *ORIGIN.lock().unwrap() = None;
+    }
+
 }
