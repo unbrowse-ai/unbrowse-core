@@ -845,24 +845,38 @@ pub(crate) struct Checked {
 /// Checks route `id` now (R6.27): a paid fetch of another identity's entry on it, at least at the price its signed
 /// listing lists, made by this node's first agent key and submitted by this node itself at once through the court's
 /// `check`, carrying that listing and its terms, so no payee can hold the check back (R6.29).
-async fn check_route(node: St<'_>, id: String) -> Result<Checked, String> {
-    run_check(&node, &id).await
+async fn check_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<Checked, String> {
+    run_check_with(&node, &id, inputs).await
 }
 
 async fn run_check(node: &Arc<Node>, id: &str) -> Result<Checked, String> {
+    run_check_with(node, id, HashMap::new()).await
+}
+
+async fn run_check_with(node: &Arc<Node>, id: &str, inputs: HashMap<String, String>) -> Result<Checked, String> {
     let key = chain::route_key(id)?;
     // A route the agent picked is checked through the entry it chose; a route listed by a node is its own entry, under
     // the route key.
-    let through = autostake::load().picks.get(&format!("{key:#x}")).and_then(|p| p.entry.parse().ok()).unwrap_or(key);
-    run_check_through(node, id, through).await
+    // Else a body listed for the route that this node has read (every entry is a body's, `Listings.entryIdOf`).
+    let through = autostake::load()
+        .picks
+        .get(&format!("{key:#x}"))
+        .and_then(|p| p.entry.parse().ok())
+        .or_else(|| node.share.entry_on(key))
+        .unwrap_or(key);
+    run_check_through_with(node, id, through, inputs).await
 }
 
 /// A check of route `id` through entry `through` (R6.27).
 pub(crate) async fn run_check_through(node: &Arc<Node>, id: &str, through: alloy::primitives::FixedBytes<32>) -> Result<Checked, String> {
+    run_check_through_with(node, id, through, HashMap::new()).await
+}
+
+async fn run_check_through_with(node: &Arc<Node>, id: &str, through: alloy::primitives::FixedBytes<32>, inputs: HashMap<String, String>) -> Result<Checked, String> {
     let entry = format!("{through:#x}");
     let me = chain::owner_address(node.key()?)?;
     let (contributor, ev) = chain::entry_by_hash(&node.chain, through).await?.ok_or("no live entry on that route to check through")?;
-    if contributor == me {
+    if contributor == me || contributor == listing::lister_wallet(&node.chain, node.key()?).await? {
         return Err("the route's entry is this node's own: a check pays another identity's entry (§73.5 item 2)".into());
     }
     if !ev.live {
@@ -876,7 +890,7 @@ pub(crate) async fn run_check_through(node: &Arc<Node>, id: &str, through: alloy
         .ok_or("no agent key to pay with: make one first")?;
     // The entry's signed listing: the check carries it, and the fetch pays at least the price it lists.
     let listed = share::listing_of(node, through).await?;
-    api::call_entry(node, &a, &entry, HashMap::new(), "", true).await.map_err(|(_, m)| m)?;
+    api::call_entry(node, &a, &entry, inputs, "", true).await.map_err(|(_, m)| m)?;
     let epoch = chain::current_epoch(&node.chain).await?;
     let claim = chain::check_lines(&node.chain, node.key()?, a.index, epoch, through, &listed.proven.listing).await?;
     let stake = chain::route_stake(&node.chain, node.key()?, id).await?;

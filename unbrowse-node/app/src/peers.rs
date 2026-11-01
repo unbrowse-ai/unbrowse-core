@@ -120,6 +120,7 @@ fn own_cached(me: Address) -> Option<(std::time::Instant, Vec<Listing>)> {
 impl ServedListings {
     async fn read(&self) -> Option<Vec<Listing>> {
         let me = chain::owner_address(self.0.keys.as_ref()).ok()?;
+        let wallet = listing::lister_wallet(&self.0.chain, self.0.keys.as_ref()).await.ok()?;
         // Only what is signed and under a posted root spreads (R2.19), and only routes the owner keeps listed: one it
         // delisted is withdrawn between nodes by no longer being spread, whether or not a claim ever credited it
         // (R2.16). The chain has a say only once a claim has credited the body's entry: it must still be this wallet's
@@ -134,17 +135,18 @@ impl ServedListings {
         for p in current {
             let id = p.listing.entry();
             match chain::entry_by_hash(&self.0.chain, id).await.ok()? {
-                Some((by, e)) if by != me || !e.live => continue,
+                Some((by, e)) if (by != me && by != wallet) || !e.live => continue,
                 _ => {}
             }
-            let Ok((fee, _)) = listing::price(&self.0.chain, me, &p.listing).await else { continue };
+            let Ok(by) = listing::identity_key(&self.0.chain, &p.listing.agent_id).await else { continue };
+            let Ok((fee, _)) = listing::price(&self.0.chain, by, &p.listing).await else { continue };
             let Some(signed) = serde_json::to_value(&p).ok().filter(|v| v.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
             let Some(site) = unbrowse_net::site_of(&p.listing.site) else { continue };
             out.push(Listing {
                 entry_id: format!("{id:#x}"),
                 site,
                 description: p.listing.terms.description.clone(),
-                contributor: format!("{me:#x}"),
+                contributor: format!("{by:#x}"),
                 fee,
                 signed: Some(signed),
             });
@@ -702,6 +704,8 @@ pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verif
     let site = query.split_whitespace().find_map(|w| unbrowse_net::site_of(w.trim_matches(|c: char| ",;()\"'".contains(c))).filter(|_| w.contains('.')))?;
     let found = net.find(&site).await.ok()?;
     let me = chain::owner_address(node.keys.as_ref()).ok();
+    // The owner's wallet's listings are this node's own too, when it lists under the wallet (spec §76.2 item 1).
+    let wallet = listing::lister_wallet(&node.chain, node.keys.as_ref()).await.ok();
     let mut out = Vec::new();
     for l in found.listings {
         let Some(p) = l.signed.and_then(|v| serde_json::from_value::<listing::Proven>(v).ok()) else { continue };
@@ -710,7 +714,7 @@ pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verif
             continue;
         }
         let Ok(v) = listing::verify(&node.chain, &p).await else { continue };
-        if Some(v.contributor) != me {
+        if Some(v.contributor) != me && Some(v.contributor) != wallet {
             node.share.saw(&v.proven);
             out.push(v);
         }

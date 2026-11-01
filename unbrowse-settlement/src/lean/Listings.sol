@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {FraudCourt} from "./FraudCourt.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
@@ -172,7 +171,8 @@ contract Listings {
         bytes32 d = digest(l);
         if (rootOf(leafOf(d), x.index, x.proof) != x.root) revert BadProof();
         address wallet = walletOf(l.agentId);
-        if (!SignatureChecker.isValidSignatureNow(wallet, d, x.sig)) revert BadSignature();
+        // The wallet's own signature, or a key it granted, live now (R2.14, `FraudCourt.signedFor`).
+        if (!settlement.stakes().court().signedFor(wallet, d, x.sig, true)) revert BadSignature();
         _place[id] = Place(at, leaf);
         // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
         // pool, and its lines split to its author, the platform and the burn.
@@ -188,33 +188,6 @@ contract Listings {
         (contributor,,,) = settlement.entry(entryId);
         Place memory p = _place[entryId];
         return (contributor, p.rootBlock, p.leaf);
-    }
-
-    // ─────────────────────────────────────────────────────────────── holding
-
-    /// @notice A public note that a node serves an entry (R7.3): it decides no payout and locks nothing. The serving 5%
-    ///         pays the node a line names as its server, note or not. Kept here, beside the listings, for room in
-    ///         Settlement.
-    mapping(address => mapping(bytes32 => bool)) public holding;
-
-    event HoldStarted(address indexed holder, bytes32 indexed routeId);
-    event HoldReleased(address indexed holder, bytes32 indexed routeId, uint64 releaseAt);
-
-    error AlreadyHolding();
-    error NotHolding();
-
-    /// @notice Notes that the caller serves an entry.
-    function holdRoute(bytes32 routeId) external {
-        if (holding[msg.sender][routeId]) revert AlreadyHolding();
-        holding[msg.sender][routeId] = true;
-        emit HoldStarted(msg.sender, routeId);
-    }
-
-    /// @notice Stops the note.
-    function releaseHold(bytes32 routeId) external {
-        if (!holding[msg.sender][routeId]) revert NotHolding();
-        holding[msg.sender][routeId] = false;
-        emit HoldReleased(msg.sender, routeId, 0);
     }
 
     // ─────────────────────────────────────────────────────────────── what a listing is, on chain

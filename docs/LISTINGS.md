@@ -216,15 +216,18 @@ copier can list a copy only under its own identity, where it is a later listing.
 
 ## 7. Migration
 
-1. **Contract.** Deploy the new Settlement (a new address, as every Settlement change so far has been; nothing has
-   an admin to upgrade it). `listEntry` works on it as before, so nodes not yet updated keep listing and claiming.
-2. **Node, reading first.** A release that reads unclaimed listings (step 4) and claims with `showAndClaim` (step 5),
-   while still listing with `listEntry`. Every node can then pay and claim for listings that never touched the chain.
-3. **Node, listing without gas.** The next release stops calling `listEntry` (step 7). Its new listings are credited at
-   first claim. Its routes listed before keep their `unbrowse/entry/<route id>` entries and are paid under them; when
-   such a route's body changes, the new version is listed the new way.
-4. **Retire.** Once no supported client version (`MIN_VERSION`) calls `listEntry`, the next Settlement drops it, with
-   `delistEntry`'s route-id case, and the space it frees under EIP-170.
+Done, in one step (spec §76.1, §76.2). The Settlement of §76.1 is a new deployment with no `listEntry`, and nodes move
+to it together: a node refuses a deployment made from other code (`chain::usable`), so no node on it lists the old way,
+and the old deployment keeps running for peers that don't move.
+
+1. **Contract.** The new Settlement credits every entry from the signed listing its first claim shows (§3), and a key
+   the wallet granted may sign for the wallet's identity (spec §76.2 item 1).
+2. **Node, reading and claiming.** Built (§4 steps 1 to 5): unclaimed listings read, first claims through
+   `showAndClaim`.
+3. **Node, listing without gas.** Built (§4 steps 7 and 8): no `listEntry` or `setFee`; roots from the reserve's poster
+   or the node's own; listings spread once a root holds them.
+4. **Retire `listEntry`.** Done: the new deployment has none. Signed withdrawals before a first claim (§4 step 9) are
+   still to come.
 
 ## 8. Risks and open points
 

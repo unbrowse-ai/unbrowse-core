@@ -111,6 +111,7 @@ sol! {
             bytes32 indexed digest, bytes32 indexed entry, bytes32 indexed domainHash, address leaker, uint32 pattern,
             uint32 version, address by, bool committed
         );
+        event SkillCallsSite(bytes32 indexed digest, bytes32 indexed entry, address indexed author, address by, uint256 at);
     }
 }
 sol!(
@@ -154,8 +155,8 @@ sol!(
 sol! {
     /// What the node calls of `Listings` (made by Settlement's own constructor, at `listings()`): the EIP-712 digest a
     /// listing's contributor signs; showing listings at their first claim (`showAndClaim`), which credits an entry to
-    /// the earliest listing of its content (R2.18); where an entry's credited listing sits; and the public note that a
-    /// node serves an entry (`holdRoute`), kept there for room in Settlement.
+    /// the earliest listing of its content (R2.18); and where an entry's credited listing sits. The public note that a
+    /// node serves an entry (`holdRoute`) is on `RouteStakes`, for room in Settlement's creation code.
     #[sol(rpc)]
     #[allow(clippy::too_many_arguments)]
     interface ListingsDigest {
@@ -199,10 +200,6 @@ sol! {
         ) external;
         function placeOf(bytes32 entryId) external view returns (address contributor, uint64 rootBlock, uint24 leaf);
         function entryIdOf(string calldata contentId) external pure returns (bytes32);
-        function holdRoute(bytes32 routeId) external;
-        function releaseHold(bytes32 routeId) external;
-        function holding(address holder, bytes32 routeId) external view returns (bool);
-        event HoldStarted(address indexed holder, bytes32 indexed routeId);
         event Credited(bytes32 indexed entryId, address indexed contributor, bytes32 indexed root, uint64 rootBlock, uint24 leaf, address previous);
     }
 }
@@ -2390,7 +2387,8 @@ pub async fn show_listing(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &
     Ok(send!(ListingsDigest::new(ls, &p).show(vec![proven.shown()?]), "showing the listing"))
 }
 
-/// One proven leak, as the court's `Leaked` event names it.
+/// One proven leak, as the court's `Leaked` event names it, or one skill proven to call a website (`SkillCallsSite`,
+/// R6.15 (c)): both take the contributor's entries on the route down (R6.36), so the node takes the body down alike.
 #[derive(Clone, Debug)]
 pub struct LeakEvent {
     pub digest: FixedBytes<32>,
@@ -2400,9 +2398,11 @@ pub struct LeakEvent {
     pub pattern: u32,
     pub by: Address,
     pub block: u64,
+    /// A skill proven to call a website, not a leak: no pattern, no domain.
+    pub skill: bool,
 }
 
-/// The leaks proven in blocks `from` to the latest, and the latest block read.
+/// The leaks and the skills calling a website proven in blocks `from` to the latest, and the latest block read.
 pub async fn leaks_since(chain: &Chain, from: u64) -> Result<(Vec<LeakEvent>, u64), String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
@@ -2411,18 +2411,36 @@ pub async fn leaks_since(chain: &Chain, from: u64) -> Result<(Vec<LeakEvent>, u6
     let to = p.get_block_number().await.map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for (a, b) in log_windows(from.max(d.block), to) {
-        let f = alloy::rpc::types::Filter::new().address(court).event_signature(FraudCourt::Leaked::SIGNATURE_HASH).from_block(a).to_block(b);
+        let f = alloy::rpc::types::Filter::new()
+            .address(court)
+            .event_signature(vec![FraudCourt::Leaked::SIGNATURE_HASH, FraudCourt::SkillCallsSite::SIGNATURE_HASH])
+            .from_block(a)
+            .to_block(b);
         for l in p.get_logs(&f).await.map_err(|e| e.to_string())? {
-            let Ok(ev) = FraudCourt::Leaked::decode_log(&l.inner) else { continue };
-            out.push(LeakEvent {
-                digest: ev.digest,
-                entry: ev.entry,
-                domain_hash: ev.domainHash,
-                leaker: ev.leaker,
-                pattern: ev.pattern,
-                by: ev.by,
-                block: l.block_number.unwrap_or(b),
-            });
+            let block = l.block_number.unwrap_or(b);
+            if let Ok(ev) = FraudCourt::Leaked::decode_log(&l.inner) {
+                out.push(LeakEvent {
+                    digest: ev.digest,
+                    entry: ev.entry,
+                    domain_hash: ev.domainHash,
+                    leaker: ev.leaker,
+                    pattern: ev.pattern,
+                    by: ev.by,
+                    block,
+                    skill: false,
+                });
+            } else if let Ok(ev) = FraudCourt::SkillCallsSite::decode_log(&l.inner) {
+                out.push(LeakEvent {
+                    digest: ev.digest,
+                    entry: ev.entry,
+                    domain_hash: FixedBytes::ZERO,
+                    leaker: ev.author,
+                    pattern: 0,
+                    by: ev.by,
+                    block,
+                    skill: true,
+                });
+            }
         }
     }
     Ok((out, to))
@@ -2705,7 +2723,7 @@ pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> R
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
-    ListingsDigest::new(listings_of(&p, &d).await?, &p).holding(holder, id).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())
+    RouteStakes::new(stakes_of(&p, &d).await?, &p).holding(holder, id).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())
 }
 
 /// The entries `holder` holds on the chain now: those its `HoldStarted` events name, each still held as of the
@@ -2714,12 +2732,12 @@ pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    let at = listings_of(&p, &d).await?;
-    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(ListingsDigest::HoldStarted::SIGNATURE_HASH).topic1(holder.into_word());
-    let s = ListingsDigest::new(at, &p);
+    let at = stakes_of(&p, &d).await?;
+    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(RouteStakes::HoldStarted::SIGNATURE_HASH).topic1(holder.into_word());
+    let s = RouteStakes::new(at, &p);
     let mut out = std::collections::HashSet::new();
     for l in logs(&p, filter, d.block, None).await? {
-        let Ok(ev) = ListingsDigest::HoldStarted::decode_log(&l.inner) else { continue };
+        let Ok(ev) = RouteStakes::HoldStarted::decode_log(&l.inner) else { continue };
         if !out.contains(&ev.routeId) && s.holding(holder, ev.routeId).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
             out.insert(ev.routeId);
         }
@@ -2732,7 +2750,7 @@ pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections
 pub async fn hold_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry_id_hex: &str, on: bool) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let s = ListingsDigest::new(listings_of(&p, &d).await?, &p);
+    let s = RouteStakes::new(stakes_of(&p, &d).await?, &p);
     let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
     let tx = if on { send!(s.holdRoute(id), "holding a route") } else { send!(s.releaseHold(id), "releasing a route") };
     Ok(tx)
@@ -3175,11 +3193,6 @@ pub async fn check_lines(
     let lines: Vec<Receipt> = receipts(agent, epoch)?.into_iter().take(run.lines.len()).collect();
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
-    // The court takes a check only from its line's payer (§73.6 item 5). Lines paid from the owner's wallet's deposit
-    // (spec §76.1 item 1.7) are claimed by the ordinary pass instead, and count as no check of this node's.
-    if run.voucher.payer != me {
-        return Ok(None);
-    }
     let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
     let court = FraudCourt::new(st.court().call().await.map_err(|e| e.to_string())?, &p);
     let terms = alloy::primitives::Bytes::from(listing.terms_bytes());
@@ -3194,10 +3207,17 @@ pub async fn check_lines(
     };
     let lsig = sig_bytes(&listing.sig)?;
     let price = court.listedPrice(entry, l.clone(), lsig.clone(), terms.clone()).call().await.map_err(|e| format!("the entry's signed listing lists no price a check can be held to: {e}"))?;
-    // This wallet links its own payer wallet to itself: the payer is the staker (§73.5 item 5).
-    let digest = st.payerDigest(me, me).call().await.map_err(|e| e.to_string())?;
-    let staker_sig = alloy::primitives::Bytes::from(owner_signer(keys)?.sign_hash_sync(&digest).map_err(|e| e.to_string())?.as_bytes().to_vec());
     let v = &run.voucher;
+    // The payer is the staker. A line paid from this node's own deposit carries its own signature linking the two
+    // (§73.5 item 5); one paid from the owner's wallet's deposit, which a key of this node's signed, is the wallet's
+    // check and needs none (spec §76.2 item 2): the wallet stakes, and anyone may send its check.
+    let staker = v.payer;
+    let staker_sig = if staker == me {
+        let digest = st.payerDigest(me, me).call().await.map_err(|e| e.to_string())?;
+        alloy::primitives::Bytes::from(owner_signer(keys)?.sign_hash_sync(&digest).map_err(|e| e.to_string())?.as_bytes().to_vec())
+    } else {
+        alloy::primitives::Bytes::new()
+    };
     let fv = FraudCourt::Voucher { payer: v.payer, agent: v.agent, epoch: v.epoch, cumulative: v.cumulative, lines: v.lines, passedLines: v.passedLines, receiptsRoot: v.receiptsRoot };
     let mut tx = None;
     let mut done = Vec::new();
@@ -3207,7 +3227,7 @@ pub async fn check_lines(
             continue;
         }
         let fl = FraudCourt::Line { index: r.index, entryId: r.entryId, amount: r.amount, passed: r.passed, holders: r.holders.clone() };
-        let call = court.check(fv.clone(), run.sig.clone(), fl, run.proofs[i].clone(), me, staker_sig.clone(), l.clone(), lsig.clone(), terms.clone());
+        let call = court.check(fv.clone(), run.sig.clone(), fl, run.proofs[i].clone(), staker, staker_sig.clone(), l.clone(), lsig.clone(), terms.clone());
         if call.call().await.is_err() {
             continue;
         }
@@ -3886,8 +3906,38 @@ const BACKSTOP_WAIT: u64 = EPOCH / 2;
 
 /// Whether a payer's line of `epoch` is the payer's to claim at chain time `at`: once its window's last epoch is
 /// `BACKSTOP_WAIT` old. Before then the line is its payees' to claim (R3.22).
-fn backstop_due(epoch: u64, at: u64) -> bool {
+pub(crate) fn backstop_due(epoch: u64, at: u64) -> bool {
     at >= epoch.saturating_add(1).saturating_mul(EPOCH).saturating_add(BACKSTOP_WAIT)
+}
+
+/// How long past a line's backstop its server waits before it takes the payer's claim as overdue (R3.22): an eighth of
+/// an epoch, room for a claim pass and its block.
+pub const BACKSTOP_GRACE: u64 = EPOCH / 8;
+
+/// The lines this node served that `payer` signed and that are still owed (unclaimed, as far as this node has seen).
+pub fn owed_of(payer: Address) -> Vec<PaidLine> {
+    store::read_json::<Vec<PaidLine>>(&owed_path(), &unbrowse_files::OWED).into_iter().filter(|o| o.payer == payer).collect()
+}
+
+/// Whether `payer`'s backstop claim is overdue (R3.22, spec §76.2 item 9): a line it signed for a body this node served
+/// is unclaimed on the chain past its backstop and the grace after it. A payee that claims its own lines (it has gas)
+/// never sees one; a server with no gas relies on the payer's backstop, and stops serving a payer that skips it.
+pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<String>, String> {
+    let owed = owed_of(payer);
+    if owed.is_empty() {
+        return Ok(None);
+    }
+    let at = chain_time(chain).await?;
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    // Passed lines only: a failed one within the cap is never claimable, and one past it is the payee's to charge.
+    for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(BACKSTOP_GRACE))) {
+        if !s.spentLine(spent_key(&o.voucher(), line_leaf(&o.line()))).call().await.map_err(|e| e.to_string())? {
+            return Ok(Some(format!("its line {} of epoch {} is unclaimed past its backstop", o.index, o.epoch)));
+        }
+    }
+    Ok(None)
 }
 
 fn owed_path() -> PathBuf {
@@ -3950,7 +4000,7 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
             return Ok(None);
         }
     }
-    let paid = claim_paid(chain, keys, all, "claiming served calls").await?;
+    let paid = claim_paid(chain, keys, all, "claiming served calls", true).await?;
     forget_owed(&paid.gone.iter().copied().chain(paid.claimed.iter().map(owed_key)).collect::<Vec<_>>())?;
     if let (None, Some(e)) = (&paid.tx, paid.failed) {
         return Err(e);
@@ -3984,7 +4034,7 @@ pub async fn chain_time(chain: &Chain) -> Result<u64, String> {
 /// the node's own.
 pub async fn claim_for_others(chain: &Chain, keys: &(dyn KeyStore + Sync), lines: Vec<PaidLine>) -> Result<Paid, String> {
     let _claiming = CLAIMING.lock().await;
-    claim_paid(chain, keys, lines, "claiming for a payer whose node is away").await
+    claim_paid(chain, keys, lines, "claiming for a payer whose node is away", false).await
 }
 
 /// What a claim of lines someone else's agent signed came to.
@@ -4006,7 +4056,7 @@ pub struct Paid {
 /// newer voucher pays it. Lines that pass alone but not together (between them they pass their voucher or the payer's
 /// deposit) are claimed one by one, so none holds up the others. Batches are sized to the node's gas as the payer's
 /// are. Called with `CLAIMING` held.
-async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLine>, what: &'static str) -> Result<Paid, String> {
+async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLine>, what: &'static str, served: bool) -> Result<Paid, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
@@ -4020,6 +4070,11 @@ async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLi
         let (v, l) = (o.voucher(), o.line());
         let key = spent_key(&v, line_leaf(&l));
         if now > o.epoch.saturating_add(1) || o.epoch > now {
+            // A served line whose window closed unclaimed: its payer skipped its backstop (R3.22), and this server stops
+            // serving it (spec §76.2 item 9).
+            if served && now > o.epoch.saturating_add(1) && l.passed && !s.spentLine(key).call().await.map_err(|e| e.to_string())? {
+                crate::network::refuse(o.payer, "its backstop claim never came: a line it signed went unclaimed past its window", now);
+            }
             gone.push(owed_key(&o));
             continue;
         }

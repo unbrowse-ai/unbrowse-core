@@ -1381,11 +1381,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
         uint256 toContributor;
         uint256 paid; // the site's share and the servers'
+        uint256 pool; // the contributor share's pool part
+        address checker = contributor; // whom the line checks the route for: nobody, unless another identity paid
         if (e.domainHash == 0) {
             // A skill: its listing names no site (`Listings`). Its author takes 90%, the platform 5%, and the burn the
-            // rest (R4.9); nothing to a site's escrow (R4.13), a server or a route's pool (R4.10).
+            // rest (R4.9); nothing to a site's escrow (R4.13), a server or a route's pool (R4.10). The route stakes still
+            // see the line, which pools nothing and checks nothing, so a skill a proof took down is paid nothing
+            // (R6.15 (c), R6.36).
             toContributor = amount * SKILL_AUTHOR_PCT / 100;
-            _earn(contributor, toContributor, o);
         } else {
             // The site's share accrues to its domain's escrow, or, once the domain's wallet is proven and its wait is
             // over, is paid to that wallet directly (R4.14). A wallet the transfer can't reach leaves it in escrow
@@ -1403,11 +1406,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             // route stakes judge. A failed line past the cap pays the same way but is never a check (R6.27): it goes to
             // the books as the contributor's own.
             toContributor = amount * CONTRIB_PCT / 100;
-            bytes32 route = _routeOf(e, line.entryId);
-            uint256 pooled =
-                stakes.line(route, Bond.poolPart(toContributor), contributor, line.passed ? v.payer : contributor);
-            if (toContributor > pooled) _earn(contributor, toContributor - pooled, o);
+            pool = Bond.poolPart(toContributor);
+            if (line.passed) checker = v.payer;
         }
+        uint256 pooled = stakes.line(_routeOf(e, line.entryId), pool, contributor, checker);
+        if (toContributor > pooled) _earn(contributor, toContributor - pooled, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
         // so the shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves, call_split_conserves).
         // It joins the burn buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.

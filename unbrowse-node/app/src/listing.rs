@@ -305,6 +305,53 @@ pub async fn own_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), na
     }
 }
 
+/// Who a node lists as, and the key it signs with (R2.14, spec §76.2 item 1): the owner's wallet's identity, signed by an
+/// agent key of this node's that the wallet granted and that is live, when the node holds one, so every node under one
+/// wallet lists, serves and earns under the wallet's one identity; else the node's own identity, signed by its own key.
+pub struct Lister {
+    pub agent_id: String,
+    /// The wallet the identity's entries are credited to.
+    pub wallet: Address,
+    pub key: PrivateKeySigner,
+}
+
+pub async fn lister(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str) -> Result<Lister, String> {
+    if let Some((w, index)) = granted(chain).await? {
+        let agent_id = match erc8004::registry_of(chain) {
+            Some(_) => erc8004::identity_of(chain, w).await?,
+            None => Some(format!("{w:#x}")),
+        };
+        // A wallet that holds no identity yet: the node lists under its own.
+        if let Some(agent_id) = agent_id {
+            return Ok(Lister { agent_id, wallet: w, key: chain::agent_signer(keys, index)? });
+        }
+    }
+    let key = chain::owner_signer(keys)?;
+    Ok(Lister { agent_id: own_identity(chain, keys, name).await?, wallet: key.address(), key })
+}
+
+/// The owner's wallet and the index of this node's agent key it granted, live, when there is one (`owner_nodes`).
+async fn granted(chain: &chain::Chain) -> Result<Option<(Address, u32)>, String> {
+    for a in crate::agents::list().into_iter().filter(|a| !a.revoked) {
+        let (Some(w), Ok(k)) = (a.pays_from(), a.address.parse::<Address>()) else { continue };
+        if chain::grant_of(chain, w, k).await?.is_some_and(|(_, e)| e == 0 || e > store::now()) {
+            return Ok(Some((w, a.index)));
+        }
+    }
+    Ok(None)
+}
+
+/// The wallet this node's listings are credited to (`lister`): the owner's wallet when the node lists under it, else
+/// its own. Registers nothing.
+pub async fn lister_wallet(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<Address, String> {
+    if let Some((w, _)) = granted(chain).await? {
+        if erc8004::registry_of(chain).is_none() || erc8004::identity_of(chain, w).await?.is_some() {
+            return Ok(w);
+        }
+    }
+    chain::owner_address(keys)
+}
+
 /// Checks a listing read from another node, or this node's own (R2.15): its signature is its contributor identity's
 /// key and its leaf is at its place under a posted root. The chain need hold no entry for it: a listing is learned on
 /// chain only at its first claim (R2.18), so a listing no claim has shown yet is good, and unclaimed. When the chain
@@ -314,7 +361,13 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
     let key = identity_key(chain, &p.listing.agent_id).await?;
-    let contributor = p.check(&domain, key)?;
+    // The identity's wallet signed it, or a key the wallet granted that is live now (R2.14, spec §76.2 item 1).
+    let signer = p.listing.signer(&domain)?;
+    if signer != key && !chain::grant_of(chain, key, signer).await?.is_some_and(|(_, e)| e == 0 || e > store::now()) {
+        return Err("the listing isn't signed by its contributor's key or a key its wallet granted".into());
+    }
+    p.check(&domain, signer)?;
+    let contributor = key;
     let root_block = chain::root_block(chain, p.root).await?;
     if root_block == 0 {
         return Err("the listing is in no posted root".into());
@@ -487,10 +540,16 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
     let domain = chain::domain(&d);
     let bytes = recipe::canonical(recipe);
     let content_id = recipe::save_body(&bytes)?;
-    let agent_id = own_identity(chain, keys, name).await?;
+    // A recipe calls a site, so it lists as a route, naming its site, never as a skill (a listing with no site): a
+    // skill that calls a site is fraud (R6.15 (c), spec §76.2 item 7).
+    if recipe.site.trim().is_empty() {
+        return Err("a recipe calls a site, so it lists as a route naming that site, never as a skill".into());
+    }
+    let who = lister(chain, keys, name).await?;
+    let agent_id = who.agent_id.clone();
     // The listed price: the least a use pays and what a check is held to (R6.29). The fee on the chain when the wallet
     // set one, else `fee`: a wallet that sends no transaction prices its routes in its listings alone.
-    let on_chain = chain::fee_of(chain, keys).await?;
+    let on_chain = d.usdc_f(chain::fee_of_wallet(chain, who.wallet).await?);
     let fee = if on_chain > 0.0 { on_chain } else { fee };
     let price = if fee > 0.0 { Price::listed(d.fee_units(fee)) } else { Price::default() };
     let terms = Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price };
@@ -512,7 +571,7 @@ pub async fn publish(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &
             terms,
             sig: String::new(),
         }
-        .signed(&chain::owner_signer(keys)?, &domain)?;
+        .signed(&who.key, &domain)?;
         let leaf = listing.leaf(&domain);
         book.listings.push(Kept { listing, leaf, root: None });
         store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
