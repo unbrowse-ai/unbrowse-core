@@ -342,6 +342,46 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "agent_revoke",
         run: |node, a| Box::pin(async move { out(agent_revoke(node, arg(a, "index")?).await?) }),
     },
+    OwnerCommand {
+        name: "agent_set_cap",
+        description: "Sets what an agent key may spend an epoch, in USDC, under Advanced: the node keeps it at every renewal and grants it on the chain at once. The node's own key starts at 5 USDC an epoch (agent.key_cap).",
+        input: || args(json!({ "index": { "type": "integer" }, "cap_usdc": num() }), &["index", "cap_usdc"]),
+        returns: || r("Agent"),
+        web: Web::Asked("Change what this agent key may spend an epoch?"),
+        sdk_ts: "setAgentCap",
+        sdk_py: "agent_set_cap",
+        run: |node, a| Box::pin(async move { out(agent_set_cap(node, arg(a, "index")?, arg(a, "cap_usdc")?)?) }),
+    },
+    OwnerCommand {
+        name: "wallet_grant",
+        description: "One wallet owning several nodes (spec §76.1): the calls the owner's wallet sends so this node's agent keys pay from the wallet's deposit, one authorizeAgent each at the key's cap and expiry, and the wallet's deposit. The node can't send them, since a grant is the wallet's own; once the chain has them, the node's vouchers name the wallet as payer.",
+        input: none,
+        returns: || r("WalletGrant"),
+        web: Web::Sent,
+        sdk_ts: "walletGrant",
+        sdk_py: "wallet_grant",
+        run: |node, _| Box::pin(async move { out(owner_nodes::grant(node).await?) }),
+    },
+    OwnerCommand {
+        name: "wallet_renew",
+        description: "Renews the owner's wallet's grants to this node's agent keys in one step before they run out (spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and answers its url and the same calls for a wallet of the owner's own. Each grant runs to its key's expiry, 30 days on; none is made without one.",
+        input: none,
+        returns: || r("WalletRenew"),
+        web: Web::Sent,
+        sdk_ts: "walletRenew",
+        sdk_py: "wallet_renew",
+        run: |node, _| Box::pin(async move { out(link::renew(node).await?) }),
+    },
+    OwnerCommand {
+        name: "owner_nodes",
+        description: "The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked.",
+        input: none,
+        returns: || r("OwnerNodes"),
+        web: Web::Sent,
+        sdk_ts: "ownerNodes",
+        sdk_py: "owner_nodes",
+        run: |node, _| Box::pin(async move { out(owner_nodes::list(node).await?) }),
+    },
     // ---- the vault ----
     OwnerCommand {
         name: "vault_list",
@@ -503,6 +543,26 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "wallet_restore",
         run: |node, a| Box::pin(async move { out(wallet_restore(node, arg(a, "words")?)?) }),
     },
+    OwnerCommand {
+        name: "wallet_export",
+        description: "An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens.",
+        input: || args(json!({ "passphrase": s() }), &["passphrase"]),
+        returns: || r("KeyBackup"),
+        web: Web::Asked("Export an encrypted backup of this node's key?"),
+        sdk_ts: "walletExport",
+        sdk_py: "wallet_export",
+        run: |node, a| Box::pin(async move { out(wallet_export(node, arg(a, "passphrase")?)?) }),
+    },
+    OwnerCommand {
+        name: "wallet_import",
+        description: "Brings back the key an encrypted backup holds, opened with its passphrase, on this machine or a new one, keeping the key it replaces. Sign in again after: a sign-in names the key it was made for.",
+        input: || args(json!({ "backup": s(), "passphrase": s() }), &["backup", "passphrase"]),
+        returns: || r("Restored"),
+        web: Web::Asked("Replace this node's key with the one in this backup?"),
+        sdk_ts: "walletImport",
+        sdk_py: "wallet_import",
+        run: |node, a| Box::pin(async move { out(wallet_import(node, arg(a, "backup")?, arg(a, "passphrase")?)?) }),
+    },
     // ---- the chain and the wallet ----
     OwnerCommand {
         name: "chain_status",
@@ -643,6 +703,48 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "checkRoute",
         sdk_py: "check_route",
         run: |node, a| Box::pin(async move { out(check_route(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "earnings",
+        description: "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, from verifying (route pools) and from delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+        input: none,
+        returns: || r("Earnings"),
+        web: Web::Sent,
+        sdk_ts: "earnings",
+        sdk_py: "earnings",
+        run: |node, _| Box::pin(async move { out(earnings::of(&node.chain, chain::owner_address(node.key()?)?).await?) }),
+    },
+    OwnerCommand {
+        name: "collect_earnings",
+        description: "Collects everything still to collect: what this wallet's stake earned on each route's pool, and what each delegation earned. Each collection vests like a claim. Answers the transactions.",
+        input: none,
+        returns: || list(s()),
+        web: Web::Sent,
+        sdk_ts: "collectEarnings",
+        sdk_py: "collect_earnings",
+        run: |node, _| {
+            Box::pin(async move {
+                let txs = earnings::collect_all(&node.chain, node.key()?).await?;
+                let _ = node.events.emit("activity", ());
+                out(txs)
+            })
+        },
+    },
+    OwnerCommand {
+        name: "earn_from_use",
+        description: "Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks.",
+        input: || args(json!({ "on": yes(), "budget_unb": { "type": ["number", "null"] } }), &["on"]),
+        returns: || r("Earning"),
+        web: Web::Sent,
+        sdk_ts: "earnFromUse",
+        sdk_py: "earn_from_use",
+        run: |node, a| {
+            Box::pin(async move {
+                let e = earn_from_use(arg(a, "on")?, arg(a, "budget_unb")?)?;
+                let _ = node.events.emit("activity", ());
+                out(e)
+            })
+        },
     },
     OwnerCommand {
         name: "backing",
@@ -793,6 +895,16 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "unbond",
         sdk_py: "unbond",
         run: |node, _| Box::pin(async move { out(unbond(node).await?) }),
+    },
+    OwnerCommand {
+        name: "leave",
+        description: "Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves, so its whole bond comes back after the unbonding delay (claims.unbond), which the node collects by itself. Stake frozen by a fraud proof must be settled first.",
+        input: none,
+        returns: || r("LeftNetwork"),
+        web: Web::Sent,
+        sdk_ts: "leave",
+        sdk_py: "leave",
+        run: |node, _| Box::pin(async move { out(leave_network(node).await?) }),
     },
     OwnerCommand {
         name: "advance_day",
@@ -1200,12 +1312,18 @@ mod tests {
             ("post_bond", "writes to the chain"),
             ("request_unbond", "writes to the chain"),
             ("unbond", "writes to the chain"),
+            ("leave", "writes to the chain"),
             ("stake_route", "writes to the chain"),
             ("unstake_route", "writes to the chain"),
             ("collect_pool", "writes to the chain"),
             ("release_route", "writes to the chain"),
             ("check_route", "pays for a route on the chain"),
             ("backing", "reads the chain"),
+            ("wallet_grant", "reads the chain"),
+            ("earnings", "reads the chain"),
+            ("collect_earnings", "writes to the chain"),
+            ("wallet_renew", "opens the owner's browser"),
+            ("owner_nodes", "reads the chain"),
             ("delegate", "writes to the chain"),
             ("undelegate", "writes to the chain"),
             ("withdraw_exit", "writes to the chain"),
@@ -1270,6 +1388,8 @@ mod tests {
         });
         agents::create(node.key().unwrap(), "first", 1.0, 30, 7788).unwrap();
         let phrase = rt.block_on(owner(&node, "wallet_phrase", json!({}))).ok().unwrap();
+        let passphrase = ["a long ", "pass", "phrase"].concat();
+        let backup = rt.block_on(owner(&node, "wallet_export", json!({ "passphrase": passphrase }))).ok().unwrap()["backup"].clone();
         let exercised: Vec<(&str, Value)> = vec![
             ("identity", json!({})),
             ("link_status", json!({})),
@@ -1289,6 +1409,11 @@ mod tests {
             ("agents_list", json!({})),
             ("agent_create", json!({ "name": "second", "cap_unb": 2.5, "days": 7 })),
             ("agent_revoke", json!({ "index": 0 })),
+            ("agent_set_cap", json!({ "index": 1, "cap_usdc": 20.0 })),
+            ("earn_from_use", json!({ "on": true, "budget_unb": 1000.0 })),
+            ("earn_from_use", json!({ "on": false })),
+            ("wallet_export", json!({ "passphrase": passphrase })),
+            ("wallet_import", json!({ "backup": backup, "passphrase": passphrase })),
             ("vault_add", json!({ "site": "a.example", "account": "me", "kind": "stored", "password": "hunter2" })),
             ("vault_add", json!({ "site": "b.example", "account": "me", "kind": "derived", "password": null })),
             ("vault_list", json!({})),

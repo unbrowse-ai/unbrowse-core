@@ -28,6 +28,7 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 | [`crates/core/`](crates/core) | Keys: the root key in the Keychain, agent keys derived from it, the vault key |
 | [`crates/learn/`](crates/learn) | The learner: walk a page, trace every value to its source, build and replay the route |
 | [`crates/net/`](crates/net) | The peer network: a Kademlia table keyed by site, who may enter it, where each node sits in it |
+| [`crates/files/`](crates/files) | The format of every file the node writes: its version, and the steps that read an older one forward |
 | [`crates/detector/`](crates/detector) | The pinned credential detector (`unbrowse-detector/1`, R6.36): run before listing and on every fetched body; its patterns and measured false-positive rates are in its README |
 | [`prover/`](prover) | The leak prover, an optional add-on and its own workspace: an SP1 program that proves a body leaks a credential without revealing it, and `unbrowse-leak-prover`, which proves it |
 | [`window/`](window) | The native window, in Zig on [nanoui](https://github.com/justrach/nanoui) |

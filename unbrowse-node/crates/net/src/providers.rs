@@ -8,8 +8,9 @@
 //!
 //! A caller that opens the schedule on a file (`Providers::open`) keeps it across restarts: a node that restarts
 //! still skips the providers it set aside, rather than learning again, one timeout each, which of them are gone. The
-//! file is small and versioned (`load_kept`, `save_kept`): one that is torn, unreadable, too large or of another
-//! version reads as empty, so it can cost a lookup a retry but never blocks one.
+//! file is small and versioned (`load_kept`, `save_kept`, in `unbrowse_files::SET_ASIDE`): one that is torn,
+//! unreadable or too large reads as empty, so it can cost a lookup a retry but never blocks one, and one a newer node
+//! wrote reads as empty too and is never written over.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,7 +63,7 @@ impl Providers {
     pub fn open(path: impl Into<PathBuf>) -> Providers {
         let path = path.into();
         let mut strikes = HashMap::new();
-        for k in load_kept::<KeptStrike>(&path) {
+        for k in load_kept::<KeptStrike>(&path, &unbrowse_files::SET_ASIDE) {
             let Ok(peer) = k.peer.parse::<PeerId>() else { continue };
             if k.count > 0 && !k.body.is_empty() && k.body.len() <= crate::MAX_CONTENT_ID_BYTES {
                 strikes.insert((k.body, peer), Strikes { count: k.count, until: k.until });
@@ -138,49 +139,35 @@ impl Providers {
         let Some(path) = &self.kept else { return };
         let items: Vec<KeptStrike> =
             self.strikes.iter().map(|((body, peer), s)| KeptStrike { body: body.clone(), peer: peer.to_string(), count: s.count, until: s.until }).collect();
-        save_kept(path, &items);
+        save_kept(path, &unbrowse_files::SET_ASIDE, &items);
     }
 }
 
-/// The version of the files schedules are kept in. A file of another version reads as empty.
-pub const KEPT_VERSION: u32 = 1;
 /// Items one kept schedule holds, at most.
 pub const MAX_KEPT: usize = 2048;
 /// The most bytes a kept schedule's file is read up to; a larger one reads as empty.
 pub const MAX_KEPT_BYTES: u64 = 1 << 20;
 
-#[derive(Deserialize)]
-struct Kept<T> {
-    v: u32,
-    items: Vec<T>,
-}
-
-#[derive(Serialize)]
-struct KeptRef<'a, T> {
-    v: u32,
-    items: &'a [T],
-}
-
-/// The items kept at `path`: none when the file is missing, torn, unreadable, larger than `MAX_KEPT_BYTES` or of
-/// another version. At most `MAX_KEPT` are read.
-pub fn load_kept<T: DeserializeOwned>(path: &Path) -> Vec<T> {
+/// The items kept at `path` in `format`: none when the file is missing, torn, unreadable, larger than
+/// `MAX_KEPT_BYTES` or written by a newer node. At most `MAX_KEPT` are read.
+pub fn load_kept<T: DeserializeOwned>(path: &Path, format: &unbrowse_files::Format) -> Vec<T> {
     use std::io::Read as _;
     let Ok(file) = std::fs::File::open(path) else { return vec![] };
     let mut bytes = Vec::new();
     if file.take(MAX_KEPT_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_KEPT_BYTES {
         return vec![];
     }
-    match serde_json::from_slice::<Kept<T>>(&bytes) {
-        Ok(k) if k.v == KEPT_VERSION => k.items.into_iter().take(MAX_KEPT).collect(),
-        _ => vec![],
-    }
+    format.read_from::<Vec<T>>(path, &bytes).map(|items| items.into_iter().take(MAX_KEPT).collect()).unwrap_or_default()
 }
 
 /// Keeps `items` at `path`, whole or not at all: written beside it and renamed over it, so a node stopped mid-write
-/// reads the last schedule it saved. Only the first `MAX_KEPT` are kept. A write that fails leaves the last one.
-pub fn save_kept<T: Serialize>(path: &Path, items: &[T]) {
-    let kept = KeptRef { v: KEPT_VERSION, items: &items[..items.len().min(MAX_KEPT)] };
-    let Ok(bytes) = serde_json::to_vec(&kept) else { return };
+/// reads the last schedule it saved. Only the first `MAX_KEPT` are kept. A write that fails leaves the last one, and
+/// so does a file a newer node wrote, which is never written over.
+pub fn save_kept<T: Serialize>(path: &Path, format: &unbrowse_files::Format, items: &[T]) {
+    if format.writable(path).is_err() {
+        return;
+    }
+    let Ok(bytes) = format.to_vec(&items[..items.len().min(MAX_KEPT)]) else { return };
     if bytes.len() as u64 > MAX_KEPT_BYTES {
         return;
     }
@@ -251,5 +238,19 @@ mod tests {
         p.failed("sha256:bb", b, 3);
         p.forget("sha256:aa");
         assert_eq!((p.failures("sha256:aa", a), p.failures("sha256:aa", b), p.failures("sha256:bb", b)), (0, 0, 1));
+    }
+
+    /// The set-aside file as the first nodes to keep one wrote it still reads.
+    #[test]
+    fn a_set_aside_file_as_first_written_still_reads() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-set-aside-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("set-aside.json");
+        std::fs::copy(unbrowse_files::fixture(&unbrowse_files::SET_ASIDE), &path).unwrap();
+        let p = Providers::open(&path);
+        let peer: PeerId = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN".parse().unwrap();
+        let body = format!("sha256:{}", "ab".repeat(32));
+        assert!(p.excluded(&body, peer, 8) && !p.excluded(&body, peer, 9));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

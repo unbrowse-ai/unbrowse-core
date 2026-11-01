@@ -40,7 +40,7 @@ contract LeakLine is Script {
         lines[0] = LeanSettlement.Line(index, entry, amount, true, new address[](0));
         uint64 e = s.epoch();
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
-        vs[0] = LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, s.lineLeaf(lines[0]));
+        vs[0] = LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, 0, 0, s.lineLeaf(lines[0]));
         (uint8 v, bytes32 r, bytes32 sg) = vm.sign(agentKey, s.voucherDigest(vs[0]));
         bytes[] memory sigs = new bytes[](1);
         sigs[0] = abi.encodePacked(r, sg, v);

@@ -116,14 +116,20 @@ async fn node(reg: &Arc<Reg>, id: &str) -> Net {
     node_with(reg, id, config(id), Arc::new(Held::default())).await
 }
 
-async fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> T {
-    for _ in 0..450 {
-        if let Some(t) = f().await {
-            return t;
+/// Waits until `f` gives a value, asking every 100 ms for 45 s. A wait that runs out names the line that waited, so
+/// a failure says which condition it was.
+#[track_caller]
+fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> impl std::future::Future<Output = T> {
+    let at = std::panic::Location::caller();
+    async move {
+        for _ in 0..450 {
+            if let Some(t) = f().await {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        panic!("timed out after 45 s waiting at {at}");
     }
-    panic!("timed out");
 }
 
 /// Every one of `askers` knows `provider` and counts it: the provider's answers to them are what the test measures.

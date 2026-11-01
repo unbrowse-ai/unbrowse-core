@@ -190,13 +190,14 @@ export class UnbrowseOwner extends OwnerCommands {
   }
 
   /**
-   * Earn from routes I use (spec §74): the most UNB of the bond the node stakes on the routes its agents pay for, or
-   * pick to verify; 0 turns it off, the default. The stake is backing: a fraud proof on an entry the agents checked
-   * through can take it and mark the wallet (`backing()` lists what it backs, and says so).
+   * Earn from routes I use (spec §74, §76.1 item 3): `unb` is the budget, the most UNB of the bond the node stakes on
+   * the routes its agents pay for, or pick to verify; 0 turns it off. It starts at 0 and has no default: on with no
+   * budget is refused, naming the budget, because the node never picks one. The stake is backing: a fraud proof on an
+   * entry the agents checked through can take it and mark the wallet (`backing()` lists what it backs, and says so).
    */
   async setAutoStake(unb: number): Promise<Settings> {
-    const settings = await this.settings();
-    return this.saveSettings({ ...settings, auto_stake_unb: unb });
+    await this.earnFromUse(unb !== 0, unb === 0 ? null : (unb ?? null));
+    return this.settings();
   }
 
   /**

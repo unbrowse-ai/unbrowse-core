@@ -34,6 +34,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (look.secondary(c, if (a.paused()) "Resume node" else "Pause node", .{ .disabled = s == null, .size = .md })) a.setPaused(!a.paused());
     }
     notice(a, c);
+    signInStep(a, c);
     startFunds(a, c);
     // The web window's grid of three: the city and what it earned across two, the agent's eye beside them; then
     // what the node does, and what it learned across two; then what needs a look.
@@ -192,6 +193,16 @@ fn notice(a: *App, c: *ui.Context) void {
         a.go(.settings);
     }
     if (look.primary(c, "Got it", .{})) a.saveSetting("share_notice_seen", .{ .bool = true });
+}
+
+/// Step 2 of three (R1.35): signing in, while the owner hasn't. The same button as the wallet's (`wallet.signIn`).
+fn signInStep(a: *App, c: *ui.Context) void {
+    const l = a.store.get(.link_status) orelse return;
+    if (l.owner != null) return;
+    const p = look.panel(c, "Sign in to the network", if (l.waiting) "Waiting" else "Local");
+    defer p.end();
+    look.panelBody(c);
+    wallet.signIn(a, c);
 }
 
 /// On a live chain, what the node's own key needs in USDC, which is also the gas there (no sponsor, spec §76): a node

@@ -17,9 +17,16 @@ const streams = [];
 let server;
 let base;
 
+let settings = { map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" };
 const COMMANDS = {
+  earn_from_use: (a) => {
+    // As the node does: on needs a budget above 0, which it never picks.
+    if (a.on && !(typeof a.budget_unb === "number" && a.budget_unb > 0)) throw [400, "Earn from routes I use needs a budget: the most UNB of your bond the node may stake (budget_unb, above 0)."];
+    settings = { ...settings, auto_stake_unb: a.on ? a.budget_unb : 0 };
+    return { budget_unb: settings.auto_stake_unb, risk: "a fraud proof can take it" };
+  },
   node_info: () => ({ name: "lewis-mac", version: "0.1.0", api_port: 7788, dev: true }),
-  settings: () => ({ map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used" }),
+  settings: () => settings,
   save_settings: (a) => a.settings,
   activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
   agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
@@ -270,12 +277,14 @@ test("the per-fetch maximum is set by sending the settings back with it", async 
   assert.equal(saved.max_fetch_usdc, 0.2);
 });
 
-test("Earn from routes I use is set by sending the settings back with its budget", async () => {
+test("Earn from routes I use needs a budget, and the node never picks one", async () => {
   const o = owner();
-  const s = await o.settings();
+  await assert.rejects(o.earnFromUse(true), (e) => e.code === "bad_request" && /needs a budget/.test(e.message));
+  await assert.rejects(o.setAutoStake(undefined), (e) => /needs a budget/.test(e.message));
   const saved = await o.setAutoStake(5000);
-  assert.deepEqual(last().body, { settings: { ...s, auto_stake_unb: 5000 } });
+  assert.ok(seen.some((r) => r.url === "/owner/earn_from_use" && r.body.on === true && r.body.budget_unb === 5000));
   assert.equal(saved.auto_stake_unb, 5000);
+  assert.equal((await o.setAutoStake(0)).auto_stake_unb, 0);
 });
 
 test("without a token nothing is signed, for a proxy that signs it", async () => {

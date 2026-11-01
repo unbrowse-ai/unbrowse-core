@@ -183,20 +183,26 @@ contract LeakTest is ListingsBase {
         _claimWith(_one(other), _id("sha256:another-body"), 1 ether);
     }
 
-    /// A route listed with `listEntry` (as nodes list) is taken down by its route-key entry.
-    function test_leak_onARouteListedByListEntry() public {
-        bytes32 r2 = ls.routeKeyOf("node-route");
-        vm.prank(mallory);
-        s.listEntry(r2, "shop.example", "a node's route");
+    /// Every entry is credited from the listing its first claim showed (R2.18): a signed listing no claim credited is
+    /// no entry, and proves nothing against its signer.
+    function test_leak_aListingNoClaimCreditedProvesNothing() public {
         Listings.Listing memory l = _listing(mallory, CONTENT);
-        l.routeId = "node-route";
+        l.routeId = "never-claimed";
         bytes memory sig = _sig(MALLORY_PK, ls.digest(l));
+        vm.expectRevert(FraudCourt.NotTheirEntry.selector);
         court.revealLeak(l, sig, _values(DIGEST, K, 1), "");
-        assertEq(_filled(mallory), 0);
-        assertTrue(st.takenDown(st.takedownKey(mallory, r2)));
-        Batch memory b = _batch(r2, 1 ether);
+    }
+
+    /// The takedown is of the leaker's entries on the route: a clean body it lists there later, credited by a claim, is
+    /// still paid nothing, so leaking costs the route for good.
+    function test_leak_theLeakersLaterListingOnTheRouteIsPaidNothing() public {
+        _prove(reporter);
+        Listings.Shown memory again = _postOne(ALICE_PK, "sha256:a-clean-body");
+        Batch memory b = _batch(_id("sha256:a-clean-body"), 1 ether);
+        bytes[] memory terms = new bytes[](1);
+        terms[0] = TERMS;
         vm.expectRevert(RouteStakes.TakenDown.selector);
-        s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
+        ls.showAndClaim(_one(again), terms, b.vs, b.sigs, b.lines, b.proofs);
     }
 
     // ── what proves a leak

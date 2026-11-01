@@ -25,6 +25,9 @@ Statuses:
 - **n/a** covers launch, governance, disclosures, open questions, off-chain process and rules the spec has removed.
 - **unknown** marks the three rules whose answer lies outside this repo.
 
+§0's informative note on versioned files and protocols adds no rule, so it isn't counted; it is built (roadmap item 9,
+[part 1 §0](spec-status/part-1.md#0-conventions)).
+
 Annex A has 123 parameters. 43 match the code, 8 match in part, 5 have another value in the code, 47 have nothing in
 the code yet, 18 are launch or owner decisions, and 2 are unknown.
 

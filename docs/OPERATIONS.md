@@ -399,7 +399,7 @@ systemctl --user status unbrowse-node
   `owner.token` naming the wrong process and the window locked out ([TROUBLESHOOTING.md](TROUBLESHOOTING.md)). With
   the service running, use the window and CLI against it; don't start another.
 - **The key.** On headless Linux the root key is the file `~/.unbrowse/root.key` (or when that file exists), not the
-  system keystore (`main.rs`, `root_store`). Back up the recovery phrase.
+  system keystore (`main.rs`, `root_store`). Back up the recovery phrase, or export an encrypted backup of the key (`unbrowse-node wallet export <file>`, passphrase on stdin), which also opens in any wallet that imports a keystore file.
 - **Logs.** The node writes only to standard error, so under systemd it is the journal:
   `journalctl --user -u unbrowse-node -f`. There is no log file.
 - **Data and disk.** Everything is in `~/.unbrowse` (`UNBROWSE_HOME` moves it): settings, routes, the vault, the
@@ -409,6 +409,42 @@ systemctl --user status unbrowse-node
   `storage_gb` (default 4) bounds the route bodies the node keeps (`~/.unbrowse/bodies` and the routes made from
   fetched ones: the least recently used unpinned go first, its own and those used within a week never) and how many
   other nodes' routes it holds (one per 64 KB). It doesn't bound the rest of the data directory.
+- **File versions.** Every file the node writes under `~/.unbrowse` (and its ad in `~/.unbrowse-network`) carries
+  its format's version, `"v": n`: as a field beside the others in a file of named fields (`settings.json`), or as
+  `{"v": n, "items": ...}` around a list or a jar. A file read forward from an older version keeps its old bytes
+  beside it as `<name>.v<old>` (below). The formats, one entry a file, are `ALL` in
+  `unbrowse-node/crates/files/src/lib.rs`; each is version 1 today. A node reads a file an older node wrote and moves it
+  forward the next time it saves it. Left out, because their contents fix their form: route bodies (their bytes are
+  their name), copies of answers (`answers/`), and one-value text files (`owner.token`, key files,
+  `versions/current`, `passkeys.notice`).
+- **A file a newer node wrote.** Run an older release after a newer one and the older node refuses each file whose
+  format is newer than it knows. It says so on standard error, once a file: `… was written by a newer Unbrowse node
+  (its format is version 2; this node reads up to version 1). It is left as it is and never written over`. Then:
+  - `settings.json`: the node doesn't start. Running on the defaults could turn back on what you turned off.
+  - Agent keys, receipts, what the node is owed and the lines it watches: whatever needs them fails with that message
+    (no agent gets in, no fetch is paid), so nothing is numbered, signed or claimed over them.
+  - Anything else (routes, held routes, the vault's index, jars, the peer table, pricing, telemetry and reports): the
+    node goes on as if the file weren't there, and every write to it fails. Telemetry and bug reports read as off.
+
+  Nothing is lost: update to the newer release again and it reads them all. To go on with the older release, move the
+  one file aside (`mv ~/.unbrowse/held.json ~/held.json.newer`) and the node starts that file afresh. Don't move
+  `agents.json`, `receipts/` or `owed.json` aside: your agents' keys and the lines you are owed are in them.
+  A release from before file versions knows none of this. A file of named fields it still reads (it skips `v`), but a
+  wrapped one it can't: `agents.json`, `receipts/` and `owed.json` stop it with an error, and the other lists
+  (`vault.json`, `cards.json`, `held.json`, jars and the rest) read as empty and are written over the next time it
+  saves them. Don't go back past the release that brought file versions.
+
+  If you did, it is recoverable. Before a node reads a file forward from an older version, it keeps the file's bytes
+  as they were beside it, as `<name>.v<old>`: `vault.json.v0`, `jars/<host>.json.v0`, `receipts/1-3.json.v0`. The copy
+  is written once, whole, with the file's own permissions (0600 for the vault, cards, passkeys and jars), and never
+  written over or read by the node. To restore a file an older build emptied:
+  1. Stop the node (quit the app, or `systemctl --user stop unbrowse-node`).
+  2. Copy the kept bytes back: `cp -p ~/.unbrowse/vault.json.v0 ~/.unbrowse/vault.json`, and the same for each file
+     that read as empty (`cards.json`, `passkeys.json`, `held.json`, `vault.sealed.json`, jars).
+  3. Start the node of this release or later. It reads the file forward again; its copy stays as it was.
+
+  The copy is what the file held the first time a node read it forward; anything added under the newer release since
+  isn't in it. The activity log is only ever appended to, so it has no copy and needs none.
 - **Updates.** A release build updates itself when npm serves it (§2), but that path is broken today (§10). Until it
   works, update by hand from the GitHub release: download `unbrowse-<version>-linux-<arch>.tar.gz` and `SHA256SUMS`,
   check the sum, unpack beside the others, point `current` at it, and `systemctl --user restart unbrowse-node`.

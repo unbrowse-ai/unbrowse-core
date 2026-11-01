@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/learn", "crates/net", "crates/detector", "app"]
+members = ["crates/core", "crates/files", "crates/learn", "crates/net", "crates/detector", "app"]
 
 [workspace.package]
 edition = "2021"
@@ -9,3 +9,9 @@ version = "0.1.0"
 
 [patch.crates-io]
 btls-sys = { path = "vendor/btls-sys" }
+
+# A key backup's scrypt (`unbrowse_core::backup`) at its real cost takes seconds unoptimised; tests open one.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3

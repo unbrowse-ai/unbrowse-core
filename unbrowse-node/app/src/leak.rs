@@ -31,8 +31,9 @@ pub struct Finding {
     pub found_at: u64,
     /// The commitment's transaction and the epoch it was mined in.
     pub committed: Option<(String, u64)>,
-    /// Where the proof's JSON is kept, once the prover made it.
-    pub proof: Option<String>,
+    /// The proof, once the prover made it: the leak program's public values and the proof bytes, both hex. Nothing of
+    /// the body is in either.
+    pub proof: Option<Proved>,
     pub revealed: Option<String>,
     pub closed: Option<String>,
     /// Why the last step failed, or what the owner must do.
@@ -56,11 +57,11 @@ fn path() -> PathBuf {
 }
 
 pub fn load() -> Leaks {
-    store::read_json(&path())
+    store::read_json(&path(), &unbrowse_files::LEAKS)
 }
 
 fn save(l: &Leaks) {
-    if let Err(e) = store::write_json(&path(), l) {
+    if let Err(e) = store::write_json(&path(), &unbrowse_files::LEAKS, l) {
         eprintln!("leaks: couldn't keep the record: {e}");
     }
 }
@@ -161,11 +162,16 @@ fn start_proving(prover: PathBuf, f: &Finding, mock: bool) {
         let mut l = load();
         if let Some(f) = l.findings.iter_mut().find(|f| f.content_id == content_id) {
             match ran {
-                Ok(o) if o.status.success() && out.is_file() => {
-                    f.proof = Some(out.to_string_lossy().into_owned());
-                    f.waiting = None;
-                    eprintln!("leaks: proved {content_id} in {} ms", started.elapsed().as_millis());
-                }
+                // The prover's own file is read once into the record and removed: the record is the one this node keeps.
+                Ok(o) if o.status.success() && out.is_file() => match std::fs::read(&out).ok().and_then(|b| serde_json::from_slice::<Proved>(&b).ok()) {
+                    Some(p) => {
+                        f.proof = Some(p);
+                        f.waiting = None;
+                        let _ = std::fs::remove_file(&out);
+                        eprintln!("leaks: proved {content_id} in {} ms", started.elapsed().as_millis());
+                    }
+                    None => f.waiting = Some("the prover's output doesn't read".into()),
+                },
                 Ok(o) => f.waiting = Some(format!("the prover failed: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or(""))),
                 Err(e) => f.waiting = Some(format!("the prover didn't start: {e}")),
             }
@@ -175,10 +181,11 @@ fn start_proving(prover: PathBuf, f: &Finding, mock: bool) {
     });
 }
 
-#[derive(Deserialize)]
-struct Proved {
-    public_values: String,
-    proof: String,
+/// A leak proof as the prover writes it, and as the record keeps it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Proved {
+    pub public_values: String,
+    pub proof: String,
 }
 
 /// One pass over the leaks, from the node's background loop: take down what the chain proved since the last pass,
@@ -248,7 +255,7 @@ fn update_finding(content_id: &str, change: &dyn Fn(&mut Finding)) {
 
 async fn reveal(node: &Node, keys: &(dyn unbrowse_core::KeyStore + Send + Sync), f: &Finding, listing: &SignedListing) {
     let update = |change: &dyn Fn(&mut Finding)| update_finding(&f.content_id, change);
-    let Some(proof) = f.proof.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Proved>(&b).ok()) else { return };
+    let Some(proof) = f.proof.clone() else { return };
     let l = chain::ProofListing {
         route_id: listing.route_id.clone(),
         site: listing.site.clone(),
@@ -400,7 +407,7 @@ mod measure {
                     raw_flagged += 1;
                     report(&format!("raw {}", short(&path)), &text, &raw, &mut raw_per);
                 }
-                let Ok(route) = serde_json::from_slice::<store::Route>(&text) else {
+                let Ok(route) = unbrowse_files::ROUTE.read::<store::Route>(&text) else {
                     unreadable += 1;
                     continue;
                 };
@@ -671,7 +678,7 @@ mod tests {
         let mut r = route_with(json!({ "in": "query", "key": "q" }), &t, Value::Null);
         r.id = "leakydrive01".into();
         r.what = "search items (drive)".into();
-        std::fs::write(&path, serde_json::to_vec_pretty(&r).unwrap()).unwrap();
+        std::fs::write(&path, unbrowse_files::ROUTE.to_vec(&r).unwrap()).unwrap();
         assert!(recipe::of_route(&r).is_err(), "the detector refuses it");
     }
 }

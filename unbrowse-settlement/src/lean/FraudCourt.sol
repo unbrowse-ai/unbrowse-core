@@ -248,9 +248,8 @@ contract FraudCourt {
         Case storage C = cases[key];
         if (C.fraudster == address(0)) {
             bytes32 route = L.routeKeyOf(l.routeId);
+            // Every entry is credited from the signed listing its first claim showed (R2.18): the body's own.
             bytes32 entry = _theirEntry(s, w, route, L.entryIdOf(l.contentId));
-            // The entry `listEntry` made for the route, whose id is the route's key (the node lists this way).
-            if (entry == 0) entry = _theirEntry(s, w, route, route);
             if (entry == 0) revert NotTheirEntry();
             uint256 own = stakes.forfeitLeak(w, route, entry);
             C.fraudster = w;
@@ -319,9 +318,13 @@ contract FraudCourt {
             revert BadSignature();
         }
         LeanSettlement s = stakes.settlement();
-        (address contributor,,,) = s.entry(l.entryId);
+        (address contributor, bytes32 domainHash,,) = s.entry(l.entryId);
         uint256 price = listedPrice(l.entryId, listing, listingSig, terms);
-        if (contributor == staker || contributor == v.payer || l.amount < price || l.amount == 0) revert NotACheck();
+        // A failed line is never a check (R6.27), nor a skill's line: a skill is no route (R4.10).
+        if (
+            contributor == staker || contributor == v.payer || l.amount < price || l.amount == 0 || !l.passed
+                || domainHash == 0
+        ) revert NotACheck();
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
         bytes[] memory sigs = new bytes[](1);
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
@@ -353,11 +356,15 @@ contract FraudCourt {
             if (_priced(id, l, shown[i].sig, terms[i]) != 3) continue;
             (bool ok, uint256 price) = _price(terms[i]);
             if (!ok) continue;
-            (address c,,,) = s.entry(id);
+            (address c, bytes32 domainHash,,) = s.entry(id);
+            if (domainHash == 0) continue; // a skill's entry: its lines check no route (R4.10)
             bytes32 route = s.entryRoute(id);
             for (uint256 j; j < lines.length; ++j) {
                 address p = vs[j].payer;
-                if (lines[j].entryId == id && p != c && lines[j].amount >= price && lines[j].amount != 0) {
+                if (
+                    lines[j].entryId == id && lines[j].passed && p != c && lines[j].amount >= price
+                        && lines[j].amount != 0
+                ) {
                     stakes.checkFor(route, p, id, p);
                 }
             }

@@ -4,7 +4,9 @@
 //! nothing on its own. A forged one, or one from a peer the registry doesn't admit, is dropped and never forwarded.
 //!
 //! - Each registrable site has a topic, `/unbrowse/site/<site>/changes`, on Unbrowse's own gossipsub protocol name,
-//!   so it never mixes with another network's.
+//!   so it never mixes with another network's. That is version 1 of the notices; a later version goes on
+//!   `/unbrowse/site/<site>/changes/<n>` (`topic_of`), and a node speaking two watches and publishes on both
+//!   (`wire.rs`).
 //! - A notice (`Change`) names the site, what changed, the entries and when. Gossipsub signs it with the publishing
 //!   node's key, and only signed notices are read (`ValidationMode::Strict`); its source must count, as a provider
 //!   record's must (`node.rs`).
@@ -64,9 +66,27 @@ pub struct Heard {
     pub identity: String,
 }
 
-/// The topic a site's notices go on.
+/// The topic a site's notices go on, in version 1.
 pub fn topic(site: &str) -> IdentTopic {
-    IdentTopic::new(format!("/unbrowse/site/{site}/changes"))
+    topic_of(site, 1)
+}
+
+/// The topic a site's notices of version `v` go on.
+pub fn topic_of(site: &str, v: u32) -> IdentTopic {
+    match v {
+        1 => IdentTopic::new(format!("/unbrowse/site/{site}/changes")),
+        v => IdentTopic::new(format!("/unbrowse/site/{site}/changes/{v}")),
+    }
+}
+
+/// The version of the notices `on` carries, when it is one of `site`'s topics.
+pub fn version_on(site: &str, on: &TopicHash) -> Option<u32> {
+    let rest = on.as_str().strip_prefix(&format!("/unbrowse/site/{site}/changes"))?;
+    match rest.strip_prefix('/') {
+        None if rest.is_empty() => Some(1),
+        Some(v) => v.parse().ok().filter(|v| *v > 1),
+        None => None,
+    }
 }
 
 impl Change {
@@ -82,7 +102,7 @@ impl Change {
         if crate::site::site_of(&self.site).as_deref() != Some(self.site.as_str()) {
             return Err("a notice is for a registrable site");
         }
-        if on.is_some_and(|t| *t != topic(&self.site).hash()) {
+        if on.is_some_and(|t| version_on(&self.site, t).is_none()) {
             return Err("a notice goes on its own site's topic");
         }
         let entry = |id: &str| id.strip_prefix("0x").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -216,6 +236,9 @@ mod tests {
         let bytes = serde_json::to_vec(&good).unwrap();
         assert_eq!(Change::read(&bytes, &on, now), Some(good.clone()));
         assert!(Change::read(&bytes, &topic("other.example").hash(), now).is_none(), "on another site's topic");
+        assert_eq!(Change::read(&bytes, &topic_of("example.com", 2).hash(), now), Some(good.clone()), "or another version's topic of its site");
+        assert_eq!(version_on("example.com", &topic_of("example.com", 2).hash()), Some(2));
+        assert_eq!(version_on("example.com", &IdentTopic::new("/unbrowse/site/example.com/changesx").hash()), None);
         assert!(Change::read(&bytes, &on, now + CHANGE_SKEW + 1).is_none(), "from another time");
         for bad in [
             Change { site: "www.example.com".into(), ..good.clone() },
