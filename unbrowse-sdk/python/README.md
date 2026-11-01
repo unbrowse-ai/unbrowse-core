@@ -111,7 +111,7 @@ names the route that broke. A write that fails is answered as it failed, never t
 
 `search(query)` and `call(route_id, inputs)` are there when you already hold a route id. `search` returns this
 node's routes first; when it has none, routes other nodes serve on the network, marked `remote=True` with a `fee`
-in UNB.
+in USDC.
 
 ### Writes and retries
 

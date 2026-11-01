@@ -116,9 +116,8 @@ again links again.
   Unbrowse, in place of an API key. These events name the node's address and your wallet, never a site, route or
   input. A node with no link sends none. [PRIVACY.md](../PRIVACY.md) says the same.
 
-**Where to sign in.** The web window: Welcome ("Sign in") and Settings, "Your wallet". A shell: `unbrowse-node
-sign-in`, or `unbrowse-node sign-in --wallet <address>` for a wallet of your own. The native window has no sign-in of
-its own yet.
+**Where to sign in.** The web window: Welcome ("Sign in") and Settings, "Your wallet". The native window: Wallet,
+"Sign in". A shell: `unbrowse-node sign-in`, or `unbrowse-node sign-in --wallet <address>` for a wallet of your own.
 
 ---
 
