@@ -207,13 +207,21 @@ fn new_install_id() -> String {
 }
 
 /// The saved choice, made on first use: on, with a fresh install id. Whether it was made just now.
+/// A choice a newer node saved is never read as on, nor written over: telemetry is off while that file stands.
 pub fn load_or_create(path: &std::path::Path) -> (Saved, bool) {
-    let saved: Option<Saved> = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let saved: Option<Saved> = match unbrowse_files::TELEMETRY.read_at(path) {
+        Ok(s) => s,
+        Err(r) if r.is_newer() => {
+            eprintln!("{}", r.message(path));
+            return (Saved { on: false, install_id: new_install_id() }, false);
+        }
+        Err(_) => None,
+    };
     match saved {
         Some(s) if is_install_id(&s.install_id) => (s, false),
         old => {
             let s = Saved { on: old.is_none_or(|o| o.on), install_id: new_install_id() };
-            let _ = store::write_json(path, &s);
+            let _ = store::write_json(path, &unbrowse_files::TELEMETRY, &s);
             (s, true)
         }
     }
@@ -274,7 +282,7 @@ pub fn cli(args: &[String]) -> i32 {
         }
         Some(c @ ("on" | "off")) => {
             saved.on = c == "on";
-            match store::write_json(&file, &saved) {
+            match store::write_json(&file, &unbrowse_files::TELEMETRY, &saved) {
                 Ok(()) => {
                     println!("telemetry {c}; a running node takes it at its next start");
                     0
@@ -669,7 +677,7 @@ mod tests {
         let (b, again) = load_or_create(&file);
         assert!(!again);
         assert_eq!(a.install_id, b.install_id);
-        store::write_json(&file, &Saved { on: false, ..b }).unwrap();
+        store::write_json(&file, &unbrowse_files::TELEMETRY, &Saved { on: false, ..b }).unwrap();
         let (c, _) = load_or_create(&file);
         assert!(!c.on, "off stays off");
         assert_ne!(load_or_create(&dir.join("other.json")).0.install_id, a.install_id);
