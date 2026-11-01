@@ -602,11 +602,14 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         match do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await {
             // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
+            Ok(r) if r["ok"].as_bool() == Some(true) && !url.is_empty() && not_this_page(&r["data"], &subject) => {
+                failed = Some(json!({ "route_id": route.id, "error": "it answered with another page, so this page is learned" }))
+            }
             Ok(r) if reworded && r["ok"].as_bool() == Some(true) && (!holds_goal(&r["data"], &goal) || (sibling && !learn::data_names(&r["data"], &subject))) => {
                 failed = Some(json!({ "route_id": route.id, "error": "its answer doesn't hold what this goal asks for, so the page is learned for it" }))
             }
             Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
-                return Ok(json!({ "how": "called", "route": route_json(&route), "result": r }));
+                return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) }));
             }
             Ok(r) => failed = Some(json!({ "route_id": route.id, "error": r["error"] })),
             // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.
@@ -676,7 +679,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             }
             let inputs = inputs_for(&route, &url, body.inputs);
             let r = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await?;
-            json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": r })
+            json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })
         }
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
         // here, in the node's browser, and every step it takes is learned from.
@@ -871,9 +874,32 @@ fn sibling_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<
     routes
         .iter()
         .filter(|r| !r.write && r.fetched.is_none() && r.inputs.is_empty())
+        // A route that is its page (the page read whole) is that page's thing, whatever else its text mentions.
+        .filter(|r| r.graph.steps.last().and_then(|s| url::Url::parse(&s.url.replace('{', "%7B").replace('}', "%7D")).ok()).is_none_or(|t| t.path().trim_end_matches('/') != url::Url::parse(&r.root).map(|u| u.path().trim_end_matches('/').to_string()).unwrap_or_default()))
         .filter(|r| url::Url::parse(&r.root).ok().as_ref().and_then(parent).as_ref() == Some(&mine))
         .filter(|r| unbrowse_learn::goal::fields(&r.what).into_iter().any(|f| asked.contains(&f.word)))
         .collect()
+}
+
+/// Whether a page the route read whole is another page than the one asked for: its title names none of what this page
+/// is about (a route that followed `/prices/ethereum` to `/prices/ether` and reads ether's page for every coin).
+fn not_this_page(data: &Value, subject: &[String]) -> bool {
+    let title = data.get("title").and_then(Value::as_str);
+    match title {
+        Some(t) if !subject.is_empty() && data.get("text").is_some() => !learn::data_names(&json!(t), subject),
+        _ => false,
+    }
+}
+
+/// A call's result for a page about one thing (`subject`): its lists cut to the records that name that thing, unless
+/// the caller asked for the whole answer (`*`). A list of every coin, for bitcoin's page, is bitcoin's record.
+fn own_records(mut r: Value, subject: &[String], fields: &[String]) -> Value {
+    if !subject.is_empty() && !fields.iter().any(|f| f == unbrowse_learn::fields::ALL) {
+        if let Some(data) = r.get("data").filter(|d| !d.is_null()) {
+            r["data"] = unbrowse_learn::fields::about(data, subject);
+        }
+    }
+    r
 }
 
 /// Whether a call's data holds what `goal` asks for that has a look of its own (a price, a link, a day).
