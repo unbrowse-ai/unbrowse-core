@@ -8,7 +8,7 @@ once, keeps the call that answers you, and calls that. You get the site's JSON.
 Every call comes from an agent key. Make one in the window (**Wallet**, **New agent key**) or from a shell:
 
 ```sh
-unbrowse agent new my-agent            # [cap] [days]: USDC per epoch (default 10), expiry in days (default 30)
+unbrowse agent new my-agent            # [cap] [days]: USDC per epoch (default 5), expiry in days (default 30)
 ```
 
 `agent new` derives the key from the root key, authorises it on the chain to pay up to its cap (`main.rs`

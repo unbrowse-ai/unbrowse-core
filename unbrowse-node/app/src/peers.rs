@@ -120,36 +120,36 @@ fn own_cached(me: Address) -> Option<(std::time::Instant, Vec<Listing>)> {
 impl ServedListings {
     async fn read(&self) -> Option<Vec<Listing>> {
         let me = chain::owner_address(self.0.keys.as_ref()).ok()?;
-        let live: std::collections::HashMap<FixedBytes<32>, f64> = chain::listed_entries(&self.0.chain)
-            .await
-            .ok()?
-            .into_iter()
-            .filter(|e| e.live && e.contributor == me)
-            .map(|e| (e.entry_id, e.fee))
-            .collect();
-        // Only what is signed and under a posted root spreads (R2.19); a delisted entry's listing no longer does.
+        // Only what is signed and under a posted root spreads (R2.19), and only routes the owner keeps listed: one it
+        // delisted is withdrawn between nodes by no longer being spread, whether or not a claim ever credited it
+        // (R2.16). The chain has a say only once a claim has credited the body's entry: it must still be this wallet's
+        // and live. Before that, a listing spreads with no entry on the chain at all (R2.15).
+        let listed: std::collections::HashSet<String> =
+            store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| r.id).collect();
         let book = listing::load_book(&self.0.chain);
         let posted_at = |root: FixedBytes<32>| book.roots.iter().find(|r| r.root == root).map(|r| r.block).unwrap_or(0);
-        let mut current = book.current();
+        let mut current: Vec<listing::Proven> = book.current().into_iter().filter(|p| listed.contains(&p.listing.route_id)).collect();
         current.sort_by_key(|p| std::cmp::Reverse(posted_at(p.root)));
-        Some(
-            current
-                .into_iter()
-                .filter_map(|p| {
-                    let id = chain::entry_id(&p.listing.route_id);
-                    let fee = *live.get(&id)?;
-                    let signed = serde_json::to_value(&p).ok().filter(|v| v.to_string().len() <= MAX_SIGNED_BYTES)?;
-                    Some(Listing {
-                        entry_id: format!("{id:#x}"),
-                        site: unbrowse_net::site_of(&p.listing.site)?,
-                        description: p.listing.terms.description.clone(),
-                        contributor: format!("{me:#x}"),
-                        fee,
-                        signed: Some(signed),
-                    })
-                })
-                .collect(),
-        )
+        let mut out = Vec::new();
+        for p in current {
+            let id = p.listing.entry();
+            match chain::entry_by_hash(&self.0.chain, id).await.ok()? {
+                Some((by, e)) if by != me || !e.live => continue,
+                _ => {}
+            }
+            let Ok((fee, _)) = listing::price(&self.0.chain, me, &p.listing).await else { continue };
+            let Some(signed) = serde_json::to_value(&p).ok().filter(|v| v.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
+            let Some(site) = unbrowse_net::site_of(&p.listing.site) else { continue };
+            out.push(Listing {
+                entry_id: format!("{id:#x}"),
+                site,
+                description: p.listing.terms.description.clone(),
+                contributor: format!("{me:#x}"),
+                fee,
+                signed: Some(signed),
+            });
+        }
+        Some(out)
     }
 
     /// Reads the node's own listings from the chain into `OWN`, unless the node's listings changed meanwhile.
@@ -438,10 +438,14 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
 
     let n = net.clone();
     let seeder = node.clone();
-    let owner: Address = me.parse().map_err(|e| format!("{e}"))?;
-    let entries = chain::listed_entries(&node.chain).await.unwrap_or_default();
-    let sites: std::collections::BTreeSet<String> =
-        entries.iter().filter(|e| e.live && e.contributor == owner).filter_map(|e| unbrowse_net::site_of(&e.domain)).collect();
+    // The sites of the routes it lists live: what it announces itself a provider of. Read from its own book, never the
+    // chain, which learns of a listing only at its first claim (R2.18).
+    let _: Address = me.parse().map_err(|e| format!("{e}"))?;
+    let sites: std::collections::BTreeSet<String> = store::load_routes()
+        .iter()
+        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live))
+        .filter_map(|r| unbrowse_net::site_of(&r.site))
+        .collect();
     tokio::spawn(async move {
         // A provider record goes to the peers closest to the site's key, so the node waits until it knows some.
         for _ in 0..120 {
@@ -690,8 +694,8 @@ fn median(mut xs: Vec<f64>) -> Option<f64> {
 }
 
 /// Other nodes' signed listings for the site a query names, each kept only once it checks (`listing::verify`): signed
-/// by its contributor identity's key, under a posted root, and listing an entry the chain holds live, as that
-/// contributor's, for that site. Unsigned listings, from nodes that predate signing, are dropped. `checked` says whether
+/// by its contributor identity's key and under a posted root; and, once a claim has credited the body's entry, the
+/// entry is live, that contributor's, and for that site. Unsigned listings, from nodes that predate signing, are dropped. `checked` says whether
 /// enough distinct identities answered to catch one leaving listings out.
 pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verified>, bool)> {
     let net = node.net.get()?;
@@ -702,7 +706,7 @@ pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verif
     for l in found.listings {
         let Some(p) = l.signed.and_then(|v| serde_json::from_value::<listing::Proven>(v).ok()) else { continue };
         // The listing must be for the entry and site the answer files it under.
-        if unbrowse_net::site_of(&p.listing.site).as_deref() != Some(site.as_str()) || format!("{:#x}", chain::entry_id(&p.listing.route_id)) != l.entry_id.to_lowercase() {
+        if unbrowse_net::site_of(&p.listing.site).as_deref() != Some(site.as_str()) || format!("{:#x}", p.listing.entry()) != l.entry_id.to_lowercase() {
             continue;
         }
         let Ok(v) = listing::verify(&node.chain, &p).await else { continue };
@@ -721,7 +725,7 @@ pub async fn find(node: &Node, query: &str) -> Option<(Vec<network::NetworkRoute
         .into_iter()
         .filter_map(|v| {
             Some(network::NetworkRoute {
-                entry_id: format!("{:#x}", chain::entry_id(&v.proven.listing.route_id)),
+                entry_id: format!("{:#x}", v.entry()),
                 domain: unbrowse_net::site_of(&v.proven.listing.site)?,
                 description: v.proven.listing.terms.description.clone(),
                 contributor: format!("{:#x}", v.contributor),
@@ -813,13 +817,13 @@ mod tests {
     async fn light_mode_answers_no_queries_on_any_protocol() {
         let _home = store::scratch_home("light");
         let n = node(unbrowse_core::MemoryStore::default(), "l");
-        let entry = format!("{:#x}", chain::entry_id("held-route"));
         let held: listing::SignedListing = serde_json::from_value(serde_json::json!({
             "route_id": "held-route", "site": "shop.example", "content_id": format!("sha256:{}", "ab".repeat(32)), "agent_id": "7",
             "version": 1, "supersedes": null, "terms": { "description": "search the shop", "response": null, "price": listing::Price::default() }, "sig": ""
         }))
         .unwrap();
-        n.share.saw(&listing::Proven { listing: held, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, proof: vec![] });
+        let entry = format!("{:#x}", held.entry());
+        n.share.saw(&listing::Proven { listing: held, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, index: 0, proof: vec![] });
         let record = store::HeldRoute { entry_id: entry.clone(), site: "shop.example".into(), contributor: "0xc".into(), description: "search the shop".into(), fee: 0.1, held_at: 1 };
         store::save_held(&[record]).unwrap();
         let mut set = store::load_settings();
@@ -942,7 +946,9 @@ mod tests {
                            { "loc": { "in": "cookie", "key": "sid" }, "class": "minted", "name": "sid" }] }] }
         }))
         .unwrap();
-        store::save_route(&route).unwrap();
+        // Learned after a's owner signed in: listing needs the sign-in (R1.35).
+        crate::testchain::sign_in(&a);
+        store::save_route(&store::Route { local: Some(false), ..route.clone() }).unwrap();
         crate::list_route(&a, "route-flights".into()).await.expect("a lists its route");
         let body = crate::recipe::canonical(&crate::recipe::of_route(&route).unwrap());
         let content_id = crate::recipe::content_id(&body);
@@ -974,7 +980,7 @@ mod tests {
         assert!(r.agent_id.parse::<u64>().is_ok(), "a registered as an ERC-8004 identity: {r:?}");
         let a_addr = format!("{:#x}", chain::owner_address(a.keys.as_ref()).unwrap());
         assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].entry_id, format!("{:#x}", chain::entry_id("route-flights")));
+        assert_eq!(routes[0].entry_id, format!("{:#x}", chain::test_entry("route-flights")));
         assert_eq!((routes[0].domain.as_str(), routes[0].contributor.as_str(), routes[0].fee), ("example.com", a_addr.as_str(), 0.5));
         assert!(!checked, "one identity answered");
         assert!(find(&a, "example.com").await.is_some_and(|(r, _)| r.is_empty()), "a node's own routes aren't network routes");
@@ -1003,7 +1009,7 @@ mod tests {
         store::save_settings(&set).unwrap();
         hold_tick(&b).await;
         let held = store::load_held();
-        let entry_hex = format!("{:#x}", chain::entry_id("route-flights"));
+        let entry_hex = format!("{:#x}", chain::test_entry("route-flights"));
         assert_eq!(held.len(), 1, "b holds a's route");
         assert_eq!(held[0].entry_id, entry_hex);
         let b_me = chain::owner_address(b.keys.as_ref()).unwrap();

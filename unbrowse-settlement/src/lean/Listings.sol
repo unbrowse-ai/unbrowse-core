@@ -3,6 +3,8 @@ pragma solidity 0.8.28;
 
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
+import {FraudCourt} from "./FraudCourt.sol";
+import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 
 /// @dev The one call this contract makes of an ERC-8004 IdentityRegistry: who holds an identity now.
 interface IIdentityRegistry {
@@ -30,6 +32,9 @@ interface IIdentityRegistry {
 ///         A listing names its contributor by ERC-8004 `agentId`, in decimal; its signer must be that identity's owner
 ///         in the registry now. On a chain with no registry (a plain devnet) the `agentId` is the wallet itself, as
 ///         `0x` and forty hex digits. The signature is checked as an EOA's or, for an owner with code, as ERC-1271.
+///
+///         A skill is listed the same way (R2.14), naming no site: its entry has no domain hash, and Settlement splits
+///         its lines 90 / 5 / 5 to its author, the platform and the burn (R4.9), with nothing to a site's escrow.
 contract Listings {
     /// @notice A listing as the node signs it (`unbrowse-node/app/src/listing.rs`, `SignedListing`): EIP-712 typed data
     ///         under Settlement's own domain, so a listing's signature holds for one deployment on one chain, and is
@@ -92,6 +97,7 @@ contract Listings {
     error BadIdentity();
     error NotEarlier();
     error NotCredited();
+    error LengthMismatch();
 
     constructor(LeanSettlement settlement_, IIdentityRegistry identity_) {
         settlement = settlement_;
@@ -117,18 +123,33 @@ contract Listings {
     }
 
     /// @notice A first claim: credits the listings shown, then claims the lines (`LeanSettlement.claimBatch`), in one
-    ///         transaction. Lines on contents already credited need no listing.
+    ///         transaction. Lines on contents already credited need no listing. Each listing shown carries its terms in
+    ///         full (`terms[i]`, the bytes its `terms` hash commits to), so the claim carries the listed price (R6.29): a
+    ///         line on the entry a listing shown is for, paid by another identity at least that price, checks the
+    ///         line's route for its payer (R6.27). Empty terms, or terms that aren't the entry's signed listing's or list
+    ///         no price (`FraudCourt.listedPrice`), check nothing, and the lines are claimed all the same.
     function showAndClaim(
         Shown[] calldata shown,
+        bytes[] calldata terms,
         LeanSettlement.Voucher[] calldata vs,
         bytes[] calldata agentSigs,
         LeanSettlement.Line[] calldata lines,
         bytes32[][] calldata proofs
     ) external {
+        if (terms.length != shown.length) revert LengthMismatch();
         for (uint256 i; i < shown.length; ++i) {
             _offer(shown[i], false);
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
+        // The court reads the listed prices and records the checks (`FraudCourt.showChecks`), from this call's own
+        // arguments: forwarded as they came, for room under the initcode limit of Settlement, which deploys this.
+        (bool ok, bytes memory why) =
+            address(settlement.stakes().court()).call(bytes.concat(FraudCourt.showChecks.selector, msg.data[4:]));
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(why, 32), mload(why))
+            }
+        }
     }
 
     function _offer(Shown calldata x, bool correcting) private {
@@ -153,7 +174,11 @@ contract Listings {
         address wallet = walletOf(l.agentId);
         if (!SignatureChecker.isValidSignatureNow(wallet, d, x.sig)) revert BadSignature();
         _place[id] = Place(at, leaf);
-        settlement.creditEntry(id, wallet, keccak256(settlement.canonicalDomain(l.site)), routeKeyOf(l.routeId));
+        // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
+        // pool, and its lines split to its author, the platform and the burn.
+        bytes32 domainHash =
+            bytes(l.site).length == 0 ? bytes32(0) : keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site));
+        settlement.creditEntry(id, wallet, domainHash, routeKeyOf(l.routeId));
         emit Credited(id, wallet, x.root, at, leaf, previous);
     }
 
@@ -163,6 +188,33 @@ contract Listings {
         (contributor,,,) = settlement.entry(entryId);
         Place memory p = _place[entryId];
         return (contributor, p.rootBlock, p.leaf);
+    }
+
+    // ─────────────────────────────────────────────────────────────── holding
+
+    /// @notice A public note that a node serves an entry (R7.3): it decides no payout and locks nothing. The serving 5%
+    ///         pays the node a line names as its server, note or not. Kept here, beside the listings, for room in
+    ///         Settlement.
+    mapping(address => mapping(bytes32 => bool)) public holding;
+
+    event HoldStarted(address indexed holder, bytes32 indexed routeId);
+    event HoldReleased(address indexed holder, bytes32 indexed routeId, uint64 releaseAt);
+
+    error AlreadyHolding();
+    error NotHolding();
+
+    /// @notice Notes that the caller serves an entry.
+    function holdRoute(bytes32 routeId) external {
+        if (holding[msg.sender][routeId]) revert AlreadyHolding();
+        holding[msg.sender][routeId] = true;
+        emit HoldStarted(msg.sender, routeId);
+    }
+
+    /// @notice Stops the note.
+    function releaseHold(bytes32 routeId) external {
+        if (!holding[msg.sender][routeId]) revert NotHolding();
+        holding[msg.sender][routeId] = false;
+        emit HoldReleased(msg.sender, routeId, 0);
     }
 
     // ─────────────────────────────────────────────────────────────── what a listing is, on chain

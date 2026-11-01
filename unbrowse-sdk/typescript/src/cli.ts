@@ -8,7 +8,7 @@
 //   unbrowse start                  run the node without the window
 //   unbrowse update [channel …]     check for a newer release now; the node restarts into it once idle
 //   unbrowse restart                restart the running node, into the newest release here
-//   unbrowse agent|vault|wallet|passkey|session|share|start-funds|telemetry|max-fetch …   the node's own commands
+//   unbrowse agent|vault|wallet|passkey|session|share|sign-in|telemetry|max-fetch|auto-stake …   the node's own commands
 //   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
 //   unbrowse where                  where the programs are
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
 const NODE_COMMANDS = new Set([
-  "agent", "chain", "max-fetch", "passkey", "reports", "session", "network", "restart", "share", "start-funds", "telemetry", "terms", "update",
+  "agent", "auto-stake", "chain", "max-fetch", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
   "vault", "wallet",
 ]);
 
@@ -159,7 +159,7 @@ function main(args: string[]): number {
           "       unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +
           "       unbrowse call <id> [name=value …] | unbrowse logins | unbrowse whoami | unbrowse connect\n" +
           "       unbrowse agent new | unbrowse vault … | unbrowse session … | unbrowse passkey … | unbrowse wallet … | unbrowse skill [dir] | unbrowse where\n" +
-          "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse start-funds",
+          "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]",
       );
       return 0;
     case "where":

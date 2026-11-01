@@ -53,6 +53,58 @@ sol!(
     RouteStakes,
     "contracts/RouteStakes.json"
 );
+sol! {
+    /// What the node calls of the fraud court (`FraudCourt`, made by RouteStakes's own constructor, so its code is part
+    /// of RouteStakes's): committed proofs, the vote, `markBroken`, and checks that carry the entry's signed listing.
+    #[sol(rpc)]
+    #[allow(clippy::too_many_arguments)]
+    interface FraudCourt {
+        struct Listing {
+            string routeId;
+            string site;
+            string contentId;
+            string agentId;
+            uint64 version;
+            string supersedes;
+            bytes32 terms;
+        }
+        struct Voucher {
+            address payer;
+            address agent;
+            uint64 epoch;
+            uint256 cumulative;
+            uint64 lines;
+            uint64 passedLines;
+            bytes32 receiptsRoot;
+        }
+        struct Line {
+            uint256 index;
+            bytes32 entryId;
+            uint256 amount;
+            bool passed;
+            address[] holders;
+        }
+        function check(
+            Voucher calldata v, bytes calldata agentSig, Line calldata l, bytes32[] calldata proof, address staker,
+            bytes calldata stakerSig, Listing calldata listing, bytes calldata listingSig, bytes calldata terms
+        ) external;
+        function listedPrice(bytes32 entryId, Listing calldata l, bytes calldata sig, bytes calldata terms) external view returns (uint256);
+        function priceOf(bytes calldata terms) external pure returns (uint256);
+        function commit(bytes32 c) external;
+        function reveal(Listing calldata a, bytes calldata sigA, Listing calldata b, bytes calldata sigB) external;
+        function markBroken(string calldata routeId, uint64 version) external;
+        function commitVote(bytes32 pair, bytes32 c) external;
+        function revealVote(bytes32 pair, bool accidental, bytes32 salt) external;
+        function close(bytes32 pair) external;
+        function pairOf(bytes32 da, bytes32 db) external pure returns (bytes32);
+        function commitment(bytes32 pair, address submitter) external pure returns (bytes32);
+        function voteCommitment(bytes32 pair, bool accidental, bytes32 salt, address juror) external pure returns (bytes32);
+        function cases(bytes32 pair) external view returns (
+            address fraudster, uint32 proof, uint64 opened, bytes32 route, address reporter, uint64 since, uint128 share,
+            uint32 votes, uint32 accidental, bool closed, bytes32 broken
+        );
+    }
+}
 sol!(
     #[sol(rpc)]
     UNB,
@@ -68,17 +120,77 @@ sol!(
     UnbPool,
     "contracts/UnbPool.json"
 );
-sol!(
+sol! {
+    /// What the node calls of `Listings` (made by Settlement's own constructor, at `listings()`): the EIP-712 digest a
+    /// listing's contributor signs; showing listings at their first claim (`showAndClaim`), which credits an entry to
+    /// the earliest listing of its content (R2.18); where an entry's credited listing sits; and the public note that a
+    /// node serves an entry (`holdRoute`), kept there for room in Settlement.
     #[sol(rpc)]
-    UnbrowseAccount,
-    "contracts/UnbrowseAccount.json"
-);
+    #[allow(clippy::too_many_arguments)]
+    interface ListingsDigest {
+        struct Listing {
+            string routeId;
+            string site;
+            string contentId;
+            string agentId;
+            uint64 version;
+            string supersedes;
+            bytes32 terms;
+        }
+        struct Shown {
+            Listing listing;
+            bytes sig;
+            bytes32 root;
+            uint256 index;
+            bytes32[] proof;
+        }
+        struct Voucher {
+            address payer;
+            address agent;
+            uint64 epoch;
+            uint256 cumulative;
+            uint64 lines;
+            uint64 passedLines;
+            bytes32 receiptsRoot;
+        }
+        struct Line {
+            uint256 index;
+            bytes32 entryId;
+            uint256 amount;
+            bool passed;
+            address[] holders;
+        }
+        function digest(Listing calldata l) external view returns (bytes32);
+        function show(Shown[] calldata shown) external;
+        function showAndClaim(
+            Shown[] calldata shown, bytes[] calldata terms, Voucher[] calldata vs, bytes[] calldata agentSigs,
+            Line[] calldata lines, bytes32[][] calldata proofs
+        ) external;
+        function placeOf(bytes32 entryId) external view returns (address contributor, uint64 rootBlock, uint24 leaf);
+        function entryIdOf(string calldata contentId) external pure returns (bytes32);
+        function holdRoute(bytes32 routeId) external;
+        function releaseHold(bytes32 routeId) external;
+        function holding(address holder, bytes32 routeId) external view returns (bool);
+        event HoldStarted(address indexed holder, bytes32 indexed routeId);
+        event Credited(bytes32 indexed entryId, address indexed contributor, bytes32 indexed root, uint64 rootBlock, uint24 leaf, address previous);
+    }
+}
 sol! {
     /// What the node reads of Settlement's DNSSEC verifier (`FixedDNSSEC`, made by Settlement's own constructor, so its
     /// code is part of Settlement's): the trust anchors it proves domains from.
     #[sol(rpc)]
     interface DnssecVerifier {
         function anchors() external view returns (bytes);
+    }
+}
+sol! {
+    /// What the node reads of Settlement's free-failure cap (`FailureCap`, made by the route stakes' constructor for
+    /// Settlement, at `failures()`): how many of a payer's failed lines a claim may charge now, and whether a payer's
+    /// next failure would be free (R4.21).
+    #[sol(rpc)]
+    interface FailureCap {
+        function chargeableFailures(address payer, address agent, uint64 epoch, uint64 lines, uint64 passedLines) external view returns (uint256);
+        function failFree(address payer, uint64 epoch) external view returns (bool);
     }
 }
 
@@ -92,10 +204,23 @@ pub const EPOCH: u64 = 86_400;
 pub const BOND_FLOOR: u64 = 50_000;
 pub const BOND_OPEN: u64 = 250_000;
 const UNBOND: u64 = 30;
-/// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`). The spec leaves it
-/// OPEN for the owner; two weeks, as long as a claim vests, gives a domain's real owner time to notice a hijacked
-/// record and prove a newer one before any USDC moves.
+/// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`), unless the deploy
+/// names another (`escrow_wait`). The spec leaves it OPEN for the owner; two weeks, as long as a claim vests, gives a
+/// domain's real owner time to notice a hijacked record and prove a newer one before any USDC moves.
 pub const ESCROW_WAIT: u64 = 14;
+
+/// The escrow wait a deploy gives Settlement (R4.14, `escrow.wait`, OPEN in the spec): what the network's file names
+/// (`escrow_wait`), else `UNBROWSE_ESCROW_WAIT`, else `ESCROW_WAIT`. It is a constructor argument, fixed for the
+/// deployment's life, so choosing another means a new deployment.
+pub fn escrow_wait(file: Option<u64>) -> Result<u64, String> {
+    if let Some(w) = file {
+        return Ok(w);
+    }
+    match std::env::var("UNBROWSE_ESCROW_WAIT").ok().filter(|v| !v.trim().is_empty()) {
+        None => Ok(ESCROW_WAIT),
+        Some(v) => v.trim().parse().map_err(|_| format!("UNBROWSE_ESCROW_WAIT={v} isn't a number of epochs")),
+    }
+}
 /// The DNSSEC trust anchors every Settlement this node deploys proves domains from (R4.14): the IANA root's DS records
 /// for KSK-2017 (key tag 20326) and KSK-2024 (38696), algorithm 8, SHA-256, in the wire form ENS's verifier reads
 /// (https://data.iana.org/root-anchors/root-anchors.xml). A live network's Settlement with other anchors is refused
@@ -212,6 +337,10 @@ pub struct NetworkFile {
     /// Contracts already on the network that `chain deploy` uses instead of deploying a stand-in.
     #[serde(default)]
     pub existing: Existing,
+    /// The escrow wait `chain deploy` gives Settlement, in epochs (`escrow.wait`, OPEN in the spec); unset, the node's
+    /// default (`escrow_wait`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_wait: Option<u64>,
 }
 
 /// The network's own USDC, UNB and UNB/USDC pool, when they exist: `chain deploy` builds Settlement on them instead of
@@ -425,10 +554,6 @@ pub struct Deployment {
     /// The epochs a proven domain waits before its escrow is released (`LeanSettlement.escrowWait()`).
     #[serde(default)]
     pub escrow_wait: u64,
-    /// The EIP-7702 delegate (`UnbrowseAccount`) a node's key points at so that a sponsor can pay the gas of writes the
-    /// key signed. One per network, deployed beside Settlement; zero in a deployment made before it existed.
-    #[serde(default)]
-    pub delegate: Address,
     pub chain_id: u64,
     pub block: u64,
     /// The contracts' code this deployment was made from: when the node's contracts change, the devnet gets new ones.
@@ -446,7 +571,6 @@ impl Default for Deployment {
             settlement: Address::ZERO,
             dnssec: Address::ZERO,
             escrow_wait: 0,
-            delegate: Address::ZERO,
             chain_id: 0,
             block: 0,
             code: String::new(),
@@ -478,7 +602,6 @@ fn code_hash() -> String {
     all.extend_from_slice(&UNB::BYTECODE);
     all.extend_from_slice(&USDC::BYTECODE);
     all.extend_from_slice(&UnbPool::BYTECODE);
-    all.extend_from_slice(&UnbrowseAccount::BYTECODE);
     format!("{:#x}", keccak256(&all))
 }
 
@@ -741,7 +864,7 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), devnet_usdc_decimals()?, None).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), devnet_usdc_decimals()?, None, escrow_wait(None)?).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.lock().unwrap() = Some(d.clone());
         Ok(d)
@@ -825,15 +948,15 @@ pub struct PoolSeed {
     pub unb: f64,
 }
 
-/// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, and the account delegate beside it, on the USDC, UNB and pool `existing`
+/// Deploys LeanSettlement signed by `signer`, with the spec's constructor values, on the USDC, UNB and pool `existing`
 /// names, deploying a stand-in for each it doesn't: the test tokens (a test USDC of `test_usdc_decimals`), whose
 /// faucets the signer then owns, and a constant-product pool of the two, seeded with `seed`. The seed of a token the
 /// signer deployed is minted; of one the network has, it comes from the signer's own balance, checked before anything
 /// is sent. With no seed, a pool of two test tokens gets `POOL_SEED` of each, and a deploy that would stand one up
 /// beside a network's own token is refused: how much of real money goes into it is never assumed. The signer is
 /// Settlement's platform-share recipient and has no other power over it: the pool, the DNSSEC trust anchors
-/// (`ROOT_ANCHORS`) and the escrow wait (`ESCROW_WAIT`) are fixed by the deploy.
-async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test_usdc_decimals: u8, seed: Option<PoolSeed>) -> Result<Deployment, String> {
+/// (`ROOT_ANCHORS`) and the escrow wait (`escrow_wait`) are fixed by the deploy.
+async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test_usdc_decimals: u8, seed: Option<PoolSeed>, escrow_wait: u64) -> Result<Deployment, String> {
     let me = signer.address();
     let platform = me;
     let p = paying(signer, gas).await?;
@@ -921,7 +1044,7 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
             platform,
             pool,
             Bytes::from_static(&ROOT_ANCHORS),
-            ESCROW_WAIT,
+            escrow_wait,
             identity,
             stakes
         ),
@@ -932,10 +1055,7 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
     let dnssec = LeanSettlement::new(settlement, &p).dnssec().call().await.map_err(|e| format!("reading Settlement's DNSSEC verifier: {e}"))?;
     // Settlement's logs start in the block that made it.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
-    // The delegate holds no state and names no other contract, so one per network serves every node's key.
-    let delegate = made("the account delegate", &crate::rpc::mined!(UnbrowseAccount::deploy_builder(&p), "deploy the account delegate"))?;
-    let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
-    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, escrow_wait: ESCROW_WAIT, delegate, chain_id, block, code: code_hash() })
+    Ok(Deployment { usdc, usdc_decimals, unb: token, pool, settlement, dnssec, escrow_wait, chain_id, block, code: code_hash() })
 }
 
 /// The contracts a network names, checked before anything is sent: each is a contract, a named pool's pair fills in
@@ -970,6 +1090,36 @@ async fn named(p: &impl Provider, existing: &Existing) -> Result<Existing, Strin
     Ok(want)
 }
 
+/// On Arc mainnet a deploy builds on UNB's live token and its existing public pool and never stands up its own, nor a
+/// test USDC (spec §75.4): the stand-ins are for devnets and the testnet. Their addresses come from the operator's own
+/// machine at deploy time, `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`, else read from the pool), or `existing` in
+/// `~/.unbrowse/networks/arc-mainnet.json`, never from the file the build ships, which names neither.
+pub fn mainnet_guard(net: &arc::Network, existing: &Existing, seed: Option<PoolSeed>) -> Result<(), String> {
+    if net.chain_id != arc::ARC_MAINNET.chain_id {
+        return Ok(());
+    }
+    let shipped: NetworkFile = serde_json::from_str(net.file).map_err(|e| e.to_string())?;
+    if shipped.existing.unb.is_some() || shipped.existing.pool.is_some() {
+        return Err(format!("the built-in networks/{}.json names a UNB or a pool; it must name neither, so a deploy takes them from the operator's machine", net.name));
+    }
+    if existing.usdc != Some(net.usdc) {
+        return Err(format!("on {} Settlement's USDC is Arc's own; a deploy never stands up a test USDC there", net.name));
+    }
+    if seed.is_some() {
+        return Err(format!("on {} a deploy never seeds a pool of its own: it builds on UNB's existing public pool", net.name));
+    }
+    if existing.pool.is_none() {
+        return Err(format!(
+            "on {} a deploy never deploys its own UNB or pool: name UNB's existing pool (and UNB, else it is read from the pool) with {} and {}, or under `existing` in {}",
+            net.name,
+            existing_var(net, "pool"),
+            existing_var(net, "unb"),
+            home_network_file(net).display()
+        ));
+    }
+    Ok(())
+}
+
 /// Deploys the contracts every node on a live network shares, signed by the owner's key: Settlement, with the owner as
 /// its platform-share recipient (its only part in it), on the USDC, UNB and pool the network's file names under `existing`, and a
 /// stand-in for each it doesn't (test tokens whose faucets the owner then holds, a pool seeded with `seed`). Only the owner runs this, by
@@ -985,7 +1135,8 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
             return Err(format!("Settlement is already deployed on {} at {:#x}; a second deployment would split the network", l.net.name, d.settlement));
         }
     }
-    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS, &file.existing, 18, seed).await?;
+    mainnet_guard(l.net, &file.existing, seed)?;
+    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS, &file.existing, 18, seed, escrow_wait(file.escrow_wait)?).await?;
     file.network = l.net.name.into();
     file.chain_id = l.net.chain_id;
     file.deployment = Some(d);
@@ -1024,6 +1175,9 @@ async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + Wa
                 return Err(needs_gas(l.net, me, bal, need));
             }
         }
+        // `UNBROWSE_DEVNET_NO_GAS=1` keeps the devnet from topping this node's key up: a wallet with no gas, as a test
+        // of listing and earning without it (spec §76 item 2). Its writes then fail as they would on a live network.
+        None if std::env::var("UNBROWSE_DEVNET_NO_GAS").is_ok_and(|v| v.trim() == "1") => {}
         None if bal < U256::from(10u64).pow(U256::from(17u64)) => {
             let _: serde_json::Value = p
                 .raw_request("anvil_setBalance".into(), (me, U256::from(10u64).pow(U256::from(19u64))))
@@ -1036,8 +1190,8 @@ async fn paying(signer: PrivateKeySigner, gas: u64) -> Result<impl Provider + Wa
 }
 
 /// Whether `me` can pay for the write `call` on a live network: its own estimate, at twice the gas price the node's
-/// fee estimates go up to. Checked as each write is sent (`rpc::mined!`), so a write goes to the sponsor, or is
-/// refused and the owner told where to get gas, only when it is that write the node can't pay for. A write whose
+/// fee estimates go up to. Checked as each write is sent (`rpc::mined!`), so a write is refused and the owner told where
+/// to get gas only when it is that write the node can't pay for. A write whose
 /// estimate fails is left to fail as it is sent, with the chain's own reason. Nothing is checked on the devnet, where
 /// Anvil tops the signer up. What the node is short of, said as the owner is told it; `None` when it can pay.
 pub(crate) async fn short_of<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<Option<String>, String>
@@ -1054,7 +1208,7 @@ where
     Ok((have < need).then(|| needs_gas(l.net, me, have, need)))
 }
 
-/// Whether the write `call` would go out now: the node pays for it, or the sponsor would (`sponsor::offers`).
+/// Whether the write `call` would go out now: the node can pay for it.
 pub(crate) async fn can_send<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address) -> Result<(), String>
 where
     P: Provider + Clone,
@@ -1062,7 +1216,7 @@ where
 {
     match short_of(call, me).await? {
         None => Ok(()),
-        Some(short) => crate::sponsor::offers(call, me).await.map(|_| ()).map_err(|why| format!("{short}; {why}")),
+        Some(short) => Err(short),
     }
 }
 
@@ -1240,6 +1394,14 @@ pub struct WalletView {
     /// the live set.
     pub bond_left: bool,
     pub join_price: f64,
+    /// UNB delegated to this wallet, counting in its bond (R6.30); its commission in percent, the next and when it
+    /// applies; and its mark: the epoch it ends at (in the past once ended) and how many it has had (R6.33).
+    pub bond_delegated: f64,
+    pub commission: f64,
+    pub next_commission: f64,
+    pub commission_from: u64,
+    pub marked_until: u64,
+    pub marks: u64,
     pub earned: Earned,
     /// Earnings still vesting (locked until §33's vesting window passes) and those vested and withdrawable now, in USDC.
     pub vesting: f64,
@@ -1279,6 +1441,9 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
     let vesting = s.vestingOf(me).call().await.map_err(|e| e.to_string())?;
     let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
     let block = p.get_block_number().await.map_err(|e| e.to_string())?;
+    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
+    let vault = st.vaultOf(me).call().await.map_err(|e| e.to_string())?;
+    let mark = st.markOf(me).call().await.map_err(|e| e.to_string())?;
     Ok(WalletView {
         address: format!("{me:#x}"),
         chain_id: d.chain_id,
@@ -1302,6 +1467,12 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         bond_join_epoch: bond.joinedEpoch,
         bond_left: bond.left,
         join_price: unb_f(join_price),
+        bond_delegated: unb_f(vault.unb),
+        commission: vault.kappa.saturating_to::<u64>() as f64 / 100.0,
+        next_commission: vault.nextKappa.saturating_to::<u64>() as f64 / 100.0,
+        commission_from: vault.kappaAt,
+        marked_until: mark.until,
+        marks: mark.count as u64,
         earned: earned(&p, &d, me).await.unwrap_or_default(),
         vesting: d.usdc_f(vesting),
         vested: d.usdc_f(vested),
@@ -1400,8 +1571,8 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
     }
 }
 
-/// Approves the Settlement to pull `amount` of `token` (USDC for deposits, UNB for the bond) from the owner, if it
-/// can't already. USDC and UNB share the ERC-20 allowance ABI.
+/// Approves the Settlement to pull `amount` of `token` from the owner, if it can't already: UNB, for the bond. A USDC
+/// deposit needs no approval (`deposit`, EIP-3009). UNB has the ERC-20 allowance ABI USDC's binding names.
 async fn approve(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet>), settlement: Address, token: Address, me: Address, amount: U256) -> Result<(), String> {
     let t = UNB::new(token, p);
     let allowed = t.allowance(me, settlement).call().await.map_err(|e| e.to_string())?;
@@ -1437,14 +1608,17 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
         }
     }
     let units = d.usdc_units(amount);
-    // The approval, when the allowance is short, and the deposit: one write, so a new node's first deposit is one of
-    // its three sponsored writes (`rpc::batch`), and two of its own otherwise.
+    // One call, and no approval first: the key signs USDC's EIP-3009 authorisation for Settlement to pull the deposit
+    // (Arc's USDC has `receiveWithAuthorization`, and so does the devnet's), naming its own account as the one credited.
     use alloy::sol_types::SolCall;
-    let mut calls = Vec::new();
-    if USDC::new(d.usdc, &p).allowance(me, d.settlement).call().await.map_err(|e| e.to_string())? < units {
-        calls.push((d.usdc, Bytes::from(USDC::approveCall { spender: d.settlement, value: U256::MAX }.abi_encode())));
-    }
-    calls.push((d.settlement, Bytes::from(LeanSettlement::depositCall { amount: units }.abi_encode())));
+    let mut salt = [0u8; 32];
+    getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
+    let salt = FixedBytes::from(salt);
+    let valid_before = U256::from(store::now() + DEPOSIT_AUTH_SECS);
+    let domain = Eip3009::new(d.usdc, &p).DOMAIN_SEPARATOR().call().await.map_err(|e| format!("reading USDC's EIP-712 domain: {e}"))?;
+    let sig = deposit_authorization(p.wallet().key(), domain, d.settlement, me, units, valid_before, salt)?;
+    let call = LeanSettlement::depositWithAuthorizationCall { from: me, to: me, amount: units, validBefore: valid_before, salt, sig };
+    let calls = vec![(d.settlement, Bytes::from(call.abi_encode()))];
     let receipts = crate::rpc::batch(&p, calls, "the deposit").await?;
     let last = receipts.last().ok_or("the deposit sent nothing")?;
     if receipts.iter().any(|r| !r.status()) {
@@ -1453,6 +1627,48 @@ pub async fn deposit(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) -
     let tx = tx_hash(last);
     log("Moved USDC into your agents' deposit", "deposit", Some(amount), &tx, None);
     Ok(tx)
+}
+
+/// How long a deposit's authorisation is good for: long enough for the write and its retries.
+const DEPOSIT_AUTH_SECS: u64 = 3_600;
+
+sol! {
+    /// What the node reads of USDC's EIP-3009 support: Circle's FiatTokenV2, on Arc and as the devnet's stand-in.
+    #[sol(rpc)]
+    interface Eip3009 {
+        function DOMAIN_SEPARATOR() external view returns (bytes32);
+        function authorizationState(address authorizer, bytes32 nonce) external view returns (bool);
+    }
+}
+
+/// EIP-3009's `ReceiveWithAuthorization` typehash.
+fn receive_typehash() -> FixedBytes<32> {
+    keccak256("ReceiveWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)")
+}
+
+/// The nonce of a deposit's authorisation, as Settlement's `depositWithAuthorization` makes it: the account credited
+/// and a salt, so whoever submits the authorisation can't credit another account.
+pub(crate) fn deposit_nonce(to: Address, salt: FixedBytes<32>) -> FixedBytes<32> {
+    use alloy::sol_types::SolValue;
+    keccak256((to, salt).abi_encode())
+}
+
+/// `from`'s signature, under USDC's EIP-712 domain `domain`, authorising Settlement to pull `value` into `to`'s
+/// deposit until `valid_before` (unix seconds): what `depositWithAuthorization` takes, as r ‖ s ‖ v.
+pub(crate) fn deposit_authorization(
+    from: &PrivateKeySigner,
+    domain: FixedBytes<32>,
+    settlement: Address,
+    to: Address,
+    value: U256,
+    valid_before: U256,
+    salt: FixedBytes<32>,
+) -> Result<Bytes, String> {
+    use alloy::sol_types::SolValue;
+    let item = (receive_typehash(), from.address(), settlement, value, U256::ZERO, valid_before, deposit_nonce(to, salt)).abi_encode();
+    let digest = keccak256([&[0x19u8, 0x01][..], domain.as_slice(), keccak256(item).as_slice()].concat());
+    let sig = from.sign_hash_sync(&digest).map_err(|e| e.to_string())?;
+    Ok(Bytes::from(sig.as_bytes().to_vec()))
 }
 
 /// On a live chain with Settlement, moves Settlement's USDC that the node's wallet holds into its deposit while what
@@ -1497,6 +1713,22 @@ pub async fn top_up(chain: &Chain, keys: &(dyn KeyStore + Sync), floor: f64, res
     Ok(Some(amount))
 }
 
+/// About how much USDC the owner should send the node's address for it to deposit `short` at once: where the
+/// deposit's USDC is the chain's gas, a deposit leaves the gas the node keeps (`top_up`), so that is sent too.
+pub async fn to_fund(chain: &Chain, me: Address, short: f64) -> Option<f64> {
+    let d = chain.deployed().ok()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let held = d.usdc_f(USDC::new(d.usdc, &p).balanceOf(me).call().await.ok()?);
+    let keep = match chain.network() {
+        Some(net) if gas_is_usdc(net, &d) => {
+            let price = p.get_gas_price().await.ok()?;
+            store::load_settings().gas_reserve_usdc.max(gas_f(claim_reserve(price)))
+        }
+        _ => 0.0,
+    };
+    Some((short + keep - held).max(0.0))
+}
+
 /// Whether the deployment's USDC is the chain's gas token: the network's own USDC interface, whose balance is the
 /// account's gas. Read from the deployment and the network table, never from the network's name.
 pub fn gas_is_usdc(net: &arc::Network, d: &Deployment) -> bool {
@@ -1511,11 +1743,17 @@ pub async fn request_withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync), amoun
     Ok(tx)
 }
 
-pub async fn withdraw(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
+/// Pays out the withdrawal asked for, and with `to` (the owner's linked wallet) sends it on there in the same write.
+pub async fn withdraw_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option<Address>) -> Result<String, String> {
     let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).withdraw(), "the withdrawal");
-    log("Withdrew from the deposit", "withdraw", None, &tx, None);
+    // What `withdraw` pays: the pending amount, or the balance if claims drew it lower.
+    let a = LeanSettlement::new(d.settlement, &p).account(me).call().await.map_err(|e| e.to_string())?;
+    let amount = a.pending.min(a.balance);
+    let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawCall {})), amount, to, "the withdrawal").await?;
+    let note = to.map(|w| format!("Sent on to your wallet {w:#x}"));
+    log(if to.is_some() { "Withdrew from the deposit to your wallet" } else { "Withdrew from the deposit" }, "withdraw", None, &tx, note);
     Ok(tx)
 }
 
@@ -1539,59 +1777,568 @@ pub async fn request_unbond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount:
 }
 
 /// The route stakes' books of this deployment (R6.24 to R6.27), from Settlement.
-async fn stakes_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
+pub(crate) async fn stakes_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
     LeanSettlement::new(d.settlement, p).stakes().call().await.map_err(|e| e.to_string())
 }
 
-/// Assigns `amount` UNB of the bond to a route (R6.24): it earns a share of the route's pool once this wallet has an
-/// entry there past the gate, from the next epoch close (R6.27). The route is named as the node names it.
+/// Assigns `amount` UNB of the bond, own and delegated, to any route (R6.24). It counts from the epoch close after
+/// this wallet's next check of the route (R6.27): a paid line on another identity's entry there at its price, or a line
+/// its own entry served for another payer. The route is named as the node names it.
 pub async fn stake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let st = stakes_of(&p, &d).await?;
-    let tx = send!(RouteStakes::new(st, &p).stakeOn(entry_id(route_id), unb_units(amount)), "staking on the route");
-    log("Staked UNB on a route", "bond", None, &tx, Some("Stake earns a share of the route's pool once your entry there has 20 paid lines, from the next epoch".into()));
+    let tx = send!(RouteStakes::new(st, &p).stakeOn(route_key(route_id)?, unb_units(amount)), "staking on the route");
+    store::remember_stake(route_id);
+    log("Staked UNB on a route", "bond", None, &tx, Some(format!("Stake counts from the epoch after this node checks the route, and while it checks it every {CHECK_EVERY} epochs")));
     Ok(tx)
 }
 
-/// Takes `amount` UNB of stake off a route, at once (R6.24); what it earned stays to collect.
+/// Takes `amount` UNB of stake off a route at once (R6.24): it stops counting now and cools for the unbonding delay,
+/// still reachable by a fraud proof about the route, before it is free (`release_route`); what it earned stays.
 pub async fn unstake_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, amount: f64) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let st = stakes_of(&p, &d).await?;
-    let tx = send!(RouteStakes::new(st, &p).unstakeFrom(entry_id(route_id), unb_units(amount)), "taking stake off the route");
-    log("Took stake off a route", "bond", None, &tx, None);
+    let tx = send!(RouteStakes::new(st, &p).unstakeFrom(route_key(route_id)?, unb_units(amount)), "taking stake off the route");
+    log("Took stake off a route", "bond", None, &tx, Some("It cools for the unbonding delay before it can be staked again or unbonded".into()));
     Ok(tx)
 }
 
-/// Collects what this wallet's stake earned from a route's pool (R6.26): a claim like any other, which vests.
+/// Frees stake taken off a route once it has cooled.
+pub async fn release_route(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let tx = send!(RouteStakes::new(st, &p).release(route_key(route_id)?), "freeing cooled stake");
+    log("Freed stake that had cooled", "bond", None, &tx, None);
+    Ok(tx)
+}
+
+/// Collects what this wallet's stake earned from a route's pool (R6.26): a claim like any other, which vests. While the
+/// wallet is marked (R6.33) it is burned instead.
 pub async fn collect_pool(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).collectPool(entry_id(route_id)), "collecting from the route's pool");
-    log("Collected from a route's pool", "claim", None, &tx, Some("Pool earnings vest like any claim".into()));
+    let tx = send!(LeanSettlement::new(d.settlement, &p).collectPool(route_key(route_id)?), "collecting from the route's pool");
+    log("Collected from a route's pool", "claim", None, &tx, Some("Pool earnings vest like any claim; while this wallet is marked they are burned".into()));
     Ok(tx)
 }
 
+/// `route_pool.check_every`: a check keeps stake counting this many epochs (R6.27).
+pub const CHECK_EVERY: u64 = 4;
+
+/// A route as the owner names it: the node's route id, or the route's key on chain, `0x` and 64 hex digits.
+pub fn route_key(route_id: &str) -> Result<FixedBytes<32>, String> {
+    if route_id.len() == 66 && route_id.starts_with("0x") {
+        return route_id.parse().map_err(|_| format!("not a route key: {route_id}"));
+    }
+    Ok(entry_id(route_id))
+}
+
 /// This wallet's stake on a route: UNB staked (warm or not), whether any counts now, USDC its stake has earned there
-/// to collect, and the passed lines its entry there has claimed toward the gate (R6.27).
-#[derive(Clone, Copy, Default, Serialize)]
+/// to collect, the epoch of its last check and the one its stake lapses at (zero: never checked), the entries its checks
+/// on the route went through in the last `route_pool.check_every` epochs (a fraud proof about any of them reaches its
+/// stake, R6.31), and stake taken off and cooling (R6.24 to R6.27).
+#[derive(Clone, Default, Serialize)]
 pub struct RouteStake {
     pub staked: f64,
     pub counts: bool,
     pub earned: f64,
-    pub passed: u64,
+    pub last_check: u64,
+    pub lapse: u64,
+    pub checked: Vec<String>,
+    pub cooling: f64,
+    pub cool_until: u64,
 }
 
 pub async fn route_stake(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<RouteStake, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = ProviderBuilder::new().connect_http(url());
+    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
+    let id = route_key(route_id)?;
+    let v = st.stakeOf(id, me).call().await.map_err(|e| e.to_string())?;
+    let c = st.checkOf(id, me).call().await.map_err(|e| e.to_string())?;
+    let now: u64 = st.epoch().call().await.map_err(|e| e.to_string())?;
+    Ok(RouteStake {
+        staked: unb_f(v.staked),
+        counts: v.counted,
+        earned: d.usdc_f(v.earned),
+        last_check: c.lastCheck,
+        lapse: c.lapse,
+        checked: checked_through(&p, &st, d.block, id, me, now).await?.iter().map(|e| format!("{e:#x}")).collect(),
+        cooling: unb_f(c.cool),
+        cool_until: c.coolUntil,
+    })
+}
+
+/// The entries `who`'s checks on route `r` went through in the last `CHECK_EVERY` epochs, from its `Checked` events and
+/// the record the stakes keep per entry (R6.31): what a fraud proof could reach its stake there by.
+async fn checked_through<P: Provider>(
+    p: &P,
+    st: &RouteStakes::RouteStakesInstance<&P>,
+    from: u64,
+    r: FixedBytes<32>,
+    who: Address,
+    now: u64,
+) -> Result<Vec<FixedBytes<32>>, String> {
+    use alloy::sol_types::SolEvent;
+    let f = alloy::rpc::types::Filter::new()
+        .address(*st.address())
+        .event_signature(RouteStakes::Checked::SIGNATURE_HASH)
+        .topic1(who.into_word())
+        .topic2(r);
+    let mut out = Vec::new();
+    for l in logs(p, f, from, None).await? {
+        let Ok(ev) = RouteStakes::Checked::decode_log(&l.inner) else { continue };
+        if out.contains(&ev.entry) {
+            continue;
+        }
+        // Kept as `epoch + CHECK_EVERY`: past now, the check is within the window.
+        if st.seenOf(r, who, ev.entry).call().await.map_err(|e| e.to_string())?.last > now {
+            out.push(ev.entry);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a verifier should check `r` now (R6.27, R6.35): stake never checked gets its first check; stake that would
+/// lapse at the next close, or has lapsed, is checked only if its expected pool take over the next window (`expected`,
+/// `autostake::expected_take`) beats the check's price. Otherwise it lapses, and earns nothing until a check pays.
+pub fn check_due(r: &RouteStake, epoch: u64, expected: f64, price: f64) -> bool {
+    if r.staked <= 0.0 {
+        return false;
+    }
+    if r.lapse == 0 {
+        return true;
+    }
+    r.lapse <= epoch + 1 && expected > price
+}
+
+/// The route an entry serves, by its key.
+pub async fn entry_route(chain: &Chain, entry: FixedBytes<32>) -> Result<FixedBytes<32>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).entryRoute(entry).call().await.map_err(|e| e.to_string())
+}
+
+/// A route's pool as the route stakes have it: its counted stake, in UNB, and its running sum.
+pub struct RoutePoolView {
+    pub counted: f64,
+    pub acc: U256,
+}
+
+pub async fn route_pool(chain: &Chain, route: FixedBytes<32>) -> Result<RoutePoolView, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let v = RouteStakes::new(stakes_of(&p, &d).await?, &p).routePool(route).call().await.map_err(|e| e.to_string())?;
+    Ok(RoutePoolView { counted: unb_f(v.counted), acc: v.acc })
+}
+
+/// USDC route `route`'s pool took since the start of epoch `since`, from its `Pooled` logs.
+pub async fn pool_inflow(chain: &Chain, route: FixedBytes<32>, since: u64) -> Result<f64, String> {
+    use alloy::sol_types::SolEvent;
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
     let st = stakes_of(&p, &d).await?;
-    let id = entry_id(route_id);
-    let v = RouteStakes::new(st, &p).stakeOf(id, me).call().await.map_err(|e| e.to_string())?;
-    let e = LeanSettlement::new(d.settlement, &p).entryRoute(id).call().await.map_err(|e| e.to_string())?;
-    Ok(RouteStake { staked: unb_f(v.staked), counts: v.counted, earned: d.usdc_f(v.earned), passed: e.passed.saturating_to() })
+    let f = alloy::rpc::types::Filter::new().address(st).event_signature(RouteStakes::Pooled::SIGNATURE_HASH).topic1(route);
+    let mut total = U256::ZERO;
+    let mut at: std::collections::HashMap<u64, u64> = Default::default();
+    for l in logs(&p, f, d.block, None).await? {
+        let Ok(ev) = RouteStakes::Pooled::decode_log(&l.inner) else { continue };
+        let Some(n) = l.block_number else { continue };
+        let ts = match at.get(&n) {
+            Some(t) => *t,
+            None => {
+                let t = p.get_block_by_number(n.into()).await.ok().flatten().map(|b| b.header.timestamp).unwrap_or(0);
+                at.insert(n, t);
+                t
+            }
+        };
+        if ts / EPOCH >= since {
+            total += ev.amount;
+        }
+    }
+    Ok(d.usdc_f(total))
+}
+
+/// This wallet's bond free to stake: filled and delegated, less what is assigned, cooling or frozen.
+pub async fn free_bond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<f64, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let b = LeanSettlement::new(d.settlement, &p).bondOf(me).call().await.map_err(|e| e.to_string())?;
+    let delegated = RouteStakes::new(stakes_of(&p, &d).await?, &p).delegated(me).call().await.map_err(|e| e.to_string())?;
+    Ok(unb_f((b.filled + delegated).saturating_sub(b.assigned)))
+}
+
+// ── delegation (R6.30)
+
+/// Delegates `amount` UNB from this wallet to `wallet`, for shares of its vault: the UNB counts in that wallet's bond
+/// and it may stake it; this wallet is paid `1 − κ` of its pool earnings in proportion of delegated to total bond.
+pub async fn delegate(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let units = unb_units(amount);
+    send!(UNB::new(d.unb, &p).approve(st, units), "approving UNB for the delegation");
+    let tx = send!(RouteStakes::new(st, &p).delegate(w, units), "delegating UNB");
+    log(&format!("Delegated UNB to {wallet}"), "bond", Some(amount), &tx, Some("It counts in that wallet's bond; taking it out waits the unbonding delay".into()));
+    Ok(tx)
+}
+
+/// Takes `amount` UNB of this wallet's delegation to `wallet` out: it leaves the bond now and may be withdrawn after the
+/// unbonding delay (`withdraw_exit`). Stake of that wallet's is taken off routes as needed so its stake fits its bond.
+pub async fn undelegate(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str, amount: f64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st_addr = stakes_of(&p, &d).await?;
+    let st = RouteStakes::new(st_addr, &p);
+    let pos = st.positionOf(w, me).call().await.map_err(|e| e.to_string())?;
+    if pos.unb.is_zero() {
+        return Err("nothing delegated to that wallet".into());
+    }
+    let want = unb_units(amount).min(pos.unb);
+    let shares = (pos.shares * want / pos.unb).max(U256::from(1)).min(pos.shares);
+    let routes = staked_routes(&p, st_addr, d.block, w).await?;
+    let tx = send!(st.undelegate(w, shares, routes), "taking the delegation out");
+    log(&format!("Took UNB delegated to {wallet} out"), "bond", Some(amount), &tx, Some("It may be withdrawn after the unbonding delay".into()));
+    Ok(tx)
+}
+
+/// The routes `wallet` ever staked on, from its `Staked` events: where a trim may have to take stake off.
+pub(crate) async fn staked_routes(p: &impl Provider, stakes: Address, from: u64, wallet: Address) -> Result<Vec<FixedBytes<32>>, String> {
+    use alloy::sol_types::SolEvent;
+    let f = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Staked::SIGNATURE_HASH).topic1(wallet.into_word());
+    let mut out = Vec::new();
+    for l in logs(p, f, from, None).await? {
+        if let Ok(ev) = RouteStakes::Staked::decode_log(&l.inner) {
+            if !out.contains(&ev.route) {
+                out.push(ev.route);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Withdraws UNB that has finished leaving `wallet`'s vault.
+pub async fn withdraw_exit(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let tx = send!(RouteStakes::new(st, &p).withdrawExit(w), "withdrawing undelegated UNB");
+    log("Withdrew undelegated UNB", "bond", None, &tx, None);
+    Ok(tx)
+}
+
+/// Sets this wallet's commission on its delegators' part of its pool earnings, in percent; it applies after the
+/// unbonding delay.
+pub async fn set_commission(chain: &Chain, keys: &(dyn KeyStore + Sync), percent: f64) -> Result<String, String> {
+    if !(0.0..=100.0).contains(&percent) {
+        return Err("a commission is between 0 and 100 percent".into());
+    }
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st = stakes_of(&p, &d).await?;
+    let tx = send!(RouteStakes::new(st, &p).setCommission(U256::from((percent * 100.0).round() as u64)), "setting the commission");
+    log(&format!("Set the delegators' commission to {percent}%"), "bond", None, &tx, Some("It takes effect after the unbonding delay".into()));
+    Ok(tx)
+}
+
+/// Collects what this wallet earned as a delegator to `wallet`: a claim that vests.
+pub async fn collect_delegation(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let tx = send!(LeanSettlement::new(d.settlement, &p).collectPool(w.into_word()), "collecting delegation earnings");
+    log(&format!("Collected earnings delegated to {wallet}"), "claim", None, &tx, Some("They vest like any claim".into()));
+    Ok(tx)
+}
+
+/// This wallet's delegation to `wallet`, and that wallet's vault.
+#[derive(Clone, Default, Serialize)]
+pub struct Delegation {
+    pub wallet: String,
+    pub shares: String,
+    pub unb: f64,
+    pub earned: f64,
+    pub exit: f64,
+    pub exit_epoch: u64,
+    pub vault_unb: f64,
+    pub commission: f64,
+    pub next_commission: f64,
+    pub commission_from: u64,
+    pub marked_until: u64,
+    pub marks: u64,
+}
+
+pub async fn delegation(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &str) -> Result<Delegation, String> {
+    let d = chain.deployed()?;
+    let w: Address = wallet.parse().map_err(|_| format!("not a wallet: {wallet}"))?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
+    let pos = st.positionOf(w, me).call().await.map_err(|e| e.to_string())?;
+    let v = st.vaultOf(w).call().await.map_err(|e| e.to_string())?;
+    let m = st.markOf(w).call().await.map_err(|e| e.to_string())?;
+    Ok(Delegation {
+        wallet: format!("{w:#x}"),
+        shares: pos.shares.to_string(),
+        unb: unb_f(pos.unb),
+        earned: d.usdc_f(pos.earned),
+        exit: unb_f(pos.exit),
+        exit_epoch: pos.exitAt,
+        vault_unb: unb_f(v.unb),
+        commission: v.kappa.saturating_to::<u64>() as f64 / 100.0,
+        next_commission: v.nextKappa.saturating_to::<u64>() as f64 / 100.0,
+        commission_from: v.kappaAt,
+        marked_until: m.until,
+        marks: m.count as u64,
+    })
+}
+
+// ── fraud (R6.15, R6.16, R6.31 to R6.34)
+
+/// The court of this deployment, made by its route stakes.
+async fn court_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
+    RouteStakes::new(stakes_of(p, d).await?, p).court().call().await.map_err(|e| e.to_string())
+}
+
+/// Two listings and their signatures, as JSON: `{"a": Listing, "sig_a": "0x…", "b": Listing, "sig_b": "0x…"}`, each
+/// Listing in the field names `Listings.Listing` has.
+#[derive(Clone, serde::Deserialize, Serialize)]
+pub struct ProofListings {
+    pub a: ProofListing,
+    pub sig_a: String,
+    pub b: ProofListing,
+    pub sig_b: String,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+pub struct ProofListing {
+    #[serde(rename = "routeId")]
+    pub route_id: String,
+    pub site: String,
+    #[serde(rename = "contentId")]
+    pub content_id: String,
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    pub version: u64,
+    #[serde(default)]
+    pub supersedes: String,
+    pub terms: String,
+}
+
+impl ProofListing {
+    fn sol(&self) -> Result<FraudCourt::Listing, String> {
+        Ok(FraudCourt::Listing {
+            routeId: self.route_id.clone(),
+            site: self.site.clone(),
+            contentId: self.content_id.clone(),
+            agentId: self.agent_id.clone(),
+            version: self.version,
+            supersedes: self.supersedes.clone(),
+            terms: self.terms.parse().map_err(|_| "terms is a 32-byte hex hash".to_string())?,
+        })
+    }
+}
+
+fn sig_bytes(s: &str) -> Result<alloy::primitives::Bytes, String> {
+    s.parse().map_err(|_| format!("not a signature: {s}"))
+}
+
+/// The pair id of a proof: the court's own, from the two listings' digests.
+async fn pair_of(p: &impl Provider, d: &Deployment, pr: &ProofListings) -> Result<FixedBytes<32>, String> {
+    let court = FraudCourt::new(court_of(p, d).await?, p);
+    let ls_addr = LeanSettlement::new(d.settlement, p).listings().call().await.map_err(|e| e.to_string())?;
+    let digest = |l: FraudCourt::Listing| {
+        let ls = ListingsDigest::new(ls_addr, p);
+        async move {
+            ls.digest(ListingsDigest::Listing {
+                routeId: l.routeId,
+                site: l.site,
+                contentId: l.contentId,
+                agentId: l.agentId,
+                version: l.version,
+                supersedes: l.supersedes,
+                terms: l.terms,
+            })
+            .call()
+            .await
+            .map_err(|e| e.to_string())
+        }
+    };
+    let da = digest(pr.a.sol()?).await?;
+    let db = digest(pr.b.sol()?).await?;
+    court.pairOf(da, db).call().await.map_err(|e| e.to_string())
+}
+
+/// Commits to a fraud proof (§73.5 item 3): reveal it with `fraud_reveal` from the next epoch on. Answers the pair id.
+pub async fn fraud_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pr: &ProofListings) -> Result<(String, String), String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let pair = pair_of(&p, &d, pr).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let c = court.commitment(pair, me).call().await.map_err(|e| e.to_string())?;
+    let tx = send!(court.commit(c), "committing to the fraud proof");
+    log("Committed to a fraud proof", "bond", None, &tx, Some("Reveal it from the next epoch: the first commitment revealed takes the reporter's share".into()));
+    Ok((tx, format!("{pair:#x}")))
+}
+
+/// Reveals a committed fraud proof: the first reveal convicts the signer and freezes its route's backers for the vote.
+pub async fn fraud_reveal(chain: &Chain, keys: &(dyn KeyStore + Sync), pr: &ProofListings) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let tx = send!(court.reveal(pr.a.sol()?, sig_bytes(&pr.sig_a)?, pr.b.sol()?, sig_bytes(&pr.sig_b)?), "revealing the fraud proof");
+    log("Revealed a fraud proof", "bond", None, &tx, Some("The signer's whole bond is forfeited; its route's backers are frozen while jurors vote".into()));
+    Ok(tx)
+}
+
+/// Freezes, for each proof on a route whose vote still runs, every backer the proof reaches (anyone may): its stake on
+/// the route, when one of its checks in the window before the fraud went through the fraudulent entry, whatever its
+/// later checks went through (R6.31). Answers how many it froze.
+pub async fn register_backers(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<u32, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let st_addr = stakes_of(&p, &d).await?;
+    let st = RouteStakes::new(st_addr, &p);
+    let r = route_key(route_id)?;
+    let now: u64 = st.epoch().call().await.map_err(|e| e.to_string())?;
+    let proofs = st.proofsOn(r, FixedBytes::ZERO).call().await.map_err(|e| e.to_string())?.count;
+    let stakers = route_stakers(&p, st_addr, d.block, r).await?;
+    let mut n = 0;
+    for k in 1..=proofs {
+        let pr = st.proofOf(r, k).call().await.map_err(|e| e.to_string())?;
+        if pr.state != 0 || pr.until <= now {
+            continue;
+        }
+        for &w in &stakers {
+            if st.frozenOf(r, k, w).call().await.map_err(|e| e.to_string())?.pending {
+                send!(st.register(r, w, k), "freezing a backer");
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Every wallet that ever staked on route `r`, from its `Staked` events.
+async fn route_stakers(p: &impl Provider, stakes: Address, from: u64, r: FixedBytes<32>) -> Result<Vec<Address>, String> {
+    use alloy::sol_types::SolEvent;
+    let f = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Staked::SIGNATURE_HASH).topic2(r);
+    let mut out = Vec::new();
+    for l in logs(p, f, from, None).await? {
+        if let Ok(ev) = RouteStakes::Staked::decode_log(&l.inner) {
+            if !out.contains(&ev.wallet) {
+                out.push(ev.wallet);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Closes a case once its vote is over, then settles every backer its proof froze: their share of the cap is burned
+/// and they are marked, unless the backers were spared.
+pub async fn fraud_close(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str, route_id: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let pair: FixedBytes<32> = pair.parse().map_err(|_| "a pair id is 0x and 64 hex digits".to_string())?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let tx = send!(court.close(pair), "closing the fraud case");
+    let case = court.cases(pair).call().await.map_err(|e| e.to_string())?;
+    let st_addr = stakes_of(&p, &d).await?;
+    let st = RouteStakes::new(st_addr, &p);
+    let r = route_key(route_id)?;
+    for w in route_stakers(&p, st_addr, d.block, r).await? {
+        if !st.frozenOf(r, case.proof, w).call().await.map_err(|e| e.to_string())?.frozen.is_zero() {
+            send!(st.unfreeze(r, case.proof, w), "settling a frozen backer");
+        }
+    }
+    log("Closed a fraud case", "bond", None, &tx, None);
+    Ok(tx)
+}
+
+/// Marks a version of one of this wallet's routes broken (R5.14): an equivocation on it found later spares its backers.
+pub async fn mark_broken(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, version: u64) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let tx = send!(court.markBroken(route_id.to_string(), version), "marking the version broken");
+    log("Marked a route version broken", "list", None, &tx, None);
+    Ok(tx)
+}
+
+/// Commits a juror's vote on a case (R6.34), answering the salt to reveal it with.
+pub async fn vote_commit(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str, accidental: bool) -> Result<(String, String), String> {
+    let d = chain.deployed()?;
+    let pair: FixedBytes<32> = pair.parse().map_err(|_| "a pair id is 0x and 64 hex digits".to_string())?;
+    let me = owner_signer(keys)?.address();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    let salt = keccak256(format!("{me:#x}/{pair:#x}/{}", store::now()).as_bytes());
+    let c = court.voteCommitment(pair, accidental, salt, me).call().await.map_err(|e| e.to_string())?;
+    let tx = send!(court.commitVote(pair, c), "committing the vote");
+    Ok((tx, format!("{salt:#x}")))
+}
+
+pub async fn vote_reveal(chain: &Chain, keys: &(dyn KeyStore + Sync), pair: &str, accidental: bool, salt: &str) -> Result<String, String> {
+    let d = chain.deployed()?;
+    let pair: FixedBytes<32> = pair.parse().map_err(|_| "a pair id is 0x and 64 hex digits".to_string())?;
+    let salt: FixedBytes<32> = salt.parse().map_err(|_| "a salt is 0x and 64 hex digits".to_string())?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
+    Ok(send!(court.revealVote(pair, accidental, salt), "revealing the vote"))
+}
+
+/// Leaves the network (R6.14): every route stake of this wallet's taken off first (R6.24), where it cools, then
+/// `leave()`, which takes its entries out of the live set and starts its whole bond unbonding. The bond comes back
+/// `claims.unbond` epochs from now (`unbond`, which the claim loop sends once it is due, `unbond_due`). Stake frozen by
+/// a fraud proof can't be taken off until the vote decides it, so leaving waits for that. Returns the transaction and
+/// the epoch the bond comes back in.
+pub async fn leave(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<(String, u64), String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    let st_addr = stakes_of(&p, &d).await?;
+    let st = RouteStakes::new(st_addr, &p);
+    for route in staked_routes(&p, st_addr, d.block, me).await? {
+        let staked = st.stakeOf(route, me).call().await.map_err(|e| e.to_string())?.staked;
+        if !staked.is_zero() {
+            let _ = send!(st.unstakeFrom(route, staked), "taking stake off a route to leave");
+        }
+    }
+    let assigned = st.assigned(me).call().await.map_err(|e| e.to_string())?;
+    let cooling = st.cooling(me).call().await.map_err(|e| e.to_string())?;
+    if assigned != cooling {
+        return Err(format!("{} UNB of this wallet's stake is frozen by a fraud proof on a route it backed; it can leave once the vote has decided it (`unfreeze`)", unb_f(assigned - cooling)));
+    }
+    let s = LeanSettlement::new(d.settlement, &p);
+    let tx = send!(s.leave(), "leaving");
+    let back = s.bondOf(me).call().await.map_err(|e| e.to_string())?.unbondAt;
+    log("Left the network", "bond", None, &tx, Some(format!("Your routes are out of the live set and your whole bond is unbonding: it comes back in epoch {back}, {UNBOND} epochs from now, and the node collects it then")));
+    Ok((tx, back))
+}
+
+/// Collects a finished unbonding, once it is due: what `leave` or `request_unbond` started comes back to the wallet
+/// with no word from the owner (R6.14). Nothing while nothing is due.
+pub async fn unbond_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let read = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &read);
+    let b = s.bondOf(me).call().await.map_err(|e| e.to_string())?;
+    let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
+    if b.unbonding.is_zero() || now < b.unbondAt {
+        return Ok(None);
+    }
+    unbond(chain, keys).await.map(Some)
 }
 
 pub async fn unbond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<String, String> {
@@ -1604,8 +2351,8 @@ pub async fn unbond(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Strin
 
 /// Runs Settlement's burn batch (R4.6) once this epoch's is due: it swaps the burn buffer, a capped share of the pool
 /// at a time, for UNB, and burns it. Anyone may run it, and it repays its caller from the buffer
-/// for a fixed gas at the base fee plus the relayer margin (R1.7), so the node sends it as a write it pays for itself,
-/// never through the sponsor. `None` when there is nothing to send: this epoch's batch has run, the buffer holds no
+/// for a fixed gas at the base fee plus the relayer margin (R1.7), so the node sends it as a write it pays for itself.
+/// `None` when there is nothing to send: this epoch's batch has run, the buffer holds no
 /// more than the repayment, the pool can't swap (the buffer waits), or the node can't pay the gas. When `when` is
 /// `Worth`, as in the claim loop, the node waits a share of the epoch drawn from its own address, so the network's
 /// nodes don't all send it at the epoch's first minute; the first to send runs it and the rest find it run.
@@ -1651,14 +2398,89 @@ pub fn entry_id(route_id: &str) -> FixedBytes<32> {
     keccak256(format!("unbrowse/entry/{route_id}").as_bytes())
 }
 
-/// Lists the route at the node's fee: the price belongs to the node, not the entry.
-pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, domain: &str, what: &str) -> Result<String, String> {
+/// The entry a body is paid under (`Listings.entryIdOf`): `keccak256("unbrowse/content/" ‖ contentId)`. Every entry is
+/// a body's, credited to the earliest signed listing of it shown at a claim (R2.18); a route is listed by signing a
+/// listing, with nothing written to the chain (R2.15). Identical bodies are one entry (R2.21).
+pub fn content_entry_id(content_id: &str) -> FixedBytes<32> {
+    keccak256(format!("unbrowse/content/{content_id}").as_bytes())
+}
+
+/// The `Listings` contract Settlement made (`listings()`).
+pub async fn listings_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
+    LeanSettlement::new(d.settlement, p).listings().call().await.map_err(|e| e.to_string())
+}
+
+/// A wallet's detail fee on the chain (`feeOf`): zero for one that never set it, as a wallet that lists with no gas
+/// doesn't (its listing's terms carry its price).
+pub async fn fee_of_wallet(chain: &Chain, who: Address) -> Result<U256, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    LeanSettlement::new(d.settlement, &p).feeOf(who).call().await.map_err(|e| e.to_string())
+}
+
+/// The stand-in body tests list a route by (`list_entry`, tests only): a content id named for the route.
+#[cfg(test)]
+pub fn test_content(route_id: &str) -> String {
+    format!("sha256:{:x}", keccak256(route_id.as_bytes()))
+}
+
+/// The entry tests pay for a route listed with `list_entry`: its stand-in body's.
+#[cfg(test)]
+pub fn test_entry(route_id: &str) -> FixedBytes<32> {
+    content_entry_id(&test_content(route_id))
+}
+
+/// Lists `route_id` as tests list one: a signed listing of its stand-in body (`test_content`) under a root this wallet
+/// posts, shown to `Listings` at once (`show`), which credits the body's entry to this wallet as a first claim would.
+/// What tests from before signed listings did with `listEntry`, which this deployment has none of.
+#[cfg(test)]
+pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, site: &str, what: &str) -> Result<String, String> {
+    use crate::listing::{Price, SignedListing, Terms};
+    let d = chain.deployed()?;
+    let key = owner_signer(keys)?;
+    let p = as_signer(key.clone()).await?;
+    let fee = LeanSettlement::new(d.settlement, &p).feeOf(key.address()).call().await.map_err(|e| e.to_string())?;
+    let listing = SignedListing {
+        route_id: route_id.into(),
+        site: site.into(),
+        content_id: test_content(route_id),
+        agent_id: crate::listing::own_identity(chain, keys, "test").await?,
+        version: 1,
+        supersedes: None,
+        terms: Terms { description: what.into(), response: None, price: if fee.is_zero() { Price::default() } else { Price::listed(fee) } },
+        sig: String::new(),
+    }
+    .signed(&key, &domain(&d))?;
+    let leaf = listing.leaf(&domain(&d));
+    post_root(chain, keys, leaf).await?;
+    let proven = crate::listing::Proven { listing: listing.clone(), leaf, root: leaf, index: 0, proof: vec![] };
+    // Kept in the node's book, as its own listings are, under the root it posted.
+    let mut book = crate::listing::load_book(chain);
+    book.listings.push(crate::listing::Kept { listing, leaf, root: Some(leaf) });
+    book.roots.push(crate::listing::Posted { root: leaf, leaves: vec![leaf], block: root_block(chain, leaf).await?, tx: String::new() });
+    crate::listing::keep_book(chain, &book);
+    let ls = ListingsDigest::new(listings_of(&p, &d).await?, &p);
+    Ok(send!(ls.show(vec![proven.shown()?]), "showing the listing"))
+}
+
+/// A route listed with `list_entry`'s entry on the chain (tests only).
+#[cfg(test)]
+pub async fn entry(chain: &Chain, route_id: &str) -> Result<Option<EntryView>, String> {
+    Ok(entry_by_hash(chain, test_entry(route_id)).await?.map(|(_, e)| e))
+}
+
+/// Holds a route listed with `list_entry` (tests only).
+#[cfg(test)]
+pub async fn hold(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, on: bool) -> Result<String, String> {
+    hold_entry(chain, keys, &format!("{:#x}", test_entry(route_id)), on).await
+}
+
+/// Puts an entry of this wallet's back in the live set after it delisted it or left (`relistEntry`, R2.16).
+pub async fn relist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: FixedBytes<32>, what: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let s = LeanSettlement::new(d.settlement, &p);
-    let id = entry_id(route_id);
-    let tx = send!(s.listEntry(id, domain.to_ascii_lowercase(), what.to_string()), "listing the entry");
-    log(&format!("Listed {what}"), "list", None, &tx, Some("Lists at the node's fee; the first listing joins the network and fixes the bond's base price (no bond up front)".into()));
+    let tx = send!(LeanSettlement::new(d.settlement, &p).relistEntry(entry), "relisting the entry");
+    log(&format!("Relisted {what}"), "list", None, &tx, None);
     Ok(tx)
 }
 
@@ -1713,23 +2535,16 @@ pub async fn paid_since(chain: &Chain, keys: &(dyn KeyStore + Sync), from_block:
     Ok((lines, latest))
 }
 
-pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, what: &str) -> Result<String, String> {
+/// Takes a credited entry of this wallet's out of the live set (`delistEntry`). A listing no claim has shown yet has no
+/// entry to delist: it is withdrawn between nodes (R2.16).
+pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: FixedBytes<32>, what: &str) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).delistEntry(entry_id(route_id)), "delisting the entry");
+    let tx = send!(LeanSettlement::new(d.settlement, &p).delistEntry(entry), "delisting the entry");
     log(&format!("Delisted {what}"), "list", None, &tx, Some("One bond stands behind all your entries, so delisting unbonds nothing".into()));
     Ok(tx)
 }
 
-pub async fn hold(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str, on: bool) -> Result<String, String> {
-    let d = chain.deployed()?;
-    let p = as_signer(owner_signer(keys)?).await?;
-    let s = LeanSettlement::new(d.settlement, &p);
-    let id = entry_id(route_id);
-    let tx = if on { send!(s.holdRoute(id), "holding the route") } else { send!(s.releaseHold(id), "releasing the route") };
-    log(if on { "Started holding a route" } else { "Stopped holding a route" }, "bond", None, &tx, Some("Holding locks nothing: one bond per wallet backs serving too".into()));
-    Ok(tx)
-}
 
 /// Whether `holder` is registered on-chain as a holder of the entry `entry_id_hex`, as of the chain's final block: a
 /// hold or release in a block that may still be dropped isn't yet what `held.json` follows.
@@ -1737,7 +2552,7 @@ pub async fn is_holding(chain: &Chain, holder: Address, entry_id_hex: &str) -> R
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
-    LeanSettlement::new(d.settlement, &p).holding(holder, id).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())
+    ListingsDigest::new(listings_of(&p, &d).await?, &p).holding(holder, id).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())
 }
 
 /// The entries `holder` holds on the chain now: those its `HoldStarted` events name, each still held as of the
@@ -1746,11 +2561,12 @@ pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections
     use alloy::sol_types::SolEvent;
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    let filter = alloy::rpc::types::Filter::new().address(d.settlement).event_signature(LeanSettlement::HoldStarted::SIGNATURE_HASH).topic1(holder.into_word());
-    let s = LeanSettlement::new(d.settlement, &p);
+    let at = listings_of(&p, &d).await?;
+    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(ListingsDigest::HoldStarted::SIGNATURE_HASH).topic1(holder.into_word());
+    let s = ListingsDigest::new(at, &p);
     let mut out = std::collections::HashSet::new();
     for l in logs(&p, filter, d.block, None).await? {
-        let Ok(ev) = LeanSettlement::HoldStarted::decode_log(&l.inner) else { continue };
+        let Ok(ev) = ListingsDigest::HoldStarted::decode_log(&l.inner) else { continue };
         if !out.contains(&ev.routeId) && s.holding(holder, ev.routeId).block(crate::rpc::SETTLED).call().await.map_err(|e| e.to_string())? {
             out.insert(ev.routeId);
         }
@@ -1763,27 +2579,16 @@ pub async fn holds_of(chain: &Chain, holder: Address) -> Result<std::collections
 pub async fn hold_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry_id_hex: &str, on: bool) -> Result<String, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
-    let s = LeanSettlement::new(d.settlement, &p);
+    let s = ListingsDigest::new(listings_of(&p, &d).await?, &p);
     let id: FixedBytes<32> = entry_id_hex.parse().map_err(|e| format!("bad entry id: {e}"))?;
     let tx = if on { send!(s.holdRoute(id), "holding a route") } else { send!(s.releaseHold(id), "releasing a route") };
     Ok(tx)
-}
-
-pub async fn holding(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &str) -> Result<bool, String> {
-    let d = chain.deployed()?;
-    let me = owner_signer(keys)?.address();
-    let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).holding(me, entry_id(route_id)).call().await.map_err(|e| e.to_string())
 }
 
 #[derive(Serialize)]
 pub struct EntryView {
     pub live: bool,
     pub fee: f64,
-    /// The fee as the chain holds it, in units of Settlement's USDC: what a voucher or line paying it is checked
-    /// against, never the fee read back from a float.
-    #[serde(skip)]
-    pub fee_units: U256,
     /// The hash of the entry's domain in its canonical form (`domain_hash`).
     #[serde(skip)]
     pub domain_hash: FixedBytes<32>,
@@ -1795,12 +2600,6 @@ pub fn domain_hash(domain: &str) -> FixedBytes<32> {
     keccak256(d.to_ascii_lowercase().as_bytes())
 }
 
-pub async fn entry(chain: &Chain, route_id: &str) -> Result<Option<EntryView>, String> {
-    let d = chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    let e = LeanSettlement::new(d.settlement, &p).entry(entry_id(route_id)).call().await.map_err(|e| e.to_string())?;
-    Ok((e.contributor != Address::ZERO).then(|| EntryView { live: e.live, fee: d.usdc_f(e.fee), fee_units: e.fee, domain_hash: e.domainHash }))
-}
 
 /// Posts a listing root (R2.17, R2.19): anyone may, with no bond. Returns the transaction and the block the root is
 /// first recorded in, which a root posted before keeps.
@@ -1836,13 +2635,70 @@ pub async fn revoke(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> 
     Ok(tx)
 }
 
+/// An agent key's grant as the chain has it: its cap a voucher epoch in USDC and its expiry in unix seconds (0 for
+/// none); `None` for a key the wallet never granted, or revoked.
+pub async fn agent_grant(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32) -> Result<Option<(f64, u64)>, String> {
+    grant_of(chain, owner_signer(keys)?.address(), agent_signer(keys, index)?.address()).await
+}
+
+/// `payer`'s grant to `agent`, as `agent_grant` reads it: the owner's wallet's grant to one of this node's keys.
+pub async fn grant_of(chain: &Chain, payer: Address, agent: Address) -> Result<Option<(f64, u64)>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let a = LeanSettlement::new(d.settlement, &p).agentOf(payer, agent).call().await.map_err(|e| e.to_string())?;
+    Ok((!a.capPerEpoch.is_zero() && !a.revoked).then(|| (d.usdc_f(a.capPerEpoch), a.expiry)))
+}
+
+/// The wallet agent `index`'s vouchers for `epoch` name as payer: the owner's wallet once it granted the key
+/// (`agents::Agent::payers`, spec §76.1 item 1.7), else the node's own.
+pub fn payer_of(keys: &(dyn KeyStore + Sync), index: u32, epoch: u64) -> Result<Address, String> {
+    match crate::agents::payer_at(index, epoch) {
+        Some(w) => Ok(w),
+        None => Ok(owner_signer(keys)?.address()),
+    }
+}
+
+/// The call the owner's wallet sends to grant agent key `agent` against its own deposit: `authorizeAgent`, to
+/// Settlement. The node can't send it, since a grant is the payer's own (`msg.sender`).
+pub fn authorize_call(chain: &Chain, agent: Address, cap: f64, expiry: u64) -> Result<(Address, alloy::primitives::Bytes), String> {
+    use alloy::sol_types::SolCall;
+    // A wallet's grant always runs out (§76.2 item 3): the owner renews it, never grants a key for good.
+    if expiry == 0 {
+        return Err("a wallet's grant needs an expiry".into());
+    }
+    let d = chain.deployed()?;
+    let call = LeanSettlement::authorizeAgentCall { agent, capPerEpoch: d.usdc_units(cap), expiry };
+    Ok((d.settlement, call.abi_encode().into()))
+}
+
+/// `payer`'s grant to `agent` in full: its cap in USDC, expiry, whether revoked, and what it has paid this epoch;
+/// `None` for none.
+pub async fn agent_terms(chain: &Chain, payer: Address, agent: Address) -> Result<Option<(f64, u64, bool, f64)>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let a = LeanSettlement::new(d.settlement, &p).agentOf(payer, agent).call().await.map_err(|e| e.to_string())?;
+    Ok((!a.capPerEpoch.is_zero()).then(|| (d.usdc_f(a.capPerEpoch), a.expiry, a.revoked, d.usdc_f(a.spentThisEpoch))))
+}
+
+/// The keys `payer` ever granted, from its `AgentAuthorized` events: the owner's wallet's keys on all its nodes.
+pub async fn granted_by(chain: &Chain, payer: Address) -> Result<Vec<Address>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let filter = alloy::rpc::types::Filter::new().address(d.settlement).event_signature(<LeanSettlement::AgentAuthorized as alloy::sol_types::SolEvent>::SIGNATURE_HASH).topic1(payer.into_word());
+    let mut out: Vec<Address> = logs(&p, filter, chain.registry_from().unwrap_or(0), None).await?.iter().filter_map(|l| l.topics().get(2).map(|t| Address::from_word(*t))).collect();
+    out.dedup();
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|a| seen.insert(*a));
+    Ok(out)
+}
+
 /// What the contract has paid under an agent key's vouchers for voucher epoch `epoch`, and the key's cap for that
 /// epoch: the numbers a line filed under `epoch` is judged by when it is claimed (`claimedOf`, `termsFor`), which is
 /// not always the epoch the chain is in by the time it is read.
 pub async fn agent_spend(chain: &Chain, keys: &(dyn KeyStore + Sync), index: u32, epoch: u64) -> Result<(f64, f64), String> {
     let d = chain.deployed()?;
     let agent = agent_signer(keys, index)?.address();
-    let me = owner_signer(keys)?.address();
+    let me = payer_of(keys, index, epoch)?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
     let a = s.agentOf(me, agent).call().await.map_err(|e| e.to_string())?;
@@ -1972,18 +2828,20 @@ pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposi
 
 impl Reserved {
     /// Writes the line of a use of another contributor's `entry`, naming the node that served its body (or none), in
-    /// the place the call took: passed, at the amount reserved, or failed, at none. The place is given back either way.
-    /// It is the only line a node writes: a route it learned itself is free to its own agents.
+    /// the place the call took, at the amount reserved, passed or failed: a failed line is free while its payer is
+    /// within the free-failure cap and charged in full past it (R4.20, R4.22), so it keeps the room the call took. The
+    /// place is given back either way. It is the only line a node writes: a route it learned itself is free to its own
+    /// agents.
     pub fn network_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
         self.open = false;
         let _one = ledger();
         self.give_back();
         let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, self.spent, self.cap, self.deposit);
         // The place was taken under the same lock before the call reached the site, so the cap and the deposit can't
-        // refuse its passed line now: only a receipt file that can't be read or written can.
+        // refuse its line now: only a receipt file that can't be read or written can.
         if let Err(e) = &written {
-            if passed && (e.contains("cap") || e.contains("deposit")) {
-                sut_unreachable!("a reserved call's passed line was refused for the cap or the deposit after it ran", &serde_json::json!({ "agent": self.agent, "epoch": self.epoch, "error": e }));
+            if e.contains("cap") || e.contains("deposit") {
+                sut_unreachable!("a reserved call's line was refused for the cap or the deposit after it ran", &serde_json::json!({ "agent": self.agent, "epoch": self.epoch, "passed": passed, "error": e }));
             }
         }
         written
@@ -2017,7 +2875,7 @@ impl Drop for Reserved {
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
-    add_network_receipt(agent, epoch, entry_id(route_id), None, amount, passed, spent, cap, deposit)
+    add_network_receipt(agent, epoch, test_entry(route_id), None, amount, passed, spent, cap, deposit)
 }
 
 /// Adds a receipt line for a use of another contributor's `entry`, whose body this node fetched and ran itself: it
@@ -2026,11 +2884,7 @@ pub fn add_receipt(agent: u32, epoch: u64, route_id: &str, amount: f64, passed: 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn add_network_receipt(agent: u32, epoch: u64, entry: FixedBytes<32>, server: Option<Address>, amount: f64, passed: bool, spent: f64, cap: f64, deposit: f64) -> Result<Receipt, String> {
-    if !passed {
-        let _one = ledger();
-        return write_line(agent, epoch, entry, server.into_iter().collect(), 0.0, false, spent, cap, deposit);
-    }
-    reserve(agent, epoch, amount, spent, cap, deposit)?.network_line(entry, server, true)
+    reserve(agent, epoch, amount, spent, cap, deposit)?.network_line(entry, server, passed)
 }
 
 /// The voucher epoch a receipt file holds, from its name (`<agent>-<epoch>.json`).
@@ -2039,8 +2893,9 @@ fn file_epoch(name: &str) -> Option<u64> {
 }
 
 /// What this node's agents have signed for and not yet seen claimed, in every voucher epoch still claimable at
-/// `epoch`, from the receipts kept in `folder`: all of it can still be drawn from the payer's deposit. A file that
-/// doesn't read is an error: what it holds may be drawn too.
+/// `epoch`, from the receipts kept in `folder`: all of it can still be drawn from the payer's deposit. A failed line
+/// counts too: past the free-failure cap it is charged as a passed one (R4.22), and which failures are free is only
+/// settled when they are claimed. A file that doesn't read is an error: what it holds may be drawn too.
 fn unclaimed(folder: &std::path::Path, epoch: u64) -> Result<f64, String> {
     let files = match std::fs::read_dir(folder) {
         Ok(f) => f,
@@ -2054,12 +2909,12 @@ fn unclaimed(folder: &std::path::Path, epoch: u64) -> Result<f64, String> {
             continue;
         }
         let lines: Vec<Receipt> = store::read_json_strict(&f.path(), &unbrowse_files::RECEIPTS)?;
-        owed += lines.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum::<f64>();
+        owed += lines.iter().filter(|r| !r.claimed).map(|r| r.amount).sum::<f64>();
     }
     Ok(owed)
 }
 
-/// Whether the payer's deposit still covers one more passed line of `amount`, on top of every line its agents signed
+/// Whether the payer's deposit still covers one more line of `amount`, on top of every line its agents signed
 /// that can still be claimed (in `folder`) and every place a call in flight holds. A line past the deposit would make
 /// the claim carrying it revert.
 fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, places: &std::collections::BTreeMap<(u32, u64), f64>) -> Result<(), String> {
@@ -2071,20 +2926,21 @@ fn covered_by(folder: &std::path::Path, epoch: u64, amount: f64, deposit: f64, p
     Ok(())
 }
 
-/// Whether `extra` more fits under the key's cap for the epoch `all` holds the lines of: every passed line signed for
-/// it counts, claimed or not, or the contract's `spent` plus the unclaimed ones if that is more (lines paid that this
-/// file doesn't hold). A line past the cap is one the contract will never pay.
+/// Whether `extra` more fits under the key's cap for the epoch `all` holds the lines of: every line signed for it
+/// counts, passed or failed, claimed or not, or the contract's `spent` plus the unclaimed ones if that is more (lines
+/// paid that this file doesn't hold). A failed line counts because past the free-failure cap it is charged like a
+/// passed one; a free one only holds room it never spends. A line past the cap is one the contract will never pay.
 fn within_cap(all: &[Receipt], spent: f64, cap: f64, extra: f64) -> Result<(), String> {
-    let signed: f64 = all.iter().filter(|r| r.passed).map(|r| r.amount).sum();
-    let pending: f64 = all.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum();
+    let signed: f64 = all.iter().map(|r| r.amount).sum();
+    let pending: f64 = all.iter().filter(|r| !r.claimed).map(|r| r.amount).sum();
     if signed.max(spent + pending) + extra > cap + 1e-9 {
         return Err(format!("this would pass the key's cap of {cap} USDC for today"));
     }
     Ok(())
 }
 
-/// Writes one line, with `LEDGER` held: a passed one only within the cap and the deposit, counting every other
-/// call's place.
+/// Writes one line, with `LEDGER` held, at its real amount whether it passed or failed, and only within the cap and
+/// the deposit, counting every other call's place: a failed line past the free-failure cap is charged in full.
 #[allow(clippy::too_many_arguments)]
 fn write_line(
     agent: u32,
@@ -2100,15 +2956,13 @@ fn write_line(
     let mut all = receipts(agent, epoch)?;
     {
         let places = held();
-        if passed {
-            within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + amount)?;
-            covered_by(&dir().join("receipts"), epoch, amount, deposit, &places)?;
-        }
+        within_cap(&all, spent, cap, places.get(&(agent, epoch)).copied().unwrap_or(0.0) + amount)?;
+        covered_by(&dir().join("receipts"), epoch, amount, deposit, &places)?;
     }
     let r = Receipt {
         index: all.len() as u64,
         route_id: format!("remote:{entry:#x}"),
-        amount: if passed { amount } else { 0.0 },
+        amount,
         passed,
         claimed: false,
         at: store::now(),
@@ -2116,16 +2970,14 @@ fn write_line(
         holders: Some(holders),
     };
     all.push(r.clone());
-    // A passed line is written only within the cap as it stands now (a failed one adds nothing, and an owner may
-    // have lowered the cap under lines signed before).
-    if passed {
-        sut_always_less_than_or_equal_to!(
-            all.iter().filter(|r| r.passed).map(|r| r.amount).sum::<f64>(),
-            cap + 1e-9,
-            "a passed line never takes the epoch's signed total past the key's cap",
-            &serde_json::json!({ "agent": agent, "epoch": epoch })
-        );
-    }
+    // A line is written only within the cap as it stands now (an owner may have lowered the cap under lines signed
+    // before; a line kept from before failed lines carried their amount adds nothing).
+    sut_always_less_than_or_equal_to!(
+        all.iter().map(|r| r.amount).sum::<f64>(),
+        cap + 1e-9,
+        "a line never takes the epoch's signed total past the key's cap",
+        &serde_json::json!({ "agent": agent, "epoch": epoch, "passed": passed })
+    );
     store::write_json(&receipts_path(agent, epoch), &unbrowse_files::RECEIPTS, &all)?;
     Ok(r)
 }
@@ -2151,12 +3003,191 @@ pub fn line_leaf(l: &LeanSettlement::Line) -> FixedBytes<32> {
     keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed)).abi_encode_params()))
 }
 
-/// One line as a batch of one, the one way Settlement takes a single line (`claimBatch`).
-macro_rules! one_line {
-    ($s:expr, $v:expr, $sig:expr, $l:expr, $proof:expr) => {
-        $s.claimBatch(vec![$v.clone()], vec![$sig.clone()], vec![$l.clone()], vec![$proof.to_vec()])
+/// Submits this node's own passed, unclaimed lines on `entry` in agent `agent`'s stream for `epoch` as checks (R6.29):
+/// each through the court's `check`, which claims it for its payees exactly as a claim does and counts it as this
+/// wallet's check on the entry's route, carrying the entry's signed listing `listing` and its terms in full, so the
+/// contract reads the listed price from them. A line under that price, or one the court refuses, is left for the
+/// ordinary claim pass. Answers the last transaction sent.
+pub async fn check_lines(
+    chain: &Chain,
+    keys: &(dyn KeyStore + Sync),
+    agent: u32,
+    epoch: u64,
+    entry: FixedBytes<32>,
+    listing: &crate::listing::SignedListing,
+) -> Result<Option<String>, String> {
+    let _claiming = CLAIMING.lock().await;
+    let d = chain.deployed()?;
+    let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
+    let lines: Vec<Receipt> = receipts(agent, epoch)?.into_iter().take(run.lines.len()).collect();
+    let p = as_signer(owner_signer(keys)?).await?;
+    let me = p.default_signer_address();
+    // The court takes a check only from its line's payer (§73.6 item 5). Lines paid from the owner's wallet's deposit
+    // (spec §76.1 item 1.7) are claimed by the ordinary pass instead, and count as no check of this node's.
+    if run.voucher.payer != me {
+        return Ok(None);
+    }
+    let st = RouteStakes::new(stakes_of(&p, &d).await?, &p);
+    let court = FraudCourt::new(st.court().call().await.map_err(|e| e.to_string())?, &p);
+    let terms = alloy::primitives::Bytes::from(listing.terms_bytes());
+    let l = FraudCourt::Listing {
+        routeId: listing.route_id.clone(),
+        site: listing.site.clone(),
+        contentId: listing.content_id.clone(),
+        agentId: listing.agent_id.clone(),
+        version: listing.version,
+        supersedes: listing.supersedes.clone().unwrap_or_default(),
+        terms: listing.terms_hash(),
     };
+    let lsig = sig_bytes(&listing.sig)?;
+    let price = court.listedPrice(entry, l.clone(), lsig.clone(), terms.clone()).call().await.map_err(|e| format!("the entry's signed listing lists no price a check can be held to: {e}"))?;
+    // This wallet links its own payer wallet to itself: the payer is the staker (§73.5 item 5).
+    let digest = st.payerDigest(me, me).call().await.map_err(|e| e.to_string())?;
+    let staker_sig = alloy::primitives::Bytes::from(owner_signer(keys)?.sign_hash_sync(&digest).map_err(|e| e.to_string())?.as_bytes().to_vec());
+    let v = &run.voucher;
+    let fv = FraudCourt::Voucher { payer: v.payer, agent: v.agent, epoch: v.epoch, cumulative: v.cumulative, lines: v.lines, passedLines: v.passedLines, receiptsRoot: v.receiptsRoot };
+    let mut tx = None;
+    let mut done = Vec::new();
+    for i in 0..lines.len() {
+        let r = &run.lines[i];
+        if !lines[i].passed || lines[i].claimed || r.entryId != entry || r.amount < price {
+            continue;
+        }
+        let fl = FraudCourt::Line { index: r.index, entryId: r.entryId, amount: r.amount, passed: r.passed, holders: r.holders.clone() };
+        let call = court.check(fv.clone(), run.sig.clone(), fl, run.proofs[i].clone(), me, staker_sig.clone(), l.clone(), lsig.clone(), terms.clone());
+        if call.call().await.is_err() {
+            continue;
+        }
+        tx = Some(send!(call, "checking the route"));
+        done.push(i);
+    }
+    edit_receipts(agent, epoch, |all| {
+        for &i in &done {
+            if let Some(r) = all.get_mut(i) {
+                r.claimed = true;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(tx)
 }
+
+/// One claim transaction: its lines, each with its voucher, signature and proof, and the signed listings it shows
+/// for entries no claim has credited yet. Sent as `claimBatch` when it shows none, else as `Listings.showAndClaim`,
+/// which credits each entry to the earliest listing shown of its body (R2.18) and then claims the lines; each listing
+/// carries its terms in full, so a line paying another identity's entry at least its listed price is also its payer's
+/// check (R6.29). Whoever sends it pays its gas; it pays whom the lines name.
+#[derive(Clone, Default)]
+pub(crate) struct Claim {
+    vs: Vec<LeanSettlement::Voucher>,
+    sigs: Vec<Bytes>,
+    lines: Vec<LeanSettlement::Line>,
+    proofs: Vec<Vec<FixedBytes<32>>>,
+    shown: Vec<ListingsDigest::Shown>,
+    terms: Vec<Bytes>,
+}
+
+impl Claim {
+    fn push(&mut self, v: &LeanSettlement::Voucher, sig: &Bytes, l: &LeanSettlement::Line, proof: &[FixedBytes<32>]) {
+        self.vs.push(v.clone());
+        self.sigs.push(sig.clone());
+        self.lines.push(l.clone());
+        self.proofs.push(proof.to_vec());
+    }
+
+    /// A claim of one line.
+    fn one(v: &LeanSettlement::Voucher, sig: &Bytes, l: &LeanSettlement::Line, proof: &[FixedBytes<32>]) -> Claim {
+        let mut c = Claim::default();
+        c.push(v, sig, l, proof);
+        c
+    }
+
+    /// Adds, for each entry its lines pay that no claim has credited yet, the signed listing this node holds for it:
+    /// its own, or the one it fetched the body under (`listing::held_listing`). An entry it holds none for is left as
+    /// it is, and a line on it is refused (`UnknownEntry`) like any line the chain won't pay.
+    async fn showing(mut self, chain: &Chain, p: &impl Provider, d: &Deployment) -> Result<Claim, String> {
+        let s = LeanSettlement::new(d.settlement, p);
+        let mut seen = std::collections::BTreeSet::new();
+        for l in &self.lines {
+            if !seen.insert(l.entryId) {
+                continue;
+            }
+            if s.entry(l.entryId).call().await.map_err(|e| e.to_string())?.contributor != Address::ZERO {
+                continue;
+            }
+            let Some(held) = crate::listing::held_listing(chain, l.entryId) else { continue };
+            self.shown.push(held.shown()?);
+            self.terms.push(Bytes::from(held.listing.terms_bytes()));
+        }
+        Ok(self)
+    }
+
+    fn listings_voucher(v: &LeanSettlement::Voucher) -> ListingsDigest::Voucher {
+        ListingsDigest::Voucher { payer: v.payer, agent: v.agent, epoch: v.epoch, cumulative: v.cumulative, lines: v.lines, passedLines: v.passedLines, receiptsRoot: v.receiptsRoot }
+    }
+
+    fn listings_line(l: &LeanSettlement::Line) -> ListingsDigest::Line {
+        ListingsDigest::Line { index: l.index, entryId: l.entryId, amount: l.amount, passed: l.passed, holders: l.holders.clone() }
+    }
+
+    /// Whether the chain would take it now.
+    async fn takes<P: Provider + Clone>(&self, p: &P, d: &Deployment) -> bool {
+        if self.shown.is_empty() {
+            return LeanSettlement::new(d.settlement, p).claimBatch(self.vs.clone(), self.sigs.clone(), self.lines.clone(), self.proofs.clone()).call().await.is_ok();
+        }
+        let Ok(at) = listings_of(p, d).await else { return false };
+        ListingsDigest::new(at, p)
+            .showAndClaim(
+                self.shown.clone(),
+                self.terms.clone(),
+                self.vs.iter().map(Self::listings_voucher).collect(),
+                self.sigs.clone(),
+                self.lines.iter().map(Self::listings_line).collect(),
+                self.proofs.clone(),
+            )
+            .call()
+            .await
+            .is_ok()
+    }
+
+    /// Whether `me` can pay its gas now.
+    async fn fits<P: Provider + Clone>(&self, p: &P, d: &Deployment, me: Address) -> Result<(), String> {
+        if self.shown.is_empty() {
+            return can_send(&LeanSettlement::new(d.settlement, p).claimBatch(self.vs.clone(), self.sigs.clone(), self.lines.clone(), self.proofs.clone()), me).await;
+        }
+        let at = listings_of(p, d).await?;
+        let ls = ListingsDigest::new(at, p);
+        let call = ls.showAndClaim(
+            self.shown.clone(),
+            self.terms.clone(),
+            self.vs.iter().map(Self::listings_voucher).collect(),
+            self.sigs.clone(),
+            self.lines.iter().map(Self::listings_line).collect(),
+            self.proofs.clone(),
+        );
+        can_send(&call, me).await
+    }
+
+    /// Sends it, signed and paid for by `p`'s key.
+    async fn send<P: Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone>(&self, p: &P, d: &Deployment, what: &str) -> Result<String, String> {
+        if self.shown.is_empty() {
+            return Ok(send!(LeanSettlement::new(d.settlement, p).claimBatch(self.vs.clone(), self.sigs.clone(), self.lines.clone(), self.proofs.clone()), what));
+        }
+        let at = listings_of(p, d).await?;
+        let ls = ListingsDigest::new(at, p);
+        let call = ls.showAndClaim(
+            self.shown.clone(),
+            self.terms.clone(),
+            self.vs.iter().map(Self::listings_voucher).collect(),
+            self.sigs.clone(),
+            self.lines.iter().map(Self::listings_line).collect(),
+            self.proofs.clone(),
+        );
+        sut_reachable!("a claim showed the signed listing of an entry no claim had credited", &serde_json::json!({ "listings": self.shown.len() }));
+        Ok(send!(call, format!("{what}, showing {} listing{} at its first claim", self.shown.len(), if self.shown.len() == 1 { "" } else { "s" })))
+    }
+}
+
 
 /// The key the contract marks a claimed line spent under (`spentLine`).
 pub fn spent_key(v: &LeanSettlement::Voucher, leaf: FixedBytes<32>) -> FixedBytes<32> {
@@ -2175,15 +3206,23 @@ pub fn proves(root: FixedBytes<32>, leaf: FixedBytes<32>, proof: &[FixedBytes<32
 mod typed {
     alloy::sol! {
         /// The running voucher as EIP-712 types it; the same struct as the contract's `Voucher`.
-        struct Voucher { address payer; address agent; uint64 epoch; uint256 cumulative; bytes32 receiptsRoot; }
+        struct Voucher { address payer; address agent; uint64 epoch; uint256 cumulative; uint64 lines; uint64 passedLines; bytes32 receiptsRoot; }
     }
 }
 
 /// The EIP-712 digest the agent key signs for a running voucher: the contract's `voucherDigest`, computed here.
 pub fn voucher_digest(d: &Deployment, v: &LeanSettlement::Voucher) -> FixedBytes<32> {
     use alloy::sol_types::SolStruct;
-    typed::Voucher { payer: v.payer, agent: v.agent, epoch: v.epoch, cumulative: v.cumulative, receiptsRoot: v.receiptsRoot }
-        .eip712_signing_hash(&domain(d))
+    typed::Voucher {
+        payer: v.payer,
+        agent: v.agent,
+        epoch: v.epoch,
+        cumulative: v.cumulative,
+        lines: v.lines,
+        passedLines: v.passedLines,
+        receiptsRoot: v.receiptsRoot,
+    }
+    .eip712_signing_hash(&domain(d))
 }
 
 /// Sorted-pair Merkle tree over already-hashed leaves (OpenZeppelin's MerkleProof convention). Returns the root
@@ -2225,6 +3264,16 @@ pub struct Running {
     pub proofs: Vec<Vec<FixedBytes<32>>>,
 }
 
+/// The running voucher over `lines`, unsigned. Its total is every line's own units, failed lines included, so it
+/// covers each line it signs, and a failed line past the free-failure cap can be charged (R4.22); a free failure is
+/// never charged, because the contract takes a failed line only past the cap. It counts every line and the passed
+/// ones (R3.13), the counts the contract judges the cap by (R4.21).
+pub fn voucher_over(payer: Address, agent: Address, epoch: u64, lines: &[LeanSettlement::Line], root: FixedBytes<32>) -> LeanSettlement::Voucher {
+    let cumulative = lines.iter().fold(U256::ZERO, |t, l| t.saturating_add(l.amount));
+    let passed = lines.iter().filter(|l| l.passed).count();
+    LeanSettlement::Voucher { payer, agent, epoch, cumulative, lines: lines.len() as u64, passedLines: passed as u64, receiptsRoot: root }
+}
+
 /// Signs the agent's running voucher for `epoch`, over the lines written so far: one written since waits for the
 /// next voucher. Every line names its holders as it is written; one kept from before names none, as it always did.
 pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64) -> Result<Option<Running>, String> {
@@ -2233,13 +3282,11 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
     if receipts.is_empty() {
         return Ok(None);
     }
-    let me = owner_signer(keys)?.address();
+    let me = payer_of(keys, agent, epoch)?;
     let agent_key = agent_signer(keys, agent)?;
     let lines: Vec<_> = receipts.iter().map(|r| line_of(r, d.usdc_decimals)).collect();
     let (root, proofs) = merkle(&lines.iter().map(line_leaf).collect::<Vec<_>>());
-    // The total of the lines' own units, so the voucher always covers every line it signs.
-    let cumulative = lines.iter().filter(|l| l.passed).fold(U256::ZERO, |t, l| t.saturating_add(l.amount));
-    let voucher = LeanSettlement::Voucher { payer: me, agent: agent_key.address(), epoch, cumulative, receiptsRoot: root };
+    let voucher = voucher_over(me, agent_key.address(), epoch, &lines, root);
     let sig = agent_key.sign_hash_sync(&voucher_digest(&d, &voucher)).map_err(|e| e.to_string())?;
     Ok(Some(Running { voucher, sig: Bytes::from(sig.as_bytes().to_vec()), lines, proofs }))
 }
@@ -2267,13 +3314,13 @@ impl ClaimGas {
 
 /// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
-/// it). One contributor whose bond is short and one server: about 299,100 gas for 1 line, 781,000 for 10 and
-/// 2,415,200 for 40 (54,260 a line past the first). Ten contributors, each short of its bond, and one server: about
-/// 1,486,800 for 10 lines, some 78,000 for each wallet past the first two. The forge gas report's 64-line batch agrees: 67,903 a line inside
-/// the call, with a server each (`test_claimBatch_64LinesWithAServerFitWellUnderABlock`). An earner's very first claim
-/// writes its storage fresh and costs about 170,000 more, once ever; the model leaves that out, and the write's own
-/// estimate, checked as it is sent, shrinks a batch that can't pay for it (`claim`).
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 100_000, line: 56_000, earner: 78_000 };
+/// it). One contributor whose bond is full and one server, each line counted by the free-failure cap
+/// (`FailureCap.count`): about 271,500 gas for 1 line, 777,800 for 10 and 2,516,200 for 40 (58,200 a line past the
+/// twentieth). Ten contributors and one server: about 1,507,800 for 10 lines, some 79,500 for each wallet past the
+/// first two (1 November 2026). An earner's very first claim writes its storage fresh and costs about 270,000 more,
+/// once ever; the model leaves that out, and the write's own estimate, checked as it is sent, shrinks a batch that
+/// can't pay for it (`claim`). A first claim that shows a listing (`showAndClaim`) costs more again, once a body.
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 55_000, line: 58_300, earner: 79_500 };
 
 /// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
 /// is counted as a wallet of its own though two may share a contributor, so this is never below the true number.
@@ -2325,8 +3372,7 @@ pub fn claim_reserve(price: u128) -> U256 {
     U256::from(price) * U256::from(CLAIM_GAS.of(CLAIM_BATCH, 2)) * U256::from(2u64)
 }
 
-/// How many of `lines` the next claim `p` signs may carry: on a live network, what the signer's gas pays for (a claim
-/// is never one of the sponsor's three writes), so a short balance sends a smaller batch rather than none; an error
+/// How many of `lines` the next claim `p` signs may carry: on a live network, what the signer's gas pays for, so a short balance sends a smaller batch rather than none; an error
 /// saying where to get gas when it can't pay for one. The devnet's Anvil tops the signer up, so a full batch there.
 async fn claim_size(p: &impl Provider, me: Address, _d: &Deployment, lines: &[LeanSettlement::Line]) -> Result<usize, String> {
     let Some(l) = live() else { return Ok(CLAIM_BATCH.min(lines.len())) };
@@ -2337,6 +3383,44 @@ async fn claim_size(p: &impl Provider, me: Address, _d: &Deployment, lines: &[Le
         0 => Err(needs_gas(l.net, me, have, U256::from(price) * U256::from(CLAIM_GAS.of(1, first(1))) * U256::from(2u64))),
         n => Ok(n),
     }
+}
+
+/// The unsettled lines a claim sends: every passed one, and the first `charge` failed ones, the failures past the
+/// payer's free-failure cap. Which failures are charged is the payer's to pick: the contract charges only how many are
+/// past the cap, whichever they are, so the oldest go.
+fn chargeable(unsettled: &[Receipt], charge: usize) -> Vec<Receipt> {
+    let mut failed = 0;
+    unsettled
+        .iter()
+        .filter(|r| {
+            r.passed || {
+                failed += 1;
+                failed <= charge
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// The free-failure cap's address (`LeanSettlement.failures`).
+async fn failure_cap(p: &impl Provider, settlement: Address) -> Result<Address, String> {
+    LeanSettlement::new(settlement, p).failures().call().await.map_err(|e| e.to_string())
+}
+
+/// How many of `v`'s payer's failed lines a claim under `v` may charge now (`FailureCap.chargeableFailures`, at
+/// Settlement's `failures()`), counting `v`'s own counts as the claim would.
+async fn chargeable_failures(p: &impl Provider, settlement: Address, v: &LeanSettlement::Voucher) -> Result<U256, String> {
+    let cap = failure_cap(p, settlement).await?;
+    FailureCap::new(cap, p).chargeableFailures(v.payer, v.agent, v.epoch, v.lines, v.passedLines).call().await.map_err(|e| e.to_string())
+}
+
+/// Whether one more failed line of `payer` in a voucher for `epoch` would be free by the counts claimed so far
+/// (`FailureCap.failFree`, R4.21): what a server reads before it releases a body (R7.5).
+pub async fn fail_free(chain: &Chain, payer: Address, epoch: u64) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let cap = failure_cap(&p, d.settlement).await?;
+    FailureCap::new(cap, &p).failFree(payer, epoch).call().await.map_err(|e| e.to_string())
 }
 
 /// The lines this node already said the chain won't pay, so each is told once (`claim`).
@@ -2356,7 +3440,21 @@ static UNPAYABLE: Mutex<std::collections::BTreeSet<(u32, u64, u64)>> = Mutex::ne
 pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64, when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
     let d = chain.deployed()?;
-    let open: Vec<Receipt> = receipts(agent, epoch)?.into_iter().filter(|r| r.passed && !r.claimed).collect();
+    let unsettled: Vec<Receipt> = receipts(agent, epoch)?.into_iter().filter(|r| !r.claimed).collect();
+    if unsettled.is_empty() {
+        return Ok(None);
+    }
+    let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
+    let v = &run.voucher;
+    // How many failed lines the chain would charge now, counting this voucher's counts: none while the payer is within
+    // its cap, so a stream of free failures sends nothing.
+    let charge = if unsettled.iter().any(|r| !r.passed) {
+        let read = ProviderBuilder::new().connect_http(url());
+        usize::try_from(chargeable_failures(&read, d.settlement, v).await?).unwrap_or(usize::MAX)
+    } else {
+        0
+    };
+    let open: Vec<Receipt> = chargeable(&unsettled, charge);
     if open.is_empty() {
         return Ok(None);
     }
@@ -2365,23 +3463,30 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
         let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
         let price = read.get_gas_price().await.map_err(|e| e.to_string())?;
         let owed: Vec<_> = open.iter().map(|r| line_of(r, d.usdc_decimals)).collect();
-        let due = claim_due(open.len(), earners(&owed), open.iter().map(|r| r.amount).sum(), price, share, epoch < now);
-        // Passed lines are claimed within their window: waiting for gas never holds back a stream whose epoch is over,
-        // which has one epoch of its window left.
-        sut_always!(due || epoch >= now, "a stream whose epoch has closed is never held back for its gas", &serde_json::json!({ "agent": agent, "epoch": epoch, "now": now, "lines": open.len() }));
+        let worth = claim_due(open.len(), earners(&owed), open.iter().map(|r| r.amount).sum(), price, share, epoch < now);
+        // Each payee claims its own lines (R3.22): the serving node claims the lines it served as soon as they are
+        // worth its gas (`claim_owed`). The payer's claim is the backstop, sent once the stream's window is half over
+        // (`backstop_due`), for whatever no payee claimed: the lines that pay a wallet that only earns and has no gas,
+        // whose first claim carries its listing (`showAndClaim`, spec §76 item 2), and lines whose receipt never
+        // reached their payee.
+        let at = chain_time(chain).await?;
+        let due = worth && backstop_due(epoch, at);
+        // Passed lines are claimed within their window: the backstop never holds back a stream past half its last epoch.
+        sut_always!(due || !backstop_due(epoch, at), "a stream past its backstop is never held back for its gas", &serde_json::json!({ "agent": agent, "epoch": epoch, "now": now, "lines": open.len() }));
         if !due {
-            sut_reachable!("a claim waited until its lines were worth their gas", &serde_json::json!({ "agent": agent, "epoch": epoch, "lines": open.len() }));
+            sut_reachable!("a payer's claim waited for its payees to claim first", &serde_json::json!({ "agent": agent, "epoch": epoch, "lines": open.len() }));
             return Ok(None);
         }
     }
-    let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
     let lines: Vec<Receipt> = receipts(agent, epoch)?.into_iter().take(run.lines.len()).collect();
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let s = LeanSettlement::new(d.settlement, &p);
-    let v = &run.voucher;
     let (mut todo, mut spent, mut refused) = (Vec::new(), Vec::new(), Vec::new());
-    let open: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].passed && !lines[i].claimed).collect();
+    let picked: std::collections::BTreeSet<u64> = open.iter().map(|r| r.index).collect();
+    // Passed lines first, then the failed ones past the cap: a batch takes the voucher's counts on its first line.
+    let mut open: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].claimed && picked.contains(&lines[i].index)).collect();
+    open.sort_by_key(|&i| !lines[i].passed);
     let paid = s.claimedOf(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?;
     let cap = s.termsFor(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?.capPerEpoch;
     // A line draws on the payer's whole deposit.
@@ -2400,14 +3505,15 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             }
         } else if l.amount > room {
             // The deposit may grow again before the window closes: left for a later try.
-        } else if l.amount <= under_cap && l.amount <= under_voucher && one_line!(s, v, run.sig, l, run.proofs[i]).call().await.is_ok() {
+        } else if l.amount <= under_cap && l.amount <= under_voucher && Claim::one(v, &run.sig, l, &run.proofs[i]).showing(chain, &p, &d).await?.takes(&p, &d).await {
             room -= l.amount;
             under_cap -= l.amount;
             under_voucher -= l.amount;
             todo.push(i);
-        } else {
+        } else if l.passed {
             refused.push(i);
         }
+        // A failed line the chain no longer charges (another claim took the payer's excess first) is free: left alone.
     }
     // Only the lines this pass settled change, in the file as it stands now.
     let mark = |settled: &[usize]| {
@@ -2424,12 +3530,11 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     tell_unpayable(agent, epoch, &refused.iter().map(|&i| &lines[i]).collect::<Vec<_>>());
     let (mut tx, mut claimed, mut total, mut failed) = (None, 0usize, 0.0, None);
     let batch_of = |part: &[usize]| {
-        s.claimBatch(
-            part.iter().map(|_| v.clone()).collect(),
-            part.iter().map(|_| run.sig.clone()).collect(),
-            part.iter().map(|&i| run.lines[i].clone()).collect(),
-            part.iter().map(|&i| run.proofs[i].clone()).collect(),
-        )
+        let mut c = Claim::default();
+        for &i in part {
+            c.push(v, &run.sig, &run.lines[i], &run.proofs[i]);
+        }
+        c.showing(chain, &p, &d)
     };
     let mut rest = &todo[..];
     while !rest.is_empty() {
@@ -2443,17 +3548,15 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
                 break;
             }
         };
-        while size > 1 && can_send(&batch_of(&rest[..size]), me).await.is_err() {
+        while size > 1 && batch_of(&rest[..size]).await?.fits(&p, &d, me).await.is_err() {
             size /= 2;
         }
         let (batch, after) = rest.split_at(size);
         rest = after;
-        let whole: Vec<Vec<usize>> = if batch_of(batch).call().await.is_ok() { vec![batch.to_vec()] } else { batch.iter().map(|&i| vec![i]).collect() };
+        let whole: Vec<Vec<usize>> = if batch_of(batch).await?.takes(&p, &d).await { vec![batch.to_vec()] } else { batch.iter().map(|&i| vec![i]).collect() };
         for part in whole {
-            let sent: Result<String, String> = async {
-                Ok(if part.len() == 1 { send!(batch_of(&part), "claiming a line") } else { send!(batch_of(&part), "claiming") })
-            }
-            .await;
+            let c = batch_of(&part).await?;
+            let sent = c.send(&p, &d, if part.len() == 1 { "claiming a line" } else { "claiming" }).await;
             match sent {
                 Ok(t) => {
                     mark(&part)?;
@@ -2524,6 +3627,12 @@ pub struct PaidLine {
     pub agent: Address,
     pub epoch: u64,
     pub cumulative: U256,
+    /// The voucher's counts (R3.13): every line so far, and the passed ones. A line kept from before vouchers counted
+    /// them has none, and its old signature no longer checks.
+    #[serde(default)]
+    pub lines: u64,
+    #[serde(default)]
+    pub passed_lines: u64,
     pub receipts_root: FixedBytes<32>,
     pub signature: Bytes,
     pub index: U256,
@@ -2543,6 +3652,8 @@ impl PaidLine {
             agent: v.agent,
             epoch: v.epoch,
             cumulative: v.cumulative,
+            lines: v.lines,
+            passed_lines: v.passedLines,
             receipts_root: v.receiptsRoot,
             signature: run.sig.clone(),
             index: l.index,
@@ -2555,7 +3666,15 @@ impl PaidLine {
     }
 
     pub fn voucher(&self) -> LeanSettlement::Voucher {
-        LeanSettlement::Voucher { payer: self.payer, agent: self.agent, epoch: self.epoch, cumulative: self.cumulative, receiptsRoot: self.receipts_root }
+        LeanSettlement::Voucher {
+            payer: self.payer,
+            agent: self.agent,
+            epoch: self.epoch,
+            cumulative: self.cumulative,
+            lines: self.lines,
+            passedLines: self.passed_lines,
+            receiptsRoot: self.receipts_root,
+        }
     }
 
     pub fn line(&self) -> LeanSettlement::Line {
@@ -2608,14 +3727,14 @@ pub async fn check_stream(chain: &Chain, lines: &[PaidLine]) -> Result<(), Strin
     check_agent(chain, first.payer, first.agent).await
 }
 
-/// How long into the last epoch of a served line's window its serving node waits for the payer's claim before
-/// claiming the line itself: half of it, which leaves the other half before the window closes.
-const SERVED_WAIT: u64 = EPOCH / 2;
+/// How long into the last epoch of a line's window its payer waits for the payees to claim before claiming what they
+/// left itself: half of it, which leaves the other half before the window closes.
+const BACKSTOP_WAIT: u64 = EPOCH / 2;
 
-/// Whether a served line of `epoch` is the serving node's to claim at chain time `at`: once its window's last epoch
-/// is `SERVED_WAIT` old.
-fn served_due(epoch: u64, at: u64) -> bool {
-    at >= epoch.saturating_add(1).saturating_mul(EPOCH).saturating_add(SERVED_WAIT)
+/// Whether a payer's line of `epoch` is the payer's to claim at chain time `at`: once its window's last epoch is
+/// `BACKSTOP_WAIT` old. Before then the line is its payees' to claim (R3.22).
+fn backstop_due(epoch: u64, at: u64) -> bool {
+    at >= epoch.saturating_add(1).saturating_mul(EPOCH).saturating_add(BACKSTOP_WAIT)
 }
 
 fn owed_path() -> PathBuf {
@@ -2655,23 +3774,29 @@ fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
 /// claim with the newer voucher pays it. Lines that pass alone but not together (between them they pass their
 /// voucher or the payer's deposit) are claimed one by one, so none holds up the others.
 ///
-/// The payer's own claim pays these lines, and its node sends it once its stream is over (`claim`), so the serving
-/// node's claim is the line's backstop: unless the owner asks for it now, it waits until the line's window is half
-/// over (`SERVED_WAIT`), and pays gas only for lines the payer left. Batches are sized to the node's gas as the payer's
-/// are.
+/// Each payee claims its own lines (R3.22): this is the serving node's claim of what it served, sent as soon as the
+/// lines are worth its gas (`claim_due`). A line on an entry no claim has credited yet carries the signed listing this
+/// node holds for it (`Claim::showing`, `Listings.showAndClaim`). The payer's own claim is the backstop, once the
+/// window is half over (`backstop_due`). Batches are sized to the node's gas as the payer's are.
 pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
     let all: Vec<PaidLine> = store::read_json_strict(&owed_path(), &unbrowse_files::OWED)?;
     if all.is_empty() {
         return Ok(None);
     }
-    if let ClaimWhen::Worth(_) = when {
-        let at = chain_time(chain).await?;
-        if !all.iter().any(|o| served_due(o.epoch, at)) {
+    let d = chain.deployed()?;
+    if let ClaimWhen::Worth(share) = when {
+        // The lines this node served are its own to claim (R3.22), as soon as they are worth their gas, or whatever they
+        // pay once their window is closing.
+        let read = ProviderBuilder::new().connect_http(url());
+        let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
+        let price = read.get_gas_price().await.map_err(|e| e.to_string())?;
+        let lines: Vec<_> = all.iter().map(PaidLine::line).collect();
+        let pays: f64 = all.iter().map(|o| d.usdc_f(o.amount)).sum();
+        if !claim_due(all.len(), earners(&lines), pays, price, share, all.iter().any(|o| o.epoch < now)) {
             return Ok(None);
         }
     }
-    let d = chain.deployed()?;
     let paid = claim_paid(chain, keys, all, "claiming served calls").await?;
     forget_owed(&paid.gone.iter().copied().chain(paid.claimed.iter().map(owed_key)).collect::<Vec<_>>())?;
     if let (None, Some(e)) = (&paid.tx, paid.failed) {
@@ -2735,12 +3860,26 @@ async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLi
     let s = LeanSettlement::new(d.settlement, &p);
     let now: u64 = s.epoch().call().await.map_err(|e| e.to_string())?;
     let (mut todo, mut gone) = (Vec::new(), Vec::new());
+    // Failed lines each payer may still be charged for, read the first time one of its failed lines comes up: a failed
+    // line within the payer's free-failure cap is never sent (R4.20).
+    let mut charge: std::collections::BTreeMap<Address, U256> = std::collections::BTreeMap::new();
     for o in all {
         let (v, l) = (o.voucher(), o.line());
         let key = spent_key(&v, line_leaf(&l));
         if now > o.epoch.saturating_add(1) || o.epoch > now {
             gone.push(owed_key(&o));
             continue;
+        }
+        if !l.passed {
+            let left = match charge.get(&o.payer) {
+                Some(n) => *n,
+                None => chargeable_failures(&p, d.settlement, &v).await?,
+            };
+            if left.is_zero() {
+                charge.insert(o.payer, left);
+                continue;
+            }
+            charge.insert(o.payer, left - U256::from(1u64));
         }
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
             // Let go of once the claim that spent it is final; until then it is kept, and not sent again.
@@ -2749,18 +3888,17 @@ async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLi
             }
             continue;
         }
-        if one_line!(s, v, o.signature, l, o.proof).call().await.is_ok() {
+        if Claim::one(&v, &o.signature, &l, &o.proof).showing(chain, &p, &d).await?.takes(&p, &d).await {
             todo.push(o);
         }
     }
     let (mut tx, mut claimed, mut failed) = (None, Vec::new(), None);
     let batch_of = |part: &[PaidLine]| {
-        s.claimBatch(
-            part.iter().map(PaidLine::voucher).collect(),
-            part.iter().map(|o| o.signature.clone()).collect(),
-            part.iter().map(PaidLine::line).collect(),
-            part.iter().map(|o| o.proof.clone()).collect(),
-        )
+        let mut c = Claim::default();
+        for o in part {
+            c.push(&o.voucher(), &o.signature, &o.line(), &o.proof);
+        }
+        c.showing(chain, &p, &d)
     };
     let mut rest = &todo[..];
     while !rest.is_empty() {
@@ -2772,14 +3910,14 @@ async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLi
                 break;
             }
         };
-        while size > 1 && can_send(&batch_of(&rest[..size]), me).await.is_err() {
+        while size > 1 && batch_of(&rest[..size]).await?.fits(&p, &d, me).await.is_err() {
             size /= 2;
         }
         let (part, after) = rest.split_at(size);
         rest = after;
-        let batch = batch_of(part);
-        if batch.call().await.is_ok() {
-            let sent: Result<String, String> = async { Ok(send!(batch, what)) }.await;
+        let batch = batch_of(part).await?;
+        if batch.takes(&p, &d).await {
+            let sent = batch.send(&p, &d, what).await;
             match sent {
                 Ok(t) => {
                     tx = Some(t);
@@ -2792,9 +3930,8 @@ async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLi
             }
         } else {
             for o in part {
-                let one = one_line!(s, o.voucher(), o.signature, o.line(), o.proof);
-                let sent: Result<String, String> = async { Ok(send!(one, what)) }.await;
-                if let Ok(t) = sent {
+                let one = Claim::one(&o.voucher(), &o.signature, &o.line(), &o.proof).showing(chain, &p, &d).await?;
+                if let Ok(t) = one.send(&p, &d, what).await {
                     tx = Some(t);
                     claimed.push(o.clone());
                 }
@@ -2806,7 +3943,9 @@ async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all: Vec<PaidLi
 
 /// Withdraws every earning that has vested (§33: earnings vest before they can be drawn), paying it out in USDC.
 /// Earnings still vesting stay in the contract, where a fraud proof can still claw them back.
-pub async fn withdraw_vested(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Option<String>, String> {
+/// Withdraws vested earnings, and with `to` (the owner's linked wallet) sends them on there in the same write: earnings
+/// never wait at the node's address (`rpc::batch`: one transaction where the chain can make one).
+pub async fn withdraw_vested_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option<Address>) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     let me = owner_signer(keys)?.address();
     let p = as_signer(owner_signer(keys)?).await?;
@@ -2815,20 +3954,44 @@ pub async fn withdraw_vested(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Res
     if vested.is_zero() {
         return Ok(None);
     }
-    let tx = send!(s.withdrawVested(), "withdrawing vested earnings");
+    let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawVestedCall {})), vested, to, "withdrawing vested earnings").await?;
     store::log_activity(&Activity {
         at: store::now(),
         who: "Node".into(),
         site: "Settlement".into(),
-        what: "Withdrew vested earnings".into(),
+        what: if to.is_some() { "Withdrew vested earnings to your wallet".into() } else { "Withdrew vested earnings".into() },
         kind: "claim".into(),
         result: "done".into(),
         ms: None,
         unb: Some(d.usdc_f(vested)),
         tx: Some(tx.clone()),
-        note: Some("Paid in USDC from earnings that cleared the §33 vesting window".into()),
+        note: Some(match to {
+            Some(w) => format!("Paid in USDC from earnings that cleared the §33 vesting window, to {w:#x}"),
+            None => "Paid in USDC from earnings that cleared the §33 vesting window".into(),
+        }),
     });
     Ok(Some(tx))
+}
+
+/// Settlement's payout `call` to the node's address, and with `to`, `amount` of it sent on to `to` in the same batch.
+async fn paid_out(
+    p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone),
+    d: &Deployment,
+    call: Bytes,
+    amount: U256,
+    to: Option<Address>,
+    what: &str,
+) -> Result<String, String> {
+    use alloy::sol_types::SolCall;
+    let mut calls = vec![(d.settlement, call)];
+    if let Some(to) = to.filter(|_| !amount.is_zero()) {
+        calls.push((d.usdc, Bytes::from(USDC::transferCall { to, value: amount }.abi_encode())));
+    }
+    let receipts = crate::rpc::batch(p, calls, what).await?;
+    if receipts.iter().any(|r| !r.status()) {
+        return Err(format!("{what} was reverted"));
+    }
+    Ok(tx_hash(receipts.last().ok_or_else(|| format!("{what} sent nothing"))?))
 }
 
 /// What a payer's lines can still be drawn on for: its deposit less any withdrawal it has asked for.
@@ -2861,13 +4024,14 @@ pub async fn board(chain: &Chain) -> Result<Vec<BoardRow>, String> {
     let s = LeanSettlement::new(d.settlement, &p);
     let mut rows: std::collections::HashMap<Address, (u64, u64, f64, std::collections::HashSet<String>)> = Default::default();
     let head = p.get_block_number().await.map_err(|e| e.to_string())?;
-    let listed = settlement_logs(&p, &d, LeanSettlement::EntryListed::SIGNATURE_HASH, d.block, Some(head)).await?;
-    for l in listed {
-        if let Ok(ev) = LeanSettlement::EntryListed::decode_log(&l.inner) {
-            let r = rows.entry(ev.contributor).or_default();
-            r.0 += 1;
-            r.3.insert(ev.domain.clone());
+    for (id, contributor, _) in credited(&p, &d, d.block, Some(head)).await? {
+        let e = s.entry(id).call().await.map_err(|e| e.to_string())?;
+        if e.contributor != contributor {
+            continue;
         }
+        let r = rows.entry(contributor).or_default();
+        r.0 += 1;
+        r.3.insert(format!("{:#x}", e.domainHash));
     }
     let claimed = settlement_logs(&p, &d, LeanSettlement::Claimed::SIGNATURE_HASH, d.block, Some(head)).await?;
     for l in claimed {
@@ -2904,29 +4068,49 @@ pub struct ListedEntry {
     pub live: bool,
 }
 
-/// All entries on the chain, from their listing events enriched with each entry's current state.
-pub async fn listed_entries(chain: &Chain) -> Result<Vec<ListedEntry>, String> {
+/// The entries `Listings` credited from `from` to `to`, each with the contributor its latest credit named, in the
+/// order credited (`Credited`). The chain learns of a listing only at its first claim (R2.18), so this is every entry
+/// some claim has shown, never every listing: listings no claim has shown yet are found between nodes (R2.15).
+async fn credited(p: &impl Provider, d: &Deployment, from: u64, to: Option<u64>) -> Result<Vec<(FixedBytes<32>, Address, (u64, u64))>, String> {
     use alloy::sol_types::SolEvent;
+    let at = listings_of(p, d).await?;
+    let filter = alloy::rpc::types::Filter::new().address(at).event_signature(ListingsDigest::Credited::SIGNATURE_HASH);
+    let mut out: Vec<(FixedBytes<32>, Address, (u64, u64))> = Vec::new();
+    for l in logs(p, filter, from, to).await? {
+        let Ok(ev) = ListingsDigest::Credited::decode_log(&l.inner) else { continue };
+        out.retain(|(e, _, _)| *e != ev.entryId);
+        out.push((ev.entryId, ev.contributor, (l.block_number.unwrap_or(from), l.log_index.unwrap_or(0))));
+    }
+    Ok(out)
+}
+
+/// Every entry a claim has credited on the chain, with its current state, and its site and description from the
+/// signed listing this node holds for it (its own, or one it read from a peer): the chain keeps no description and
+/// only a hash of the site. No listing event is read: a listing writes nothing to the chain (R2.15), so the index is
+/// the credits and the listings nodes spread, not `listEntry`, which this deployment has none of.
+pub async fn listed_entries(chain: &Chain) -> Result<Vec<ListedEntry>, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-
-    let logs = settlement_logs(&p, &d, LeanSettlement::EntryListed::SIGNATURE_HASH, d.block, None).await?;
-
-    // Keep the latest event per entry (a re-listing replaces the old one).
-    let mut by_id: std::collections::HashMap<FixedBytes<32>, (Address, String, String)> = Default::default();
-    for l in logs {
-        let Ok(ev) = LeanSettlement::EntryListed::decode_log(&l.inner) else { continue };
-        by_id.insert(ev.entryId, (ev.contributor, ev.domain.clone(), ev.description.clone()));
-    }
-
     let mut out = Vec::new();
-    for (id, (contributor, domain, description)) in by_id {
+    for (id, _, _) in credited(&p, &d, d.block, None).await? {
         let e = s.entry(id).call().await.map_err(|e| e.to_string())?;
         if e.contributor == Address::ZERO {
             continue;
         }
-        out.push(ListedEntry { entry_id: id, contributor, domain, description, fee: d.usdc_f(e.fee), live: e.live });
+        let Some(l) = crate::listing::held_listing(chain, id) else { continue };
+        if l.listing.site.is_empty() {
+            continue; // a skill: no route to search for
+        }
+        let listed = l.listing.terms.price.units().unwrap_or_default();
+        out.push(ListedEntry {
+            entry_id: id,
+            contributor: e.contributor,
+            domain: l.listing.site.to_ascii_lowercase(),
+            description: l.listing.terms.description.clone(),
+            fee: d.usdc_f(e.fee.max(listed)),
+            live: e.live,
+        });
     }
     Ok(out)
 }
@@ -2936,7 +4120,7 @@ pub async fn entry_by_hash(chain: &Chain, id: FixedBytes<32>) -> Result<Option<(
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let e = LeanSettlement::new(d.settlement, &p).entry(id).call().await.map_err(|e| e.to_string())?;
-    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: d.usdc_f(e.fee), fee_units: e.fee, domain_hash: e.domainHash })))
+    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: d.usdc_f(e.fee), domain_hash: e.domainHash })))
 }
 
 /// The EIP-712 domain the Settlement contract signs under: its name and version, this chain and its own address. A
@@ -3043,8 +4227,13 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
     let to = agreed_block(&p).await?;
     if to > r.to {
         let from = r.to + 1;
+        // An entry is listed on the chain when a claim first shows its signed listing (`Listings.Credited`); its site
+        // and description come from the listing this node holds for it, when it holds one.
+        for (id, contributor, at) in credited(&p, d, from, Some(to)).await? {
+            let (site, what) = crate::listing::held_listing_at(d, id).map(|l| (l.listing.site, l.listing.terms.description)).unwrap_or_default();
+            r.listed.insert(id, (contributor, site, what, at));
+        }
         let wanted = vec![
-            LeanSettlement::EntryListed::SIGNATURE_HASH,
             LeanSettlement::EntryDelisted::SIGNATURE_HASH,
             LeanSettlement::Left::SIGNATURE_HASH,
             LeanSettlement::FeeSet::SIGNATURE_HASH,
@@ -3055,10 +4244,7 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         found.sort_by_key(|l| (l.block_number, l.log_index));
         for l in found {
             let block = l.block_number.unwrap_or(from);
-            let at = (block, l.log_index.unwrap_or(0));
-            if let Ok(ev) = LeanSettlement::EntryListed::decode_log(&l.inner) {
-                r.listed.insert(ev.entryId, (ev.contributor, ev.domain.clone(), ev.description.clone(), at));
-            } else if let Ok(ev) = LeanSettlement::EntryDelisted::decode_log(&l.inner) {
+            if let Ok(ev) = LeanSettlement::EntryDelisted::decode_log(&l.inner) {
                 r.delisted.entry(ev.entryId).or_default().push(block);
             } else if let Ok(ev) = LeanSettlement::Left::decode_log(&l.inner) {
                 r.left.entry(ev.identity).or_default().push(block);
@@ -3222,14 +4408,14 @@ mod tests {
             let agent = agent_signer(keys, 0).unwrap();
             let d = d.clone();
             async move {
-                let line = LeanSettlement::Line { index: U256::from(index), entryId: entry_id("route-rep"), amount: d.fee_units(0.25), passed: true, holders: vec![] };
+                let line = LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-rep"), amount: d.fee_units(0.25), passed: true, holders: vec![] };
                 let leaf = line_leaf(&line);
-                let v = LeanSettlement::Voucher { payer: payer.address(), agent: agent.address(), epoch, cumulative: d.fee_units(0.25) * U256::from(index + 1), receiptsRoot: leaf };
+                let v = LeanSettlement::Voucher { payer: payer.address(), agent: agent.address(), epoch, cumulative: d.fee_units(0.25) * U256::from(index + 1), lines: index + 1, passedLines: index + 1, receiptsRoot: leaf };
                 let sig = agent.sign_hash_sync(&voucher_digest(&d, &v)).unwrap();
                 let p = as_signer(payer).await.unwrap();
                 let s = LeanSettlement::new(d.settlement, &p);
                 async {
-                    let _ = crate::rpc::mined!(one_line!(s, v, Bytes::from(sig.as_bytes().to_vec()), line, Vec::<FixedBytes<32>>::new()), "claiming");
+                    let _ = crate::rpc::mined!(s.claimBatch(vec![v], vec![Bytes::from(sig.as_bytes().to_vec())], vec![line], vec![vec![]]), "claiming");
                     Ok::<(), String>(())
                 }
                 .await
@@ -3244,7 +4430,7 @@ mod tests {
         let payers: Vec<Address> = h.uses.iter().map(|u| u.payer).collect();
         assert_eq!(payers.len(), 2, "two lines paid from deposits: {payers:?}");
         assert!(payers.contains(&h_addr) && payers.contains(&s_addr));
-        assert!(h.uses.iter().all(|u| u.entry == entry_id("route-rep") && (u.amount - 0.25).abs() < 1e-9 && u.epoch == epoch));
+        assert!(h.uses.iter().all(|u| u.entry == test_entry("route-rep") && (u.amount - 0.25).abs() < 1e-9 && u.epoch == epoch));
         assert!(h.uses.iter().any(|u| u.payer == h_addr && u.agent == agent_signer(&honest, 0).unwrap().address()));
         for k in [&honest, &sybil] {
             let key = Link::Key { wallet: owner_address(k).unwrap(), agent: agent_signer(k, 0).unwrap().address() };
@@ -3259,14 +4445,31 @@ mod tests {
 
         // The standings from it: the entry is its route's only one, unverified, with no default.
         let st = standings(d.clone()).await.unwrap();
-        let s = st.of(entry_id("route-rep")).unwrap();
+        let s = st.of(test_entry("route-rep")).unwrap();
         assert!(s.unverified && !s.default && s.live);
 
         // Delisted, it ends; read again, no line is counted twice.
-        delist_entry(&chain, &contributor, "route-rep", "Search items").await.unwrap();
+        delist_entry(&chain, &contributor, test_entry("route-rep"), "Search items").await.unwrap();
         let again = reputation_history(&d).await.unwrap();
         assert_eq!(again.uses.len(), 2);
         assert_eq!(again.entries[0].ended_epoch, Some(current_epoch(&chain).await.unwrap()));
+    }
+
+    /// On mainnet a deploy refuses to stand up its own UNB, pool or USDC, and takes UNB's pool only from the operator's
+    /// machine; the shipped file names neither. Elsewhere nothing changes.
+    #[test]
+    fn a_mainnet_deploy_builds_only_on_the_existing_unb_and_pool() {
+        let net = &arc::ARC_MAINNET;
+        let shipped: NetworkFile = serde_json::from_str(net.file).unwrap();
+        assert_eq!((shipped.existing.unb, shipped.existing.pool), (None, None), "the shipped file names neither");
+        let arcs = Existing { usdc: Some(net.usdc), ..Default::default() };
+        let e = mainnet_guard(net, &arcs, None).unwrap_err();
+        assert!(e.contains("never deploys its own UNB or pool") && e.contains("UNBROWSE_ARC_MAINNET_POOL"), "{e}");
+        let named = Existing { pool: Some(Address::repeat_byte(7)), ..arcs.clone() };
+        assert!(mainnet_guard(net, &named, None).is_ok(), "the pool named on the operator's machine");
+        assert!(mainnet_guard(net, &named, Some(PoolSeed { usdc: 1.0, unb: 1.0 })).unwrap_err().contains("never seeds a pool"));
+        assert!(mainnet_guard(net, &Existing { usdc: None, ..named.clone() }, None).unwrap_err().contains("Arc's own"), "never a test USDC");
+        assert!(mainnet_guard(&arc::ARC_TESTNET, &Existing::default(), None).is_ok(), "the testnet takes stand-ins");
     }
 
     #[test]
@@ -3347,11 +4550,11 @@ mod tests {
         assert!(f.deployment.is_none(), "absent: no deployment recorded");
         assert_eq!(f.registry_from, Some(7));
 
-        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), escrow_wait: ESCROW_WAIT, delegate: Address::repeat_byte(5), chain_id: net.chain_id, block: 9, code: code_hash() };
+        let d = Deployment { usdc: Address::repeat_byte(3), usdc_decimals: 6, unb: Address::repeat_byte(1), pool: Address::repeat_byte(4), settlement: Address::repeat_byte(2), dnssec: Address::repeat_byte(6), escrow_wait: ESCROW_WAIT, chain_id: net.chain_id, block: 9, code: code_hash() };
         let mine = NetworkFile { network: net.name.into(), chain_id: net.chain_id, registry_from: Some(7), deployment: Some(d.clone()), ..Default::default() };
         store::write_json(&home, &unbrowse_files::NETWORK, &mine).unwrap();
         let f = read_network_file(net, &home, shipped).unwrap();
-        assert_eq!(f.deployment.map(|d| (d.settlement, d.delegate, d.block)), Some((d.settlement, d.delegate, 9)), "the owner's copy wins");
+        assert_eq!(f.deployment.map(|d| (d.settlement, d.block)), Some((d.settlement, 9)), "the owner's copy wins");
 
         std::fs::write(&home, r#"{"network":"arc-mainnet","chain_id":5042,"deployment":null}"#).unwrap();
         assert!(read_network_file(net, &home, shipped).unwrap_err().contains("not arc-testnet"));
@@ -3418,9 +4621,13 @@ mod tests {
             Ok(())
         }
         send_usdc(&operator, &d, me, 0.5).await.unwrap();
+        let sent = p.get_transaction_count(me).await.unwrap();
         assert_eq!(top_up(&chain, &node, 0.5, 0.25).await.unwrap(), Some(0.5), "the wallet's USDC becomes the deposit");
         let s = LeanSettlement::new(d.settlement, &p);
         assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(0.5));
+        // One transaction and no approval: Settlement pulled it under the key's EIP-3009 authorisation.
+        assert_eq!(p.get_transaction_count(me).await.unwrap(), sent + 1, "the deposit is one transaction");
+        assert_eq!(USDC::new(d.usdc, &p).allowance(me, d.settlement).call().await.unwrap(), U256::ZERO, "no approval was made");
         assert_eq!(USDC::new(d.usdc, &p).balanceOf(me).call().await.unwrap(), U256::ZERO);
         // At the floor, more USDC in the wallet stays the owner's.
         send_usdc(&operator, &d, me, 2.0).await.unwrap();
@@ -3539,14 +4746,16 @@ mod tests {
         assert_eq!(earners(&[line(a, vec![server]), line(a, vec![server]), line(b, vec![server])]), 3);
     }
 
+    /// Each payee claims its own lines (R3.22): the payer's claim waits for them through half the last epoch of the
+    /// window, and then claims what they left, with half an epoch still to go.
     #[test]
-    fn a_served_line_waits_for_its_payer_through_half_its_last_epoch() {
+    fn a_payers_claim_waits_for_its_payees_through_half_its_last_epoch() {
         let e = 20_000;
         let window_ends = (e + 1 + 1) * EPOCH;
-        assert!(!served_due(e, e * EPOCH + 1), "not in its own epoch, when the payer is still adding to it");
-        assert!(!served_due(e, (e + 1) * EPOCH), "nor as it closes, when the payer's claim goes");
-        assert!(served_due(e, (e + 1) * EPOCH + SERVED_WAIT), "half way through the last epoch of its window");
-        assert!(window_ends - ((e + 1) * EPOCH + SERVED_WAIT) >= EPOCH / 2, "with half an epoch left to claim it");
+        assert!(!backstop_due(e, e * EPOCH + 1), "not in its own epoch, when its payees claim");
+        assert!(!backstop_due(e, (e + 1) * EPOCH), "nor as it closes");
+        assert!(backstop_due(e, (e + 1) * EPOCH + BACKSTOP_WAIT), "half way through the last epoch of its window");
+        assert!(window_ends - ((e + 1) * EPOCH + BACKSTOP_WAIT) >= EPOCH / 2, "with half an epoch left to claim it");
     }
 
     #[test]
@@ -3659,7 +4868,6 @@ mod tests {
         let d = file.deployment.clone().unwrap();
         assert_eq!((d.chain_id, file.chain_id, file.registry_from), (net.chain_id, net.chain_id, network_file(net).unwrap().registry_from));
         assert_eq!((d.usdc, d.usdc_decimals), (net.usdc, 6), "the network's own USDC, its decimals recorded");
-        assert!(!probe.get_code_at(d.delegate).await.unwrap().is_empty(), "the account delegate is deployed beside Settlement");
         println!("deployed UNB {:#x} Settlement {:#x} in block {} for {} USDC of gas", d.unb, d.settlement, d.block, gas_f(funded - probe.get_balance(owner).await.unwrap()));
         assert_eq!(network_file(net).unwrap().deployment.map(|f| f.settlement), Some(d.settlement), "the owner's file is read over the built-in one");
         assert!(deploy_shared(&l, &keys, Some(seed)).await.unwrap_err().contains("already deployed"), "never a second Settlement");
@@ -3750,7 +4958,7 @@ mod tests {
         assert!(s.burnBuffer().call().await.unwrap() > U256::ZERO, "the claims' burn share waits in the buffer for burnBatch");
 
         // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
-        // Settlement and the account delegate is deployed. One that names a token the pool doesn't trade is refused before anything is sent.
+        // the route stakes and Settlement are deployed. One that names a token the pool doesn't trade is refused before anything is sent.
         let mut named = network_file(net).unwrap();
         named.deployment = None;
         named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
@@ -3765,8 +4973,7 @@ mod tests {
         let d2 = on_pool.deployment.unwrap();
         assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
         assert_ne!(d2.settlement, d.settlement);
-        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 2, "only Settlement and the delegate were deployed");
-        assert!(!probe.get_code_at(d2.delegate).await.unwrap().is_empty());
+        assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 2, "only the route stakes and Settlement were deployed");
         assert_eq!(on_pool.existing, named.existing, "the file keeps what it named");
 
         // An RPC that answers as another chain is never taken for the network.
@@ -3899,7 +5106,7 @@ mod tests {
         let l = line_of(&old[0], 6);
         assert_eq!((l.index, l.amount, l.holders.len()), (U256::from(2), U256::from(10_000u64), 0));
         let run = Running {
-            voucher: LeanSettlement::Voucher { payer: Address::ZERO, agent: Address::ZERO, epoch: 1, cumulative: l.amount, receiptsRoot: line_leaf(&l) },
+            voucher: LeanSettlement::Voucher { payer: Address::ZERO, agent: Address::ZERO, epoch: 1, cumulative: l.amount, lines: 1, passedLines: 1, receiptsRoot: line_leaf(&l) },
             sig: Bytes::new(),
             lines: vec![l],
             proofs: vec![vec![]],
@@ -3939,7 +5146,7 @@ mod tests {
                 let home = home.clone();
                 std::thread::spawn(move || {
                     store::use_home(&home);
-                    reserve(agent, epoch, 0.3, 0.0, 1.0, 100.0).ok().map(|p| p.network_line(entry_id("route-a"), None, true).unwrap())
+                    reserve(agent, epoch, 0.3, 0.0, 1.0, 100.0).ok().map(|p| p.network_line(test_entry("route-a"), None, true).unwrap())
                 })
             })
             .collect();
@@ -3950,10 +5157,87 @@ mod tests {
         let mut indexes: Vec<u64> = lines.iter().map(|r| r.index).collect();
         indexes.sort();
         assert_eq!(indexes, [0, 1, 2], "indexes stay dense and unique");
-        // A failed use writes its line at nothing and gives its place back.
-        let failed = reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).unwrap().network_line(entry_id("route-a"), None, false).unwrap();
-        assert!(!failed.passed && failed.amount == 0.0);
-        assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_ok(), "0.9 signed, 0.1 still fits");
+        // A failed use writes its line at its fee: past the free-failure cap it is charged (R4.22), so it keeps its room.
+        let failed = reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).unwrap().network_line(test_entry("route-a"), None, false).unwrap();
+        assert!(!failed.passed && (failed.amount - 0.1).abs() < 1e-9);
+        assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_err(), "1.0 signed, a failure included: nothing more fits");
+    }
+
+    /// A voucher counts every line and the passed ones (R3.13), and its total covers every line, failed ones too, so
+    /// a failure past the free-failure cap can be charged (R4.22).
+    #[test]
+    fn a_voucher_counts_its_lines_and_covers_its_failures() {
+        let l = |index: u64, amount: u64, passed: bool| LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-a"), amount: U256::from(amount), passed, holders: vec![] };
+        let lines = [l(0, 10, true), l(1, 5, false), l(2, 7, true), l(3, 3, false)];
+        let v = voucher_over(Address::repeat_byte(1), Address::repeat_byte(2), 9, &lines, FixedBytes::repeat_byte(3));
+        assert_eq!((v.lines, v.passedLines), (4, 2));
+        assert_eq!(v.cumulative, U256::from(25u64), "the total is every line's, failed ones included");
+        let none = voucher_over(Address::ZERO, Address::ZERO, 9, &[], FixedBytes::ZERO);
+        assert_eq!((none.lines, none.passedLines, none.cumulative), (0, 0, U256::ZERO));
+    }
+
+    /// The node signs the digest the contract checks: the EIP-712 hash of the voucher type with its counts, computed
+    /// here by hand from the contract's type string.
+    #[test]
+    fn the_voucher_digest_is_the_contracts() {
+        use alloy::sol_types::SolValue;
+        let d = Deployment { settlement: Address::repeat_byte(9), chain_id: 5042, ..Default::default() };
+        let v = LeanSettlement::Voucher {
+            payer: Address::repeat_byte(1),
+            agent: Address::repeat_byte(2),
+            epoch: 20_717,
+            cumulative: U256::from(22u64),
+            lines: 3,
+            passedLines: 2,
+            receiptsRoot: FixedBytes::repeat_byte(4),
+        };
+        let typehash = keccak256(b"Voucher(address payer,address agent,uint64 epoch,uint256 cumulative,uint64 lines,uint64 passedLines,bytes32 receiptsRoot)");
+        let strukt = keccak256((typehash, v.payer, v.agent, v.epoch, v.cumulative, v.lines, v.passedLines, v.receiptsRoot).abi_encode_params());
+        let dom = keccak256(
+            (
+                keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256(b"Unbrowse Settlement"),
+                keccak256(b"1"),
+                U256::from(d.chain_id),
+                d.settlement,
+            )
+                .abi_encode_params(),
+        );
+        assert_eq!(voucher_digest(&d, &v), keccak256([&b"\x19\x01"[..], dom.as_slice(), strukt.as_slice()].concat()));
+        let mut fewer = v.clone();
+        fewer.passedLines = 3;
+        assert_ne!(voucher_digest(&d, &fewer), voucher_digest(&d, &v), "the counts are signed");
+    }
+
+    /// A claim sends every passed line and only as many failed ones as the chain says are past the payer's cap,
+    /// oldest first; the rest are free and never sent.
+    #[test]
+    fn a_claim_sends_only_the_failures_past_the_cap() {
+        let r = |index: u64, passed: bool| Receipt { index, ..line(0.1, passed, false) };
+        let all = [r(0, true), r(1, false), r(2, true), r(3, false), r(4, false)];
+        let picked = |n: usize| chargeable(&all, n).iter().map(|r| r.index).collect::<Vec<_>>();
+        assert_eq!(picked(0), [0, 2], "within the cap no failure goes");
+        assert_eq!(picked(1), [0, 1, 2]);
+        assert_eq!(picked(2), [0, 1, 2, 3]);
+        assert_eq!(picked(9), [0, 1, 2, 3, 4]);
+    }
+
+    /// Every entry is a body's (`Listings.entryIdOf`), never a route's: two routes listing one body are one entry, and
+    /// the key a route is staked on is another namespace.
+    #[test]
+    fn an_entry_is_its_bodys() {
+        let id = content_entry_id("sha256:ab");
+        assert_eq!(id, keccak256(b"unbrowse/content/sha256:ab"));
+        assert_ne!(id, entry_id("sha256:ab"), "a route key is another namespace");
+    }
+
+    /// The escrow wait is a deploy-time choice: the network's file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs.
+    #[test]
+    fn the_escrow_wait_is_the_deploys_choice() {
+        assert_eq!(escrow_wait(Some(3)).unwrap(), 3);
+        if std::env::var_os("UNBROWSE_ESCROW_WAIT").is_none() {
+            assert_eq!(escrow_wait(None).unwrap(), ESCROW_WAIT);
+        }
     }
 
     /// A line is filed under the voucher epoch its place was taken in, the one its cap was read for, never under an
@@ -3963,7 +5247,7 @@ mod tests {
         let _home = store::scratch_home("line-epoch");
         let (agent, epoch) = (903, 70_000);
         let place = reserve(agent, epoch, 0.5, 0.0, 10.0, 100.0).unwrap();
-        place.network_line(entry_id("route-a"), None, true).unwrap();
+        place.network_line(test_entry("route-a"), None, true).unwrap();
         assert_eq!(receipts(agent, epoch).unwrap().len(), 1);
         assert!(!receipts_path(agent, 0).exists(), "nothing under epoch 0");
     }
@@ -4123,6 +5407,20 @@ mod tests {
         drop(own);
         let _ = std::fs::remove_dir_all(&scratch);
     }
+    /// The verifier checks a staked route once its stake would lapse within the coming epoch, and a route whose pool
+    /// didn't repay a check's price half as often (R6.27, §73.1 item 3).
+    #[test]
+    fn the_verifier_checks_before_a_lapse_and_backs_off_when_a_check_doesnt_pay() {
+        let st = |lapse: u64| RouteStake { staked: 10.0, lapse, last_check: lapse.saturating_sub(CHECK_EVERY), ..Default::default() };
+        assert!(check_due(&st(0), 7, 0.0, 0.01), "never checked: check");
+        assert!(!check_due(&st(14), 10, 0.05, 0.01), "three epochs left: wait");
+        assert!(check_due(&st(14), 13, 0.05, 0.01), "lapsing at the next close, and the next window's take repays it: check");
+        assert!(!check_due(&st(14), 13, 0.005, 0.01), "the take doesn't repay a check: let it lapse");
+        assert!(!check_due(&st(14), 16, 0.0, 0.01), "lapsed on a quiet route: stays lapsed");
+        assert!(check_due(&st(14), 16, 0.02, 0.01), "lapsed, and the pool would repay a check: check");
+        assert!(!check_due(&RouteStake::default(), 3, 1.0, 0.01), "nothing staked: no check");
+    }
+
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
@@ -4184,10 +5482,10 @@ mod tests {
             let s = LeanSettlement::new(d.settlement, &p);
             let me = owner_address(&keys).unwrap();
             let agent = agent_signer(&keys, 0).unwrap().address();
-            let v = LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: d.fee_units(1.5), receiptsRoot: keccak256(b"receipts") };
+            let v = LeanSettlement::Voucher { payer: me, agent, epoch, cumulative: d.fee_units(1.5), lines: 3, passedLines: 2, receiptsRoot: keccak256(b"receipts") };
             assert_eq!(voucher_digest(&d, &v), s.voucherDigest(v.clone()).call().await.unwrap(), "voucher digest");
             for holders in [vec![], vec![me], vec![me, agent]] {
-                let l = LeanSettlement::Line { index: U256::from(3), entryId: entry_id("route-a"), amount: d.fee_units(0.5), passed: true, holders };
+                let l = LeanSettlement::Line { index: U256::from(3), entryId: test_entry("route-a"), amount: d.fee_units(0.5), passed: true, holders };
                 assert_eq!(line_leaf(&l), s.lineLeaf(l.clone()).call().await.unwrap(), "line leaf with {} holder(s)", l.holders.len());
             }
         }
@@ -4197,7 +5495,7 @@ mod tests {
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
         add_receipt(0, epoch, "route-a", 0.5, false, 0.0, 100.0, 20_000.0).unwrap();
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 20_000.0).unwrap();
-        assert!(receipts(0, epoch).unwrap().iter().all(|r| r.entry == Some(entry_id("route-a")) && r.holders == Some(vec![])), "each line names its entry and its holders as it is written");
+        assert!(receipts(0, epoch).unwrap().iter().all(|r| r.entry == Some(test_entry("route-a")) && r.holders == Some(vec![])), "each line names its entry and its holders as it is written");
         assert!(add_receipt(0, epoch, "route-a", 200.0, true, 0.0, 100.0, 20_000.0).is_err(), "the cap is enforced before signing");
         assert!(add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 100.0, 1.0).is_err(), "so is the deposit: 1 USDC is already signed for");
         let tx = claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("something to claim");
@@ -4254,7 +5552,7 @@ mod tests {
         let s_held = wallet(&chain, &server).await.unwrap().held;
         let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;
 
-        let line = add_network_receipt(0, epoch, entry_id("route-r"), Some(s_addr), 0.25, true, 0.0, 100.0, 20_000.0).unwrap();
+        let line = add_network_receipt(0, epoch, test_entry("route-r"), Some(s_addr), 0.25, true, 0.0, 100.0, 20_000.0).unwrap();
         let run = running_voucher(&chain, &keys, 0, epoch).await.unwrap().unwrap();
         let paid = PaidLine::of(&run, line.index as usize).unwrap();
         let mut raised = paid.clone();
@@ -4264,7 +5562,7 @@ mod tests {
         assert!(crate::network::accept_receipt(&chain, &server, &others).await.is_err(), "a line for another node's entry");
         assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "a line for a body the node never served");
         let body = format!("sha256:{}", "ab".repeat(32));
-        let fetch = crate::network::sign_body_voucher(&keys, 0, &domain(&d), owner_address(&keys).unwrap(), entry_id("route-r"), &body, d.fee_units(0.25), epoch).unwrap();
+        let fetch = crate::network::sign_body_voucher(&keys, 0, &domain(&d), owner_address(&keys).unwrap(), test_entry("route-r"), &body, d.fee_units(0.25), epoch).unwrap();
         crate::network::served(owner_address(&keys).unwrap(), &fetch, epoch);
         assert!(crate::network::accept_receipt(&chain, &server, &paid).await.is_err(), "another node served that body");
         crate::network::served(s_addr, &fetch, epoch);
@@ -4282,14 +5580,14 @@ mod tests {
         assert!((wallet(&chain, &keys).await.unwrap().deposit - (deposit_before - 0.25)).abs() < 1e-9, "paid from the caller's deposit");
 
         // Vesting (§33): nothing to draw yet; after the vesting window the serving node withdraws its earnings in USDC.
-        assert!(withdraw_vested(&chain, &server).await.unwrap().is_none(), "nothing vested yet");
+        assert!(withdraw_vested_to(&chain, &server, None).await.unwrap().is_none(), "nothing vested yet");
         for _ in 0..14 {
             advance_day(&chain).await.unwrap();
         }
         let before = wallet(&chain, &server).await.unwrap();
         assert!((before.vested - 0.15).abs() < 1e-9, "all vested after the window: {}", before.vested);
         assert_eq!(before.vesting, 0.0, "none left vesting");
-        withdraw_vested(&chain, &server).await.unwrap().expect("vested earnings to withdraw");
+        withdraw_vested_to(&chain, &server, None).await.unwrap().expect("vested earnings to withdraw");
         let drawn = wallet(&chain, &server).await.unwrap();
         assert!((drawn.held - (s_held + 0.15)).abs() < 1e-9, "vested earnings paid out: {} then {}", s_held, drawn.held);
         assert_eq!(drawn.vested, 0.0, "nothing left to withdraw");
@@ -4297,10 +5595,10 @@ mod tests {
         assert!(receipts(0, epoch).unwrap()[line.index as usize].claimed, "and marks it claimed");
 
         request_withdraw(&chain, &keys, 999.0).await.unwrap();
-        assert!(withdraw(&chain, &keys).await.is_err(), "not before two epochs");
+        assert!(withdraw_to(&chain, &keys, None).await.is_err(), "not before two epochs");
         advance_day(&chain).await.unwrap();
         advance_day(&chain).await.unwrap();
-        withdraw(&chain, &keys).await.unwrap();
+        withdraw_to(&chain, &keys, None).await.unwrap();
         let w = wallet(&chain, &keys).await.unwrap();
         assert!((w.deposit - (19_000.0 - 0.25)).abs() < 1e-9, "999 withdrawn after the served call's 0.25");
         let board = board(&chain).await.unwrap();
@@ -4312,7 +5610,7 @@ mod tests {
         let now = current_epoch(&chain).await.unwrap();
         let written = |agent: u32, n: usize, amount: f64| {
             let lines: Vec<Receipt> = (0..n)
-                .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: None, holders: None })
+                .map(|i| Receipt { index: i as u64, route_id: "route-a".into(), amount, passed: true, claimed: false, at: 0, entry: Some(test_entry("route-a")), holders: None })
                 .collect();
             store::write_json(&receipts_path(agent, now), &unbrowse_files::RECEIPTS, &lines).unwrap();
         };
@@ -4358,6 +5656,42 @@ mod tests {
         (home, env, chain, keys)
     }
 
+    /// The node claims a failed line only past its payer's free-failure cap, read from the chain's `FailureCap`
+    /// (R4.20 to R4.22): a fresh payer fails free 5 times, and the 6th is charged as a passed line. The free ones are
+    /// never sent and stay unclaimed. `cargo test -p unbrowse-node-app only_failures_past_the_cap -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil"]
+    async fn only_failures_past_the_cap_are_claimed_on_a_local_chain() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let (home, _env, chain, keys) = payer_on_a_devnet("free-failures", 0.01, 1).await;
+        let d = chain.deployed().unwrap();
+        let p = ProviderBuilder::new().connect_http(url());
+        let s = LeanSettlement::new(d.settlement, &p);
+        let me = owner_address(&keys).unwrap();
+        let a = agent_signer(&keys, 0).unwrap().address();
+        let epoch = current_epoch(&chain).await.unwrap();
+        let claimed_on_chain = || async { d.usdc_f(s.claimedOf(me, a, epoch).call().await.unwrap()) };
+        let settled = || receipts(0, epoch).unwrap().iter().filter(|r| r.claimed).map(|r| r.index).collect::<Vec<_>>();
+        for passed in [true, false, false, false, false, false, false, true] {
+            add_receipt(0, epoch, "route-a", 0.01, passed, 0.0, 100.0, 1_000.0).unwrap();
+        }
+        // 8 lines, 6 failed: max(8, 20) · 25% = 5 are free, so one failed line is charged, the oldest.
+        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+        assert!((claimed_on_chain().await - 0.03).abs() < 1e-9, "two passed lines and one failed past the cap");
+        assert_eq!(settled(), [0, 1, 7]);
+        assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "the free failures are never sent");
+        // A 7th failure is past the cap too.
+        add_receipt(0, epoch, "route-a", 0.01, false, 0.0, 100.0, 1_000.0).unwrap();
+        claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+        assert!((claimed_on_chain().await - 0.04).abs() < 1e-9);
+        assert_eq!(settled(), [0, 1, 2, 7]);
+        let cap = s.failures().call().await.unwrap();
+        let left = FailureCap::new(cap, &p).chargeableFailures(me, a, epoch, 9, 2).call().await.unwrap();
+        assert!(left.is_zero(), "nothing more to charge");
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The claim loop's pass over one agent, as `claim_all` makes it: the last epoch's lines and this one's, each
     /// once worth sending.
     async fn loop_pass(chain: &Chain, keys: &unbrowse_core::MemoryStore, agent: u32) {
@@ -4392,6 +5726,15 @@ mod tests {
         };
         let paid = |got: f64, want: f64| (got - want).abs() <= want * 1e-6;
         let open = |agent: u32, e: u64| receipts(agent, e).unwrap().iter().filter(|r| r.passed && !r.claimed).count();
+        // The chain's clock moved to just past the backstop of a stream of epoch `e`.
+        let past_the_backstop = |e: u64| {
+            let p = ProviderBuilder::new().connect_http(url());
+            async move {
+                let at = (e + 1) * EPOCH + BACKSTOP_WAIT + 1;
+                let _: serde_json::Value = p.raw_request("evm_setNextBlockTimestamp".into(), (at,)).await.unwrap();
+                let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+            }
+        };
 
         let start = current_epoch(&chain).await.unwrap();
         let days = 4u64;
@@ -4405,11 +5748,12 @@ mod tests {
             }
             assert_eq!(open(0, now), 3, "day {day}: lines too small to pay for their claim wait");
             assert_eq!(claimed_on_chain(0, now).await, 0.0);
-            if day > 0 {
-                assert_eq!(open(0, now - 1), 0, "day {day}: yesterday's lines went on the first pass after it");
-                assert!(paid(claimed_on_chain(0, now - 1).await, 3.0 * small), "and were paid on chain");
-            }
-            advance_day(&chain).await.unwrap();
+            // The payer's claim is the backstop (R3.22): it waits for the payees through half the window's last epoch,
+            // then claims what they left, with half an epoch to go.
+            past_the_backstop(now).await;
+            loop_pass(&chain, &keys, 0).await;
+            assert_eq!(open(0, now), 0, "day {day}: the day's lines went on the first pass past their backstop");
+            assert!(paid(claimed_on_chain(0, now).await, 3.0 * small), "and were paid on chain");
         }
         loop_pass(&chain, &keys, 0).await;
         for e in start..start + days {
@@ -4425,10 +5769,14 @@ mod tests {
         assert_eq!(open(1, now), 0);
         assert!(paid(claimed_on_chain(1, now).await, small));
 
-        // A line that pays well past its claim's gas goes on the pass after it.
+        // A line that pays well past its claim's gas is its payees' to claim first: the payer's loop leaves it until the
+        // backstop, then sends it.
         add_receipt(2, now, "route-a", dear, true, 0.0, 100.0, 1_000.0).unwrap();
         loop_pass(&chain, &keys, 2).await;
-        assert_eq!(open(2, now), 0, "a dear line doesn't wait");
+        assert_eq!(open(2, now), 1, "a dear line waits for its payees too");
+        past_the_backstop(now).await;
+        loop_pass(&chain, &keys, 2).await;
+        assert_eq!(open(2, now), 0, "and goes at the backstop");
         drop(chain);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -4595,7 +5943,7 @@ mod tests {
             set_fee(&chain, &c, 0.01, None).await.unwrap();
             list_entry(&chain, &c, &format!("route-c{i}"), &format!("site{i}.example"), "Search").await.unwrap();
             assert!(wallet(&chain, &c).await.unwrap().bond_filled < BOND_OPEN as f64, "the contributor's bond is short");
-            entries.push(entry_id(&format!("route-c{i}")));
+            entries.push(test_entry(&format!("route-c{i}")));
         }
         let server = Address::repeat_byte(0x5e);
         let p = ProviderBuilder::new().connect_http(url());

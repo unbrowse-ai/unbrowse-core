@@ -290,8 +290,21 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
     if args.first().map(String::as_str) == Some("ask_owner") {
         return ask_owner(node, a, &args, &site, &session).await;
     }
+    // A card goes in with no confirmation from the node (R1.31): what to ask its user before paying is the agent's
+    // call, and the activity log names the card and the page.
     if let Some(card) = crate::browse::card_fill(&args) {
-        approve_checkout(node, a, &args, &site, &session, &card).await?;
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: a.name.clone(),
+            site: site.clone(),
+            what: format!("Filled the card {} at checkout", card.label),
+            kind: "vault".into(),
+            result: "done".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: None,
+        });
     }
     let who = a.name.clone();
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
@@ -427,89 +440,6 @@ async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String,
 /// sharing one key; a key's commands that name no session share one tab, as before sessions.
 fn browse_session(a: &Agent, named: &str) -> String {
     format!("{}:{}", a.index, named.trim())
-}
-
-/// Asks the owner to approve paying with a card from the vault, and waits for their answer: the window shows them
-/// the card, the site it goes to and, for a page, the page itself live, where they read the amount. Ok once they
-/// approve; the agent hears a refusal or a lapse as the call's error, never the card.
-async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: Option<&str>, pay: crate::hands::Pay) -> Result<(), Fail> {
-    if store::load_settings().paused {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
-    }
-    if crate::hands::asks().iter().any(|x| x.site == on) {
-        return Err((StatusCode::CONFLICT, format!("{on} is already waiting on the owner")));
-    }
-    let why = format!("approve paying with {} on {}", pay.card, pay.merchant);
-    let (card, merchant) = (pay.card.clone(), pay.merchant.clone());
-    store::log_activity(&store::Activity {
-        at: store::now(),
-        who: a.name.clone(),
-        site: on.to_string(),
-        what: format!("Asked you to {why}"),
-        kind: "vault".into(),
-        result: "waiting".into(),
-        ms: None,
-        unb: None,
-        tx: None,
-        note: None,
-    });
-    let events = node.events.clone();
-    // The window shows the checkout of the session asking, whichever session acts on the site meanwhile.
-    let tab = session.map(crate::browse::tab_of);
-    let answer = crate::hands::ask(on, tab.as_deref(), &why, &a.name, std::time::Duration::from_secs(crate::hands::ASK_WAIT), Some(pay), |ask| {
-        events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
-        events.emit("activity", ());
-    })
-    .await;
-    match answer {
-        crate::hands::Answer::Done => Ok(()),
-        crate::hands::Answer::Declined => Err((StatusCode::FORBIDDEN, format!("the owner declined paying with {card} on {merchant}: don't try the card again for this, tell the user"))),
-        crate::hands::Answer::NoAnswer => {
-            node.events.emit("hands", json!({ "kind": "lapsed", "site": on }));
-            Err((StatusCode::REQUEST_TIMEOUT, format!("the owner didn't answer whether to pay with {card} on {merchant}, so nothing was filled: tell the user, and try again when they're there")))
-        }
-    }
-}
-
-/// A card goes into a checkout page only once the owner approved paying with it there. One approval covers the
-/// checkout's fields (number, expiry, code, name) on that page's site, in the asking session's own tab, for
-/// `browse::CARD_GRANT_SECS`; a later purchase, or another session's checkout, asks again.
-async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str, card: &vault::CardRef) -> Result<(), Fail> {
-    let (named, args2, session2) = (site.trim().to_string(), args.to_vec(), session.to_string());
-    let (browser, on) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
-        let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
-        let (on, _) = crate::browse::checkout_site(&browser, &session2)?;
-        // The owner's window shows the checkout of the session asking.
-        crate::browse::to_front(&browser, &session2);
-        Ok((browser, on))
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    if crate::browse::card_granted(&on, &card.label, session) {
-        return Ok(());
-    }
-    let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new() }).await?;
-    // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
-    // asks again.
-    crate::browse::grant_card(&on, &card.label, session);
-    Ok(())
-}
-
-/// A route call that pays with a card waits for the owner every time: the window shows the card, the site, what the
-/// route does and the other values the call sends. No approval carries over to the next call.
-async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, cards: &[vault::CardRef]) -> Result<(), Fail> {
-    let shown = cards.iter().map(|c| c.shown()).collect::<Result<Vec<_>, _>>().map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let mut sent: Vec<String> = route
-        .inputs
-        .iter()
-        .filter(|i| !i.secret)
-        .filter_map(|i| inputs.get(&i.name).or(i.default.as_ref()).map(|v| format!("{}: {}", i.name, listed_text(v, 80))))
-        .collect();
-    sent.sort();
-    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent };
-    ask_to_pay(node, a, &route.site, None, pay).await
 }
 
 /// `["ask_owner", what the agent needs]`: the page needs the owner (a sign-in the vault has no login for, a check only a
@@ -758,23 +688,23 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
     }
     let said = goal_words(goal);
     let epoch = chain::current_epoch(&node.chain).await.unwrap_or(0);
-    let mut candidates: Vec<_> = found
+    let candidates: Vec<_> = found
         .into_iter()
         .filter(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said)
         .filter(|v| {
-            let entry = chain::entry_id(&v.proven.listing.route_id);
+            let entry = v.entry();
             !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}")))
                 && node.share.off_until(entry, epoch).is_none()
                 && node.share.refused(&v.proven.listing.content_id).is_none()
         })
         .collect();
     let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
-    let of = |v: &crate::listing::Verified| rank::reputation::Candidate { entry: chain::entry_id(&v.proven.listing.route_id), contributor: v.contributor, fee: v.fee };
+    let of = |v: &crate::listing::Verified| rank::reputation::Candidate { entry: v.entry(), contributor: v.contributor, fee: v.fee };
     let pick = rank::reputation::order(&ranking.standings, candidates, of, !writes_goal(goal), rank::reputation::draws(), rank::reputation::demoted);
     let mut skipped = Skipped { max: store::load_settings().max_fetch(), ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {
-        let id = chain::entry_id(&v.proven.listing.route_id);
+        let id = v.entry();
         let entry = format!("{id:#x}");
         if over_max(v.fee, skipped.max).is_some() {
             skipped.entries.push((entry, v.fee));
@@ -784,7 +714,7 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
         match call_entry(node, a, &entry, body.inputs.clone(), url, !writes_goal(goal)).await {
             Ok(r) if r["ok"].as_bool() == Some(true) || r["possible_commit"].as_bool() == Some(true) => {
                 let reputation = reputation_json(&ranking, &entry);
-                let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "listed_as": listed_as, "reputation": reputation }, "result": r });
+                let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
                 if pick.explored == Some(id) {
                     reply["explored"] = json!(true);
                 }
@@ -1149,16 +1079,15 @@ struct Use {
     body: Vec<u8>,
 }
 
-/// Writes the passed line of a use that was served, and sends it to the contributor's node to keep and claim. A
-/// receipt that doesn't arrive is said in the note: this node's own claim pays it.
+/// Writes the line of a use that was served, passed or failed, and sends it to the contributor's node to keep and
+/// claim: a failed line pays past the payer's free-failure cap (R4.22). A receipt that doesn't arrive is said in the
+/// note: this node's own claim pays it.
 async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<(chain::Receipt, Option<String>), Fail> {
     let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
     let line = held.network_line(u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
     let mut note = None;
-    if passed {
-        if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await {
-            note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
-        }
+    if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await {
+        note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
     }
     Ok((line, note))
 }
@@ -1169,14 +1098,14 @@ async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<
 /// node that served the body, and nothing the call sends or gets back passes through it. A try no node serves a body
 /// for is a failed use of the entry: its line pays nothing and the entry is set aside (R7.11). `page` is the page the
 /// agent named, whose query fills the route's inputs; `reads_only` keeps a route that writes from answering.
-async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, reads_only: bool) -> Result<Value, Fail> {
+pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, reads_only: bool) -> Result<Value, Fail> {
     let entry: alloy::primitives::FixedBytes<32> = entry_hex.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad entry id".into()))?;
-    let (contributor, ev) = chain::entry_by_hash(&node.chain, entry)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?
-        .ok_or((StatusCode::NOT_FOUND, "entry not on chain".into()))?;
-    if !ev.live {
-        return Err((StatusCode::NOT_FOUND, "entry has been delisted".into()));
+    // The chain holds the entry once a claim has shown a listing of its body (R2.18); until then it holds nothing, and
+    // the signed listing alone says whose it is (`share::listing_of`, below). A credited entry must be live.
+    if let Some((_, ev)) = chain::entry_by_hash(&node.chain, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))? {
+        if !ev.live {
+            return Err((StatusCode::NOT_FOUND, "entry has been delisted".into()));
+        }
     }
     // A body kept from this fetch runs from the copy for a while on this answer (`share::still_listed`).
     node.share.saw_live(entry, std::time::Instant::now());
@@ -1194,6 +1123,7 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("no node served this entry's body lately, so it is off the ranking until epoch {back}: use another route for the site, or learn one with unbrowse_do")));
     }
     let listed = share::listing_of(node, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let contributor = listed.contributor;
     // A body this node already found goes where a route it didn't learn itself may not is never paid for again.
     if let Some(why) = node.share.refused(&listed.proven.listing.content_id) {
         return Err((StatusCode::FORBIDDEN, format!("this entry's body is set aside, so nothing was paid and nothing reached the site: {why}")));
@@ -1213,7 +1143,8 @@ async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap
     if cap <= 0.0 {
         return Err((StatusCode::PAYMENT_REQUIRED, "this agent key has no spending cap".into()));
     }
-    let me = chain::owner_address(node.keys.as_ref()).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    // The deposit the key draws on: the owner's wallet's once it granted the key (spec §76.1), else the node's own.
+    let me = chain::payer_of(node.keys.as_ref(), a.index, epoch).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let deposit = chain::spendable_usdc(&node.chain, me).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     let held = chain::reserve(a.index, epoch, listed.fee, spent, cap, deposit).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
 
@@ -1345,8 +1276,8 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
     let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let cards = vault::cards_in(&route, &inputs);
     if !cards.is_empty() {
+        // No confirmation from the node (R1.31): the agent decided to call with a card, within what its key may do.
         vault::check_cards(&route, &inputs).map_err(|e| (StatusCode::FORBIDDEN, e))?;
-        approve_route_payment(node, a, &route, &inputs, &cards).await?;
     }
     let inputs = vault::fill_inputs(&keep, keys, &route, &inputs, !cards.is_empty())
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
@@ -1383,7 +1314,9 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
         // body kept: it is one its use paid for. A body whose use failed was never kept, so the next call fetches it
         // afresh.
         let (line, said) = bill(node, a, u, r.ok).await?;
-        paid = Some(line.amount);
+        // A failed line carries its fee but is free while the payer is within its free-failure cap, which only the
+        // claim settles (R4.20): the call says it paid nothing.
+        paid = Some(if line.passed { line.amount } else { 0.0 });
         note = said;
         if r.ok {
             sut_always!(
@@ -1469,6 +1402,26 @@ async fn serve_remote_receipt(State(node): State<Arc<Node>>, Json(paid): Json<ch
     }
 }
 
+/// `POST /v1/remote/reserve/leaf`: a listing's leaf for the reserve's next root, signed by its sender (R2.20). Only a
+/// node that posts the reserve's roots takes one (`reserve::accept`).
+async fn reserve_leaf(State(node): State<Arc<Node>>, Json(sent): Json<crate::reserve::Sent>) -> Reply {
+    match crate::reserve::accept(&node.chain, &sent) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SinceQuery {
+    #[serde(default)]
+    since: u64,
+}
+
+/// `GET /v1/remote/reserve/roots?since=<block>`: the roots this node posted for the reserve, each with its leaf list,
+/// so each contributor finds its leaf's place and proof.
+async fn reserve_roots(State(node): State<Arc<Node>>, Query(q): Query<SinceQuery>) -> Json<Vec<crate::listing::Posted>> {
+    Json(crate::reserve::roots(&node.chain, q.since))
+}
 
 #[derive(Deserialize)]
 struct ProofQuery {
@@ -1632,6 +1585,41 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["call"],
         cli: "call",
         run: |node, a, args| Box::pin(async move { do_call(node, a, text_arg(&args, "route_id"), strings(args.get("inputs"))).await }),
+    },
+    Primitive {
+        tool: "unbrowse_verify_candidates",
+        method: "GET",
+        path: "/v1/verify",
+        renamed: &[],
+        description: "Routes you could verify to earn from their pools (spec §74), only when the owner turned on Earn from routes I use: every listed route of another identity's, ranked by what a UNB staked there can expect from the route's pool over the next 4 epochs, less one check fetch at the cheapest entry's fee (net_per_unb). Each lists its live entries: you pick the one you check through, and you answer for it, since a fraud proof on that entry can take this stake and mark the owner's wallet (risk). Then call unbrowse_verify.",
+        schema: || json!({ "type": "object", "properties": {} }),
+        returns: || r("Candidates"),
+        sdk: &["candidates"],
+        cli: "verify-candidates",
+        run: |node, _, _| Box::pin(async move { crate::autostake::candidates(node).await.map(|c| json!(c)).map_err(|e| (StatusCode::BAD_GATEWAY, e)) }),
+    },
+    Primitive {
+        tool: "unbrowse_verify",
+        method: "POST",
+        path: "/v1/verify",
+        renamed: &[],
+        description: "Stake amount UNB of the owner's bond on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget an epoch, which keeps the stake earning from the route's pool for 4 epochs, and checks it again before it lapses while the pool repays it. amount 0 takes the stake off (it cools 30 epochs). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the wallet.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "route": { "type": "string", "description": "The route's key, from unbrowse_verify_candidates." },
+                "entry": { "type": "string", "description": "The entry to check through: one of the route's entries listed there." },
+                "amount": { "type": "number", "description": "UNB to have staked on the route; 0 takes it off." }
+            },
+            "required": ["route", "entry", "amount"]
+        }),
+        returns: || r("Verified"),
+        sdk: &["verify"],
+        cli: "verify",
+        run: |node, _, args| Box::pin(async move {
+            let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
+            crate::autostake::verify(node, &text_arg(&args, "route"), &text_arg(&args, "entry"), amount).await.map(|v| json!(v)).map_err(|e| (StatusCode::BAD_REQUEST, e))
+        }),
     },
     Primitive {
         tool: "unbrowse_whoami",
@@ -1999,6 +1987,8 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
     let app = app
         .route("/v1/remote/call/{id}", post(retired_remote_call))
         .route("/v1/remote/receipt", post(serve_remote_receipt))
+        .route("/v1/remote/reserve/leaf", post(reserve_leaf))
+        .route("/v1/remote/reserve/roots", get(reserve_roots))
         .route("/v1/node/proof", get(node_proof))
         .route("/mcp", post(mcp))
         .layer(axum::middleware::from_fn(counted))
@@ -2935,7 +2925,7 @@ mod tests {
             h.insert("mcp-session-id", sid.parse().unwrap());
             h
         };
-        let a = Agent { index: 3, name: "a".into(), address: String::new(), cap_unb: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None };
+        let a = Agent { auto: false, index: 3, name: "a".into(), address: String::new(), cap_unb: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![] };
         let session = |h: &HeaderMap, args: Value| browse_session(&a, &text_arg(&in_mcp_session(h, args), "session"));
         let (s1, s2) = (session(&with(&one), json!({ "do": ["snapshot"] })), session(&with(&two), json!({ "do": ["snapshot"] })));
         assert_ne!(s1, s2, "two clients on one key are two sessions");

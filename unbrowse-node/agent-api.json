@@ -96,6 +96,18 @@
         },
         "salt": {
           "type": "string"
+        },
+        "auto": {
+          "type": "boolean"
+        },
+        "cap_set": {
+          "type": "boolean"
+        },
+        "payers": {
+          "type": "array",
+          "items": {
+            "type": "array"
+          }
         }
       },
       "required": [
@@ -128,6 +140,70 @@
         "index",
         "spent",
         "cap"
+      ],
+      "additionalProperties": false
+    },
+    "Backed": {
+      "title": "Backed",
+      "type": "object",
+      "properties": {
+        "route": {
+          "type": "string"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "staked": {
+          "type": "number"
+        },
+        "counts": {
+          "type": "boolean"
+        },
+        "lapse": {
+          "type": "integer"
+        },
+        "cooling": {
+          "type": "number"
+        },
+        "by_use": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "route",
+        "entries",
+        "staked",
+        "counts",
+        "lapse",
+        "cooling",
+        "by_use"
+      ],
+      "additionalProperties": false
+    },
+    "Backing": {
+      "title": "Backing",
+      "type": "object",
+      "properties": {
+        "budget": {
+          "type": "number"
+        },
+        "risk": {
+          "type": "string"
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/Backed"
+          }
+        }
+      },
+      "required": [
+        "budget",
+        "risk",
+        "routes"
       ],
       "additionalProperties": false
     },
@@ -385,6 +461,107 @@
       ],
       "additionalProperties": false
     },
+    "Candidate": {
+      "title": "Candidate",
+      "type": "object",
+      "properties": {
+        "route": {
+          "type": "string"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/CandidateEntry"
+          }
+        },
+        "counted": {
+          "type": "number"
+        },
+        "inflow": {
+          "type": "number"
+        },
+        "net_per_unb": {
+          "type": "number"
+        },
+        "check_price": {
+          "type": "number"
+        },
+        "staked": {
+          "type": "number"
+        },
+        "picked": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "route",
+        "entries",
+        "counted",
+        "inflow",
+        "net_per_unb",
+        "check_price",
+        "staked",
+        "picked"
+      ],
+      "additionalProperties": false
+    },
+    "CandidateEntry": {
+      "title": "CandidateEntry",
+      "type": "object",
+      "properties": {
+        "entry": {
+          "type": "string"
+        },
+        "contributor": {
+          "type": "string"
+        },
+        "fee": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "entry",
+        "contributor",
+        "fee"
+      ],
+      "additionalProperties": false
+    },
+    "Candidates": {
+      "title": "Candidates",
+      "type": "object",
+      "properties": {
+        "budget": {
+          "type": "number"
+        },
+        "stake": {
+          "type": "number"
+        },
+        "check_budget": {
+          "type": "number"
+        },
+        "check_spent": {
+          "type": "number"
+        },
+        "risk": {
+          "type": "string"
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/Candidate"
+          }
+        }
+      },
+      "required": [
+        "budget",
+        "stake",
+        "check_budget",
+        "check_spent",
+        "risk",
+        "routes"
+      ],
+      "additionalProperties": false
+    },
     "Card": {
       "title": "Card",
       "type": "object",
@@ -469,6 +646,34 @@
       ],
       "additionalProperties": false
     },
+    "Checked": {
+      "title": "Checked",
+      "type": "object",
+      "properties": {
+        "route": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "claim": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stake": {
+          "$ref": "#/types/RouteStake"
+        }
+      },
+      "required": [
+        "route",
+        "entry",
+        "claim",
+        "stake"
+      ],
+      "additionalProperties": false
+    },
     "Cut": {
       "title": "Cut",
       "type": "object",
@@ -495,6 +700,63 @@
         "kept",
         "total",
         "unit"
+      ],
+      "additionalProperties": false
+    },
+    "Delegation": {
+      "title": "Delegation",
+      "type": "object",
+      "properties": {
+        "wallet": {
+          "type": "string"
+        },
+        "shares": {
+          "type": "string"
+        },
+        "unb": {
+          "type": "number"
+        },
+        "earned": {
+          "type": "number"
+        },
+        "exit": {
+          "type": "number"
+        },
+        "exit_epoch": {
+          "type": "integer"
+        },
+        "vault_unb": {
+          "type": "number"
+        },
+        "commission": {
+          "type": "number"
+        },
+        "next_commission": {
+          "type": "number"
+        },
+        "commission_from": {
+          "type": "integer"
+        },
+        "marked_until": {
+          "type": "integer"
+        },
+        "marks": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "wallet",
+        "shares",
+        "unb",
+        "earned",
+        "exit",
+        "exit_epoch",
+        "vault_unb",
+        "commission",
+        "next_commission",
+        "commission_from",
+        "marked_until",
+        "marks"
       ],
       "additionalProperties": false
     },
@@ -655,6 +917,93 @@
         }
       ]
     },
+    "Earning": {
+      "title": "Earning",
+      "type": "object",
+      "properties": {
+        "budget_unb": {
+          "type": "number"
+        },
+        "risk": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "budget_unb",
+        "risk"
+      ],
+      "additionalProperties": false
+    },
+    "Earnings": {
+      "title": "Earnings",
+      "type": "object",
+      "properties": {
+        "routes": {
+          "$ref": "#/types/EarningsLine"
+        },
+        "serving": {
+          "$ref": "#/types/EarningsLine"
+        },
+        "verifying": {
+          "$ref": "#/types/EarningsLine"
+        },
+        "delegating": {
+          "$ref": "#/types/EarningsLine"
+        },
+        "vesting": {
+          "type": "number"
+        },
+        "withdrawable": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "routes",
+        "serving",
+        "verifying",
+        "delegating",
+        "vesting",
+        "withdrawable"
+      ],
+      "additionalProperties": false
+    },
+    "EarningsLine": {
+      "title": "EarningsLine",
+      "type": "object",
+      "properties": {
+        "earned": {
+          "type": "number"
+        },
+        "vesting": {
+          "type": "number"
+        },
+        "withdrawable": {
+          "type": "number"
+        },
+        "withdrawn": {
+          "type": "number"
+        },
+        "to_bond": {
+          "type": "number"
+        },
+        "uncollected": {
+          "type": "number"
+        },
+        "held": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "earned",
+        "vesting",
+        "withdrawable",
+        "withdrawn",
+        "to_bond",
+        "uncollected",
+        "held"
+      ],
+      "additionalProperties": false
+    },
     "EntryStanding": {
       "title": "EntryStanding",
       "type": "object",
@@ -733,6 +1082,23 @@
       ],
       "additionalProperties": false
     },
+    "FraudCommitted": {
+      "title": "FraudCommitted",
+      "type": "object",
+      "properties": {
+        "tx": {
+          "type": "string"
+        },
+        "pair": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tx",
+        "pair"
+      ],
+      "additionalProperties": false
+    },
     "Funding": {
       "title": "Funding",
       "type": "object",
@@ -753,28 +1119,54 @@
             }
           ]
         },
-        "funds": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "enum": [
-            "waiting",
-            "arrived",
-            "timed_out",
-            null
-          ]
-        },
         "site": {
           "type": "string"
         },
         "address": {
           "type": "string"
         },
-        "sponsor": {
+        "identity_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "deposit_floor_usdc": {
+          "type": "number"
+        },
+        "deposited_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fund_usdc": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "other_chains": {
           "anyOf": [
             {
-              "$ref": "#/types/SponsorStatus"
+              "type": "object",
+              "properties": {
+                "cctp_domain": {
+                  "type": "integer"
+                },
+                "cctp_messenger": {
+                  "type": "string"
+                },
+                "gateway_minter": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "cctp_domain",
+                "cctp_messenger",
+                "gateway_minter"
+              ],
+              "additionalProperties": false
             },
             {
               "type": "null"
@@ -785,10 +1177,13 @@
       "required": [
         "live",
         "short",
-        "funds",
         "site",
         "address",
-        "sponsor"
+        "identity_usdc",
+        "deposit_floor_usdc",
+        "deposited_usdc",
+        "fund_usdc",
+        "other_chains"
       ],
       "additionalProperties": false
     },
@@ -1269,6 +1664,23 @@
       ],
       "additionalProperties": false
     },
+    "KeyBackup": {
+      "title": "KeyBackup",
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "backup": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "address",
+        "backup"
+      ],
+      "additionalProperties": false
+    },
     "LearnedRoute": {
       "title": "LearnedRoute",
       "type": "object",
@@ -1297,6 +1709,44 @@
       ],
       "additionalProperties": false
     },
+    "LeftNetwork": {
+      "title": "LeftNetwork",
+      "type": "object",
+      "properties": {
+        "tx": {
+          "type": "string"
+        },
+        "back_at": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tx",
+        "back_at"
+      ],
+      "additionalProperties": false
+    },
+    "LinkMessage": {
+      "title": "LinkMessage",
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "nonce": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message",
+        "nonce",
+        "owner"
+      ],
+      "additionalProperties": false
+    },
     "LinkStart": {
       "title": "LinkStart",
       "type": "object",
@@ -1306,18 +1756,11 @@
         },
         "opened": {
           "type": "boolean"
-        },
-        "sponsor": {
-          "type": [
-            "integer",
-            "null"
-          ]
         }
       },
       "required": [
         "url",
-        "opened",
-        "sponsor"
+        "opened"
       ],
       "additionalProperties": false
     },
@@ -1521,32 +1964,79 @@
             "string",
             "null"
           ]
-        },
-        "sponsor": {
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "funds": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "enum": [
-            "waiting",
-            "arrived",
-            "timed_out",
-            null
-          ]
         }
       },
       "required": [
         "owner",
         "waiting",
-        "error",
-        "sponsor",
-        "funds"
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "OwnerNodes": {
+      "title": "OwnerNodes",
+      "type": "object",
+      "properties": {
+        "wallet": {
+          "type": "string"
+        },
+        "deposit_usdc": {
+          "type": "number"
+        },
+        "renew_by": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "cap_usdc": {
+                "type": "number"
+              },
+              "expiry": {
+                "type": "integer"
+              },
+              "revoked": {
+                "type": "boolean"
+              },
+              "spent_usdc": {
+                "type": "number"
+              },
+              "this_node": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "agent",
+              "cap_usdc",
+              "expiry",
+              "revoked",
+              "spent_usdc",
+              "this_node",
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "wallet",
+        "deposit_usdc",
+        "renew_by",
+        "keys"
       ],
       "additionalProperties": false
     },
@@ -1668,6 +2158,68 @@
         "epoch",
         "block",
         "lines"
+      ],
+      "additionalProperties": false
+    },
+    "ProofListing": {
+      "title": "ProofListing",
+      "type": "object",
+      "properties": {
+        "routeId": {
+          "type": "string"
+        },
+        "site": {
+          "type": "string"
+        },
+        "contentId": {
+          "type": "string"
+        },
+        "agentId": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "supersedes": {
+          "type": "string"
+        },
+        "terms": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "routeId",
+        "site",
+        "contentId",
+        "agentId",
+        "version",
+        "supersedes",
+        "terms"
+      ],
+      "additionalProperties": false
+    },
+    "ProofListings": {
+      "title": "ProofListings",
+      "type": "object",
+      "properties": {
+        "a": {
+          "$ref": "#/types/ProofListing"
+        },
+        "sig_a": {
+          "type": "string"
+        },
+        "b": {
+          "$ref": "#/types/ProofListing"
+        },
+        "sig_b": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a",
+        "sig_a",
+        "b",
+        "sig_b"
       ],
       "additionalProperties": false
     },
@@ -2060,8 +2612,14 @@
         "pool_earned": {
           "type": "number"
         },
-        "passed": {
+        "last_check": {
           "type": "integer"
+        },
+        "lapse": {
+          "type": "integer"
+        },
+        "cooling": {
+          "type": "number"
         }
       },
       "required": [
@@ -2073,7 +2631,9 @@
         "staked",
         "stake_counts",
         "pool_earned",
-        "passed"
+        "last_check",
+        "lapse",
+        "cooling"
       ],
       "additionalProperties": false
     },
@@ -2182,6 +2742,50 @@
       ],
       "additionalProperties": false
     },
+    "RouteStake": {
+      "title": "RouteStake",
+      "type": "object",
+      "properties": {
+        "staked": {
+          "type": "number"
+        },
+        "counts": {
+          "type": "boolean"
+        },
+        "earned": {
+          "type": "number"
+        },
+        "last_check": {
+          "type": "integer"
+        },
+        "lapse": {
+          "type": "integer"
+        },
+        "checked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cooling": {
+          "type": "number"
+        },
+        "cool_until": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "staked",
+        "counts",
+        "earned",
+        "last_check",
+        "lapse",
+        "checked",
+        "cooling",
+        "cool_until"
+      ],
+      "additionalProperties": false
+    },
     "Session": {
       "title": "Session",
       "type": "object",
@@ -2240,6 +2844,15 @@
         "share_notice_seen": {
           "type": "boolean"
         },
+        "share_previewed": {
+          "type": "boolean"
+        },
+        "share_preview_told": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "list_per_day": {
           "type": "integer"
         },
@@ -2290,6 +2903,12 @@
         "deposit_floor_usdc": {
           "type": "number"
         },
+        "auto_stake_unb": {
+          "type": "number"
+        },
+        "check_budget_usdc": {
+          "type": "number"
+        },
         "gas_reserve_usdc": {
           "type": "number"
         },
@@ -2307,6 +2926,8 @@
         "excluded",
         "share_routes",
         "share_notice_seen",
+        "share_previewed",
+        "share_preview_told",
         "private_network",
         "terms_accepted",
         "peer_network",
@@ -2318,6 +2939,8 @@
         "chain",
         "max_fetch_usdc",
         "deposit_floor_usdc",
+        "auto_stake_unb",
+        "check_budget_usdc",
         "gas_reserve_usdc",
         "claim_gas_share"
       ],
@@ -2454,12 +3077,31 @@
                 "off",
                 "opted_out",
                 "not_run_yet",
-                "queued"
+                "queued",
+                "preview"
               ]
             }
           },
           "required": [
             "why"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "why": {
+              "type": "string",
+              "enum": [
+                "local"
+              ]
+            },
+            "signed_in": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "why",
+            "signed_in"
           ]
         },
         {
@@ -2672,90 +3314,6 @@
       ],
       "additionalProperties": false
     },
-    "SponsorStatus": {
-      "title": "SponsorStatus",
-      "type": "object",
-      "properties": {
-        "site": {
-          "type": "string"
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "delegated": {
-          "type": "boolean"
-        },
-        "signed_up": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "writes": {
-          "type": "integer"
-        },
-        "writes_used": {
-          "type": "integer"
-        },
-        "writes_left": {
-          "type": "integer"
-        },
-        "left": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "enum": [
-              "identity",
-              "metadata",
-              "deposit"
-            ]
-          }
-        },
-        "deposit_floor_usdc": {
-          "type": "number"
-        },
-        "deposited_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "fund_usdc": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "refused": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "error": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "site",
-        "enabled",
-        "delegated",
-        "signed_up",
-        "writes",
-        "writes_used",
-        "writes_left",
-        "left",
-        "deposit_floor_usdc",
-        "deposited_usdc",
-        "fund_usdc",
-        "refused",
-        "error"
-      ],
-      "additionalProperties": false
-    },
     "Truncated": {
       "title": "Truncated",
       "type": "object",
@@ -2936,6 +3494,57 @@
       ],
       "additionalProperties": false
     },
+    "Verified": {
+      "title": "Verified",
+      "type": "object",
+      "properties": {
+        "route": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "staked": {
+          "type": "number"
+        },
+        "stake_tx": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "check": {},
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "route",
+        "entry",
+        "staked",
+        "stake_tx",
+        "check",
+        "note"
+      ],
+      "additionalProperties": false
+    },
+    "VoteCommitted": {
+      "title": "VoteCommitted",
+      "type": "object",
+      "properties": {
+        "tx": {
+          "type": "string"
+        },
+        "salt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tx",
+        "salt"
+      ],
+      "additionalProperties": false
+    },
     "Wallet": {
       "title": "Wallet",
       "type": "object",
@@ -3005,6 +3614,24 @@
         },
         "join_price": {
           "type": "number"
+        },
+        "bond_delegated": {
+          "type": "number"
+        },
+        "commission": {
+          "type": "number"
+        },
+        "next_commission": {
+          "type": "number"
+        },
+        "commission_from": {
+          "type": "integer"
+        },
+        "marked_until": {
+          "type": "integer"
+        },
+        "marks": {
+          "type": "integer"
         },
         "earned": {
           "type": "object",
@@ -3079,12 +3706,107 @@
         "bond_join_epoch",
         "bond_left",
         "join_price",
+        "bond_delegated",
+        "commission",
+        "next_commission",
+        "commission_from",
+        "marked_until",
+        "marks",
         "earned",
         "vesting",
         "vested",
         "fee",
         "pricing",
         "split"
+      ],
+      "additionalProperties": false
+    },
+    "WalletGrant": {
+      "title": "WalletGrant",
+      "type": "object",
+      "properties": {
+        "wallet": {
+          "type": "string"
+        },
+        "settlement": {
+          "type": "string"
+        },
+        "deposit_usdc": {
+          "type": "number"
+        },
+        "calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "to": {
+                "type": "string"
+              },
+              "data": {
+                "type": "string"
+              },
+              "what": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "to",
+              "data",
+              "what"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "wallet",
+        "settlement",
+        "deposit_usdc",
+        "calls"
+      ],
+      "additionalProperties": false
+    },
+    "WalletRenew": {
+      "title": "WalletRenew",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opened": {
+          "type": "boolean"
+        },
+        "calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "to": {
+                "type": "string"
+              },
+              "data": {
+                "type": "string"
+              },
+              "what": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "to",
+              "data",
+              "what"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "url",
+        "opened",
+        "calls"
       ],
       "additionalProperties": false
     },
@@ -3337,6 +4059,70 @@
       }
     },
     {
+      "tool": "unbrowse_verify_candidates",
+      "method": "GET",
+      "path": "/v1/verify",
+      "renamed": [],
+      "args": [],
+      "required": [],
+      "sdk": [
+        "candidates"
+      ],
+      "cli": "verify-candidates",
+      "input": {
+        "type": "object",
+        "properties": {}
+      },
+      "returns": {
+        "$ref": "#/types/Candidates"
+      }
+    },
+    {
+      "tool": "unbrowse_verify",
+      "method": "POST",
+      "path": "/v1/verify",
+      "renamed": [],
+      "args": [
+        "amount",
+        "entry",
+        "route"
+      ],
+      "required": [
+        "route",
+        "entry",
+        "amount"
+      ],
+      "sdk": [
+        "verify"
+      ],
+      "cli": "verify",
+      "input": {
+        "type": "object",
+        "properties": {
+          "route": {
+            "type": "string",
+            "description": "The route's key, from unbrowse_verify_candidates."
+          },
+          "entry": {
+            "type": "string",
+            "description": "The entry to check through: one of the route's entries listed there."
+          },
+          "amount": {
+            "type": "number",
+            "description": "UNB to have staked on the route; 0 takes it off."
+          }
+        },
+        "required": [
+          "route",
+          "entry",
+          "amount"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Verified"
+      }
+    },
+    {
       "tool": "unbrowse_whoami",
       "method": "GET",
       "path": "/v1/whoami",
@@ -3549,6 +4335,34 @@
       }
     },
     {
+      "command": "agent_set_cap",
+      "description": "Sets what an agent key may spend an epoch, in USDC, under Advanced: the node keeps it at every renewal and grants it on the chain at once. The node's own key starts at 5 USDC an epoch (agent.key_cap).",
+      "input": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "integer"
+          },
+          "cap_usdc": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "index",
+          "cap_usdc"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Agent"
+      },
+      "web": "asked",
+      "ask": "Change what this agent key may spend an epoch?",
+      "sdk": {
+        "ts": "setAgentCap",
+        "py": "agent_set_cap"
+      }
+    },
+    {
       "command": "agents_list",
       "description": "The agent keys made on this node.",
       "input": {
@@ -3586,6 +4400,23 @@
       "sdk": {
         "ts": "agentsSpend",
         "py": "agents_spend"
+      }
+    },
+    {
+      "command": "backing",
+      "description": "The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: a fraud proof on one of those entries can take that stake and mark the wallet.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Backing"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "backing",
+        "py": "backing"
       }
     },
     {
@@ -3675,6 +4506,29 @@
       }
     },
     {
+      "command": "check_route",
+      "description": "Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Checked"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "checkRoute",
+        "py": "check_route"
+      }
+    },
+    {
       "command": "choose_browser",
       "description": "Uses one of the browsers found, by its path, or with null lets the node pick again.",
       "input": {
@@ -3716,8 +4570,51 @@
       }
     },
     {
+      "command": "collect_delegation",
+      "description": "Collects what this wallet earned as a delegator to a wallet, answering the transaction; it vests like any claim.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "wallet"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "collectDelegation",
+        "py": "collect_delegation"
+      }
+    },
+    {
+      "command": "collect_earnings",
+      "description": "Collects everything still to collect: what this wallet's stake earned on each route's pool, and what each delegation earned. Each collection vests like a claim. Answers the transactions.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "collectEarnings",
+        "py": "collect_earnings"
+      }
+    },
+    {
       "command": "collect_pool",
-      "description": "Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim.",
+      "description": "Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked.",
       "input": {
         "type": "object",
         "properties": {
@@ -3736,6 +4633,56 @@
       "sdk": {
         "ts": "collectPool",
         "py": "collect_pool"
+      }
+    },
+    {
+      "command": "delegate",
+      "description": "Delegates UNB from this wallet to a bonded wallet, answering the transaction: it counts in that wallet's bond and may be staked, and earns this wallet its share of the wallet's pool earnings after its commission.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "wallet": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "wallet",
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "delegate",
+        "py": "delegate"
+      }
+    },
+    {
+      "command": "delegation",
+      "description": "This wallet's delegation to a wallet: its shares and their UNB, earnings to collect, UNB leaving and when, and the wallet's vault, commission and mark.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "wallet"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Delegation"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "delegation",
+        "py": "delegation"
       }
     },
     {
@@ -3845,6 +4792,52 @@
       }
     },
     {
+      "command": "earn_from_use",
+      "description": "Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "budget_unb": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "on"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Earning"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "earnFromUse",
+        "py": "earn_from_use"
+      }
+    },
+    {
+      "command": "earnings",
+      "description": "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, from verifying (route pools) and from delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Earnings"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "earnings",
+        "py": "earnings"
+      }
+    },
+    {
       "command": "entries",
       "description": "Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's.",
       "input": {
@@ -3915,8 +4908,81 @@
       }
     },
     {
+      "command": "fraud_close",
+      "description": "Closes a fraud case once its vote is over and settles the route's frozen backers, answering the transaction.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "pair": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pair",
+          "id"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "fraudClose",
+        "py": "fraud_close"
+      }
+    },
+    {
+      "command": "fraud_commit",
+      "description": "Commits to a fraud proof: two listings one key signed for one route and one version with different bodies. Answers the transaction and the case's pair id; reveal it with fraud_reveal from the next epoch.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "proof": {
+            "$ref": "#/types/ProofListings"
+          }
+        },
+        "required": [
+          "proof"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/FraudCommitted"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "fraudCommit",
+        "py": "fraud_commit"
+      }
+    },
+    {
+      "command": "fraud_reveal",
+      "description": "Reveals a committed fraud proof, answering the transaction: the first reveal forfeits the signer's whole bond and freezes its route's backers while jurors vote.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "proof": {
+            "$ref": "#/types/ProofListings"
+          }
+        },
+        "required": [
+          "proof"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "fraudReveal",
+        "py": "fraud_reveal"
+      }
+    },
+    {
       "command": "funding",
-      "description": "Whether the node needs the sponsored start: on a live chain, what its own key lacks for gas and where it stands with the sponsor.",
+      "description": "What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps.",
       "input": {
         "type": "object",
         "properties": {},
@@ -4139,6 +5205,46 @@
       }
     },
     {
+      "command": "leave",
+      "description": "Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves, so its whole bond comes back after the unbonding delay (claims.unbond), which the node collects by itself. Stake frozen by a fraud proof must be settled first.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/LeftNetwork"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "leave",
+        "py": "leave"
+      }
+    },
+    {
+      "command": "link_message",
+      "description": "Starts a sign-in with the owner's own wallet: the message that wallet signs (EIP-191) naming this node, and the nonce the node drew for it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/LinkMessage"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "linkMessage",
+        "py": "link_message"
+      }
+    },
+    {
       "command": "link_start",
       "description": "Opens the website's sign-in in the owner's browser and waits for the wallet the owner signs with there.",
       "input": {
@@ -4157,7 +5263,7 @@
     },
     {
       "command": "link_status",
-      "description": "The owner's wallet this node is linked to, if any, whether a sign-in is being waited on, and the sponsored start it asked for.",
+      "description": "The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on.",
       "input": {
         "type": "object",
         "properties": {},
@@ -4170,6 +5276,37 @@
       "sdk": {
         "ts": "linkStatus",
         "py": "link_status"
+      }
+    },
+    {
+      "command": "link_wallet",
+      "description": "Signs the owner in with what their own wallet signed of link_message's message: from then on the node is on the network, registers its identity, grants its agents' keys and lists what it learns.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string"
+          },
+          "nonce": {
+            "type": "string"
+          },
+          "signature": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "nonce",
+          "signature"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/OwnerLink"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "linkWallet",
+        "py": "link_wallet"
       }
     },
     {
@@ -4196,6 +5333,33 @@
       }
     },
     {
+      "command": "mark_broken",
+      "description": "Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "markBroken",
+        "py": "mark_broken"
+      }
+    },
+    {
       "command": "node_info",
       "description": "The node's name, its version, the port it answers on and whether it is a dev build.",
       "input": {
@@ -4210,6 +5374,23 @@
       "sdk": {
         "ts": "nodeInfo",
         "py": "node_info"
+      }
+    },
+    {
+      "command": "owner_nodes",
+      "description": "The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/OwnerNodes"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "ownerNodes",
+        "py": "owner_nodes"
       }
     },
     {
@@ -4384,6 +5565,52 @@
       }
     },
     {
+      "command": "register_backers",
+      "description": "Freezes every backer of a route that an open fraud proof reaches, answering how many it judged.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "type": "integer"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "registerBackers",
+        "py": "register_backers"
+      }
+    },
+    {
+      "command": "release_route",
+      "description": "Frees stake taken off a route once it has cooled, answering the transaction.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "releaseRoute",
+        "py": "release_route"
+      }
+    },
+    {
       "command": "request_unbond",
       "description": "Asks to take UNB of bond above its base price and its stake on routes out, which unbond completes after the unbonding period.",
       "input": {
@@ -4541,6 +5768,15 @@
               "share_notice_seen": {
                 "type": "boolean"
               },
+              "share_previewed": {
+                "type": "boolean"
+              },
+              "share_preview_told": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "list_per_day": {
                 "type": [
                   "integer",
@@ -4594,6 +5830,12 @@
               "deposit_floor_usdc": {
                 "type": "number"
               },
+              "auto_stake_unb": {
+                "type": "number"
+              },
+              "check_budget_usdc": {
+                "type": "number"
+              },
               "gas_reserve_usdc": {
                 "type": "number"
               },
@@ -4643,6 +5885,29 @@
       "sdk": {
         "ts": "sessions",
         "py": "sessions"
+      }
+    },
+    {
+      "command": "set_commission",
+      "description": "Sets the commission this wallet keeps of its delegators' part of its pool earnings, in percent, answering the transaction; it takes effect after the unbonding delay.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "percent": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "percent"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "setCommission",
+        "py": "set_commission"
       }
     },
     {
@@ -4763,7 +6028,7 @@
     },
     {
       "command": "stake_route",
-      "description": "Assigns UNB of the bond to a route, answering the transaction. It earns a share of the route's pool once this node's entry there has 20 paid lines, from the next epoch.",
+      "description": "Assigns UNB of the bond, own and delegated, to any route, answering the transaction. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on.",
       "input": {
         "type": "object",
         "properties": {
@@ -4806,6 +6071,33 @@
       }
     },
     {
+      "command": "undelegate",
+      "description": "Takes UNB delegated to a wallet out, answering the transaction: it leaves the bond now and withdraw_exit pays it after the unbonding delay. The wallet's stake is trimmed to fit its bond.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "wallet": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "wallet",
+          "amount"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "undelegate",
+        "py": "undelegate"
+      }
+    },
+    {
       "command": "unlink",
       "description": "Forgets the owner's signature, leaving the wallet itself untouched.",
       "input": {
@@ -4826,7 +6118,7 @@
     },
     {
       "command": "unstake_route",
-      "description": "Takes UNB of stake off a route at once, answering the transaction; what it earned stays to collect.",
+      "description": "Takes UNB of stake off a route at once, answering the transaction: it stops earning and cools for the unbonding delay, still reachable by a fraud proof about the route, before release_route frees it; what it earned stays to collect.",
       "input": {
         "type": "object",
         "properties": {
@@ -5083,6 +6375,64 @@
       }
     },
     {
+      "command": "vote_commit",
+      "description": "Commits this wallet's juror vote on a fraud case, answering the transaction and the salt to reveal it with.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "pair": {
+            "type": "string"
+          },
+          "accidental": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pair",
+          "accidental"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/VoteCommitted"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "voteCommit",
+        "py": "vote_commit"
+      }
+    },
+    {
+      "command": "vote_reveal",
+      "description": "Reveals a committed juror vote in the vote's last epoch, answering the transaction.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "pair": {
+            "type": "string"
+          },
+          "accidental": {
+            "type": "boolean"
+          },
+          "salt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pair",
+          "accidental",
+          "salt"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "never",
+      "sdk": {
+        "ts": "voteReveal",
+        "py": "vote_reveal"
+      }
+    },
+    {
       "command": "wallet",
       "description": "The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split.",
       "input": {
@@ -5097,6 +6447,75 @@
       "sdk": {
         "ts": "wallet",
         "py": "wallet"
+      }
+    },
+    {
+      "command": "wallet_export",
+      "description": "An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "passphrase": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "passphrase"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/KeyBackup"
+      },
+      "web": "asked",
+      "ask": "Export an encrypted backup of this node's key?",
+      "sdk": {
+        "ts": "walletExport",
+        "py": "wallet_export"
+      }
+    },
+    {
+      "command": "wallet_grant",
+      "description": "One wallet owning several nodes (spec §76.1): the calls the owner's wallet sends so this node's agent keys pay from the wallet's deposit, one authorizeAgent each at the key's cap and expiry, and the wallet's deposit. The node can't send them, since a grant is the wallet's own; once the chain has them, the node's vouchers name the wallet as payer.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/WalletGrant"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "walletGrant",
+        "py": "wallet_grant"
+      }
+    },
+    {
+      "command": "wallet_import",
+      "description": "Brings back the key an encrypted backup holds, opened with its passphrase, on this machine or a new one, keeping the key it replaces. Sign in again after: a sign-in names the key it was made for.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "backup": {
+            "type": "string"
+          },
+          "passphrase": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "backup",
+          "passphrase"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/Restored"
+      },
+      "web": "asked",
+      "ask": "Replace this node's key with the one in this backup?",
+      "sdk": {
+        "ts": "walletImport",
+        "py": "wallet_import"
       }
     },
     {
@@ -5115,6 +6534,23 @@
       "sdk": {
         "ts": "walletPhrase",
         "py": "wallet_phrase"
+      }
+    },
+    {
+      "command": "wallet_renew",
+      "description": "Renews the owner's wallet's grants to this node's agent keys in one step before they run out (spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and answers its url and the same calls for a wallet of the owner's own. Each grant runs to its key's expiry, 30 days on; none is made without one.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/WalletRenew"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "walletRenew",
+        "py": "wallet_renew"
       }
     },
     {
@@ -5156,6 +6592,29 @@
       "sdk": {
         "ts": "withdraw",
         "py": "withdraw"
+      }
+    },
+    {
+      "command": "withdraw_exit",
+      "description": "Withdraws UNB that finished leaving a wallet's delegation, answering the transaction.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "wallet": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "wallet"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "withdrawExit",
+        "py": "withdraw_exit"
       }
     },
     {

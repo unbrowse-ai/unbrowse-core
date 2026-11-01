@@ -134,26 +134,17 @@ contract ListingsHandler is Test {
         leaves[0] = s.lineLeaf(lines[0]);
         uint64 e = s.epoch();
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
-        vs[0] = LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, Merkle.root(leaves));
+        vs[0] = LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, 0, 0, Merkle.root(leaves));
         bytes[] memory sigs = new bytes[](1);
         sigs[0] = _sig(AGENT_PK, s.voucherDigest(vs[0]));
         bytes32[][] memory proofs = new bytes32[][](1);
         proofs[0] = Merkle.proof(leaves, 0);
-        try ls.showAndClaim(shown, vs, sigs, lines, proofs) {
+        try ls.showAndClaim(shown, new bytes[](shown.length), vs, sigs, lines, proofs) {
             nextIndex += 1;
             if (shown.length == 1) _saw(shown[0]);
             (address paid,,,) = s.entry(_id(c));
             owed[paid] += amount * 55 / 100;
             claims += 1;
-        } catch {}
-    }
-
-    /// The copier writes content `c`'s id with listEntry: refused once anyone holds it, and outranked by any listing.
-    function copierListsEntry(uint256 c) external {
-        c %= 2;
-        vm.prank(copier);
-        try s.listEntry(_id(c), "copy.example", "a copy") {
-            if (bestSigner[c] != address(0)) breach = "listEntry over a credited listing";
         } catch {}
     }
 
@@ -202,7 +193,7 @@ contract ListingsInvariants is ListingsBase {
         acts[4] = h.correct.selector;
         acts[5] = h.claim.selector;
         acts[6] = h.claim.selector;
-        acts[7] = h.copierListsEntry.selector;
+        acts[7] = h.claim.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 

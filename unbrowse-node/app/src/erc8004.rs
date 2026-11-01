@@ -76,7 +76,7 @@ static ENSURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The owner's identity on this chain, registering it the first time: one identity per owner, ever. The registration
 /// file is a copy of what the chain says; when it is missing (a crash after registering, a write that failed, a disk
 /// that filled), the chain is asked whether the owner already holds an identity before another is registered. The
-/// registration is one write, the first of a new node's three sponsored ones; its metadata, the registering block's
+/// registration is one write, paid by the node's own key; its metadata, the registering block's
 /// pointer with it, is the second (`publish`), once the node knows its peer ID.
 pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str) -> Result<Registration, String> {
     let _one = ENSURING.lock().await;
@@ -161,7 +161,7 @@ fn registration_file(name: &str, libp2p: Option<&str>) -> String {
 
 /// Says where the owner's node is: the block its identity was registered in, its peer ID and addresses at index 0, its
 /// client's version, and its libp2p endpoint in the registration file. A value already on chain is not written again.
-/// What changed goes as one write (`rpc::batch`): for a new node, the second of its three sponsored writes.
+/// What changed goes as one write (`rpc::batch`, through Multicall3From where the chain runs it).
 pub async fn publish(keys: &(dyn KeyStore + Sync), r: &Registration, name: &str, peer: &PeerId, addrs: &[String]) -> Result<(), String> {
     use alloy::sol_types::SolCall;
     let p = chain::as_signer(chain::owner_signer(keys)?).await?;

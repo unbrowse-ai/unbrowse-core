@@ -190,6 +190,17 @@ export class UnbrowseOwner extends OwnerCommands {
   }
 
   /**
+   * Earn from routes I use (spec §74, §76.1 item 3): `unb` is the budget, the most UNB of the bond the node stakes on
+   * the routes its agents pay for, or pick to verify; 0 turns it off. It starts at 0 and has no default: on with no
+   * budget is refused, naming the budget, because the node never picks one. The stake is backing: a fraud proof on an
+   * entry the agents checked through can take it and mark the wallet (`backing()` lists what it backs, and says so).
+   */
+  async setAutoStake(unb: number): Promise<Settings> {
+    await this.earnFromUse(unb !== 0, unb === 0 ? null : (unb ?? null));
+    return this.settings();
+  }
+
+  /**
    * Make an agent key. `setup` carries its token and is shown once: hand it to the agent, then let it go. What the key
    * may spend an epoch is its cap, in USDC; what the node pays for one fetch is the owner's maximum (`setMaxFetch`).
    */
