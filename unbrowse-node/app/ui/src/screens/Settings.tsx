@@ -139,7 +139,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
   return (
     <Section
       title="Share routes I learn"
-      description="Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing a route costs gas, so the node lists a few at a time and a bounded number a day."
+      description="Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs you nothing: the node signs each listing, and the first payment for it puts it on the chain. It shares a bounded number a day."
     >
       <div className="flex flex-col gap-2">
         <SegmentedControl aria-label="Share routes I learn" value={mode} onValueChange={(v) => save({ share_routes: v as ShareMode, share_notice_seen: true })}>
@@ -159,7 +159,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
             const n = Number(e.target.value.trim());
             if (Number.isInteger(n) && n >= 0 && n !== perDay) save({ list_per_day: n });
           }}
-          hint="Each listing is a few writes on the chain, paid from your node's gas"
+          hint="The most new routes the node shares by itself in a day. Listing sends no transaction."
         />
       )}
       <div className="flex flex-wrap items-center gap-2">
