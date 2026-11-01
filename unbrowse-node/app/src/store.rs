@@ -222,10 +222,14 @@ pub struct Route {
     pub stats: RouteStats,
     #[serde(default)]
     pub listing: Option<Listing>,
-    /// Learned from the owner's own browsing through the node: it runs with their session and acts as them, so it
-    /// is theirs alone and never listed.
+    /// Learned from the owner's own browsing through the node: it runs here with their session. Listed after sign-in
+    /// like any other route, as its recipe with placeholders: the owner's session never leaves the node (spec §72.1).
     #[serde(default)]
     pub yours: bool,
+    /// Learned while the owner hadn't signed in (R1.35): it stays on this node and is never listed (R2.8). `None` for a
+    /// record from before this mark, read by when it was learned against the sign-in (`Route::local`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<bool>,
     /// For a route whose target is a frame sent over a socket rather than a request: how to open the socket and
     /// what to send. Its `graph` is then empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,6 +282,12 @@ pub enum Piece {
 }
 
 impl Route {
+    /// Whether this route stays on the node for good, learned before the owner signed in at `since` (or with no
+    /// sign-in yet): its own mark, or for a record from before the mark, when it was learned (R2.8).
+    pub fn local_since(&self, since: Option<u64>) -> bool {
+        self.local.unwrap_or_else(|| since.is_none_or(|t| self.learned_at < t))
+    }
+
     pub fn from_graph(id: String, what: String, root: String, graph: Graph) -> Option<Self> {
         let target = graph.steps.last()?;
         let url: url::Url = target.url.replace('{', "%7B").replace('}', "%7D").parse().ok()?;
@@ -326,6 +336,7 @@ impl Route {
             stats: RouteStats::default(),
             listing: None,
             yours: false,
+            local: None,
             socket: None,
             fetched: None,
             share: None,
@@ -406,10 +417,14 @@ pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<
 /// stats, and whose it is).
 pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     let _held = routes_held();
+    // Learned before the owner signed in, it stays on the node for good (R2.8); learned again after, it still does.
+    let since = crate::link::signed_in_now().map(|l| l.linked);
+    route.local = Some(route.local.unwrap_or(false) || since.is_none());
     if let Some(old) = load_route(&route.id) {
         if old.listing.is_some() || (old.yours && !route.yours) {
             return Ok((old, false));
         }
+        route.local = Some(route.local == Some(true) || old.local_since(since));
         route.stats = old.stats;
         route.yours |= old.yours;
         route.share = route.share.or(old.share);
@@ -551,6 +566,14 @@ pub struct Settings {
     /// Whether the owner has been told, once, that the node shares what it learns and how to stop it.
     #[serde(default)]
     pub share_notice_seen: bool,
+    /// Whether the owner has been shown which routes the node will share (`share_status`), which the first listing
+    /// after sign-in waits for (R2.8).
+    #[serde(default)]
+    pub share_previewed: bool,
+    /// When the node first told the owner which routes it will share, in its activity log and its output, without the
+    /// owner having looked (`autolist::PREVIEW_GRACE_SECS` later, listing goes ahead).
+    #[serde(default)]
+    pub share_preview_told: Option<u64>,
     /// The most listing writes the node makes by itself in a day; `None` is the mode's own (`ShareMode::per_day`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_per_day: Option<u32>,
@@ -599,6 +622,16 @@ pub struct Settings {
     /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
+    /// Earn from routes I use (`agent.auto_stake`, spec §74, R6.35): the most UNB of the wallet's bond the node assigns
+    /// across the routes its agents pay for, by paid use, rebalanced at each epoch close. 0, the default: off. The stake
+    /// is backing: a fraud proof on an entry the agents checked through can take it and mark the wallet
+    /// (`autostake::RISK`).
+    #[serde(default)]
+    pub auto_stake_unb: f64,
+    /// `agent.check_budget`: the most USDC the node spends an epoch on check fetches for routes its agent picked to
+    /// verify but doesn't use (spec §74.1 item 5).
+    #[serde(default = "check_budget")]
+    pub check_budget_usdc: f64,
     /// Where the deposit's USDC is also the chain's gas (`chain::gas_is_usdc`), the USDC a top-up always leaves in the
     /// wallet so the node can still pay its writes.
     #[serde(default = "gas_reserve")]
@@ -667,7 +700,33 @@ pub fn check_max_fetch(usdc: f64) -> Result<f64, String> {
     }
 }
 
+/// What the node spends at most an epoch on checks for picked routes until its owner says otherwise.
+pub const CHECK_BUDGET_USDC: f64 = 0.10;
+
+fn check_budget() -> f64 {
+    CHECK_BUDGET_USDC
+}
+
+/// A verifying-by-use budget the owner may set: UNB, zero (off) or more.
+pub fn check_auto_stake(unb: f64) -> Result<f64, String> {
+    if unb.is_finite() && unb >= 0.0 {
+        Ok(unb)
+    } else {
+        Err("the most the node stakes on routes its agents use is an amount of UNB, zero (off) or more".into())
+    }
+}
+
 impl Settings {
+    /// The verifying-by-use budget the node holds to; one it can't read is off.
+    pub fn auto_stake(&self) -> f64 {
+        check_auto_stake(self.auto_stake_unb).unwrap_or(0.0)
+    }
+
+    /// The check budget the node holds to; one it can't read spends nothing.
+    pub fn check_budget(&self) -> f64 {
+        check_max_fetch(self.check_budget_usdc).unwrap_or(0.0)
+    }
+
     /// The per-fetch maximum the node holds to. One that isn't a sum of money (a file edited by hand) pays nothing:
     /// a maximum the node can't read is never one it pays past.
     pub fn max_fetch(&self) -> f64 {
@@ -742,6 +801,8 @@ impl Default for Settings {
             excluded: Vec::new(),
             share_routes: crate::build_config::share_default(),
             share_notice_seen: false,
+            share_previewed: false,
+            share_preview_told: None,
             list_per_day: None,
             private_network: false,
             terms_accepted: None,
@@ -754,6 +815,8 @@ impl Default for Settings {
             chain: crate::build_config::default_chain().into(),
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
+            auto_stake_unb: 0.0,
+            check_budget_usdc: CHECK_BUDGET_USDC,
             gas_reserve_usdc: GAS_RESERVE_USDC,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
         }
@@ -814,6 +877,19 @@ impl Pricing {
         self.block = block;
         self.lines = lines;
         (listed && fee > 0.0 && (next - fee).abs() > 1e-9).then_some(next)
+    }
+}
+
+/// The routes this node has staked on, by the id the owner named them with: the verifier checks each (R6.27).
+pub fn load_stakes() -> Vec<String> {
+    read_json(&home().join("stakes.json"), &unbrowse_files::STAKES)
+}
+
+pub fn remember_stake(route_id: &str) {
+    let mut all = load_stakes();
+    if !all.iter().any(|r| r == route_id) {
+        all.push(route_id.to_string());
+        let _ = write_json(&home().join("stakes.json"), &unbrowse_files::STAKES, &all);
     }
 }
 

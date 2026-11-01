@@ -9,7 +9,8 @@ node, its window, CLI and SDK (the "Software"). The unbrowse.ai website and host
 ## The short version
 
 The node runs on your machine. What it sends us is usage telemetry (which tools ran, whether they worked, how long
-they took), on by default in a release and off with one command. Once you sign in with Privy and link your wallet, the
+they took), on by default in a release once you sign in, and off with one command. Before you sign in the node is
+local and sends us nothing: telemetry counted then is dropped, and bug reports wait. Once you sign in with Privy and link your wallet, the
 node's events also name that wallet: the wallet is your account with us, in place of an API key. Telemetry never
 carries what you browse, call or keep. Bug reports are the one exception, and they are public: when an agent reports a
 problem with Unbrowse, or the node notices one itself, a scrubbed report naming the site and the route's path

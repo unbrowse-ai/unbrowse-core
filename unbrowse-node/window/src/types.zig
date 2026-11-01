@@ -34,6 +34,11 @@ pub const Settings = struct {
     /// The most the node pays, in USDC, to fetch one route another contributor lists: agents spend up to it on their
     /// own, and a route that costs more is passed over. 0: only free routes and the node's own.
     max_fetch_usdc: f64 = 0.05,
+    /// Earn from routes I use (spec §74): the most UNB of the bond the node stakes on the routes its agents pay for.
+    /// 0, the default: off.
+    auto_stake_unb: f64 = 0,
+    /// The most USDC the node spends a day on checks of routes its agent picked to verify but doesn't use.
+    check_budget_usdc: f64 = 0.10,
 };
 
 /// Where the node's updates stand (update.rs).
@@ -135,6 +140,8 @@ pub const Wallet = struct {
     /// stake on its way out. join_price is what a new wallet would pay to join the network now.
     bond_filled: f64 = 0,
     bond_target: f64 = 0,
+    /// Of the bond, how much is staked on routes.
+    bond_assigned: f64 = 0,
     bond_base: f64 = 0,
     bond_unbonding: f64 = 0,
     bond_unbond_epoch: f64 = 0,
@@ -271,14 +278,22 @@ pub const ShareRoute = struct {
 pub const ShareStatus = struct { mode: []const u8 = "used", per_day: f64 = 0, listed_today: f64 = 0, routes: []const ShareRoute = &.{} };
 /// What the node's key lacks for gas on a live chain.
 pub const GasShort = struct { have: f64 = 0, need: f64 = 0, why: []const u8 = "", chain_id: f64 = 0 };
-/// Where the node stands with the site's sponsor: whether its key is set up for sponsored writes, how many of its three
-/// are left, the deposit it keeps and has, and about how much USDC to send for the rest.
-pub const Sponsor = struct { enabled: bool = false, delegated: bool = false, writes: u32 = 3, writes_left: u32 = 0, deposit_floor_usdc: f64 = 0, deposited_usdc: ?f64 = null, fund_usdc: ?f64 = null, @"error": ?[]const u8 = null };
-/// Whether the node needs the sponsored start: `short` is null on the devnet and whenever its own key can pay, and
-/// `sponsor` says where it stands with the sponsor on a live chain.
-pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, funds: ?[]const u8 = null, sponsor: ?Sponsor = null };
-/// The owner's wallet linked to this node, a sign-in waited on, and the sponsored start it asked for.
-pub const OwnerLink = struct { owner: ?[]const u8 = null, waiting: bool = false, @"error": ?[]const u8 = null, funds: ?[]const u8 = null };
+/// What the node's own key needs in USDC on a live chain (no sponsor, spec §76): `short` is null on the devnet and
+/// whenever it can pay; `identity_usdc` is what its identity needs once; `fund_usdc` what to send for its deposit.
+pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, identity_usdc: ?f64 = null, deposit_floor_usdc: f64 = 0, fund_usdc: ?f64 = null };
+/// One source's earnings, in USDC (`earnings`): credited, of it still vesting, ready to withdraw, withdrawn, withheld
+/// into the bond, still to collect from a pool or a vault, and held with stake a fraud proof froze.
+pub const EarningsLine = struct { earned: f64 = 0, vesting: f64 = 0, withdrawable: f64 = 0, withdrawn: f64 = 0, to_bond: f64 = 0, uncollected: f64 = 0, held: f64 = 0 };
+/// What the wallet earned, by where it came from, and its own vesting and withdrawable totals.
+pub const Earnings = struct { routes: EarningsLine = .{}, serving: EarningsLine = .{}, verifying: EarningsLine = .{}, delegating: EarningsLine = .{}, vesting: f64 = 0, withdrawable: f64 = 0 };
+/// One key the owner's wallet granted, on this node or another.
+pub const WalletKey = struct { agent: []const u8 = "", cap_usdc: f64 = 0, expiry: f64 = 0, revoked: bool = false, spent_usdc: f64 = 0, this_node: bool = false, name: ?[]const u8 = null };
+/// The owner's wallet, its deposit, every key it granted, and when its grant to this node's keys runs out, once that
+/// is within a week (`owner_nodes`).
+pub const OwnerNodes = struct { wallet: []const u8 = "", deposit_usdc: f64 = 0, keys: []const WalletKey = &.{}, renew_by: ?f64 = null };
+
+/// The owner's wallet linked to this node, and a sign-in waited on.
+pub const OwnerLink = struct { owner: ?[]const u8 = null, waiting: bool = false, @"error": ?[]const u8 = null };
 
 /// The node's resources the window reads, each a command with no arguments
 /// (activity takes its limit).
@@ -304,6 +319,8 @@ pub const Res = enum {
     share_status,
     funding,
     link_status,
+    earnings,
+    owner_nodes,
 
     pub fn Type(comptime r: Res) type {
         return switch (r) {
@@ -328,6 +345,8 @@ pub const Res = enum {
             .share_status => ShareStatus,
             .funding => Funding,
             .link_status => OwnerLink,
+            .earnings => Earnings,
+            .owner_nodes => OwnerNodes,
         };
     }
 

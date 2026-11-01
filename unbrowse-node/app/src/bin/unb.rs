@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
@@ -78,6 +78,11 @@ enum Req {
 fn request(args: &[String]) -> Option<Req> {
     Some(match args.first().map(String::as_str) {
         Some("whoami") => Req::Get("/v1/whoami".into(), None),
+        Some("verify-candidates") => Req::Get("/v1/verify".into(), None),
+        Some("verify") if args.len() >= 3 => {
+            let amount: f64 = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(0.0);
+            Req::Post("/v1/verify".into(), json!({ "route": args[1], "entry": args[2], "amount": amount }))
+        }
         Some("logins") => Req::Get("/v1/logins".into(), None),
         Some("browse") if args.len() >= 2 => {
             let (mut steps, mut site, mut goal, mut session) = (Vec::new(), String::new(), String::new(), env_session());
@@ -179,7 +184,8 @@ fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<Strin
 }
 
 /// Derive agent `index`'s token from the root key in the Keychain and hand it straight to `claude mcp add`, so the
-/// token never passes through a terminal, a clipboard or a chat. The agent must already exist and be live on the node.
+/// token never passes through a terminal, a clipboard or a chat. The agent must be live on the node: agent 0, the
+/// default, the node makes itself on its first run (`agents::ensure_first`), so connecting needs no key made by hand.
 fn connect(base: &str, index: u32) -> ExitCode {
     // The node's root key, where the node keeps it: the Keychain, or a dev build's 0600 file (see the node's root_store).
     let store = |k: KeychainStore| -> Box<dyn KeyStore> {
@@ -220,9 +226,9 @@ fn connect(base: &str, index: u32) -> ExitCode {
         return ExitCode::FAILURE;
     }
     match http.get(format!("{base}/v1/whoami")).bearer_auth(&token).send().and_then(|r| r.json::<Value>()) {
-        Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("name").and_then(Value::as_str).unwrap_or("unnamed")),
+        Ok(v) if v.get("error").is_none() => eprintln!("agent {index} is live on the node: {}", v.get("agent").and_then(Value::as_str).unwrap_or("unnamed")),
         Ok(_) => {
-            eprintln!("agent {index} isn't live on the node. Make a key in the Unbrowse app (Wallet, New agent key), then run this again.");
+            eprintln!("agent {index} isn't live on the node. The node makes agent 0 itself the first time it runs; for another agent, or one you revoked, make a key in the Unbrowse app (Wallet, Advanced, New agent key), then run this again.");
             return ExitCode::FAILURE;
         }
         Err(e) => {

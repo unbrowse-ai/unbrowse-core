@@ -4,7 +4,7 @@
 //! signature on the voucher, not by who sends it, so:
 //!
 //! - **hand over**: as a stream grows, a node hands its signed running voucher and its passed, unclaimed lines
-//!   (`chain::stream`) to watchtowers: the site's sponsor (`{site}/tower/v1`) on a live network, and `TOWERS` peers of
+//!   (`chain::stream`) to watchtowers: the site's tower (`{site}/tower/v1`) on a live network, and `TOWERS` peers of
 //!   distinct identities from its routing table over `/unbrowse/tower/1`. It hands a stream again only once it has
 //!   changed, so a node stopped mid-epoch has already handed over every line it signed before it stopped.
 //! - **hold**: every node is a watchtower for its peers. It checks what it is handed (`chain::check_stream`) and keeps
@@ -27,9 +27,15 @@ use unbrowse_net::{PeerId, Standing, Towers};
 use crate::chain::{self, PaidLine, EPOCH};
 use crate::rpc::ProviderBuilder;
 use crate::store::{self, Activity};
-use crate::{agents, sponsor, Node};
+use crate::{agents, Node};
 
-/// Peers of distinct identities a node hands each stream to, besides the sponsor.
+/// The site's watchtower on a live network, `{site}/tower/v1`: the first site the node knows (`link::sites`).
+fn site_tower() -> Option<String> {
+    crate::chain::live()?;
+    Some(format!("{}/tower/v1", crate::link::sites()[0]))
+}
+
+/// Peers of distinct identities a node hands each stream to, besides the site's tower.
 pub const TOWERS: usize = 2;
 /// Lines a tower holds for others, in all and for any one payer: past either, a hand-over of new lines is refused and
 /// its node hands them to another tower.
@@ -213,7 +219,7 @@ pub async fn hand_over(node: &Node) {
 async fn hand(node: &Node, lines: &[PaidLine]) -> usize {
     let parts: Vec<Vec<u8>> = lines.chunks(PART).filter_map(|p| serde_json::to_vec(p).ok()).collect();
     let mut took = 0;
-    if let Some(url) = sponsor::tower_url() {
+    if let Some(url) = site_tower() {
         let client = reqwest::Client::new();
         let mut all = true;
         for p in &parts {
@@ -263,6 +269,8 @@ mod tests {
             agent: Address::repeat_byte(0xa0),
             epoch,
             cumulative: U256::from(cumulative),
+            lines: index + 1,
+            passed_lines: index + 1,
             receipts_root: FixedBytes::ZERO,
             signature: Bytes::new(),
             index: U256::from(index),
@@ -424,7 +432,7 @@ mod tests {
         }
         let (a_addr, b_addr) = (a.me(), b.me());
         let b_agent = chain::agent_signer(b.node.keys.as_ref(), 0).unwrap().address();
-        let entry = chain::entry_id("route-news");
+        let entry = chain::test_entry("route-news");
         a.on(|n| async move {
             let keys = n.keys.as_ref();
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();

@@ -53,15 +53,16 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 
 | Command | What it does and prints |
 |---|---|
-| `agent new <name> [cap] [days]` | Makes an agent key derived from the root key, with a spending cap per epoch in USDC (default 10) and an expiry in days (default 30), and authorises it to pay on the chain (`authorizeAgent`, `chain::authorize`). Prints the key's setup once: the `claude mcp add … /mcp --header "Authorization: Bearer <token>"` line, and `export UNBROWSE_NODE=…` and `export UNBROWSE_AGENT_TOKEN=…` for any other agent or `unb`. If authorising fails it says the key works for free routes. The window's "New agent key" starts at 100 an epoch |
+| `agent new <name> [cap] [days]` | Makes an agent key derived from the root key, with a spending cap per epoch in USDC (default 5, `agent.key_cap`) and an expiry in days (default 30), and authorises it to pay on the chain (`authorizeAgent`, `chain::authorize`). Prints the key's setup once: the `claude mcp add … /mcp --header "Authorization: Bearer <token>"` line, and `export UNBROWSE_NODE=…` and `export UNBROWSE_AGENT_TOKEN=…` for any other agent or `unb`. If authorising fails it says the key works for free routes. The window's "New agent key" starts at 5 an epoch too |
+| `agent cap <index> <usdc>` | Under Advanced: what an agent key may spend an epoch, above 0 (`agent_set_cap`). The key the node makes for itself starts at 5; the node keeps the owner's cap at every renewal and grants it on the chain at once. Needs the node running |
 
 ### chain
 
 | Command | What it does and prints |
 |---|---|
-| `chain` | The chain the node runs on and why (`UNBROWSE_CHAIN` or the setting), its chain ID and RPC, and the deployment from its network file: Settlement, USDC, UNB, pool, account delegate and block, or that Settlement isn't deployed. Reads no chain |
+| `chain` | The chain the node runs on and why (`UNBROWSE_CHAIN` or the setting), its chain ID and RPC, and the deployment from its network file: Settlement, USDC, UNB, pool and block, or that Settlement isn't deployed. Reads no chain |
 | `chain devnet` \| `chain arc-testnet` \| `chain arc-mainnet` | Sets the chain from the next start. Warns when `UNBROWSE_CHAIN` in this shell names another |
-| `chain deploy [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, the tokens and pool the network file doesn't name, and `UnbrowseAccount`, signed and paid by the node's key (`chain::deploy_shared`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet, `UNBROWSE_ARC_MAINNET_UNB` names the UNB to build on (§7). Prints the addresses, the sponsor's wrangler vars (`SPONSOR_CHAIN_ID`, `SPONSOR_SETTLEMENT`, `SPONSOR_DELEGATE`, `SPONSOR_REGISTRY`), writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
+| `chain deploy [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, its route stakes, and the tokens and pool the network file doesn't name, signed and paid by the node's key (`chain::deploy_shared`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet it refuses to deploy its own UNB, pool or USDC, or to seed a pool: `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`) name the existing ones (`chain::mainnet_guard`, §7). Prints the addresses, writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
 
 ### max-fetch
 
@@ -69,6 +70,14 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 |---|---|
 | `max-fetch` | The most the node pays to fetch one route another contributor lists (`max_fetch_usdc`, 0.05 USDC by default) |
 | `max-fetch <usdc>` | Sets it, zero or more; at once. 0 uses only free routes and the node's own, which are always free to its own agents |
+
+### auto-stake
+
+| Command | What it does and prints |
+|---|---|
+| `auto-stake` | Earn from routes I use (`auto_stake_unb`, spec §74): the most UNB of the bond the node stakes on the routes its agents pay for or pick; off (0) by default |
+| `auto-stake on <unb>`, `auto-stake <unb>` | Turns it on with that budget, above 0 (`earn_from_use`). `auto-stake on` with no budget is refused, naming the budget: it starts at 0 and the node never picks one (spec §76.1 item 3). Turning it on prints the risk first: a fraud proof on an entry the agents checked through can take that stake and mark the wallet. From the next epoch close the node stakes by paid use |
+| `auto-stake off`, `auto-stake 0` | Turns it off: the stake comes off at the next close, and cools |
 
 ### network
 
@@ -131,11 +140,13 @@ Automatic sharing ([SHARING.md §4](SHARING.md#4-automatic-sharing)).
 | `share per-day <n>` | The most routes the node lists by itself in a day |
 | `share delist` | **Running node.** Delists every route this node lists, each kept off until shared again |
 
-### start-funds
+### sign-in
 
 | Command | What it does and prints |
 |---|---|
-| `start-funds` | **Running node.** On a live chain where the node's key can't pay gas: says where it stands with the sponsor (whether its key is set up, its sponsored writes left, and the USDC to send for its first deposit); when it isn't set up, opens the sign-in page, prints it, and waits up to 30 minutes for the link and the delegation. On a devnet, or with gas, says there's nothing to get ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)) |
+| `sign-in` | **Running node.** Signs the owner in to the network (R1.35): opens the website's sign-in (email or Google through Privy), waits up to 15 minutes for it, then says what signing in does and shows which routes the node will share (the first listing waits for that). Until the owner signs in the node is local: it learns and calls routes, joins no network, writes nothing to the chain and lists nothing |
+| `sign-in --wallet <address>` | **Running node.** Starts a sign-in with a wallet of the owner's own: prints the message that wallet signs (EIP-191, `personal_sign`, on any chain) and the nonce the node drew for it |
+| `sign-in --wallet <address> --nonce <nonce> --signature <0x…>` | **Running node.** Signs in with what the wallet signed, then the same as `sign-in` |
 
 ### telemetry
 
@@ -175,6 +186,12 @@ password is the window's alone.
 | `wallet [--copy]` | The node's address; the linked owner wallet or that it isn't linked; the network; the gas the address holds there (read with a 5 s bound) and, on a live chain when it's short of one write at twice the gas price, where to get gas. With no node running. `--copy` puts the address on the clipboard and says which tool did it |
 | `wallet address [--copy]` | The address alone, to pipe |
 | `wallet restore` | The root key from its 24 words on stdin, for a machine where no one opens the window. Run it with the node stopped. Prints `restored <address>` and where the old key was kept |
+| `wallet export <file>` | An encrypted backup of this node's key (spec §76.1 item 1.4), under the passphrase read from the first line of stdin (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. Never writes over a file; only its owner can read it |
+| `wallet import <file>` | The key in that backup, on this machine or a new one, the passphrase on stdin. Run it with the node stopped. The key it replaces is kept beside the root key; sign in again after, since a sign-in names the key it was made for |
+| `nodes` | One wallet owning several nodes (spec §76.1 item 1.7): the owner's wallet, its deposit, and every agent key it granted, this node's marked (`owner_nodes`) |
+| `nodes renew` | Renews the owner's wallet's grants to this node's keys in one step before they run out (`wallet_renew`, spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and prints the same calls as `cast send` lines. Each runs to its key's expiry, 30 days on; the node never asks for a grant without one. `nodes` says when one is due |
+| `earnings` | What the wallet earned, by where it came from (`earnings`): from your routes, serving, verifying and delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake |
+| `nodes grant` | The calls the owner's wallet sends so this node's agent keys pay from its deposit, one `authorizeAgent` each at the key's cap and expiry, as `cast send` lines (`wallet_grant`). The node can't send them: a grant is the wallet's own. Once the chain has them the node names the wallet as payer, from the next voucher epoch a key hasn't begun |
 
 ---
 
@@ -186,7 +203,7 @@ password is the window's alone.
 |---|---|
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window |
-| `unbrowse agent`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `start-funds`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
+| `unbrowse agent`, `auto-stake`, `chain`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
@@ -242,6 +259,8 @@ and both SDKs read that file, so a primitive added fails them until each surface
 | `POST /v1/routes/{id}/call` `{inputs}` | `unbrowse_call` | `call` | Calls a route, or another contributor's entry by id, with inputs |
 | `GET /v1/logins` | `unbrowse_logins` | `logins` | The vault's logins and cards, by reference only |
 | `GET /v1/whoami` | `unbrowse_whoami` | `whoami` | The agent's identity |
+| `GET /v1/verify` | `unbrowse_verify_candidates` | `verify-candidates` | With Earn from routes I use on: listed routes ranked by expected pool take per UNB over the next window, less one check, each with its entries |
+| `POST /v1/verify` `{route, entry, amount}` | `unbrowse_verify` | `verify` | Stakes `amount` UNB of the owner's bond on a route and checks it through the entry the agent picks, within the budget and the check budget an epoch; 0 takes it off |
 | `POST /v1/report` `{kind, summary, expected, got, route_id?, goal?, url?, tool?, error?}` | `unbrowse_report` | `report` | Reports a problem with Unbrowse itself (`kind`: `wrong_data`, `false_success`, `failed`, `slow`, `confusing`, `other`). The node scrubs it, adds the route's shape and the agent's last error, and sends it to the relay, which files it as a public issue on unbrowse-ai/unbrowse (`app/src/report.rs`; the root README's [Bug reports](../README.md#bug-reports)). The reply's `report` is `sent`, `queued`, `already_sent`, `limited`, `off` or `refused`, with what was scrubbed and the report as filed |
 
 MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and
@@ -270,10 +289,12 @@ JPEG. An unknown command is refused.
 | Command | Body | What it does |
 |---|---|---|
 | `identity` | | The node's address, and whether its key was just created |
-| `link_status` | | The linked owner, whether a sign-in is waited on, and the sponsored start it asked for |
+| `link_status` | | The linked owner, and whether a sign-in is waited on |
+| `link_message` | `{owner}` | The message the owner's own wallet signs to sign in, and the nonce the node drew |
+| `link_wallet` | `{owner, nonce, signature}` | Signs the owner in with what their wallet signed |
 | `link_start` | | Opens the `/link` sign-in in the owner's browser ([ONBOARDING.md §2](ONBOARDING.md#2-sign-in-and-link-your-wallet)) |
 | `unlink` | | Forgets the owner's signature |
-| `funding` | | On a live chain: what the key lacks for gas, and where it stands with the sponsor |
+| `funding` | | On a live chain: what the key lacks for gas, what its identity needs once (`identity_usdc`), its deposit and what to send (`fund_usdc`), and Arc's CCTP and Gateway contracts for USDC from another chain (`other_chains`) |
 | `share_status` | | What `share` prints, as JSON (`autolist::view`) |
 | `share_route` | `{id, on}` | One route shared or kept off, delisting it if listed |
 | `delist_all` | | Delists every route this node lists |
@@ -303,6 +324,15 @@ JPEG. An unknown command is refused.
 | `passkey_enrol` | `{site, cdp?, minutes?}` | Arms enrolment for `minutes` (10 by default) |
 | `passkey_use` | `{site, cdp}` | Loads a site's passkeys into another browser |
 | `wallet_phrase` | | The 24-word recovery phrase |
+| `wallet_export` | `passphrase` | An encrypted backup of the node's key (`address`, `backup`: keystore JSON) |
+| `wallet_import` | `backup`, `passphrase` | Restores the key the backup holds, keeping the one it replaces |
+| `earn_from_use` | `on`, `budget_unb` | Earn from routes I use: on with a budget above 0, or off; on without one is refused by name |
+| `agent_set_cap` | `index`, `cap_usdc` | An agent key's cap an epoch, kept at renewal |
+| `wallet_grant` | | What the owner's wallet sends so this node's keys pay from its deposit |
+| `owner_nodes` | | The owner's wallet, its deposit, every key it granted, and `renew_by` when a grant runs out within a week |
+| `wallet_renew` | | Renews the wallet's grants in one step: the page's url, whether it opened, and the calls |
+| `earnings` | | Earnings by source: `routes`, `serving`, `verifying`, `delegating`, each `earned`, `vesting`, `withdrawable`, `withdrawn`, `to_bond`, `uncollected`, `held`; and the wallet's `vesting` and `withdrawable` |
+| `collect_earnings` | | Collects every route pool and delegation with something to collect; the transactions |
 | `wallet_restore` | `{words}` | Restores the root key from them |
 | `chain_status` | | Whether the chain is up, its error, RPC, network and deployment |
 | `wallet` | | Balances, deposit, bond, vesting |
@@ -313,9 +343,25 @@ JPEG. An unknown command is refused.
 | `withdraw_vested` | | Withdraws vested earnings |
 | `post_bond` | `{amount}` | Posts UNB to the bond |
 | `request_unbond` | `{amount}` | Asks to unbond bond above the base price and the stake on routes |
-| `stake_route` | `{id, amount}` | Stakes UNB of the bond on a route; it earns from the route's pool once its entry has 20 paid lines, from the next epoch |
-| `unstake_route` | `{id, amount}` | Takes stake off a route at once |
-| `collect_pool` | `{id}` | Collects what the stake on a route earned; it vests |
+| `stake_route` | `{id, amount}` | Stakes UNB of the bond, own and delegated, on any route; it earns from the route's pool from the epoch after this node checks it, while it checks it every 4 epochs. The node's verifier checks the routes it stakes on |
+| `unstake_route` | `{id, amount}` | Takes stake off a route at once; it cools for 30 epochs, still reachable by a fraud proof about the route |
+| `release_route` | `{id}` | Frees stake that has cooled |
+| `check_route` | `{id}` | Checks a staked route now: a paid fetch of another identity's entry, claimed by this node at once |
+| `collect_pool` | `{id}` | Collects what the stake on a route earned; it vests, or is burned while the wallet is marked |
+| `backing` | | The routes and entries this wallet backs with stake, which the node staked by its agents' use or pick, the budget, and the risk |
+| `delegate` | `{wallet, amount}` | Delegates UNB to a bonded wallet; it counts in that wallet's bond |
+| `undelegate` | `{wallet, amount}` | Takes delegated UNB out; `withdraw_exit` pays it 30 epochs later |
+| `withdraw_exit` | `{wallet}` | Withdraws UNB that finished leaving a delegation |
+| `set_commission` | `{percent}` | This wallet's commission on its delegators' part; it applies after 30 epochs |
+| `collect_delegation` | `{wallet}` | Collects what this wallet earned as a delegator to a wallet |
+| `delegation` | `{wallet}` | This wallet's delegation to a wallet, the wallet's vault, commission and mark |
+| `fraud_commit` | `{proof}` | Commits to a fraud proof (two listings one key signed for one route and version, with different bodies); answers the case's pair id |
+| `fraud_reveal` | `{proof}` | Reveals it from the next epoch: convicts the signer and freezes its route's backers for the 7-epoch vote |
+| `register_backers` | `{id}` | Freezes every backer of a route an open proof reaches |
+| `fraud_close` | `{pair, id}` | Closes a case after its vote and settles the route's frozen backers |
+| `mark_broken` | `{id, version}` | Marks a version of this node's route broken, sparing backers of a later proof on it |
+| `vote_commit` | `{pair, accidental}` | A juror's committed vote; answers the salt |
+| `vote_reveal` | `{pair, accidental, salt}` | Reveals it in the vote's last epoch |
 | `unbond` | | Unbonds what is due, 30 epochs later |
 | `advance_day` | | Devnet only: moves its clock an epoch |
 | `list_route` | `{id}` | Lists a route ([SHARING.md §2](SHARING.md#2-signed-listings-under-posted-roots)) |
@@ -355,7 +401,7 @@ setting where both exist.
 | `UNBROWSE_CHAIN` | The chain, over the `chain` setting: `devnet`, `arc-testnet`, `arc-mainnet` |
 | `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/arc.rs` names |
 | `UNBROWSE_<NETWORK>_<USDC\|UNB\|POOL>` | A token or pool for `chain deploy` to build on, over the network file's `existing` (`UNBROWSE_ARC_MAINNET_UNB` names mainnet's UNB, which the repository's `arc-mainnet.json` doesn't; `chain::network_file`) |
-| `UNBROWSE_SITE` | The site tried first for sign-in, its relay, the sponsor and the linked owner's events (`https://…`, no path) |
+| `UNBROWSE_SITE` | The site tried first for sign-in, its relay and the linked owner's events (`https://…`, no path) |
 | `UNBROWSE_DEVNET_PORT` | The devnet's Anvil port (8546) |
 | `UNBROWSE_DEVNET_FORK` | What a new devnet forks: `arc-testnet` by default, another network's name, or `none` |
 | `UNBROWSE_DEVNET_USDC_DECIMALS` | A new devnet's test USDC decimals (18 by default; 6 counts as Arc's does) |

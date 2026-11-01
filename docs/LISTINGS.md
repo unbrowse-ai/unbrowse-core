@@ -46,7 +46,7 @@ must write nothing to the chain per listing.
 - **Earliest root wins.** For a content id `c`, the credited listing is the one in the root posted at the lowest block
   holding a listing of `c`, ties broken by leaf order. Anyone may show an earlier one with `correctCredit`; later
   claims are then paid to its contributor, and claims already made stay paid.
-- `listEntry` stays as the legacy path while nodes move.
+- `listEntry` was the legacy path while nodes moved; the deployment of spec §76.1 has none (§4).
 
 ## 3. Settlement: what is built
 
@@ -134,47 +134,41 @@ the right one.
 
 The existing Settlement and invariant suites run unchanged on the new constructor.
 
-## 4. The node: what is left
+## 4. The node: as built (spec §76.1, 1 November 2026)
 
-None of this is built in the node yet. The node still lists with `listEntry`. In the order it has to land:
+The node lists by signed listing alone, and the deployment that goes with it has no `listEntry` (§7 step 4 taken at
+once: a new Settlement is a new network that nodes move to together, so no node on it lists the old way).
 
-1. **Contracts.** Copy `out/LeanSettlement.sol/LeanSettlement.json` and `out/Listings.sol/Listings.json` into
-   `unbrowse-node/app/contracts/`, add a `Listings` `sol!` binding in `chain.rs`, and pass the identity registry to
-   `LeanSettlement::deploy_builder` in `chain::deploy_as` (`erc8004::registry_of(chain)`, zero on a devnet). Record
-   `listings` in `Deployment`. `code_hash()` changes, so devnets redeploy.
-2. **Positional roots.** `listing::post_pending` and `Book::proven` build listing roots with `chain::merkle`, the
-   sorted-pair tree. Add `chain::positional_merkle` (pairs left then right, odd node with zero, as `PosMerkle.sol`), use
-   it for listing roots only, and carry each listing's `index` in `Proven`. `Proven::check` checks with the positional
-   climb. Receipt trees keep `chain::merkle`. Roots posted under the old tree still prove existence but can't be
-   credited; the node reposts its live listings under a positional root once (step 7).
-3. **Entry ids by content.** Add `chain::content_entry_id(content_id)` (`keccak256("unbrowse/content/" ‖ id)`). A route
-   listed by signed listing is paid under it: the payer's node writes lines naming it (`chain::add_network_receipt`,
-   `network_line`, the `entry` it takes from a fetched listing in `api.rs` and `peers.rs`), and holding (`holdRoute`)
-   keys on it. Routes listed with `listEntry` keep `entry_id(route_id)` until they are relisted.
-4. **Reading a listing** (`listing::verify`). Keep: the signature is the identity's key, the root is posted. Change:
-   no chain entry is not a failure, it is a listing not yet claimed. When an entry exists, it must be credited to this
-   listing's contributor (`Listings.placeOf`), live, and for its site; an entry credited to another contributor means
-   an earlier listing exists and this one is a later copy. The price is read from the contributor's `feeOf` either
-   way. A delisted listing before its first claim is known by its signed withdrawal (step 6), not by the chain.
-5. **The first claim carries the listing.** `chain::claim_owed` and `claim_now` batch lines; for each line whose
-   entry has no contributor on chain, the claimer attaches that content's `Proven` (its own, from the book, or the
-   one it fetched the body under) and sends `Listings.showAndClaim` instead of `claimBatch`. Add `showAndClaim` to the
-   sponsor's allowlist (`sponsor.rs`), next to `claimBatch`. A claimer that holds an earlier listing than the credited
-   one (a later copy took the credit) sends `correctCredit` first.
-6. **Signed withdrawal.** Delisting before a first claim writes nothing: the contributor signs a withdrawal of its
-   listing (a typed `Withdraw { contentId, agentId, version }` under the same domain) and spreads it like a listing;
-   readers drop the listing (R2.16). After a first claim the node also calls `delistEntry`, as today, so payers
-   reading the chain see it. `share::still_listed` reads both.
-7. **Listing without gas** (`main.rs` `list_route`, `autolist`). Drop `listEntry` and the pre-listing `setFee` from
-   `list_route`: sign, keep, post the root (R2.19), provide. Set the starting fee lazily, before the node's first
-   claim. `autolist::blocked` and `sponsored` stop asking about `listEntry`'s gas: automatic sharing then spends one
-   `postRoot` per pass for any number of routes, or nothing when it waits for the reserve's root (R2.20).
-8. **Gossip.** Listings already spread on the peer network (`peers.rs`, the listings protocol, NETWORK.md §5) with
-   their root and proof. The wire type gains the leaf index; withdrawals ride the same protocol.
-9. **Tests.** `listing.rs` round trip against the contract's digest and positional root (one fixture shared with
-   `Listings.t.sol`); a two-node test in `peers.rs` that lists without any `listEntry`, fetches, pays and claims
-   through `showAndClaim`; `verify` accepting an unclaimed listing and refusing a later copy once the original is
-   credited.
+1. **Entry ids by content.** A line names `chain::content_entry_id(contentId)` (`SignedListing::entry`), the entry
+   `Listings.entryIdOf` credits. Stakes and pools stay keyed by route (`chain::route_key`).
+2. **Positional roots.** `listing::positional` and `listing::climbs` build and check listing roots as
+   `Listings.rootOf` does, and `Proven` carries its leaf's `index`.
+3. **Reading a listing** (`listing::verify`). The signature must be the identity's key and the root posted. No chain
+   entry means a listing no claim has shown yet, and it is good; an entry credited to another contributor means this
+   listing is a later copy, and it is refused. The price is the contributor's `feeOf`, never under the listed price in
+   the terms (`listing::price`), so a wallet that sends no `setFee` prices by its listing.
+4. **Serving and receipts.** A server releases a body against a listing it holds that `verify` takes
+   (`share::release`), and keeps a line for one of its own listings whether or not a claim has credited it
+   (`network::accept_receipt`).
+5. **The payer holds the proof.** A node keeps every listing it fetched a body under (`listing::remember`), and its
+   own (`Book::of_entry`). A claim of lines on an entry no claim has credited shows that listing and its terms
+   (`chain::Claim::showing`, `Listings.showAndClaim`).
+6. **Who claims.** Each payee claims its own lines (R3.22): the serving node claims what it served as soon as it is
+   worth its gas (`claim_owed`). The payer's claim is the backstop, once the window is half over (`backstop_due`): it
+   pays a wallet that only earns and has no gas, through `showAndClaim` (§76 item 2).
+7. **The reserve's roots** (R2.20, `reserve.rs`). A node run with `UNBROWSE_RESERVE_POSTER=1` takes signed leaves
+   (`POST /v1/remote/reserve/leaf`) and posts one root over them each `listing.reserve_root_interval`, publishing the
+   leaf lists (`GET /v1/remote/reserve/roots`). A node that knows a poster (`UNBROWSE_RESERVE_URL`, or a poster's ad
+   on a devnet) sends its leaves there instead of posting, adopts the root once it is on chain, and only then spreads
+   the listing. It sends the leaf, never the listing, so the poster can't copy it ahead of its root.
+8. **Discovery.** Nothing reads `EntryListed`. The chain's index is `Listings.Credited` (entries some claim has
+   shown), joined with the listings the node holds; listings nobody has claimed yet are found between nodes (R2.15).
+9. **Delisting.** A credited entry is delisted on chain (`delistEntry`, and `relistEntry` to restore it). A listing
+   no claim has credited is withdrawn by no longer serving or spreading it; signed withdrawals (step 6 of the plan)
+   aren't built.
+
+Not built: the reserve's repayment in UNB (R9.14), so the poster pays its own gas; repricing a wallet that never sets a
+fee (its auto-pricing still sends `setFee`, and a new price would need a new version of the listing).
 
 ## 5. Gas, before and after
 

@@ -506,7 +506,7 @@ node does, so an agent may still see network routes it can't fetch.
 | Listings answers | its signed listings: entry, site, description, contributor wallet, fee, content id, terms | §5 |
 
 A value already on chain isn't written again. On a live chain each of these writes is the node's own, paid by its key
-or by the sponsor ([ONBOARDING.md](ONBOARDING.md#3-the-sponsored-start), [MONEY.md §2](MONEY.md#2-every-action-that-needs-funds)).
+([ONBOARDING.md](ONBOARDING.md#3-paying-your-own-way), [MONEY.md §2](MONEY.md#2-every-action-that-needs-funds)).
 Nothing of a route's session, inputs or the owner's browsing is published. The privacy notice says the same from the
 owner's side: [PRIVACY.md](../PRIVACY.md).
 
@@ -526,8 +526,8 @@ owner command, an address republish) never take the same nonce. Because every wr
 mined write counts only once its block is **final**: the chain's `finalized` block has reached it and it is still the
 block at its height (`rpc::finalized`, waited on for at most 60 s, `FINALITY_TIMEOUT`). A write whose block a reorg drops
 first is reported as failed, so nothing the node records for it (a claim mark, `held.json`, a listing) is written. Arc
-finalizes each block as it commits it, so there this is a read or two after the receipt. The same layer decides
-whether a write the key can't pay for goes to the sponsor ([ONBOARDING.md §3](ONBOARDING.md#3-the-sponsored-start)).
+finalizes each block as it commits it, so there this is a read or two after the receipt. A write the key can't pay for
+isn't sent (`chain::short_of`).
 
 **Boot steps** (`main.rs`). Each retries on a wait that starts at 2 s and doubles to 120 s (`BOOT_RETRY`,
 `BOOT_RETRY_MAX`), saying why on the log meanwhile:
@@ -536,7 +536,7 @@ whether a write the key can't pay for goes to the sponsor ([ONBOARDING.md §3](O
 |---|---|
 | Start the chain (`start_chain`) | the chain's status carries the error; tried again |
 | Find Settlement (`claim_loop`) | tried again soon when the RPC didn't answer, every 600 s when it said there is none |
-| Join the peer network (`join_peers`) | tried again; woken at once when the sponsored start arrives (`link::FUNDED`) |
+| Join the peer network (`join_peers`) | waits for the owner's sign-in (`health::to_join`), then tried again; woken at once by a sign-in (`link::SIGNED_IN`) |
 | Register the identity (`erc8004::ensure`) | one at a time (`ENSURING`); the chain is asked whether the owner already holds an identity before another is registered |
 | First address publish | the node is on the network anyway; tried at the next 30 s check |
 | Owner token's port | an update's new process tries 30 times for the port the old one held (`api::serve`) |
@@ -600,8 +600,8 @@ lines' own payees), so any node may submit one (R3.28). This is Lightning's watc
 
 - **Hand over.** Each pass of the claim loop, `watchtower::hand_over` takes every agent's stream for this epoch and the
   last (`chain::stream`: the signed running voucher and each passed, unclaimed line with its proof) and, if it has
-  changed since it was last handed over, hands it in parts of 128 lines to the site's sponsor (`{site}/tower/v1`, on a
-  live network) and to the first two peers of distinct identities in the routing table (`Net::hand_over`). A node
+  changed since it was last handed over, hands it in parts of 128 lines to the site's tower (`{site}/tower/v1`, on a
+  live network, `watchtower::site_tower`) and to the first two peers of distinct identities in the routing table (`Net::hand_over`). A node
   stopped mid-epoch has handed over every line it signed up to its last pass.
 - **Hold.** Every node is a watchtower for its peers (`watchtower::Watch`, the `Towers` the network is started with),
   except one in light mode. A hand-over is one stream; `chain::check_stream` checks the agent's signature under
@@ -615,7 +615,7 @@ lines' own payees), so any node may submit one (R3.28). This is Lightning's watc
 
 A tower can only cause a claim. It can't redirect a payment or change a line: the contract checks the signature and
 the proof. Tested on Anvil (`watchtower::tests::a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes`)
-and, for the sponsor's tower, in unbrowse-landing's `test/tower.test.mjs`.
+and, for the site's tower, in unbrowse-landing's `test/tower.test.mjs` (its `tower` branch, not yet merged).
 
 ---
 
