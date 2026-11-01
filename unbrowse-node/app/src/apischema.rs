@@ -114,7 +114,18 @@ pub fn types() -> Map<String, Value> {
                     &["entry", "result"], true),
                 variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "next": s(), "route_failed": r("RouteFailure"),
                     "network_skipped": r("NetworkSkipped") }), &["site", "page", "why", "next"], true),
+                variant("how", &["pages"], json!({ "ms": int(), "count": { "type": "object", "additionalProperties": int() }, "pages": list(r("PageAnswer")),
+                    "fields": { "type": "object", "additionalProperties": list(r("AnswerField")) }, "pending": list(s()), "next": s() }), &["ms", "count", "pages", "fields"], true),
             ] }),
+        ),
+        // One page of several asked at once (`do_pages`).
+        (
+            "PageAnswer",
+            obj(
+                json!({ "url": s(), "how": one_of(&["called", "learned", "network", "browse", "error"]), "ms": int(), "ok": yes(), "route_id": s(), "data": {},
+                    "error": s_null(), "truncated": or_null(r("Truncated")), "fields": list(r("AnswerField")), "why": s(), "next": s(), "route_failed": r("RouteFailure") }),
+                &["url", "how", "ms", "ok"],
+            ),
         ),
         ("LearnedRoute", all(json!({ "route_id": s(), "what": s(), "inputs": list(s()), "write": yes() }))),
         (

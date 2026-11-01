@@ -597,27 +597,52 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // A stored route with no inputs cannot answer a different value in the
     // requested page's query, even if its HTTP call returns 200. Older walks
     // could save a redirect destination as a fixed path in this situation.
-    if let Some(route) = found.iter().find(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write)).map(|r| (*r).clone()) {
+    // Each route that may answer, in turn: a read whose route failed tries the goal's next route for the page before
+    // the page is walked again (two routes learned on two pages of a site can each answer the other's pages, or not).
+    let tries: Vec<store::Route> =
+        found.iter().filter(|r| route_can_reuse_for_url(r, &url) && !(learn::read_goal(&goal) && r.write)).map(|r| (*r).clone()).collect();
+    for (n, route) in tries.into_iter().enumerate() {
+        if n > 0 && (route.write || !read_only_goal(&goal)) {
+            break;
+        }
         tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
         let inputs = inputs_for(&route, &url, body.inputs.clone());
-        match do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await {
+        let fail = |e: Value| Some(json!({ "route_id": route.id, "error": e }));
+        let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+        // A page's own state sometimes ships without its data (a cache that is filling): one more call before the
+        // page is walked again.
+        if matches!(&called, Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !url.is_empty() && !has_value(&r["data"])) {
+            called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
+        }
+        let this = match called {
             // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
             Ok(r) if r["ok"].as_bool() == Some(true) && !url.is_empty() && not_this_page(&r["data"], &subject) => {
-                failed = Some(json!({ "route_id": route.id, "error": "it answered with another page, so this page is learned" }))
+                fail(json!("it answered with another page, so this page is learned"))
             }
             Ok(r) if reworded && r["ok"].as_bool() == Some(true) && (!holds_goal(&r["data"], &goal) || (sibling && !learn::data_names(&r["data"], &subject))) => {
-                failed = Some(json!({ "route_id": route.id, "error": "its answer doesn't hold what this goal asks for, so the page is learned for it" }))
+                fail(json!("its answer doesn't hold what this goal asks for, so the page is learned for it"))
+            }
+            // A page for one thing answered with a list of others (a ranking that holds this coin on one page and not on
+            // the next) is not this page's answer.
+            Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !subject.is_empty() && records(&r["data"]) && !learn::data_names(&r["data"], &subject) => {
+                fail(json!("its answer lists other things, never this page's, so the page is learned"))
+            }
+            // A read whose answer has no value at all (every field it hands back missing on this page) didn't answer it.
+            Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !url.is_empty() && !has_value(&r["data"]) => {
+                fail(json!("it answered with no values for this page, so the page is learned"))
             }
             Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
                 return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) }));
             }
-            Ok(r) => failed = Some(json!({ "route_id": route.id, "error": r["error"] })),
+            Ok(r) => fail(r["error"].clone()),
             // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.
-            Err((StatusCode::GONE, e)) if route.fetched.is_some() => failed = Some(json!({ "route_id": route.id, "error": e })),
+            Err((StatusCode::GONE, e)) if route.fetched.is_some() => fail(json!(e)),
             // So does a kept copy whose call its rule refused: it was set aside, and nothing was sent.
-            Err((StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => failed = Some(json!({ "route_id": route.id, "error": e })),
-            Err(e) => return Err(e),
-        }
+            Err((StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => fail(json!(e)),
+            Err(e) if n == 0 => return Err(e),
+            Err((_, e)) => fail(json!(e)),
+        };
+        failed = failed.or(this);
     }
     if url.is_empty() {
         return Err((StatusCode::NOT_FOUND, "no route does that yet: give url, a page that does it, and the node learns it".into()));
@@ -683,6 +708,8 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
         // here, in the node's browser, and every step it takes is learned from.
+        Err(why) if body.many => json!({ "how": "browse", "why": why,
+            "next": "This page needs clicks or typing: ask unbrowse_do for it alone, with its url, and it opens in the node's browser." }),
         Err(why) => {
             ready(node, crate::browsers::Need::Hands, browser).await?;
             let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone(), &body.session).await?;
@@ -699,6 +726,256 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         reply["network_skipped"] = s;
     }
     Ok(reply)
+}
+
+/// An answer as a reply of several pages shows it: no empty values, and a chain of objects with one key each
+/// (`appContext.initialProps.ssrData.detail.priceInfo`) as its last key (`priceInfo`); the paths in fields stay whole.
+fn compact(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => {
+            let mut out = serde_json::Map::new();
+            for (k, x) in o {
+                let x = compact(x);
+                if x.is_null() || x.as_object().is_some_and(|m| m.is_empty()) || x.as_array().is_some_and(|a| a.is_empty()) {
+                    continue;
+                }
+                out.insert(k.clone(), x);
+            }
+            // A wrapper of one key is its inside: keep the innermost key that holds more than one.
+            while out.len() == 1 {
+                let (k, x) = out.iter().next().map(|(k, x)| (k.clone(), x.clone())).expect("one key");
+                match x {
+                    Value::Object(inner) if inner.len() == 1 && inner.values().all(Value::is_object) => out = inner,
+                    _ => {
+                        let mut one = serde_json::Map::new();
+                        one.insert(k, x);
+                        out = one;
+                        break;
+                    }
+                }
+            }
+            if out.is_empty() { Value::Null } else { Value::Object(out) }
+        }
+        Value::Array(a) => {
+            let a: Vec<Value> = a.iter().map(compact).filter(|x| !x.is_null()).collect();
+            if a.is_empty() { Value::Null } else { Value::Array(a) }
+        }
+        _ => v.clone(),
+    }
+}
+
+/// Whether an answer holds a list of named records near its top: two or more objects, each with a word among its
+/// values (a name, a symbol), not just figures.
+fn records(v: &Value) -> bool {
+    fn named(x: &Value) -> bool {
+        x.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|s| s.chars().any(char::is_alphabetic))))
+    }
+    fn at(v: &Value, depth: usize) -> bool {
+        match v {
+            Value::Array(a) => a.iter().filter(|x| named(x)).count() >= 2 || (depth < 4 && a.iter().any(|x| at(x, depth + 1))),
+            Value::Object(o) => depth < 4 && o.values().any(|x| at(x, depth + 1)),
+            _ => false,
+        }
+    }
+    at(v, 0)
+}
+
+/// Whether an answer holds any value: a string, number or bool somewhere in it.
+fn has_value(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Array(a) => a.iter().any(has_value),
+        Value::Object(o) => o.values().any(has_value),
+        _ => true,
+    }
+}
+
+/// One page of several asked at once: its url, and the goal and inputs it has of its own, if any.
+struct Page {
+    url: String,
+    goal: String,
+    inputs: HashMap<String, String>,
+}
+
+/// `pages`: each a url, or `{url, goal, inputs}`.
+fn pages_arg(args: &Value) -> Vec<Page> {
+    let Some(pages) = args.get("pages").and_then(|p| p.as_array()) else { return Vec::new() };
+    pages
+        .iter()
+        .filter_map(|p| match p {
+            Value::String(url) => Some(Page { url: url.clone(), goal: String::new(), inputs: HashMap::new() }),
+            Value::Object(_) => Some(Page { url: text_arg(p, "url"), goal: text_arg(p, "goal"), inputs: strings(p.get("inputs")) }),
+            _ => None,
+        })
+        .filter(|p| !p.url.trim().is_empty())
+        .collect()
+}
+
+/// The most pages one `unbrowse_do` takes.
+const MOST_PAGES: usize = 100;
+/// How many of a route's other fields a reply of several pages lists: enough to choose from, small enough for 100 pages.
+const FIELDS_PER_ROUTE: usize = 6;
+/// How many of one site's pages run at once.
+const AT_ONCE_PER_SITE: usize = 8;
+
+/// Several pages at once, each done as `do_goal` does one. Sites run side by side. Within a site the first page goes
+/// first, so a route it learns answers the rest of that site's pages (another coin's, item's or user's page) in one
+/// call each, and those then run side by side. Each page's answer is cut to what an agent reads: how it went, its
+/// time, its data or its error. The fields a route can add are said once per route, not once per page.
+async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: Vec<Page>) -> Result<Value, Fail> {
+    use futures_util::stream::{self, StreamExt};
+    if pages.len() > MOST_PAGES {
+        return Err((StatusCode::BAD_REQUEST, format!("{} pages: one call takes at most {MOST_PAGES}", pages.len())));
+    }
+    let started = std::time::Instant::now();
+    let mut sites: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, p) in pages.iter().enumerate() {
+        let site = url::Url::parse(p.url.trim()).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        match sites.iter_mut().find(|(s, _)| *s == site) {
+            Some((_, at)) => at.push(i),
+            None => sites.push((site, vec![i])),
+        }
+    }
+    let bodies: Vec<DoBody> = pages
+        .iter()
+        .map(|p| DoBody {
+            goal: if p.goal.trim().is_empty() { body.goal.clone() } else { p.goal.clone() },
+            url: p.url.clone(),
+            inputs: body.inputs.iter().chain(&p.inputs).map(|(k, v)| (k.clone(), v.clone())).collect(),
+            session: body.session.clone(),
+            browser: body.browser.clone(),
+            fields: body.fields.clone(),
+            many: true,
+        })
+        .collect();
+    let mut bodies: Vec<Option<DoBody>> = bodies.into_iter().map(Some).collect();
+    // Each site's pages run in a task of their own that outlives this call: a reply comes within ANSWER_WITHIN, with
+    // the pages still being learned listed, and those go on learning, so asking again answers them with their routes.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut running = 0;
+    for (_, at) in sites {
+        let mut mine: Vec<(usize, DoBody)> = Vec::new();
+        for i in at {
+            let page = bodies[i].take().expect("each page once");
+            // A page an earlier call is still learning is waited for there, not walked twice.
+            if PAGES_IN_FLIGHT.lock().unwrap().insert(in_flight(&page)) {
+                mine.push((i, page));
+            }
+        }
+        if mine.is_empty() {
+            continue;
+        }
+        running += mine.len();
+        let (node, a, tx) = (node.clone(), a.clone(), tx.clone());
+        tokio::spawn(async move {
+            let rest = mine.split_off(1);
+            let first = mine.pop().expect("a site has a page");
+            let run = |p: (usize, DoBody)| {
+                let (node, a, tx) = (node.clone(), a.clone(), tx.clone());
+                async move {
+                    let key = in_flight(&p.1);
+                    let r = page_run(&node, &a, p).await;
+                    PAGES_IN_FLIGHT.lock().unwrap().remove(&key);
+                    let _ = tx.send(r);
+                }
+            };
+            run(first).await;
+            stream::iter(rest.into_iter().map(run)).buffer_unordered(AT_ONCE_PER_SITE).collect::<Vec<()>>().await;
+        });
+    }
+    drop(tx);
+    let deadline = tokio::time::sleep(ANSWER_WITHIN);
+    tokio::pin!(deadline);
+    let mut done: Vec<(usize, std::time::Duration, Result<Value, Fail>)> = Vec::new();
+    while done.len() < running {
+        tokio::select! {
+            r = rx.recv() => match r {
+                Some(r) => done.push(r),
+                None => break,
+            },
+            _ = &mut deadline => break,
+        }
+    }
+    let answered: std::collections::HashSet<usize> = done.iter().map(|(i, _, _)| *i).collect();
+    let pending: Vec<&str> = (0..pages.len()).filter(|i| !answered.contains(i)).map(|i| pages[i].url.as_str()).collect();
+    let mut done: Vec<(usize, Value)> = done.into_iter().map(|(i, took, r)| (i, page_answer(&pages[i].url, took, r))).collect();
+    done.sort_by_key(|(i, _)| *i);
+    let mut fields = serde_json::Map::new();
+    let mut count: std::collections::BTreeMap<String, usize> = Default::default();
+    let answers: Vec<Value> = done
+        .into_iter()
+        .map(|(_, mut v)| {
+            *count.entry(v["how"].as_str().unwrap_or_default().to_string()).or_default() += 1;
+            if let (Some(id), Some(f)) = (v["route_id"].as_str().map(String::from), v.as_object_mut().and_then(|o| o.remove("fields"))) {
+                fields.entry(id).or_insert(f);
+            }
+            v
+        })
+        .collect();
+    let mut reply = json!({ "how": "pages", "ms": started.elapsed().as_millis() as u64, "count": count, "pages": answers, "fields": fields });
+    if !pending.is_empty() {
+        reply["pending"] = json!(pending);
+        reply["next"] = json!("The pages in pending are still being learned, and go on after this reply: ask again with them (or all the pages) in a few seconds, and each one learned by then comes back at once.");
+    }
+    Ok(reply)
+}
+
+/// How long a call for several pages waits before it answers with the pages done so far: under the minute an MCP
+/// client waits for a tool.
+const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// The pages being done for a call of several, by goal and url: a page asked again while it is still being learned
+/// is said to be pending, not walked a second time.
+static PAGES_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+fn in_flight(page: &DoBody) -> String {
+    format!("{}\n{}", page.goal.trim().to_lowercase(), page.url.trim())
+}
+
+/// One page of several, done as `do_goal` does it, and how long it took.
+async fn page_run(node: &Arc<Node>, a: &Agent, (i, body): (usize, DoBody)) -> (usize, std::time::Duration, Result<Value, Fail>) {
+    let t = std::time::Instant::now();
+    let r = Box::pin(do_goal(node, a, body)).await;
+    (i, t.elapsed(), r)
+}
+
+/// One page's answer among several: `how`, its time, and its data, or why it has none.
+fn page_answer(url: &str, took: std::time::Duration, r: Result<Value, Fail>) -> Value {
+    let ms = took.as_millis() as u64;
+    let r = match r {
+        Ok(r) => r,
+        Err((_, e)) => return json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": e }),
+    };
+    let how = r["how"].as_str().unwrap_or_default().to_string();
+    let mut out = json!({ "url": url, "how": how, "ms": ms });
+    if let Some(id) = r["route"]["id"].as_str().or_else(|| r["entry"]["id"].as_str()) {
+        out["route_id"] = json!(id);
+    }
+    if !r["route_failed"].is_null() {
+        out["route_failed"] = r["route_failed"].clone();
+    }
+    match how.as_str() {
+        "browse" => {
+            out["ok"] = json!(false);
+            out["why"] = r["why"].clone();
+            out["next"] = r["next"].clone();
+        }
+        _ => {
+            let res = &r["result"];
+            out["ok"] = res["ok"].clone();
+            out["data"] = compact(&res["data"]);
+            if !res["error"].is_null() {
+                out["error"] = res["error"].clone();
+            }
+            if !res["truncated"].is_null() {
+                out["truncated"] = res["truncated"].clone();
+            }
+            if let Some(more) = res["fields"].get("more").and_then(|m| m.as_array()).filter(|m| !m.is_empty()) {
+                out["fields"] = json!(more.iter().take(FIELDS_PER_ROUTE).collect::<Vec<_>>());
+            }
+        }
+    }
+    out
 }
 
 /// Why an entry at `fee` (USDC a fetch) is never paid for: it costs more than the owner's per-fetch maximum, and the
@@ -1673,7 +1950,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/do",
         renamed: &[],
-        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). data holds the fields the goal names and each record's name; result.fields lists the rest of the answer's fields by path (fields.more), to add with fields on your next call, or [\"*\"] for the whole answer. An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs. Another page of the same kind (another coin's, item's or user's page) is asked the same way, with its own url: the route learned on the first page answers it with that page's values, in a fraction of a second, so ask for many pages at once rather than opening them in the browser.",
+        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). data holds the fields the goal names and each record's name; result.fields lists the rest of the answer's fields by path (fields.more), to add with fields on your next call, or [\"*\"] for the whole answer. An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs. Another page of the same kind (another coin's, item's or user's page) is asked the same way, with its own url: the route learned on the first page answers it with that page's values, in a fraction of a second. To ask for many pages, put them all in pages in one call, not one call each: they run side by side and come back together, small.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -1682,6 +1959,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent." },
                 "session": { "type": "string", "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session." },
                 "fields": { "type": "array", "items": { "type": "string" }, "description": "Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. [\"items[].rating\"]; a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need." },
+                "pages": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "goal": { "type": "string" }, "inputs": { "type": "object", "additionalProperties": { "type": "string" } } }, "required": ["url"] }, "description": "Several pages at once, in place of url, e.g. [{\"url\": \"https://example.com/prices/bitcoin\"}, {\"url\": \"https://example.com/prices/ether\"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100." },
                 "browser": { "type": "string", "enum": ["auto", "if_present", "never"], "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it." }
             },
             "required": ["goal"]
@@ -1691,8 +1969,11 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         cli: "do",
         run: |node, a, args| {
             Box::pin(async move {
-                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser"), fields: list_arg(&args, "fields") };
-                do_goal(node, a, body).await
+                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser"), fields: list_arg(&args, "fields"), many: false };
+                match pages_arg(&args) {
+                    pages if !pages.is_empty() => do_pages(node, a, body, pages).await,
+                    _ => do_goal(node, a, body).await,
+                }
             })
         },
     },
@@ -1958,6 +2239,9 @@ pub(crate) struct DoBody {
     /// The answer's fields to get besides the route's defaults, by path, or `*` for all of it (`unbrowse_learn::fields`).
     #[serde(default)]
     fields: Vec<String>,
+    /// One of several pages asked at once (`do_pages`): a page that needs hands is said, not opened.
+    #[serde(skip)]
+    many: bool,
     // An older agent's `pays_usd` and `pays` are read past: the node pays a route's fee itself, up to the owner's
     // per-fetch maximum, whatever the agent says.
 }
@@ -2039,7 +2323,7 @@ async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (Status
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
-            "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. For many pages (one per item, coin or user), call unbrowse_do for each page's url, several at once: a route learned on one page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
+            "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. For many pages (one per item, coin or user, on one site or several), make one unbrowse_do call with all of them in pages: the node runs them side by side, and a route learned on a site's first page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
         })),
         "ping" => ok(json!({})),
         "tools/list" => ok(json!({ "tools": tools() })),
