@@ -269,6 +269,8 @@ mod tests {
             agent: Address::repeat_byte(0xa0),
             epoch,
             cumulative: U256::from(cumulative),
+            lines: index + 1,
+            passed_lines: index + 1,
             receipts_root: FixedBytes::ZERO,
             signature: Bytes::new(),
             index: U256::from(index),
@@ -430,7 +432,7 @@ mod tests {
         }
         let (a_addr, b_addr) = (a.me(), b.me());
         let b_agent = chain::agent_signer(b.node.keys.as_ref(), 0).unwrap().address();
-        let entry = chain::entry_id("route-news");
+        let entry = chain::test_entry("route-news");
         a.on(|n| async move {
             let keys = n.keys.as_ref();
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();

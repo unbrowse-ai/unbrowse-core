@@ -40,6 +40,11 @@ contract SettlementHandler is Test {
     /// serves bodies but never holds a route on chain (R7.3).
     address[6] public wallets;
     bytes32[3] public entries;
+    /// Each route's entry: its content's id, credited from the contributor's signed listing (`Listings.entryIdOf`).
+    bytes32[3] public ids;
+    /// A skill the second contributor lists, naming no site (R4.9): its lines split 90 / 5 / 5 and reach no escrow.
+    bytes32 public skillId;
+    uint256 public skillLines;
     string[3] public domains = ["a.example", "b.example", "c.example"];
     /// The routes the entries are listed for: each entry is listEntry's, under its route's key, so its contributor's
     /// signed listing of the route prices it (R6.29).
@@ -66,6 +71,21 @@ contract SettlementHandler is Test {
     mapping(address => uint64) public leftUntil;
     mapping(address => bool) public hasLeft;
     bool public leftPaidWrong;
+    /// Leavings made while stake taken off was still cooling.
+    uint256 public leftCooling;
+    /// The free-failure cap, modelled here apart from the contract: by payer and voucher epoch, the lines and failed
+    /// lines its agent signed so far, and for the main payer, by voucher epoch, those a successful claim put on chain
+    /// and the failed lines charged. A batch the model says may charge its failed lines that the contract refuses, or a
+    /// failed line past the model's excess that the contract charges, is a breach.
+    mapping(address => mapping(uint64 => uint256)) private _signedLines;
+    mapping(address => mapping(uint64 => uint256)) private _signedFailed;
+    mapping(uint64 => uint256) private _recordedLines;
+    mapping(uint64 => uint256) private _recordedFailed;
+    mapping(uint64 => uint256) private _charged;
+    uint256 public failedCharged;
+    uint256 public freeRefused;
+    bool public capMismatch;
+    bool public freeFailureCharged;
     /// A claim that drew on the deposit other than the lines' total is a breach.
     bool public paidWrong;
     /// Burn batches that swapped, and whether one ever swapped over its cap, ran twice in an epoch, or, failing,
@@ -131,15 +151,17 @@ contract SettlementHandler is Test {
     function open() external {
         for (uint256 i; i < 3; ++i) {
             entries[i] = keccak256(bytes(string.concat("unbrowse/entry/", routeIds[i])));
-            vm.startPrank(wallets[i]);
+            ids[i] = keccak256(bytes(string.concat("unbrowse/content/", routeIds[i])));
+            vm.prank(wallets[i]);
             s.setFee(ONE);
-            s.listEntry(entries[i], domains[i], "a route");
-            vm.stopPrank();
+            _show(i);
+            Listings L = s.listings();
             for (uint256 h = 3; h < 5; ++h) {
                 vm.prank(wallets[h]);
-                s.holdRoute(entries[i]);
+                L.holdRoute(ids[i]);
             }
         }
+        _showSkill();
         (, uint256 base,,,,,) = s.bondOf(wallets[0]);
         unb.faucet(wallets[0], base);
         vm.prank(wallets[0]);
@@ -208,30 +230,171 @@ contract SettlementHandler is Test {
         }
     }
 
-    /// Signs one running voucher over `ls` for payer `p`'s key `pk` and claims every line in one batch.
-    function _claimAs(address p, uint256 pk, uint64 e, LeanSettlement.Line[] memory ls, uint256 total) private {
-        uint256 k = ls.length;
-        bytes32[] memory leaves = new bytes32[](k);
-        for (uint256 i; i < k; ++i) {
+    /// Signs one running voucher over `ls` for payer `p`'s key `pk`, covering `total` more than was claimed, and
+    /// counting every line its key signed this epoch and the passed ones, as the node's does.
+    function _voucherOver(address p, uint256 pk, uint64 e, LeanSettlement.Line[] memory ls, uint256 total)
+        private
+        returns (LeanSettlement.Voucher memory v, bytes memory sig, bytes32[] memory leaves)
+    {
+        leaves = new bytes32[](ls.length);
+        for (uint256 i; i < ls.length; ++i) {
             leaves[i] = s.lineLeaf(ls[i]);
+            _signedLines[p][e] += 1;
+            if (!ls[i].passed) _signedFailed[p][e] += 1;
         }
         address a = vm.addr(pk);
-        LeanSettlement.Voucher memory v =
-            LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + total, Merkle.root(leaves));
+        uint256 lines = _signedLines[p][e];
+        v = LeanSettlement.Voucher(
+            p, a, e, s.claimedOf(p, a, e) + total, uint64(lines), uint64(lines - _signedFailed[p][e]), Merkle.root(leaves)
+        );
         (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
-        bytes memory sig = abi.encodePacked(sr, ss, sv);
-        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](k);
-        bytes[] memory sigs = new bytes[](k);
-        bytes32[][] memory proofs = new bytes32[][](k);
-        for (uint256 i; i < k; ++i) {
-            (vs[i], sigs[i], proofs[i]) = (v, sig, Merkle.proof(leaves, i));
+        sig = abi.encodePacked(sr, ss, sv);
+    }
+
+    /// Claims the lines of `ls` that `take` marks, in one batch under one voucher.
+    function _batch(
+        LeanSettlement.Voucher memory v,
+        bytes memory sig,
+        LeanSettlement.Line[] memory ls,
+        bytes32[] memory leaves,
+        bool[] memory take,
+        uint256 c
+    ) private {
+        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](c);
+        bytes[] memory sigs = new bytes[](c);
+        LeanSettlement.Line[] memory cl = new LeanSettlement.Line[](c);
+        bytes32[][] memory proofs = new bytes32[][](c);
+        uint256 j;
+        for (uint256 i; i < ls.length; ++i) {
+            if (!take[i]) continue;
+            (vs[j], sigs[j], cl[j], proofs[j]) = (v, sig, ls[i], Merkle.proof(leaves, i));
+            j += 1;
         }
-        s.claimBatch(vs, sigs, ls, proofs);
+        s.claimBatch(vs, sigs, cl, proofs);
+    }
+
+    /// Signs one running voucher over `ls` for payer `p`'s key `pk` and claims every line in one batch.
+    function _claimAs(address p, uint256 pk, uint64 e, LeanSettlement.Line[] memory ls, uint256 total) private {
+        (LeanSettlement.Voucher memory v, bytes memory sig, bytes32[] memory leaves) = _voucherOver(p, pk, e, ls, total);
+        bool[] memory take = new bool[](ls.length);
+        for (uint256 i; i < ls.length; ++i) {
+            take[i] = true;
+        }
+        _batch(v, sig, ls, leaves, take, ls.length);
+        if (p == payer) (_recordedLines[e], _recordedFailed[e]) = (_signedLines[p][e], _signedFailed[p][e]);
+    }
+
+    /// The model's count of the main payer's failed lines that may be charged under a voucher for `e` carrying the
+    /// signed counts: over the 30 epochs ending with `e`, what claims recorded, `e`'s own raised to what was signed,
+    /// less those charged.
+    function _modelExcess(uint64 e) private view returns (uint256) {
+        (uint256 lines, uint256 failed, uint256 charged) = (_signedLines[payer][e], _signedFailed[payer][e], 0);
+        for (uint64 ep = e - 29; ep <= e; ++ep) {
+            if (ep != e) (lines, failed) = (lines + _recordedLines[ep], failed + _recordedFailed[ep]);
+            charged += _charged[ep];
+        }
+        uint256 free = 2500 * (lines > 20 ? lines : 20) / 10_000;
+        return failed > free + charged ? failed - free - charged : 0;
+    }
+
+    struct Signed {
+        LeanSettlement.Voucher v;
+        bytes sig;
+        LeanSettlement.Line[] ls;
+        bytes32[] leaves;
+    }
+
+    /// Claims every passed line of `x` and the first failed ones the model says are past the cap, then tries one more
+    /// failed line, which must be refused. Says whether a batch was claimed, and what it paid.
+    function _claimPastTheCap(uint64 e, Signed memory x) private returns (bool claimed, uint256 paid) {
+        uint256 k = x.ls.length;
+        uint256 m = _modelExcess(e);
+        bool[] memory take = new bool[](k);
+        uint256 spare = type(uint256).max; // a failed line left out, if any
+        (uint256 c, uint256 taken) = (0, 0);
+        for (uint256 i; i < k; ++i) {
+            if (!x.ls[i].passed) {
+                if (taken == m) {
+                    if (spare == type(uint256).max) spare = i;
+                    continue;
+                }
+                taken += 1;
+            }
+            (take[i], c, paid) = (true, c + 1, paid + x.ls[i].amount);
+        }
+        if (c != 0) {
+            try this.claimFor(x.v, x.sig, x.ls, x.leaves, take, c) {}
+            catch (bytes memory why) {
+                if (bytes4(why) != LeanSettlement.LineFailed.selector) _bubble(why);
+                capMismatch = true;
+                return (false, 0);
+            }
+            (_recordedLines[e], _recordedFailed[e]) = (_signedLines[payer][e], _signedFailed[payer][e]);
+            _charged[e] += taken;
+            failedCharged += taken;
+            claimed = true;
+        }
+        if (spare == type(uint256).max) return (claimed, paid);
+        bool[] memory one = new bool[](k);
+        one[spare] = true;
+        try this.claimFor(x.v, x.sig, x.ls, x.leaves, one, 1) {
+            freeFailureCharged = true;
+        } catch (bytes memory why) {
+            if (bytes4(why) != LeanSettlement.LineFailed.selector) capMismatch = true;
+            freeRefused += 1;
+        }
+    }
+
+    /// `_batch` as an external call of the handler's own, so a refusal can be caught.
+    function claimFor(
+        LeanSettlement.Voucher memory v,
+        bytes memory sig,
+        LeanSettlement.Line[] memory ls,
+        bytes32[] memory leaves,
+        bool[] memory take,
+        uint256 c
+    ) external {
+        require(msg.sender == address(this));
+        _batch(v, sig, ls, leaves, take, c);
+    }
+
+    function _bubble(bytes memory why) private pure {
+        assembly ("memory-safe") {
+            revert(add(why, 32), mload(why))
+        }
     }
 
     /// Claims `n` lines in one batch under a fresh running voucher: each on a random entry, of a random amount, served
     /// by a random set of servers: the holders, the seeder that holds nothing, and the payer or its agent naming
     /// themselves. Lines the deposit can't cover are left out.
+    /// A run of failed lines under one voucher, more than a fresh window lets go free: the batch charges those the
+    /// model says are past the cap (R4.22), and one more is refused (R4.20).
+    function failBurst(uint256 seed) external {
+        uint64 e = s.epoch();
+        (uint256 balance,,) = s.account(payer);
+        if (balance < 100 * ONE) return;
+        uint256 n = 8;
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](n);
+        uint256 total;
+        for (uint256 i; i < n; ++i) {
+            uint256 r = uint256(keccak256(abi.encode(seed, i, "burst")));
+            uint256 amount = bound(r >> 128, 1, 10 * ONE);
+            ls[i] = LeanSettlement.Line(_nextIndex[e]++, ids[r % 3], amount, false, new address[](0));
+            total += amount;
+        }
+        Signed memory x;
+        x.ls = ls;
+        (x.v, x.sig, x.leaves) = _voucherOver(payer, AGENT_PK, e, ls, total);
+        uint256 before = _contributorsFilled();
+        (bool claimed, uint256 paid) = _claimPastTheCap(e, x);
+        if (!claimed) return;
+        claims += 1;
+        (uint256 after_,,) = s.account(payer);
+        if (after_ != balance - paid) paidWrong = true;
+        // A charged failure is paid like a passed line, withholding included.
+        if (_contributorsFilled() > before) withheldClaims += 1;
+    }
+
     function claim(uint256 seed, uint256 n) external {
         n = bound(n, 1, 8);
         uint64 e = s.epoch();
@@ -257,18 +420,26 @@ contract SettlementHandler is Test {
                 if (pick >= 3) selfNamed += 1;
                 if (pick == 2) seeded += 1;
             }
-            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, entries[r % 3], amount, true, hs);
+            // About a third fail: free within the payer's cap, charged in full past it (R4.20, R4.22).
+            // One line in eight is a skill call.
+            bytes32 on = (r >> 96) % 8 == 0 ? skillId : ids[r % 3];
+            if (on == skillId) skillLines += 1;
+            ls[k++] = LeanSettlement.Line(_nextIndex[e]++, on, amount, (r >> 64) % 3 != 0, hs);
             total += amount;
         }
         if (k == 0) return;
         assembly ("memory-safe") {
             mstore(ls, k)
         }
+        Signed memory x;
+        x.ls = ls;
+        (x.v, x.sig, x.leaves) = _voucherOver(payer, AGENT_PK, e, ls, total);
         uint256 before = _contributorsFilled();
-        _claimAs(payer, AGENT_PK, e, ls, total);
+        (bool claimed, uint256 paid) = _claimPastTheCap(e, x);
+        if (!claimed) return;
         claims += 1;
         (uint256 after_,,) = s.account(payer);
-        if (after_ != balance - total) paidWrong = true;
+        if (after_ != balance - paid) paidWrong = true;
         if (_contributorsFilled() > before) withheldClaims += 1;
     }
 
@@ -326,24 +497,20 @@ contract SettlementHandler is Test {
         // As for top-ups: the contributors that start empty stay until a claim has withheld into a bond.
         if (withheldClaims == 0 && (w == wallets[1] || w == wallets[2])) return;
         _unstakeAll(w);
-        // Stake taken off cools for the unbonding delay before the bond may leave (R6.24). The run's first leaving
-        // waits it out and frees it, so every run has one; later ones leave only when nothing is cooling.
+        // Stake taken off cools for the unbonding delay, and the wallet may leave while it does (R6.24, R6.14): the
+        // cooling ends no later than the bond comes back.
         RouteStakes st = s.stakes();
-        if (st.cooling(w) != 0 && leavings == 0) {
-            vm.warp(block.timestamp + (s.unbondEpochs() + 1) * EPOCH);
-            for (uint256 i; i < 3; ++i) {
-                vm.prank(w);
-                st.release(entries[i]);
-            }
-        }
+        bool cooling = st.cooling(w) != 0;
         (uint256 f,,,, uint256 u,,) = s.bondOf(w);
         vm.prank(w);
         try s.leave() {
             leavings += 1;
-            (uint256 f2,,,, uint256 u2, uint64 at,) = s.bondOf(w);
+            if (cooling) leftCooling += 1;
+            (uint256 f2,, uint256 assigned,, uint256 u2, uint64 at,) = s.bondOf(w);
             if (f2 != 0 || u2 != f + u || at != s.epoch() + s.unbondEpochs()) leftPaidWrong = true;
+            if (assigned != st.cooling(w)) leftPaidWrong = true; // nothing counting or frozen goes with it
             for (uint256 i; i < 3; ++i) {
-                (address c,,, bool live) = s.entry(entries[i]);
+                (address c,,, bool live) = s.entry(ids[i]);
                 if (c == w && live) leftPaidWrong = true;
             }
             (hasLeft[w], owedBack[w], leftUntil[w]) = (true, u2, at);
@@ -353,10 +520,10 @@ contract SettlementHandler is Test {
     /// A contributor lists its entry again, after leaving or delisting: a new join, at the price then.
     function relist(uint256 who) external {
         uint256 i = who % 3;
-        (,,, bool live) = s.entry(entries[i]);
+        (,,, bool live) = s.entry(ids[i]);
         if (live) return;
         vm.prank(wallets[i]);
-        s.listEntry(entries[i], domains[i], "a route");
+        s.relistEntry(ids[i]);
         rejoins += 1;
     }
 
@@ -461,7 +628,7 @@ contract SettlementHandler is Test {
     function _payLine(uint256 amount) private {
         uint64 e = s.epoch();
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(_nextIndex[e]++, entries[0], amount, true, new address[](0));
+        ls[0] = LeanSettlement.Line(_nextIndex[e]++, ids[0], amount, true, new address[](0));
         _claimAs(payer, AGENT_PK, e, ls, amount);
         claims += 1;
     }
@@ -483,7 +650,7 @@ contract SettlementHandler is Test {
         if (balance < amount) return;
         uint256 i = route % 3;
         uint256 before = _contributorsFilled();
-        _courtCheck(e, i, LeanSettlement.Line(1_000_000 + _nextIndex[e]++, entries[i], amount, true, new address[](0)));
+        _courtCheck(e, i, LeanSettlement.Line(1_000_000 + _nextIndex[e]++, ids[i], amount, true, new address[](0)));
         checks += 1;
         // A check is a claim like any: when it withholds into a contributor's bond, the run has done that too.
         if (_contributorsFilled() > before) withheldClaims += 1;
@@ -496,7 +663,7 @@ contract SettlementHandler is Test {
         returns (LeanSettlement.Voucher memory v, bytes memory sig)
     {
         address a = vm.addr(VERIFIER_PK);
-        v = LeanSettlement.Voucher(verifier, a, e, s.claimedOf(verifier, a, e) + l.amount, s.lineLeaf(l));
+        v = LeanSettlement.Voucher(verifier, a, e, s.claimedOf(verifier, a, e) + l.amount, 0, 0, s.lineLeaf(l));
         sig = _signed(VERIFIER_PK, s.voucherDigest(v));
     }
 
@@ -510,14 +677,44 @@ contract SettlementHandler is Test {
         return '{"description":"a route","price":{"amount":"1","currency":"USDC","kind":"detail_fee"},"response":null}';
     }
 
+    /// Contributor `i`'s signed listing of its route's body, `routeIds[i]`, for its site.
+    function _listing(uint256 i) private view returns (Listings.Listing memory l, bytes memory sig) {
+        l = Listings.Listing(
+            routeIds[i], domains[i], routeIds[i], vm.toLowercase(vm.toString(wallets[i])), 1, "", keccak256(_terms())
+        );
+        sig = _signed(_contribPks[i], s.listings().digest(l));
+    }
+
+    /// The second contributor's skill, listed like a route but naming no site.
+    function _showSkill() private {
+        Listings.Listing memory l =
+            Listings.Listing("inv-skill", "", "inv-skill", vm.toLowercase(vm.toString(wallets[1])), 1, "", keccak256(_terms()));
+        Listings L = s.listings();
+        bytes32 d = L.digest(l);
+        bytes32 leaf = L.leafOf(d);
+        s.postRoot(leaf);
+        Listings.Shown[] memory shown = new Listings.Shown[](1);
+        shown[0] = Listings.Shown(l, _signed(_contribPks[1], d), leaf, 0, new bytes32[](0));
+        L.show(shown);
+        skillId = L.entryIdOf("inv-skill");
+    }
+
+    /// Lists entry `i` as every entry is listed: its signed listing under a posted root, shown (`Listings.show`).
+    function _show(uint256 i) private {
+        (Listings.Listing memory l, bytes memory sig) = _listing(i);
+        Listings L = s.listings();
+        bytes32 leaf = L.leafOf(L.digest(l));
+        s.postRoot(leaf);
+        Listings.Shown[] memory shown = new Listings.Shown[](1);
+        shown[0] = Listings.Shown(l, sig, leaf, 0, new bytes32[](0));
+        L.show(shown);
+    }
+
     /// The line, submitted through the court's `check` by the verifier that paid it, with entry `i`'s signed listing.
     function _courtCheck(uint64 e, uint256 i, LeanSettlement.Line memory l) private {
         (LeanSettlement.Voucher memory v, bytes memory sig) = _voucher(e, l);
         bytes memory terms = _terms();
-        Listings.Listing memory listing = Listings.Listing(
-            routeIds[i], domains[i], "sha256:inv-body", vm.toLowercase(vm.toString(wallets[i])), 1, "", keccak256(terms)
-        );
-        bytes memory lsig = _signed(_contribPks[i], s.listings().digest(listing));
+        (Listings.Listing memory listing, bytes memory lsig) = _listing(i);
         RouteStakes st = s.stakes();
         bytes memory stakerSig = _signed(uint256(keccak256("inv-verifier")), st.payerDigest(verifier, verifier));
         FraudCourt court = st.court();
@@ -775,7 +972,7 @@ contract SettlementInvariants is Test {
         usdc.transferOwnership(address(h));
         h.open();
         targetContract(address(h));
-        bytes4[] memory acts = new bytes4[](26);
+        bytes4[] memory acts = new bytes4[](27);
         acts[0] = h.deposit.selector;
         acts[1] = h.requestWithdraw.selector;
         acts[2] = h.withdraw.selector;
@@ -802,6 +999,7 @@ contract SettlementInvariants is Test {
         acts[23] = h.withdrawExit.selector;
         acts[24] = h.verify.selector;
         acts[25] = h.earnAndCollect.selector;
+        acts[26] = h.failBurst.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
@@ -877,6 +1075,13 @@ contract SettlementInvariants is Test {
 
     /// delegation-conserves-unb (R6.30): the route stakes hold exactly the UNB delegated to wallets and on its way
     /// out to delegators, and no vault's shares are worth more than it holds.
+    /// free-failures-are-never-charged (R4.20 to R4.25): a failed line is charged only past ρ·max(n, N) over the window,
+    /// and every one past it can be.
+    function invariant_freeFailuresAreNeverCharged() public view {
+        assertFalse(h.freeFailureCharged());
+        assertFalse(h.capMismatch());
+    }
+
     function invariant_delegatedUnbIsConserved() public view {
         assertEq(unb.balanceOf(address(s.stakes())), h.delegatedHeld());
         assertFalse(h.vaultOverdrawn());
@@ -899,6 +1104,10 @@ contract SettlementInvariants is Test {
         // And the verifier checked routes, and delegators delegated.
         assertGt(h.checks(), 0, "checks");
         assertGt(h.delegations(), 0, "delegations");
+        // And failed lines were charged past the cap, and refused within it; and skill lines were claimed.
+        assertGt(h.failedCharged(), 0, "failures charged past the cap");
+        assertGt(h.freeRefused(), 0, "free failures refused");
+        assertGt(h.skillLines(), 0, "skill lines");
     }
 }
 

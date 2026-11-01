@@ -20,12 +20,12 @@ trap 'kill $APID 2>/dev/null' EXIT
 until cast chain-id --rpc-url $RPC >/dev/null 2>&1; do sleep 0.2; done
 
 # Anvil's default accounts: 0 deploys (the platform-share recipient, nothing more), 1 contributes, 3 serves, 4 pays
-# through agent key 5.
+# through agent key 5, 6 posts the reserve's listing roots (R2.20), 7 contributes with no gas of its own.
 MN="test test test test test test test test test test test junk"
 key() { cast wallet private-key --mnemonic "$MN" --mnemonic-index "$1"; }
-K0=$(key 0); K1=$(key 1); K3=$(key 3); K4=$(key 4); K5=$(key 5)
+K0=$(key 0); K1=$(key 1); K3=$(key 3); K4=$(key 4); K5=$(key 5); K6=$(key 6); K7=$(key 7)
 addr() { cast wallet address --private-key "$1"; }
-A0=$(addr $K0); OWNER=$(addr $K1); SERVER=$(addr $K3); PAYER=$(addr $K4); PAGENT=$(addr $K5)
+A0=$(addr $K0); OWNER=$(addr $K1); SERVER=$(addr $K3); PAYER=$(addr $K4); PAGENT=$(addr $K5); RESERVE=$(addr $K6); EARNER=$(addr $K7)
 
 gas_of() { cast receipt --rpc-url $RPC "$1" gasUsed; }
 row() { printf '%-58s %10s\n' "$1" "$2" >&3; }
@@ -34,6 +34,7 @@ send() { # label key to sig args...
   local tx; tx=$(cast send --rpc-url $RPC --private-key "$k" --json "$@" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["transactionHash"]) if d["status"]=="0x1" else sys.exit("reverted: "+json.dumps(d))')
   row "$label" "$(gas_of $tx)"
 }
+quiet() { shift; cast send --rpc-url $RPC --private-key "$1" "${@:2}" >/dev/null; }
 create() { # label artifact [ctor-sig args...] -> prints address
   local label=$1 art=$2; shift 2
   local code; code=$(python3 -c "import json;print(json.load(open('$ART/$art.json'))['bytecode']['object'])")
@@ -72,20 +73,43 @@ STAKES=$(create "deploy RouteStakes (naming the next contract)" RouteStakes "con
 SET=$(create "deploy LeanSettlement (and its DNSSEC verifier)" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64,address,address)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL $ANCHORS 14 0x0000000000000000000000000000000000000000 $STAKES)
 [ "$(echo $SET | tr A-F a-f)" = "$(echo $NEXT | tr A-F a-f)" ] || { echo "Settlement isn't where the route stakes expect it" >&2; exit 1; }
 
-row "== a new contributor's first writes (owner key) ==" ""
-entry() { cast keccak "unbrowse/entry/$1"; }
-send "setFee 0.01 (first, STARTING_FEE)" $K1 $SET "setFee(uint256)" $CENT
+LISTINGS=$(cast call --rpc-url $RPC $SET "listings()(address)")
+FAILS=$(cast call --rpc-url $RPC $SET "failures()(address)")
+
+row "== listing: signed listings under roots, nothing written per listing (R2.15) ==" ""
+# A listing is signed and spread; the chain holds only roots, and learns a listing at its first claim, which credits
+# the body's entry (`Listings.entryIdOf(contentId)`) to its contributor. Each route's body here is its own content.
+L_T="(string,string,string,string,uint64,string,bytes32)"
+TERMS='{"description":"a route","price":{"amount":"'$CENT'","currency":"USDC","kind":"detail_fee"},"response":null}'
+TERMS_HEX=0x$(printf '%s' "$TERMS" | xxd -p | tr -d '\n')
+TERMS_HASH=$(cast keccak "$TERMS")
+entry() { cast call --rpc-url $RPC $LISTINGS "entryIdOf(string)(bytes32)" "sha256:body-$1"; }
+route() { cast keccak "unbrowse/entry/$1"; }
+listing_of() { # route site agent-address -> the Listing tuple
+  echo "(\"$1\",\"$2\",\"sha256:body-$1\",\"$(echo $3 | tr A-F a-f)\",1,\"\",$TERMS_HASH)"
+}
+leaf_of() { # listing -> its leaf
+  local d; d=$(cast call --rpc-url $RPC $LISTINGS "digest($L_T)(bytes32)" "$1")
+  cast call --rpc-url $RPC $LISTINGS "leafOf(bytes32)(bytes32)" $d
+}
+sig_of() { # listing key -> the contributor's signature
+  local d; d=$(cast call --rpc-url $RPC $LISTINGS "digest($L_T)(bytes32)" "$1")
+  cast wallet sign --no-hash --private-key $2 $d
+}
+# r1 and r2 on one site, r3 on another, each alone under a root of its own (the leaf is the root); s1 a skill, which
+# names no site (R4.9); e1 the gasless earner's, under the reserve's root.
+LR1=$(listing_of r1 shop.example.com $OWNER); LR2=$(listing_of r2 shop.example.com $OWNER); LR3=$(listing_of r3 news.example.org $OWNER)
+LS1=$(listing_of s1 "" $OWNER); LE1=$(listing_of e1 shop.example.com $EARNER)
+send "setFee 0.01 (optional: a listing lists its own price)" $K1 $SET "setFee(uint256)" $CENT
 send "setFee (auto-reprice, a later change)" $K1 $SET "setFee(uint256)" $CENT95
-send "listEntry, first route (joins the network)" $K1 $SET "listEntry(bytes32,string,string)" $(entry r1) "shop.example.com" "Search the catalogue for products by keyword"
-send "listEntry, second route" $K1 $SET "listEntry(bytes32,string,string)" $(entry r2) "shop.example.com" "Read one product's price and stock"
-send "listEntry, third route, another site" $K1 $SET "listEntry(bytes32,string,string)" $(entry r3) "news.example.org" "Latest headlines in a section"
-send "postRoot (first post of a root)" $K1 $SET "postRoot(bytes32)" $(cast keccak root-1)
-send "postRoot (another root)" $K1 $SET "postRoot(bytes32)" $(cast keccak root-2)
-send "delistEntry" $K1 $SET "delistEntry(bytes32)" $(entry r3)
-send "listEntry again after delisting (relist)" $K1 $SET "listEntry(bytes32,string,string)" $(entry r3) "news.example.org" "Latest headlines in a section"
-send "holdRoute (another contributor's entry)" $K3 $SET "holdRoute(bytes32)" $(entry r1)
-send "releaseHold" $K3 $SET "releaseHold(bytes32)" $(entry r1)
-send "holdRoute again" $K3 $SET "holdRoute(bytes32)" $(entry r1)
+send "postRoot (a contributor's own root, any number of listings)" $K1 $SET "postRoot(bytes32)" $(leaf_of "$LR1")
+send "postRoot (another root)" $K1 $SET "postRoot(bytes32)" $(leaf_of "$LR2")
+quiet x $K1 $SET "postRoot(bytes32)" $(leaf_of "$LR3")
+quiet x $K1 $SET "postRoot(bytes32)" $(leaf_of "$LS1")
+send "postRoot (the reserve's root, R2.20: the earner sends no transaction)" $K6 $SET "postRoot(bytes32)" $(leaf_of "$LE1")
+send "holdRoute (another contributor's entry)" $K3 $LISTINGS "holdRoute(bytes32)" $(entry r1)
+send "releaseHold" $K3 $LISTINGS "releaseHold(bytes32)" $(entry r1)
+send "holdRoute again" $K3 $LISTINGS "holdRoute(bytes32)" $(entry r1)
 
 row "== a payer: deposit, agent key, claims (owner key) ==" ""
 send "(devnet) mint USDC to the payer" $K0 $USDC "faucet(address,uint256)" $PAYER 100$EU
@@ -96,28 +120,58 @@ EXP=$(( $(cast block --rpc-url $RPC latest --field timestamp) + 30*86400 ))
 send "authorizeAgent (new key, cap 100, 30 days)" $K4 $SET "authorizeAgent(address,uint256,uint64)" $PAGENT 100$EU $EXP
 
 LINE_T="(uint256,bytes32,uint256,bool,address[])"
-V_T="(address,address,uint64,uint256,bytes32)"
-claim_one() { # label index entry amount holders cumulative
-  local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6 to=${7:-send}
+V_T="(address,address,uint64,uint256,uint64,uint64,bytes32)"
+SHOWN_T="($L_T,bytes,bytes32,uint256,bytes32[])"
+# The voucher's counts (R3.13): every line so far and the passed ones. Each claim below is one line under its own
+# voucher, so the counts run on with the line's index; FAILED counts the failed ones signed so far.
+FAILED=0
+voucher_of() { # index line cumulative -> voucher, and its signature in $SIG
+  local idx=$1 line=$2 cum=$3
   local ep; ep=$(cast call --rpc-url $RPC $SET "epoch()(uint64)" | cut -d" " -f1)
-  local line="($idx,$ent,$amt,true,$holders)"
   local leaf; leaf=$(cast call --rpc-url $RPC $SET "lineLeaf($LINE_T)(bytes32)" "$line")
-  local v="($PAYER,$PAGENT,$ep,$cum,$leaf)"
-  local dig; dig=$(cast call --rpc-url $RPC $SET "voucherDigest($V_T)(bytes32)" "$v")
-  local sig; sig=$(cast wallet sign --no-hash --private-key $K5 $dig)
-  # One line is a batch of one: claimBatch is the only claim.
-  $to "$label" $K4 $SET "claimBatch($V_T[],bytes[],$LINE_T[],bytes32[][])" "[$v]" "[$sig]" "[$line]" "[[]]"
+  V="($PAYER,$PAGENT,$ep,$cum,$((idx + 1)),$((idx + 1 - FAILED)),$leaf)"
+  local dig; dig=$(cast call --rpc-url $RPC $SET "voucherDigest($V_T)(bytes32)" "$V")
+  SIG=$(cast wallet sign --no-hash --private-key $K5 $dig)
 }
-quiet() { shift; cast send --rpc-url $RPC --private-key "$1" "${@:2}" >/dev/null; }
-# Each claim is a fresh voucher with one line, its own root: the shape of a claim the node sends for one line.
-claim_one "claim: first line for a contributor, no server (bond short: withhold via pool, burn via pool)" 0 $(entry r1) $CENT "[]" $CENT
+claim_one() { # label index entry amount holders cumulative [passed]
+  local label=$1 idx=$2 ent=$3 amt=$4 holders=$5 cum=$6 passed=${7:-true}
+  local line="($idx,$ent,$amt,$passed,$holders)"
+  voucher_of $idx "$line" $cum
+  # One line is a batch of one: claimBatch is the one claim of lines on credited entries.
+  send "$label" $K4 $SET "claimBatch($V_T[],bytes[],$LINE_T[],bytes32[][])" "[$V]" "[$SIG]" "[$line]" "[[]]"
+}
+show_and_claim_one() { # label index listing key amount holders cumulative sender [terms]
+  local label=$1 idx=$2 l=$3 k=$4 amt=$5 holders=$6 cum=$7 from=$8 terms=${9:-$TERMS_HEX}
+  local cid; cid=$(echo "$l" | cut -d, -f3 | tr -d '"')
+  local ent; ent=$(cast call --rpc-url $RPC $LISTINGS "entryIdOf(string)(bytes32)" "$cid")
+  local line="($idx,$ent,$amt,true,$holders)"
+  voucher_of $idx "$line" $cum
+  local shown="($l,$(sig_of "$l" $k),$(leaf_of "$l"),0,[])"
+  send "$label" $from $LISTINGS "showAndClaim($SHOWN_T[],bytes[],$V_T[],bytes[],$LINE_T[],bytes32[][])" "[$shown]" "[$terms]" "[$V]" "[$SIG]" "[$line]" "[[]]"
+}
+# Each claim is a fresh voucher with one line, its own root: the shape of a claim the node sends for one line. The
+# first claim of a body's lines carries its signed listing and credits its entry (R2.18), joining its contributor.
+show_and_claim_one "showAndClaim: first line of a body, its contributor joins (bond short: withhold via pool)" 0 "$LR1" $K1 $CENT "[]" $CENT $K4
 claim_one "claim: a later line, no server" 1 $(entry r1) $CENT "[]" $((2 * CENT))
-claim_one "claim: a line naming one server (first for that server)" 2 $(entry r2) $CENT "[$SERVER]" $((3 * CENT))
+show_and_claim_one "showAndClaim: first line of a second body, naming one server" 2 "$LR2" $K1 $CENT "[$SERVER]" $((3 * CENT)) $K4
 claim_one "claim: a line naming one server (later)" 3 $(entry r2) $CENT "[$SERVER]" $((4 * CENT))
+show_and_claim_one "showAndClaim: a gasless earner's first line, sent by the payer (§76 item 2)" 4 "$LE1" $K7 $CENT "[]" $((5 * CENT)) $K4
+show_and_claim_one "showAndClaim: a skill's first line (90/5/5, R4.9)" 5 "$LS1" $K1 $CENT "[]" $((6 * CENT)) $K4
+claim_one "claim: a later skill line" 6 $(entry s1) $CENT "[]" $((7 * CENT))
+# Free failures (R4.20): a fresh payer fails free 5 times; the voucher counting a sixth failed line charges one.
+FAILED=6
+claim_one "claim: a failed line past the free-failure cap (R4.22)" 13 $(entry r1) $CENT "[]" $((14 * CENT)) false
+FAILED=6
+show_and_claim_one "showAndClaim: a third body's first line (r3)" 14 "$LR3" $K1 $CENT "[]" $((15 * CENT)) $K4
+send "delistEntry" $K1 $SET "delistEntry(bytes32)" $(entry r3)
+send "relistEntry (after delisting)" $K1 $SET "relistEntry(bytes32)" $(entry r3)
+FAILED=0
+# The route pool's claims below run in an epoch of their own, from a voucher's first line.
+warp_days 1
 
 row "== the route pool (R6.24 to R6.30; contributor, payer, a delegator) ==" ""
 # The contributor's bond has a little UNB from withholding: it stakes a thousandth of a UNB of it on r1.
-send "stakeOn (first)" $K1 $STAKES "stakeOn(bytes32,uint256)" $(entry r1) 1000000000000000
+send "stakeOn (first)" $K1 $STAKES "stakeOn(bytes32,uint256)" $(route r1) 1000000000000000
 claim_one "claim: a line that is the contributor's first check (its stake warms)" 4 $(entry r1) $CENT "[]" $((5 * CENT))
 warp_days 1
 claim_one "claim: a line on a route with counted stake (first of the epoch: warm-up fold, check moved)" 0 $(entry r1) $CENT "[]" $CENT
@@ -125,8 +179,8 @@ claim_one "claim: a later line, counted stake" 1 $(entry r1) $CENT "[]" $((2 * C
 claim_one "claim: a line on a route with no stake (r2, one server)" 2 $(entry r2) $CENT "[$SERVER]" $((3 * CENT))
 warp_days 5
 claim_one "claim: the first line after the stake lapsed (lapse bucket fold, the check warms it again)" 0 $(entry r1) $CENT "[]" $CENT
-send "collectPool (pool earnings, as a claim)" $K1 $SET "collectPool(bytes32)" $(entry r1)
-send "unstakeFrom (all of it; it cools)" $K1 $STAKES "unstakeFrom(bytes32,uint256)" $(entry r1) 1000000000000000
+send "collectPool (pool earnings, as a claim)" $K1 $SET "collectPool(bytes32)" $(route r1)
+send "unstakeFrom (all of it; it cools)" $K1 $STAKES "unstakeFrom(bytes32,uint256)" $(route r1) 1000000000000000
 send "(devnet) mint UNB to a delegator" $K0 $UNB "faucet(address,uint256)" $PAYER 10$E18
 send "approve the route stakes for UNB (delegator)" $K4 $UNB "approve(address,uint256)" $STAKES $(cast max-uint)
 send "delegate 1 UNB (first)" $K4 $STAKES "delegate(address,uint256)" $OWNER 1$E18
@@ -145,9 +199,13 @@ send "postBond 300,000 UNB" $K1 $SET "postBond(uint256)" 300000$E18
 send "requestUnbond 10,000 UNB (bond above the base)" $K1 $SET "requestUnbond(uint256)" 10000$E18
 warp_days 30
 send "unbond (30 epochs later)" $K1 $SET "unbond()"
-send "release (stake taken off a route, cooled)" $K1 $STAKES "release(bytes32)" $(entry r1)
+send "release (stake taken off a route, cooled)" $K1 $STAKES "release(bytes32)" $(route r1)
 send "withdrawExit (undelegated UNB, 30 epochs later)" $K4 $STAKES "withdrawExit(address)" $OWNER
-send "leave (the whole bond unbonds, its entries leave the live set)" $K1 $SET "leave()"
+send "stakeOn (again, to leave with it cooling)" $K1 $STAKES "stakeOn(bytes32,uint256)" $(route r1) 1000000000000000
+send "unstakeFrom (it cools)" $K1 $STAKES "unstakeFrom(bytes32,uint256)" $(route r1) 1000000000000000
+send "leave, stake still cooling (the whole bond unbonds, its entries leave the live set)" $K1 $SET "leave()"
+warp_days 30
+send "unbond (30 epochs after leaving)" $K1 $SET "unbond()"
 
 row "== earnings ==" ""
 warp_days 14
