@@ -55,12 +55,16 @@ export type BrowseReply = {
   waited_s?: number;
 };
 export type BrowserFound = { name: string; path: string; downloaded: boolean };
+export type BrowserState = "present" | "missing" | "installing";
 export type Browsers = {
   using: string | null;
   chosen: string | null;
   found: BrowserFound[];
   downloading: boolean;
   download_error: string | null;
+  program: string | null;
+  state: BrowserState;
+  fetch: boolean;
 };
 export type CallResult = {
   ok: boolean;
@@ -440,6 +444,7 @@ export type Settings = {
   peer_network: boolean;
   light: boolean;
   auto_update: boolean;
+  fetch_browser: boolean;
   update_channel: "stable" | "canary" | null;
   passkeys: boolean;
   passkeys_never: string[];
@@ -549,7 +554,7 @@ export type WalletGrant = {
   calls: { to: string; data: string; what: string }[];
 };
 export type WalletRenew = { url: string | null; opened: boolean; calls: { to: string; data: string; what: string }[] };
-export type Whoami = { agent: string; address: string; node: string };
+export type Whoami = { agent: string; address: string; node: string; browser?: BrowserState; browser_fetch?: boolean };
 
 // ---- the agent API ----
 
@@ -569,6 +574,8 @@ export interface AgentPrimitives {
       inputs?: Record<string, string>;
       /** The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session. */
       session?: string;
+      /** Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it. */
+      browser?: "auto" | "if_present" | "never";
     };
     result: DoResult;
   };
@@ -654,7 +661,7 @@ export type PrimitiveSpec = {
 
 export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
-  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["goal", "inputs", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
+  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "goal", "inputs", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
@@ -967,6 +974,7 @@ export interface OwnerCommandTypes {
         peer_network?: boolean;
         light?: boolean;
         auto_update?: boolean;
+        fetch_browser?: boolean;
         update_channel?: "stable" | "canary" | null;
         passkeys?: boolean;
         passkeys_never?: string[];
@@ -1174,7 +1182,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"board">>("board");
   }
 
-  /** The browser the node walks and browses in, and the Chromium browsers on this machine it could use instead. */
+  /** The browser the node walks and browses in, the Chromium browsers on this machine it could use instead, its browser program, and whether it has its browser (state) and fetches it when needed (fetch). */
   browsers(): Promise<Browsers> {
     return this.command<OwnerResult<"browsers">>("browsers");
   }
@@ -1249,7 +1257,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"deposit">>("deposit", { amount });
   }
 
-  /** Starts downloading Chrome for Testing for the node; a browser event says when it ends. */
+  /** Starts fetching what the node's browser lacks: its browser program, from the release the node is, and Chrome for Testing when there's no Chromium; a browser event says when it ends. */
   downloadBrowser(): Promise<Browsers> {
     return this.command<OwnerResult<"download_browser">>("download_browser");
   }

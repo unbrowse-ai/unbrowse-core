@@ -1,7 +1,9 @@
 #!/bin/sh
-# Packs the macOS release from the release builds: Unbrowse.app with the node, `unb` and the browser in Contents/MacOS
-# beside the window (each one looks for the next beside itself), as a disk image to drag into Applications and as a zip,
-# and the same three programs as a tarball, for a machine that runs the node without the window.
+# Packs the macOS release from the release builds: Unbrowse.app with the node and `unb` in Contents/MacOS beside the
+# window (each one looks for the next beside itself), as a disk image to drag into Applications and as a zip, and the
+# node, `unb` and the browser program as a tarball, for a machine that runs the node without the window. The app carries
+# no browser: the node fetches it, as an add-on, when a goal first needs one (pack-platforms.sh packs it from the
+# tarball, signed here like the app's programs).
 #
 #   usage: package-macos.sh <version> <out-dir>
 #
@@ -18,7 +20,8 @@ out=$2
 arch=$(uname -m)
 [ "$arch" = x86_64 ] && arch=x64
 root=$(git rev-parse --show-toplevel)
-programs="$root/unbrowse-node/target/release/unbrowse-node $root/unbrowse-node/target/release/unb $root/unbrowse-browser/cli/target/release/agent-browser"
+programs="$root/unbrowse-node/target/release/unbrowse-node $root/unbrowse-node/target/release/unb"
+browser="$root/unbrowse-browser/cli/target/release/agent-browser"
 identity=${MACOS_SIGN_IDENTITY:-}
 
 stage=$(mktemp -d)
@@ -37,6 +40,9 @@ fi
 for p in "$app"/Contents/MacOS/*; do sign "$p"; done
 sign "$app"
 codesign --verify --strict "$app"
+# The browser program, signed the same way on its own, for the tarball and the add-on.
+install -m 0755 "$browser" "$stage/agent-browser"
+sign "$stage/agent-browser"
 
 mkdir -p "$out"
 dmg=$out/Unbrowse-$version-macos-$arch.dmg
@@ -74,5 +80,6 @@ ditto -c -k --keepParent "$app" "$out/Unbrowse-$version-macos-$arch.zip"
 
 cli=$stage/unbrowse-$version-macos-$arch
 mkdir "$cli"
-for p in unbrowse-node unb agent-browser; do cp -p "$app/Contents/MacOS/$p" "$cli/"; done
+for p in unbrowse-node unb; do cp -p "$app/Contents/MacOS/$p" "$cli/"; done
+cp -p "$stage/agent-browser" "$cli/"
 tar -czf "$out/unbrowse-$version-macos-$arch.tar.gz" -C "$stage" "$(basename "$cli")"

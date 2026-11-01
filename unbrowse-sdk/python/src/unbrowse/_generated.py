@@ -114,6 +114,9 @@ class Browsers(TypedDict):
     found: List[BrowserFound]
     downloading: bool
     download_error: Optional[str]
+    program: Optional[str]
+    state: BrowserState
+    fetch: bool
 
 
 class _CallArgsRequired(TypedDict):
@@ -253,6 +256,8 @@ class DoArgs(_DoArgsRequired, total=False):
     """Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent."""
     session: str
     """The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session."""
+    browser: Literal["auto", "if_present", "never"]
+    """Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it."""
 
 
 class _DoResultBrowseRequired(TypedDict):
@@ -859,6 +864,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     peer_network: bool
     light: bool
     auto_update: bool
+    fetch_browser: bool
     update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
@@ -906,6 +912,7 @@ class _SettingsRequired(TypedDict):
     peer_network: bool
     light: bool
     auto_update: bool
+    fetch_browser: bool
     update_channel: Optional[Literal["stable", "canary"]]
     passkeys: bool
     passkeys_never: List[str]
@@ -1147,10 +1154,18 @@ class WalletRenewCallsItem(TypedDict):
     what: str
 
 
-class Whoami(TypedDict):
+class _WhoamiRequired(TypedDict):
     agent: str
     address: str
     node: str
+
+
+class Whoami(_WhoamiRequired, total=False):
+    browser: BrowserState
+    browser_fetch: bool
+
+
+BrowserState = Literal["present", "missing", "installing"]
 
 
 DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse]
@@ -1182,7 +1197,7 @@ ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingExcl
 # Each primitive's route: its method and path, the arguments it takes, and the names `unb` and the SDKs give it.
 PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_search": {"tool": "unbrowse_search", "method": "GET", "path": "/v1/routes", "renamed": [{"http": "q", "tool": "query"}], "args": ["query"], "required": [], "sdk": ["search"], "cli": "search"},
-    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["goal", "inputs", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
+    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "goal", "inputs", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
@@ -1370,7 +1385,7 @@ class OwnerCommands:
         return self.command("board")
 
     def browsers(self) -> Browsers:
-        """The browser the node walks and browses in, and the Chromium browsers on this machine it could use instead."""
+        """The browser the node walks and browses in, the Chromium browsers on this machine it could use instead, its browser program, and whether it has its browser (state) and fetches it when needed (fetch)."""
         return self.command("browsers")
 
     def call_route(self, id: str, inputs: Optional[Dict[str, str]] = None) -> OwnerCallResult:
@@ -1430,7 +1445,7 @@ class OwnerCommands:
         return self.command("deposit", {"amount": amount})
 
     def download_browser(self) -> Browsers:
-        """Starts downloading Chrome for Testing for the node; a browser event says when it ends."""
+        """Starts fetching what the node's browser lacks: its browser program, from the release the node is, and Chrome for Testing when there's no Chromium; a browser event says when it ends."""
         return self.command("download_browser")
 
     def earn_from_use(self, on: bool, budget_unb: Optional[float] = None) -> Earning:

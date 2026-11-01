@@ -38,8 +38,29 @@ use crate::{chain, learn, network, rank, report, run, share, store, telemetry, u
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
 
+/// The status a primitive fails with, inside the node, when what it needed was the browser (`browsers::Missing`): it
+/// goes to agents as 422 with `"code": "browser_missing"` and what the browser lacked (`answer_of`), never as itself.
+pub(crate) const BROWSER_MISSING: StatusCode = StatusCode::FAILED_DEPENDENCY;
+
+/// A primitive's failure for a goal that needed the browser.
+fn browser_missing(m: crate::browsers::Missing) -> Fail {
+    (BROWSER_MISSING, m.message)
+}
+
+/// What an agent is answered for a failure: `{"error": why}` with its status, and for the browser missing, 422 with its
+/// code and what it lacked, so a client from before the code reads it as the browser's 422 it always was.
+fn answer_of(status: StatusCode, msg: &str) -> (StatusCode, Value) {
+    if status == BROWSER_MISSING {
+        let mut body = crate::browsers::Missing::now(crate::browsers::Need::Hands).body();
+        body["error"] = json!(msg);
+        return (StatusCode::UNPROCESSABLE_ENTITY, body);
+    }
+    (status, json!({ "error": msg }))
+}
+
 fn refuse(status: StatusCode, msg: &str) -> Reply {
-    (status, Json(json!({ "error": msg })))
+    let (status, body) = answer_of(status, msg);
+    (status, Json(body))
 }
 
 fn reply(r: Result<Value, Fail>) -> Reply {
@@ -285,7 +306,16 @@ fn is_network_entry(id: &str) -> bool {
 /// mechanically, off the agent's path (`learn::learn_auto`): a call that sent what was typed as soon as it lands,
 /// and a page that was only read when the agent leaves it. Closing the browser ends the flow first, while the
 /// browser still holds the session the route will run with.
+/// The browser made ready for `need` as `how` allows (`browsers::ensure`), else the failure saying what it lacks.
+async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: crate::browsers::Use) -> Result<(), Fail> {
+    let n = node.clone();
+    tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(browser_missing)
+}
+
 async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
+    // Every command runs in the node's browser: none here is `browser_missing`, after fetching it when the owner lets
+    // the node.
+    ready(node, crate::browsers::Need::Hands, crate::browsers::Use::Auto).await?;
     let session = browse_session(a, named);
     if args.first().map(String::as_str) == Some("ask_owner") {
         return ask_owner(node, a, &args, &site, &session).await;
@@ -513,6 +543,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     if goal.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'".into()));
     }
+    let browser = crate::browsers::Use::parse(&body.browser).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let url = body.url.trim().to_string();
     let routes = store::load_routes();
     // A route learned on another page holds that page's item: it does this url only where the two differ in what the
@@ -584,7 +615,11 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     };
     let learned = match plain {
         Some(learned) => learned,
-        None => learn_page(node, &a.name, &url, &goal).await,
+        None => {
+            // Past here the page is walked: the browser, or `browser_missing` saying what it lacks.
+            ready(node, crate::browsers::Need::Walk, browser).await?;
+            learn_page(node, &a.name, &url, &goal).await
+        }
     };
     // A walk that failed says what the site said to a plain request for the page, when it refused it.
     let learned = learned.map_err(|why| match &refusal {
@@ -613,6 +648,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
         // here, in the node's browser, and every step it takes is learned from.
         Err(why) => {
+            ready(node, crate::browsers::Need::Hands, browser).await?;
             let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone(), &body.session).await?;
             let site = opened["site"].as_str().unwrap_or_default().to_string();
             let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new(), &body.session).await?;
@@ -1518,7 +1554,8 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "goal": { "type": "string", "description": "What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time." },
                 "url": { "type": "string", "description": "A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs." },
                 "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent." },
-                "session": { "type": "string", "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session." }
+                "session": { "type": "string", "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session." },
+                "browser": { "type": "string", "enum": ["auto", "if_present", "never"], "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it." }
             },
             "required": ["goal"]
         }),
@@ -1527,7 +1564,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         cli: "do",
         run: |node, a, args| {
             Box::pin(async move {
-                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session") };
+                let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser") };
                 do_goal(node, a, body).await
             })
         },
@@ -1633,12 +1670,17 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "GET",
         path: "/v1/whoami",
         renamed: &[],
-        description: "Which agent key this is: its name, its address and the node it reaches. Use it to check you are connected to the node you mean before anything else.",
+        description: "Which agent key this is: its name, its address and the node it reaches, and whether that node has its browser (browser: present, missing or installing; browser_fetch: whether it fetches the browser itself when a goal needs it). Use it to check you are connected to the node you mean before anything else.",
         schema: || json!({ "type": "object", "properties": {} }),
         returns: || r("Whoami"),
         sdk: &["whoami"],
         cli: "whoami",
-        run: |node, a, _| Box::pin(async move { Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name })) }),
+        run: |node, a, _| {
+            Box::pin(async move {
+                let browser = tokio::task::spawn_blocking(crate::browsers::state).await.unwrap_or("missing");
+                Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name, "browser": browser, "browser_fetch": crate::browsers::fetch_allowed() }))
+            })
+        },
     },
     Primitive {
         tool: "unbrowse_report",
@@ -1773,6 +1815,9 @@ pub(crate) struct DoBody {
     /// The browsing session a page this opens belongs to (`browse_session`).
     #[serde(default)]
     session: String,
+    /// Whether this may use the browser (`browsers::Use`): `auto`, `if_present` or `never`; empty is `auto`.
+    #[serde(default)]
+    browser: String,
     // An older agent's `pays_usd` and `pays` are read past: the node pays a route's fee itself, up to the owner's
     // per-fetch maximum, whatever the agent says.
 }
@@ -1872,7 +1917,7 @@ async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (Status
             let r = run_primitive(p, &node, &a, args, p.tool).await;
             match r {
                 Ok(v) => ok(text(v, false)),
-                Err((_, m)) => ok(text(json!({ "error": m }), true)),
+                Err((s, m)) => ok(text(answer_of(s, &m).1, true)),
             }
         }
         other => err(-32601, format!("method not found: {other}")),
@@ -2065,6 +2110,77 @@ async fn counted(req: axum::extract::Request, next: axum::middleware::Next) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node without its browser answers what needs it with `browser_missing`, over HTTP and MCP alike: 422, the
+    /// status a browser that couldn't do it always had, with the code, what it lacks and how to get it, and no wait.
+    /// whoami says the browser is missing, and a `do` naming a way of using the browser the node doesn't know is
+    /// refused before anything runs.
+    #[test]
+    fn a_node_without_its_browser_says_so() {
+        let home = store::scratch_home("no-browser");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        if !crate::browsers::lacking(crate::browsers::Need::Hands).contains(&"program") {
+            // A machine whose browser program is found anyway (UNBROWSE_BROWSER, a build beside the engine): nothing
+            // here is missing to test.
+            return;
+        }
+        store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+        let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let prim = |tool: &str| PRIMITIVES.iter().find(|p| p.tool == tool).unwrap();
+        let (n, h) = (node.clone(), headers.clone());
+        let (status, Json(r)) = rt.block_on(async move {
+            let body = json!({ "do": ["open", "https://example.com/"] }).to_string();
+            tokio::time::timeout(std::time::Duration::from_secs(20), answer_http(prim("unbrowse_browse"), n, h, HashMap::new(), HashMap::new(), body.as_bytes())).await.expect("no wait")
+        });
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+        assert_eq!(r["code"], "browser_missing", "{r}");
+        assert_eq!(r["browser"], "missing", "{r}");
+        assert!(r["missing"].as_array().unwrap().contains(&json!("program")), "{r}");
+        assert_eq!((r["install"].clone(), r["fetch"].clone()), (json!("unbrowse browser install"), json!(false)), "{r}");
+        assert!(r["error"].as_str().unwrap().contains("unbrowse browser install"), "{r}");
+
+        let (n, h) = (node.clone(), headers.clone());
+        let (_, Json(m)) = rt.block_on(async move {
+            let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "unbrowse_browse", "arguments": { "do": ["snapshot", "-i"], "site": "example.com" } } });
+            mcp_answer(n, &h, msg).await
+        });
+        assert_eq!(m["result"]["isError"], true, "{m}");
+        let said: Value = serde_json::from_str(m["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(said["code"], "browser_missing", "{said}");
+
+        let (n, h) = (node.clone(), headers.clone());
+        let (status, Json(w)) = rt.block_on(async move { answer_http(prim("unbrowse_whoami"), n, h, HashMap::new(), HashMap::new(), b"").await });
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!((w["browser"].clone(), w["browser_fetch"].clone()), (json!("missing"), json!(false)), "{w}");
+        crate::apischema::check(&(prim("unbrowse_whoami").returns)(), &w, &crate::apischema::types()).unwrap_or_else(|e| panic!("whoami answered {w}: {e}"));
+
+        let (n, h) = (node.clone(), headers.clone());
+        let (status, Json(d)) = rt.block_on(async move {
+            let body = json!({ "goal": "list items", "url": "https://example.com/", "browser": "sometimes" }).to_string();
+            answer_http(prim("unbrowse_do"), n, h, HashMap::new(), HashMap::new(), body.as_bytes()).await
+        });
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{d}");
+        assert!(d["error"].as_str().unwrap().contains("auto, if_present or never"), "{d}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// A node that can't take the port -- a supervisor restarting it while another node still serves -- leaves the
     /// running node's owner token alone, so the window keeps talking to the node that answers.

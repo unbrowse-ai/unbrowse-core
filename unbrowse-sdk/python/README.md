@@ -1,11 +1,12 @@
 # unbrowse
 
-Unbrowse on your machine: the node, its browser, the agent skill, and the Python client for the node. Say what you want
+Unbrowse on your machine: the node, the agent skill, and the Python client for the node. Say what you want
 from a website and get the site's own answer back. The client has no browser on the calling side and no dependencies.
 Python 3.9+.
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
-The node keeps the routes, the logins and the browser; the client is how an agent or a script talks to it.
+The node keeps the routes, the logins and, once something needs it, the browser; the client is how an agent or a
+script talks to it.
 
 ```bash
 pip install unbrowse
@@ -14,8 +15,44 @@ unbrowse start        # or runs the node without the window
 unbrowse skill        # puts the agent skill in ~/.claude/skills/unbrowse
 ```
 
-On macOS, Linux and Windows the wheel for the machine carries the window, the node, `unb` and the node's browser (on a Mac as Unbrowse.app); `unbrowse do …`, `unbrowse browse …`
-and the rest are `unb`'s commands. Elsewhere it is the client alone.
+On macOS, Linux and Windows the wheel for the machine carries the window, the node and `unb` (on a Mac as
+Unbrowse.app); `unbrowse do …`, `unbrowse browse …` and the rest are `unb`'s commands. Elsewhere it is the client alone.
+No wheel brings the browser: see below.
+
+## Start with no browser
+
+The install brings no browser and downloads no Chrome. The node serves search, calls, whoami and its owner's commands
+without one, and `Unbrowse.start()` starts it for you when none is running:
+
+```python
+from unbrowse import BrowserMissingError, Unbrowse
+
+with Unbrowse.start() as node:  # starts unbrowse-node with no window, waits, reads an agent token; stops it at the end
+    print(node.capabilities())  # Capabilities(browser='missing', fetches_browser=True, browser_option=True)
+    routes = node.search("hn.algolia.com")  # other nodes' routes too, with their fee
+    if routes:
+        print(node.call(routes[0].id, {"q": "rust"}).data)  # a plain HTTP call: no browser
+    try:
+        node.do("list new arrivals", url="https://shop.example/new", browser="never")
+    except BrowserMissingError as e:
+        print(e.missing, e.install)  # ['program', 'chromium'] unbrowse browser install
+```
+
+`Unbrowse.start(home=, port=, program=, token=, ready_timeout=, env=, output=)` finds the `unbrowse-node` the wheel
+brought (or `UNBROWSE_BIN`'s, or `program`), uses a node that already answers instead of starting a second, and says
+how to install one when there's none. `close()` (or leaving the `with`) stops a node it started and leaves one that was
+running. `Unbrowse(auto_start=True)` does the same on the first request.
+
+The browser is an add-on, needed only to learn a page (`do` with a `url` no route does yet) or to drive one by hand.
+The node fetches it the first time a goal needs it, unless its owner turned that off: the browser program from this
+release, checked against its signature, and Chrome for Testing when there's no Chromium on the machine. Or get it now:
+
+```bash
+unbrowse browser install   # the browser program, and Chrome for Testing when there's no Chromium
+unbrowse browser status    # present, missing or installing, and what it lacks
+unbrowse browser remove    # the program the node installed (--chromium: Chrome for Testing too)
+unbrowse browser fetch off # never fetch it by itself: a goal that needs it raises BrowserMissingError
+```
 
 ## Connect
 
@@ -52,7 +89,11 @@ else:
 node.do("search Hacker News stories", inputs={"q": "tauri"})
 ```
 
-`do(goal, url=None, inputs=None)` takes the fastest way there is:
+`do(goal, url=None, inputs=None, browser=None)` takes the fastest way there is. `browser` says whether it may use the
+node's browser: `"auto"` (the default: when the goal needs it, fetched first if the node lacks it and its owner lets
+it), `"if_present"` (only a browser the node has already) or `"never"` (only a route, another contributor's route or a
+plain request). A goal that needs a browser it can't use raises `BrowserMissingError`. A node from before the option
+can't keep a call off its browser, so `"never"` raises `unsupported` there before anything is sent.
 
 | `how` | What the node did |
 |---|---|
@@ -290,6 +331,7 @@ except NodeConnectionError:
 | `NotFoundError` | `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
 | `ConflictError` | `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
 | `UnprocessableEntityError` | `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
+| `BrowserMissingError` (an `UnprocessableEntityError`) | `browser_missing` | 422 | The goal needs the node's browser and the node lacks it (or the call said `browser="never"`): `missing` (`program`, `chromium`), `install` (`unbrowse browser install`), `browser` (`missing`, `installing`) and `fetches` say what and how |
 | `NodeUnavailableError` | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
 | `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `base_url` |
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeout` |

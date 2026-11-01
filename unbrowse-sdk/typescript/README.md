@@ -1,11 +1,12 @@
 # unbrowse
 
-Unbrowse on your machine: the node, its browser, the agent skill, and the TypeScript client for the node. Say what you
+Unbrowse on your machine: the node, the agent skill, and the TypeScript client for the node. Say what you
 want from a website and get the site's own answer back, and run the node as its owner. The client has no browser on the
 calling side and no dependencies: Node 20.3+, Bun, Deno, or any runtime with `fetch`.
 
 A **route** is a website's own API call, learned once by the node's browser and replayed after that as plain HTTP.
-The node keeps the routes, the logins and the browser; the client is how an agent or a script talks to it.
+The node keeps the routes, the logins and, once something needs it, the browser; the client is how an agent or a
+script talks to it.
 
 > This is the client for the **local node** (`http://127.0.0.1:7788`). For the hosted API at unbrowse.ai, use
 > [`@unbrowse/sdk`](https://www.npmjs.com/package/@unbrowse/sdk).
@@ -16,11 +17,47 @@ unbrowse app          # opens the window, which starts the node
 unbrowse start        # or runs the node without the window
 ```
 
-On macOS, Linux and Windows it brings the window, the node, `unb` and the node's browser (in the machine's own
+On macOS, Linux and Windows it brings the window, the node and `unb` (in the machine's own
 package, `@unbrowse/darwin-arm64`, `@unbrowse/linux-x64`, `@unbrowse/win32-x64` and so on, which npm fetches only
 there; on a Mac as Unbrowse.app), and a global install puts the agent skill in
 `~/.claude/skills/unbrowse` (`unbrowse skill [dir]` puts it anywhere). `unbrowse do …`, `unbrowse browse …` and the rest are `unb`'s commands. `npm install unbrowse` in a
-project gives you the client.
+project gives you the client. No install brings the browser: see below.
+
+## Start with no browser
+
+The install brings no browser and downloads no Chrome. The node serves search, calls, whoami and its owner's commands
+without one, and `Unbrowse.start()` starts it for you when none is running:
+
+```ts
+import { Unbrowse, BrowserMissingError } from "unbrowse";
+
+const node = await Unbrowse.start(); // starts unbrowse-node with no window, waits, reads an agent token
+console.log(await node.capabilities()); // { browser: "missing", fetchesBrowser: true, browserOption: true }
+const [route] = await node.search("hn.algolia.com"); // other nodes' routes too, with their fee
+if (route) console.log((await node.call(route.id, { q: "rust" })).data); // a plain HTTP call: no browser
+try {
+  await node.do("list new arrivals", { url: "https://shop.example/new", browser: "never" });
+} catch (e) {
+  if (e instanceof BrowserMissingError) console.log(e.missing, e.install); // ["program", "chromium"] "unbrowse browser install"
+}
+await node.close(); // stops the node it started; one that was running already keeps running
+```
+
+`Unbrowse.start({ home, port, program, token, readyTimeoutMs, env, output })` finds the `unbrowse-node` the package
+brought (or `UNBROWSE_BIN`'s, or `program`), uses a node that already answers instead of starting a second, and says
+how to install one when there's none. `new Unbrowse({ autoStart: true })` does the same on the first request. Node.js
+only; a page in a browser talks to a node that's running.
+
+The browser is an add-on, needed only to learn a page (`do` with a `url` no route does yet) or to drive one by hand.
+The node fetches it the first time a goal needs it, unless its owner turned that off: the browser program from this
+release, checked against its signature, and Chrome for Testing when there's no Chromium on the machine. Or get it now:
+
+```bash
+unbrowse browser install   # the browser program, and Chrome for Testing when there's no Chromium
+unbrowse browser status    # present, missing or installing, and what it lacks
+unbrowse browser remove    # the program the node installed (--chromium: Chrome for Testing too)
+unbrowse browser fetch off # never fetch it by itself: a goal that needs it throws BrowserMissingError
+```
 
 ## Connect
 
@@ -58,7 +95,11 @@ if (r.how === "browse") {
 await node.do("search Hacker News stories", { inputs: { q: "tauri" } });
 ```
 
-`do(goal, { url?, inputs? })` takes the fastest way there is:
+`do(goal, { url?, inputs?, browser? })` takes the fastest way there is. `browser` says whether it may use the node's
+browser: `"auto"` (the default: when the goal needs it, fetched first if the node lacks it and its owner lets it),
+`"if_present"` (only a browser the node has already) or `"never"` (only a route, another contributor's route or a
+plain request). A goal that needs a browser it can't use throws `BrowserMissingError`. A node from before the option
+can't keep a call off its browser, so `"never"` throws `unsupported` there before anything is sent.
 
 | `how` | What the node did |
 |---|---|
@@ -354,6 +395,7 @@ try {
 | `NotFoundError` | `not_found` | 404 | No such route; or nothing does the goal yet and `do` had no `url` |
 | `ConflictError` | `conflict` | 409 | Routes on more than one site do the goal: pass `url` to say which |
 | `UnprocessableEntityError` | `unprocessable` | 422 | The browser or the learner couldn't do it; `message` says why |
+| `BrowserMissingError` (an `UnprocessableEntityError`) | `browser_missing` | 422 | The goal needs the node's browser and the node lacks it (or the call said `browser: "never"`): `missing` (`program`, `chromium`), `install` (`unbrowse browser install`), `browser` (`missing`, `installing`) and `fetches` say what and how |
 | `NodeUnavailableError` | `unavailable` | 503 | The node is paused by its owner, or waiting for Keychain access |
 | `NodeConnectionError` | `unreachable` | 0 | The node isn't running at `baseUrl` |
 | `NodeTimeoutError` | `timeout` | 0 | No answer within `timeoutMs` |
