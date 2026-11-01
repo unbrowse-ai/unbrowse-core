@@ -285,6 +285,7 @@ pub const KNOWN_LISTINGS: Format = items("known-listings", "known-listings-<chai
 pub const RESERVE_ROOTS: Format = fields("reserve-roots", "reserve-roots-<chain>-<settlement>.json");
 pub const AUTO_STAKE: Format = fields("auto-stake", "auto-stake.json");
 pub const STAKES: Format = items("stakes", "stakes.json");
+pub const RENEW_TOLD: Format = items("renew-told", "renew-told.json");
 // Updates (`app/src/update.rs`).
 pub const TRUST: Format = fields("trust", "trust.json");
 pub const KEPT_MANIFEST: Format = fields("kept-manifest", "kept-manifest.json");
@@ -334,6 +335,7 @@ pub const ALL: &[&Format] = &[
     &RESERVE_ROOTS,
     &AUTO_STAKE,
     &STAKES,
+    &RENEW_TOLD,
     &TRUST,
     &KEPT_MANIFEST,
     &DEVNET_NETWORK,

@@ -83,6 +83,20 @@ export type BrowserFound = W.BrowserFound;
 export type Browsers = W.Browsers;
 /** What a restore from the recovery phrase did: `previous` is the key it replaced, kept in the Keychain. */
 export type Restored = W.Restored;
+/** An encrypted backup of the node's key: a keystore file (JSON) under the owner's passphrase, and its address. */
+export type KeyBackup = W.KeyBackup;
+/** "Earn from routes I use": the budget it runs with (0 is off) and what the stake risks. */
+export type Earning = W.Earning;
+/** What the owner's wallet sends so this node's agent keys pay from its deposit: one `authorizeAgent` call each. */
+export type WalletGrant = W.WalletGrant;
+/** The owner's wallet, its deposit, and every agent key it granted on this node and its others. */
+export type OwnerNodes = W.OwnerNodes;
+/** What the owner's wallet renews in one step before its grants run out. */
+export type WalletRenew = W.WalletRenew;
+/** What the wallet earned, by where it came from: its routes, serving, verifying and delegating. */
+export type Earnings = W.Earnings;
+/** One source's earnings: earned, vesting, withdrawable, withdrawn, withheld into the bond, to collect, held. */
+export type EarningsLine = W.EarningsLine;
 
 /** A passkey the node keeps for a site. Its credential and key never leave the vault. */
 export type Passkey = W.Passkey;
