@@ -130,8 +130,9 @@ fn paying(a: *App, c: *ui.Context, max: f64) void {
     if ((look.secondary(c, "Save maximum", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("max_fetch_usdc", .{ .float = n.? });
 }
 
-/// Earn from routes I use (spec §74): the most UNB of the bond the node stakes on the routes its agents pay for, rebalanced
-/// by use at each epoch close. The risk is said before it is turned on.
+/// Earn from routes I use (spec §74, §76.1 item 3): the most UNB of the bond the node stakes on the routes its agents pay
+/// for, rebalanced by use at each epoch close. The budget starts at 0 (off) and the node never picks one: it goes on
+/// only with a budget above 0 the owner types (`earn_from_use`), and 0 turns it off. The risk is said before it is on.
 fn earning(a: *App, c: *ui.Context, budget: f64) void {
     const sec = section(c, "Earn from routes I use", "Your node stakes part of its bond on the routes your agents pay for, by how often they use each, and earns a share of those routes' fees. A route they stop using drops out; its stake cools for 30 days before it is free.");
     defer sec.end();
@@ -140,14 +141,18 @@ fn earning(a: *App, c: *ui.Context, budget: f64) void {
         a.auto_stake_seeded = true;
     }
     look.status(c, .warn, autoStakeRisk);
-    const f = kit.field(c, "Most of the bond to stake, UNB", .{ .hint = "0 turns it off" });
+    const f = kit.field(c, "Your budget: most of the bond to stake, UNB", .{ .hint = if (budget > 0) "On. 0 turns it off." else "Off until you give a budget above 0. It starts at 0, and the node never picks one." });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
     const res = ui.textField(c, &a.auto_stake_field, .{ .width = .{ .px = 120 } });
     const n = maxFetch(a.auto_stake_field.text());
     const ok = if (n) |v| v != budget else false;
-    if ((look.secondary(c, "Save budget", .{ .disabled = !ok }) or (res.submitted and ok))) a.saveSetting("auto_stake_unb", .{ .float = n.? });
+    const label = if (n != null and n.? == 0) "Turn off" else if (budget > 0) "Save budget" else "Turn on";
+    if ((look.secondary(c, label, .{ .disabled = !ok }) or (res.submitted and ok))) {
+        const v = n.?;
+        a.store.actWith(.generic, "earn", "earn_from_use", .{ .on = v > 0, .budget_unb = if (v > 0) @as(?f64, v) else null });
+    }
 }
 
 /// What staking by use risks, said before it is turned on (the node's `autostake::RISK`).
