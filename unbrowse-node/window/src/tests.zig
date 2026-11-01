@@ -58,7 +58,7 @@ test "overview shows the node, its routes and what needs a look" {
     try std.testing.expect(t.hasText("studio-mac"));
     try std.testing.expect(t.containsText("2 routes learned."));
     try std.testing.expect(t.hasText("search npm packages failed its last call"));
-    try std.testing.expect(t.hasText("1.750"));
+    try std.testing.expect(t.hasText("$1.75"));
     try std.testing.expect(t.hasText("Online"));
     // Pause node saves the settings with paused set, keeping the rest.
     try t.clickText("Pause node");
@@ -133,9 +133,11 @@ test "Earn from routes I use is off by default, says its risk, and turns on thro
     defer a.deinit();
     load(a);
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1600 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3200 });
     defer t.deinit();
     a.go(.settings);
+    // Verifying sits under Settings' Advanced fold.
+    a.settings_advanced = true;
     t.settle(1);
     try std.testing.expectEqual(@as(f64, 0), a.store.get(.settings).?.auto_stake_unb);
     try std.testing.expect(t.hasText("Earn from routes I use"));
@@ -807,6 +809,9 @@ test "a node that isn't signed in offers Sign in, which opens the website's sign
     t.settle(1);
     try std.testing.expect(!t.hasText("Sign in"));
     try std.testing.expect(t.hasText("0xfeedfacefeedfacefeedfacefeedfacefeedface"));
+    // Signing out is Settings' Your account.
+    a.go(.settings);
+    t.settle(1);
     try t.clickText("Sign out");
     try std.testing.expectEqualStrings("unlink {}", a.store.lastLog());
 }
@@ -890,7 +895,7 @@ test "the security hold, verifying and delegating are explained where their cont
     defer t.deinit();
     a.go(.wallet);
     t.settle(1);
-    try std.testing.expect(!t.hasText("Security hold"));
+    try std.testing.expect(!t.hasText("Add to the hold"));
     a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("Security hold"));
@@ -967,9 +972,10 @@ test "the wallet's earnings and the verifying explanation, as a node answers the
     a.store.put(.owner_nodes, "{\"wallet\":\"0x7C6db736A3cF25060d6139455B24E5FDbA6a7871\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":null}");
     loadReal(a);
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1600 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3200 });
     defer t.deinit();
     a.go(.wallet);
+    a.money_advanced = true;
     a.store.put(.earnings, real_earnings);
     loadReal(a);
     t.settle(1);
@@ -977,6 +983,7 @@ test "the wallet's earnings and the verifying explanation, as a node answers the
     try std.testing.expect(t.hasText("From your routes"));
     snap(&t, "wallet-earnings");
     a.go(.settings);
+    a.settings_advanced = true;
     loadReal(a);
     t.settle(1);
     try std.testing.expect(t.hasText("Earn from routes I use"));
