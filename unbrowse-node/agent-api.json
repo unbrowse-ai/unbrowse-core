@@ -4175,7 +4175,7 @@
     },
     {
       "tool": "unbrowse_whoami",
-      "description": "Which agent key this is: its name, its address and the node it reaches. Use it to check you are connected to the node you mean before anything else.",
+      "description": "Which agent key this is: its name, its address and the node it reaches, and whether that node has its browser (browser: present, missing or installing; browser_fetch: whether it fetches the browser itself when a goal needs it). Use it to check you are connected to the node you mean before anything else.",
       "method": "GET",
       "path": "/v1/whoami",
       "renamed": [],
