@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {LeanSettlement, IBurnable} from "./LeanSettlement.sol";
+import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
+
+/// @title Domain proofs: who a domain's escrow and site powers belong to (R4.14, R4.15, R4.17)
+/// @notice A domain is proven one of two ways, and this contract keeps the result for Settlement, which holds the
+///         escrow and pays the site share wherever `payee` says.
+///
+///         **DNSSEC (R4.14).** `claimEscrow` checks a DNSSEC chain ending in a TXT record at `_unbrowse.<domain>` that
+///         names the wallet, with ENS's verifier this contract makes in its constructor (`FixedDNSSEC`). A DNSSEC proof
+///         always wins: it replaces an HTTP binding naming any wallet, during its challenge window or after it.
+///
+///         **HTTP witnesses (R4.15).** A chain can't fetch a URL and an HTTP answer carries no signature a contract
+///         could check, so bonded nodes fetch it and say what they saw, and everything else happens here:
+///           1. `requestDomain(domain, wallet)`, by anyone, with a deposit in UNB. The request names a seed block a few
+///              blocks ahead, so nobody sending it can know or pick the seed.
+///           2. `draw`, by anyone once that block is mined: `WITNESSES` wallets are drawn from the enlisted witnesses
+///              by the seed block's hash, each with its own filled bond, none the caller, the wallet claimed, or an
+///              agent key of either.
+///           3. Each drawn witness fetches `https://<domain>/.well-known/unbrowse-escrow`, commits to the wallet it
+///              found there (or none) within one epoch (`commit`), putting `stake` of its bond on the line, and reveals
+///              it in the epoch after (`reveal`). Committing first means no witness can copy another's answer.
+///           4. `settle`: when `MAJORITY` reveals name the wallet, the domain is bound to it, its challenge window of
+///              `escrowWait` epochs opens, and the deposit comes back less the answering witnesses' fees. Otherwise
+///              the request fails, its witnesses are paid all the same and the rest of the deposit burns.
+///           5. During the window, anyone may pay for a `recheck` by fresh witnesses. If `MAJORITY` of them don't name
+///              the bound wallet, the binding is overturned: the first witnesses who named it lose their stake, a
+///              quarter of it to the challenger (R6.32), the rest burned (R6.16). If not, the challenger's deposit pays
+///              the witnesses.
+///           6. An HTTP-proven owner is paid the shares earned after its binding, once the window has passed, and may
+///              set a fee floor and delist (R4.17). The escrow from before the binding (`backlog`) waits for a DNSSEC
+///              proof. An execute price and declared hosts (R2.27 (b)) need a binding that has stood `SEASONING` epochs
+///              with no re-check open, or DNSSEC.
+///           7. Both proofs release escrow through the one `releaseEscrow`.
+///
+/// @dev   Deployed just before Settlement, naming the address Settlement will have; Settlement's constructor checks it.
+///        Settlement is immutable and has no admin, and neither has this: every rule is fixed at deployment (R10.3).
+///        It is a contract of its own because Settlement had no room left under EIP-170.
+contract Domains is ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    // ─────────────────────────────────────────────────────────────── parameters (Annex A, `domain.*`)
+
+    /// @notice Witnesses drawn for a request or a re-check (`domain.witnesses`).
+    uint256 public constant WITNESSES = 5;
+    /// @notice Reveals naming one wallet that bind it, or, in a re-check, that don't name it and overturn
+    ///         (`domain.majority`).
+    uint256 public constant MAJORITY = 3;
+    /// @notice Epochs an HTTP binding must stand, with no re-check open, before its owner may set an execute price or
+    ///         declare hosts (`domain.seasoning`).
+    uint64 public constant SEASONING = 90;
+    /// @notice The bond a witness puts on the line with each answer, in basis points of the bond floor
+    ///         (`domain.stake`, 10%: 5,000 UNB at the launch floor of 50,000).
+    uint256 public constant STAKE_BPS = 1_000;
+    /// @notice A request's deposit (`domain.deposit`, 2%: 1,000 UNB at the launch floor).
+    uint256 public constant DEPOSIT_BPS = 200;
+    /// @notice What each witness that answers is paid from its round's deposit (`domain.witness_fee`, 0.2%: 100 UNB).
+    uint256 public constant FEE_BPS = 20;
+    /// @notice A re-check's deposit (`domain.recheck`, 10%: 5,000 UNB, a witness's stake).
+    uint256 public constant RECHECK_BPS = 1_000;
+    /// @notice The challenger's share of the stake an overturned binding's witnesses lose (`fraud.reporter_share`).
+    uint256 public constant REPORTER_BPS = 2_500;
+    /// @notice Blocks between a request and the block whose hash seeds its draw (`domain.seed_delay`).
+    uint64 public constant SEED_DELAY = 8;
+    /// @notice Draws of the witness list one draw makes at most, before it gives up (`domain.max_probes`).
+    uint256 public constant MAX_PROBES = 64;
+    /// @notice Hosts a site policy may list (`routes.site_hosts_max`, R4.17).
+    uint256 public constant HOSTS_MAX = 64;
+    uint256 private constant BPS = 10_000;
+    /// @dev EIP-2935's history of block hashes, on chains that have it (Arc does): it keeps 8,191 blocks where
+    ///      `blockhash` keeps 256, so a draw can be made for about an hour on Arc rather than two minutes.
+    address private constant HISTORY = 0x0000F90827F1C53a10cb7A02335B175320002935;
+    uint256 private constant HISTORY_BLOCKS = 8191;
+    address private constant BURN = 0x000000000000000000000000000000000000dEaD;
+
+    // ─────────────────────────────────────────────────────────────── types
+
+    /// @notice A domain's wallet. `since` is the epoch it was proven or bound; `inception` the DNSSEC signature's,
+    ///         zero for an HTTP binding; `round` the request round that bound it; `backlog` the escrow it held then,
+    ///         which an HTTP-proven owner is never paid.
+    struct Site {
+        address wallet;
+        uint64 since;
+        uint32 inception;
+        bool http;
+        uint64 round;
+        uint256 backlog;
+    }
+
+    /// @notice R4.17's site policy: a floor on the detail fee for the domain's routes, an execute price, a delisting,
+    ///         and the hosts its routes call. Stored for clients, which honour it.
+    struct Policy {
+        uint256 floor;
+        uint256 executePrice;
+        bool delisted;
+        string[] hosts;
+    }
+
+    enum State {
+        None,
+        Waiting, // for its seed block, then a draw
+        Drawn, // witnesses commit, then reveal
+        Done
+    }
+
+    enum Outcome {
+        Bound, // the request's majority named its wallet, and it is bound
+        Failed, // no majority named it
+        NoWitnesses, // too few eligible witnesses: the deposit comes back whole
+        Expired, // nobody drew before the seed block's hash was gone: the deposit burns
+        Stands, // the re-check didn't overturn the binding
+        Overturned, // the re-check's majority didn't name the bound wallet
+        Superseded // the request's majority named its wallet, but DNSSEC proved the domain first
+    }
+
+    /// @notice A request (`recheck` false) or a re-check of a binding. `link` is a request's open re-check, or the
+    ///         request a re-check checks. Bit i of the masks is `witnesses[i]`.
+    struct Round {
+        bytes32 domain;
+        address wallet;
+        uint64 seedBlock;
+        uint32 pool;
+        address by;
+        uint64 commitEnd;
+        State state;
+        bool recheck;
+        uint8 committed;
+        uint8 revealed;
+        uint64 revealEnd;
+        uint64 link;
+        uint8 named;
+        uint8 held;
+        uint256 deposit;
+        address[WITNESSES] witnesses;
+        bytes32[WITNESSES] commits;
+        string name;
+    }
+
+    // ─────────────────────────────────────────────────────────────── state
+
+    LeanSettlement public immutable settlement;
+    /// @notice The DNSSEC verifier, ENS's oracle with its algorithms fixed and no owner (`FixedDNSSEC`), made here.
+    address public immutable dnssec;
+    /// @notice A proven domain's wait before its escrow is released (R4.14, `escrow.wait`), and an HTTP binding's
+    ///         challenge window: its shares are held until it ends.
+    uint64 public immutable escrowWait;
+    uint64 public immutable epochLength;
+
+    mapping(bytes32 => Site) private _sites;
+    mapping(bytes32 => Policy) private _policies;
+    mapping(uint256 => Round) private _rounds;
+    /// @notice Rounds made so far; round ids start at 1.
+    uint64 public rounds;
+    /// @notice A domain's open request, zero for none: one at a time.
+    mapping(bytes32 => uint64) public openOf;
+
+    /// @notice The enlisted witnesses, in the order they enlisted. A wallet that leaves the list keeps its slot, so a
+    ///         draw reads the list as it stood at its request, and nobody can move another wallet in it.
+    address[] public pool;
+    /// @notice A wallet's slot in `pool` plus one; zero while it isn't enlisted.
+    mapping(address => uint256) public slotOf;
+    /// @notice A witness's bond on the line in open rounds, in UNB. Only answers still at stake count.
+    mapping(address => uint256) public locked;
+
+    // ─────────────────────────────────────────────────────────────── events
+
+    event DomainProven(bytes32 indexed domainHash, string domain, address indexed wallet, uint64 releaseAt);
+    event EscrowClaimed(bytes32 indexed domainHash, address indexed owner, uint256 amount);
+    event Enlisted(address indexed witness, uint256 slot);
+    event Unenlisted(address indexed witness);
+    /// @notice A request (or, with `recheck`, a re-check) was made; its witnesses are drawn from `seedBlock`'s hash.
+    event Requested(
+        uint256 indexed id, bytes32 indexed domainHash, string domain, address indexed wallet, address by, uint64 seedBlock, bool recheck
+    );
+    event Drawn(uint256 indexed id, address[WITNESSES] witnesses, uint64 commitEnd, uint64 revealEnd);
+    event Committed(uint256 indexed id, address indexed witness);
+    event Revealed(uint256 indexed id, address indexed witness, address found);
+    event Settled(uint256 indexed id, bytes32 indexed domainHash, Outcome outcome);
+    /// @notice An HTTP binding of `wallet` to the domain, which shares are paid to from `releaseAt` (R4.15).
+    event DomainBound(bytes32 indexed domainHash, string domain, address indexed wallet, uint64 releaseAt, uint256 backlog);
+    event Unbound(bytes32 indexed domainHash, address indexed wallet);
+    /// @notice A witness lost `amount` UNB of its bond for naming a wallet a re-check overturned.
+    event Slashed(uint256 indexed id, address indexed witness, uint256 amount);
+    event SitePolicySet(bytes32 indexed domainHash, uint256 floor, uint256 executePrice, bool delisted, string[] hosts);
+
+    // ─────────────────────────────────────────────────────────────── errors
+
+    error WrongSettlement();
+    error DomainUnproven();
+    error TooEarly();
+    error ZeroAmount();
+    error ZeroAddress();
+    error StaleProof();
+    error Proven();
+    error Pending();
+    error InWindow();
+    error AlreadyBound();
+    error NotBound();
+    error Closed();
+    error NotDrawn();
+    error NotAWitness();
+    error Answered();
+    error BondShort();
+    error BadReveal();
+    error NotEligible();
+    error NotTheOwner();
+    error NotSeasoned();
+    error BadHost();
+
+    /// @param settlement_ The Settlement deployed next by the same key, which checks it is named here.
+    /// @param anchors_ The DNSSEC trust anchors, the root's DS records in wire form (`chain::ROOT_ANCHORS`).
+    /// @param escrowWait_ The epochs between a domain's proof and its escrow's release, and an HTTP binding's window.
+    /// @param epochLength_ Settlement's epoch, in seconds; Settlement checks it is its own.
+    constructor(LeanSettlement settlement_, bytes memory anchors_, uint64 escrowWait_, uint64 epochLength_) {
+        if (address(settlement_) == address(0)) revert ZeroAddress();
+        if (epochLength_ == 0) revert ZeroAmount();
+        settlement = settlement_;
+        dnssec = address(new FixedDNSSEC(anchors_));
+        escrowWait = escrowWait_;
+        epochLength = epochLength_;
+    }
+
+    function epoch() public view returns (uint64) {
+        return uint64(block.timestamp / epochLength);
+    }
+
+    function _canon(string calldata domain) private view returns (bytes memory) {
+        return FixedDNSSEC(dnssec).canonicalDomain(domain);
+    }
+
+    function _unb() private view returns (IERC20) {
+        return settlement.unb();
+    }
+
+    /// @dev `bps` of the bond floor, in UNB: every amount here scales with the bond it is measured against.
+    function _ofFloor(uint256 bps) private view returns (uint256) {
+        return settlement.bondFloor() * bps / BPS;
+    }
+
+    /// @notice The bond a witness puts on the line with one answer, in UNB.
+    function stake() public view returns (uint256) {
+        return _ofFloor(STAKE_BPS);
+    }
+
+    // ─────────────────────────────────────────────────────────────── the DNSSEC proof (R4.14)
+
+    /// @notice Proves the wallet a domain's escrow is paid to with DNSSEC (R4.14). Anyone may submit the proof: a DNSSEC
+    ///         chain, in the form ENS's `verifyRRSet` takes, ending in the TXT record set at `_unbrowse.<domain>`, one
+    ///         string of which is `wallet=0x` and the wallet's 40 hex digits. `escrowWait` epochs after a wallet is
+    ///         first proven, the escrow so far is released to it and later shares are paid to it as they are claimed.
+    ///         Only a proof signed later than the last one accepted may name another wallet. A proof replaces an HTTP
+    ///         binding whichever wallet it names, and the wait starts from it, backlog and all. The name proven is the
+    ///         one claimed, exactly: each host under a domain proves its own.
+    function claimEscrow(string calldata domain, bytes calldata proof) external {
+        bytes memory name = _canon(domain);
+        bytes32 h = keccak256(name);
+        (address wallet, uint32 inception) = FixedDNSSEC(dnssec).walletOf(name, proof);
+        Site storage st = _sites[h];
+        bool newer;
+        unchecked {
+            newer = int32(inception - st.inception) > 0; // serial-number order (RFC 1982), as DNSSEC compares times
+        }
+        if (st.http) {
+            if (st.wallet != wallet) delete _policies[h];
+            st.http = false;
+            st.round = 0;
+            st.backlog = 0;
+        } else if (st.wallet == wallet) {
+            if (newer) st.inception = inception;
+            return;
+        } else if (st.wallet != address(0) && !newer) {
+            revert StaleProof();
+        } else if (st.wallet != address(0)) {
+            delete _policies[h];
+        }
+        st.wallet = wallet;
+        st.since = epoch();
+        st.inception = inception;
+        emit DomainProven(h, string(name), wallet, epoch() + escrowWait);
+    }
+
+    // ─────────────────────────────────────────────────────────────── the escrow (R4.13, R4.14)
+
+    /// @notice Pays a domain's escrow to its wallet, the one release for both proofs. Anyone may. A DNSSEC-proven
+    ///         wallet is paid all of it once `escrowWait` epochs have passed since its proof. An HTTP-bound wallet is
+    ///         paid only what accrued after its binding, once its window has passed with no re-check open: the
+    ///         backlog from before waits for a DNSSEC proof.
+    function releaseEscrow(string calldata domain) external nonReentrant {
+        bytes32 h = keccak256(_canon(domain));
+        Site storage st = _sites[h];
+        if (st.wallet == address(0)) revert DomainUnproven();
+        if (epoch() < st.since + escrowWait || _checking(st)) revert TooEarly();
+        uint256 amount = settlement.escrow(h) - (st.http ? st.backlog : 0);
+        if (amount == 0) revert ZeroAmount();
+        settlement.payEscrow(h, st.wallet, amount);
+        emit EscrowClaimed(h, st.wallet, amount);
+    }
+
+    /// @notice Whom Settlement pays a domain's site share to as a line is claimed: its wallet once its wait or window
+    ///         has passed and no re-check is open, else nobody, and the share accrues to the escrow.
+    function payee(bytes32 domainHash) external view returns (address) {
+        Site storage st = _sites[domainHash];
+        if (st.wallet == address(0) || epoch() < st.since + escrowWait || _checking(st)) return address(0);
+        return st.wallet;
+    }
+
+    /// @dev Whether an HTTP binding has a re-check open.
+    function _checking(Site storage st) private view returns (bool) {
+        return st.http && _rounds[st.round].link != 0;
+    }
+
+    /// @notice A domain's wallet, the epoch its escrow is released to it from, and the DNSSEC proof's inception (zero
+    ///         for an HTTP binding); all zero for a domain neither proven nor bound.
+    function siteOf(string calldata domain) external view returns (address wallet, uint64 releaseAt, uint32 inception) {
+        Site storage st = _sites[keccak256(_canon(domain))];
+        if (st.wallet == address(0)) return (address(0), 0, 0);
+        return (st.wallet, st.since + escrowWait, st.inception);
+    }
+
+    /// @notice How a domain's wallet was proven: by HTTP witnesses (`http`), the request round that bound it, the
+    ///         escrow from before the binding that waits for DNSSEC, whether a re-check is open, and whether its owner
+    ///         may set an execute price and declare hosts (`seasoned`: DNSSEC, or an HTTP binding that has stood).
+    function bindingOf(string calldata domain)
+        external
+        view
+        returns (bool http, uint64 round, uint256 backlog, bool checking, bool seasoned)
+    {
+        Site storage st = _sites[keccak256(_canon(domain))];
+        return (st.http, st.round, st.backlog, _checking(st), _seasoned(st));
+    }
+
+    function _seasoned(Site storage st) private view returns (bool) {
+        if (st.wallet == address(0)) return false;
+        return !st.http || (epoch() >= st.since + SEASONING && !_checking(st));
+    }
+
+    // ─────────────────────────────────────────────────────────────── site policy (R4.17)
+
+    /// @notice Sets the domain's site policy, by its wallet (R4.17): a floor on the detail fee for its routes, an
+    ///         execute price, a delisting, and up to `HOSTS_MAX` hosts its routes call (R2.27 (b)), each an exact host
+    ///         in lowercase ASCII, optionally with a path prefix that starts with `/`, with no wildcard. An HTTP-proven
+    ///         owner may set the floor and delist at once; an execute price or hosts only once seasoned.
+    function setSitePolicy(
+        string calldata domain,
+        uint256 floor,
+        uint256 executePrice,
+        bool delisted,
+        string[] calldata hosts
+    ) external {
+        bytes32 h = keccak256(_canon(domain));
+        Site storage st = _sites[h];
+        if (st.wallet == address(0) || msg.sender != st.wallet) revert NotTheOwner();
+        if ((executePrice != 0 || hosts.length != 0) && !_seasoned(st)) revert NotSeasoned();
+        if (hosts.length > HOSTS_MAX) revert BadHost();
+        Policy storage p = _policies[h];
+        p.floor = floor;
+        p.executePrice = executePrice;
+        p.delisted = delisted;
+        delete p.hosts;
+        for (uint256 i; i < hosts.length; ++i) {
+            _checkHost(hosts[i]);
+            p.hosts.push(hosts[i]);
+        }
+        emit SitePolicySet(h, floor, executePrice, delisted, hosts);
+    }
+
+    /// @dev An exact host in lowercase ASCII, labels of letters, digits and '-' between dots, then optionally a path
+    ///      prefix: '/' and printable ASCII, never '*'.
+    function _checkHost(string calldata host) private pure {
+        bytes calldata b = bytes(host);
+        if (b.length == 0 || b.length > 512) revert BadHost();
+        bool start = true;
+        uint256 i;
+        for (; i < b.length; ++i) {
+            bytes1 c = b[i];
+            if (c == "/") break;
+            if (c == ".") {
+                if (start) revert BadHost();
+                start = true;
+            } else if ((c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c == "-") {
+                start = false;
+            } else {
+                revert BadHost();
+            }
+        }
+        if (start) revert BadHost();
+        for (; i < b.length; ++i) {
+            bytes1 c = b[i];
+            if (c <= " " || c > "~" || c == "*") revert BadHost();
+        }
+    }
+
+    function policyOf(string calldata domain)
+        external
+        view
+        returns (uint256 floor, uint256 executePrice, bool delisted, string[] memory hosts)
+    {
+        Policy storage p = _policies[keccak256(_canon(domain))];
+        return (p.floor, p.executePrice, p.delisted, p.hosts);
+    }
+
+    // ─────────────────────────────────────────────────────────────── the witnesses
+
+    /// @notice Puts the caller on the witness list. Its bond must be filled to its base price: a wallet that has
+    ///         listed and posted or earned its bond (R6.8), as a juror's must be (R6.34). One bond is one witness,
+    ///         however many identities or nodes the wallet runs.
+    function enlist() external {
+        if (slotOf[msg.sender] != 0) revert Answered();
+        if (!_bonded(msg.sender, 0)) revert NotEligible();
+        pool.push(msg.sender);
+        slotOf[msg.sender] = pool.length;
+        emit Enlisted(msg.sender, pool.length - 1);
+    }
+
+    /// @notice Takes the caller off the witness list. Answers it already gave stay at stake.
+    function unenlist() external {
+        if (slotOf[msg.sender] == 0) revert NotAWitness();
+        slotOf[msg.sender] = 0;
+        emit Unenlisted(msg.sender);
+    }
+
+    function poolSize() external view returns (uint256) {
+        return pool.length;
+    }
+
+    /// @dev Whether `w`'s bond is filled to its base, it hasn't left or been marked by a fraud proof, and its own
+    ///      filled bond covers `more` UNB on the line besides what it has there already.
+    function _bonded(address w, uint256 more) private view returns (bool) {
+        LeanSettlement s = settlement;
+        (uint256 filled, uint256 base,,,,, bool left) = s.bondOf(w);
+        (uint64 atBase,) = s.jurorOf(w, 0);
+        if (left || base == 0 || atBase == 0 || s.stakes().marked(w)) return false;
+        return filled >= locked[w] + more;
+    }
+
+    /// @dev Whether one wallet is an agent key of the other's (R1.3): such a pair is one party.
+    function _linked(address a, address b) private view returns (bool) {
+        (uint256 c1,,,) = settlement.agentOf(a, b);
+        (uint256 c2,,,) = settlement.agentOf(b, a);
+        return c1 != 0 || c2 != 0;
+    }
+
+    // ─────────────────────────────────────────────────────────────── requests (R4.15 steps 1 to 4)
+
+    /// @notice Asks for `domain` to be bound to `wallet` by HTTP witnesses. Anyone may, paying the deposit in UNB
+    ///         (approve it first). A domain proven with DNSSEC can't be asked for; one bound by HTTP only once its window
+    ///         has passed, for another wallet: the file may have changed hands with the domain.
+    function requestDomain(string calldata domain, address wallet) external nonReentrant returns (uint256 id) {
+        if (wallet == address(0)) revert ZeroAddress();
+        bytes memory name = _canon(domain);
+        bytes32 h = keccak256(name);
+        Site storage st = _sites[h];
+        if (st.wallet != address(0)) {
+            if (!st.http) revert Proven();
+            if (epoch() < st.since + escrowWait || _checking(st)) revert InWindow();
+            if (st.wallet == wallet) revert AlreadyBound();
+        }
+        if (openOf[h] != 0) revert Pending();
+        uint256 d = _ofFloor(DEPOSIT_BPS);
+        id = _open(h, name, wallet, d, false, 0);
+        openOf[h] = uint64(id);
+        _unb().safeTransferFrom(msg.sender, address(this), d);
+    }
+
+    /// @notice Pays for a re-check of an HTTP binding by fresh witnesses, during its window (R4.15 step 5). Anyone may,
+    ///         paying the re-check deposit in UNB; one at a time.
+    function recheck(string calldata domain) external nonReentrant returns (uint256 id) {
+        bytes memory name = _canon(domain);
+        bytes32 h = keccak256(name);
+        Site storage st = _sites[h];
+        if (!st.http) revert NotBound();
+        if (epoch() >= st.since + escrowWait) revert Closed();
+        Round storage first = _rounds[st.round];
+        if (first.link != 0) revert Pending();
+        uint256 d = _ofFloor(RECHECK_BPS);
+        id = _open(h, name, st.wallet, d, true, st.round);
+        first.link = uint64(id);
+        _unb().safeTransferFrom(msg.sender, address(this), d);
+    }
+
+    function _open(bytes32 h, bytes memory name, address wallet, uint256 d, bool again, uint64 link)
+        private
+        returns (uint256 id)
+    {
+        id = ++rounds;
+        Round storage r = _rounds[id];
+        r.domain = h;
+        r.wallet = wallet;
+        r.by = msg.sender;
+        r.seedBlock = uint64(block.number) + SEED_DELAY;
+        r.pool = uint32(pool.length);
+        r.state = State.Waiting;
+        r.recheck = again;
+        r.link = link;
+        r.deposit = d;
+        r.name = string(name);
+        emit Requested(id, h, r.name, wallet, msg.sender, r.seedBlock, again);
+    }
+
+    /// @dev A block's hash: `blockhash` for the last 256 blocks, EIP-2935's history for the 8,191 before the current
+    ///      one where the chain has it; zero for a block not yet mined or too old for both.
+    function _hashOf(uint256 n) private view returns (bytes32 hash) {
+        if (n >= block.number || n + HISTORY_BLOCKS < block.number) return 0;
+        hash = blockhash(n);
+        if (hash != 0) return hash;
+        (bool ok, bytes memory out) = HISTORY.staticcall(abi.encode(n));
+        if (ok && out.length == 32) hash = abi.decode(out, (bytes32));
+    }
+
+    /// @notice Draws a round's witnesses from its seed block's hash (R4.15 step 2). Anyone may, once that block is
+    ///         mined. The seed is fixed by the request: whoever draws, and whenever, draws the same witnesses. A wallet
+    ///         is drawn from the list as it stood at the request; it must still be enlisted, bonded with room for the
+    ///         stake, and not the requester, the wallet claimed, an agent key of either, or, for a re-check, one of the
+    ///         first witnesses. Too few found in `MAX_PROBES` tries ends the round with its deposit returned. A seed
+    ///         block whose hash is gone ends it with the deposit burned, so drawing late never re-rolls the seed.
+    function draw(uint256 id) external nonReentrant {
+        Round storage r = _rounds[id];
+        if (r.state != State.Waiting) revert Closed();
+        if (block.number <= r.seedBlock) revert TooEarly();
+        bytes32 seed = _hashOf(r.seedBlock);
+        if (seed == 0) return _end(id, r, Outcome.Expired);
+        seed = keccak256(abi.encode(seed, id));
+        // A re-check draws none of the first witnesses, nor the wallet's first requester.
+        address[WITNESSES] memory first;
+        address firstBy;
+        if (r.recheck) (first, firstBy) = (_rounds[r.link].witnesses, _rounds[r.link].by);
+        uint256 amount = stake();
+        address[WITNESSES] memory ws;
+        uint256 n;
+        for (uint256 i; i < MAX_PROBES && n < WITNESSES && r.pool != 0; ++i) {
+            uint256 slot = uint256(keccak256(abi.encode(seed, i))) % r.pool;
+            address w = pool[slot];
+            if (slotOf[w] != slot + 1 || _drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
+            if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
+            if (!_bonded(w, amount)) continue;
+            ws[n++] = w;
+        }
+        if (n < WITNESSES) return _end(id, r, Outcome.NoWitnesses);
+        r.witnesses = ws;
+        r.state = State.Drawn;
+        r.commitEnd = uint64(block.timestamp) + epochLength;
+        r.revealEnd = r.commitEnd + epochLength;
+        emit Drawn(id, r.witnesses, r.commitEnd, r.revealEnd);
+    }
+
+    function _drawn(address[WITNESSES] memory ws, uint256 n, address w) private pure returns (bool) {
+        for (uint256 i; i < n; ++i) {
+            if (ws[i] == w) return true;
+        }
+        return false;
+    }
+
+    function _slot(Round storage r, address w) private view returns (uint256) {
+        for (uint256 i; i < WITNESSES; ++i) {
+            if (r.witnesses[i] == w) return i;
+        }
+        revert NotAWitness();
+    }
+
+    /// @notice What a witness commits to: the wallet it found at the well-known path (zero for none), hidden by its
+    ///         salt until it reveals.
+    function commitment(uint256 id, address witness, address found, bytes32 salt) public pure returns (bytes32) {
+        return keccak256(abi.encode(id, witness, found, salt));
+    }
+
+    /// @notice A drawn witness commits to its answer within the round's first epoch (R4.15 step 3), putting `stake()`
+    ///         of its bond on the line: its own filled bond must cover it beside what it has on the line already.
+    function commit(uint256 id, bytes32 c) external {
+        Round storage r = _rounds[id];
+        if (r.state != State.Drawn) revert NotDrawn();
+        if (block.timestamp >= r.commitEnd) revert Closed();
+        uint256 k = _slot(r, msg.sender);
+        uint8 bit = uint8(1 << k);
+        if (r.committed & bit != 0) revert Answered();
+        uint256 amount = stake();
+        if (!_bonded(msg.sender, amount)) revert BondShort();
+        locked[msg.sender] += amount;
+        r.committed |= bit;
+        r.held |= bit;
+        r.commits[k] = c;
+        emit Committed(id, msg.sender);
+    }
+
+    /// @notice Reveals a committed answer, once every witness has committed or the commit epoch is over, and before the
+    ///         reveal epoch ends.
+    function reveal(uint256 id, address found, bytes32 salt) external {
+        Round storage r = _rounds[id];
+        if (r.state != State.Drawn) revert NotDrawn();
+        if (block.timestamp < r.commitEnd && r.committed != _all()) revert TooEarly();
+        if (block.timestamp >= r.revealEnd) revert Closed();
+        uint256 k = _slot(r, msg.sender);
+        uint8 bit = uint8(1 << k);
+        if (r.revealed & bit != 0) revert Answered();
+        if (r.committed & bit == 0 || r.commits[k] != commitment(id, msg.sender, found, salt)) revert BadReveal();
+        r.revealed |= bit;
+        if (found == r.wallet) r.named |= bit;
+        emit Revealed(id, msg.sender, found);
+    }
+
+    function _all() private pure returns (uint8) {
+        return uint8((1 << WITNESSES) - 1);
+    }
+
+    function _count(uint8 mask) private pure returns (uint256 n) {
+        for (; mask != 0; mask &= mask - 1) ++n;
+    }
+
+    /// @notice Settles a drawn round once its reveal epoch is over, or once every witness has revealed (R4.15 steps 4
+    ///         and 5). Anyone may.
+    function settle(uint256 id) external nonReentrant {
+        Round storage r = _rounds[id];
+        if (r.state != State.Drawn) revert NotDrawn();
+        if (block.timestamp < r.revealEnd && r.revealed != _all()) revert TooEarly();
+        if (!r.recheck) {
+            bool agreed = _count(r.named) >= MAJORITY;
+            if (agreed && _bind(r, uint64(id))) {
+                // The witnesses who named the wallet stay at stake through its window; the others are free now.
+                _free(r, r.held & ~r.named);
+                return _end(id, r, Outcome.Bound);
+            }
+            _free(r, r.held);
+            return _end(id, r, agreed ? Outcome.Superseded : Outcome.Failed);
+        }
+        _free(r, r.held);
+        if (_count(r.revealed & ~r.named) >= MAJORITY) return _end(id, r, Outcome.Overturned);
+        _end(id, r, Outcome.Stands);
+    }
+
+    /// @dev Binds a request's wallet to its domain, unless DNSSEC proved the domain meanwhile. The escrow it holds now
+    ///      is the backlog its owner is never paid by this binding.
+    function _bind(Round storage r, uint64 id) private returns (bool) {
+        Site storage st = _sites[r.domain];
+        if (st.wallet != address(0) && !st.http) return false;
+        if (st.wallet != r.wallet) delete _policies[r.domain];
+        uint256 backlog = settlement.escrow(r.domain);
+        _sites[r.domain] = Site(r.wallet, epoch(), 0, true, id, backlog);
+        emit DomainBound(r.domain, r.name, r.wallet, epoch() + escrowWait, backlog);
+        return true;
+    }
+
+    /// @dev Frees the stake of the witnesses in `mask`.
+    function _free(Round storage r, uint8 mask) private {
+        uint256 amount = stake();
+        for (uint256 i; i < WITNESSES; ++i) {
+            uint8 bit = uint8(1 << i);
+            if (mask & bit == 0 || r.held & bit == 0) continue;
+            address w = r.witnesses[i];
+            uint256 l = locked[w];
+            locked[w] = l > amount ? l - amount : 0;
+            r.held &= ~bit;
+        }
+    }
+
+    /// @dev Ends a round: pays and refunds its deposit by its outcome, and, for a re-check, overturns or keeps the
+    ///      binding it checked.
+    function _end(uint256 id, Round storage r, Outcome o) private {
+        r.state = State.Done;
+        IERC20 unb = _unb();
+        uint256 d = r.deposit;
+        uint256 fee = _ofFloor(FEE_BPS);
+        // Every witness that answered is paid for it, whatever it said.
+        uint256 paid = _payRevealers(unb, r, fee, d);
+        d -= paid;
+        if (!r.recheck) {
+            openOf[r.domain] = 0;
+            if (o == Outcome.Failed || o == Outcome.Expired) _burn(unb, d);
+            else unb.safeTransfer(r.by, d);
+        } else {
+            Round storage first = _rounds[r.link];
+            first.link = 0;
+            if (o == Outcome.NoWitnesses) {
+                unb.safeTransfer(r.by, d);
+            } else if (o == Outcome.Expired) {
+                _burn(unb, d);
+            } else if (o == Outcome.Stands) {
+                // The challenger's deposit goes to the witnesses: what answering didn't take, to those who named the
+                // wallet first and are still at stake.
+                _share(unb, first, d);
+            } else {
+                unb.safeTransfer(r.by, d);
+                _overturn(id, unb, r, first);
+            }
+        }
+        emit Settled(id, r.domain, o);
+    }
+
+    function _payRevealers(IERC20 unb, Round storage r, uint256 fee, uint256 most) private returns (uint256 paid) {
+        for (uint256 i; i < WITNESSES; ++i) {
+            if (r.revealed & (1 << i) == 0 || paid + fee > most) continue;
+            unb.safeTransfer(r.witnesses[i], fee);
+            paid += fee;
+        }
+    }
+
+    /// @dev Splits `d` equally among the first witnesses still at stake for naming the wallet; with none, it burns.
+    function _share(IERC20 unb, Round storage first, uint256 d) private {
+        uint8 held = first.held & first.named;
+        uint256 n = _count(held);
+        if (n == 0) return _burn(unb, d);
+        uint256 each = d / n;
+        for (uint256 i; i < WITNESSES; ++i) {
+            if (held & (1 << i) != 0) unb.safeTransfer(first.witnesses[i], each);
+        }
+        _burn(unb, d - each * n);
+    }
+
+    /// @dev A re-check's majority didn't name the bound wallet: the binding ends, if it is still this request's, and
+    ///      the first witnesses who named it lose their stake (R4.15 step 5). A quarter of what they lose goes to the
+    ///      challenger (R6.32) and the rest burns (R6.16). The challenger has its deposit back, less the fees of the
+    ///      re-check witnesses who answered.
+    function _overturn(uint256 id, IERC20 unb, Round storage r, Round storage first) private {
+        Site storage st = _sites[r.domain];
+        if (st.http && st.round == r.link) {
+            emit Unbound(r.domain, st.wallet);
+            delete _sites[r.domain];
+            delete _policies[r.domain];
+        }
+        uint256 amount = stake();
+        uint256 before = unb.balanceOf(address(this));
+        uint8 held = first.held & first.named;
+        for (uint256 i; i < WITNESSES; ++i) {
+            if (held & (1 << i) == 0) continue;
+            address w = first.witnesses[i];
+            uint256 b = unb.balanceOf(address(this));
+            settlement.forfeit(w, amount, address(0), 0);
+            emit Slashed(id, w, unb.balanceOf(address(this)) - b);
+        }
+        _free(first, held);
+        uint256 taken = unb.balanceOf(address(this)) - before;
+        uint256 toChallenger = taken * REPORTER_BPS / BPS;
+        if (toChallenger != 0) unb.safeTransfer(r.by, toChallenger);
+        _burn(unb, taken - toChallenger);
+    }
+
+    function _burn(IERC20 unb, uint256 amount) private {
+        if (amount == 0) return;
+        try IBurnable(address(unb)).burn(amount) {}
+        catch {
+            unb.safeTransfer(BURN, amount);
+        }
+    }
+
+    /// @notice Frees the stake of a request's witnesses who named its wallet, once nothing can overturn it: its window
+    ///         has passed with no re-check open, or the domain is no longer bound by it. Anyone may.
+    function release(uint256 id) external {
+        Round storage r = _rounds[id];
+        if (r.recheck || r.state != State.Done || r.held == 0) revert Closed();
+        if (r.link != 0) revert TooEarly();
+        Site storage st = _sites[r.domain];
+        if (st.http && st.round == id && epoch() < st.since + escrowWait) revert TooEarly();
+        _free(r, r.held);
+    }
+
+    /// @notice A round, as the node's witness duty and the owner's `domain prove-http` read it.
+    function roundOf(uint256 id)
+        external
+        view
+        returns (
+            string memory domain,
+            address wallet,
+            address by,
+            bool isRecheck,
+            State state,
+            uint64 seedBlock,
+            uint64 commitEnd,
+            uint64 revealEnd,
+            address[WITNESSES] memory witnesses,
+            uint8 committed,
+            uint8 revealed,
+            uint8 named,
+            uint8 held,
+            uint64 link
+        )
+    {
+        Round storage r = _rounds[id];
+        return (
+            r.name,
+            r.wallet,
+            r.by,
+            r.recheck,
+            r.state,
+            r.seedBlock,
+            r.commitEnd,
+            r.revealEnd,
+            r.witnesses,
+            r.committed,
+            r.revealed,
+            r.named,
+            r.held,
+            r.link
+        );
+    }
+}

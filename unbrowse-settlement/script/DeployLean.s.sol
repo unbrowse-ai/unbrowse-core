@@ -6,6 +6,7 @@ import {UNB} from "../src/lean/UNB.sol";
 import {USDC} from "../src/lean/USDC.sol";
 import {UnbPool} from "../src/lean/Pool.sol";
 import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
+import {Domains} from "../src/lean/Domains.sol";
 import {RouteStakes} from "../src/lean/RouteStakes.sol";
 import {ISP1Verifier, SP1MockVerifier} from "../src/lean/ISP1Verifier.sol";
 import {IIdentityRegistry} from "../src/lean/Listings.sol";
@@ -59,16 +60,14 @@ contract DeployLean is Script {
             require(block.chainid == 31337, "name LEAK_VERIFIER and LEAK_PROGRAM");
             verifier = address(new SP1MockVerifier());
         }
-        // The books name the deployer's next contract, which Settlement must be (its constructor checks).
-        RouteStakes stakes = new RouteStakes(
-            LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 1)),
-            EPOCH_LENGTH,
-            ISP1Verifier(verifier),
-            program
-        );
+        // The books and the domain proofs name the deployer's next contract but one, which Settlement must be (its
+        // constructor checks both).
+        LeanSettlement next = LeanSettlement(vm.computeCreateAddress(msg.sender, vm.getNonce(msg.sender) + 2));
+        RouteStakes stakes = new RouteStakes(next, EPOCH_LENGTH, ISP1Verifier(verifier), program);
+        Domains domains = new Domains(next, ROOT_ANCHORS, ESCROW_WAIT, EPOCH_LENGTH);
         settlement = new LeanSettlement(
-            usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool, ROOT_ANCHORS, ESCROW_WAIT,
-            IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes
+            usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool,
+            IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes, domains
         );
         vm.stopBroadcast();
         console.log("USDC:", address(usdc));
@@ -78,5 +77,6 @@ contract DeployLean is Script {
         console.log("LeanSettlement:", address(settlement));
         console.log("Listings:", address(settlement.listings()));
         console.log("RouteStakes:", address(settlement.stakes()));
+        console.log("Domains:", address(settlement.domains()));
     }
 }

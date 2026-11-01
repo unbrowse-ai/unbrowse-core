@@ -11,7 +11,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Bond} from "./Bond.sol";
 import {RouteStakes} from "./RouteStakes.sol";
 import {IUnbPool} from "./IUnbPool.sol";
-import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
+import {Domains} from "./Domains.sol";
 import {Listings, IIdentityRegistry} from "./Listings.sol";
 import {FailureCap} from "./FailureCap.sol";
 
@@ -46,9 +46,9 @@ interface IBurnable {
 ///      epoch, a capped share of the pool's USDC at a time; a batch that can't swap reverts, so nothing moves and the
 ///      buffer waits. USDC is never sent to the burn address.
 ///
-///      A site claims its domain's escrow by proving, with DNSSEC, a TXT record at `_unbrowse.<domain>` that names its
-///      wallet (R4.14). The proof is checked by a verifier this contract makes in its own constructor, ENS's DNSSEC
-///      oracle with its algorithms fixed and no owner (`FixedDNSSEC`), and the record is read here.
+///      A domain's site share accrues to its escrow here until `domains` names the wallet it is paid to, proven by
+///      DNSSEC (R4.14) or bound by HTTP witnesses (R4.15). `domains` keeps the proofs and releases the escrow through
+///      `payEscrow`, the one way it leaves; it was deployed just before this contract, for room under EIP-170.
 ///
 ///      Next, not built here: relayed writes paid in UNB (§24.3), the ERC-8004 identity and Reputation registries
 ///      (§25.4), and proof of personhood (R1.34, OPEN). Two §6 pieces wait on that infrastructure, by design, not
@@ -148,14 +148,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         bytes32 route;
     }
 
-    /// @notice A domain's proven wallet (R4.14): the wallet its `_unbrowse` TXT record named, the epoch that proof
-    ///         was first accepted for that wallet, and the signature's inception, so only a newer proof replaces it.
-    struct Site {
-        address wallet;
-        uint64 since;
-        uint32 inception;
-    }
-
     /// @dev What one `claim` or `claimBatch` call owes, gathered over its lines and settled once at the end: each
     ///      earner's USDC, withheld from and vested in one swap, and the burn share, added to the burn buffer once.
     struct Owed {
@@ -242,9 +234,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         long since decayed to the floor, so it snaps there (§6 informative: quiet sits at the floor).
     uint64 private constant MAX_CATCHUP = 120;
 
-    // Domain proofs (R4.14). A site names its wallet in a TXT record at `_unbrowse.<domain>`, one of whose strings is
-    // `wallet=0x` and the wallet's 40 hex digits.
-
     // ─────────────────────────────────────────────────────────────── state
 
     /// @notice The fee currency: USDC (spec §41). Deposits, claims and the split settle in it.
@@ -263,13 +252,14 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice The UNB/USDC pool every swap goes through (R9.27), fixed at construction like every other address here
     ///         (R10.3); zero means none, and then nothing is swapped. Its pair is this contract's own USDC and UNB.
     IUnbPool public immutable pool;
-    /// @notice The DNSSEC verifier domain proofs are checked by (R4.14): ENS's DNSSEC oracle, made by this contract's
-    ///         constructor, so its code is part of this contract's, with its algorithms and digests fixed and no owner
-    ///         left to change them. Its trust anchors, the root's DS records, are its `anchors()`.
+    /// @notice The DNSSEC verifier domain proofs are checked by (R4.14): ENS's DNSSEC oracle, made by `domains`'s
+    ///         constructor, with its algorithms and digests fixed and no owner left to change them. Its trust anchors,
+    ///         the root's DS records, are its `anchors()`. Listings reads it to put a site's name in its one form.
     address public immutable dnssec;
-    /// @notice How many epochs after a domain's wallet is proven its escrow is released to it and its later shares are
-    ///         paid to it directly (R4.14, `escrow.wait`, OPEN in the spec; the node deploys with 14).
-    uint64 public immutable escrowWait;
+    /// @notice Where domains are proven, by DNSSEC or by HTTP witnesses, and their escrow released (R4.14, R4.15), and
+    ///         their site policy kept (R4.17). Deployed just before this contract, naming it; the only caller of
+    ///         `payEscrow`, and of `forfeit` for a witness's stake.
+    Domains public immutable domains;
     /// @notice Where listings shown at first claim are checked and credited (R2.14 to R2.18). Made by this contract's
     ///         constructor; the only caller of `creditEntry`.
     Listings public immutable listings;
@@ -334,8 +324,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     mapping(address => uint256) public feeOf;
 
     mapping(bytes32 => uint256) public escrow;
-    /// @dev domain hash => the wallet its DNSSEC proof named (R4.14).
-    mapping(bytes32 => Site) private _sites;
 
     /// @dev listing root => the block it was first posted in (zero: never posted).
     mapping(bytes32 => uint64) private _rootBlock;
@@ -373,10 +361,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Claimed(
         address indexed payer, address indexed agent, bytes32 indexed entryId, uint256 amount, uint256 index
     );
-    /// @notice A DNSSEC proof named `wallet` for `domain` (R4.14); its escrow is released to it from `releaseAt`.
-    event DomainProven(bytes32 indexed domainHash, string domain, address indexed wallet, uint64 releaseAt);
-    /// @notice `amount` of a domain's escrow was released to its proven wallet.
-    event EscrowClaimed(bytes32 indexed domainHash, address indexed owner, uint256 amount);
     event RootPosted(bytes32 indexed root, address indexed poster, uint64 blockNumber);
     event Vesting(address indexed who, uint64 epoch, uint256 amount);
     /// @notice `wallet` collected `amount` of its earnings from `route`'s pool, now a claim like any other (R6.26).
@@ -400,12 +384,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error UnknownEntry();
     error NotContributor();
     error ZeroAddress();
-    error DomainUnproven();
     error NotJoined();
-    error NotTheDomainsRecord();
-    error NoWalletInRecord();
-    error TwoWalletsInRecord();
-    error StaleProof();
     error BadSignature();
     error AgentRevokedKey();
     error AgentExpired();
@@ -417,7 +396,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error OverCap();
     error InsufficientDeposit();
     error LengthMismatch();
-    error BadDomain();
     error ZeroRoot();
     error StakeAssigned();
     error WrongStakes();
@@ -425,11 +403,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error Refused(NoSwap why);
 
     /// @param pool_ The UNB/USDC pool every swap goes through, for good; zero for none (then nothing is swapped).
-    /// @param anchors_ The DNSSEC trust anchors domain proofs start from: the root's DS records in wire form, the IANA
-    ///        root's on every network the node deploys to (`chain::ROOT_ANCHORS`).
-    /// @param escrowWait_ The epochs between a domain's proof and the release of its escrow (`escrow.wait`).
     /// @param stakes_ The route stakes' books, deployed just before with this contract's address and epoch length; any
     ///        other is refused (`WrongStakes`).
+    /// @param domains_ The domain proofs, deployed just before with this contract's address and epoch length; any other
+    ///        is refused (`WrongStakes`). Its escrow wait must end, with a re-check after it, well inside the unbonding
+    ///        delay, so a witness's stake is still in its bond when a re-check takes it.
     constructor(
         IERC20 usdc_,
         IERC20 unb_,
@@ -439,10 +417,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         uint64 unbondEpochs_,
         address platform_,
         IUnbPool pool_,
-        bytes memory anchors_,
-        uint64 escrowWait_,
         IIdentityRegistry identity_,
-        RouteStakes stakes_
+        RouteStakes stakes_,
+        Domains domains_
     ) EIP712("Unbrowse Settlement", "1") {
         if (address(usdc_) == address(0) || address(unb_) == address(0) || platform_ == address(0)) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroAmount();
@@ -464,8 +441,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _pricedEpoch = epoch();
         _checkPool(pool_);
         pool = pool_;
-        dnssec = address(new FixedDNSSEC(anchors_));
-        escrowWait = escrowWait_;
+        if (
+            address(domains_.settlement()) != address(this) || domains_.epochLength() != epochLength_
+                || domains_.escrowWait() + 5 > unbondEpochs_
+        ) revert WrongStakes();
+        domains = domains_;
+        dnssec = domains_.dnssec();
         listings = new Listings(this, identity_);
         if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
         stakes = stakes_;
@@ -1148,8 +1129,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         its entries stop being live; the reporter is paid `REPORTER_BPS` of the bond in UNB (R6.32) and the rest
     ///         is burned. Without one, `amount` of `who`'s bond backed a route proven fraudulent and is burned. `usdcBurn`
     ///         more joins the burn buffer: pool earnings the forfeit took.
+    ///         From `domains`, `amount` of a witness's bond is taken for an answer a re-check overturned (R4.15), and sent
+    ///         to `domains`, which pays the challenger and burns the rest.
     function forfeit(address who, uint256 amount, address reporter, uint256 usdcBurn) external {
-        if (msg.sender != address(stakes)) revert NotAuthorized();
+        bool witness = msg.sender == address(domains);
+        if (!witness && msg.sender != address(stakes)) revert NotAuthorized();
+        if (witness) reporter = address(0);
         BondState storage b = _bond[who];
         uint256 u = b.unbonding;
         bool waiting = epoch() < b.unbondAt;
@@ -1177,6 +1162,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _track(who);
         amount = f + rest;
         uint256 paid = reporter == address(0) ? 0 : amount * REPORTER_BPS / Bond.BPS;
+        if (witness) (paid, reporter) = (amount, msg.sender);
         if (paid != 0) unb.safeTransfer(reporter, paid);
         _burnUnb(amount - paid);
         burnBuffer += usdcBurn;
@@ -1212,66 +1198,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── domains
 
-    /// @dev A domain's canonical form, as every spelling of one host is kept: the verifier's `canonicalDomain` (lowercase
-    ///      ASCII, no trailing dot), which lives there only for room under EIP-170.
-    function _canon(string calldata domain) private view returns (bytes memory) {
-        return FixedDNSSEC(dnssec).canonicalDomain(domain);
-    }
-
-    /// @notice Proves the wallet a domain's escrow is paid to (R4.14). Anyone may submit the proof: a DNSSEC chain, in
-    ///         the form ENS's `verifyRRSet` takes (`abi.encode` of its `RRSetWithSignature[]`, from the root's DNSKEY set
-    ///         down), ending in the TXT record set at `_unbrowse.<domain>`, one string of which is `wallet=0x` and the
-    ///         wallet's 40 hex digits. `escrowWait` epochs after a wallet is first proven, the escrow accrued so far is
-    ///         released to it (`releaseEscrow`) and later shares are paid to it as they are claimed. Only a proof signed
-    ///         later than the last one accepted may name another wallet, and the wait starts again for it. A domain
-    ///         that never proves keeps accruing (R4.16, OPEN). The name proven is the one claimed, exactly: a proof for
-    ///         a domain says nothing about the hosts under it, each of which proves its own.
-    function claimEscrow(string calldata domain, bytes calldata proof) external {
-        bytes memory name = _canon(domain);
-        bytes32 h = keccak256(name);
-        (address wallet, uint32 inception) = _proven(name, proof);
-        Site storage st = _sites[h];
-        bool newer;
-        unchecked {
-            newer = int32(inception - st.inception) > 0; // serial-number order (RFC 1982), as DNSSEC compares times
-        }
-        if (st.wallet == wallet) {
-            if (newer) st.inception = inception;
-        } else {
-            if (st.wallet != address(0) && !newer) revert StaleProof();
-            st.wallet = wallet;
-            st.since = epoch();
-            st.inception = inception;
-            emit DomainProven(h, string(name), wallet, epoch() + escrowWait);
-        }
-    }
-
-    /// @notice Pays a domain's accrued escrow to its proven wallet, once `escrowWait` epochs have passed since that
-    ///         wallet was proven. Anyone may.
-    function releaseEscrow(string calldata domain) external nonReentrant {
-        bytes32 h = keccak256(_canon(domain));
-        Site storage st = _sites[h];
-        if (st.wallet == address(0)) revert DomainUnproven();
-        if (epoch() < st.since + escrowWait) revert TooEarly();
-        uint256 amount = escrow[h];
-        if (amount == 0) revert ZeroAmount();
-        escrow[h] = 0;
-        usdc.safeTransfer(st.wallet, amount);
-        emit EscrowClaimed(h, st.wallet, amount);
-    }
-
-    /// @notice A domain's proven wallet, the epoch its escrow is released to it from, and the proof's inception; all
-    ///         zero for a domain never proven.
-    function siteOf(string calldata domain) external view returns (address wallet, uint64 releaseAt, uint32 inception) {
-        Site storage st = _sites[keccak256(_canon(domain))];
-        if (st.wallet == address(0)) return (address(0), 0, 0);
-        return (st.wallet, st.since + escrowWait, st.inception);
-    }
-
-    /// @dev Checks a DNSSEC proof with the verifier, which reads the wallet the proven record names for `name`
-    ///      (`FixedDNSSEC.walletOf`), with the inception of the record's signature. Its reasons are passed on.
-    function _proven(bytes memory name, bytes calldata proof) private view returns (address wallet, uint32 inception) {
-        return FixedDNSSEC(dnssec).walletOf(name, proof);
+    /// @notice Pays `amount` of a domain's escrow to `to`, only for `domains`, which judges the proof and the wait
+    ///         (`Domains.releaseEscrow`, R4.14, R4.15).
+    function payEscrow(bytes32 domainHash, address to, uint256 amount) external {
+        if (msg.sender != address(domains)) revert NotAuthorized();
+        escrow[domainHash] -= amount;
+        usdc.safeTransfer(to, amount);
     }
 
     // ─────────────────────────────────────────────────────────────── claims
@@ -1390,15 +1322,12 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
             // (R6.15 (c), R6.36).
             toContributor = amount * SKILL_AUTHOR_PCT / 100;
         } else {
-            // The site's share accrues to its domain's escrow, or, once the domain's wallet is proven and its wait is
-            // over, is paid to that wallet directly (R4.14). A wallet the transfer can't reach leaves it in escrow
-            // instead, so no site can stop a claim.
+            // The site's share accrues to its domain's escrow, or, once the domain's wallet is proven or bound and its
+            // wait is over, is paid to that wallet directly (`Domains.payee`, R4.14, R4.15). A wallet the transfer
+            // can't reach leaves it in escrow instead, so no site can stop a claim.
             uint256 site = amount * SITE_PCT / 100;
-            Site storage st = _sites[e.domainHash];
-            if (
-                site == 0 || st.wallet == address(0) || epoch() < st.since + escrowWait
-                    || !usdc.trySafeTransfer(st.wallet, site)
-            ) escrow[e.domainHash] += site;
+            address to = domains.payee(e.domainHash);
+            if (site == 0 || to == address(0) || !usdc.trySafeTransfer(to, site)) escrow[e.domainHash] += site;
             paid = site + _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, o);
             // The contributor share splits between the serving entry and its route's pool (R6.25): the pool takes its
             // 30% only while stake counts on the route, and otherwise the entry is paid it too. A passed line may be a

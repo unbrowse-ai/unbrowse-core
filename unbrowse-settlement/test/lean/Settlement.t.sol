@@ -5,7 +5,8 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {RoutePool} from "../../src/lean/RoutePool.sol";
-import {stakesFor, LEAK_PROGRAM} from "../utils/Stakes.sol";
+import {stakesFor, booksFor, LEAK_PROGRAM} from "../utils/Stakes.sol";
+import {Domains} from "../../src/lean/Domains.sol";
 import {SP1MockVerifier} from "../../src/lean/ISP1Verifier.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
@@ -101,6 +102,7 @@ contract LeanSettlementTest is Test {
     USDC usdc;
     UnbPool pool;
     LeanSettlement s;
+    Domains dm;
     FixedDNSSEC dnssec;
     address lp = makeAddr("lp");
 
@@ -143,7 +145,9 @@ contract LeanSettlementTest is Test {
     /// A Settlement on `p`, set up as the tests expect: the payer's deposit and agent, two contributors' entries with
     /// their bonds filled, two holders of the first.
     function _deploy(IUnbPool p) internal {
-        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)), stakesFor(address(this), EPOCH));
+        (RouteStakes books, Domains d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
+        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, IIdentityRegistry(address(0)), books, d);
+        dm = d;
         dnssec = FixedDNSSEC(s.dnssec());
         agent = vm.addr(agentPk);
         other = vm.addr(otherPk);
@@ -1534,38 +1538,38 @@ contract LeanSettlementTest is Test {
         bytes32 h = keccak256(bytes(DOMAIN));
         assertEq(s.escrow(h), usd(3 ether));
 
-        vm.expectRevert(LeanSettlement.DomainUnproven.selector);
-        s.releaseEscrow(DOMAIN);
+        vm.expectRevert(Domains.DomainUnproven.selector);
+        dm.releaseEscrow(DOMAIN);
 
         // Anyone may submit the proof; the record decides whom it pays.
-        vm.expectEmit(true, true, false, true, address(s));
-        emit LeanSettlement.DomainProven(h, DOMAIN, TestZone.SITE, s.epoch() + ESCROW_WAIT);
+        vm.expectEmit(true, true, false, true, address(dm));
+        emit Domains.DomainProven(h, DOMAIN, TestZone.SITE, s.epoch() + ESCROW_WAIT);
         vm.prank(relayer);
-        s.claimEscrow(DOMAIN, TestZone.shop());
-        (address w, uint64 releaseAt, uint32 inception) = s.siteOf(DOMAIN);
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        (address w, uint64 releaseAt, uint32 inception) = dm.siteOf(DOMAIN);
         assertEq(w, TestZone.SITE);
         assertEq(releaseAt, s.epoch() + ESCROW_WAIT);
         assertEq(inception, TestZone.INCEPTION);
 
         _warpEpochs(ESCROW_WAIT - 1);
         vm.expectRevert(LeanSettlement.TooEarly.selector);
-        s.releaseEscrow(DOMAIN);
+        dm.releaseEscrow(DOMAIN);
 
         _warpEpochs(1);
-        vm.expectEmit(true, true, false, true, address(s));
-        emit LeanSettlement.EscrowClaimed(h, TestZone.SITE, usd(3 ether));
+        vm.expectEmit(true, true, false, true, address(dm));
+        emit Domains.EscrowClaimed(h, TestZone.SITE, usd(3 ether));
         vm.prank(relayer);
-        s.releaseEscrow(DOMAIN);
+        dm.releaseEscrow(DOMAIN);
         assertEq(usdc.balanceOf(TestZone.SITE), usd(3 ether));
         assertEq(usdc.balanceOf(relayer), 0, "never the submitter");
         assertEq(s.escrow(h), 0);
         vm.expectRevert(LeanSettlement.ZeroAmount.selector);
-        s.releaseEscrow(DOMAIN);
+        dm.releaseEscrow(DOMAIN);
     }
 
     function test_escrow_sharesAccrueDuringTheWaitAndArePaidDirectlyAfterIt() public {
         bytes32 h = keccak256(bytes(DOMAIN));
-        s.claimEscrow(DOMAIN, TestZone.shop());
+        dm.claimEscrow(DOMAIN, TestZone.shop());
         _accrueOn(_id("during"), DOMAIN);
         assertEq(s.escrow(h), usd(3 ether), "during the wait the share is escrowed");
         assertEq(usdc.balanceOf(TestZone.SITE), 0);
@@ -1574,13 +1578,13 @@ contract LeanSettlementTest is Test {
         _accrueOn(_id("after"), DOMAIN);
         assertEq(usdc.balanceOf(TestZone.SITE), usd(3 ether), "after it, the share is paid as it is claimed");
         assertEq(s.escrow(h), usd(3 ether), "and what accrued before waits for its release");
-        s.releaseEscrow(DOMAIN);
+        dm.releaseEscrow(DOMAIN);
         assertEq(usdc.balanceOf(TestZone.SITE), usd(6 ether));
     }
 
     function test_escrow_aSiteTheTransferCannotReachLeavesItsShareInEscrow() public {
         bytes32 h = keccak256(bytes(DOMAIN));
-        s.claimEscrow(DOMAIN, TestZone.shop());
+        dm.claimEscrow(DOMAIN, TestZone.shop());
         _warpEpochs(ESCROW_WAIT);
         vm.mockCallRevert(address(usdc), abi.encodeWithSelector(IERC20.transfer.selector, TestZone.SITE), "refused");
         _accrueOn(_id("blocked"), DOMAIN);
@@ -1589,22 +1593,22 @@ contract LeanSettlementTest is Test {
     }
 
     function test_escrow_onlyANewerProofNamesAnotherWalletAndTheWaitStartsAgain() public {
-        s.claimEscrow(DOMAIN, TestZone.shop());
+        dm.claimEscrow(DOMAIN, TestZone.shop());
         _warpEpochs(ESCROW_WAIT);
 
         // A replayed older record never takes the escrow away.
-        vm.expectRevert(LeanSettlement.StaleProof.selector);
-        s.claimEscrow(DOMAIN, TestZone.shopEarlier());
+        vm.expectRevert(Domains.StaleProof.selector);
+        dm.claimEscrow(DOMAIN, TestZone.shopEarlier());
         // The same wallet proven again changes nothing.
-        s.claimEscrow(DOMAIN, TestZone.shop());
-        (address w, uint64 releaseAt,) = s.siteOf(DOMAIN);
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        (address w, uint64 releaseAt,) = dm.siteOf(DOMAIN);
         assertEq(w, TestZone.SITE);
         assertLe(releaseAt, s.epoch());
 
         // A record signed later naming another wallet takes over, and waits in its turn.
-        s.claimEscrow(DOMAIN, TestZone.shopLater());
+        dm.claimEscrow(DOMAIN, TestZone.shopLater());
         uint32 inception;
-        (w, releaseAt, inception) = s.siteOf(DOMAIN);
+        (w, releaseAt, inception) = dm.siteOf(DOMAIN);
         assertEq(w, TestZone.SITE2);
         assertEq(releaseAt, s.epoch() + ESCROW_WAIT);
         assertEq(inception, TestZone.INCEPTION + 5 days);
@@ -1612,39 +1616,39 @@ contract LeanSettlementTest is Test {
         assertEq(usdc.balanceOf(TestZone.SITE), 0, "the old wallet is paid nothing more");
         assertEq(usdc.balanceOf(TestZone.SITE2), 0, "and the new one nothing yet");
         vm.expectRevert(LeanSettlement.TooEarly.selector);
-        s.releaseEscrow(DOMAIN);
+        dm.releaseEscrow(DOMAIN);
 
         // Nor can the first record, older than the second, win it back.
-        vm.expectRevert(LeanSettlement.StaleProof.selector);
-        s.claimEscrow(DOMAIN, TestZone.shop());
+        vm.expectRevert(Domains.StaleProof.selector);
+        dm.claimEscrow(DOMAIN, TestZone.shop());
     }
 
     function test_escrow_aRecordProvesOnlyTheDomainsOwnUnbrowseName() public {
-        bytes4 notIt = LeanSettlement.NotTheDomainsRecord.selector;
+        bytes4 notIt = FixedDNSSEC.NotTheDomainsRecord.selector;
         vm.expectRevert(notIt);
-        s.claimEscrow(DOMAIN, TestZone.news()); // another domain's record
+        dm.claimEscrow(DOMAIN, TestZone.news()); // another domain's record
         vm.expectRevert(notIt);
-        s.claimEscrow(DOMAIN, TestZone.shopApex()); // the domain's own name, not `_unbrowse.`
+        dm.claimEscrow(DOMAIN, TestZone.shopApex()); // the domain's own name, not `_unbrowse.`
         vm.expectRevert(notIt);
-        s.claimEscrow(DOMAIN, TestZone.wwwShop()); // a host under it
+        dm.claimEscrow(DOMAIN, TestZone.wwwShop()); // a host under it
         // A host proves its own record, and a domain's proof reaches no host under it.
-        s.claimEscrow("www.shop.example", TestZone.wwwShop());
-        (address host,,) = s.siteOf("www.shop.example");
+        dm.claimEscrow("www.shop.example", TestZone.wwwShop());
+        (address host,,) = dm.siteOf("www.shop.example");
         assertEq(host, TestZone.SITE2);
-        (address site,,) = s.siteOf(DOMAIN);
+        (address site,,) = dm.siteOf(DOMAIN);
         assertEq(site, address(0));
     }
 
     function test_escrow_aRecordMustNameExactlyOneWallet() public {
-        vm.expectRevert(LeanSettlement.NoWalletInRecord.selector);
-        s.claimEscrow(DOMAIN, TestZone.shopNoWallet());
-        vm.expectRevert(LeanSettlement.NoWalletInRecord.selector);
-        s.claimEscrow(DOMAIN, TestZone.shopNotHex());
-        vm.expectRevert(LeanSettlement.TwoWalletsInRecord.selector);
-        s.claimEscrow(DOMAIN, TestZone.shopTwoWallets());
+        vm.expectRevert(FixedDNSSEC.NoWalletInRecord.selector);
+        dm.claimEscrow(DOMAIN, TestZone.shopNoWallet());
+        vm.expectRevert(FixedDNSSEC.NoWalletInRecord.selector);
+        dm.claimEscrow(DOMAIN, TestZone.shopNotHex());
+        vm.expectRevert(FixedDNSSEC.TwoWalletsInRecord.selector);
+        dm.claimEscrow(DOMAIN, TestZone.shopTwoWallets());
         // Among other strings, in either case.
-        s.claimEscrow(DOMAIN, TestZone.shopAmongOthers());
-        (address w,,) = s.siteOf(DOMAIN);
+        dm.claimEscrow(DOMAIN, TestZone.shopAmongOthers());
+        (address w,,) = dm.siteOf(DOMAIN);
         assertEq(w, TestZone.MIXED);
     }
 
@@ -1653,7 +1657,7 @@ contract LeanSettlementTest is Test {
         bytes memory txt = c[c.length - 1].rrset;
         txt[txt.length - 1] = txt[txt.length - 1] == bytes1("3") ? bytes1("4") : bytes1("3"); // another wallet
         vm.expectRevert(abi.encodeWithSelector(NoMatchingProof.selector, hex"076578616d706c6500"));
-        s.claimEscrow(DOMAIN, abi.encode(c));
+        dm.claimEscrow(DOMAIN, abi.encode(c));
 
         // Dropping a link of the chain breaks it too.
         c = abi.decode(TestZone.shop(), (DNSSEC.RRSetWithSignature[]));
@@ -1661,12 +1665,12 @@ contract LeanSettlementTest is Test {
         skipped[0] = c[0];
         skipped[1] = c[3];
         vm.expectRevert();
-        s.claimEscrow(DOMAIN, abi.encode(skipped));
+        dm.claimEscrow(DOMAIN, abi.encode(skipped));
 
         // And a signature past its expiration proves nothing.
         vm.warp(TestZone.EXPIRATION + 1);
         vm.expectRevert(abi.encodeWithSelector(SignatureExpired.selector, TestZone.EXPIRATION, TestZone.EXPIRATION + 1));
-        s.claimEscrow(DOMAIN, TestZone.shop());
+        dm.claimEscrow(DOMAIN, TestZone.shop());
     }
 
     function test_escrow_everySpellingOfAHostKeysOneEscrow() public {
@@ -1676,30 +1680,31 @@ contract LeanSettlementTest is Test {
         assertEq(dh, h);
         assertEq(s.escrow(h), usd(3 ether));
 
-        s.claimEscrow("SHOP.example", TestZone.shop());
+        dm.claimEscrow("SHOP.example", TestZone.shop());
         _warpEpochs(ESCROW_WAIT);
-        s.releaseEscrow("shop.EXAMPLE.");
+        dm.releaseEscrow("shop.EXAMPLE.");
         assertEq(usdc.balanceOf(TestZone.SITE), usd(3 ether));
     }
 
     /// The verifier is ENS's, unchanged: it accepts a chain signed on the Internet under the IANA root anchors the node
     /// deploys with. That chain ends in an `_ens` record, which proves nothing to Settlement.
     function test_dnssec_theVerifierAcceptsRecordsSignedUnderTheIanaRoot() public {
-        LeanSettlement onReal = new LeanSettlement(
-            usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, RealDnssec.rootAnchors(), ESCROW_WAIT, IIdentityRegistry(address(0)), stakesFor(address(this), EPOCH)
-        );
+        (RouteStakes books, Domains d) = booksFor(address(this), EPOCH, RealDnssec.rootAnchors(), ESCROW_WAIT);
+        LeanSettlement onReal =
+            new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), books, d);
         FixedDNSSEC real = FixedDNSSEC(onReal.dnssec());
+        Domains onRealDomains = onReal.domains();
         vm.warp(RealDnssec.AT);
         (bytes memory rrs,) = real.verifyRRSet(RealDnssec.ethlab());
         bytes memory record = bytes("a=0xfdb33f8ac7ce72d7d4795dd8610e323b4c122fbb");
         assertEq(_tail(rrs, record.length), record, "the TXT record of _ens.ethlab.xyz");
 
-        vm.expectRevert(LeanSettlement.NotTheDomainsRecord.selector);
-        onReal.claimEscrow("ethlab.xyz", abi.encode(RealDnssec.ethlab()));
+        vm.expectRevert(FixedDNSSEC.NotTheDomainsRecord.selector);
+        onRealDomains.claimEscrow("ethlab.xyz", abi.encode(RealDnssec.ethlab()));
         // The test zone's root is not the Internet's.
         vm.warp(TestZone.T);
         vm.expectRevert();
-        onReal.claimEscrow(DOMAIN, TestZone.shop());
+        onRealDomains.claimEscrow(DOMAIN, TestZone.shop());
     }
 
     function _tail(bytes memory b, uint256 n) internal pure returns (bytes memory t) {
@@ -1715,11 +1720,11 @@ contract LeanSettlementTest is Test {
         string[5] memory bad = [".", "shop..example", ".shop.example", "shop example", unicode"shöp.example"];
         bytes32 id = _id("c");
         for (uint256 i; i < bad.length; ++i) {
-            vm.expectRevert(LeanSettlement.BadDomain.selector);
+            vm.expectRevert(FixedDNSSEC.BadDomain.selector);
             this.showFor(contributor, id, bad[i]);
         }
-        vm.expectRevert(LeanSettlement.BadDomain.selector);
-        s.claimEscrow("shop..example", TestZone.shop());
+        vm.expectRevert(FixedDNSSEC.BadDomain.selector);
+        dm.claimEscrow("shop..example", TestZone.shop());
     }
 
     // ─────────────────────────────────────────── the entry bond, listing, holding
@@ -2193,7 +2198,9 @@ contract LeanSettlementTest is Test {
         assertEq(s.platform(), platform);
         assertEq(address(s.pool()), address(pool));
         assertEq(dnssec.anchors(), TestZone.anchors());
-        assertEq(s.escrowWait(), ESCROW_WAIT);
+        assertEq(dm.escrowWait(), ESCROW_WAIT);
+        assertEq(address(s.domains()), address(dm));
+        assertEq(dm.dnssec(), s.dnssec());
         assertEq(s.epoch(), uint64(block.timestamp / EPOCH));
     }
 
@@ -2353,13 +2360,13 @@ contract LeanSettlementTest is Test {
     function test_aPoolOfAnotherPairIsRefused() public {
         UNB another = new UNB();
         UnbPool elsewhere = new UnbPool(usdc, another);
-        RouteStakes st = stakesFor(address(this), EPOCH);
+        (RouteStakes st, Domains d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         vm.expectRevert(LeanSettlement.WrongPool.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, elsewhere, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)), st);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, elsewhere, IIdentityRegistry(address(0)), st, d);
         UnbPool flipped = new UnbPool(IERC20(address(unb)), IERC20(address(usdc)));
-        st = stakesFor(address(this), EPOCH);
+        (st, d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         vm.expectRevert(LeanSettlement.WrongPool.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, flipped, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)), st);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, flipped, IIdentityRegistry(address(0)), st, d);
     }
 
     /// The verifier is Settlement's own, made by its constructor: ENS's RSA/SHA-256 and P-256 algorithms and SHA-256
@@ -2634,8 +2641,9 @@ contract LeanSettlementTest is Test {
         usdc.approve(address(p), usd(SEED));
         plain.approve(address(p), SEED);
         p.addLiquidity(usd(SEED), SEED, 0, address(this));
+        (RouteStakes books, Domains d) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
         s = new LeanSettlement(
-            usdc, IERC20(address(plain)), EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)), stakesFor(address(this), EPOCH)
+            usdc, IERC20(address(plain)), EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, p, IIdentityRegistry(address(0)), books, d
         );
         _deposit(payer, usd(100 ether));
         _authorize(payer, agent, usd(100 ether), 0);
@@ -3028,11 +3036,27 @@ contract LeanSettlementTest is Test {
 
     function test_pool_settlementRefusesBooksThatNameAnother() public {
         RouteStakes wrong = new RouteStakes(LeanSettlement(makeAddr("someone else")), EPOCH, new SP1MockVerifier(), LEAK_PROGRAM);
+        // Domains for the contract after them, so only the books are wrong.
+        Domains d = new Domains(
+            LeanSettlement(vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1)), TestZone.anchors(), ESCROW_WAIT, EPOCH
+        );
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)), wrong);
-        RouteStakes otherClock = stakesFor(address(this), EPOCH + 1);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), wrong, d);
+        (RouteStakes otherClock, Domains d2) = booksFor(address(this), EPOCH + 1, TestZone.anchors(), ESCROW_WAIT);
         vm.expectRevert(LeanSettlement.WrongStakes.selector);
-        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)), otherClock);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), otherClock, d2);
+    }
+
+    /// Settlement takes only the domain proofs made for it, on its clock, with a wait that a re-check of a witness's
+    /// answer ends well inside the unbonding delay, so the witness's stake is still in its bond when a re-check takes it.
+    function test_domains_settlementRefusesDomainsThatNameAnotherOrWaitTooLong() public {
+        Domains elsewhere = new Domains(LeanSettlement(makeAddr("someone else")), TestZone.anchors(), ESCROW_WAIT, EPOCH);
+        (RouteStakes a,) = booksFor(address(this), EPOCH, TestZone.anchors(), ESCROW_WAIT);
+        vm.expectRevert(LeanSettlement.WrongStakes.selector);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), a, elsewhere);
+        (RouteStakes b, Domains slow) = booksFor(address(this), EPOCH, TestZone.anchors(), UNBOND - 4);
+        vm.expectRevert(LeanSettlement.WrongStakes.selector);
+        new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, IIdentityRegistry(address(0)), b, slow);
     }
 
     // ─────────────────────────────────────────── verifiers (R6.27, R6.29)
@@ -3294,6 +3318,574 @@ contract LeanSettlementTest is Test {
         (uint256 bal,,) = s.account(payer);
         return bal + s.escrow(keccak256(bytes(DOMAIN))) + s.escrow(keccak256(bytes(DOMAIN_B))) + earned(w)
             + earned(contributor) + earned(contributor2) + earned(holder1) + earned(holder2) + s.burnBuffer();
+    }
+
+    // ─────────────────────────────────────────── domains by HTTP witnesses (R4.15)
+
+    address claimant = makeAddr("claimant");
+    address siteWallet = makeAddr("site-wallet");
+    address liar = makeAddr("liar");
+    address challenger = makeAddr("challenger");
+    uint256 witnessesMade;
+
+    function _deposit_() internal pure returns (uint256) {
+        return BOND_FLOOR * 200 / 10_000;
+    }
+
+    function _fee() internal pure returns (uint256) {
+        return BOND_FLOOR * 20 / 10_000;
+    }
+
+    function _stake() internal pure returns (uint256) {
+        return BOND_FLOOR * 1_000 / 10_000;
+    }
+
+    /// `n` new witnesses: wallets that listed an entry, posted their bond to its base, and enlisted.
+    function _enlist(uint256 n) internal returns (address[] memory ws) {
+        ws = new address[](n);
+        for (uint256 i; i < n; ++i) {
+            // Joins raise the join price, so each fills its bond to its own base.
+            (address w,) = _freshWallet(string.concat("witness-", vm.toString(witnessesMade++)), 0);
+            (, uint256 base,,,,,) = s.bondOf(w);
+            _postBond(w, base);
+            vm.prank(w);
+            dm.enlist();
+            ws[i] = w;
+        }
+    }
+
+    function _payUnb(address who, uint256 amount) internal {
+        unb.faucet(who, amount);
+        vm.prank(who);
+        unb.approve(address(dm), type(uint256).max);
+    }
+
+    function _request(string memory domain, address wallet, address by) internal returns (uint256 id) {
+        _payUnb(by, _deposit_());
+        vm.prank(by);
+        id = dm.requestDomain(domain, wallet);
+    }
+
+    function _seedBlock(uint256 id) internal view returns (uint64 b) {
+        (,,,,, b,,,,,,,,) = dm.roundOf(id);
+    }
+
+    function _witnessesOf(uint256 id) internal view returns (address[5] memory ws) {
+        (,,,,,,,, ws,,,,,) = dm.roundOf(id);
+    }
+
+    /// Mines the round's seed block with `hash` and draws.
+    function _draw(uint256 id, bytes32 hash) internal {
+        uint64 b = _seedBlock(id);
+        vm.roll(b + 1);
+        vm.setBlockhash(b, hash);
+        dm.draw(id);
+    }
+
+    function _salt(uint256 id, address w) internal pure returns (bytes32) {
+        return keccak256(abi.encode("salt", id, w));
+    }
+
+    /// The drawn witnesses answer: witness i, if `answers` has bit i, commits to `found(i)` and reveals it; then the
+    /// round settles. With every witness answering it settles at once; otherwise it waits out both epochs.
+    function _answer(uint256 id, address[5] memory found, uint8 answers) internal {
+        address[5] memory ws = _witnessesOf(id);
+        for (uint256 i; i < 5; ++i) {
+            if (answers & (1 << i) == 0) continue;
+            bytes32 c = dm.commitment(id, ws[i], found[i], _salt(id, ws[i]));
+            vm.prank(ws[i]);
+            dm.commit(id, c);
+        }
+        if (answers != 31) _warpEpochs(1);
+        for (uint256 i; i < 5; ++i) {
+            if (answers & (1 << i) == 0) continue;
+            vm.prank(ws[i]);
+            dm.reveal(id, found[i], _salt(id, ws[i]));
+        }
+        if (answers != 31) _warpEpochs(1);
+        dm.settle(id);
+    }
+
+    /// `k` of the drawn witnesses (the first k) name `w`; the rest find no wallet.
+    function _naming(address w, uint256 k) internal pure returns (address[5] memory found) {
+        for (uint256 i; i < k; ++i) {
+            found[i] = w;
+        }
+    }
+
+    function _outcome(uint256 id) internal view returns (Domains.State state) {
+        (,,,, state,,,,,,,,,) = dm.roundOf(id);
+    }
+
+    /// Five witnesses enlisted, and `domain` bound to `wallet` by all five naming it.
+    function _bind(string memory domain, address wallet) internal returns (uint256 id, address[5] memory ws) {
+        if (dm.poolSize() < 5) _enlist(5);
+        id = _request(domain, wallet, claimant);
+        _draw(id, keccak256(abi.encode("seed", id)));
+        ws = _witnessesOf(id);
+        _answer(id, _naming(wallet, 5), 31);
+    }
+
+    function test_http_threeHonestWitnessesOfFiveBindTheDomain() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        assertEq(unb.balanceOf(claimant), 0, "the deposit is taken");
+        _draw(id, keccak256("three of five"));
+        address[5] memory ws = _witnessesOf(id);
+        for (uint256 i; i < 5; ++i) {
+            assertTrue(ws[i] != address(0) && ws[i] != claimant && ws[i] != siteWallet);
+        }
+        // Three find the wallet; one finds none; one doesn't answer.
+        _answer(id, _naming(siteWallet, 3), 15);
+        (address w, uint64 releaseAt, uint32 inception) = dm.siteOf(DOMAIN);
+        assertEq(w, siteWallet);
+        assertEq(releaseAt, dm.epoch() + ESCROW_WAIT);
+        assertEq(inception, 0, "an HTTP binding has no DNSSEC inception");
+        (bool http,,, bool checking, bool seasoned) = dm.bindingOf(DOMAIN);
+        assertTrue(http);
+        assertFalse(checking);
+        assertFalse(seasoned);
+        // The four that answered are paid; the one that didn't is paid nothing and loses nothing.
+        for (uint256 i; i < 4; ++i) {
+            assertEq(unb.balanceOf(ws[i]), _fee());
+        }
+        assertEq(unb.balanceOf(ws[4]), 0);
+        assertEq(dm.locked(ws[4]), 0);
+        assertEq(dm.locked(ws[3]), 0, "the one that found none is free at once");
+        assertEq(dm.locked(ws[0]), _stake(), "those who named it stay at stake through the window");
+        assertEq(unb.balanceOf(claimant), _deposit_() - 4 * _fee(), "the deposit comes back less the fees");
+        assertEq(dm.openOf(keccak256(bytes(DOMAIN))), 0);
+    }
+
+    function test_http_twoOfFiveDoNotBind() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("two of five"));
+        address[5] memory ws = _witnessesOf(id);
+        uint256 supply = unb.totalSupply();
+        _answer(id, _naming(siteWallet, 2), 31);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, address(0), "two of five bind nothing");
+        assertEq(unb.balanceOf(claimant), 0, "the deposit is lost");
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Done));
+        for (uint256 i; i < 5; ++i) {
+            assertEq(unb.balanceOf(ws[i]), _fee(), "every answer is paid");
+            assertEq(dm.locked(ws[i]), 0);
+        }
+        assertEq(supply - unb.totalSupply(), _deposit_() - 5 * _fee(), "the rest of the deposit burns");
+        // A request may be made again.
+        _request(DOMAIN, siteWallet, claimant);
+    }
+
+    function test_http_witnessesWhoNameAWalletTheSiteDoesNotAreOverturnedAndLoseTheirStake() public {
+        // The first five name a wallet the site never served (they are the liar's), and bind it.
+        (uint256 id, address[5] memory first) = _bind(DOMAIN, liar);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, liar);
+        uint256[5] memory before;
+        for (uint256 i; i < 5; ++i) {
+            before[i] = _filled(first[i]);
+        }
+        // Five fresh witnesses re-check; the first five can't be drawn again.
+        _enlist(5);
+        _payUnb(challenger, BOND_FLOOR * 1_000 / 10_000);
+        vm.prank(challenger);
+        uint256 rc = dm.recheck(DOMAIN);
+        (,,, bool checking,) = dm.bindingOf(DOMAIN);
+        assertTrue(checking);
+        assertEq(dm.payee(keccak256(bytes(DOMAIN))), address(0), "nothing is paid while it is re-checked");
+        _draw(rc, keccak256("recheck"));
+        address[5] memory second = _witnessesOf(rc);
+        for (uint256 i; i < 5; ++i) {
+            for (uint256 j; j < 5; ++j) {
+                assertTrue(second[i] != first[j], "a re-check draws fresh witnesses");
+            }
+        }
+        uint256 supply = unb.totalSupply();
+        // Four find no wallet at the path: the binding is overturned.
+        _answer(rc, _naming(liar, 1), 31);
+        (w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, address(0), "the binding is gone");
+        for (uint256 i; i < 5; ++i) {
+            assertEq(before[i] - _filled(first[i]), _stake(), "each first witness lost its stake");
+            assertEq(dm.locked(first[i]), 0);
+        }
+        uint256 taken = 5 * _stake();
+        uint256 deposit = BOND_FLOOR * 1_000 / 10_000;
+        assertEq(unb.balanceOf(challenger), deposit - 5 * _fee() + taken / 4, "the challenger's deposit back and a quarter");
+        assertEq(supply - unb.totalSupply(), taken - taken / 4, "the rest of the stake burns (R6.16)");
+        // Nothing is left to free: the stake is gone.
+        vm.expectRevert(Domains.Closed.selector);
+        dm.release(id);
+    }
+
+    function test_http_aRecheckThatAgreesPaysTheChallengersDepositToTheWitnesses() public {
+        (, address[5] memory first) = _bind(DOMAIN, siteWallet);
+        _enlist(5);
+        uint256 deposit = BOND_FLOOR * 1_000 / 10_000;
+        _payUnb(challenger, deposit);
+        vm.prank(challenger);
+        uint256 rc = dm.recheck(DOMAIN);
+        _draw(rc, keccak256("agrees"));
+        address[5] memory second = _witnessesOf(rc);
+        uint256[5] memory had;
+        for (uint256 i; i < 5; ++i) {
+            had[i] = unb.balanceOf(first[i]);
+        }
+        _answer(rc, _naming(siteWallet, 4), 31);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, siteWallet, "the binding stands");
+        assertEq(unb.balanceOf(challenger), 0);
+        uint256 each = (deposit - 5 * _fee()) / 5;
+        for (uint256 i; i < 5; ++i) {
+            assertEq(unb.balanceOf(second[i]), _fee());
+            assertEq(unb.balanceOf(first[i]) - had[i], each, "the rest to the first witnesses");
+            assertEq(dm.locked(first[i]), _stake(), "still at stake until the window passes");
+        }
+    }
+
+    function test_http_aDnssecProofOverridesAnHttpBindingDuringItsWindow() public {
+        _bind(DOMAIN, siteWallet);
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        (address w, uint64 releaseAt, uint32 inception) = dm.siteOf(DOMAIN);
+        assertEq(w, TestZone.SITE);
+        assertEq(inception, TestZone.INCEPTION);
+        assertEq(releaseAt, dm.epoch() + ESCROW_WAIT);
+        (bool http,,,, bool seasoned) = dm.bindingOf(DOMAIN);
+        assertFalse(http);
+        assertTrue(seasoned, "a DNSSEC owner is a full owner");
+        // A re-check of a binding that is gone is refused, and so is an HTTP request for a DNSSEC domain.
+        vm.expectRevert(Domains.NotBound.selector);
+        dm.recheck(DOMAIN);
+        _payUnb(claimant, _deposit_());
+        vm.prank(claimant);
+        vm.expectRevert(Domains.Proven.selector);
+        dm.requestDomain(DOMAIN, siteWallet);
+    }
+
+    function test_http_aDnssecProofOverridesAnHttpBindingAfterItsWindow() public {
+        _bind(DOMAIN, siteWallet);
+        _warpEpochs(ESCROW_WAIT + 1);
+        assertEq(dm.payee(keccak256(bytes(DOMAIN))), siteWallet);
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, TestZone.SITE);
+        assertEq(dm.payee(keccak256(bytes(DOMAIN))), address(0), "the DNSSEC wallet waits its own wait");
+    }
+
+    function test_http_aDnssecProofOverridesAPendingRequest() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("pending"));
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        _answer(id, _naming(siteWallet, 5), 31);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, TestZone.SITE, "a request settled after a DNSSEC proof binds nothing");
+        assertEq(unb.balanceOf(claimant), _deposit_() - 5 * _fee(), "and its deposit comes back");
+        address[5] memory ws = _witnessesOf(id);
+        for (uint256 i; i < 5; ++i) {
+            assertEq(dm.locked(ws[i]), 0);
+        }
+    }
+
+    function test_http_aloneNeverReleasesTheBacklog() public {
+        bytes32 h = keccak256(bytes(DOMAIN));
+        _accrueOn(_id("before"), DOMAIN);
+        assertEq(s.escrow(h), usd(3 ether));
+        _bind(DOMAIN, siteWallet);
+        (,, uint256 backlog,,) = dm.bindingOf(DOMAIN);
+        assertEq(backlog, usd(3 ether));
+        _accrueOn(_id("in-window"), DOMAIN);
+        assertEq(s.escrow(h), usd(6 ether), "during the window the share is held");
+        vm.expectRevert(Domains.TooEarly.selector);
+        dm.releaseEscrow(DOMAIN);
+        _warpEpochs(ESCROW_WAIT);
+        dm.releaseEscrow(DOMAIN);
+        assertEq(usdc.balanceOf(siteWallet), usd(3 ether), "what accrued after the binding");
+        assertEq(s.escrow(h), usd(3 ether), "the backlog stays");
+        vm.expectRevert(Domains.ZeroAmount.selector);
+        dm.releaseEscrow(DOMAIN);
+        _accrueOn(_id("after"), DOMAIN);
+        assertEq(usdc.balanceOf(siteWallet), usd(6 ether), "after the window, shares are paid as they are claimed");
+        assertEq(s.escrow(h), usd(3 ether));
+        // A DNSSEC proof releases the backlog under R4.14's wait.
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        _warpEpochs(ESCROW_WAIT);
+        dm.releaseEscrow(DOMAIN);
+        assertEq(usdc.balanceOf(TestZone.SITE), usd(3 ether));
+        assertEq(s.escrow(h), 0);
+    }
+
+    function test_http_executePriceAndHostsWaitForSeasoningOrDnssec() public {
+        string[] memory none = new string[](0);
+        string[] memory hosts = new string[](2);
+        hosts[0] = "api.shop.example";
+        hosts[1] = "cdn.shop-assets.example/v2/";
+        _bind(DOMAIN, siteWallet);
+        // A fee floor and a delisting at once.
+        vm.prank(siteWallet);
+        dm.setSitePolicy(DOMAIN, usd(0.02 ether), 0, true, none);
+        (uint256 floor,, bool delisted,) = dm.policyOf(DOMAIN);
+        assertEq(floor, usd(0.02 ether));
+        assertTrue(delisted);
+        // Not an execute price, nor hosts.
+        vm.prank(siteWallet);
+        vm.expectRevert(Domains.NotSeasoned.selector);
+        dm.setSitePolicy(DOMAIN, 0, usd(0.01 ether), false, none);
+        vm.prank(siteWallet);
+        vm.expectRevert(Domains.NotSeasoned.selector);
+        dm.setSitePolicy(DOMAIN, 0, 0, false, hosts);
+        // Nobody else sets it.
+        vm.prank(claimant);
+        vm.expectRevert(Domains.NotTheOwner.selector);
+        dm.setSitePolicy(DOMAIN, 0, 0, false, none);
+        // Once the binding has stood the seasoning period, both.
+        _warpEpochs(dm.SEASONING() - 1);
+        vm.prank(siteWallet);
+        vm.expectRevert(Domains.NotSeasoned.selector);
+        dm.setSitePolicy(DOMAIN, 0, usd(0.01 ether), false, hosts);
+        _warpEpochs(1);
+        vm.prank(siteWallet);
+        dm.setSitePolicy(DOMAIN, 0, usd(0.01 ether), false, hosts);
+        (, uint256 price,, string[] memory listed) = dm.policyOf(DOMAIN);
+        assertEq(price, usd(0.01 ether));
+        assertEq(listed.length, 2);
+        assertEq(listed[1], hosts[1]);
+    }
+
+    function test_http_aDnssecOwnerSetsAnExecutePriceAndHostsAtOnce() public {
+        string[] memory hosts = new string[](1);
+        hosts[0] = "api.shop.example";
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        vm.prank(TestZone.SITE);
+        dm.setSitePolicy(DOMAIN, 0, usd(0.01 ether), false, hosts);
+        (, uint256 price,,) = dm.policyOf(DOMAIN);
+        assertEq(price, usd(0.01 ether));
+    }
+
+    function test_http_aPolicyListsOnlyExactLowercaseHosts() public {
+        dm.claimEscrow(DOMAIN, TestZone.shop());
+        string[6] memory bad = ["*.shop.example", "API.shop.example", "shop..example", "", "shop.example/a b", ".shop.example"];
+        for (uint256 i; i < bad.length; ++i) {
+            string[] memory hosts = new string[](1);
+            hosts[0] = bad[i];
+            vm.prank(TestZone.SITE);
+            vm.expectRevert(Domains.BadHost.selector);
+            dm.setSitePolicy(DOMAIN, 0, 0, false, hosts);
+        }
+        string[] memory many = new string[](65);
+        for (uint256 i; i < 65; ++i) {
+            many[i] = "a.example";
+        }
+        vm.prank(TestZone.SITE);
+        vm.expectRevert(Domains.BadHost.selector);
+        dm.setSitePolicy(DOMAIN, 0, 0, false, many);
+    }
+
+    function test_http_anOverturnedOwnersPolicyGoesWithIt() public {
+        _bind(DOMAIN, liar);
+        vm.prank(liar);
+        dm.setSitePolicy(DOMAIN, usd(1 ether), 0, true, new string[](0));
+        _enlist(5);
+        _payUnb(challenger, BOND_FLOOR * 1_000 / 10_000);
+        vm.prank(challenger);
+        uint256 rc = dm.recheck(DOMAIN);
+        _draw(rc, keccak256("overturn policy"));
+        _answer(rc, _naming(liar, 0), 31);
+        (uint256 floor,, bool delisted,) = dm.policyOf(DOMAIN);
+        assertEq(floor, 0);
+        assertFalse(delisted, "an overturned owner's delisting goes with it");
+    }
+
+    /// The seed is the hash of a block the request fixes, past the block holding it: the claimer can't choose it, can't
+    /// know it when it asks, and gets the same witnesses whoever draws and whenever. Nobody can re-roll by waiting.
+    function test_http_theClaimerCannotPickItsWitnesses() public {
+        _enlist(9);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        uint64 b = _seedBlock(id);
+        assertEq(b, block.number + dm.SEED_DELAY(), "the seed block is fixed by the request");
+        // Before its seed block is mined there is nothing to draw from.
+        vm.roll(b);
+        vm.expectRevert(Domains.TooEarly.selector);
+        dm.draw(id);
+        vm.setBlockhash(b, keccak256("the seed block"));
+        uint256 snap = vm.snapshotState();
+        vm.roll(b + 1);
+        vm.prank(claimant);
+        dm.draw(id);
+        address[5] memory early = _witnessesOf(id);
+        vm.revertToState(snap);
+        // Drawn much later, by someone else, with the pool changed meanwhile: the same five.
+        _enlist(5);
+        vm.roll(b + 200);
+        vm.warp(block.timestamp + 1 hours);
+        vm.prank(relayer);
+        dm.draw(id);
+        address[5] memory late = _witnessesOf(id);
+        for (uint256 i; i < 5; ++i) {
+            assertEq(early[i], late[i], "whoever draws, whenever");
+        }
+        // A seed whose hash is gone ends the request and burns its deposit: waiting never re-rolls.
+        uint256 id2 = _request(DOMAIN_B, siteWallet, claimant);
+        vm.roll(_seedBlock(id2) + 8192);
+        dm.draw(id2);
+        assertEq(uint256(_outcome(id2)), uint256(Domains.State.Done));
+        assertEq(unb.balanceOf(claimant), 0);
+    }
+
+    /// Wallets enlisted after a request are never drawn for it, and a witness that leaves the list after seeing the seed
+    /// only takes itself out: it can't move anyone else in.
+    function test_http_witnessesEnlistedAfterTheRequestAreNeverDrawnForIt() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        address[] memory later = _enlist(20);
+        _draw(id, keccak256("late enlisters"));
+        address[5] memory ws = _witnessesOf(id);
+        for (uint256 i; i < 5; ++i) {
+            for (uint256 j; j < later.length; ++j) {
+                assertTrue(ws[i] != later[j]);
+            }
+        }
+    }
+
+    function testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys(bytes32 seed) public {
+        address[] memory ws = _enlist(8);
+        // The claimer and the wallet are witnesses themselves, and one witness is an agent key of the wallet's.
+        vm.prank(ws[0]);
+        dm.unenlist();
+        vm.prank(siteWallet);
+        s.authorizeAgent(ws[1], 1, 0);
+        uint256 id = _request(DOMAIN, siteWallet, ws[2]);
+        uint64 b = _seedBlock(id);
+        vm.roll(b + 1);
+        vm.setBlockhash(b, seed);
+        dm.draw(id);
+        address[5] memory drawn = _witnessesOf(id);
+        if (drawn[0] == address(0)) return; // too few left to draw: refunded
+        for (uint256 i; i < 5; ++i) {
+            assertTrue(drawn[i] != ws[0] && drawn[i] != ws[1] && drawn[i] != ws[2] && drawn[i] != siteWallet);
+            for (uint256 j; j < i; ++j) {
+                assertTrue(drawn[i] != drawn[j], "one bond, one witness");
+            }
+        }
+    }
+
+    function test_http_tooFewWitnessesEndsTheRequestWithTheDepositBack() public {
+        _enlist(4);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("too few"));
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Done));
+        assertEq(unb.balanceOf(claimant), _deposit_());
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, address(0));
+    }
+
+    function test_http_aWitnessCannotPutMoreOnTheLineThanItsBond() public {
+        _enlist(5);
+        // A drawn witness that leaves has no filled bond left to put on the line.
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("short"));
+        address[5] memory drawn = _witnessesOf(id);
+        vm.prank(drawn[0]);
+        s.leave();
+        vm.prank(drawn[0]);
+        vm.expectRevert(Domains.BondShort.selector);
+        dm.commit(id, bytes32(uint256(1)));
+    }
+
+    function test_http_sharesEarnedAfterTheBindingArePaidToItsWalletOnceTheWindowPasses() public {
+        bytes32 h = keccak256(bytes(DOMAIN));
+        _bind(DOMAIN, siteWallet);
+        assertEq(dm.payee(h), address(0));
+        _warpEpochs(ESCROW_WAIT);
+        assertEq(dm.payee(h), siteWallet);
+        _accrueOn(_id("paid"), DOMAIN);
+        assertEq(usdc.balanceOf(siteWallet), usd(3 ether));
+    }
+
+    function test_http_aRecheckIsOnlyForTheWindowAndABindingChangesHandsAfterIt() public {
+        (uint256 id, address[5] memory first) = _bind(DOMAIN, siteWallet);
+        // Its witnesses are at stake until the window passes, then anyone frees them.
+        vm.expectRevert(Domains.TooEarly.selector);
+        dm.release(id);
+        _payUnb(claimant, _deposit_());
+        vm.prank(claimant);
+        vm.expectRevert(Domains.InWindow.selector);
+        dm.requestDomain(DOMAIN, liar);
+        _warpEpochs(ESCROW_WAIT);
+        _payUnb(challenger, BOND_FLOOR * 1_000 / 10_000);
+        vm.prank(challenger);
+        vm.expectRevert(Domains.Closed.selector);
+        dm.recheck(DOMAIN);
+        dm.release(id);
+        for (uint256 i; i < 5; ++i) {
+            assertEq(dm.locked(first[i]), 0);
+        }
+        // After the window the file may have changed hands with the domain: a new request may bind another wallet.
+        vm.prank(claimant);
+        vm.expectRevert(Domains.AlreadyBound.selector);
+        dm.requestDomain(DOMAIN, siteWallet);
+        _enlist(5);
+        uint256 again = _request(DOMAIN, liar, claimant);
+        _draw(again, keccak256("moved"));
+        _answer(again, _naming(liar, 5), 31);
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, liar);
+    }
+
+    function test_http_onlyADrawnWitnessAnswersOnceAndRevealsWhatItCommitted() public {
+        _enlist(5);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        vm.expectRevert(Domains.NotDrawn.selector);
+        dm.commit(id, bytes32(0));
+        _draw(id, keccak256("rules"));
+        address[5] memory ws = _witnessesOf(id);
+        vm.prank(claimant);
+        vm.expectRevert(Domains.NotAWitness.selector);
+        dm.commit(id, bytes32(0));
+        vm.startPrank(ws[0]);
+        dm.commit(id, dm.commitment(id, ws[0], siteWallet, bytes32("s")));
+        vm.expectRevert(Domains.Answered.selector);
+        dm.commit(id, bytes32(0));
+        // No reveal until every witness has committed or the commit epoch is over: nobody copies another's answer.
+        vm.expectRevert(Domains.TooEarly.selector);
+        dm.reveal(id, siteWallet, bytes32("s"));
+        vm.stopPrank();
+        _warpEpochs(1);
+        vm.startPrank(ws[0]);
+        vm.expectRevert(Domains.BadReveal.selector);
+        dm.reveal(id, liar, bytes32("s"));
+        dm.reveal(id, siteWallet, bytes32("s"));
+        vm.stopPrank();
+        vm.prank(ws[1]);
+        vm.expectRevert(Domains.BadReveal.selector);
+        dm.reveal(id, siteWallet, bytes32("s"));
+        // Not settled before the reveal epoch is over.
+        vm.expectRevert(Domains.TooEarly.selector);
+        dm.settle(id);
+    }
+
+    function test_http_enlistingNeedsABondFilledToItsBase() public {
+        address w = _named("unbonded");
+        vm.prank(w);
+        vm.expectRevert(Domains.NotEligible.selector);
+        dm.enlist();
+        (address listed,) = _freshWallet("listed-only", 0);
+        vm.prank(listed);
+        vm.expectRevert(Domains.NotEligible.selector);
+        dm.enlist();
+        _postBond(listed, BOND_OPEN);
+        vm.prank(listed);
+        dm.enlist();
+        assertEq(dm.poolSize(), 1);
+    }
+
+    function test_http_onlyDomainsTakesAWitnessStakeAndPaysEscrow() public {
+        vm.expectRevert(LeanSettlement.NotAuthorized.selector);
+        s.payEscrow(keccak256(bytes(DOMAIN)), relayer, 1);
+        vm.prank(relayer);
+        vm.expectRevert(LeanSettlement.NotAuthorized.selector);
+        s.forfeit(contributor, 1, address(0), 0);
     }
 }
 

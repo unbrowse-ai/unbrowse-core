@@ -7,7 +7,9 @@ import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
 import {IUnbPool} from "../../src/lean/IUnbPool.sol";
 import {IIdentityRegistry} from "../../src/lean/Listings.sol";
-import {stakesFor} from "../utils/Stakes.sol";
+import {booksFor} from "../utils/Stakes.sol";
+import {RouteStakes} from "../../src/lean/RouteStakes.sol";
+import {Domains} from "../../src/lean/Domains.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 
 /// A deposit drawn by an EIP-3009 authorisation (spec §75.4): one call, no approval, and the account it credits is
@@ -25,9 +27,9 @@ contract DepositWithAuthorizationTest is Test {
         vm.warp(TestZone.T);
         usdc = new USDC(6);
         UNB unb = new UNB();
+        (RouteStakes st, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);
         s = new LeanSettlement(
-            usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("platform"), IUnbPool(address(0)), TestZone.anchors(), 14,
-            IIdentityRegistry(address(0)), stakesFor(address(this), 1 days)
+            usdc, unb, 1 days, 2 ether, 10 ether, 30, makeAddr("platform"), IUnbPool(address(0)), IIdentityRegistry(address(0)), st, dm
         );
         payer = vm.addr(PAYER_PK);
         usdc.faucet(payer, 100e6);

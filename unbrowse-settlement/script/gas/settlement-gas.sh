@@ -65,12 +65,16 @@ send "approve the pool's USDC" $K0 $USDC "approve(address,uint256)" $POOL $SEED_
 send "approve the pool's UNB" $K0 $UNB "approve(address,uint256)" $POOL $SEED
 send "seed the pool (addLiquidity, first)" $K0 $POOL "addLiquidity(uint256,uint256,uint256,address)" $SEED_USDC $SEED 0 $A0
 # The IANA root anchors and the 14-epoch escrow wait, as chain::ROOT_ANCHORS and chain::ESCROW_WAIT have them; the
-# constructor makes the DNSSEC verifier on them.
+# domain proofs' constructor makes the DNSSEC verifier on them.
 ANCHORS=0x00002b000100000e1000244f660802e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d00002b000100000e10002497280802683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16
-# The route stakes name the Settlement deployed straight after them: the deployer's next contract.
-NEXT=$(cast compute-address --nonce $(( $(cast nonce --rpc-url $RPC $A0) + 1 )) $A0 | awk '{print $NF}')
-STAKES=$(create "deploy RouteStakes (naming the next contract)" RouteStakes "constructor(address,uint64)" $NEXT 86400)
-SET=$(create "deploy LeanSettlement (and its DNSSEC verifier)" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64,address,address)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL $ANCHORS 14 0x0000000000000000000000000000000000000000 $STAKES)
+# The leak proof's verifier: SP1's mock shape on a local chain.
+VERIFIER=$(create "deploy the mock leak verifier" SP1MockVerifier)
+# The route stakes and the domain proofs name the Settlement deployed straight after them: the deployer's next
+# contract but one.
+NEXT=$(cast compute-address --nonce $(( $(cast nonce --rpc-url $RPC $A0) + 2 )) $A0 | awk '{print $NF}')
+STAKES=$(create "deploy RouteStakes (naming the contract after next)" RouteStakes "constructor(address,uint64,address,bytes32)" $NEXT 86400 $VERIFIER 0x$(printf '%064d' 0))
+DOMAINS=$(create "deploy Domains (and its DNSSEC verifier)" Domains "constructor(address,bytes,uint64,uint64)" $NEXT $ANCHORS 14 86400)
+SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,address,address,address)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL 0x0000000000000000000000000000000000000000 $STAKES $DOMAINS)
 [ "$(echo $SET | tr A-F a-f)" = "$(echo $NEXT | tr A-F a-f)" ] || { echo "Settlement isn't where the route stakes expect it" >&2; exit 1; }
 
 LISTINGS=$(cast call --rpc-url $RPC $SET "listings()(address)")
