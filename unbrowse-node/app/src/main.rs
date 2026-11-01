@@ -1344,7 +1344,7 @@ fn agent_new(args: &[String]) -> i32 {
         }
     };
     let _ = open_identity(keys.as_ref());
-    let (mut agent, setup) = match agents::create(keys.as_ref(), name, cap, days, store::load_settings().api_port) {
+    let (mut agent, setup) = match agents::create(keys.as_ref(), name, cap, days, store::api_port()) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{e}");
@@ -1365,6 +1365,107 @@ fn agent_new(args: &[String]) -> i32 {
     }
     println!("{setup}");
     0
+}
+
+/// `unbrowse-node agent token [index]`: the token of a live agent key, on its own line, for a program on this machine
+/// that starts the node and then talks to it as that agent (the SDKs' `start`): agent `index`, else the first key the
+/// node made itself (`agents::ensure_first`). Read from the root key, as `unb connect` reads it: the same owner's
+/// secret, so this tells nothing the owner's account couldn't already read. Exits 3 while there's no such key yet (a
+/// node starting for the first time makes its first one once its key is open).
+fn agent_token_cli(args: &[String]) -> i32 {
+    let index: Option<u32> = match args.first().map(|a| a.parse()) {
+        None => None,
+        Some(Ok(i)) => Some(i),
+        Some(Err(_)) => {
+            eprintln!("usage: unbrowse-node agent token [index]");
+            return 2;
+        }
+    };
+    let now = store::now();
+    let live: Vec<agents::Agent> = agents::list().into_iter().filter(|a| !a.revoked && a.expires > now).collect();
+    let Some(agent) = (match index {
+        Some(i) => live.iter().find(|a| a.index == i),
+        None => live.iter().find(|a| a.auto).or_else(|| live.first()),
+    }) else {
+        eprintln!("no live agent key{} yet: the node makes its first one once it has started", index.map(|i| format!(" {i}")).unwrap_or_default());
+        return 3;
+    };
+    let root = match root_store().and_then(|k| unbrowse_core::RootKey::load(k.as_ref()).map_err(|e| e.to_string())) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("couldn't read the node's root key: {e}");
+            return 1;
+        }
+    };
+    println!("{}", agents::token_of(&root, agent));
+    0
+}
+
+/// `unbrowse-node browser …`: the browser add-on, from a shell. The node needs it only to learn a page or to browse
+/// one by hand; everything else runs without it.
+///
+///   unbrowse-node browser [status] [--json]          whether the node has its browser, and which parts it lacks
+///   unbrowse-node browser install [--from <path>]    the browser program for this machine (from its release, or the
+///                                                    program or package at <path>) and, when there's no Chromium,
+///                                                    Chrome for Testing
+///   unbrowse-node browser remove [--chromium]        the browser program the node installed (and the Chrome for
+///                                                    Testing it downloaded)
+///   unbrowse-node browser fetch [on|off]             whether the node fetches the browser itself when something needs it
+fn browser_cli(args: &[String]) -> i32 {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let said = |r: Result<Vec<String>, String>| match r {
+        Ok(lines) => {
+            lines.iter().for_each(|l| println!("{l}"));
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    };
+    match words.as_slice() {
+        [] | ["status"] | ["status", "--json"] | ["--json"] => {
+            let v = browsers::view();
+            if words.contains(&"--json") {
+                println!("{}", serde_json::json!({ "state": v.state, "program": v.program, "chromium": v.using, "fetch": v.fetch, "missing": browsers::lacking(browsers::Need::Hands) }));
+                return 0;
+            }
+            println!("browser: {}", v.state);
+            println!("  program: {}", v.program.as_deref().unwrap_or("none"));
+            println!("  chromium: {}", v.using.as_deref().unwrap_or("none"));
+            println!("  fetches it when needed: {}", if v.fetch { "yes" } else { "no (unbrowse browser fetch on)" });
+            if v.state == "missing" {
+                println!("The node runs without it: search, call and the owner's commands work. Learning a page needs a Chromium, and browsing one by hand needs both: `{}` gets them.", browsers::INSTALL);
+            }
+            0
+        }
+        ["install"] => said(browsers::install(None)),
+        ["install", "--from", from] => said(browsers::install(Some(std::path::Path::new(from)))),
+        ["remove"] => said(browsers::remove(false)),
+        ["remove", "--chromium"] => said(browsers::remove(true)),
+        ["fetch"] => {
+            println!("{}", if browsers::fetch_allowed() { "on: the node fetches its browser the first time something needs it" } else { "off: a goal that needs the browser answers browser_missing until it's installed" });
+            0
+        }
+        ["fetch", on @ ("on" | "off")] => {
+            let mut s = store::load_settings();
+            s.fetch_browser = *on == "on";
+            match store::save_settings(&s) {
+                Ok(()) => {
+                    println!("{}", if s.fetch_browser { "on: the node fetches its browser the first time something needs it" } else { "off: the node never fetches its browser by itself" });
+                    0
+                }
+                Err(e) => {
+                    eprintln!("saving the setting: {e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: unbrowse-node browser [status [--json] | install [--from <path>] | remove [--chromium] | fetch [on|off]]");
+            2
+        }
+    }
 }
 
 /// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`), each with what is vesting,
@@ -2382,7 +2483,7 @@ fn owner_call(cmd: &str, body: serde_json::Value) -> Result<serde_json::Value, S
 /// The same, waiting up to `wait` for the answer.
 fn owner_call_within(cmd: &str, body: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
     let token = std::fs::read_to_string(store::home().join("owner.token")).map_err(|_| "start the node first (`unbrowse-node` or the app)".to_string())?;
-    let url = format!("http://127.0.0.1:{}/owner/{cmd}", store::load_settings().api_port);
+    let url = format!("http://127.0.0.1:{}/owner/{cmd}", store::api_port());
     let r = reqwest::blocking::Client::new()
         .post(url)
         .bearer_auth(token.trim())
@@ -2651,6 +2752,12 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("nodes") {
         std::process::exit(nodes_cli(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("token") {
+        std::process::exit(agent_token_cli(&args[3..]));
+    }
+    if args.get(1).map(String::as_str) == Some("browser") {
+        std::process::exit(browser_cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("cap") {
         std::process::exit(agent_cap_cli(&args[3..]));
     }
@@ -2719,7 +2826,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let port = store::load_settings().api_port;
+        let port = store::api_port();
         let owner_token = match api::owner_token() {
             Ok(t) => t,
             Err(e) => {
@@ -2738,11 +2845,10 @@ fn main() {
             net: std::sync::OnceLock::new(),
             share: share::Share::kept(&store::home()),
         });
-        // The browser walks and browsing launch: the one found, or Chrome for Testing downloaded when there's none.
+        // The browser walks and browsing launch, when there is one. None is fetched here: the browser is an add-on,
+        // fetched the first time something needs it (`browsers::ensure`) or by `unbrowse browser install`, and the
+        // node serves everything else without it.
         browsers::apply();
-        if browsers::current().is_none() {
-            browsers::download(node.clone());
-        }
         update::run(node.clone());
         // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
         // thread and nothing else holds for it.

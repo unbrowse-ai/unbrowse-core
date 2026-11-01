@@ -1,11 +1,13 @@
 """`unbrowse`: the one command the package installs. It opens the window and runs the node and its programs, which a
-release wheel carries: on a Mac as `unbrowse/Unbrowse.app`, the window with the node, `unb` and the browser beside it
-in Contents/MacOS; elsewhere the same four programs in `unbrowse/bin`. They are kept together because each looks for
-the next beside itself.
+release wheel carries: on a Mac as `unbrowse/Unbrowse.app`, the window with the node and `unb` beside it in
+Contents/MacOS; elsewhere the same programs in `unbrowse/bin`. They are kept together because each looks for the next
+beside itself. The browser is an add-on the node fetches when a goal first needs it, or `unbrowse browser install`
+fetches now: no install downloads it.
 
   unbrowse app                    open the window (it starts the node when none is running)
   unbrowse start                  run the node without the window
   unbrowse agent|vault|wallet|share|sign-in|max-fetch|auto-stake ...  the node's own commands
+  unbrowse browser install|status|remove|fetch on|off  the browser add-on: get it, see it, take it away, or let the node fetch it
   unbrowse update [channel ...] | unbrowse restart  check for a newer release now, or restart the running node
   unbrowse skill [dir]            put the agent skill in dir (default ~/.claude/skills/unbrowse)
   unbrowse where                  where the programs are
@@ -23,7 +25,7 @@ from typing import List, Optional, Tuple
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
-    "agent", "auto-stake", "chain", "max-fetch", "network", "nodes", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
+    "agent", "auto-stake", "browser", "chain", "max-fetch", "network", "nodes", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
     "vault", "wallet",
 }
 WINDOWS = sys.platform == "win32"
@@ -32,7 +34,10 @@ USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <pag
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
        unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse max-fetch [usdc] | unbrowse auto-stake [on <unb> | off] | unbrowse nodes [grant]
        unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]
-       unbrowse skill [dir] | unbrowse where"""
+       unbrowse browser [status] | unbrowse browser install [--from <path>] | unbrowse browser remove [--chromium] | unbrowse browser fetch on|off
+       unbrowse skill [dir] | unbrowse where
+The node runs without a browser: search, call and whoami need none. Learning a page or browsing one needs it, and the
+node fetches it then (unless `unbrowse browser fetch off`), or `unbrowse browser install` gets it now."""
 
 
 def exe(program: str) -> str:

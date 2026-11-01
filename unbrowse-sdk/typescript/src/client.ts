@@ -2,7 +2,8 @@ import { Browser, type BrowserOptions } from "./browser.js";
 import { primitiveRequest, type AgentPrimitives, type PrimitiveArgs, type PrimitiveResult } from "./generated.js";
 import type * as W from "./generated.js";
 import { DEFAULT_NODE, errorFor, env, send, trimBase, type Line } from "./http.js";
-import type { BrowseReply, CallOptions, CallResult, Card, Cut, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
+import type { StartOptions } from "./start.js";
+import type { BrowseReply, CallOptions, CallResult, Capabilities, Card, Cut, DoOptions, DoResult, Json, LearnedRoute, Login, NetworkSkipped, Report, ReportResult, Reputation, Route, RouteFailure, Truncated, Whoami } from "./types.js";
 
 /** `do` may walk a page, and a call may heal by walking it again: both can take minutes. */
 const DEFAULT_TIMEOUT_MS = 330_000;
@@ -21,7 +22,21 @@ export type UnbrowseNodeOptions = {
    * drawn fresh for this client; pass the same name to pick up a page another client of yours opened.
    */
   session?: string;
+  /**
+   * Node.js only: start the node on this machine on the first request, when none answers (or no token is given), as
+   * `Unbrowse.start()` does with these options; `close()` stops it again. Off by default.
+   */
+  autoStart?: boolean | StartOptions;
 };
+
+/** The node process a client started (`Unbrowse.start`), which `close()` stops. @internal */
+export type Started = { stop(): Promise<void> };
+
+// Loaded only when a node is started: it is Node.js's alone, and a page built on this client never loads it.
+const START = "./start.js";
+async function starter(): Promise<typeof import("./start.js")> {
+  return import(/* @vite-ignore */ START);
+}
 
 // The converters below read the node's wire records (generated.ts, from agent-api.json) into this package's camel
 // case. They take the wire types, so a field the node renames or drops fails to compile here rather than reading as
@@ -114,10 +129,14 @@ function toLearned(r: W.LearnedRoute): LearnedRoute {
  * node learns from every step.
  */
 export class UnbrowseNode {
-  readonly baseUrl: string;
+  baseUrl: string;
   /** The browsing session this client's pages belong to (`session` in the options). */
   readonly session: string;
   private line: Line;
+  private started: Started | null = null;
+  private autoStart: StartOptions | null;
+  private starting: Promise<void> | null = null;
+  private caps: Promise<Capabilities> | null = null;
 
   constructor(opts: UnbrowseNodeOptions = {}) {
     this.baseUrl = trimBase(opts.baseUrl ?? env("UNBROWSE_NODE") ?? DEFAULT_NODE);
@@ -128,10 +147,61 @@ export class UnbrowseNode {
       timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
     };
+    // The address goes to the start only when it was named: else the start finds it from the home and port it's given.
+    const { autoStart, baseUrl, ...rest } = opts;
+    const named = baseUrl ?? env("UNBROWSE_NODE");
+    this.autoStart = autoStart ? { ...rest, ...(named && { baseUrl: named }), ...(typeof autoStart === "object" ? autoStart : {}) } : null;
+  }
+
+  /**
+   * Node.js only. The node on this machine, started when none is running: the `unbrowse-node` program the package
+   * brought (or `UNBROWSE_BIN`'s, or `program`), with no window, waited for until it answers, and an agent token read
+   * from it when none is given. No browser is needed: the node serves search, calls and whoami without one. `close()`
+   * stops a node this started and leaves one that was running already. Without a node program, it says how to get one.
+   */
+  static async start(opts: StartOptions = {}): Promise<UnbrowseNode> {
+    return (await starter()).start(opts);
+  }
+
+  /** @internal Takes over the node `start` found or started. */
+  adopt(baseUrl: string, token: string | undefined, started: Started | null) {
+    this.baseUrl = trimBase(baseUrl);
+    this.line = { ...this.line, baseUrl: this.baseUrl, token: token ?? this.line.token };
+    this.started = started;
+    this.caps = null;
+  }
+
+  /** Stops the node this client started (`start`, `autoStart`); a node that was running already is left running. */
+  async close(): Promise<void> {
+    const s = this.started;
+    this.started = null;
+    if (s) await s.stop();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
+  /** Starts the node once, the first time a request needs it, when `autoStart` says to. */
+  private async ensureStarted(): Promise<void> {
+    if (!this.autoStart || this.started) return;
+    this.starting ??= (async () => {
+      // A token given in the options goes with it; one in the environment is for bring to weigh (it may be another node's).
+      const opts: StartOptions = { ...this.autoStart, fetch: this.line.fetch };
+      const found = await (await starter()).bring(opts);
+      this.adopt(found.baseUrl, found.token, found.started);
+    })();
+    try {
+      await this.starting;
+    } catch (e) {
+      this.starting = null;
+      throw e;
+    }
   }
 
   /** @internal */
   async request(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<any> {
+    await this.ensureStarted();
     if (!this.line.token) {
       throw errorFor(
         "no agent token: pass { token } or set UNBROWSE_AGENT_TOKEN (Unbrowse app, Wallet, New agent key)",
@@ -150,7 +220,24 @@ export class UnbrowseNode {
 
   /** Which agent key this client holds, and the node it's live on. A cheap way to check the setup. */
   async whoami(): Promise<Whoami> {
-    return this.primitive("unbrowse_whoami", {});
+    const r = await this.primitive("unbrowse_whoami", {});
+    return {
+      agent: r.agent,
+      address: r.address,
+      node: r.node,
+      ...(r.browser !== undefined && { browser: r.browser }),
+      ...(typeof r.browser_fetch === "boolean" && { browserFetch: r.browser_fetch }),
+    };
+  }
+
+  /**
+   * What the node can do now: whether it has its browser (`present`, `missing`, `installing`, or `unknown` for a node
+   * from before the browser was optional), whether it fetches it itself when a goal needs it, and whether it takes
+   * `do`'s `browser` option. Search and calls never need the browser; learning a page and driving one do.
+   */
+  async capabilities(): Promise<Capabilities> {
+    const w = await this.whoami();
+    return { browser: w.browser ?? "unknown", fetchesBrowser: w.browserFetch === true, browserOption: w.browser !== undefined };
   }
 
   /**
@@ -187,7 +274,21 @@ export class UnbrowseNode {
    * answered as it failed, never retried another way: read `result.retry`.
    */
   async do<T = Json>(goal: string, opts: DoOptions = {}): Promise<DoResult<T>> {
-    const r = await this.primitive("unbrowse_do", { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session }, opts.signal);
+    if (opts.browser === "never") {
+      // A node from before the option reads past it and may open its browser: "never" isn't sent where it can't hold.
+      this.caps ??= this.capabilities().catch((e) => {
+        this.caps = null;
+        throw e;
+      });
+      if (!(await this.caps).browserOption) {
+        throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
+      }
+    }
+    const r = await this.primitive(
+      "unbrowse_do",
+      { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }) },
+      opts.signal,
+    );
     const routeFailed = toFailure(r.route_failed);
     if (r.how === "browse") return { how: "browse", site: r.site ?? "", page: r.page ?? "", why: r.why ?? "", routeFailed, networkSkipped: toSkipped(r.network_skipped) };
     if (r.how === "network") {

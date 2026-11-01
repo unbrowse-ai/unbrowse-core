@@ -411,6 +411,24 @@ class Whoami:
     """The agent key's address on the chain."""
     node: str
     """The node's name."""
+    browser: Optional[str] = None
+    """Whether the node has its browser: ``present``, ``missing`` or ``installing``. None from a node from before the
+    browser was optional."""
+    browser_fetch: Optional[bool] = None
+    """Whether the node fetches its browser itself the first time a goal needs it. None from an older node."""
+
+
+@dataclass
+class Capabilities:
+    """What the node can do now (``capabilities()``)."""
+
+    browser: str
+    """``present``, ``missing``, ``installing``, or ``unknown`` for a node from before the browser was optional (which
+    always had one beside it)."""
+    fetches_browser: bool
+    """Whether the node fetches the browser itself the first time a goal needs it."""
+    browser_option: bool
+    """Whether the node takes ``do``'s ``browser`` option, and so honours ``"never"``."""
 
 
 @dataclass
