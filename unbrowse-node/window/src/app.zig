@@ -445,6 +445,20 @@ pub const App = struct {
         return if (a.store.get(.chain_status)) |ch| ch.@"error" else null;
     }
 
+    /// Whether the node runs on its own devnet: the only chain with a faucet and a "local chain" to speak of.
+    pub fn devnet(a: *App) bool {
+        return if (a.store.get(.chain_status)) |ch| std.mem.eql(u8, ch.network, "devnet") else true;
+    }
+
+    /// Why the money isn't up, as the Wallet and Home screens say it: the devnet's local chain, or a live network's
+    /// payments (Wallet.tsx `notUp`).
+    pub fn chainDownWord(a: *App) []const u8 {
+        const ch = a.store.get(.chain_status) orelse return "Starting";
+        if (a.devnet()) return if (ch.@"error" != null) "The local chain didn't start" else "Starting the local chain…";
+        if (ch.settlement_missing) return "Payments aren't open on this network yet";
+        return if (ch.@"error" != null) "Payments offline" else "Connecting to the network…";
+    }
+
     /// The node's state in a word, as the sidebar's card says it.
     pub fn stateWord(a: *App) []const u8 {
         if (a.store.conn == .down) return "Not reachable";

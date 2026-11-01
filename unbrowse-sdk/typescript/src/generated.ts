@@ -118,7 +118,14 @@ export type Card = {
   cvv: string;
   name: string;
 };
-export type ChainStatus = { up: boolean; error: string | null; rpc: string; network: string; deployment: Deployment | null };
+export type ChainStatus = {
+  up: boolean;
+  error: string | null;
+  rpc: string;
+  network: string;
+  deployment: Deployment | null;
+  settlement_missing: boolean;
+};
 export type Checked = { route: string; entry: string; claim: string | null; stake: RouteStake };
 export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };
 export type Delegation = {
