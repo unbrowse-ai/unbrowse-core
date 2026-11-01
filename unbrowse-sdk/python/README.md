@@ -282,7 +282,7 @@ from unbrowse.local import owner_token
 
 owner = UnbrowseOwner(token=owner_token())  # or UNBROWSE_OWNER_TOKEN
 
-new = owner.agent_create("claude", cap_unb=5, days=30)  # spends up to 5 USDC an epoch
+new = owner.agent_create("claude", cap_usdc=5, days=30)  # spends up to 5 USDC a day
 # new["setup"] carries the agent's token and is shown once: hand it to the agent.
 owner.set_max_fetch(0.1)  # the most the node pays to fetch one route, in USDC
 

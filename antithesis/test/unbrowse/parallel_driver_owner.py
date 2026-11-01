@@ -67,7 +67,7 @@ def caller_action(name):
     if kind == "agent_create":
         import re
 
-        status, made = N.owner(name, "agent_create", {"name": f"workload-{get_random() % 1000}", "cap_unb": random_choice([0.5, 5.0, 50.0]), "days": 365})
+        status, made = N.owner(name, "agent_create", {"name": f"workload-{get_random() % 1000}", "cap_usdc": random_choice([0.5, 5.0, 50.0]), "days": 365})
         found = re.search(r"UNBROWSE_AGENT_TOKEN=(\S+)", made.get("setup", "")) if status == 200 and isinstance(made, dict) else None
         if found:
             token = found.group(1)

@@ -310,13 +310,13 @@ struct NewAgent {
 
 /// Creates the key and, once the owner has signed in, sets its cap and expiry on the chain (authorizeAgent), so the
 /// contract enforces them too. A local node writes nothing to the chain: signing in grants it (`agents::keep_granted`).
-async fn agent_create(node: St<'_>, name: String, cap_unb: f64, days: u64) -> Result<NewAgent, String> {
-    let (mut agent, setup) = agents::create(node.key()?, &name, cap_unb, days, node.info.api_port)?;
+async fn agent_create(node: St<'_>, name: String, cap_usdc: f64, days: u64) -> Result<NewAgent, String> {
+    let (mut agent, setup) = agents::create(node.key()?, &name, cap_usdc, days, node.info.api_port)?;
     if link::signed_in(node).is_none() {
         let _ = node.events.emit("activity", ());
         return Ok(NewAgent { agent, setup });
     }
-    match chain::authorize(&node.chain, node.key()?, agent.index, cap_unb, agent.expires).await {
+    match chain::authorize(&node.chain, node.key()?, agent.index, cap_usdc, agent.expires).await {
         Ok(tx) => {
             agents::set_tx(agent.index, &tx);
             agent.tx = Some(tx);
@@ -1354,7 +1354,7 @@ async fn board(node: St<'_>) -> Result<Vec<chain::BoardRow>, String> {
     chain::board(&node.chain).await
 }
 
-/// `unbrowse-node agent new <name> [cap_unb] [days]`: a key for an agent on a machine where no
+/// `unbrowse-node agent new <name> [cap_usdc] [days]`: a key for an agent on a machine where no
 /// one clicks Wallet, made from the same root key and authorised on the chain the same way. Prints the setup once.
 fn agent_new(args: &[String]) -> i32 {
     let Some(name) = args.first() else {
@@ -1606,7 +1606,7 @@ fn agent_cap_cli(args: &[String]) -> i32 {
     };
     match owner_call("agent_set_cap", serde_json::json!({ "index": index, "cap_usdc": cap })) {
         Ok(a) => {
-            println!("{}: {} USDC an epoch, kept at every renewal and granted on the chain", a["name"].as_str().unwrap_or_default(), a["cap_unb"]);
+            println!("{}: {} USDC an epoch, kept at every renewal and granted on the chain", a["name"].as_str().unwrap_or_default(), a["cap_usdc"]);
             0
         }
         Err(e) => {

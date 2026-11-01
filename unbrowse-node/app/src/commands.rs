@@ -325,12 +325,24 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     OwnerCommand {
         name: "agent_create",
         description: "Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once.",
-        input: || args(json!({ "name": s(), "cap_unb": num(), "days": { "type": "integer" } }), &["name", "cap_unb", "days"]),
+        input: || {
+            args(
+                json!({ "name": s(), "cap_usdc": num(), "days": { "type": "integer" },
+                    "cap_unb": { "type": "number", "description": "@deprecated The same cap as cap_usdc, under its name from before fees were USDC: send cap_usdc." } }),
+                &["name", "cap_usdc", "days"],
+            )
+        },
         returns: || r("NewAgent"),
         web: Web::Sent,
         sdk_ts: "createAgent",
         sdk_py: "agent_create",
-        run: |node, a| Box::pin(async move { out(agent_create(node, arg(a, "name")?, arg(a, "cap_unb")?, arg(a, "days")?).await?) }),
+        // A client from before the rename sends only `cap_unb`: the same amount, taken the same way.
+        run: |node, a| {
+            Box::pin(async move {
+                let cap = arg::<Option<f64>>(a, "cap_usdc")?.or(arg::<Option<f64>>(a, "cap_unb")?).ok_or_else(|| OwnerError::Failed("cap_usdc: the key's cap a day, in USDC".into()))?;
+                out(agent_create(node, arg(a, "name")?, cap, arg(a, "days")?).await?)
+            })
+        },
     },
     OwnerCommand {
         name: "agent_revoke",
@@ -1407,7 +1419,7 @@ mod tests {
             ("delete_route", json!({ "id": "dropped" })),
             ("activity", json!({ "limit": 5 })),
             ("agents_list", json!({})),
-            ("agent_create", json!({ "name": "second", "cap_unb": 2.5, "days": 7 })),
+            ("agent_create", json!({ "name": "second", "cap_usdc": 2.5, "days": 7 })),
             ("agent_revoke", json!({ "index": 0 })),
             ("agent_set_cap", json!({ "index": 1, "cap_usdc": 20.0 })),
             ("earn_from_use", json!({ "on": true, "budget_unb": 1000.0 })),

@@ -70,7 +70,7 @@ def main():
             if N.agents(name):
                 continue
             once(f"deposit:{name}", lambda: must(name, "deposit", {"amount": DEPOSIT}))
-            made = must(name, "agent_create", {"name": "workload", "cap_unb": CAP, "days": 365})
+            made = must(name, "agent_create", {"name": "workload", "cap_usdc": CAP, "days": 365})
             # The token is shown once, in the setup lines an agent is given (agents.rs `create`).
             token = re.search(r"UNBROWSE_AGENT_TOKEN=(\S+)", made["setup"]).group(1)
             a = made["agent"]

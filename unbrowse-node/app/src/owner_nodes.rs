@@ -69,11 +69,11 @@ pub async fn grant(node: St<'_>) -> Result<Grant, String> {
     let mut calls = Vec::new();
     for a in agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now()) {
         let agent: Address = a.address.parse().map_err(|_| format!("{}'s address doesn't read", a.name))?;
-        if covers(chain::grant_of(&node.chain, w, agent).await?, a.cap_unb, a.expires) {
+        if covers(chain::grant_of(&node.chain, w, agent).await?, a.cap_usdc, a.expires) {
             continue;
         }
-        let (to, data) = chain::authorize_call(&node.chain, agent, a.cap_unb, a.expires)?;
-        calls.push(Call { to: format!("{to:#x}"), data: format!("{data}"), what: format!("Lets {} on this node pay up to {} USDC an epoch from your wallet's deposit", a.name, a.cap_unb) });
+        let (to, data) = chain::authorize_call(&node.chain, agent, a.cap_usdc, a.expires)?;
+        calls.push(Call { to: format!("{to:#x}"), data: format!("{data}"), what: format!("Lets {} on this node pay up to {} USDC an epoch from your wallet's deposit", a.name, a.cap_usdc) });
     }
     let deposit_usdc = chain::spendable_usdc(&node.chain, w).await?;
     Ok(Grant { wallet: w.to_checksum(None), settlement: format!("{:#x}", d.settlement), deposit_usdc, calls })
@@ -92,11 +92,11 @@ pub async fn page_grants(node: St<'_>, wallet: Option<Address>) -> Vec<link::Pag
     for a in agents::list().into_iter().filter(|a| !a.revoked && a.expires > store::now()) {
         let Ok(agent) = a.address.parse::<Address>() else { continue };
         if let Some(w) = wallet {
-            if chain::grant_of(&node.chain, w, agent).await.is_ok_and(|g| covers(g, a.cap_unb, a.expires)) {
+            if chain::grant_of(&node.chain, w, agent).await.is_ok_and(|g| covers(g, a.cap_usdc, a.expires)) {
                 continue;
             }
         }
-        out.push(link::PageGrant { chain_id: d.chain_id, settlement: format!("{:#x}", d.settlement), agent: agent.to_checksum(None), cap_units: d.usdc_units(a.cap_unb).to_string(), expiry: a.expires });
+        out.push(link::PageGrant { chain_id: d.chain_id, settlement: format!("{:#x}", d.settlement), agent: agent.to_checksum(None), cap_units: d.usdc_units(a.cap_usdc).to_string(), expiry: a.expires });
     }
     out
 }

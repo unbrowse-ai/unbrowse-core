@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.parse
+import warnings
 from typing import Any, Dict, Iterator, Optional, Tuple
 
 from . import _generated as wire
@@ -49,6 +50,17 @@ class UnbrowseOwner(OwnerCommands):
     def address(self) -> str:
         """This node's own address alone: where to send it gas (``identity``)."""
         return self.identity()["address"]
+
+    def agent_create(self, name: str, cap_usdc: Optional[float] = None, days: Optional[int] = None, cap_unb: Optional[float] = None) -> wire.NewAgent:  # type: ignore[override]
+        """Make an agent key: ``cap_usdc`` is the most it spends a day, in USDC, and ``days`` how long it lasts. Its setup
+        is answered once. ``cap_unb`` is the same cap under its old name, deprecated."""
+        if cap_unb is not None:
+            warnings.warn("agent_create(cap_unb=...) is deprecated: pass cap_usdc (the amount is USDC)", DeprecationWarning, stacklevel=2)
+        cap = cap_usdc if cap_usdc is not None else cap_unb
+        if cap is None or days is None:
+            raise TypeError("agent_create needs name, cap_usdc and days")
+        # The cap goes under its old name too, the one a node from before the rename reads; the amount is USDC either way.
+        return self.command("agent_create", {"name": name, "cap_usdc": cap, "cap_unb": cap, "days": days})
 
     def set_max_fetch(self, usdc: float) -> wire.Settings:
         """Set the most the node pays, in USDC, to fetch one route another contributor lists (0 uses only free routes and

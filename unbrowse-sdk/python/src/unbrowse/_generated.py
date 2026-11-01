@@ -30,7 +30,10 @@ class _AgentRequired(TypedDict):
     index: int
     name: str
     address: str
+    cap_usdc: float
+    """The most the key spends a day, in USDC."""
     cap_unb: float
+    """@deprecated The same as cap_usdc, under its name from before fees were USDC."""
     expires: int
     created: int
     revoked: bool
@@ -134,6 +137,7 @@ class _CallResultRequired(TypedDict):
     error: Optional[str]
     paid_usdc: Optional[float]
     paid_unb: Optional[float]
+    """@deprecated The same as paid_usdc, under its name from before fees were USDC."""
     possible_commit: bool
     retry: Optional[Retry]
     truncated: Optional[Truncated]
@@ -1365,9 +1369,9 @@ class OwnerCommands:
         """Moves the devnet's clock one epoch forward."""
         return self.command("advance_day")
 
-    def agent_create(self, name: str, cap_unb: float, days: int) -> NewAgent:
+    def agent_create(self, name: str, cap_usdc: float, days: int, cap_unb: Optional[float] = None) -> NewAgent:
         """Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once."""
-        return self.command("agent_create", {"name": name, "cap_unb": cap_unb, "days": days})
+        return self.command("agent_create", _args({"name": name, "cap_usdc": cap_usdc, "days": days}, cap_unb=cap_unb))
 
     def agent_revoke(self, index: int) -> Agent:
         """Revokes an agent key here at once, then on the chain."""
