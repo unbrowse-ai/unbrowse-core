@@ -29,8 +29,8 @@ fn in(v: View, kind: []const u8) bool {
 
 fn kindWord(kind: []const u8) []const u8 {
     const words = [_][2][]const u8{
-        .{ "call", "Route call" }, .{ "approval", "Approval" }, .{ "deposit", "Deposit" },  .{ "withdraw", "Withdrawal" },
-        .{ "bond", "Bond" },       .{ "pledge", "Bond" },       .{ "claim", "Claim" },      .{ "list", "Listing" },
+        .{ "call", "Route call" },    .{ "approval", "Approval" },  .{ "deposit", "Balance" },         .{ "withdraw", "Withdrawal" },
+        .{ "bond", "Security hold" }, .{ "pledge", "Security hold" }, .{ "claim", "Usage collected" }, .{ "list", "Listing" },
         .{ "learn", "Learning" },  .{ "key", "Agent key" },     .{ "vault", "Vault" },
     };
     for (words) |w| if (std.mem.eql(u8, w[0], kind)) return w[1];
@@ -73,7 +73,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (in(v, r.kind)) rows.append(fa, r) catch {};
     }
     {
-        const h = look.header(c, "Activity", "Everything this node did: route calls with how they went, what moved on the chain with its transaction, what it learned. A call that failed is never charged.");
+        const h = look.header(c, "Activity", "Everything this node did: route calls with how they went, money that moved with its reference, what it learned. A call that failed is never charged.");
         defer h.end();
         if (look.secondary(c, "Export CSV", .{ .size = .md, .disabled = rows.items.len == 0 })) exportCsv(a, rows.items, v);
     }
@@ -130,7 +130,7 @@ fn row(a: *App, c: *ui.Context, r: types.Activity) void {
         const cell = look.cellBox(c, cols[1]);
         defer cell.end();
         ui.text(c, r.what, .{ .size = 13, .weight = .medium });
-        ui.text(c, c.print("{s} on {s}{s}{s}", .{ r.who, r.site, if (r.tx != null) " " else "", if (r.tx) |tx| fmt.short(fa, tx) else "" }), .{ .size = 11.5, .color = x.text3 });
+        ui.text(c, c.print("{s} on {s}{s}{s}", .{ r.who, r.site, if (r.tx != null) " Ref. " else "", if (r.tx) |tx| fmt.short(fa, tx) else "" }), .{ .size = 11.5, .color = x.text3 });
         if (r.note) |n| ui.text(c, n, .{ .size = 11.5, .color = x.text2 });
     }
     {

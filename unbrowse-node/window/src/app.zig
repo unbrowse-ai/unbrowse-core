@@ -15,7 +15,7 @@ const hands_mod = @import("hands.zig");
 const Res = types.Res;
 
 pub const Screen = enum { node, live, hands, routes, wallet, vault, access, activity, board, settings };
-pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Wallet", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
+pub const screen_labels = [_][]const u8{ "Node", "Live", "Browser", "My routes", "Money", "Vault", "Agent access", "Activity", "Leaderboard", "Settings" };
 
 pub const Dialog = enum { none, run_route, list_route, delete_route, move, new_key, revoke, add_login, remove_login, forget_session, pricing, code_key, restore_key, import_logins, import_session };
 pub const Move = enum { faucet, deposit, withdraw, bond, unbond };
@@ -87,6 +87,16 @@ pub const App = struct {
     /// The verifying-by-use budget as the owner types it, seeded once from the node's settings.
     auto_stake_field: ui.TextBuffer = .{},
     auto_stake_seeded: bool = false,
+    /// The Money screen's Advanced fold, and Settings' Security fold: closed until the owner opens them.
+    money_advanced: bool = false,
+    security_open: bool = false,
+    settings_advanced: bool = false,
+    /// "Already have USDC?" opened on the Money screen: the node's address to send it to.
+    money_own: bool = false,
+    /// The balance last read, and a rise in it ("Funds arrived"): how much and when, shown for a minute.
+    money_seen: f64 = -1,
+    money_arrived: f64 = 0,
+    money_arrived_at: f64 = 0,
 
     pub fn init(a: *App, gpa: std.mem.Allocator, io: ?std.Io, net: ?*@import("api.zig").Net) void {
         a.* = .{
@@ -122,16 +132,16 @@ pub const App = struct {
 
     fn wants(s: Screen) []const Res {
         return switch (s) {
-            .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list, .funding, .link_status },
+            .node => &.{ .routes, .sites, .activity, .wallet, .agents_spend, .agents_list, .money, .link_status },
             .live => &.{.routes},
             .hands => &.{.hands},
             .routes => &.{ .routes, .routes_on_chain, .agents_list, .wallet, .share_status },
             .activity => &.{.activity},
             .access => &.{.agents_list},
-            .wallet => &.{ .wallet, .agents_list, .agents_spend, .link_status, .earnings, .owner_nodes },
+            .wallet => &.{ .money, .wallet, .agents_list, .agents_spend, .link_status, .earnings, .owner_nodes },
             .vault => &.{ .sessions, .vault_list },
             .board => &.{ .board, .entries, .wallet },
-            .settings => &.{ .browsers, .update_status },
+            .settings => &.{ .browsers, .update_status, .link_status },
         };
     }
 
@@ -450,7 +460,17 @@ pub const App = struct {
         return if (a.store.get(.chain_status)) |ch| std.mem.eql(u8, ch.network, "devnet") else true;
     }
 
-    /// Why the money isn't up, as the Wallet and Home screens say it: the devnet's local chain, or a live network's
+    /// The header's word for payments (App.tsx's badge): test mode on the devnet, none while a live network's payments
+    /// run, and why when they don't.
+    pub fn paymentsWord(a: *App) ?[]const u8 {
+        const ch = a.store.get(.chain_status) orelse return "Starting";
+        if (a.devnet()) return if (ch.up) "Test mode" else if (ch.@"error" != null) "Payments offline" else "Starting";
+        if (ch.up) return null;
+        if (ch.settlement_missing) return "Payments not open yet";
+        return if (ch.@"error" != null) "Payments offline" else "Starting";
+    }
+
+    /// Why the money isn't up, as the Money and Home screens say it: the devnet's local chain, or a live network's
     /// payments (Wallet.tsx `notUp`).
     pub fn chainDownWord(a: *App) []const u8 {
         const ch = a.store.get(.chain_status) orelse return "Starting";
@@ -463,7 +483,7 @@ pub const App = struct {
     pub fn stateWord(a: *App) []const u8 {
         if (a.store.conn == .down) return "Not reachable";
         if (a.paused()) return "Paused";
-        if (a.chainError() != null) return "Chain unavailable";
+        if (a.chainError() != null) return "Payments offline";
         return "Online";
     }
 
