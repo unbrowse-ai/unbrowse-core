@@ -67,10 +67,10 @@ impl Share {
         }
     }
 
-    /// Keeps a listing this node checked, the newest version of each entry.
+    /// Keeps a listing this node checked, the newest version of each entry (its body's, `SignedListing::entry`).
     pub fn saw(&self, p: &listing::Proven) {
         let mut all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
-        let id = chain::entry_id(&p.listing.route_id);
+        let id = p.listing.entry();
         if all.get(&id).is_none_or(|k| k.listing.version <= p.listing.version) {
             all.insert(id, p.clone());
         }
@@ -178,7 +178,13 @@ pub async fn still_listed(node: &Node, route: &store::Route) -> Result<(), NotRu
             node.share.saw_live(entry, Instant::now());
             Ok(())
         }
-        Ok(_) => {
+        // No claim has credited the body's entry yet, so nothing on the chain can have delisted it: it is withdrawn, if
+        // at all, between nodes (R2.16).
+        Ok(None) => {
+            node.share.saw_live(entry, Instant::now());
+            Ok(())
+        }
+        Ok(Some(_)) => {
             sut_reachable!("a kept copy of a delisted route was dropped instead of run", &serde_json::json!({ "entry": f.entry_id, "write": route.write }));
             node.share.forget_live(entry);
             drop_cached(node, route).await;
@@ -296,7 +302,7 @@ impl Bodies for Served {
 fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, Whose)> {
     let mut out: Vec<(FixedBytes<32>, String, Whose)> = Vec::new();
     for k in listing::load_book(chain).listings.into_iter().filter(|k| k.listing.content_id == content_id) {
-        let entry = chain::entry_id(&k.listing.route_id);
+        let entry = k.listing.entry();
         if !out.iter().any(|(e, _, _)| *e == entry) {
             out.push((entry, k.listing.site, Whose::Own));
         }
@@ -357,18 +363,27 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
         Some(u) => u,
         None => seen_under(node, content_id, v.entry_id).await.ok_or("the voucher pays for an entry this node doesn't serve that body under")?,
     };
-    let (contributor, e) = chain::entry_by_hash(&node.chain, entry).await?.ok_or("the entry isn't on the chain")?;
-    if !e.live {
-        return Err("the entry is delisted".into());
+    // The listing the body is served under, checked as a caller checks it (`listing::verify`): signed and under a posted
+    // root, and, once a claim has credited the body's entry, credited to the same contributor and live. No claim may
+    // have shown it yet: a listing is on the chain only from its first claim (R2.18), so its server takes vouchers for
+    // it before then too, at its listed price (spec §76 item 2).
+    let me = chain::owner_address(node.keys.as_ref())?;
+    let p = match whose {
+        Whose::Own => listing::load_book(&node.chain).of_entry(entry),
+        _ => listing::held_listing(&node.chain, entry).or_else(|| node.share.known(entry)),
     }
-    if whose == Whose::Own && contributor != chain::owner_address(node.keys.as_ref())? {
+    .ok_or("this node holds no posted listing of the entry")?;
+    let e = listing::verify(&node.chain, &p).await?;
+    if whose == Whose::Own && e.contributor != me {
         return Err("the entry is another contributor's".into());
     }
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units).await?;
     // A body callers pay for is one the store keeps longest.
     recipe::used_body(content_id, std::time::SystemTime::now());
-    let me = chain::owner_address(node.keys.as_ref())?;
     network::served(me, &v, chain::current_epoch(&node.chain).await.unwrap_or(v.epoch));
+    // Whether the payer's next failure would be free (R4.21, R7.5): what the server takes on if the use fails. It serves
+    // either way: the cap is never a ban (R4.24), and past it a failed line pays in full.
+    let free = chain::fail_free(&node.chain, v.payer, v.epoch).await.unwrap_or(true);
     store::log_activity(&store::Activity {
         at: store::now(),
         who: format!("peer:{from}"),
@@ -379,7 +394,10 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
         ms: None,
         unb: Some(e.fee),
         tx: None,
-        note: Some("Paid when the caller's use of it passes: the line names this node as its server, which earns it the serving share".into()),
+        note: Some(format!(
+            "Paid when the caller's use of it passes: the line names this node as its server, which earns it the serving share. {}",
+            if free { "A failed use is free: the caller is within its free-failure cap" } else { "The caller is past its free-failure cap, so a failed use pays in full" }
+        )),
     });
     let _ = node.events.emit("activity", ());
     Ok(bytes)
@@ -549,7 +567,7 @@ pub async fn drop_cached(node: &Node, route: &store::Route) {
 /// The signed listing of `entry`, checked against the chain as it is now (R2.15, R3.9): the one this node read last
 /// (a search reads them), else found again from the peers that hold the entry's site.
 pub async fn listing_of(node: &Node, entry: FixedBytes<32>) -> Result<listing::Verified, String> {
-    if let Some(p) = node.share.known(entry) {
+    if let Some(p) = node.share.known(entry).or_else(|| listing::held_listing(&node.chain, entry)) {
         if let Ok(v) = listing::verify(&node.chain, &p).await {
             return Ok(v);
         }
@@ -559,9 +577,9 @@ pub async fn listing_of(node: &Node, entry: FixedBytes<32>) -> Result<listing::V
         .into_iter()
         .find(|e| e.entry_id == entry && e.live)
         .map(|e| e.domain)
-        .ok_or("the entry isn't live on the chain")?;
+        .ok_or("this node holds no listing of the entry, and no claim has credited it on the chain: search its site first")?;
     let (found, _) = peers::find_signed(node, &domain).await.ok_or("the node isn't on the peer network, so it can't read the entry's signed listing")?;
-    found.into_iter().find(|v| chain::entry_id(&v.proven.listing.route_id) == entry).ok_or_else(|| "no node answered with the entry's signed listing".into())
+    found.into_iter().find(|v| v.entry() == entry).ok_or_else(|| "no node answered with the entry's signed listing".into())
 }
 
 /// An entry's body, fetched and checked, as a route this node runs. Nothing of it is on disk yet: `keep` keeps it once
@@ -598,7 +616,7 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
     let l = &v.proven.listing;
     // The identifier comes from the contributor's signed word, never from whoever serves the body.
     let content_id = l.content_id.as_str();
-    let entry = chain::entry_id(&l.route_id);
+    let entry = l.entry();
     let net = node.net.get().ok_or_else(|| fail("the node isn't on the peer network".into()))?;
     let d = node.chain.deployed().map_err(fail)?;
     let domain = chain::domain(&d);
@@ -624,7 +642,7 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
 
     let mut why = Vec::new();
     for peer in asked {
-        let voucher = network::sign_body_voucher(node.keys.as_ref(), agent, &domain, me, entry, content_id, d.fee_units(v.fee), epoch).map_err(fail)?;
+        let voucher = network::sign_body_voucher(node.keys.as_ref(), agent, &domain, me, entry, content_id, v.fee_units, epoch).map_err(fail)?;
         let body = match net.fetch_body(peer, content_id, &voucher.to_bytes()).await {
             Ok(body) => body,
             // It answered, and wouldn't serve: what it said is the reason, and it isn't set aside for answering.
@@ -657,6 +675,9 @@ pub async fn fetch(node: &Node, agent: u32, v: &listing::Verified) -> Result<Got
             return Err(NoBody { why, dark: false, refused: true });
         }
         let route = recipe::into_route(recipe, l).map_err(fail)?;
+        // The payer keeps the listing it paid under, with its proof: its claim of the line carries it while no claim
+        // has credited the entry (R2.18, spec §76 item 2).
+        listing::remember(&node.chain, &v.proven);
         let server = if contributors.contains(&peer) {
             Some(v.contributor)
         } else {
@@ -751,8 +772,7 @@ pub fn announce(node: &Node, kind: ChangeKind, entries: Vec<(String, FixedBytes<
 pub fn announce_reprice(node: &Node) {
     let entries = store::load_routes()
         .into_iter()
-        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live))
-        .map(|r| (r.site, chain::entry_id(&r.id)))
+        .filter_map(|r| r.listing.filter(|l| l.live).and_then(|l| l.entry_id.parse::<FixedBytes<32>>().ok()).map(|e| (r.site, e)))
         .collect();
     announce(node, ChangeKind::Repriced, entries);
 }
@@ -995,10 +1015,12 @@ mod tests {
         }))
         .unwrap();
         let v = listing::Verified {
-            proven: listing::Proven { listing, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, proof: vec![] },
+            proven: listing::Proven { listing, leaf: FixedBytes::ZERO, root: FixedBytes::ZERO, index: 0, proof: vec![] },
             contributor: Address::ZERO,
             fee: 0.01,
+            fee_units: alloy::primitives::U256::from(10_000_000_000_000_000u64),
             root_block: 1,
+            credited: false,
         };
         let e = fetch(&node, 0, &v).await.err().expect("no body");
         assert!(!e.dark, "{}", e.why);
@@ -1008,7 +1030,7 @@ mod tests {
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
         let mut r = store::Route::from_graph("r1-abc".into(), "GET".into(), "https://shop.example/".into(), graph).unwrap();
         r.fetched = Some(store::Fetched {
-            entry_id: format!("{:#x}", chain::entry_id("r1")),
+            entry_id: format!("{:#x}", chain::test_entry("r1")),
             route_id: "r1".into(),
             agent_id: "7".into(),
             content_id: format!("sha256:{}", "ab".repeat(32)),
@@ -1115,7 +1137,7 @@ mod tests {
         if routed {
             r.id = format!("{path}-kept");
             let f = r.fetched.as_mut().unwrap();
-            (f.content_id, f.entry_id, f.route_id, f.fetched_at) = (content_id.clone(), format!("{:#x}", chain::entry_id(path)), path.into(), at);
+            (f.content_id, f.entry_id, f.route_id, f.fetched_at) = (content_id.clone(), format!("{:#x}", chain::test_entry(path)), path.into(), at);
             r.stats.last_at = Some(at);
             store::save_route(&r).unwrap();
         }
@@ -1310,7 +1332,7 @@ mod tests {
         // The shop is plain HTTP on this machine, where no route of someone else's goes: the test runs it as its own.
         run_as_own_in_tests(&content_id);
         r.fetched = Some(store::Fetched {
-            entry_id: format!("{:#x}", chain::entry_id(route_id)),
+            entry_id: format!("{:#x}", chain::test_entry(route_id)),
             route_id: route_id.into(),
             agent_id: "7".into(),
             content_id,
@@ -1337,7 +1359,7 @@ mod tests {
 
     async fn call_kept(n: &Arc<Node>, agent: &crate::agents::Agent, route_id: &str) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
         let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
-        crate::api::do_call(n, agent, format!("{:#x}", chain::entry_id(route_id)), inputs).await
+        crate::api::do_call(n, agent, format!("{:#x}", chain::test_entry(route_id)), inputs).await
     }
 
     /// A contributor's delist reaches a node that kept the body and runs it from there: the chain's word that the
@@ -1362,8 +1384,8 @@ mod tests {
         }
         assert_eq!(seen(), 2);
         let keys = n.keys.as_ref();
-        chain::delist_entry(&n.chain, keys, "route-items", "Search items").await.unwrap();
-        chain::delist_entry(&n.chain, keys, "route-orders", "Search items").await.unwrap();
+        chain::delist_entry(&n.chain, keys, chain::test_entry("route-items"), "Search items").await.unwrap();
+        chain::delist_entry(&n.chain, keys, chain::test_entry("route-orders"), "Search items").await.unwrap();
 
         // Within the bound the read still runs on the chain's last word; the write asks again and stops.
         call_kept(&n, &agent, "route-items").await.expect("within the bound");
@@ -1372,7 +1394,7 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::GONE, "{why}");
         assert!(why.contains("delisted"), "{why}");
         assert_eq!(seen(), 3, "the site heard nothing");
-        assert!(store::load_route(&write.id).is_none() && cached(&format!("{:#x}", chain::entry_id("route-orders"))).is_none());
+        assert!(store::load_route(&write.id).is_none() && cached(&format!("{:#x}", chain::test_entry("route-orders"))).is_none());
 
         // Once the bound has passed, the read's next call asks too.
         n.share.age_live(LIVE_FOR);
@@ -1410,9 +1432,9 @@ mod tests {
         for id in ["route-items", "route-lookup", "route-other"] {
             chain::list_entry(&n.chain, keys, id, "shop.localtest.me", "Search items").await.unwrap();
         }
-        let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &same).await.unwrap();
-        let b = listing::publish(&n.chain, keys, &n.info.name, "route-lookup", "Look up items", &same).await.unwrap();
-        let c = listing::publish(&n.chain, keys, &n.info.name, "route-other", "Search items", &other).await.unwrap();
+        let a = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &same, 0.01).await.unwrap().unwrap();
+        let b = listing::publish(&n.chain, keys, &n.info.name, "route-lookup", "Look up items", &same, 0.01).await.unwrap().unwrap();
+        let c = listing::publish(&n.chain, keys, &n.info.name, "route-other", "Search items", &other, 0.01).await.unwrap().unwrap();
         let (cid, other_cid) = (a.listing.content_id.clone(), c.listing.content_id.clone());
         assert_eq!(b.listing.content_id, cid, "byte-identical bodies have one content id");
         assert_ne!(other_cid, cid);
@@ -1421,7 +1443,7 @@ mod tests {
         let epoch = chain::current_epoch(&n.chain).await.unwrap();
         let me = chain::owner_address(keys).unwrap();
         let pay = |route: &str, cid: &str| {
-            network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, chain::entry_id(route), cid, d.fee_units(0.01), epoch).unwrap().to_bytes()
+            network::sign_body_voucher(keys, agent.index, &chain::domain(&d), me, chain::test_entry(route), cid, d.fee_units(0.01), epoch).unwrap().to_bytes()
         };
         let peer = PeerId::random();
         for route in ["route-items", "route-lookup"] {
@@ -1433,7 +1455,7 @@ mod tests {
         let why = release(&n, peer, &other_cid, &pay("route-items", &other_cid)).await.expect_err("route-items' listing names another body");
         assert!(why.contains("doesn't serve that body under"), "{why}");
         // Each entry is still checked as itself: one delisted is refused, the other still served.
-        chain::delist_entry(&n.chain, keys, "route-lookup", "Look up items").await.unwrap();
+        chain::delist_entry(&n.chain, keys, chain::test_entry("route-lookup"), "Look up items").await.unwrap();
         let why = release(&n, peer, &cid, &pay("route-lookup", &cid)).await.expect_err("delisted");
         assert!(why.contains("delisted"), "{why}");
         release(&n, peer, &cid, &pay("route-items", &cid)).await.expect("the other entry stands");
@@ -1711,10 +1733,10 @@ mod tests {
         store::delete_route(&own.id).unwrap();
         own.id = "route-items".into();
         own.fetched = None;
-        own.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::entry_id("route-items")), tx: String::new(), listed_at: 1, live: true });
+        own.listing = Some(store::Listing { entry_id: format!("{:#x}", chain::test_entry("route-items")), tx: String::new(), listed_at: 1, live: true });
         store::save_route(&own).unwrap();
         let me = chain::owner_address(keys).unwrap();
-        let (by, e) = chain::entry_by_hash(&n.chain, chain::entry_id("route-items")).await.unwrap().expect("listed");
+        let (by, e) = chain::entry_by_hash(&n.chain, chain::test_entry("route-items")).await.unwrap().expect("listed");
         assert!(by == me && e.live && e.fee > 0.0, "the node lists the route, at a fee");
 
         let epoch = chain::current_epoch(&n.chain).await.unwrap();
@@ -1819,7 +1841,7 @@ mod tests {
         }
 
         // Every caller reads a's signed listing by naming the shop's site, as a search does.
-        let entry = format!("{:#x}", chain::entry_id("route-items"));
+        let entry = format!("{:#x}", chain::test_entry("route-items"));
         for p in [&b, &c, &d] {
             let found = p.on(|n| async move {
                 for _ in 0..90 {
@@ -1880,10 +1902,10 @@ mod tests {
         let lines = b.receipts(epoch);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9);
-        assert_eq!((lines[0].entry, lines[0].holders.clone()), (Some(chain::entry_id("route-items")), Some(vec![a_addr])));
+        assert_eq!((lines[0].entry, lines[0].holders.clone()), (Some(chain::test_entry("route-items")), Some(vec![a_addr])));
         let owed: Vec<chain::PaidLine> = store::read_json(&a.home.join("devnet").join("owed.json"));
         assert_eq!(owed.len(), 1, "a received the line");
-        assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::entry_id("route-items"), vec![a_addr], true, b_addr));
+        assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::test_entry("route-items"), vec![a_addr], true, b_addr));
 
         // Again, as the same goal and as a call naming the entry: from b's copy, paying nothing. The body is paid for
         // already, so it runs even once b's owner lets the node pay for no fetch.

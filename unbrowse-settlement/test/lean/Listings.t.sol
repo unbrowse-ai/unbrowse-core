@@ -160,6 +160,21 @@ abstract contract ListingsBase is Test {
         return _post(l, pks)[1];
     }
 
+    /// Lists `content` for the wallet of `pk` on route `routeId` of `site`: signed, under a root of its own, and shown,
+    /// as every entry is listed. Returns its entry.
+    function _listAs(uint256 pk, string memory routeId, string memory site, string memory content)
+        internal
+        returns (bytes32)
+    {
+        Listings.Listing[] memory one = new Listings.Listing[](1);
+        one[0] = _listing(vm.addr(pk), content);
+        (one[0].routeId, one[0].site) = (routeId, site);
+        uint256[] memory pks = new uint256[](1);
+        pks[0] = pk;
+        ls.show(_post(one, pks));
+        return _id(content);
+    }
+
     function _one(Listings.Shown memory x) internal pure returns (Listings.Shown[] memory a) {
         a = new Listings.Shown[](1);
         a[0] = x;
@@ -186,7 +201,7 @@ abstract contract ListingsBase is Test {
         leaves[0] = s.lineLeaf(b.lines[0]);
         uint64 e = s.epoch();
         LeanSettlement.Voucher memory v =
-            LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, Merkle.root(leaves));
+            LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, 0, 0, Merkle.root(leaves));
         b.vs = new LeanSettlement.Voucher[](1);
         b.vs[0] = v;
         b.sigs = new bytes[](1);
@@ -545,59 +560,12 @@ contract ListingsTest is ListingsBase {
         s.creditEntry(_id(CONTENT), mallory, keccak256("shop.example"), keccak256("unbrowse/entry/r"));
     }
 
-    // ─────────────────────────────────────────── the legacy path
-
-    /// listEntry still lists, and a claim on a listed entry still pays, with no listing shown.
-    function test_legacyListEntry_stillLists_andClaims() public {
-        bytes32 id = keccak256("unbrowse/entry/a1b2c3");
-        vm.prank(alice);
-        s.listEntry(id, "shop.example", "a route");
-        _claimWith(_none(), id, 10 ether);
-        assertEq(earned(alice), 5.5 ether);
-        vm.prank(alice);
-        s.delistEntry(id);
-        (,,, bool live) = s.entry(id);
-        assertFalse(live);
-    }
-
-    /// A copier who writes a gossiped content's id with listEntry before its first claim holds it only until a listing
-    /// is shown: a credit shown by listing outranks a listEntry.
-    function test_aListingShown_outranksAListEntryOnTheSameId() public {
-        Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
-        bytes32 id = _id(CONTENT);
-        vm.prank(copier);
-        s.listEntry(id, "copy.example", "a copy");
-        _claimWith(_one(a), id, 10 ether);
-        (address c, bytes32 dh,,) = s.entry(id);
-        assertEq(c, alice);
-        assertEq(dh, keccak256("shop.example"));
-        assertEq(earned(alice), 5.5 ether);
-        assertEq(earned(copier), 0);
-        // The entry's count moved with it (R6.34's juror rule reads it).
-        (, uint256 copierOn) = s.jurorOf(copier, id);
-        (, uint256 aliceOn) = s.jurorOf(alice, s.entryRoute(id));
-        assertEq(copierOn, 0, "the copier's listEntry ended when the credit moved");
-        assertEq(aliceOn, 1);
-        // And the copier can't listEntry over it.
-        vm.prank(copier);
-        vm.expectRevert(LeanSettlement.EntryTaken.selector);
-        s.listEntry(id, "copy.example", "a copy");
-    }
-
     // ─────────────────────────────────────────── gas
 
     /// What listing costs each way, for docs/LISTINGS.md, as the gas each call used (`vm.lastCallGas`, the callee's own,
     /// without the 21,000 a transaction starts at or its calldata): before, a listEntry per listing; after, one root for
     /// any number of listings and a first claim that carries the listing.
     function test_gas_listingBeforeAndAfter() public {
-        // Before: listEntry, the first (joins the network) and a later one.
-        vm.prank(alice);
-        s.listEntry(keccak256("unbrowse/entry/first"), "shop.example", "a route that finds products");
-        emit log_named_uint("listEntry, first route (joins)", vm.lastCallGas().gasTotalUsed);
-        vm.prank(alice);
-        s.listEntry(keccak256("unbrowse/entry/later"), "shop.example", "a route that finds products");
-        emit log_named_uint("listEntry, a later route", vm.lastCallGas().gasTotalUsed);
-
         // After: a root, then the first claim on a listing of an identity that has joined, and of one that hasn't.
         s.postRoot(keccak256("a root"));
         emit log_named_uint("postRoot", vm.lastCallGas().gasTotalUsed);
@@ -606,8 +574,7 @@ contract ListingsTest is ListingsBase {
 
         // A claim on a listed entry, once to warm what every claim of the epoch writes (the earner's vesting bucket,
         // the site's escrow, the pool), then measured.
-        vm.prank(alice);
-        s.listEntry(_id("sha256:plain"), "shop.example", "x");
+        _listAs(ALICE_PK, "plain-route", SITE, "sha256:plain");
         Batch memory b = _batch(_id("sha256:plain"), 10 ether);
         s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
         b = _batch(_id("sha256:plain"), 10 ether);
@@ -1171,31 +1138,6 @@ contract ListingsFraudTest is ListingsBase {
         assertEq(unb.balanceOf(address(st)), 0, "nothing left behind");
     }
 
-    /// A route a node listed with `listEntry` is its own entry, under the route's key: an equivocation by its lister on
-    /// the route reaches backers whose checks went through that entry.
-    function test_fraud_onARouteListedByListEntry() public {
-        bytes32 r2 = ls.routeKeyOf("node-route");
-        vm.prank(mallory);
-        s.listEntry(r2, "shop.example", "a node's route");
-        vm.prank(payer);
-        st.stakeOn(r2, 3 ether);
-        Listings.Listing memory a = _listing(mallory, CONTENT);
-        a.routeId = "node-route";
-        _courtCheck(r2, 1 ether, a, MALLORY_PK, TERMS, bytes4(0)); // the payer's check, through the route-key entry
-        Listings.Listing memory b = _listing(mallory, OTHER);
-        b.routeId = "node-route";
-        bytes memory sa = _sig(MALLORY_PK, ls.digest(a));
-        bytes memory sb = _sig(MALLORY_PK, ls.digest(b));
-        court.reveal(a, sa, b, sb);
-        assertEq(_filled(mallory), 0, "convicted");
-        (, uint32 k) = st.proofsOn(r2, r2);
-        assertEq(k, 1, "the proof is about the route-key entry");
-        st.register(r2, payer, k);
-        (uint256 fp,,) = st.frozenOf(r2, k, payer);
-        assertEq(fp, 3 ether);
-    }
-
-
     // ── per-entry checks and the listed price (R6.29, R6.31; fixes to core #116)
 
     /// The evasion case: the payer checks Alice's entry, Alice equivocates, and the payer's next check goes through
@@ -1323,7 +1265,7 @@ contract ListingsFraudTest is ListingsBase {
         _stake(copier, route, 5 ether);
         LeanSettlement.Line memory l = LeanSettlement.Line(0, _id(CONTENT), 1 ether, true, new address[](0));
         uint64 e = s.epoch();
-        LeanSettlement.Voucher memory v = LeanSettlement.Voucher(fresh, vm.addr(freshAgentPk), e, 1 ether, s.lineLeaf(l));
+        LeanSettlement.Voucher memory v = LeanSettlement.Voucher(fresh, vm.addr(freshAgentPk), e, 1 ether, 0, 0, s.lineLeaf(l));
         bytes memory agentSig = _sig(freshAgentPk, s.voucherDigest(v));
         bytes memory stakerSig = _sig(COPIER_PK, st.payerDigest(copier, fresh));
         uint256 before = s.vestingOf(alice);
@@ -1382,9 +1324,8 @@ contract ListingsVoteTest is ListingsBase {
         // Twenty jurors, each with an entry of its own served by all ten payers, and a full bond.
         for (uint256 j; j < 20; ++j) {
             jurors[j] = makeAddr(string.concat("juror-", vm.toString(j)));
-            bytes32 id = keccak256(abi.encode("juror entry", j));
-            vm.prank(jurors[j]);
-            s.listEntry(id, "juror.example", "a route");
+            string memory name = string.concat("juror-", vm.toString(j));
+            bytes32 id = _listAs(uint256(keccak256(bytes(name))), name, "juror.example", string.concat("juror-body-", vm.toString(j)));
             unb.faucet(jurors[j], 100 ether);
             vm.startPrank(jurors[j]);
             unb.approve(address(s), type(uint256).max);
@@ -1425,7 +1366,7 @@ contract ListingsVoteTest is ListingsBase {
         uint64 e = s.epoch();
         address a = vm.addr(pk);
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
-        vs[0] = LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + amount, s.lineLeaf(l[0]));
+        vs[0] = LeanSettlement.Voucher(p, a, e, s.claimedOf(p, a, e) + amount, 0, 0, s.lineLeaf(l[0]));
         bytes[] memory sigs = new bytes[](1);
         sigs[0] = _sig(pk, s.voucherDigest(vs[0]));
         s.claimBatch(vs, sigs, l, new bytes32[][](1));
@@ -1504,13 +1445,12 @@ contract ListingsVoteTest is ListingsBase {
     /// The juror rule is exact (R6.34): a wallet with a live entry on the route can't vote while the entry is live,
     /// whether or not it stakes there, and can once it is delisted.
     function test_vote_aWalletWithAnEntryOnTheRouteIsNoJuror() public {
-        vm.prank(jurors[0]);
-        s.listEntry(route, "shop.example", "the route, listed by a juror");
+        bytes32 own = _listAs(uint256(keccak256("juror-0")), "a1b2c3", SITE, "sha256:a-juror's-own-body");
         (, uint256 entries) = s.jurorOf(jurors[0], route);
         assertEq(entries, 1);
         assertFalse(court.isJuror(pair, jurors[0]), "an entry on the route");
         vm.prank(jurors[0]);
-        s.delistEntry(route);
+        s.delistEntry(own);
         (, entries) = s.jurorOf(jurors[0], route);
         assertEq(entries, 0);
         assertTrue(court.isJuror(pair, jurors[0]));

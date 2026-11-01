@@ -26,6 +26,7 @@ mod peers;
 mod rank;
 mod recipe;
 mod report;
+mod reserve;
 mod rpc;
 mod run;
 mod share;
@@ -1014,6 +1015,30 @@ async fn unbond(node: St<'_>) -> Result<String, String> {
     done(&node, chain::unbond(&node.chain, node.key()?).await).await
 }
 
+#[derive(Serialize)]
+struct LeftNetwork {
+    tx: String,
+    /// The epoch the whole bond comes back in.
+    back_at: u64,
+}
+
+/// The owner stops listing for good: every route stops being shared and spread, every route stake is taken off, and the
+/// wallet leaves (R6.14), so its whole bond comes back `claims.unbond` epochs later, collected by the node then.
+async fn leave_network(node: St<'_>) -> Result<LeftNetwork, String> {
+    let (tx, back_at) = chain::leave(&node.chain, node.key()?).await?;
+    for r in store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)) {
+        store::update_route(&r.id, |r| {
+            r.share = Some(false);
+            if let Some(l) = r.listing.as_mut() {
+                l.live = false;
+            }
+        })?;
+    }
+    peers::listings_changed().await;
+    let _ = node.events.emit("activity", ());
+    Ok(LeftNetwork { tx, back_at })
+}
+
 async fn advance_day(node: St<'_>) -> Result<(), String> {
     chain::advance_day(&node.chain).await
 }
@@ -1038,27 +1063,30 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     // The body others will fetch, with nothing of the owner's in it; a route that can't be shared is refused here,
     // before anything is written to the chain.
     let body = recipe::of_route(&route)?;
+    // Signed and kept, with nothing written to the chain for it (R2.15): no `listEntry`, and no `setFee` (the listing
+    // lists its price, `STARTING_FEE` while the wallet has set none). Under a posted root before the network hears of
+    // it (R2.19): this node's, or the reserve's next one (R2.20), until which it waits unspread. The chain learns of it
+    // at its first claim, which credits its body's entry (`Listings.showAndClaim`, R2.18).
+    let listed = listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?;
+    let content = listing::load_book(&node.chain).latest(&id).map(|k| k.listing.content_id.clone()).ok_or("the listing wasn't kept")?;
+    // A body credited on the chain to this wallet and delisted before is put back in the live set (R2.16).
+    let entry = chain::content_entry_id(&content);
     let me = chain::owner_address(node.key()?)?;
-    let entry = chain::entry_by_hash(&node.chain, chain::entry_id(&id)).await?;
-    // A route listed and still live is listed again only as a new version of its body (R2.6): the entry stands.
-    let tx = match entry {
-        Some((by, e)) if e.live && by == me => route.listing.as_ref().map(|l| l.tx.clone()).unwrap_or_default(),
-        _ => {
-            if chain::fee_of(&node.chain, node.key()?).await? <= 0.0 {
-                let why = "the suggested starting fee; it moves with demand and the market".to_string();
-                chain::set_fee(&node.chain, node.key()?, STARTING_FEE, Some(why)).await?;
-            }
-            chain::list_entry(&node.chain, node.key()?, &id, &route.site, &route.what).await?
-        }
+    let tx = match chain::entry_by_hash(&node.chain, entry).await? {
+        Some((by, e)) if by == me && !e.live => chain::relist_entry(&node.chain, node.key()?, entry, &route.what).await?,
+        _ => String::new(),
     };
-    // Signed, and under a posted root, before the network hears of it (R2.19).
-    let listed = listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body).await?;
     // Set on the record as it is now: a call that ran meanwhile keeps its stats.
-    let listing = store::Listing { entry_id: format!("{:#x}", chain::entry_id(&id)), tx, listed_at: store::now(), live: true };
+    let listing = store::Listing { entry_id: format!("{entry:#x}"), tx, listed_at: store::now(), live: true };
     let route = store::update_route(&id, |r| r.listing = Some(listing))?.ok_or("the route was deleted while it was listed; delist the entry")?;
-    peers::provide(node, &route.site).await;
-    // Its body is served from here: callers fetch it, pay for it and run it themselves (R7.1).
-    share::provide(node, &listed.listing.content_id, true).await;
+    match listed {
+        Some(p) => {
+            peers::provide(node, &route.site).await;
+            // Its body is served from here: callers fetch it, pay for it and run it themselves (R7.1).
+            share::provide(node, &p.listing.content_id, true).await;
+        }
+        None => eprintln!("listing: {id} waits for the reserve's next root before it spreads"),
+    }
     let _ = node.events.emit("activity", ());
     Ok(route)
 }
@@ -1125,7 +1153,17 @@ async fn reprice(node: &Node) -> Result<(), String> {
 /// it again (`autolist::share_route`).
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
-    let tx = chain::delist_entry(&node.chain, node.key()?, &id, &route.what).await?;
+    // A body a claim has credited to this wallet is delisted on the chain. One no claim has shown yet has no entry: it
+    // is withdrawn between nodes, by no longer serving or spreading it (R2.16).
+    let entry = route.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok());
+    let me = chain::owner_address(node.key()?)?;
+    let tx = match entry {
+        Some(e) => match chain::entry_by_hash(&node.chain, e).await? {
+            Some((by, v)) if by == me && v.live => chain::delist_entry(&node.chain, node.key()?, e, &route.what).await?,
+            _ => String::new(),
+        },
+        None => String::new(),
+    };
     let route = store::update_route(&id, |r| {
         r.share = Some(false);
         if let Some(l) = r.listing.as_mut() {
@@ -1136,13 +1174,17 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
     .ok_or("the entry is delisted; the route was deleted meanwhile")?;
     peers::listings_changed().await;
     // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.
-    share::announce(node, unbrowse_net::ChangeKind::Delisted, vec![(route.site.clone(), chain::entry_id(&id))]);
+    if let Some(e) = entry {
+        share::announce(node, unbrowse_net::ChangeKind::Delisted, vec![(route.site.clone(), e)]);
+    }
     let _ = node.events.emit("activity", ());
     Ok(route)
 }
 
 async fn hold_route(node: St<'_>, id: String, on: bool) -> Result<(), String> {
-    chain::hold(&node.chain, node.key()?, &id, on).await?;
+    let route = store::load_route(&id).ok_or("no such route")?;
+    let entry = route.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| route.fetched.as_ref().map(|f| f.entry_id.clone())).ok_or("the route has no entry: list it first")?;
+    chain::hold_entry(&node.chain, node.key()?, &entry, on).await?;
     let _ = node.events.emit("activity", ());
     Ok(())
 }
@@ -1167,9 +1209,18 @@ struct RouteChain {
 /// What the chain says about each route: listed, its fee, held by this node, and this node's stake on it.
 async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
     let mut out = Vec::new();
+    let me = chain::owner_address(node.key()?)?;
     for r in store::load_routes() {
-        let e = chain::entry(&node.chain, &r.id).await?;
-        let held = chain::holding(&node.chain, node.key()?, &r.id).await?;
+        let entry = r.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| r.fetched.as_ref().map(|f| f.entry_id.clone()));
+        let id = entry.as_deref().and_then(|e| e.parse::<alloy::primitives::FixedBytes<32>>().ok());
+        let e = match id {
+            Some(id) => chain::entry_by_hash(&node.chain, id).await?.map(|(_, e)| e),
+            None => None,
+        };
+        let held = match &entry {
+            Some(x) => chain::is_holding(&node.chain, me, x).await.unwrap_or(false),
+            None => false,
+        };
         let st = chain::route_stake(&node.chain, node.key()?, &r.id).await.unwrap_or_default();
         out.push(RouteChain {
             id: r.id,
@@ -2462,6 +2513,16 @@ async fn claim_loop(n: &Arc<Node>) {
         share::watch(n).await;
         share::trim(n).await;
         autolist::tick(n).await;
+        // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
+        reserve::tick(n).await;
+        // A bond that finished unbonding (after leaving, R6.14) comes back with no word from the owner.
+        if let Ok(keys) = n.key() {
+            match chain::unbond_due(&n.chain, keys).await {
+                Ok(Some(tx)) => eprintln!("bond: the unbonding was due and came back ({tx})"),
+                Ok(None) => {}
+                Err(e) => eprintln!("bond: {e}"),
+            }
+        }
         top_up(n).await;
         // Every chain call it makes is bounded (rpc.rs), so a pass ends even while the chain doesn't answer.
         sut_reachable!("a node's background pass of claims, pricing and holding completed");
