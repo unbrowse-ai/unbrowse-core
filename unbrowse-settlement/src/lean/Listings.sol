@@ -32,6 +32,9 @@ interface IIdentityRegistry {
 ///         A listing names its contributor by ERC-8004 `agentId`, in decimal; its signer must be that identity's owner
 ///         in the registry now. On a chain with no registry (a plain devnet) the `agentId` is the wallet itself, as
 ///         `0x` and forty hex digits. The signature is checked as an EOA's or, for an owner with code, as ERC-1271.
+///
+///         A skill is listed the same way (R2.14), naming no site: its entry has no domain hash, and Settlement splits
+///         its lines 90 / 5 / 5 to its author, the platform and the burn (R4.9), with nothing to a site's escrow.
 contract Listings {
     /// @notice A listing as the node signs it (`unbrowse-node/app/src/listing.rs`, `SignedListing`): EIP-712 typed data
     ///         under Settlement's own domain, so a listing's signature holds for one deployment on one chain, and is
@@ -171,7 +174,11 @@ contract Listings {
         address wallet = walletOf(l.agentId);
         if (!SignatureChecker.isValidSignatureNow(wallet, d, x.sig)) revert BadSignature();
         _place[id] = Place(at, leaf);
-        settlement.creditEntry(id, wallet, keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site)), routeKeyOf(l.routeId));
+        // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
+        // pool, and its lines split to its author, the platform and the burn.
+        bytes32 domainHash =
+            bytes(l.site).length == 0 ? bytes32(0) : keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site));
+        settlement.creditEntry(id, wallet, domainHash, routeKeyOf(l.routeId));
         emit Credited(id, wallet, x.root, at, leaf, previous);
     }
 
@@ -181,6 +188,33 @@ contract Listings {
         (contributor,,,) = settlement.entry(entryId);
         Place memory p = _place[entryId];
         return (contributor, p.rootBlock, p.leaf);
+    }
+
+    // ─────────────────────────────────────────────────────────────── holding
+
+    /// @notice A public note that a node serves an entry (R7.3): it decides no payout and locks nothing. The serving 5%
+    ///         pays the node a line names as its server, note or not. Kept here, beside the listings, for room in
+    ///         Settlement.
+    mapping(address => mapping(bytes32 => bool)) public holding;
+
+    event HoldStarted(address indexed holder, bytes32 indexed routeId);
+    event HoldReleased(address indexed holder, bytes32 indexed routeId, uint64 releaseAt);
+
+    error AlreadyHolding();
+    error NotHolding();
+
+    /// @notice Notes that the caller serves an entry.
+    function holdRoute(bytes32 routeId) external {
+        if (holding[msg.sender][routeId]) revert AlreadyHolding();
+        holding[msg.sender][routeId] = true;
+        emit HoldStarted(msg.sender, routeId);
+    }
+
+    /// @notice Stops the note.
+    function releaseHold(bytes32 routeId) external {
+        if (!holding[msg.sender][routeId]) revert NotHolding();
+        holding[msg.sender][routeId] = false;
+        emit HoldReleased(msg.sender, routeId, 0);
     }
 
     // ─────────────────────────────────────────────────────────────── what a listing is, on chain
