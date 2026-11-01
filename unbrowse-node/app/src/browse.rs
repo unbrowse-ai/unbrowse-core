@@ -436,6 +436,11 @@ pub fn capture_dir() -> PathBuf {
     store::home().join("browse")
 }
 
+/// Where the page a site's browser last opened is noted.
+pub fn page_file(site: &str) -> PathBuf {
+    capture_dir().join(format!("{}.page", session_of(site)))
+}
+
 /// The session for a site: one browser per site, so a login holds across the agent's steps. Two sites never share
 /// one: the name spells the site out in what a session name may hold (lower-case letters, digits, `_` and `-`), a dot
 /// as `_`, a hyphen as `--` and any other byte as `-` and its hex, so the name is that site's and no other's.
@@ -577,6 +582,9 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     no_script_near_a_login(&site, &tab, args)?;
     if let Some(u) = &opened {
         runs_in(&sockets(), &site, &store::home().join("profiles").join(u.host_str().unwrap_or_default()));
+        // The page it is on, for the learner: its log grows with every answer the page loads, and the part of it a
+        // later learn reads may start after the page was opened (`learn::learn_with`).
+        let _ = std::fs::write(page_file(&site), u.as_str());
     }
     let closes = args.first().is_some_and(|v| v == "close");
     let out = if closes {
@@ -1688,13 +1696,13 @@ mod tests {
     #[test]
     fn opening_a_closed_site_ends_an_ask_with_no_page() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let waiting = rt.spawn(crate::hands::ask("gone.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
-        while !crate::hands::asks().iter().any(|a| a.site == "gone.example") {
+        let waiting = rt.spawn(crate::hands::ask("closed.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
+        while !crate::hands::asks().iter().any(|a| a.site == "closed.example") {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let _ = act(&args(&["open", "https://gone.example/"]), Some("gone.example"), "agent", "1:");
+        let _ = act(&args(&["open", "https://closed.example/"]), Some("closed.example"), "agent", "1:");
         assert_eq!(rt.block_on(waiting).unwrap(), crate::hands::Answer::NoAnswer);
-        assert!(crate::hands::busy("gone.example").is_none());
+        assert!(crate::hands::busy("closed.example").is_none());
     }
 
     #[test]
