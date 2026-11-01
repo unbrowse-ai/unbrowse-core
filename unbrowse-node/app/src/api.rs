@@ -572,6 +572,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // for. Its answer is checked against this goal before it is handed back (`holds_goal`).
     let reworded = found.is_empty() && !url.is_empty() && read_only_goal(&goal);
     let found = if reworded { page_routes(&routes, &goal, &url) } else { found };
+    // Else a route learned on another page of the same collection (`/prices/bitcoin` for `/prices/ethereum`) that
+    // takes no input for the page: it answers only when its answer names this page's thing (a list of every coin
+    // does; bitcoin's own price doesn't).
+    let subject = learn::subject_of(&url, &goal);
+    let sibling = found.is_empty() && !subject.is_empty() && read_only_goal(&goal);
+    let found = if sibling { sibling_routes(&routes, &goal, &url) } else { found };
+    let reworded = reworded || sibling;
     // Without a url, the names of the agent's inputs say which of the routes for the goal it means: those that take
     // every one of them.
     let found = match url.is_empty() && !body.inputs.is_empty() {
@@ -595,7 +602,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         match do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await {
             // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
-            Ok(r) if reworded && r["ok"].as_bool() == Some(true) && !holds_goal(&r["data"], &goal) => {
+            Ok(r) if reworded && r["ok"].as_bool() == Some(true) && (!holds_goal(&r["data"], &goal) || (sibling && !learn::data_names(&r["data"], &subject))) => {
                 failed = Some(json!({ "route_id": route.id, "error": "its answer doesn't hold what this goal asks for, so the page is learned for it" }))
             }
             Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
@@ -848,6 +855,25 @@ fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a
         .collect();
     found.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
     found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Routes learned on another page of the collection `url` is in (the same address but its last piece), taking no
+/// input for that piece, for a read whose goal shares a field with theirs.
+fn sibling_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
+    let Ok(u) = url::Url::parse(url) else { return Vec::new() };
+    let parent = |u: &url::Url| -> Option<(String, String)> {
+        let path = u.path().trim_end_matches('/');
+        let (head, last) = path.rsplit_once('/')?;
+        (!last.is_empty() && !head.is_empty()).then(|| (u.host_str().unwrap_or_default().to_string(), head.to_string()))
+    };
+    let Some(mine) = parent(&u) else { return Vec::new() };
+    let asked: std::collections::BTreeSet<String> = unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).collect();
+    routes
+        .iter()
+        .filter(|r| !r.write && r.fetched.is_none() && r.inputs.is_empty())
+        .filter(|r| url::Url::parse(&r.root).ok().as_ref().and_then(parent).as_ref() == Some(&mine))
+        .filter(|r| unbrowse_learn::goal::fields(&r.what).into_iter().any(|f| asked.contains(&f.word)))
+        .collect()
 }
 
 /// Whether a call's data holds what `goal` asks for that has a look of its own (a price, a link, a day).
@@ -1621,7 +1647,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/do",
         renamed: &[],
-        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). data holds the fields the goal names and each record's name; result.fields lists the rest of the answer's fields by path (fields.more), to add with fields on your next call, or [\"*\"] for the whole answer. An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs.",
+        description: "Say what you want from a website and get the site's JSON back. The node calls the route that does it; when none does yet and you give url (a page that does it), its browser walks the page once, keeps the call that answers your goal as a route, and calls that: every later unbrowse_do with the same goal skips the browser. Put what you'd search for in the url's query (https://hn.algolia.com/?q=rust): it becomes the route's input, and a new query value is a new call. A route answers only a url that is the page it was learned on, or its own call's address, differing just where the route takes inputs; any other page (another item, another host, a query key the route never sends) is learned afresh, never answered with another page's data. When the page needs clicks or typing, the reply is how: browse with the page open and a snapshot of it: carry on with unbrowse_browse, and the call your steps send becomes the route. Before the browser it tries the routes other contributors list for the page's site (how: network): the node fetches one once, pays its fee itself with nothing to approve, and runs it here under your owner's session; one whose fee is over the owner's per-fetch maximum is skipped, and network_skipped in the reply says so. The reply's result is a call's (ok, data, retry); how says which way it went (called, network, learned, browse). data holds the fields the goal names and each record's name; result.fields lists the rest of the answer's fields by path (fields.more), to add with fields on your next call, or [\"*\"] for the whole answer. An input name the route doesn't take is not sent: the result lists it in ignored_inputs, beside the route's inputs. Another page of the same kind (another coin's, item's or user's page) is asked the same way, with its own url: the route learned on the first page answers it with that page's values, in a fraction of a second, so ask for many pages at once rather than opening them in the browser.",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -1649,7 +1675,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "POST",
         path: "/v1/browse",
         renamed: &[],
-        description: "The node's browser, by hand, for what unbrowse_do says needs hands: open a page, read it, click, type, upload. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; unbrowse_logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
+        description: "The node's browser, by hand, for what unbrowse_do says needs hands (how: browse): open a page, read it, click, type, upload. Never for reading a page unbrowse_do already answered (how: called or learned), or another page of the same kind: unbrowse_do with that page's url calls the route instead, without the browser. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :cvv, :name; unbrowse_logins lists them): the first fill on a checkout waits for the owner to approve the payment, and you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -1987,7 +2013,7 @@ async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (Status
             "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "unbrowse-node", "version": node.info.version },
-            "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. When unbrowse_do says the page needs hands, drive it with unbrowse_browse, never another browser: the node learns from every step."
+            "instructions": "Unbrowse turns websites into calls. Say what you want with unbrowse_do, with the url of a page that does it: the node calls the route that does it, or learns one from the page and calls that. Calls go straight to the site's own API, no browser. For many pages (one per item, coin or user), call unbrowse_do for each page's url, several at once: a route learned on one page answers the rest. Only when unbrowse_do says the page needs hands (how: browse), drive it with unbrowse_browse, never another browser: the node learns from every step."
         })),
         "ping" => ok(json!({})),
         "tools/list" => ok(json!({ "tools": tools() })),
@@ -2383,6 +2409,20 @@ mod tests {
         assert_eq!(by_api.len(), 1, "a direct call on the API host finds it too");
         let other = routes_for(&routes, "search hacker news stories", "https://example.com/");
         assert!(other.is_empty(), "another site does not");
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_page_routes() {
+        let Ok(f) = std::env::var("UNBROWSE_ROUTE") else { return };
+        let r: store::Route = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        let url = std::env::var("UNBROWSE_URL").unwrap();
+        let goal = std::env::var("UNBROWSE_GOAL").unwrap();
+        let u = url::Url::parse(&url).unwrap();
+        println!("fits {} path_inputs {:?} read_only {} routes_for {}", fits(&r, &url), path_inputs(&r, &u), read_only_goal(&goal), routes_for(std::slice::from_ref(&r), &goal, &url).len());
+        println!("page_routes {}", page_routes(std::slice::from_ref(&r), &goal, &url).len());
+        let all = store::load_routes();
+        println!("loaded {} ; page_routes(all) {:?}", all.len(), page_routes(&all, &goal, &url).iter().map(|r| r.id.clone()).collect::<Vec<_>>());
     }
 
     /// A read of the page a route was learned on, worded another way, finds that route when the two goals ask for the

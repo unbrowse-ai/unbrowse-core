@@ -438,7 +438,30 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
     };
     let mut at: std::collections::BTreeSet<usize> = pieces.iter().filter(|(_, s)| s.contains(' ') || handed_on(s)).map(|(i, _)| *i).collect();
     at.extend(&said);
+    // A goal for one thing, on a page that names it under a collection (`/prices/bitcoin`), is asked of every page
+    // of the collection: the thing is an input, and a call that reads it from the page (`BTCUSD` in the bitcoin
+    // page) reads it from each page in its place. A call that never depends on it ignores it.
+    // Only for a page people read: an address that answers with data itself is the call, and its pieces are inputs
+    // only where its answer says them back.
+    let a_page = trace.exchanges.iter().any(|e| e.url.path() == u.path() && e.url.host_str() == u.host_str() && e.response_mime.contains("html"));
+    if a_page && wants_one(goal) && segs.iter().filter(|s| !s.is_empty()).count() >= 2 {
+        if let Some((i, _)) = segs.iter().enumerate().rev().find(|(_, s)| !s.is_empty()) {
+            at.insert(i);
+        }
+    }
     (named(&at), "the rule")
+}
+
+/// What a page names as its subject, for a goal for one thing (`learn::named_things`): checked against an answer
+/// before a route learned on another page of the collection answers this one.
+pub fn subject_of(page: &str, goal: &str) -> Vec<String> {
+    named_things(page, goal).0
+}
+
+/// Whether a call's data names any of `subject`, at the start of a word.
+pub fn data_names(data: &serde_json::Value, subject: &[String]) -> bool {
+    let text = data.to_string().to_lowercase();
+    subject.iter().any(|t| names_it(&text, t))
 }
 
 /// The pieces of a page's path that a call answering it carries, in any place, and whose answer says back as one of
