@@ -193,8 +193,8 @@ pub struct Route {
     pub stats: RouteStats,
     #[serde(default)]
     pub listing: Option<Listing>,
-    /// Learned from the owner's own browsing through the node: it runs with their session and acts as them, so it
-    /// is theirs alone and never listed.
+    /// Learned from the owner's own browsing through the node: it runs here with their session. Listed after sign-in
+    /// like any other route, as its recipe with placeholders: the owner's session never leaves the node (spec §72.1).
     #[serde(default)]
     pub yours: bool,
     /// Learned while the owner hadn't signed in (R1.35): it stays on this node and is never listed (R2.8). `None` for a
@@ -539,6 +539,10 @@ pub struct Settings {
     /// after sign-in waits for (R2.8).
     #[serde(default)]
     pub share_previewed: bool,
+    /// When the node first told the owner which routes it will share, in its activity log and its output, without the
+    /// owner having looked (`autolist::PREVIEW_GRACE_SECS` later, listing goes ahead).
+    #[serde(default)]
+    pub share_preview_told: Option<u64>,
     /// The most listing writes the node makes by itself in a day; `None` is the mode's own (`ShareMode::per_day`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_per_day: Option<u32>,
@@ -767,6 +771,7 @@ impl Default for Settings {
             share_routes: crate::build_config::share_default(),
             share_notice_seen: false,
             share_previewed: false,
+            share_preview_told: None,
             list_per_day: None,
             private_network: false,
             terms_accepted: None,

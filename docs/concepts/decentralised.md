@@ -69,23 +69,19 @@ That is said plainly, not called solved.
   (`bindDomain`), on every deployment, live ones included; DNSSEC proofs are meant to replace it (R4.14). The platform
   address may replace the UNB/USDC pool every swap goes through (`setPool`), though only with a pool of the same two
   tokens, and the contract never leaves a balance approved to it. The spec allows neither (R1.10, R10.3).
-- **A sponsor in the middle of the start.** A new owner's first three writes' gas comes from a worker on Unbrowse's site, reached
-  by signing in with Privy (`app/src/sponsor.rs`, `link.rs`; [ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start)).
-  It pays only allowlisted writes signed by the node's own key, and a node with gas of its own never needs it. The spec
-  has the rewards reserve pay through a paymaster and any relayer reimbursed from the writer's own funds (R1.7, R9.20).
 - **Rate limits are partial.** Bodies are rate-limited per peer (`crates/net/src/body.rs`, `BODY_RATE`), and listings
   answers share 16 slots across all peers (`node.rs`, `MAX_ANSWERING`). Kademlia's own `GET_PROVIDERS` is not limited
   per peer, which R7.18 and R7.26 ask for ([NETWORK.md §13](../NETWORK.md#13-not-built-yet)).
-- **The default chain is a devnet.** A fresh install runs its own local Anvil chain, forking Arc testnet so the real
-  identity registry is there, unless the release names another (`app/src/build_config.rs`, `UNBROWSE_DEFAULT_CHAIN`,
-  unset for releases today; [OPERATIONS.md §1](../OPERATIONS.md#1-build-time-flags)). A devnet's admin is that node's
-  own key.
+- **A build from source defaults to a devnet.** It runs its own local Anvil chain, forking Arc testnet so the real
+  identity registry is there (`app/src/build_config.rs`); a release runs on Arc testnet unless its variable names
+  another (`UNBROWSE_DEFAULT_CHAIN`, [OPERATIONS.md §1](../OPERATIONS.md#1-build-time-flags)). A devnet's admin is that
+  node's own key.
 
 **Not built yet.**
 
 - **Nothing is deployed on Arc testnet or mainnet.** Both network files say `"deployment": null`
   (`unbrowse-node/app/networks/arc-testnet.json`, `arc-mainnet.json`), so the shared ledger the papers describe doesn't
-  exist yet, and the sponsor is off until it does.
+  exist yet.
 - DNSSEC domain proofs, and the closed pilot and token gates of spec §11, which are launch steps, not code.
 - A real position anchor on a devnet that forks nothing, and receipts sent between machines (they go over HTTP through
   a folder on one machine; [NETWORK.md §13](../NETWORK.md#13-not-built-yet)).

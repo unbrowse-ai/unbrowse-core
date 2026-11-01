@@ -189,10 +189,13 @@ export type FraudCommitted = { tx: string; pair: string };
 export type Funding = {
   live: string | null;
   short: GasShort | null;
-  funds: "waiting" | "arrived" | "timed_out" | null;
   site: string;
   address: string;
-  sponsor: SponsorStatus | null;
+  identity_usdc: number | null;
+  deposit_floor_usdc: number;
+  deposited_usdc: number | null;
+  fund_usdc: number | null;
+  other_chains: { cctp_domain: number; cctp_messenger: string; gateway_minter: string } | null;
 };
 export type GasShort = { have: number; need: number; why: string; chain_id: number };
 export type Hands = { browsers: HandsBrowser[]; asks: HandsAsk[]; watching: string | null };
@@ -248,7 +251,7 @@ export type KeptRoute = {
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
 export type LearnedRoute = { route_id: string; what: string; inputs: string[]; write: boolean };
 export type LinkMessage = { message: string; nonce: string; owner: string };
-export type LinkStart = { url: string; opened: boolean; sponsor: number | null };
+export type LinkStart = { url: string; opened: boolean };
 export type Login = { ref: string; site: string; code?: string };
 export type NetworkEntry = {
   id: string;
@@ -268,13 +271,7 @@ export type OwnerCallResult = {
   possible_commit: boolean;
   retry: Retry | null;
 };
-export type OwnerLink = {
-  owner: string | null;
-  waiting: boolean;
-  error: string | null;
-  sponsor: number | null;
-  funds: "waiting" | "arrived" | "timed_out" | null;
-};
+export type OwnerLink = { owner: string | null; waiting: boolean; error: string | null };
 export type Passkey = {
   id: string;
   site: string;
@@ -399,6 +396,7 @@ export type Settings = {
   share_routes: ShareMode;
   share_notice_seen: boolean;
   share_previewed: boolean;
+  share_preview_told: number | null;
   list_per_day?: number;
   private_network: boolean;
   terms_accepted: string | null;
@@ -440,21 +438,6 @@ export type ShareStatus = {
 };
 export type Site = { host: string; walked: number | null };
 export type Split = { contributor: number; site: number; platform: number; serving: number; burn: number };
-export type SponsorStatus = {
-  site: string;
-  enabled: boolean;
-  delegated: boolean;
-  signed_up: boolean | null;
-  writes: number;
-  writes_used: number;
-  writes_left: number;
-  left: ("identity" | "metadata" | "deposit")[];
-  deposit_floor_usdc: number;
-  deposited_usdc: number | null;
-  fund_usdc: number | null;
-  refused: string | null;
-  error: string | null;
-};
 export type Truncated = { kept_bytes: number; total_bytes: number; cuts: Cut[]; whole: string | null; note: string };
 export type UpdateStatus = {
   running: string;
@@ -909,6 +892,7 @@ export interface OwnerCommandTypes {
         share_routes?: ShareMode | boolean;
         share_notice_seen?: boolean;
         share_previewed?: boolean;
+        share_preview_told?: number | null;
         list_per_day?: number | null;
         private_network?: boolean;
         terms_accepted?: string | null;
@@ -1206,7 +1190,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"fraud_reveal">>("fraud_reveal", { proof });
   }
 
-  /** Whether the node needs the sponsored start: on a live chain, what its own key lacks for gas and where it stands with the sponsor. */
+  /** What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps. */
   funding(): Promise<Funding> {
     return this.command<OwnerResult<"funding">>("funding");
   }
@@ -1261,7 +1245,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"link_start">>("link_start");
   }
 
-  /** The owner's wallet this node is linked to, if any, whether a sign-in is being waited on, and the sponsored start it asked for. */
+  /** The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on. */
   linkStatus(): Promise<OwnerLink> {
     return this.command<OwnerResult<"link_status">>("link_status");
   }

@@ -317,10 +317,19 @@ class FraudCommitted(TypedDict):
 class Funding(TypedDict):
     live: Optional[str]
     short: Optional[GasShort]
-    funds: Optional[Literal["waiting", "arrived", "timed_out"]]
     site: str
     address: str
-    sponsor: Optional[SponsorStatus]
+    identity_usdc: Optional[float]
+    deposit_floor_usdc: float
+    deposited_usdc: Optional[float]
+    fund_usdc: Optional[float]
+    other_chains: Optional[FundingOtherChains]
+
+
+class FundingOtherChains(TypedDict):
+    cctp_domain: int
+    cctp_messenger: str
+    gateway_minter: str
 
 
 class GasShort(TypedDict):
@@ -484,7 +493,6 @@ class LinkMessage(TypedDict):
 class LinkStart(TypedDict):
     url: str
     opened: bool
-    sponsor: Optional[int]
 
 
 class _LoginRequired(TypedDict):
@@ -550,8 +558,6 @@ class OwnerLink(TypedDict):
     owner: Optional[str]
     waiting: bool
     error: Optional[str]
-    sponsor: Optional[int]
-    funds: Optional[Literal["waiting", "arrived", "timed_out"]]
 
 
 class Passkey(TypedDict):
@@ -792,6 +798,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     share_routes: Union[ShareMode, bool]
     share_notice_seen: bool
     share_previewed: bool
+    share_preview_told: Optional[int]
     list_per_day: Optional[int]
     private_network: bool
     terms_accepted: Optional[str]
@@ -839,6 +846,7 @@ class _SettingsRequired(TypedDict):
     share_routes: ShareMode
     share_notice_seen: bool
     share_previewed: bool
+    share_preview_told: Optional[int]
     private_network: bool
     terms_accepted: Optional[str]
     peer_network: bool
@@ -948,22 +956,6 @@ class Split(TypedDict):
     platform: int
     serving: int
     burn: int
-
-
-class SponsorStatus(TypedDict):
-    site: str
-    enabled: bool
-    delegated: bool
-    signed_up: Optional[bool]
-    writes: int
-    writes_used: int
-    writes_left: int
-    left: List[Literal["identity", "metadata", "deposit"]]
-    deposit_floor_usdc: float
-    deposited_usdc: Optional[float]
-    fund_usdc: Optional[float]
-    refused: Optional[str]
-    error: Optional[str]
 
 
 class Truncated(TypedDict):
@@ -1369,7 +1361,7 @@ class OwnerCommands:
         return self.command("fraud_reveal", {"proof": proof})
 
     def funding(self) -> Funding:
-        """Whether the node needs the sponsored start: on a live chain, what its own key lacks for gas and where it stands with the sponsor."""
+        """What the node's own key needs in USDC on Arc, which is also its gas: what it lacks for a write, what its identity registration needs once, and its deposit against the floor it keeps."""
         return self.command("funding")
 
     def hands(self) -> Hands:
@@ -1413,7 +1405,7 @@ class OwnerCommands:
         return self.command("link_start")
 
     def link_status(self) -> OwnerLink:
-        """The owner's wallet this node is linked to, if any, whether a sign-in is being waited on, and the sponsored start it asked for."""
+        """The owner's wallet this node is linked to, if any, and whether a sign-in is being waited on."""
         return self.command("link_status")
 
     def link_wallet(self, owner: str, nonce: str, signature: str) -> OwnerLink:
