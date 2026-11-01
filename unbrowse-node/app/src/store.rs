@@ -242,6 +242,11 @@ pub struct Route {
     /// off the network (delisting it sets this), `Some(true)` shares it even after an earlier delist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<bool>,
+    /// The fields a call hands back by default (`unbrowse_learn::fields::defaults`): the goal's own fields and each
+    /// record's name, read from the first answer big enough to trim. A caller adds any other by its path, or asks
+    /// for `*`, the whole answer. Empty until then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
     pub graph: Graph,
 }
 
@@ -340,6 +345,7 @@ impl Route {
             socket: None,
             fetched: None,
             share: None,
+            fields: Vec::new(),
             graph,
         })
     }
