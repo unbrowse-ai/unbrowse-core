@@ -236,6 +236,7 @@ pub fn types() -> Map<String, Value> {
         ("Candidates", all(json!({ "budget": num(), "stake": num(), "check_budget": num(), "check_spent": num(), "risk": s(), "routes": list(r("Candidate")) }))),
         ("Verified", all(json!({ "route": s(), "entry": s(), "staked": num(), "stake_tx": s_null(), "check": {}, "note": s() }))),
         ("VoteCommitted", all(json!({ "tx": s(), "salt": s() }))),
+        ("LeftNetwork", all(json!({ "tx": s(), "back_at": int() }))),
         (
             "OwnerCallResult",
             all(json!({ "ok": yes(), "ms": int(), "data": {}, "error": s_null(), "possible_commit": yes(), "retry": or_null(r("Retry")) })),
