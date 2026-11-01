@@ -60,6 +60,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::RESERVE_ROOTS, at: "reserve-roots-31337-0x3333333333333333333333333333333333333333.json", round: round::<crate::reserve::Book>, found: |v| v["last"] == 12 },
         Check { format: &f::AUTO_STAKE, at: "auto-stake.json", round: round::<crate::autostake::Book>, found: |v| v["epoch"] == 3 && v["stakes"]["route-items"] == 100.0 },
         Check { format: &f::STAKES, at: "stakes.json", round: round::<Vec<String>>, found: |v| v[0] == "route-items" },
+        Check { format: &f::RENEW_TOLD, at: "renew-told.json", round: round::<u64>, found: |v| v == 20800 },
         Check { format: &f::TRUST, at: "trust.json", round: round::<crate::update::Kept>, found: |v| v["root"] == "7b7d" && v["targets"].is_null() },
         Check { format: &f::KEPT_MANIFEST, at: "kept-manifest.json", round: round::<crate::update::KeptManifest>, found: |v| v["manifest"] == "7b7d" },
         Check { format: &f::DEVNET_NETWORK, at: "devnet/network.json", round: round::<crate::chain::DevnetNetwork>, found: |v| v["fork"] == "arc-testnet" },

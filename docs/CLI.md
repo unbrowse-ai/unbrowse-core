@@ -53,7 +53,8 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 
 | Command | What it does and prints |
 |---|---|
-| `agent new <name> [cap] [days]` | Makes an agent key derived from the root key, with a spending cap per epoch in USDC (default 10) and an expiry in days (default 30), and authorises it to pay on the chain (`authorizeAgent`, `chain::authorize`). Prints the key's setup once: the `claude mcp add … /mcp --header "Authorization: Bearer <token>"` line, and `export UNBROWSE_NODE=…` and `export UNBROWSE_AGENT_TOKEN=…` for any other agent or `unb`. If authorising fails it says the key works for free routes. The window's "New agent key" starts at 100 an epoch |
+| `agent new <name> [cap] [days]` | Makes an agent key derived from the root key, with a spending cap per epoch in USDC (default 5, `agent.key_cap`) and an expiry in days (default 30), and authorises it to pay on the chain (`authorizeAgent`, `chain::authorize`). Prints the key's setup once: the `claude mcp add … /mcp --header "Authorization: Bearer <token>"` line, and `export UNBROWSE_NODE=…` and `export UNBROWSE_AGENT_TOKEN=…` for any other agent or `unb`. If authorising fails it says the key works for free routes. The window's "New agent key" starts at 5 an epoch too |
+| `agent cap <index> <usdc>` | Under Advanced: what an agent key may spend an epoch, above 0 (`agent_set_cap`). The key the node makes for itself starts at 5; the node keeps the owner's cap at every renewal and grants it on the chain at once. Needs the node running |
 
 ### chain
 
@@ -75,7 +76,8 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | Command | What it does and prints |
 |---|---|
 | `auto-stake` | Earn from routes I use (`auto_stake_unb`, spec §74): the most UNB of the bond the node stakes on the routes its agents pay for or pick; off (0) by default |
-| `auto-stake <unb>` | Sets it, zero or more. Turning it on prints the risk first: a fraud proof on an entry the agents checked through can take that stake and mark the wallet. From the next epoch close the node stakes by paid use; 0 takes it off at the next close, and it cools |
+| `auto-stake on <unb>`, `auto-stake <unb>` | Turns it on with that budget, above 0 (`earn_from_use`). `auto-stake on` with no budget is refused, naming the budget: it starts at 0 and the node never picks one (spec §76.1 item 3). Turning it on prints the risk first: a fraud proof on an entry the agents checked through can take that stake and mark the wallet. From the next epoch close the node stakes by paid use |
+| `auto-stake off`, `auto-stake 0` | Turns it off: the stake comes off at the next close, and cools |
 
 ### network
 
@@ -184,6 +186,12 @@ password is the window's alone.
 | `wallet [--copy]` | The node's address; the linked owner wallet or that it isn't linked; the network; the gas the address holds there (read with a 5 s bound) and, on a live chain when it's short of one write at twice the gas price, where to get gas. With no node running. `--copy` puts the address on the clipboard and says which tool did it |
 | `wallet address [--copy]` | The address alone, to pipe |
 | `wallet restore` | The root key from its 24 words on stdin, for a machine where no one opens the window. Run it with the node stopped. Prints `restored <address>` and where the old key was kept |
+| `wallet export <file>` | An encrypted backup of this node's key (spec §76.1 item 1.4), under the passphrase read from the first line of stdin (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. Never writes over a file; only its owner can read it |
+| `wallet import <file>` | The key in that backup, on this machine or a new one, the passphrase on stdin. Run it with the node stopped. The key it replaces is kept beside the root key; sign in again after, since a sign-in names the key it was made for |
+| `nodes` | One wallet owning several nodes (spec §76.1 item 1.7): the owner's wallet, its deposit, and every agent key it granted, this node's marked (`owner_nodes`) |
+| `nodes renew` | Renews the owner's wallet's grants to this node's keys in one step before they run out (`wallet_renew`, spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and prints the same calls as `cast send` lines. Each runs to its key's expiry, 30 days on; the node never asks for a grant without one. `nodes` says when one is due |
+| `earnings` | What the wallet earned, by where it came from (`earnings`): from your routes, serving, verifying and delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake |
+| `nodes grant` | The calls the owner's wallet sends so this node's agent keys pay from its deposit, one `authorizeAgent` each at the key's cap and expiry, as `cast send` lines (`wallet_grant`). The node can't send them: a grant is the wallet's own. Once the chain has them the node names the wallet as payer, from the next voucher epoch a key hasn't begun |
 
 ---
 
@@ -316,6 +324,15 @@ JPEG. An unknown command is refused.
 | `passkey_enrol` | `{site, cdp?, minutes?}` | Arms enrolment for `minutes` (10 by default) |
 | `passkey_use` | `{site, cdp}` | Loads a site's passkeys into another browser |
 | `wallet_phrase` | | The 24-word recovery phrase |
+| `wallet_export` | `passphrase` | An encrypted backup of the node's key (`address`, `backup`: keystore JSON) |
+| `wallet_import` | `backup`, `passphrase` | Restores the key the backup holds, keeping the one it replaces |
+| `earn_from_use` | `on`, `budget_unb` | Earn from routes I use: on with a budget above 0, or off; on without one is refused by name |
+| `agent_set_cap` | `index`, `cap_usdc` | An agent key's cap an epoch, kept at renewal |
+| `wallet_grant` | | What the owner's wallet sends so this node's keys pay from its deposit |
+| `owner_nodes` | | The owner's wallet, its deposit, every key it granted, and `renew_by` when a grant runs out within a week |
+| `wallet_renew` | | Renews the wallet's grants in one step: the page's url, whether it opened, and the calls |
+| `earnings` | | Earnings by source: `routes`, `serving`, `verifying`, `delegating`, each `earned`, `vesting`, `withdrawable`, `withdrawn`, `to_bond`, `uncollected`, `held`; and the wallet's `vesting` and `withdrawable` |
+| `collect_earnings` | | Collects every route pool and delegation with something to collect; the transactions |
 | `wallet_restore` | `{words}` | Restores the root key from them |
 | `chain_status` | | Whether the chain is up, its error, RPC, network and deployment |
 | `wallet` | | Balances, deposit, bond, vesting |

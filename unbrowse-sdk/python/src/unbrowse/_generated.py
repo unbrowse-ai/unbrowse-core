@@ -39,6 +39,9 @@ class _AgentRequired(TypedDict):
 
 class Agent(_AgentRequired, total=False):
     salt: str
+    auto: bool
+    cap_set: bool
+    payers: List[List[Any]]
 
 
 class AgentSpend(TypedDict):
@@ -288,6 +291,30 @@ class DoResultNetwork(_DoResultNetworkRequired, total=False):
     explored: bool
 
 
+class Earning(TypedDict):
+    budget_unb: float
+    risk: str
+
+
+class Earnings(TypedDict):
+    routes: EarningsLine
+    serving: EarningsLine
+    verifying: EarningsLine
+    delegating: EarningsLine
+    vesting: float
+    withdrawable: float
+
+
+class EarningsLine(TypedDict):
+    earned: float
+    vesting: float
+    withdrawable: float
+    withdrawn: float
+    to_bond: float
+    uncollected: float
+    held: float
+
+
 class EntryStanding(TypedDict):
     id: str
     contributor: str
@@ -477,6 +504,11 @@ class KeptRouteStats(TypedDict):
     last_pass_day: int
 
 
+class KeyBackup(TypedDict):
+    address: str
+    backup: str
+
+
 class LearnedRoute(TypedDict):
     route_id: str
     what: str
@@ -563,6 +595,23 @@ class OwnerLink(TypedDict):
     owner: Optional[str]
     waiting: bool
     error: Optional[str]
+
+
+class OwnerNodes(TypedDict):
+    wallet: str
+    deposit_usdc: float
+    renew_by: Optional[int]
+    keys: List[OwnerNodesKeysItem]
+
+
+class OwnerNodesKeysItem(TypedDict):
+    agent: str
+    cap_usdc: float
+    expiry: int
+    revoked: bool
+    spent_usdc: float
+    this_node: bool
+    name: Optional[str]
 
 
 class Passkey(TypedDict):
@@ -1073,6 +1122,31 @@ class WalletEarned(TypedDict):
     by_day: List[List[float]]
 
 
+class WalletGrant(TypedDict):
+    wallet: str
+    settlement: str
+    deposit_usdc: float
+    calls: List[WalletGrantCallsItem]
+
+
+class WalletGrantCallsItem(TypedDict):
+    to: str
+    data: str
+    what: str
+
+
+class WalletRenew(TypedDict):
+    url: Optional[str]
+    opened: bool
+    calls: List[WalletRenewCallsItem]
+
+
+class WalletRenewCallsItem(TypedDict):
+    to: str
+    data: str
+    what: str
+
+
 class Whoami(TypedDict):
     agent: str
     address: str
@@ -1148,6 +1222,7 @@ OWNER_WEB: Dict[str, str] = {
     "advance_day": "sent",
     "agent_create": "sent",
     "agent_revoke": "sent",
+    "agent_set_cap": "asked",
     "agents_list": "sent",
     "agents_spend": "sent",
     "backing": "sent",
@@ -1159,6 +1234,7 @@ OWNER_WEB: Dict[str, str] = {
     "choose_browser": "sent",
     "claim_now": "sent",
     "collect_delegation": "sent",
+    "collect_earnings": "sent",
     "collect_pool": "sent",
     "delegate": "sent",
     "delegation": "sent",
@@ -1167,6 +1243,8 @@ OWNER_WEB: Dict[str, str] = {
     "delist_route": "sent",
     "deposit": "sent",
     "download_browser": "sent",
+    "earn_from_use": "sent",
+    "earnings": "sent",
     "entries": "sent",
     "faucet": "sent",
     "forget_session": "sent",
@@ -1190,6 +1268,7 @@ OWNER_WEB: Dict[str, str] = {
     "list_route": "sent",
     "mark_broken": "sent",
     "node_info": "sent",
+    "owner_nodes": "sent",
     "passkey_enrol": "never",
     "passkey_never": "never",
     "passkey_remove": "never",
@@ -1228,7 +1307,11 @@ OWNER_WEB: Dict[str, str] = {
     "vote_commit": "never",
     "vote_reveal": "never",
     "wallet": "sent",
+    "wallet_export": "asked",
+    "wallet_grant": "sent",
+    "wallet_import": "asked",
     "wallet_phrase": "asked",
+    "wallet_renew": "sent",
     "wallet_restore": "asked",
     "withdraw": "sent",
     "withdraw_exit": "sent",
@@ -1265,6 +1348,10 @@ class OwnerCommands:
     def agent_revoke(self, index: int) -> Agent:
         """Revokes an agent key here at once, then on the chain."""
         return self.command("agent_revoke", {"index": index})
+
+    def agent_set_cap(self, index: int, cap_usdc: float) -> Agent:
+        """Sets what an agent key may spend an epoch, in USDC, under Advanced: the node keeps it at every renewal and grants it on the chain at once. The node's own key starts at 5 USDC an epoch (agent.key_cap)."""
+        return self.command("agent_set_cap", {"index": index, "cap_usdc": cap_usdc})
 
     def agents_list(self) -> List[Agent]:
         """The agent keys made on this node."""
@@ -1310,6 +1397,10 @@ class OwnerCommands:
         """Collects what this wallet earned as a delegator to a wallet, answering the transaction; it vests like any claim."""
         return self.command("collect_delegation", {"wallet": wallet})
 
+    def collect_earnings(self) -> List[str]:
+        """Collects everything still to collect: what this wallet's stake earned on each route's pool, and what each delegation earned. Each collection vests like a claim. Answers the transactions."""
+        return self.command("collect_earnings")
+
     def collect_pool(self, id: str) -> str:
         """Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked."""
         return self.command("collect_pool", {"id": id})
@@ -1341,6 +1432,14 @@ class OwnerCommands:
     def download_browser(self) -> Browsers:
         """Starts downloading Chrome for Testing for the node; a browser event says when it ends."""
         return self.command("download_browser")
+
+    def earn_from_use(self, on: bool, budget_unb: Optional[float] = None) -> Earning:
+        """Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks."""
+        return self.command("earn_from_use", _args({"on": on}, budget_unb=budget_unb))
+
+    def earnings(self) -> Earnings:
+        """What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, from verifying (route pools) and from delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals."""
+        return self.command("earnings")
 
     def entries(self, site: Optional[str] = None) -> List[RouteEntries]:
         """Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's."""
@@ -1433,6 +1532,10 @@ class OwnerCommands:
     def node_info(self) -> NodeInfo:
         """The node's name, its version, the port it answers on and whether it is a dev build."""
         return self.command("node_info")
+
+    def owner_nodes(self) -> OwnerNodes:
+        """The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked."""
+        return self.command("owner_nodes")
 
     def passkey_enrol(self, site: str, cdp: Optional[str] = None, minutes: Optional[int] = None) -> PasskeyArmed:
         """Keeps the next passkey a site makes for some minutes, in the node's browser for it or in another one at a DevTools address."""
@@ -1586,9 +1689,25 @@ class OwnerCommands:
         """The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split."""
         return self.command("wallet")
 
+    def wallet_export(self, passphrase: str) -> KeyBackup:
+        """An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens."""
+        return self.command("wallet_export", {"passphrase": passphrase})
+
+    def wallet_grant(self) -> WalletGrant:
+        """One wallet owning several nodes (spec §76.1): the calls the owner's wallet sends so this node's agent keys pay from the wallet's deposit, one authorizeAgent each at the key's cap and expiry, and the wallet's deposit. The node can't send them, since a grant is the wallet's own; once the chain has them, the node's vouchers name the wallet as payer."""
+        return self.command("wallet_grant")
+
+    def wallet_import(self, backup: str, passphrase: str) -> Restored:
+        """Brings back the key an encrypted backup holds, opened with its passphrase, on this machine or a new one, keeping the key it replaces. Sign in again after: a sign-in names the key it was made for."""
+        return self.command("wallet_import", {"backup": backup, "passphrase": passphrase})
+
     def wallet_phrase(self) -> str:
         """The root key as 24 words, for the owner to write down and keep off this machine."""
         return self.command("wallet_phrase")
+
+    def wallet_renew(self) -> WalletRenew:
+        """Renews the owner's wallet's grants to this node's agent keys in one step before they run out (spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and answers its url and the same calls for a wallet of the owner's own. Each grant runs to its key's expiry, 30 days on; none is made without one."""
+        return self.command("wallet_renew")
 
     def wallet_restore(self, words: str) -> Restored:
         """Brings back the root key its 24 words write out, keeping the key it replaces."""
