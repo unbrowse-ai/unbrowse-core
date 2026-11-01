@@ -738,8 +738,8 @@ impl Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShareMode {
-    /// The routes this node's agents keep using (`autolist::earned`): listing costs gas, so it is spent on routes that
-    /// have shown they are worth listing.
+    /// The routes this node's agents keep using (`autolist::earned`): listing costs no gas, but what is shared is
+    /// paced, so it goes to routes that have shown they are worth listing.
     Used,
     /// Every route the node learns, once it has run successfully once.
     All,
