@@ -179,6 +179,15 @@ export type DoResult =
       next: string;
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
+    }
+  | {
+      how: "pages";
+      ms: number;
+      count: Record<string, number>;
+      pages: PageAnswer[];
+      fields: Record<string, AnswerField[]>;
+      pending?: string[];
+      next?: string;
     };
 export type DomainProof = {
   domain: string;
@@ -354,6 +363,20 @@ export type OwnerNodes = {
     this_node: boolean;
     name: string | null;
   }[];
+};
+export type PageAnswer = {
+  url: string;
+  how: "called" | "learned" | "network" | "browse" | "error";
+  ms: number;
+  ok: boolean;
+  route_id?: string;
+  data?: unknown;
+  error?: string | null;
+  truncated?: Truncated | null;
+  fields?: AnswerField[];
+  why?: string;
+  next?: string;
+  route_failed?: RouteFailure;
 };
 export type Passkey = {
   id: string;
@@ -619,6 +642,8 @@ export interface AgentPrimitives {
       session?: string;
       /** Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. ["items[].rating"]; a path ending in a list or an object brings all of it), or ["*"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need. */
       fields?: string[];
+      /** Several pages at once, in place of url, e.g. [{"url": "https://example.com/prices/bitcoin"}, {"url": "https://example.com/prices/ether"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100. */
+      pages?: { url: string; goal?: string; inputs?: Record<string, string> }[];
       /** Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it. */
       browser?: "auto" | "if_present" | "never";
     };
@@ -711,7 +736,7 @@ export type PrimitiveSpec = {
 
 export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
-  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
+  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "pages", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
