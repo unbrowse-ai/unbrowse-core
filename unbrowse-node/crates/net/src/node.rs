@@ -10,7 +10,8 @@
 //! The routing table takes peers only by hand (`BucketInserts::Manual`) and provider records only through the node
 //! (`StoreInserts::FilterBoth`), so both pass the admission check first.
 //!
-//! Every dial the node makes to meet a peer opens a port of its own (`allocate_new_port`). libp2p otherwise dials from
+//! Every dial the node makes to meet a peer opens a port of its own (`allocate_new_port`), and so does every dial the
+//! table and the request protocols make on their own (`dial::OwnPort`). libp2p otherwise dials from
 //! the port the node listens on, and two nodes that dial each other at the same moment then open one TCP connection
 //! from both ends at once, which both sides take as theirs to secure and neither can: the dials fail on both sides.
 //! Nodes that boot together read the registry on the same schedule and dial each other at the same moment on every
@@ -51,7 +52,7 @@ use libp2p::kad::store::RecordStore as _;
 use libp2p::core::transport::ListenerId;
 use libp2p::kad::{self, store::MemoryStore, BucketInserts, GetProvidersOk, Mode, ProviderRecord, QueryId, QueryResult, RecordKey, StoreInserts};
 use libp2p::multiaddr::Protocol;
-use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use libp2p::request_response::{self, OutboundRequestId, ResponseChannel};
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::identity::PublicKey;
@@ -61,18 +62,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::admission::{self, Claim, Refusal, Registry, Rules};
-use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, BODY_PROTOCOL, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
+use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
+use crate::dial::OwnPort;
 use crate::budget::{self, Asked, Budget, Gated, KadGate, Payers, PerPeer, Slot, Slots, BODY_RATE, LISTINGS_RATE, SLOT_WAIT, STRANGERS_BODIES, STRANGERS_LISTINGS};
 use crate::changes::{self, Change, Heard};
-use crate::tower::{self, Desk, HandError, NoTowers, TowerAnswer, TowerCodec, Towers, TOWER_PROTOCOL, TOWER_TIMEOUT};
+use crate::tower::{self, Desk, HandError, NoTowers, TowerAnswer, TowerCodec, Towers, TOWER_TIMEOUT};
+use crate::wire::{self, Speaks};
 use crate::{reach, site};
 
 /// The table's protocol name. A private name keeps Unbrowse peers in their own table.
 pub const KAD_PROTOCOL: &str = "/unbrowse/kad/1.0.0";
 const IDENTIFY_PROTOCOL: &str = "/unbrowse/id/1.0.0";
-const HELLO_PROTOCOL: &str = "/unbrowse/hello/1";
-const LISTINGS_PROTOCOL: &str = "/unbrowse/listings/1";
-const LEAVING_PROTOCOL: &str = "/unbrowse/leaving/1";
 /// What a leaving notice's signature covers starts with this, so no signature made for anything else reads as one.
 const LEAVING_DOMAIN: &[u8] = b"unbrowse/leaving/1";
 /// How far a leaving notice's time may be from the reader's clock. One older is a goodbye from another time.
@@ -221,6 +221,9 @@ pub struct Config {
     /// peer may hold or wait for (`budget::Slots`).
     pub slots: usize,
     pub slots_per_peer: usize,
+    /// The versions of each wire protocol the node speaks, newest first (`wire.rs`): this release's, unless a test
+    /// stands up a node of another.
+    pub speaks: Speaks,
 }
 
 impl Config {
@@ -254,6 +257,7 @@ impl Config {
             min_peer_version: None,
             slots: budget::SLOTS,
             slots_per_peer: budget::SLOTS_PER_PEER,
+            speaks: Speaks::default(),
         }
     }
 }
@@ -342,13 +346,13 @@ pub struct Load {
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
-    kad: Gated<kad::Behaviour<MemoryStore>>,
+    kad: Gated<OwnPort<kad::Behaviour<MemoryStore>>>,
     identify: identify::Behaviour,
-    hello: request_response::json::Behaviour<Hello, Claim>,
-    listings: request_response::json::Behaviour<ListingsAsk, ListingsAnswer>,
-    body: request_response::Behaviour<BodyCodec>,
-    tower: request_response::Behaviour<TowerCodec>,
-    leaving: request_response::json::Behaviour<Leaving, Left>,
+    hello: OwnPort<request_response::json::Behaviour<Hello, Claim>>,
+    listings: OwnPort<request_response::json::Behaviour<ListingsAsk, ListingsAnswer>>,
+    body: OwnPort<request_response::Behaviour<BodyCodec>>,
+    tower: OwnPort<request_response::Behaviour<TowerCodec>>,
+    leaving: OwnPort<request_response::json::Behaviour<Leaving, Left>>,
     gossip: gossipsub::Behaviour,
     ping: ping::Behaviour,
     autonat: autonat::Behaviour,
@@ -532,6 +536,8 @@ impl Net {
         towers: Arc<T>,
     ) -> Result<Net, String> {
         let peer_id = key.public().to_peer_id();
+        cfg.speaks.check()?;
+        let speaks = cfg.speaks.clone();
         let kad_proto = StreamProtocol::new(KAD_PROTOCOL);
         let mut kcfg = kad::Config::new(kad_proto.clone());
         kcfg.set_replication_factor(NonZeroUsize::new(cfg.k).ok_or("k must be positive")?)
@@ -558,33 +564,33 @@ impl Net {
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .map_err(|e| e.to_string())?
             .with_behaviour(|k, relay_client| Behaviour {
-                kad: Gated::new(kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg), kad_gate),
+                kad: Gated::new(OwnPort::new(kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kcfg)), kad_gate),
                 identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), k.public()).with_agent_version(agent.clone())),
-                hello: request_response::json::Behaviour::with_codec(
+                hello: OwnPort::new(request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
-                    [(StreamProtocol::new(HELLO_PROTOCOL), ProtocolSupport::Full)],
+                    speaks.protocols(wire::HELLO),
                     request_response::Config::default(),
-                ),
-                listings: request_response::json::Behaviour::with_codec(
+                )),
+                listings: OwnPort::new(request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ANSWER_BYTES),
-                    [(StreamProtocol::new(LISTINGS_PROTOCOL), ProtocolSupport::Full)],
+                    speaks.protocols(wire::LISTINGS),
                     request_response::Config::default().with_max_concurrent_streams(MAX_ANSWERING),
-                ),
-                body: request_response::Behaviour::with_codec(
+                )),
+                body: OwnPort::new(request_response::Behaviour::with_codec(
                     BodyCodec,
-                    [(StreamProtocol::new(BODY_PROTOCOL), ProtocolSupport::Full)],
+                    speaks.protocols(wire::BODY),
                     request_response::Config::default().with_request_timeout(BODY_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
-                ),
-                tower: request_response::Behaviour::with_codec(
+                )),
+                tower: OwnPort::new(request_response::Behaviour::with_codec(
                     TowerCodec,
-                    [(StreamProtocol::new(TOWER_PROTOCOL), ProtocolSupport::Full)],
+                    speaks.protocols(wire::TOWER),
                     request_response::Config::default().with_request_timeout(TOWER_TIMEOUT).with_max_concurrent_streams(MAX_ANSWERING),
-                ),
-                leaving: request_response::json::Behaviour::with_codec(
+                )),
+                leaving: OwnPort::new(request_response::json::Behaviour::with_codec(
                     request_response::json::codec::Codec::default().set_request_size_maximum(MAX_ASK_BYTES).set_response_size_maximum(MAX_ASK_BYTES),
-                    [(StreamProtocol::new(LEAVING_PROTOCOL), ProtocolSupport::Full)],
+                    speaks.protocols(wire::LEAVING),
                     request_response::Config::default().with_request_timeout(cfg.goodbye_within).with_max_concurrent_streams(MAX_ANSWERING),
-                ),
+                )),
                 gossip,
                 // Every connection is pinged as it opens and every `check_after` while it stays open: an answer is
                 // the peer seen, and none is the peer gone. Ping holds no connection open on its own.
@@ -1080,9 +1086,10 @@ struct SavedPeer {
     addrs: Vec<String>,
 }
 
+/// The table saved at `path` (`unbrowse_files::PEER_TABLE`): none when it is missing, doesn't read or a newer node
+/// wrote it.
 fn load_table(path: &std::path::Path) -> Vec<(PeerId, Vec<Multiaddr>)> {
-    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
-    let saved: Vec<SavedPeer> = serde_json::from_str(&text).unwrap_or_default();
+    let saved: Vec<SavedPeer> = unbrowse_files::PEER_TABLE.read_at(path).ok().flatten().unwrap_or_default();
     saved
         .into_iter()
         .filter_map(|s| Some((s.peer.parse().ok()?, s.addrs.iter().filter_map(|a| a.parse().ok()).collect())))
@@ -1090,13 +1097,14 @@ fn load_table(path: &std::path::Path) -> Vec<(PeerId, Vec<Multiaddr>)> {
 }
 
 /// Saves the routing table whole or not at all: written beside it and renamed over it, so a node stopped mid-write
-/// starts from the last table it saved. An empty table isn't saved: the peers known last time are a better start.
+/// starts from the last table it saved. An empty table isn't saved: the peers known last time are a better start. A
+/// table a newer node saved is never written over.
 fn save_table(path: &std::path::Path, table: &[(PeerId, Vec<Multiaddr>)]) {
-    if table.is_empty() {
+    if table.is_empty() || unbrowse_files::PEER_TABLE.writable(path).is_err() {
         return;
     }
     let saved: Vec<SavedPeer> = table.iter().map(|(p, a)| SavedPeer { peer: p.to_string(), addrs: a.iter().map(|a| a.to_string()).collect() }).collect();
-    let Ok(text) = serde_json::to_string_pretty(&saved) else { return };
+    let Ok(text) = unbrowse_files::PEER_TABLE.to_vec_pretty(&saved) else { return };
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -1163,6 +1171,8 @@ struct State {
     /// The sites whose change notices the node watches, how many notices each source may have read, and where those
     /// read go.
     watched: HashSet<String>,
+    /// The versions of change notices spoken, newest first: each has its own topic (`changes::topic_of`).
+    notices: Vec<u32>,
     change_rate: PerPeer,
     heard: mpsc::Sender<Heard>,
     tower: Desk,
@@ -1179,7 +1189,8 @@ struct State {
     connecting: HashMap<PeerId, Vec<oneshot::Sender<Reached>>>,
     /// The keys this node holds a provider record of each peer's under, so a peer that leaves takes every one.
     recorded: HashMap<PeerId, HashSet<RecordKey>>,
-    /// Peers that said they were leaving, and when. One counts again only once it connects anew and is admitted again.
+    /// Peers that said they were leaving, and when. One counts again only once it opens a connection after saying so and
+    /// is admitted again.
     left: HashMap<PeerId, Instant>,
     /// The node is leaving: it announces nothing more.
     stopping: bool,
@@ -1232,6 +1243,7 @@ impl State {
             slot_count: cfg.slots,
             kad_gate,
             watched: HashSet::new(),
+            notices: cfg.speaks.versions(wire::CHANGES).to_vec(),
             change_rate: PerPeer::new(changes::CHANGE_RATE),
             heard,
             tower: Desk::new(),
@@ -1636,13 +1648,21 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             let want: HashSet<String> = sites.into_iter().collect();
             let gossip = &mut swarm.behaviour_mut().gossip;
             for gone in st.watched.difference(&want) {
-                gossip.unsubscribe(&changes::topic(gone));
+                for v in &st.notices {
+                    gossip.unsubscribe(&changes::topic_of(gone, *v));
+                }
             }
             let mut new = Vec::new();
             for site in want.difference(&st.watched) {
-                let topic = changes::topic(site);
-                if gossip.subscribe(&topic).is_ok() {
-                    let _ = gossip.set_topic_params(topic, changes::topic_score());
+                let mut on = false;
+                for v in &st.notices {
+                    let topic = changes::topic_of(site, *v);
+                    if gossip.subscribe(&topic).is_ok() {
+                        let _ = gossip.set_topic_params(topic, changes::topic_score());
+                        on = true;
+                    }
+                }
+                if on {
                     new.push(site.clone());
                 }
             }
@@ -1650,22 +1670,33 @@ fn command(swarm: &mut Swarm<Behaviour>, st: &mut State, cmd: Cmd) -> bool {
             let _ = reply.send(new);
         }
         Cmd::Publish(change, reply) => {
-            let topic = changes::topic(&change.site);
+            // On every version's topic the node speaks: a watcher of the release before hears it on the old one, and
+            // one of the release after on the new. It is sent once it reaches a watcher on either.
             let sent = serde_json::to_vec(&change).map_err(|e| e.to_string()).and_then(|bytes| {
-                swarm.behaviour_mut().gossip.publish(topic, bytes).map(|_| ()).map_err(|e| match e {
-                    gossipsub::PublishError::NoPeersSubscribedToTopic => "no node that watches the site is connected".to_string(),
-                    e => e.to_string(),
-                })
+                let tried: Vec<Result<(), String>> = st
+                    .notices
+                    .iter()
+                    .map(|v| {
+                        swarm.behaviour_mut().gossip.publish(changes::topic_of(&change.site, *v), bytes.clone()).map(|_| ()).map_err(|e| match e {
+                            gossipsub::PublishError::NoPeersSubscribedToTopic => "no node that watches the site is connected".to_string(),
+                            e => e.to_string(),
+                        })
+                    })
+                    .collect();
+                match tried.iter().find_map(|t| t.as_ref().err()) {
+                    Some(e) if !tried.iter().any(Result::is_ok) => Err(e.clone()),
+                    _ => Ok(()),
+                }
             });
             let _ = reply.send(sent);
         }
         Cmd::Lonely(reply) => {
             let gossip = &swarm.behaviour_mut().gossip;
-            let lonely = st.watched.iter().filter(|site| watchers_of(gossip, site).is_empty()).cloned().collect();
+            let lonely = st.watched.iter().filter(|site| watchers_of(gossip, site, &st.notices).is_empty()).cloned().collect();
             let _ = reply.send(lonely);
         }
         Cmd::Watchers(site, reply) => {
-            let _ = reply.send(watchers_of(&swarm.behaviour_mut().gossip, &site));
+            let _ = reply.send(watchers_of(&swarm.behaviour_mut().gossip, &site, &st.notices));
         }
     }
     true
@@ -1893,10 +1924,10 @@ fn later(itx: &mpsc::UnboundedSender<Inner>, wait: Duration, what: Inner) {
     });
 }
 
-/// The connected peers gossipsub knows watch `site`.
-fn watchers_of(gossip: &gossipsub::Behaviour, site: &str) -> Vec<PeerId> {
-    let hash = changes::topic(site).hash();
-    gossip.all_peers().filter(|(_, topics)| topics.contains(&&hash)).map(|(p, _)| *p).collect()
+/// The connected peers gossipsub knows watch `site`, on any version's topic the node speaks.
+fn watchers_of(gossip: &gossipsub::Behaviour, site: &str, versions: &[u32]) -> Vec<PeerId> {
+    let hashes: Vec<_> = versions.iter().map(|v| changes::topic_of(site, *v).hash()).collect();
+    gossip.all_peers().filter(|(_, topics)| hashes.iter().any(|h| topics.contains(&h))).map(|(p, _)| *p).collect()
 }
 
 /// A notice came, from `source` by way of `from`. It is read only if it reads (`Change::read`) and its source is within
@@ -2012,13 +2043,13 @@ fn event_of<R: Registry, L: Listings, B: Bodies>(
                 swarm.add_external_address(address);
             }
         }
-        SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => {
+        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
             st.last_seen.insert(peer_id, Instant::now());
-            // A peer that said it was leaving and connects anew, its old connections gone, is back: it is judged
-            // afresh like any peer met.
-            if num_established.get() == 1 {
-                st.left.remove(&peer_id);
-            }
+            // A peer that said it was leaving and opens a connection after it said so is back, and is judged afresh
+            // like any peer met. Its old connections may not have closed yet: a node that stops and starts again at
+            // once can connect before this node has noticed the old connections end, and waiting for them to go
+            // would leave it turned away for a record's life.
+            st.left.remove(&peer_id);
             st.reached(&peer_id, Reached::Yes);
             recount(swarm, st, &peer_id);
             if st.standing(&peer_id).is_none() {
@@ -2461,5 +2492,30 @@ mod tests {
         assert!(too_old("unbrowse/13.1.9", Some(&min)));
         assert!(too_old("rust-libp2p/0.47.0", Some(&min)));
         assert!(!too_old("rust-libp2p/0.47.0", None));
+    }
+
+    /// A peer table saved before files carried versions still seeds a restart; one saved again carries its version,
+    /// and one a newer node saved is read as no table and never written over.
+    #[test]
+    fn a_peer_table_from_before_reads_and_a_newer_one_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("unbrowse-peer-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peer-table.json");
+        std::fs::copy(unbrowse_files::fixture(&unbrowse_files::PEER_TABLE), &path).unwrap();
+        let table = load_table(&path);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].1, ["/ip4/127.0.0.1/tcp/47123".parse::<Multiaddr>().unwrap()]);
+        save_table(&path, &table);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["v"], unbrowse_files::PEER_TABLE.version());
+        assert_eq!(load_table(&path), table);
+
+        let newer = format!(r#"{{"v":{},"items":[]}}"#, unbrowse_files::PEER_TABLE.version() + 1);
+        std::fs::write(&path, &newer).unwrap();
+        assert!(load_table(&path).is_empty());
+        save_table(&path, &table);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer, "never written over");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
