@@ -145,10 +145,15 @@ const bgra_premultiplied: u32 = 2 | (2 << 12);
 
 pub const Decoded = struct { bgra: []u8, w: u32, h: u32 };
 
-/// A JPEG (anything ImageIO reads) as premultiplied BGRA. Pictures over
-/// 2048 pixels a side are refused: the node sends 640.
+/// A picture as premultiplied BGRA: on the Mac anything ImageIO reads (the
+/// node sends JPEG there), elsewhere a PNG, decoded here (png.zig; the node
+/// sends PNG there: `screencast::FORMAT`). Pictures over 2048 pixels a
+/// side are refused: the node sends at most 1280.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) !Decoded {
-    if (builtin.os.tag != .macos) return error.Unsupported;
+    if (builtin.os.tag != .macos) {
+        const d = try @import("png.zig").decode(gpa, bytes);
+        return .{ .bgra = d.bgra, .w = d.w, .h = d.h };
+    }
     const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.Data;
     defer CFRelease(data);
     const src = CGImageSourceCreateWithData(data, null) orelse return error.NotImage;
@@ -169,8 +174,12 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) !Decoded {
     return .{ .bgra = out, .w = @intCast(w), .h = @intCast(h) };
 }
 
+/// A picture of a page as the node sends it to the window on this machine:
+/// a JPEG on the Mac, a PNG elsewhere (both taken from Chrome, 640 wide).
+pub const test_frame = if (builtin.os.tag == .macos) @embedFile("testdata/frame.jpg") else @embedFile("testdata/frame.png");
+
 test "a frame decodes to its pixels" {
-    const d = try decode(std.testing.allocator, @embedFile("testdata/frame.jpg"));
+    const d = try decode(std.testing.allocator, test_frame);
     defer std.testing.allocator.free(d.bgra);
     try std.testing.expectEqual(@as(u32, 640), d.w);
     try std.testing.expectEqual(@as(usize, d.w * d.h * 4), d.bgra.len);

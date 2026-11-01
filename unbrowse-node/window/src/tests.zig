@@ -16,6 +16,7 @@ test {
     _ = @import("live.zig");
     _ = @import("burst.zig");
     _ = @import("picture.zig");
+    _ = @import("png.zig");
     _ = @import("hands.zig");
     _ = @import("screens/lanes.zig");
 }
@@ -314,7 +315,7 @@ fn walkEvents(a: *App, s: std.mem.Allocator, upto: usize) void {
 }
 
 fn picture(a: *App) !void {
-    const d = try @import("picture.zig").decode(std.testing.allocator, @embedFile("testdata/frame.jpg"));
+    const d = try @import("picture.zig").decode(std.testing.allocator, @import("picture.zig").test_frame);
     a.picture.put("w7", 3, false, d.bgra, d.w, d.h);
 }
 
@@ -482,7 +483,7 @@ test "an agent's ask brings the owner to the page: clicks and keys on its pictur
     try std.testing.expect(t.hasText("Claude Code asks you to sign in to LinkedIn"));
     try std.testing.expect(t.containsText("waits 4:50 more"));
     try std.testing.expect(t.hasText("Waiting for the page's picture."));
-    const d = try @import("picture.zig").decode(std.testing.allocator, @embedFile("testdata/frame.jpg"));
+    const d = try @import("picture.zig").decode(std.testing.allocator, @import("picture.zig").test_frame);
     a.hands_pic.put("hands:linkedin.com", 1, false, d.bgra, d.w, d.h);
     t.settle(1);
     const r = pictureRect(&t) orelse return error.NoPicture;
