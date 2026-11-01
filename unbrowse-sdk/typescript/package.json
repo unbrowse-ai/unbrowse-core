@@ -17,6 +17,22 @@
     "./local": {
       "types": "./dist/local.d.ts",
       "default": "./dist/local.js"
+    },
+    "./ai-sdk": {
+      "types": "./dist/adapters/ai-sdk.d.ts",
+      "default": "./dist/adapters/ai-sdk.js"
+    },
+    "./langchain": {
+      "types": "./dist/adapters/langchain.d.ts",
+      "default": "./dist/adapters/langchain.js"
+    },
+    "./mastra": {
+      "types": "./dist/adapters/mastra.d.ts",
+      "default": "./dist/adapters/mastra.js"
+    },
+    "./openai-agents": {
+      "types": "./dist/adapters/openai-agents.d.ts",
+      "default": "./dist/adapters/openai-agents.js"
     }
   },
   "files": [
@@ -29,6 +45,26 @@
   "engines": {
     "node": ">=20.3"
   },
+  "peerDependencies": {
+    "@langchain/core": "^1.0.0",
+    "@mastra/core": "^1.0.0",
+    "@openai/agents": ">=0.20.0 <1",
+    "ai": "^5.0.0 || ^6.0.0 || ^7.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@langchain/core": {
+      "optional": true
+    },
+    "@mastra/core": {
+      "optional": true
+    },
+    "@openai/agents": {
+      "optional": true
+    },
+    "ai": {
+      "optional": true
+    }
+  },
   "scripts": {
     "build": "rm -rf dist && tsc -p .",
     "gen": "python3 ../codegen/generate.py",
@@ -38,7 +74,12 @@
     "prepublishOnly": "npm test"
   },
   "devDependencies": {
+    "@langchain/core": "1.2.18",
+    "@mastra/core": "1.78.0",
+    "@openai/agents": "0.20.0",
     "@types/node": "^22.10.0",
-    "typescript": "^5.6.3"
+    "ai": "7.0.143",
+    "typescript": "^5.6.3",
+    "zod": "4.6.7"
   }
 }

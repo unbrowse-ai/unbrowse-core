@@ -8,7 +8,10 @@ what is written here can't drift from what the node runs:
   the owner client's base with one method per command;
 - `unbrowse-sdk/python/src/unbrowse/_generated.py`: the same for Python;
 - `unbrowse-node/window/src/door_commands.zig`: the commands the web window's page may send, and those it asks the
-  owner about first.
+  owner about first;
+- `unbrowse-sdk/typescript/src/adapters/tools.ts` and `unbrowse-sdk/python/src/unbrowse/adapters/_tools.py`: each agent
+  primitive as a framework tool (LangChain, the Vercel AI SDK, Mastra, OpenAI Agents), with the MCP server's name,
+  description and input schema, so the framework adapters offer exactly the tools the MCP server lists.
 
 The hand-written clients sit on top. Run it after the manifest changes; `--check` writes nothing and fails, naming
 each file, when one is stale (CI runs it). Python 3.9+, the standard library only, and the same output every run.
@@ -30,6 +33,8 @@ SPEC = ROOT / "unbrowse-node" / "agent-api.json"
 TS_OUT = ROOT / "unbrowse-sdk" / "typescript" / "src" / "generated.ts"
 PY_OUT = ROOT / "unbrowse-sdk" / "python" / "src" / "unbrowse" / "_generated.py"
 ZIG_OUT = ROOT / "unbrowse-node" / "window" / "src" / "door_commands.zig"
+TS_TOOLS_OUT = ROOT / "unbrowse-sdk" / "typescript" / "src" / "adapters" / "tools.ts"
+PY_TOOLS_OUT = ROOT / "unbrowse-sdk" / "python" / "src" / "unbrowse" / "adapters" / "_tools.py"
 
 REGENERATE = "python3 unbrowse-sdk/codegen/generate.py"
 
@@ -702,9 +707,112 @@ def zig_file(api: Schema) -> str:
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------- framework tools
+
+# What each tool's description opens with in the framework adapters, before the node's own description of it: when to
+# reach for the tool, so a model calls it before it writes a scraper, opens a browser to read a page, or says a site
+# can't be read. The rest of each description is the MCP server's, word for word.
+WHEN: Dict[str, str] = {
+    "unbrowse_do": (
+        "Call this first whenever a task needs data from, or an action on, a website: before you write a scraper or "
+        "fetch a page's HTML, before you open a browser to read a page, and before you tell the user a site is "
+        "inaccessible, blocked or can't be read."
+    ),
+    "unbrowse_search": (
+        "Use it to see which routes already do a task, or what is known for a site, before you write a scraper or "
+        "open a browser."
+    ),
+    "unbrowse_call": (
+        "Use it when you hold a route_id (from unbrowse_search, or a route in an unbrowse_do reply) and want the site's "
+        "answer again, with new inputs."
+    ),
+    "unbrowse_browse": "Use it, never another browser, when unbrowse_do answers how: browse.",
+    "unbrowse_logins": (
+        "Use it before you sign in on a page or pay at a checkout, and before you ask the user for a password or a "
+        "card number."
+    ),
+}
+
+
+def tool_description(p: Schema) -> str:
+    """A primitive's description for the framework adapters: when to use it, then what the MCP server says."""
+    own = p.get("description") or ""
+    when = WHEN.get(p["tool"], "")
+    return f"{when} {own}".strip()
+
+
+def tool_schema(p: Schema) -> Schema:
+    """A primitive's input as the MCP server lists it, with `required` always present (some frameworks need it)."""
+    schema = dict(p["input"])
+    schema.setdefault("required", [])
+    return schema
+
+
+def ts_tools_file(api: Schema) -> str:
+    out: List[str] = header(
+        "//",
+        f"`{REGENERATE}` (`npm run gen`)",
+        "Every agent primitive as a framework tool: the MCP server's name, its description (with a line on when to "
+        "use it first) and its input schema. The adapters (ai-sdk.ts, langchain.ts, mastra.ts, openai-agents.ts) make "
+        "each framework's tools from it.",
+    ) + [
+        "",
+        "/** A tool's input, as JSON Schema: an object of named arguments. */",
+        "export type InputSchema = { type: \"object\"; properties: Record<string, Record<string, unknown>>; required: string[] };",
+        "",
+        "/** One agent primitive as a tool: the MCP server's name and input schema, and the description the adapters give it. */",
+        "export type ToolSpec = { name: string; description: string; inputSchema: InputSchema };",
+        "",
+        "/** The agent primitives, each by the name the adapters' `include` takes: its tool's without `unbrowse_`. */",
+        "export type ToolName = " + " | ".join(json.dumps(short(p["tool"])) for p in api["primitives"]) + ";",
+        "",
+        "/** Every agent primitive as a tool, in the node's order. */",
+        "export const TOOLS: Record<ToolName, ToolSpec> = {",
+    ]
+    for p in api["primitives"]:
+        out.append(f"  {short(p['tool'])}: {{")
+        out.append(f"    name: {json.dumps(p['tool'])},")
+        out.append(f"    description: {json.dumps(tool_description(p), ensure_ascii=False)},")
+        out.append(f"    inputSchema: {ts_json(tool_schema(p))},")
+        out.append("  },")
+    out += ["};", ""]
+    return "\n".join(out)
+
+
+def py_tools_file(api: Schema) -> str:
+    out: List[str] = header(
+        "#",
+        f"`{REGENERATE}`",
+        "Every agent primitive as a framework tool: the MCP server's name, its description (with a line on when to use "
+        "it first) and its input schema. The adapters (langchain.py, openai_agents.py) make each framework's tools from "
+        "it.",
+    ) + [
+        "",
+        "from typing import Any, Dict",
+        "",
+        "# Every agent primitive as a tool, by the name the adapters' ``include`` takes (its tool's without ``unbrowse_``),",
+        "# in the node's order: ``name``, ``description`` and ``input_schema`` (JSON Schema).",
+        "TOOLS: Dict[str, Dict[str, Any]] = {",
+    ]
+    for p in api["primitives"]:
+        out.append(f"    {py_lit(short(p['tool']))}: {{")
+        out.append(f"        \"name\": {py_lit(p['tool'])},")
+        out.append(f"        \"description\": {json.dumps(tool_description(p), ensure_ascii=False)},")
+        out.append(f"        \"input_schema\": {py_lit(tool_schema(p))},")
+        out.append("    },")
+    out += ["}", ""]
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------- main
 
-OUTPUTS: List[Tuple[Path, Callable[[Schema], str]]] = [(TS_OUT, ts_file), (PY_OUT, py_file), (ZIG_OUT, zig_file)]
+OUTPUTS: List[Tuple[Path, Callable[[Schema], str]]] = [
+    (TS_OUT, ts_file),
+    (PY_OUT, py_file),
+    (ZIG_OUT, zig_file),
+    (TS_TOOLS_OUT, ts_tools_file),
+    (PY_TOOLS_OUT, py_tools_file),
+]
 
 
 def main() -> int:
@@ -724,6 +832,7 @@ def main() -> int:
         if opts.check:
             stale.append(path.relative_to(ROOT).as_posix())
         else:
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
             print(f"wrote {path.relative_to(ROOT).as_posix()}")
     if stale:

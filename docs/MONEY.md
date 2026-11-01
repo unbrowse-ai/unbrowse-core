@@ -53,7 +53,7 @@ price (`chain::can_pay`, run as every write is sent, `rpc::mined!`). Below it th
 where to get gas (`chain::needs_gas`). A claim is sized to what the node holds: as many lines as its gas pays for by
 the claim model (`chain::claim_fits`), halved while the batch's own estimate is still more, down to one line, so a
 short balance sends a smaller claim rather than none. A deposit never moves the gas a full claim batch needs out of
-the wallet (`chain::claim_reserve`: 2,496,000 gas at twice the price, **0.125 USDC** at 25 gwei), and the owner is told
+the wallet (`chain::claim_reserve`: 2,572,000 gas at twice the price, **0.129 USDC** at 25 gwei), and the owner is told
 when the node holds less than about one ordinary write, 1,000,000 gas (`WRITE_GAS`, `chain::gas_short`). A deploy
 checks for 16,000,000 gas (`DEPLOY_GAS`), 0.80 USDC, before its first write.
 
@@ -128,7 +128,7 @@ batch costs a fifth of a claim of one. Its burn share joins the burn buffer with
 figures above were measured when each claim also swapped its burn share, so they are now a little over what a claim
 takes. The payer's node sends the claims for its own agents' lines, so **the payer pays the claim's gas**.
 
-**When the node claims.** The claim model is `chain::CLAIM_GAS`: 100,000 gas a claim, 56,000 a line and 78,000 for each
+**When the node claims.** The claim model is `chain::CLAIM_GAS`: 52,000 gas a claim, 58,800 a line and 84,000 for each
 wallet it pays (measured, §8). Each minute the node claims an agent's lines for an epoch once their gas, at the chain's
 gas price, is at most a tenth of what they pay (`claim_gas_share` in Settings, 0.1), once they fill a batch of 40, and
 whatever they pay on the first pass after their epoch ends (`chain::claim_due`). A finished epoch takes no more lines,
