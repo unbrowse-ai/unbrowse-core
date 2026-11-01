@@ -8,6 +8,7 @@ import { cityMap } from "../parts/art";
 import { Address } from "../parts/Address";
 import { Advanced } from "../parts/Advanced";
 import { Mark, Uni } from "../parts/Uni";
+import { isDevnet } from "../lib/payments";
 
 /**
  * First run (US-001, US-028). The left half is the film's city from above at night: every building's side door with
@@ -90,13 +91,15 @@ export function Welcome({ onDone }: { onDone: () => void }) {
             <Step n="Backup key" status="idle" word="Wallet, Advanced">
               <p className="type-body text-text-2">Your node's key lives in this Mac's Keychain. Export an encrypted backup of it from Wallet, Advanced, "Back up this node's key", and keep the file and its passphrase off this Mac.</p>
             </Step>
-            <Step n="Local chain" status={node.chain.data?.up ? "ok" : node.chain.data?.error ? "fail" : "running"} word={node.chain.data?.up ? "Running" : node.chain.data?.error ? "Failed" : "Starting"}>
-              <p className="type-body text-text-2">
-                {node.chain.data?.error
-                  ? `The test chain didn't start: ${node.chain.data.error}`
-                  : "A test chain on this Mac with the Settlement contract deployed. Get test USDC and UNB from its faucets on Wallet; Arc testnet is the same contracts at another address."}
-              </p>
-            </Step>
+            {isDevnet(node.chain.data) && (
+              <Step n="Local chain" status={node.chain.data?.up ? "ok" : node.chain.data?.error ? "fail" : "running"} word={node.chain.data?.up ? "Running" : node.chain.data?.error ? "Failed" : "Starting"}>
+                <p className="type-body text-text-2">
+                  {node.chain.data?.error
+                    ? `The test chain didn't start: ${node.chain.data.error}`
+                    : "A test chain on this Mac with the Settlement contract deployed. Get test USDC and UNB from its faucets on Wallet; Arc testnet is the same contracts at another address."}
+                </p>
+              </Step>
+            )}
           </ol>
         </Advanced>
 

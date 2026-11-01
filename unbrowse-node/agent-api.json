@@ -659,6 +659,9 @@
               "type": "null"
             }
           ]
+        },
+        "settlement_missing": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -666,7 +669,8 @@
         "error",
         "rpc",
         "network",
-        "deployment"
+        "deployment",
+        "settlement_missing"
       ],
       "additionalProperties": false
     },

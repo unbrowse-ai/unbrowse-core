@@ -19,7 +19,7 @@ const cols = [_]look.Col{
 pub fn view(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     {
-        const h = look.header(c, "Leaderboard", "Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it. Test USDC on the local chain.");
+        const h = look.header(c, "Leaderboard", "Contributors ranked by the paid fetches their routes served, computed from the chain's listing and claim logs, so anyone can recompute it.");
         h.end();
     }
     const rows = a.store.list(.board);

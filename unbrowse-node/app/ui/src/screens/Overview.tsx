@@ -41,6 +41,7 @@ import { AgentsEye } from "../parts/AgentsEye";
 import { City } from "../parts/City";
 import { Mark } from "../parts/Uni";
 import { ago, count, amount } from "../lib/money";
+import { isDevnet, payments } from "../lib/payments";
 
 export function Overview({ go }: { go: (a: AreaId) => void }) {
   const node = useNode();
@@ -312,7 +313,9 @@ export function Overview({ go }: { go: (a: AreaId) => void }) {
               {node.chain.data?.error && (
                 <Item>
                   <ItemContent>
-                    <ItemTitle>The local chain didn't start</ItemTitle>
+                    <ItemTitle>
+                      {isDevnet(node.chain.data) ? "The local chain didn't start" : payments(node.chain.data) === "not_open" ? "Payments aren't open on this network yet" : "Payments offline"}
+                    </ItemTitle>
                     <ItemDescription>{node.chain.data.error}</ItemDescription>
                   </ItemContent>
                 </Item>

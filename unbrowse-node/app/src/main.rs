@@ -733,20 +733,25 @@ struct ChainStatus {
     /// `devnet`, or the live network the node runs on.
     network: String,
     deployment: Option<chain::Deployment>,
+    /// A live network that answers but has no Settlement this node can use: payments aren't open there yet. Never on
+    /// the devnet, whose contracts the node deploys itself.
+    settlement_missing: bool,
 }
 
 fn chain_status(node: St) -> ChainStatus {
     let d = node.chain.deployment.lock().unwrap().clone();
     let mut error = node.chain_error.lock().unwrap().clone();
+    let mut settlement_missing = false;
     let (network, rpc) = match node.chain.network() {
         Some(net) => {
             // On a live network the chain can be up with no Settlement to use yet: that is why the money is down.
+            settlement_missing = error.is_none() && d.is_none();
             error = error.or_else(|| node.chain.deployed().err());
             (net.name.to_string(), chain::url().to_string())
         }
         None => (chain::DEVNET.to_string(), "Local devnet (Anvil)".into()),
     };
-    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d }
+    ChainStatus { up: d.is_some(), error, rpc, network, deployment: d, settlement_missing }
 }
 
 async fn wallet(node: St<'_>) -> Result<chain::WalletView, String> {
