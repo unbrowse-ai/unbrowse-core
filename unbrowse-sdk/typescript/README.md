@@ -187,6 +187,74 @@ A route learned from that sign-in keeps the reference as its secret input, so `d
 the vault with no browser. You can pass a reference yourself for a route's secret input on the login's own site;
 any other input refuses it (`forbidden`).
 
+## Agent frameworks
+
+An agent built on the Vercel AI SDK, LangChain, Mastra or the OpenAI Agents SDK gets the node's tools as its framework's
+own tool objects. Each has the MCP server's name, description and input schema, so a framework agent sees what an MCP
+client sees. Each adapter's `unbrowseTools(node?, { include? })` gives `unbrowse_do`, `unbrowse_search`,
+`unbrowse_call`, `unbrowse_logins` and `unbrowse_whoami`; `include` picks others, such as `[...DEFAULT_TOOLS, "browse"]`
+for pages that need clicks or typing. `node` defaults to `new Unbrowse()`.
+
+| Framework | Import | Gives | Peer dependency |
+|---|---|---|---|
+| Vercel AI SDK | `unbrowse/ai-sdk` | a tool set for `generateText` and `streamText` | `ai` 5, 6 or 7 |
+| LangChain | `unbrowse/langchain` | `DynamicStructuredTool[]` for `createAgent` or `bindTools` | `@langchain/core` 1 |
+| Mastra | `unbrowse/mastra` | tools for `new Agent({ tools })` | `@mastra/core` 1 |
+| OpenAI Agents | `unbrowse/openai-agents` | `FunctionTool[]` for `new Agent({ tools })` | `@openai/agents` 0.20 or later |
+
+The frameworks are optional peer dependencies, so `npm i unbrowse` installs none of them. A tool answers what the MCP
+server would: the node's JSON, or `{ error, code }` when a call fails, so the model reads what went wrong and the run
+doesn't crash. A node without a browser answers `code: "browser_missing"` with a hint; it can still call the routes it
+has.
+
+```ts
+// npm i unbrowse ai @ai-sdk/openai
+import { generateText, stepCountIs } from "ai";
+import { openai } from "@ai-sdk/openai";
+import { unbrowseTools } from "unbrowse/ai-sdk";
+
+const { text } = await generateText({
+  model: openai("gpt-5-mini"),
+  tools: unbrowseTools(),
+  stopWhen: stepCountIs(5),
+  prompt: "What are the top Hacker News stories about Rust? https://hn.algolia.com/api/v1/search?query=rust answers it.",
+});
+console.log(text);
+```
+
+```ts
+// npm i unbrowse langchain @langchain/core @langchain/openai
+import { createAgent } from "langchain";
+import { ChatOpenAI } from "@langchain/openai";
+import { unbrowseTools } from "unbrowse/langchain";
+
+const agent = createAgent({ model: new ChatOpenAI({ model: "gpt-5-mini" }), tools: unbrowseTools() });
+const { messages } = await agent.invoke({ messages: [{ role: "user", content: "What are the top Hacker News stories about Rust?" }] });
+console.log(messages.at(-1).content);
+```
+
+```ts
+// npm i unbrowse @mastra/core
+import { Agent } from "@mastra/core/agent";
+import { unbrowseTools } from "unbrowse/mastra";
+
+const agent = new Agent({ id: "hn", name: "HN reader", instructions: "Answer from websites with Unbrowse.", model: "openai/gpt-5-mini", tools: unbrowseTools() });
+const { text } = await agent.generate("What are the top Hacker News stories about Rust?", { maxSteps: 5 });
+console.log(text);
+```
+
+```ts
+// npm i unbrowse @openai/agents
+import { Agent, run } from "@openai/agents";
+import { unbrowseTools } from "unbrowse/openai-agents";
+
+const agent = new Agent({ name: "HN reader", instructions: "Answer from websites with Unbrowse.", tools: unbrowseTools() });
+console.log((await run(agent, "What are the top Hacker News stories about Rust?")).finalOutput);
+```
+
+[`unbrowse-sdk/examples/`](../examples) has each one ready to run; `UNBROWSE_STUB_MODEL=1` runs it with a scripted model
+that calls no model API.
+
 ## MCP
 
 The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
@@ -315,7 +383,9 @@ npm test   # builds, then runs the tests against fake nodes that answer in the A
 npm run gen   # rewrites src/generated.ts from the node's agent-api.json (gen:check fails when it's stale)
 ```
 
-`src/generated.ts` is written from the node's `agent-api.json` by `../codegen/generate.py`: never edit it by hand. The
+`src/generated.ts` and `src/adapters/tools.ts` are written from the node's `agent-api.json` by `../codegen/generate.py`:
+never edit them by hand. The frameworks are dev dependencies here, so `npm test` runs each adapter against the fake node
+and through its framework's own tool-calling path with a scripted model. The
 node's records as they cross the wire are exported as `wire` (`import type { wire } from "unbrowse"`).
 
 ## Licence
