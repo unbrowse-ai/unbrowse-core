@@ -730,15 +730,16 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
             out.push((0.0, c.index, true, vec!["it reports the page it fired on, never the data".to_string()]));
             continue;
         }
-        // The call's own name, not the values it carries: a query echoes whatever the page put in it.
-        let path = bare(&c.path).to_lowercase();
+        // The call's own name, not the values it carries: a query echoes whatever the page put in it. Read by its
+        // words (`unread-message-count` is unread, message, count), never by letters inside one (`read` in `unread`).
+        let path = path_words(&bare(&c.path));
         let body = answer_of(e).to_lowercase();
         let keys = c.keys.join(" ").to_lowercase();
         let mut score = 0.0;
         let mut reasons = Vec::new();
         let (mut in_path, mut in_keys, mut in_body) = (Vec::new(), Vec::new(), 0);
         for w in &goal_words {
-            if path.contains(w.as_str()) {
+            if path.iter().any(|p| p.starts_with(w.as_str())) {
                 score += 3.0;
                 in_path.push(w.clone());
             }
@@ -800,8 +801,79 @@ fn answers_goal(e: &Exchange, c: &Candidate, goal: &str, query_values: &[String]
         let v = v.to_lowercase();
         e.url.as_str().to_lowercase().contains(&v) || e.request_body.as_deref().unwrap_or_default().to_lowercase().contains(&v)
     };
-    let (path, keys) = (bare(&c.path).to_lowercase(), c.keys.join(" ").to_lowercase());
-    query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.contains(w.as_str()) || keys.contains(w.as_str()))
+    let (path, keys) = (path_words(&bare(&c.path)), c.keys.iter().flat_map(|k| goal::key_words(k)).collect::<Vec<_>>());
+    query_values.iter().any(sent) || words(goal).iter().filter(|w| w.chars().count() >= 4).any(|w| path.iter().chain(&keys).any(|p| p.starts_with(w.as_str())))
+}
+
+/// The words of a call's path: each piece split at its punctuation and its case changes (`/api/v1/getMarket_v2` is
+/// api, v1, get, market, v2).
+fn path_words(path: &str) -> Vec<String> {
+    path.split(|c: char| !c.is_alphanumeric() && c != '_').flat_map(goal::key_words).collect()
+}
+
+/// What an answer must name to be kept for a goal: for a goal for one thing, the thing the page names (the last piece
+/// of its address, split at its dashes: `bitcoin-btc` is bitcoin and btc); and the names a goal spells in capitals
+/// (`BTC ETH SOL`).
+fn named_things(page: &str, goal: &str) -> (Vec<String>, Vec<String>) {
+    let mut subject = Vec::new();
+    // An item is named under a collection (`/prices/bitcoin`, `/crates/serde`); a page at the top (`/inbox`) is a
+    // section of the site, not a thing its answer must name.
+    let pieces: Vec<String> = url::Url::parse(page).ok().and_then(|u| u.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(String::from).collect())).unwrap_or_default();
+    if wants_one(goal) && pieces.len() >= 2 {
+        if let Some(last) = pieces.last() {
+            let last = percent_encoding::percent_decode_str(last).decode_utf8_lossy().to_lowercase();
+            subject.extend(last.split(['-', '_', '.']).filter(|t| t.chars().count() >= 3 && t.chars().any(char::is_alphabetic)).map(String::from));
+        }
+    }
+    let capitals: Vec<String> = goal
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| (2..=6).contains(&w.chars().count()) && w.chars().filter(|c| c.is_ascii_uppercase()).count() >= 2 && !w.chars().any(|c| c.is_lowercase()))
+        .map(str::to_lowercase)
+        .collect();
+    (subject, capitals)
+}
+
+/// Whether `text` (lowercase) names `thing`: at the start of a word (`btc` in `BTCUSDT`, `ethereum` for `eth`), never
+/// inside one (`eth` in `method`).
+fn names_it(text: &str, thing: &str) -> bool {
+    text.match_indices(thing).any(|(at, _)| at == 0 || !text[..at].chars().next_back().is_some_and(char::is_alphanumeric))
+}
+
+/// Why a call's answer doesn't answer `goal` on `page`, or None when it does. Every pick is held to this before it is
+/// kept, whoever made it (the rule, the decision model, the page itself, a browsing): its answer holds every field
+/// the goal asks for that has a look of its own (a price, a link, a day), and names what it is about, the thing the
+/// page names for a goal for one thing, or every name a goal for a list spells in capitals. A call that fails is never
+/// kept for the goal, or every later call for it would answer something else.
+fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String]) -> Option<String> {
+    let fields = goal::fields(goal);
+    let h = holding_of(e, &fields, asked);
+    if !h.has_shapes() {
+        let shaped: Vec<&str> = fields.iter().filter(|f| f.shape != goal::Shape::Plain).map(|f| f.word.as_str()).collect();
+        return Some(format!("its answer holds no {}", shaped.join(" or ")));
+    }
+    if short_for_a_list(&h, goal, asked) && !e.is_main_document() {
+        return Some(format!("its answer is {} records, not a list", h.records));
+    }
+    let (subject, capitals) = named_things(page, goal);
+    if subject.is_empty() && capitals.is_empty() {
+        return None;
+    }
+    let text = e.response_body.as_deref().unwrap_or_default().to_lowercase();
+    // Several names in capitals are several things: an answer for them names every one.
+    if capitals.len() >= 2 {
+        let named = capitals.iter().filter(|t| names_it(&text, t)).count();
+        return (named < capitals.len()).then(|| format!("its answer names {named} of {}", capitals.join(", ").to_uppercase()));
+    }
+    if !subject.is_empty() && !subject.iter().chain(&capitals).any(|t| names_it(&text, t)) && asks_for_itself(e, &subject) != Some(true) {
+        return Some(format!("its answer never names {}", subject.join(" or ")));
+    }
+    None
+}
+
+/// Whether an answer is too short to be the list a goal asks for, with nothing searched, of things with a look of their
+/// own (`list crypto prices`): fewer than five. A handful of settings with a price-named key is the page's config.
+fn short_for_a_list(h: &goal::Holding, goal: &str, asked: &[String]) -> bool {
+    !wants_one(goal) && asked.is_empty() && h.shaped_asked > 0 && h.records < goal::FEWEST
 }
 
 /// What a call's answer holds of the goal, read the way its route will answer (`RouteClient`): its JSON, or a page's
@@ -830,7 +902,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
         let e = &trace.exchanges[i];
         let h = holding_of(e, &fields, query_values);
-        if h.has_shapes() && (!h.covered.is_empty() || answers_goal(e, c, goal, query_values)) {
+        if h.has_shapes() && (!h.covered.is_empty() || answers_goal(e, c, goal, query_values)) && fails_goal(e, goal, &view.url, query_values).is_none() {
             held.push((h, score, i, reasons));
         }
     }
@@ -864,7 +936,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
 /// stories`, `list open markets`): it never asks for a list or for all of something.
 fn wants_one(goal: &str) -> bool {
     let words: Vec<String> = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
-    let lists = ["search", "list", "find", "browse", "compare", "show", "all", "every"];
+    let lists = ["search", "list", "find", "browse", "compare", "show", "all", "every", "each"];
     !words.iter().any(|w| lists.contains(&w.as_str()))
 }
 
@@ -1075,13 +1147,15 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             })
             .collect(),
     });
-    let (index, by, reasons) = match model_pick(trace, &view, goal) {
+    // Whoever picks, the pick is kept only when its answer answers the goal (`fails_goal`).
+    let passes = |i: usize| fails_goal(&trace.exchanges[i], goal, url, &query_values).is_none();
+    let (index, by, reasons) = match model_pick(trace, &view, goal).filter(|&i| passes(i)) {
         Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
         None => match rule_pick(trace, &view, goal, &query_values, scores) {
             Ok((i, reasons)) => (i, "the rule", reasons),
             // No call answers, but a page the agent opened that serves the answer in its own content is the answer
             // itself: for a server-rendered page the route is just the GET that returns the HTML.
-            Err(e) => match document_answer(trace) {
+            Err(e) => match document_answer(trace).filter(|&i| passes(i)) {
                 Some(i) => (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()]),
                 None => return Err(e),
             },
@@ -1140,7 +1214,11 @@ fn learn_with(site: &str, until: Option<f64>, who: &str, eye: Sink, patient: boo
     let marks = Marks::read(&site);
     let id = walk_id(&site);
     let goal = crate::browse::goal_of(&site);
-    let outcome = from_log(&site, marks.at, |session| learn_from_session(session, &site, goal.as_deref(), marks.flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}));
+    // The page the browsing is on, when the part of the log read starts after it was opened: kept beside the log.
+    let known_page = std::fs::read_to_string(crate::browse::page_file(&site)).ok().filter(|p| !p.trim().is_empty());
+    let outcome = from_log(&site, marks.at, |session| {
+        learn_from_session(session, &site, goal.as_deref(), marks.flow, marks.sent, until.unwrap_or(f64::INFINITY), &id, &|_| {}, known_page.as_deref())
+    });
     let ended = |m: &Marks| if let Some(end) = until { Marks::ended(&site, end).write(&site) } else { m.write(&site) };
     eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(Outcome::Nothing(w)) => format!("nothing: {w}"), Err(e) => format!("err: {e}") });
     let learned = match outcome {
@@ -1601,9 +1679,12 @@ fn learn_from_session(
     until: f64,
     id: &str,
     eye: Sink,
+    known_page: Option<&str>,
 ) -> Result<Outcome, String> {
     let trace = &session.trace;
     let within = |t: f64| t > since && t <= until;
+    // The page the flow is on: the last one opened, in the part of the log read, else the one the node noted when it
+    // was opened (`known_page`); the site's front page only when neither is known.
     let page = session
         .actions
         .iter()
@@ -1611,6 +1692,7 @@ fn learn_from_session(
         .find(|a| a.kind == "navigate" && within(a.t))
         .or_else(|| session.actions.iter().rev().find(|a| a.kind == "navigate" && a.t <= until))
         .and_then(|a| a.value.clone())
+        .or_else(|| known_page.map(String::from))
         .unwrap_or_else(|| format!("https://{site}/"));
     let door = trace.door(site);
     let in_flow = |i: usize| within(session.time_of(i));
@@ -1714,11 +1796,14 @@ fn learn_from_session(
                     })
                     .collect(),
             });
-            match goal.and_then(|g| model_pick(trace, &view, g)) {
+            // A page read for a stated goal keeps only a call whose answer answers it (`fails_goal`); with no goal
+            // stated, what was read off the page says which call filled it.
+            let passes = |i: usize| goal.is_none_or(|g| fails_goal(&trace.exchanges[i], g, &page, &values).is_none());
+            match goal.and_then(|g| model_pick(trace, &view, g)).filter(|&i| passes(i)) {
                 Some(i) => (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()]),
-                None => match scores.into_iter().find(|s| !s.2) {
+                None => match scores.into_iter().find(|s| !s.2 && passes(s.1)) {
                     Some((_, i, _, reasons)) => (i, "the rule", reasons),
-                    None => return Ok(Outcome::Nothing("the browsing made no call that answers with data".into())),
+                    None => return Ok(Outcome::Nothing("the browsing made no call whose answer answers the goal".into())),
                 },
             }
         }
@@ -1879,7 +1964,10 @@ mod tests {
         }
         match rule_pick(&trace, &view, &goal, &values, scores) {
             Ok((i, reasons)) => println!("PICK {} {}{}  ({})", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path(), reasons.join("; ")),
-            Err(e) => println!("NONE {e}"),
+            Err(e) => match document_answer(&trace).filter(|&i| fails_goal(&trace.exchanges[i], &goal, &url, &values).is_none()) {
+                Some(i) => println!("PICK {} {}{}  (the page itself)", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path()),
+                None => println!("NONE {e}"),
+            },
         }
     }
 
@@ -1968,6 +2056,45 @@ mod tests {
             walked("GET", "https://ex.example/api/details/BTCUSD/1m", &serde_json::json!({"symbol": "BTCUSD", "toDisplayName": "Bitcoin", "lastPrice": "78025.9"}).to_string(), false),
         ]);
         assert_eq!(got.as_deref(), Ok("GET /api/details/BTCUSD/1m"));
+    }
+
+    /// Whoever picks, a call is kept only when its answer names what the page is about and holds the goal's priced
+    /// field: a settings file with a price-named number, and a list of other coins, answer nothing about bitcoin.
+    #[test]
+    fn a_kept_call_names_what_the_page_is_about() {
+        let goal = "read live BTC price on this exchange's price page";
+        let settings = walked("GET", "https://cdn.tags.example/v1/projects/abc/settings", &serde_json::json!({"plan": {"priceTier": 3, "pageSize": 20, "region": "eu", "flags": ["a", "b"]}}).to_string(), false);
+        let others: Vec<serde_json::Value> = ["Solana", "Cardano", "Tron", "Litecoin", "Polkadot"].iter().map(|n| serde_json::json!({"name": n, "price": "1.5"})).collect();
+        let others = walked("GET", "https://api.ex.example/v1/trending", &serde_json::json!({"data": others}).to_string(), false);
+        assert!(fails_goal(&settings, goal, "https://ex.example/prices/bitcoin", &[]).is_some());
+        assert!(fails_goal(&others, goal, "https://ex.example/prices/bitcoin", &[]).is_some());
+        let btc = walked("GET", "https://api.ex.example/v1/ticker?pair=BTCUSD", &serde_json::json!({"pair": "BTCUSD", "name": "Bitcoin", "last_price": "77950.1"}).to_string(), false);
+        assert_eq!(fails_goal(&btc, goal, "https://ex.example/prices/bitcoin", &[]), None);
+        assert!(picked("https://ex.example/prices/bitcoin", goal, vec![settings, others]).is_err(), "nothing passes: the page needs browsing");
+    }
+
+    /// A goal for a list that spells names in capitals is answered by a list that names every one of them, and a
+    /// handful of settings with a price-named key is no list.
+    #[test]
+    fn a_list_answers_every_name_the_goal_spells() {
+        let goal = "read live crypto prices for BTC ETH DOGE";
+        let rows = |names: &[&str]| -> String {
+            serde_json::json!({"data": names.iter().map(|n| serde_json::json!({"symbol": n, "price": "2.5"})).collect::<Vec<_>>()}).to_string()
+        };
+        let partial = walked("GET", "https://ex.example/api/etf", &rows(&["BTC", "ETH", "IBIT", "FBTC", "ARKB"]), false);
+        let all = walked("GET", "https://ex.example/api/markets", &rows(&["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA"]), false);
+        assert!(fails_goal(&partial, goal, "https://ex.example/prices", &[]).is_some());
+        assert_eq!(fails_goal(&all, goal, "https://ex.example/prices", &[]), None);
+        let config = walked("GET", "https://ex.example/api/config", &rows(&["A", "B", "C"]), false);
+        assert!(fails_goal(&config, "list crypto prices with name and price", "https://ex.example/prices", &[]).is_some());
+    }
+
+    /// A path is read by its words: `read` names nothing in `unread-message-count`.
+    #[test]
+    fn a_path_is_read_by_its_words() {
+        assert_eq!(path_words("/priapi/v1/assistant/session/unread-message-count"), ["priapi", "v1", "assistant", "session", "unread", "message", "count"]);
+        assert!(!path_words("/v1/unread-message-count").iter().any(|w| w.starts_with("read")));
+        assert!(names_it("{\"symbol\": \"btcusdt\"}", "btc") && !names_it("the method", "eth"));
     }
 
     /// Like `picked`, but with the document fallback `pick_and_keep` applies when no call answers.
@@ -2119,7 +2246,7 @@ mod tests {
                      "text/plain", ""),
         ].join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", Some("search dictionary"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("expected route") };
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", Some("search dictionary"), 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("expected route") };
         assert_eq!(by, "what was typed");
         assert_eq!(route.method, "GET");
         assert_eq!(route.site, "www.shop.example");
@@ -2217,7 +2344,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
         assert_eq!(route.site, "www.shop.example", "the page sent the search, not the ad bid: {}", route.path);
     }
@@ -2246,7 +2373,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, by, .. } = learn_from_session(&session, "merriam-webster.com", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "merriam-webster.com", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
         assert_eq!(route.site, "www.merriam-webster.com", "the site's search, not the beacon event.ay.delivery: {}", route.path);
         assert!(!route.write, "a search is a read");
@@ -2399,7 +2526,7 @@ mod tests {
         .join("\n");
         let session = browsed_session(&log).unwrap();
         assert!(session.trace.inputs.iter().any(|i| i.secret && i.value == "381191"), "the code is a secret input");
-        let Outcome::Route { route, by, notes, secrets, .. } = learn_from_session(&session, "shop.example", Some("send a chat message"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, by, notes, secrets, .. } = learn_from_session(&session, "shop.example", Some("send a chat message"), 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(by, "what was typed");
         assert_eq!(secrets, ["381191"], "the code the record still holds as typed is the one to forget, never the message");
         assert!(notes.is_empty());
@@ -2417,7 +2544,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&more).unwrap();
-        let Outcome::Unsent(err) = learn_from_session(&session, "shop.example", Some("reply to a buyer"), 6.0, 6.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("unsent") };
+        let Outcome::Unsent(err) = learn_from_session(&session, "shop.example", Some("reply to a buyer"), 6.0, 6.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("unsent") };
         assert!(err.contains("Type a message") && err.contains("never sent"), "{err}");
     }
 
@@ -2450,15 +2577,15 @@ mod tests {
         .join("\n");
         let session = browsed_session(&log).unwrap();
         // Mid-flow, before the form went: the suggestion carried what was typed.
-        let Outcome::Route { route, by, at, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, 4.0, "w", &no_eye).unwrap() else { panic!() };
+        let Outcome::Route { route, by, at, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, 4.0, "w", &no_eye, None).unwrap() else { panic!() };
         assert_eq!((by, route.path.starts_with("/brands/suggest"), at), ("what was typed", true, 3.2));
         // After it, the form: the title typed before the suggestion is still its input.
-        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", None, 0.0, 3.2, 9.9, "w", &no_eye).unwrap() else { panic!() };
+        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", None, 0.0, 3.2, 9.9, "w", &no_eye, None).unwrap() else { panic!() };
         assert_eq!((route.method.as_str(), route.path.as_str()), ("POST", "/listings"));
         assert!(route.inputs.iter().any(|i| i.default.as_deref() == Some("Green lamp, barely used")));
         assert_eq!(route.what, "Send listings on shop.example", "named from its own call when nobody named it");
         // The search page, read and left: its query is the input, and the call that sent it is the route.
-        let Outcome::Route { route, by, carries_page, .. } = learn_from_session(&session, "shop.example", None, 9.9, 9.9, 19.9, "w", &no_eye).unwrap() else { panic!() };
+        let Outcome::Route { route, by, carries_page, .. } = learn_from_session(&session, "shop.example", None, 9.9, 9.9, 19.9, "w", &no_eye, None).unwrap() else { panic!() };
         assert_eq!((by, carries_page, route.method.as_str()), ("the rule", true, "GET"));
         assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["q"]);
     }
@@ -2488,7 +2615,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("read my inbox: each chat's latest message"), 0.0, 0.0, 9.0, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("read my inbox: each chat's latest message"), 0.0, 0.0, 9.0, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(route.path.split('?').next().unwrap(), "/api/me/offers");
     }
 
@@ -2514,7 +2641,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("message a seller"), 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, .. } = learn_from_session(&session, "shop.example", Some("message a seller"), 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!(route.graph.steps.len(), 2, "{:?}", route.graph.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
         assert_eq!(route.graph.steps[0].url, "https://www.shop.example/p/{path[1]}/");
         let mut names: Vec<&str> = route.inputs.iter().map(|i| i.name.as_str()).collect();
@@ -2547,7 +2674,7 @@ mod tests {
         ]
         .join("\n");
         let session = browsed_session(&log).unwrap();
-        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye).unwrap() else { panic!("a route") };
+        let Outcome::Route { route, by, .. } = learn_from_session(&session, "shop.example", None, 0.0, 0.0, f64::INFINITY, "w", &no_eye, None).unwrap() else { panic!("a route") };
         assert_eq!((by, route.method.as_str(), route.write, route.yours), ("what was typed", "WS", true, true));
         assert_eq!(route.what, "Send MESG over the socket on shop.example");
         let s = route.socket.unwrap();

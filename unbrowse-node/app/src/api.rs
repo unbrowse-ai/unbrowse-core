@@ -550,6 +550,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
     let found: Vec<&store::Route> =
         reads_only(routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect(), &goal);
+    // A read of a page that a route was learned on, in other words: that route, when the two goals share what they ask
+    // for. Its answer is checked against this goal before it is handed back (`holds_goal`).
+    let reworded = found.is_empty() && !url.is_empty() && read_only_goal(&goal);
+    let found = if reworded { page_routes(&routes, &goal, &url) } else { found };
     // Without a url, the names of the agent's inputs say which of the routes for the goal it means: those that take
     // every one of them.
     let found = match url.is_empty() && !body.inputs.is_empty() {
@@ -572,6 +576,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         match do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await {
+            // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
+            Ok(r) if reworded && r["ok"].as_bool() == Some(true) && !holds_goal(&r["data"], &goal) => {
+                failed = Some(json!({ "route_id": route.id, "error": "its answer doesn't hold what this goal asks for, so the page is learned for it" }))
+            }
             Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
                 return Ok(json!({ "how": "called", "route": route_json(&route), "result": r }));
             }
@@ -799,6 +807,32 @@ fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a 
         .filter(|r| !said.is_empty() && (goal_words(&r.what) == said || r.fetched.as_ref().is_some_and(|f| goal_words(&f.listed_as) == said)))
         .filter(|r| on.as_ref().is_none_or(|s| route_matches_site(r, s)))
         .collect()
+}
+
+/// The routes learned on the page `url` names (`fits`), for a read goal worded another way: those whose goal shares
+/// one of this goal's fields (`goal::fields`: "get live bitcoin price" and "get live coin price in USD" share price),
+/// most shared first. Writes never answer a read.
+fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
+    let asked: std::collections::BTreeSet<String> = unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).collect();
+    let mut found: Vec<(usize, &store::Route)> = routes
+        .iter()
+        .filter(|r| !r.write && r.fetched.is_none() && fits(r, url))
+        .map(|r| (unbrowse_learn::goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count(), r))
+        .filter(|(shared, _)| *shared > 0)
+        .collect();
+    found.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Whether a call's data holds what `goal` asks for that has a look of its own (a price, a link, a day).
+fn holds_goal(data: &Value, goal: &str) -> bool {
+    let fields = unbrowse_learn::goal::fields(goal);
+    let state = data.get("state").filter(|s| !s.is_null());
+    let page = data.get("text").is_some() && data.get("title").is_some();
+    if page {
+        return unbrowse_learn::goal::page_holding(data, &fields, &[]).has_shapes() || state.is_some_and(|s| unbrowse_learn::goal::holding(s, &fields, &[]).has_shapes());
+    }
+    unbrowse_learn::goal::holding(data, &fields, &[]).has_shapes()
 }
 
 pub(crate) fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
@@ -2298,6 +2332,27 @@ mod tests {
         assert_eq!(by_api.len(), 1, "a direct call on the API host finds it too");
         let other = routes_for(&routes, "search hacker news stories", "https://example.com/");
         assert!(other.is_empty(), "another site does not");
+    }
+
+    /// A read of the page a route was learned on, worded another way, finds that route when the two goals ask for the
+    /// same thing; a goal for something else on the page, or a write, doesn't.
+    #[test]
+    fn a_page_finds_its_route_whatever_the_goal_is_called() {
+        let mut price = route("p", "ex.example", "get live coin price in USD", &[]);
+        price.root = "https://ex.example/prices/bitcoin".into();
+        let mut news = route("n", "ex.example", "list coin news headlines", &[]);
+        news.root = "https://ex.example/prices/bitcoin".into();
+        let mut buy = route("b", "ex.example", "buy coin at market price", &[]);
+        buy.root = "https://ex.example/prices/bitcoin".into();
+        buy.write = true;
+        let routes = vec![news, price, buy];
+        let ids = |goal: &str| page_routes(&routes, goal, "https://ex.example/prices/bitcoin").iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids("get live bitcoin price"), ["p"]);
+        assert!(ids("read the order book depth").is_empty());
+        assert!(page_routes(&routes, "get live bitcoin price", "https://other.example/prices/bitcoin").is_empty());
+        // Its answer must hold what the new goal asks for.
+        assert!(holds_goal(&json!({"symbol": "BTCUSD", "price": "77950.10"}), "get live bitcoin price"));
+        assert!(!holds_goal(&json!({"headlines": [{"title": "a"}, {"title": "b"}, {"title": "c"}]}), "get live bitcoin price"));
     }
 
     #[test]
