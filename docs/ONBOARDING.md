@@ -16,7 +16,8 @@ earns. Written for an owner, with the code named so an engineer can follow each 
    (`share_status`). Routes learned before the sign-in stay on the node for good. The owner never names, sees or
    registers an identity or a key; the window keeps them under Advanced. Withdrawals go to the owner's wallet.
 3. **Verifying, switched on.** "Earn from routes I use" (Settings, `auto_stake_unb`) is the one switch, because it
-   puts part of the bond at risk.
+   puts part of the bond at risk. It starts at a budget of 0: turning it on asks the owner for one, and the node never
+   picks it (spec §76.1 item 3).
 
 - [1. Install and start](#1-install-and-start)
 - [2. Sign in and link your wallet](#2-sign-in-and-link-your-wallet)
