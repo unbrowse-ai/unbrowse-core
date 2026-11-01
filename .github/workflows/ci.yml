@@ -51,6 +51,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -v
+      # The framework adapters' own tests, with the frameworks they wrap (optional extras, Python 3.10+): the run above
+      # skips them.
+      - name: Framework adapters (LangChain, OpenAI Agents)
+        if: matrix.python != '3.9'
+        run: |
+          python -m pip install ".[langchain,openai-agents]" "langchain-core==1.6.12" "openai-agents==0.24.0"
+          python -m unittest discover -s tests -p test_adapters.py -v
       # The SDKs' typed layers and the web window's command lists are written from unbrowse-node/agent-api.json by
       # the generator: a stale one fails here, named, with how to rewrite it.
       - name: Generated files match agent-api.json

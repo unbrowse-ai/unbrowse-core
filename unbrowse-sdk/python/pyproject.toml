@@ -11,6 +11,11 @@ license = "Apache-2.0"
 requires-python = ">=3.9"
 dependencies = []
 
+# The framework adapters' own dependencies, installed only when asked for: `pip install "unbrowse[langchain]"`.
+[project.optional-dependencies]
+langchain = ["langchain-core>=1.0,<2"]
+openai-agents = ["openai-agents>=0.10,<1"]
+
 [project.scripts]
 unbrowse = "unbrowse.cli:main"
 
