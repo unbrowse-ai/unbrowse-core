@@ -198,7 +198,7 @@ automatic sharing at its daily cap (`list_per_day`, SHARING.md §4), the daily l
 **Site escrow.** A site's share accrues to `escrow[domainHash]` at claim time, keyed by the entry's domain. With no
 `listEntry`, the domain comes from the listing itself: its `site` field, signed by the contributor, put in canonical
 form at first claim. Nothing accrues to a site before its routes are first claimed, so nothing is lost by learning the
-domain then. DNSSEC proof and release (`claimEscrow`, `releaseEscrow`) are unchanged.
+domain then. Proving the domain's wallet and releasing its escrow (`claimEscrow`, `requestDomain`, `releaseEscrow`) are on `Domains` (R4.14, R4.15).
 
 **Delisting.** Before its first claim a listing exists only between nodes, so it is withdrawn between nodes: a signed
 withdrawal spreads like the listing, and readers drop it (R2.16; node step 6). After its first claim it has an entry,

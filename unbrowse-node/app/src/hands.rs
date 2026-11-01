@@ -928,17 +928,18 @@ mod tests {
         assert_eq!(waiting.await.unwrap(), Answer::Declined);
     }
 
-    /// An agent that stops waiting (its request went away) takes its ask with it: the page is the agents' again.
+    /// An agent that stops waiting (its request went away) takes its ask with it: the page is the agents' again. Its
+    /// site is its own: the list of asks is the process's, and `browse.rs` tests another ask that goes away at once.
     #[tokio::test]
     async fn an_ask_nobody_waits_for_leaves_the_list() {
-        let waiting = tokio::spawn(ask("gone.example", None, "sign in", "agent", Duration::from_secs(30), None, |_| {}));
-        while !asks().iter().any(|a| a.site == "gone.example") {
+        let waiting = tokio::spawn(ask("left-behind.example", None, "sign in", "agent", Duration::from_secs(30), None, |_| {}));
+        while !asks().iter().any(|a| a.site == "left-behind.example") {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         waiting.abort();
         let _ = waiting.await;
-        assert!(!asks().iter().any(|a| a.site == "gone.example"));
-        assert!(busy("gone.example").is_none());
+        assert!(!asks().iter().any(|a| a.site == "left-behind.example"));
+        assert!(busy("left-behind.example").is_none());
     }
 
     /// A payment ask carries what the owner approves (the card, the site, and for a route what it does and sends),
