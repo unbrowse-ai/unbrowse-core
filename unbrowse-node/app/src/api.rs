@@ -692,19 +692,19 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
         .into_iter()
         .filter(|v| !said.is_empty() && goal_words(&v.proven.listing.terms.description) == said)
         .filter(|v| {
-            let entry = chain::entry_id(&v.proven.listing.route_id);
+            let entry = v.entry();
             !tried.iter().any(|t| t.eq_ignore_ascii_case(&format!("{entry:#x}")))
                 && node.share.off_until(entry, epoch).is_none()
                 && node.share.refused(&v.proven.listing.content_id).is_none()
         })
         .collect();
     let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
-    let of = |v: &crate::listing::Verified| rank::reputation::Candidate { entry: chain::entry_id(&v.proven.listing.route_id), contributor: v.contributor, fee: v.fee };
+    let of = |v: &crate::listing::Verified| rank::reputation::Candidate { entry: v.entry(), contributor: v.contributor, fee: v.fee };
     let pick = rank::reputation::order(&ranking.standings, candidates, of, !writes_goal(goal), rank::reputation::draws(), rank::reputation::demoted);
     let mut skipped = Skipped { max: store::load_settings().max_fetch(), ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {
-        let id = chain::entry_id(&v.proven.listing.route_id);
+        let id = v.entry();
         let entry = format!("{id:#x}");
         if over_max(v.fee, skipped.max).is_some() {
             skipped.entries.push((entry, v.fee));
@@ -714,7 +714,7 @@ async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &str, body: 
         match call_entry(node, a, &entry, body.inputs.clone(), url, !writes_goal(goal)).await {
             Ok(r) if r["ok"].as_bool() == Some(true) || r["possible_commit"].as_bool() == Some(true) => {
                 let reputation = reputation_json(&ranking, &entry);
-                let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "listed_as": listed_as, "reputation": reputation }, "result": r });
+                let mut reply = json!({ "how": "network", "entry": { "id": entry, "contributor": format!("{:#x}", v.contributor), "fee": v.fee, "credited": v.credited, "listed_as": listed_as, "reputation": reputation }, "result": r });
                 if pick.explored == Some(id) {
                     reply["explored"] = json!(true);
                 }
@@ -1079,16 +1079,15 @@ struct Use {
     body: Vec<u8>,
 }
 
-/// Writes the passed line of a use that was served, and sends it to the contributor's node to keep and claim. A
-/// receipt that doesn't arrive is said in the note: this node's own claim pays it.
+/// Writes the line of a use that was served, passed or failed, and sends it to the contributor's node to keep and
+/// claim: a failed line pays past the payer's free-failure cap (R4.22). A receipt that doesn't arrive is said in the
+/// note: this node's own claim pays it.
 async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<(chain::Receipt, Option<String>), Fail> {
     let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
     let line = held.network_line(u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
     let mut note = None;
-    if passed {
-        if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await {
-            note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
-        }
+    if let Err(e) = network::send_receipt(&node.chain, node.keys.as_ref(), a.index, u.epoch, line.index, &format!("{:#x}", u.contributor)).await {
+        note = Some(format!("The receipt didn't reach the contributor's node ({e}); this node's next claim pays it."));
     }
     Ok((line, note))
 }
@@ -1101,12 +1100,12 @@ async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<
 /// agent named, whose query fills the route's inputs; `reads_only` keeps a route that writes from answering.
 pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, reads_only: bool) -> Result<Value, Fail> {
     let entry: alloy::primitives::FixedBytes<32> = entry_hex.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad entry id".into()))?;
-    let (contributor, ev) = chain::entry_by_hash(&node.chain, entry)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?
-        .ok_or((StatusCode::NOT_FOUND, "entry not on chain".into()))?;
-    if !ev.live {
-        return Err((StatusCode::NOT_FOUND, "entry has been delisted".into()));
+    // The chain holds the entry once a claim has shown a listing of its body (R2.18); until then it holds nothing, and
+    // the signed listing alone says whose it is (`share::listing_of`, below). A credited entry must be live.
+    if let Some((_, ev)) = chain::entry_by_hash(&node.chain, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))? {
+        if !ev.live {
+            return Err((StatusCode::NOT_FOUND, "entry has been delisted".into()));
+        }
     }
     // A body kept from this fetch runs from the copy for a while on this answer (`share::still_listed`).
     node.share.saw_live(entry, std::time::Instant::now());
@@ -1124,6 +1123,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("no node served this entry's body lately, so it is off the ranking until epoch {back}: use another route for the site, or learn one with unbrowse_do")));
     }
     let listed = share::listing_of(node, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let contributor = listed.contributor;
     // A body this node already found goes where a route it didn't learn itself may not is never paid for again.
     if let Some(why) = node.share.refused(&listed.proven.listing.content_id) {
         return Err((StatusCode::FORBIDDEN, format!("this entry's body is set aside, so nothing was paid and nothing reached the site: {why}")));
@@ -1313,7 +1313,9 @@ async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: Has
         // body kept: it is one its use paid for. A body whose use failed was never kept, so the next call fetches it
         // afresh.
         let (line, said) = bill(node, a, u, r.ok).await?;
-        paid = Some(line.amount);
+        // A failed line carries its fee but is free while the payer is within its free-failure cap, which only the
+        // claim settles (R4.20): the call says it paid nothing.
+        paid = Some(if line.passed { line.amount } else { 0.0 });
         note = said;
         if r.ok {
             sut_always!(
@@ -1399,6 +1401,26 @@ async fn serve_remote_receipt(State(node): State<Arc<Node>>, Json(paid): Json<ch
     }
 }
 
+/// `POST /v1/remote/reserve/leaf`: a listing's leaf for the reserve's next root, signed by its sender (R2.20). Only a
+/// node that posts the reserve's roots takes one (`reserve::accept`).
+async fn reserve_leaf(State(node): State<Arc<Node>>, Json(sent): Json<crate::reserve::Sent>) -> Reply {
+    match crate::reserve::accept(&node.chain, &sent) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SinceQuery {
+    #[serde(default)]
+    since: u64,
+}
+
+/// `GET /v1/remote/reserve/roots?since=<block>`: the roots this node posted for the reserve, each with its leaf list,
+/// so each contributor finds its leaf's place and proof.
+async fn reserve_roots(State(node): State<Arc<Node>>, Query(q): Query<SinceQuery>) -> Json<Vec<crate::listing::Posted>> {
+    Json(crate::reserve::roots(&node.chain, q.since))
+}
 
 #[derive(Deserialize)]
 struct ProofQuery {
@@ -1964,6 +1986,8 @@ pub async fn serve(node: Arc<Node>, port: u16, owner: String) -> Result<(), Stri
     let app = app
         .route("/v1/remote/call/{id}", post(retired_remote_call))
         .route("/v1/remote/receipt", post(serve_remote_receipt))
+        .route("/v1/remote/reserve/leaf", post(reserve_leaf))
+        .route("/v1/remote/reserve/roots", get(reserve_roots))
         .route("/v1/node/proof", get(node_proof))
         .route("/mcp", post(mcp))
         .layer(axum::middleware::from_fn(counted))
