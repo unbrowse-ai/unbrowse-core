@@ -104,7 +104,7 @@ pub const Agent = struct {
     index: u32 = 0,
     name: []const u8 = "",
     address: []const u8 = "",
-    cap_unb: f64 = 0,
+    cap_usdc: f64 = 0,
     expires: f64 = 0,
     created: f64 = 0,
     revoked: bool = false,
@@ -219,7 +219,7 @@ pub const CallEvent = struct {
     agent_index: ?u32 = null,
     ok: ?bool = null,
     ms: ?f64 = null,
-    paid_unb: ?f64 = null,
+    paid_usdc: ?f64 = null,
     at: f64 = 0,
     /// Milliseconds since the epoch (0 from an older node: `at` then).
     at_ms: f64 = 0,

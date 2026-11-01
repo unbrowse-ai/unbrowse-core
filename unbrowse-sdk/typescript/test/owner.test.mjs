@@ -29,7 +29,7 @@ const COMMANDS = {
   settings: () => settings,
   save_settings: (a) => a.settings,
   activity: (a) => [{ at: 1, who: "claude", site: "hn.algolia.com", what: `limit ${a.limit ?? "none"}`, kind: "call", result: "passed", ms: 212, unb: null, tx: null, note: null }],
-  agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_unb: a.cap_unb, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
+  agent_create: (a) => ({ agent: { index: 3, name: a.name, address: "0xabc", cap_usdc: a.cap_usdc, cap_unb: a.cap_usdc, expires: 9, created: 1, revoked: false, tx: null }, setup: "UNBROWSE_AGENT_TOKEN=…" }),
   vault_add: (a) => ({ site: a.site, account: a.account, kind: a.kind, counter: 0, created: 1 }),
   vault_reveal: () => "hunter2",
   vault_import: () => ({ added: 2, known: 1, skipped: [{ why: "no username", count: 1 }] }),
@@ -146,13 +146,13 @@ test("a command posts its arguments to /owner/{cmd} with the owner's token", asy
 test("named methods send the node's own argument names", async () => {
   const o = owner();
   await o.createAgent({ name: "claude", capUsdc: 5, days: 30 });
-  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 }, "the node's own name for the cap, in USDC");
+  assert.deepEqual(last().body, { name: "claude", cap_usdc: 5, cap_unb: 5, days: 30 }, "the cap in USDC, and under its old name for a node from before the rename");
   // An older caller's capUnb is the same cap.
   await o.createAgent({ name: "claude", capUnb: 5, days: 30 });
-  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 });
+  assert.deepEqual(last().body, { name: "claude", cap_usdc: 5, cap_unb: 5, days: 30 });
   // An older caller's approvalUsd still compiles and is dropped: no call waits for the owner.
   await o.createAgent({ name: "claude", capUnb: 5, days: 30, approvalUsd: 20 });
-  assert.deepEqual(last().body, { name: "claude", cap_unb: 5, days: 30 });
+  assert.deepEqual(last().body, { name: "claude", cap_usdc: 5, cap_unb: 5, days: 30 });
   await o.vaultAdd({ site: "example.com", account: "me", kind: "derived" });
   assert.deepEqual(last().body, { site: "example.com", account: "me", kind: "derived", password: null });
   assert.equal(await o.vaultReveal("example.com", "me"), "hunter2");

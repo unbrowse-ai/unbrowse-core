@@ -342,8 +342,9 @@ Every command the node answers has its method, generated from the node's `agent-
 them (`wire.KeptRoute`, re-exported under the names below). `createAgent`, `vaultAdd`, `setPricing` and
 `passkeyEnrol` also take the object forms shown.
 
-Fees, deposits, caps and earnings are USDC; the bond is UNB. Two field names are older than that and say UNB for a USDC
-amount: an agent key's `cap_unb` and an activity line's `unb` (USDC on every line but a `bond` one, which is UNB).
+Fees, deposits, caps and earnings are USDC; the bond is UNB. An agent key's cap is `cap_usdc` (`cap_unb` is the same
+amount under its deprecated old name), and an activity line's `unb` is still named from before fees were USDC (USDC on
+every line but a `bond` one, which is UNB).
 
 | Area | Methods |
 |---|---|

@@ -38,7 +38,7 @@ COMMANDS = {
     "save_settings": lambda a: a["settings"],
     "earn_from_use": lambda a: _earn(a),
     "activity": lambda a: [{"at": 1, "who": "claude", "site": "hn.algolia.com", "what": f"limit {a.get('limit', 'none')}", "kind": "call", "result": "passed", "ms": 212, "unb": None, "tx": None, "note": None}],
-    "agent_create": lambda a: {"agent": {"index": 3, "name": a["name"], "address": "0xabc", "cap_unb": a["cap_unb"], "expires": 9, "created": 1, "revoked": False, "tx": None}, "setup": "UNBROWSE_AGENT_TOKEN=…"},
+    "agent_create": lambda a: {"agent": {"index": 3, "name": a["name"], "address": "0xabc", "cap_usdc": a["cap_usdc"], "cap_unb": a["cap_usdc"], "expires": 9, "created": 1, "revoked": False, "tx": None}, "setup": "UNBROWSE_AGENT_TOKEN=…"},
     "vault_add": lambda a: {"site": a["site"], "account": a["account"], "kind": a["kind"], "counter": 0, "created": 1, "code": False},
     "vault_reveal": lambda a: "hunter2",
     "delete_route": lambda a: None,
@@ -165,7 +165,10 @@ class OwnerTest(unittest.TestCase):
     def test_named_methods_send_the_nodes_own_argument_names(self):
         o = self.owner()
         o.agent_create("claude", 5, 30)
-        self.assertEqual(last()["body"], {"name": "claude", "cap_unb": 5, "days": 30})
+        self.assertEqual(last()["body"], {"name": "claude", "cap_usdc": 5, "cap_unb": 5, "days": 30})
+        with self.assertWarns(DeprecationWarning):
+            o.agent_create("claude", cap_unb=5, days=30)
+        self.assertEqual(last()["body"], {"name": "claude", "cap_usdc": 5, "cap_unb": 5, "days": 30}, "the old keyword is the same cap")
         o.vault_add("example.com", "me", "derived")
         self.assertEqual(last()["body"], {"site": "example.com", "account": "me", "kind": "derived"}, "an argument left as None isn't sent")
         o.vault_add(site="example.com", account="me", kind="stored", password="pw")

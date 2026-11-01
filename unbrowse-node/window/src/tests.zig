@@ -90,10 +90,10 @@ test "the agent's eye follows a walk and the calls" {
     try std.testing.expect(t.containsText("3 responses from hn.algolia.com: 1 with data"));
     a.event("eye", "{\"kind\":\"picked\",\"walk\":\"w1\",\"index\":1,\"method\":\"POST\",\"host\":\"uj5wyc0l7x-dsn.algolia.net\",\"path\":\"/1/indexes/Item_dev/query\",\"by\":\"the scorer\",\"reasons\":[\"its answer holds the query's words\",\"it is JSON\"]}", s);
     a.event("eye", "{\"kind\":\"saved\",\"walk\":\"w1\",\"route\":\"r9\",\"what\":\"search stories\",\"site\":\"hn.algolia.com\",\"steps\":1,\"inputs\":[\"q\"]}", s);
-    a.event("call", "{\"phase\":\"start\",\"route\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"agent\":\"Claude Code\",\"agent_index\":0,\"ok\":null,\"ms\":null,\"paid_unb\":null,\"at\":1}", s);
+    a.event("call", "{\"phase\":\"start\",\"route\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"agent\":\"Claude Code\",\"agent_index\":0,\"ok\":null,\"ms\":null,\"paid_usdc\":null,\"at\":1}", s);
     t.settle(1);
     try std.testing.expect(t.hasText("Calling"));
-    a.event("call", "{\"phase\":\"end\",\"route\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"agent\":\"Claude Code\",\"agent_index\":0,\"ok\":true,\"ms\":412,\"paid_unb\":null,\"at\":2}", s);
+    a.event("call", "{\"phase\":\"end\",\"route\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"agent\":\"Claude Code\",\"agent_index\":0,\"ok\":true,\"ms\":412,\"paid_usdc\":null,\"at\":2}", s);
     t.settle(1);
     try std.testing.expect(t.hasText("Kept a route"));
     try std.testing.expect(t.hasText("Kept, picked by the scorer"));
@@ -193,7 +193,7 @@ test "a new agent key's setup is shown once and wiped on close" {
     try t.clickText("Claude Code"); // the name field's placeholder
     t.typeText("Claude Code");
     try t.clickText("Create key");
-    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "agent_create {\"name\":\"Claude Code\",\"cap_unb\":5,\"days\":30}"));
+    try std.testing.expect(std.mem.startsWith(u8, a.store.lastLog(), "agent_create {\"name\":\"Claude Code\",\"cap_usdc\":5,\"days\":30}"));
     a.done(.{ .tag = .agent_create, .label = "create", .ok = true, .text = "{\"agent\":{\"index\":0,\"name\":\"Claude Code\"},\"setup\":\"UNBROWSE_AGENT_TOKEN=secret-setup\"}", .arena = arena.allocator() });
     t.settle(1);
     try std.testing.expect(t.hasText("Claude Code's key is ready"));
@@ -548,7 +548,7 @@ test "every screen renders" {
     load(a);
     // An agent with a key that has called a route: Uni stands in the city, a chalk arc to the door it used. The record
     // is an older node's, with the threshold keys no longer carry: it still reads.
-    a.store.put(.agents_list, "[{\"index\":1,\"name\":\"Claude Code\",\"address\":\"0xa1c7\",\"cap_unb\":10,\"expires\":4102444800,\"approval_usd\":5,\"created\":1,\"revoked\":false}]");
+    a.store.put(.agents_list, "[{\"index\":1,\"name\":\"Claude Code\",\"address\":\"0xa1c7\",\"cap_usdc\":10,\"expires\":4102444800,\"approval_usd\":5,\"created\":1,\"revoked\":false}]");
     a.store.put(.activity, "[{\"at\":1,\"who\":\"Claude Code\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"kind\":\"call\",\"result\":\"passed\",\"ms\":420}]");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 900 });

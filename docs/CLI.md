@@ -321,7 +321,7 @@ JPEG. An unknown command is refused.
 | `call_route` | `{id, inputs?}` | Calls a route as the owner |
 | `activity` | `{limit?}` | The newest activity lines |
 | `agents_list` | | Agent keys |
-| `agent_create` | `{name, cap_unb, days}` | Makes and authorises an agent key; `cap_unb` is the cap in USDC (its old name) |
+| `agent_create` | `{name, cap_usdc, days}` | Makes and authorises an agent key; `cap_usdc` is the most it spends a day, in USDC (`cap_unb`, its old name, is still taken) |
 | `agent_revoke` | `{index}` | Revokes one on the chain |
 | `vault_list` | | Logins, by reference |
 | `vault_add` | `{site, account, kind, password?}` | Adds a login |

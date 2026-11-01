@@ -3085,7 +3085,7 @@ mod tests {
             h.insert("mcp-session-id", sid.parse().unwrap());
             h
         };
-        let a = Agent { auto: false, index: 3, name: "a".into(), address: String::new(), cap_unb: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![] };
+        let a = Agent { auto: false, index: 3, name: "a".into(), address: String::new(), cap_usdc: 0.0, expires: 0, created: 0, revoked: false, tx: None, salt: None, cap_set: false, payers: vec![] };
         let session = |h: &HeaderMap, args: Value| browse_session(&a, &text_arg(&in_mcp_session(h, args), "session"));
         let (s1, s2) = (session(&with(&one), json!({ "do": ["snapshot"] })), session(&with(&two), json!({ "do": ["snapshot"] })));
         assert_ne!(s1, s2, "two clients on one key are two sessions");

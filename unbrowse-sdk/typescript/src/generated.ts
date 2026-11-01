@@ -22,6 +22,9 @@ export type Agent = {
   index: number;
   name: string;
   address: string;
+  /** The most the key spends a day, in USDC. */
+  cap_usdc: number;
+  /** @deprecated The same as cap_usdc, under its name from before fees were USDC. */
   cap_unb: number;
   expires: number;
   created: number;
@@ -72,6 +75,7 @@ export type CallResult = {
   data: unknown;
   error: string | null;
   paid_usdc: number | null;
+  /** @deprecated The same as paid_usdc, under its name from before fees were USDC. */
   paid_unb: number | null;
   possible_commit: boolean;
   retry: Retry | null;
@@ -717,7 +721,13 @@ export interface OwnerCommandTypes {
     result: null;
   };
   agent_create: {
-    args: { name: string; cap_unb: number; days: number };
+    args: {
+      name: string;
+      cap_usdc: number;
+      days: number;
+      /** @deprecated The same cap as cap_usdc, under its name from before fees were USDC: send cap_usdc. */
+      cap_unb?: number;
+    };
     result: NewAgent;
   };
   agent_revoke: {
@@ -1158,8 +1168,8 @@ export abstract class OwnerCommands {
   }
 
   /** Makes an agent key with its cap an epoch in USDC and its lifetime in days, authorises it on the chain, and answers its setup once. */
-  createAgent(name: string, capUnb: number, days: number): Promise<NewAgent> {
-    return this.command<OwnerResult<"agent_create">>("agent_create", { name, cap_unb: capUnb, days });
+  createAgent(name: string, capUsdc: number, days: number, capUnb?: number): Promise<NewAgent> {
+    return this.command<OwnerResult<"agent_create">>("agent_create", { name, cap_usdc: capUsdc, days, cap_unb: capUnb });
   }
 
   /** Revokes an agent key here at once, then on the chain. */
