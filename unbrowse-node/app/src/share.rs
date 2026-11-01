@@ -368,13 +368,15 @@ async fn release(node: &Node, from: PeerId, content_id: &str, payment: &[u8]) ->
     // have shown it yet: a listing is on the chain only from its first claim (R2.18), so its server takes vouchers for
     // it before then too, at its listed price (spec §76 item 2).
     let me = chain::owner_address(node.keys.as_ref())?;
+    // This node's listings are credited to its own wallet, or to the owner's wallet it lists under (spec §76.2 item 1).
+    let ours = [me, listing::lister_wallet(&node.chain, node.keys.as_ref()).await?];
     let p = match whose {
         Whose::Own => listing::load_book(&node.chain).of_entry(entry),
         _ => listing::held_listing(&node.chain, entry).or_else(|| node.share.known(entry)),
     }
     .ok_or("this node holds no posted listing of the entry")?;
     let e = listing::verify(&node.chain, &p).await?;
-    if whose == Whose::Own && e.contributor != me {
+    if whose == Whose::Own && !ours.contains(&e.contributor) {
         return Err("the entry is another contributor's".into());
     }
     network::verify_body_voucher(&node.chain, &v, entry, content_id, e.fee_units).await?;

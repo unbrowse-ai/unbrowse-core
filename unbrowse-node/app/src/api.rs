@@ -1405,7 +1405,7 @@ async fn serve_remote_receipt(State(node): State<Arc<Node>>, Json(paid): Json<ch
 /// `POST /v1/remote/reserve/leaf`: a listing's leaf for the reserve's next root, signed by its sender (R2.20). Only a
 /// node that posts the reserve's roots takes one (`reserve::accept`).
 async fn reserve_leaf(State(node): State<Arc<Node>>, Json(sent): Json<crate::reserve::Sent>) -> Reply {
-    match crate::reserve::accept(&node.chain, &sent) {
+    match crate::reserve::accept(&node.chain, &sent).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
     }
