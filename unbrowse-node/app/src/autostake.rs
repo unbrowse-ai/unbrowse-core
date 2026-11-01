@@ -163,6 +163,11 @@ pub async fn pass(node: &Node) {
     let Ok(now) = chain::current_epoch(&node.chain).await else { return };
     let Ok(me) = chain::owner_address(keys) else { return };
     let budget = store::load_settings().auto_stake();
+    // A node whose keys pay from the owner's wallet checks for the wallet (spec §76.2 item 2): the wallet stakes, not
+    // this node's bond, so this node stakes nothing by use and leaves the wallet's stake to the wallet.
+    if crate::agents::list().iter().any(|a| !a.revoked && a.pays_from().is_some()) {
+        return;
+    }
     let mut book = load();
     reconcile(node, &mut book).await;
     // Snapshot each staked route's running sum once an epoch, for the keep-alive's expected take.

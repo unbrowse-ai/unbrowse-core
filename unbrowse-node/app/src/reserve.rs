@@ -81,9 +81,10 @@ fn book_path(d: &chain::Deployment) -> std::path::PathBuf {
 
 static BOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Takes a leaf for the next root: signed for this deployment by the key it names, at most `PER_SENDER` from that key
-/// since the last root, once.
-pub fn accept(chain: &chain::Chain, s: &Sent) -> Result<(), String> {
+/// Takes a leaf for the next root: signed for this deployment by the key it names, a key with an ERC-8004 identity (R2.20,
+/// spec §76.2 item 8; on a devnet with no registry, a devnet identity: a node that advertises itself, `network::ads`),
+/// at most `PER_SENDER` from that key since the last root, once.
+pub async fn accept(chain: &chain::Chain, s: &Sent) -> Result<(), String> {
     if !poster_on() {
         return Err("this node doesn't post the reserve's roots".into());
     }
@@ -92,6 +93,13 @@ pub fn accept(chain: &chain::Chain, s: &Sent) -> Result<(), String> {
     let sig = alloy::primitives::Signature::try_from(bytes.as_slice()).map_err(|e| format!("the signature doesn't read: {e}"))?;
     if sig.recover_address_from_prehash(&leaf_digest(&d, s.leaf)).ok() != Some(s.from) {
         return Err("the leaf isn't signed by the key it names".into());
+    }
+    let identity = match crate::erc8004::registry_of(chain) {
+        Some(_) => crate::erc8004::identity_of(chain, s.from).await?.is_some(),
+        None => network::ad_of(&format!("{:#x}", s.from)).is_some(),
+    };
+    if !identity {
+        return Err("the reserve's poster takes leaves only from a sender with an ERC-8004 identity".into());
     }
     let _one = BOOK.lock().unwrap_or_else(|e| e.into_inner());
     let mut b: Book = store::read_json(&book_path(&d));
