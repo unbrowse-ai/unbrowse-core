@@ -104,7 +104,10 @@ contract DomainsHandler is Test {
             unb.approve(address(s), type(uint256).max);
             s.postBond(base);
             dm.enlist();
+            unb.approve(address(dm), type(uint256).max);
             vm.stopPrank();
+            // UNB of its own for its answer deposits, apart from the bond.
+            unb.faucet(w, 100 ether);
         }
         _fund(requester);
         _fund(challenger);
@@ -116,11 +119,28 @@ contract DomainsHandler is Test {
         unb.approve(address(dm), type(uint256).max);
     }
 
-    /// Frees what can be freed, as any node would: every bound request whose window has passed.
+    /// Frees what can be freed, as any node would: every bound request that has seasoned or lost its binding.
     function _tidy() private {
+        uint256 bonds = _bonds();
         for (uint256 id = 1; id <= dm.rounds(); ++id) {
             try dm.release(id) {} catch {}
         }
+        _sameBonds(bonds);
+    }
+
+    /// Every witness's bond, filled and unbonding: what witnessing must never move.
+    function _bonds() private view returns (uint256 sum) {
+        for (uint256 i; i < 12; ++i) {
+            (uint256 filled,,,, uint256 unbonding,,) = s.bondOf(witnesses[i]);
+            sum += filled + unbonding;
+        }
+    }
+
+    /// A Domains action that changed a bond is a breach.
+    bool public bondTouched;
+
+    function _sameBonds(uint256 before) private {
+        if (_bonds() != before) bondTouched = true;
     }
 
     // ─────────────────────────────────────────── actions
@@ -146,6 +166,12 @@ contract DomainsHandler is Test {
 
     /// Witness i, if `answers` has bit i, commits and reveals: the wallet asked for when `names` has bit i, else none.
     function _round(uint256 id, uint8 asked, uint8 answers, bytes32 seed) private {
+        uint256 bonds = _bonds();
+        _play(id, asked, answers, seed);
+        _sameBonds(bonds);
+    }
+
+    function _play(uint256 id, uint8 asked, uint8 answers, bytes32 seed) private {
         (,,,,, uint64 b,,,,,,,,) = dm.roundOf(id);
         vm.roll(b + 1);
         vm.setBlockhash(b, seed);
@@ -269,12 +295,11 @@ contract DomainsHandler is Test {
         return true;
     }
 
-    function stakeOverBond() external view returns (bool) {
+    /// The answer deposits Domains holds for the witnesses.
+    function lockedSum() external view returns (uint256 sum) {
         for (uint256 i; i < 12; ++i) {
-            (uint256 filled,,,, uint256 unbonding,,) = s.bondOf(witnesses[i]);
-            if (dm.locked(witnesses[i]) > filled + unbonding) return true;
+            sum += dm.locked(witnesses[i]);
         }
-        return false;
     }
 
     function backlogUnderEscrow() external view returns (bool) {
@@ -329,9 +354,9 @@ contract DomainsInvariants is Test {
         assertTrue(h.escrowMatches());
     }
 
-    /// witness-stake-within-bond: no witness has more on the line than its bond, filled and unbonding.
-    function invariant_aWitnessStakeNeverExceedsItsBond() public view {
-        assertFalse(h.stakeOverBond());
+    /// witnessing-never-touches-a-bond: no request, draw, answer, settle, re-check or release ever moved a bond.
+    function invariant_witnessingNeverTouchesABond() public view {
+        assertFalse(h.bondTouched());
     }
 
     /// backlog-moves-only-on-dnssec: an HTTP-bound domain's escrow never falls below its backlog, and a release to an
@@ -341,9 +366,10 @@ contract DomainsInvariants is Test {
         assertFalse(h.backlogMoved());
     }
 
-    /// domains-unb-covers-open-deposits: Domains holds the deposits of every open round, and nothing else stays.
-    function invariant_domainsHoldsOnlyOpenDeposits() public view {
-        assertEq(unb.balanceOf(address(s.domains())), h.openDeposits());
+    /// domains-holds-the-deposits: Domains holds exactly the deposits of every open round and the answer deposits still
+    /// at stake, and nothing else stays.
+    function invariant_domainsHoldsExactlyTheOpenDeposits() public view {
+        assertEq(unb.balanceOf(address(s.domains())), h.openDeposits() + h.lockedSum());
     }
 
     /// What the run reached, so a run that never binds, overturns or releases shows it.

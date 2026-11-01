@@ -255,26 +255,33 @@ Already done in the same spirit:
 - **Problem:** R4.15 left domains without DNSSEC OPEN, so their escrow waited forever (see #94).
 - **Design** (the owner signed it off on 2026-11-01; [protocol R4.15](../papers/protocol.md) has the rule):
   - A chain can't fetch a URL, so bonded nodes fetch `https://<domain>/.well-known/unbrowse-escrow` and say what
-    they found; a contract of its own, `Domains`, does the rest: deposits, the draw, the count, the stake, the window
-    and the payout.
+    they found; a contract of its own, `Domains`, does the rest: deposits, the draw, the count, the answer deposits,
+    the challenge and the payout.
   - Anyone asks for a domain with a deposit of 1,000 UNB (2% of the bond floor). The request fixes a seed block 8
-    blocks ahead, whose hash draws 5 witnesses from the enlisted wallets with a filled bond, never the requester, the
-    wallet asked for or an agent key of either.
-  - Each witness commits to the wallet it found, or to none, within an epoch, putting 5,000 UNB of its bond (10% of
-    the floor) on the line, and reveals it in the next. Each answer is paid 100 UNB from the deposit.
-  - 3 of 5 naming the wallet bind it, and its 14-epoch window (`escrow.wait`) opens. Fewer, and the deposit burns.
-  - In the window anyone may pay 5,000 UNB for a re-check by 5 fresh witnesses. If 3 of them don't name the wallet,
-    the binding is overturned and the first witnesses who named it lose their stake: a quarter to the challenger, the
-    rest burned. If not, the challenger's deposit pays the witnesses.
-  - An HTTP-proven owner is paid the shares earned after its binding and may set a fee floor and delist. It may set an
-    execute price or declare hosts only once the binding has stood 90 epochs with no re-check open. The escrow from
-    before the binding waits for DNSSEC. A DNSSEC proof always wins, during the window and after it.
+    blocks ahead, whose hash draws 5 witnesses from the enlisted wallets with a filled bond and an answer deposit at
+    hand, never the requester, the wallet asked for or an agent key of either.
+  - Each witness commits to the wallet it found, or to none, within an epoch, posting a 5,000 UNB answer deposit (10%
+    of the floor) from its own UNB, which `Domains` holds, and reveals it in the next. Each answer is paid 100 UNB from
+    the deposit. Witnessing never touches the bond: the bond only makes a wallet eligible, so R6.17 stands as it is.
+  - 3 of 5 naming the wallet bind it. Fewer, and the deposit burns. Answer deposits come back at the settle, except
+    those of the witnesses who named a bound wallet, which stay until the binding seasons.
+  - Until the binding seasons (90 epochs), anyone may pay 5,000 UNB for a re-check by 5 fresh witnesses (the owner's
+    answer of 2 November 2026: re-checks stay open until seasoning, not only the 14-epoch window). If 3 of them don't
+    name the wallet, the binding is overturned and the first witnesses who named it lose their answer deposits: a
+    quarter to the challenger, the rest burned. If not, the challenger's deposit pays the witnesses.
+  - An HTTP-proven owner is paid the shares earned after its binding, after the 14-epoch wait (`escrow.wait`), and may
+    set a fee floor and delist. Shares paid before an overturn stay paid; later ones follow the new result. It may set
+    an execute price or declare hosts only once the binding has stood 90 epochs with no re-check open. The escrow from
+    before the binding waits for DNSSEC. A DNSSEC proof always wins, before seasoning and after it.
   - A false answer is handled by the re-check, not as a kind of provable fraud (R6.15): a majority's fetch isn't a
     mechanical proof, and R6.16 would take the whole bond and the wallet's entries.
-- **Code:** `unbrowse-settlement/src/lean/Domains.sol` (new: DNSSEC and HTTP proofs, the release, site policy),
-  `LeanSettlement.sol` (the domain section moved out for room under EIP-170; `payEscrow` and a witness's `forfeit`
-  for `Domains` only), `unbrowse-node/app/src/witness.rs` (the witness duty and `domain prove-http`), `chain.rs`
-  (the deploy), `commands.rs`, the SDKs and the docs.
+  - The node honours the site policy (`sitepolicy.rs`): an entry under the floor is refused, saying the floor; a
+    delisted site's routes leave the live set; declared hosts are the site's own (R2.27 (b)); each site's policy is
+    read at most once an epoch.
+- **Code:** `unbrowse-settlement/src/lean/Domains.sol` (new: DNSSEC and HTTP proofs, the answer deposits, the release,
+  site policy), `LeanSettlement.sol` (the domain section moved out for room under EIP-170; `payEscrow` for `Domains`
+  only), `unbrowse-node/app/src/witness.rs` (the witness duty and `domain prove-http`), `sitepolicy.rs` (the policy
+  the node honours), `api.rs`, `share.rs`, `chain.rs` (the deploy), `commands.rs`, the SDKs and the docs.
 - **Done when:**
   - k honest witnesses let a site claim.
   - k−1 don't.
@@ -283,19 +290,26 @@ Already done in the same spirit:
   points to the re-check; Annex A gains `domain.*`.
 - **Status: built** (branch `domain-proof`). Tests in `unbrowse-settlement/test/lean/Settlement.t.sol`:
   `test_http_threeHonestWitnessesOfFiveBindTheDomain`, `test_http_twoOfFiveDoNotBind`,
-  `test_http_witnessesWhoNameAWalletTheSiteDoesNotAreOverturnedAndLoseTheirStake`,
+  `test_http_witnessesWhoNameAWalletTheSiteDoesNotAreOverturnedAndLoseTheirDeposits`,
+  `test_http_aLateRecheckOverturnsAndSharesPaidBeforeItStayPaid`,
+  `test_http_aBindingThatSeasonsFreesItsDepositsAndMayChangeHandsAfter`,
   `test_http_aRecheckThatAgreesPaysTheChallengersDepositToTheWitnesses`,
   `test_http_aDnssecProofOverridesAnHttpBindingDuringItsWindow`, `test_http_aDnssecProofOverridesAnHttpBindingAfterItsWindow`,
   `test_http_aDnssecProofOverridesAPendingRequest`, `test_http_aloneNeverReleasesTheBacklog`,
   `test_http_executePriceAndHostsWaitForSeasoningOrDnssec`, `test_http_theClaimerCannotPickItsWitnesses`,
   `test_http_witnessesEnlistedAfterTheRequestAreNeverDrawnForIt`,
-  `testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`, `test_http_aWitnessCannotPutMoreOnTheLineThanItsBond`
-  and the rest of `test_http_*`, with `test_domains_settlementRefusesDomainsThatNameAnotherOrWaitTooLong`. Invariants
-  in `DomainsInvariants.t.sol`: `invariant_settlementUsdcEqualsItsLiabilities`, `invariant_aWitnessStakeNeverExceedsItsBond`,
+  `testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`, `test_http_aWitnessThatLeftCannotAnswer`,
+  `test_http_aWitnessWithoutItsAnswerDepositIsNotDrawn` and the rest of `test_http_*`, with
+  `test_domains_settlementRefusesDomainsThatNameAnother`. Invariants in `DomainsInvariants.t.sol`:
+  `invariant_settlementUsdcEqualsItsLiabilities`, `invariant_witnessingNeverTouchesABond`,
   `invariant_theBacklogMovesOnlyOnDnssec`, `invariant_escrowIsWhatAccruedLessWhatWasReleased` and
-  `invariant_domainsHoldsOnlyOpenDeposits`. Node: `witness.rs` `a_file_names_one_wallet_or_none`,
+  `invariant_domainsHoldsExactlyTheOpenDeposits`. Node: `witness.rs` `a_file_names_one_wallet_or_none`,
   `a_witness_fetches_only_public_hosts_over_https` and the Anvil test
-  `witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid`.
+  `witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid`; `sitepolicy.rs`
+  `a_policy_refuses_entries_under_its_floor_and_every_entry_once_delisted`,
+  `a_declared_host_counts_only_exactly_and_under_its_path` and `a_policy_is_read_at_most_once_an_epoch`; `share.rs`
+  `a_host_the_sites_policy_declares_may_take_the_session`; and the Anvil test
+  `the_node_honours_a_sites_policy_from_the_chain`.
 
 ## 9. Versioned files and protocols
 

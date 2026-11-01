@@ -83,7 +83,7 @@ guide is [`unbrowse-browser/AGENTS.md`](../unbrowse-browser/AGENTS.md); its test
 
 ## 3. The ignored tests
 
-Thirty-four tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, the machine's
+Thirty-five tests in the node's workspace are `#[ignore]`: they need Anvil, DNS, the network, a browser, the machine's
 real keystore, or its real learned routes. CI runs none of them.
 
 **Run them one per process**, one exact name per `cargo test`:
@@ -132,6 +132,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share.rs` | Anvil and DNS for `localtest.me` | 8597 |
 | `a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes` | `app/src/watchtower.rs` | Anvil | 8593 |
 | `witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid` | `app/src/witness.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test), and a site the test serves on loopback, which only a test build may fetch from (`witness::tests::ORIGIN`) | free |
+| `the_node_honours_a_sites_policy_from_the_chain` | `app/src/witness.rs` | the same: a domain bound by five witness nodes on Anvil, its owner's policy set on `Domains` and read by `sitepolicy.rs` | free |
 | `owner_key_writes_never_share_a_nonce` | `app/src/rpc.rs` | Anvil | free |
 | `background_pass_completes_after_chain_faults_stop` | `app/src/rpc.rs` | Anvil | free |
 | `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |
@@ -168,7 +169,7 @@ The suites, the invariants and the 6-decimal runs are described in the
 
 ```sh
 cd unbrowse-settlement
-forge test                                    # every suite: 531 tests
+forge test                                    # every suite: 542 tests (2 skipped without an Arc RPC)
 forge test --match-path 'test/lean/*'         # the lean contracts the node uses
 forge test --match-contract SixDecimal        # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
@@ -178,8 +179,8 @@ forge test --match-path test/lean/DomainsInvariants.t.sol
 
 | Suite | Tests |
 |---|---:|
-| `test/lean/Settlement.t.sol:LeanSettlementTest` | 170 |
-| `test/lean/Settlement.t.sol:LeanSettlementSixDecimalTest` | 170 |
+| `test/lean/Settlement.t.sol:LeanSettlementTest` | 172 |
+| `test/lean/Settlement.t.sol:LeanSettlementSixDecimalTest` | 172 |
 | `test/lean/Bond.t.sol:BondTest` | 27 |
 | `test/lean/DepositWithAuthorization.t.sol:DepositWithAuthorizationTest` | 7 |
 | `test/lean/Granted.t.sol:GrantedKeysTest` | 7 |
@@ -189,13 +190,14 @@ forge test --match-path test/lean/DomainsInvariants.t.sol
 | `test/lean/Pool.t.sol:UnbPoolTest` | 9 |
 | `test/lean/Pool.t.sol:UnbPoolSixDecimalTest` | 9 |
 | `test/lean/RoutePool.t.sol:RoutePoolTest` | 18 |
+| `test/lean/V4UnbPool.t.sol` (`V4UnbPoolTest`, `V4UnbPoolForkTest`, `SettlementOnV4ForkTest`) | 5, 13, 4 (the fork ones run with `UNBROWSE_ARC_MAINNET_RPC` and skip without it) |
 | `test/lean/Invariants.t.sol:SettlementInvariants` | 13 invariants |
 | `test/lean/Invariants.t.sol:SettlementInvariantsSixDecimals` | 13 invariants |
 | `test/lean/DomainsInvariants.t.sol:DomainsInvariants` | 5 invariants |
 | `test/Settlement.t.sol:SettlementTest` (the Phase 1 contract) | 47 |
 | `test/EpochGate.t.sol:EpochGateTest` (the Phase 1 contract) | 2 |
 
-All 531 tests forge ran passed on 2 November 2026 on branch `domain-proof` (forge 1.8.5, 2,062 s; `--list` counts
+All 540 tests forge ran passed on 2 November 2026 on branch `domain-proof`, and the 2 v4 fork tests skipped with no Arc RPC named (forge 1.8.5, 1,537 s; `--list` counts
 inherited tests again, so its rows add up to more). The invariant suites are most of that: 512
 runs of 256,000 calls (`[fuzz] runs = 512` in `foundry.toml`; with no `[invariant]` section, forge's depth of 500
 applies), every invariant with no reverts. `forge test` needs no network: no test forks.
@@ -205,14 +207,20 @@ USDC counts as an ERC-20.
 
 **Domain proofs (R4.15).** `LeanSettlementTest` (and its 6-decimal twin) carries `test_http_*` and
 `testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`: three honest witnesses of five bind a domain and two
-don't; witnesses who named a wallet the site doesn't serve are overturned by a re-check and lose their stake; a DNSSEC
-proof overrides a binding during its window, after it and over a pending request; an HTTP binding never releases the
+don't; witnesses who named a wallet the site doesn't serve are overturned by a re-check and lose their answer deposits,
+their bonds untouched, even when the re-check comes after the 14-epoch wait (shares paid before it stay paid); a
+binding that seasons returns its deposits and may change hands after; a witness that left, or hasn't its answer deposit
+at hand, can't answer; a DNSSEC proof overrides a binding during its escrow wait, after it and over a pending request; an HTTP binding never releases the
 backlog; an execute price and hosts wait for seasoning or DNSSEC; and the claimer can't pick its witnesses (the seed
 block is fixed by the request, the same five are drawn whoever draws and whenever, later enlisters are never drawn, and
 a hash that is gone burns the deposit). `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
-that a witness's stake never exceeds its bond, and that the backlog moves only on DNSSEC. In the node, `witness.rs` has
+that witnessing never touches a bond, that `Domains` holds exactly the open rounds' deposits and the answer deposits
+still at stake, and that the backlog moves only on DNSSEC. In the node, `witness.rs` has
 `a_file_names_one_wallet_or_none`, `a_domain_is_keyed_as_the_chain_keys_it`, `a_witness_fetches_only_public_hosts_over_https`
-and the ignored Anvil test above.
+and the ignored Anvil test above. The site policy the node honours (R4.17) has `sitepolicy.rs`
+`a_policy_refuses_entries_under_its_floor_and_every_entry_once_delisted`, `a_declared_host_counts_only_exactly_and_under_its_path`
+and `a_policy_is_read_at_most_once_an_epoch`, `share.rs` `a_host_the_sites_policy_declares_may_take_the_session`, and the
+ignored Anvil test `the_node_honours_a_sites_policy_from_the_chain`.
 
 **The gas scripts** start their own Anvil, deploy the node's embedded artifacts, and print each receipt's `gasUsed`.
 The contracts reference §9 says what each measures, and [MONEY.md](MONEY.md) §8 how the figures are used.

@@ -258,7 +258,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     address public immutable dnssec;
     /// @notice Where domains are proven, by DNSSEC or by HTTP witnesses, and their escrow released (R4.14, R4.15), and
     ///         their site policy kept (R4.17). Deployed just before this contract, naming it; the only caller of
-    ///         `payEscrow`, and of `forfeit` for a witness's stake.
+    ///         `payEscrow`. Witnessing never touches a bond here: a witness's answer deposits are held by `domains`.
     Domains public immutable domains;
     /// @notice Where listings shown at first claim are checked and credited (R2.14 to R2.18). Made by this contract's
     ///         constructor; the only caller of `creditEntry`.
@@ -406,8 +406,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @param stakes_ The route stakes' books, deployed just before with this contract's address and epoch length; any
     ///        other is refused (`WrongStakes`).
     /// @param domains_ The domain proofs, deployed just before with this contract's address and epoch length; any other
-    ///        is refused (`WrongStakes`). Its escrow wait must end, with a re-check after it, well inside the unbonding
-    ///        delay, so a witness's stake is still in its bond when a re-check takes it.
+    ///        is refused (`WrongStakes`).
     constructor(
         IERC20 usdc_,
         IERC20 unb_,
@@ -441,10 +440,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _pricedEpoch = epoch();
         _checkPool(pool_);
         pool = pool_;
-        if (
-            address(domains_.settlement()) != address(this) || domains_.epochLength() != epochLength_
-                || domains_.escrowWait() + 5 > unbondEpochs_
-        ) revert WrongStakes();
+        if (address(domains_.settlement()) != address(this) || domains_.epochLength() != epochLength_) revert WrongStakes();
         domains = domains_;
         dnssec = domains_.dnssec();
         listings = new Listings(this, identity_);
@@ -1129,12 +1125,8 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         its entries stop being live; the reporter is paid `REPORTER_BPS` of the bond in UNB (R6.32) and the rest
     ///         is burned. Without one, `amount` of `who`'s bond backed a route proven fraudulent and is burned. `usdcBurn`
     ///         more joins the burn buffer: pool earnings the forfeit took.
-    ///         From `domains`, `amount` of a witness's bond is taken for an answer a re-check overturned (R4.15), and sent
-    ///         to `domains`, which pays the challenger and burns the rest.
     function forfeit(address who, uint256 amount, address reporter, uint256 usdcBurn) external {
-        bool witness = msg.sender == address(domains);
-        if (!witness && msg.sender != address(stakes)) revert NotAuthorized();
-        if (witness) reporter = address(0);
+        if (msg.sender != address(stakes)) revert NotAuthorized();
         BondState storage b = _bond[who];
         uint256 u = b.unbonding;
         bool waiting = epoch() < b.unbondAt;
@@ -1162,7 +1154,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         _track(who);
         amount = f + rest;
         uint256 paid = reporter == address(0) ? 0 : amount * REPORTER_BPS / Bond.BPS;
-        if (witness) (paid, reporter) = (amount, msg.sender);
         if (paid != 0) unb.safeTransfer(reporter, paid);
         _burnUnb(amount - paid);
         burnBuffer += usdcBurn;

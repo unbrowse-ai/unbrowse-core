@@ -226,9 +226,8 @@ It deploys, in order: the test USDC and test UNB if the file names none, the sta
 and seeding it), the leak proof's verifier, the route stakes, the domain proofs (`Domains`, which makes the DNSSEC
 verifier on the root's anchors and holds the escrow wait), and `LeanSettlement`. The route stakes and the domain proofs
 both name the address the key's contract after them will have, and Settlement's constructor refuses either if it names
-another. The escrow wait (`escrow_wait` in the network file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs) is also an
-HTTP binding's challenge window, so a wait of more than 25 epochs (the 30-epoch unbonding less 5) is refused before
-anything is sent. Then it prints:
+another. The escrow wait (`escrow_wait` in the network file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs) is also how long
+an HTTP binding's shares are held before they are paid. Then it prints:
 
 ```
 deploying Settlement, and the tokens and pool the network's file doesn't name, on <net> (<rpc>) as <address>: its gas is paid from that address
@@ -322,15 +321,17 @@ Linux).
 
 Every node with its bond filled to its base is a domain witness by default (R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
 it enlists on `Domains`, and for each request that draws it it fetches the domain's file, commits and reveals its
-answer, with 5,000 UNB of its bond (10% of the floor) on the line per answer, paid 100 UNB per answer. Its gas is the
-node's own. It keeps its rounds in `<chain>/witness-<wallet>.json`.
+answer, posting a 5,000 UNB answer deposit (10% of the floor) from the wallet's own UNB with each, paid 100 UNB per
+answer. Its bond only makes it eligible and is never touched; keep 5,000 UNB a round outside the bond, or the draw
+passes the wallet over. Its gas is the node's own. It keeps its rounds in `<chain>/witness-<wallet>.json`.
 
 - **Opt out:** `unbrowse-node domain witness off` (the `witness` setting). From its next pass the node takes itself
-  off the list; answers it already gave stay at stake until their rounds end. `domain witness on` puts it back.
+  off the list; answers it already gave keep their deposits until their rounds settle, or, for a bound domain it
+  named, until the binding seasons. `domain witness on` puts it back.
 - **A site owner** proving a domain without DNSSEC: `unbrowse-node domain prove-http <domain>` prints the file to serve
   at `https://<domain>/.well-known/unbrowse-escrow`; once it is served, `--send` pays the 1,000 UNB deposit and sends the
-  request, and `domain status <domain>` follows it. Keep the file served through the binding's 14-epoch window: a
-  re-check in it that doesn't find the wallet overturns it.
+  request, and `domain status <domain>` follows it. Keep the file served until the binding seasons (90 epochs): a
+  re-check before then that doesn't find the wallet overturns it, though shares already paid stay paid.
 
 ---
 

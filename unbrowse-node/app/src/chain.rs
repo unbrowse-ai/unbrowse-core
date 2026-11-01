@@ -260,9 +260,8 @@ pub const ESCROW_WAIT: u64 = 14;
 
 /// The escrow wait a deploy gives Settlement (R4.14, `escrow.wait`): what the network's file names
 /// (`escrow_wait`), else `UNBROWSE_ESCROW_WAIT`, else `ESCROW_WAIT`. It is a constructor argument, fixed for the
-/// deployment's life, so choosing another means a new deployment. It is also an HTTP binding's challenge window
-/// (R4.15), which must close, with a re-check after it, inside the unbonding delay: a witness's stake is still in its
-/// bond when a re-check takes it, so Settlement refuses a wait past `UNBOND - 5`.
+/// deployment's life, so choosing another means a new deployment. It is also how long an HTTP binding's shares are
+/// held before they are paid (R4.15).
 pub fn escrow_wait(file: Option<u64>) -> Result<u64, String> {
     let w = match file {
         Some(w) => w,
@@ -271,9 +270,6 @@ pub fn escrow_wait(file: Option<u64>) -> Result<u64, String> {
             Some(v) => v.trim().parse().map_err(|_| format!("UNBROWSE_ESCROW_WAIT={v} isn't a number of epochs"))?,
         },
     };
-    if w + 5 > UNBOND {
-        return Err(format!("an escrow wait of {w} epochs is too long: it is an HTTP binding's challenge window too, and must end {} epochs or more before the unbonding delay of {UNBOND}", 5));
-    }
     Ok(w)
 }
 /// The DNSSEC trust anchors every Settlement this node deploys proves domains from (R4.14): the IANA root's DS records
