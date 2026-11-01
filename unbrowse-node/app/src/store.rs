@@ -597,6 +597,12 @@ pub struct Settings {
     /// Whether the node fetches newer releases and restarts into them (`update.rs`).
     #[serde(default = "on")]
     pub auto_update: bool,
+    /// Whether the node fetches its browser itself the first time something needs one (`browsers::ensure`): the
+    /// browser program from its release and, when there is no Chromium here, Chrome for Testing. On unless the owner
+    /// turns it off (`unbrowse browser fetch off`); off, a goal that needs the browser answers `browser_missing` until
+    /// the owner runs `unbrowse browser install`.
+    #[serde(default = "on")]
+    pub fetch_browser: bool,
     /// The release channel the node updates on (`stable` or `canary`), or none to be placed by a hash of its identity
     /// (`update::choose`). `unbrowse-node update channel` sets it.
     #[serde(default)]
@@ -809,6 +815,7 @@ impl Default for Settings {
             peer_network: true,
             light: false,
             auto_update: true,
+            fetch_browser: true,
             update_channel: None,
             passkeys: true,
             passkeys_never: Vec::new(),
@@ -944,6 +951,12 @@ pub fn settings_readable() -> Result<(), String> {
         Err(r) if r.is_newer() => Err(r.message(&settings_path())),
         _ => Ok(()),
     }
+}
+
+/// The port the node's API listens on: `UNBROWSE_PORT` when it names one (a second node on one machine, a node an SDK
+/// starts beside the owner's), else the owner's `api_port`.
+pub fn api_port() -> u16 {
+    std::env::var("UNBROWSE_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok()).filter(|p| *p > 0).unwrap_or_else(|| load_settings().api_port)
 }
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {

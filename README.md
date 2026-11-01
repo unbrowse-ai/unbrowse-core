@@ -40,8 +40,10 @@ date; every install needs Foundry's Anvil (`foundryup`), since the node runs a l
 
 - **Any machine with Node 20.3+:** `npm install -g unbrowse`, then `unbrowse app` opens the window (or `unbrowse start`
   runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
-  Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, its browser, `unb`, the
-  agent skill and the client. `pip install` with the release's wheel for your machine does the same.
+  Linux (x64 and arm64, glibc 2.35 or later) and Windows (x64). That brings the app, the node, `unb`, the agent skill
+  and the client, and no browser: the node fetches its browser the first time a goal needs one (or `unbrowse browser
+  install` fetches it now; [docs/guides/the-browser.md](docs/guides/the-browser.md)). `pip install` with the release's
+  wheel for your machine does the same.
 - **macOS, without npm:** download the disk image,
   [Apple silicon](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-arm64.dmg) or
   [Intel](https://github.com/unbrowse-ai/unbrowse-core/releases/latest/download/Unbrowse-macos-x64.dmg), open it and
@@ -57,7 +59,7 @@ date; every install needs Foundry's Anvil (`foundryup`), since the node runs a l
 The node runs on macOS, Linux and Windows. Its root key lives in the system's keystore (the Keychain, Windows'
 Credential Manager, or the Secret Service on Linux; on a Linux machine with no desktop session,
 `~/.unbrowse/root.key`, readable by its user alone). The node browses in Chrome or any other Chromium browser on the
-machine, and downloads Chrome for Testing when there's none.
+machine, and downloads Chrome for Testing the first time a goal needs a browser and there's none.
 
 Toolchain, the versions CI pins ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
 

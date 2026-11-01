@@ -6,6 +6,7 @@ The node's messages go to its standard error: the terminal you started `unbrowse
 log (for a systemd user service, `journalctl --user -u <unit>`). The window logs to its own standard error.
 
 - [The window or an agent says "the owner's token only"](#the-window-or-an-agent-says-the-owners-token-only)
+- ["this needs the node's browser" (`browser_missing`)](#this-needs-the-nodes-browser-browser_missing)
 - [The node logs "port 7788: Address already in use"](#the-node-logs-port-7788-address-already-in-use)
 - ["the stored root key is unreadable"](#the-stored-root-key-is-unreadable)
 - [The window crashes when importing passwords (Linux)](#the-window-crashes-when-importing-passwords-linux)
@@ -43,6 +44,13 @@ unbrowse-node                    # or open the app, or start your service
 ```
 
 Fixed on `main` (#56): a node that can't take the port no longer touches the running node's token.
+
+## "this needs the node's browser" (`browser_missing`)
+
+The goal needs a browser (to learn a page, or to drive one) and the node has none, or the call said `browser: never`.
+Everything else works without it. Run `unbrowse browser install` on the node's machine, or `unbrowse browser fetch on`
+to let the node fetch it the first time a goal needs it; `unbrowse browser status` says what it lacks. `browser:
+installing` means it is fetching it now: try again in a minute. See [guides/the-browser.md](guides/the-browser.md).
 
 ## The node logs "port 7788: Address already in use"
 
