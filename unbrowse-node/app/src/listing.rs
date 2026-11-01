@@ -173,6 +173,26 @@ impl SignedListing {
     }
 }
 
+/// What a contributor signs to withdraw its listing of a body (R2.16): the body's entry and content id, and when, after
+/// a domain of its own and Settlement's EIP-712 domain separator, so no signature made for anything else, on any other
+/// chain or deployment, reads as one.
+pub fn withdrawal_digest(domain: &Eip712Domain, entry: FixedBytes<32>, content_id: &str, at: u64) -> FixedBytes<32> {
+    keccak256([b"unbrowse/withdrawal/1".as_slice(), domain.separator().as_slice(), entry.as_slice(), content_id.as_bytes(), &at.to_be_bytes()].concat())
+}
+
+/// The withdrawal `key` signs, in hex.
+pub fn sign_withdrawal(key: &PrivateKeySigner, domain: &Eip712Domain, entry: FixedBytes<32>, content_id: &str, at: u64) -> Result<String, String> {
+    let sig = key.sign_hash_sync(&withdrawal_digest(domain, entry, content_id, at)).map_err(|e| e.to_string())?;
+    Ok(format!("0x{}", hex::encode(sig.as_bytes())))
+}
+
+/// The key that signed a withdrawal, if it reads as one.
+pub fn withdrawal_signer(sig: &str, domain: &Eip712Domain, entry: FixedBytes<32>, content_id: &str, at: u64) -> Result<Address, String> {
+    let bytes = hex::decode(sig.strip_prefix("0x").unwrap_or(sig)).map_err(|_| "the withdrawal's signature isn't hex")?;
+    let sig = Signature::try_from(bytes.as_slice()).map_err(|e| format!("the withdrawal's signature doesn't read: {e}"))?;
+    sig.recover_address_from_prehash(&withdrawal_digest(domain, entry, content_id, at)).map_err(|e| format!("the withdrawal's signature doesn't recover: {e}"))
+}
+
 /// A listing as it spreads: with its leaf, the root holding it, its leaf's index there and the proof that it is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Proven {
@@ -656,6 +676,20 @@ pub async fn adopt_reserve_roots(chain: &chain::Chain, keys: &(dyn KeyStore + Sy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A withdrawal recovers to the key that signed it, and only for the entry, body and time it names.
+    #[test]
+    fn a_withdrawal_recovers_to_its_signer_only_for_what_it_names() {
+        let key = PrivateKeySigner::random();
+        let domain = chain::domain(&chain::Deployment::default());
+        let (entry, other) = (FixedBytes::<32>::repeat_byte(1), FixedBytes::<32>::repeat_byte(2));
+        let sig = sign_withdrawal(&key, &domain, entry, "sha256:aa", 100).unwrap();
+        assert_eq!(withdrawal_signer(&sig, &domain, entry, "sha256:aa", 100), Ok(key.address()));
+        for (e, c, at) in [(other, "sha256:aa", 100), (entry, "sha256:bb", 100), (entry, "sha256:aa", 101)] {
+            assert_ne!(withdrawal_signer(&sig, &domain, e, c, at).ok(), Some(key.address()), "{e} {c} {at}");
+        }
+        assert!(withdrawal_signer("0xzz", &domain, entry, "sha256:aa", 100).is_err());
+    }
 
     fn domain(chain_id: u64, settlement: Address) -> Eip712Domain {
         chain::domain(&chain::Deployment { chain_id, settlement, ..Default::default() })
