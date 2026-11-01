@@ -54,7 +54,7 @@ driving the flow.
 - **A session from your browser.** Import the site's cookies once and the first call is already signed in
   ([sessions-and-passwords.md](sessions-and-passwords.md)).
 - **A page only a person can pass.** `unbrowse browse ask_owner "sign in so I can read your messages"` shows the page
-  on the window's Browser screen and waits for the owner ([the-app.md](../start/the-app.md#what-asks-you)). A sign-in
+  on the window's Browser screen and waits for the owner ([the-app.md](../start/the-app.md#what-the-node-asks-you)). A sign-in
   done by hand never becomes a route; the session it earned stays in the site's profile.
 
 ## Keeping a site out

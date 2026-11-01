@@ -1127,7 +1127,7 @@ class VerifyArgs(TypedDict):
     entry: str
     """The entry to check through: one of the route's entries listed there."""
     amount: float
-    """UNB to have staked on the route; 0 takes it off."""
+    """UNB points to have staked on the route; 0 takes it off."""
 
 
 class VoteCommitted(TypedDict):

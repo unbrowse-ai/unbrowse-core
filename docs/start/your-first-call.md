@@ -5,13 +5,13 @@ once, keeps the call that answers you, and calls that. You get the site's JSON.
 
 ## 1. Make an agent key
 
-Every call comes from an agent key. Make one in the window (**Wallet**, **New agent key**) or from a shell:
+Every call comes from an agent key. Make one in the window (**Money**, **Add agent**) or from a shell:
 
 ```sh
-unbrowse agent new my-agent            # [cap] [days]: USDC per epoch (default 5), expiry in days (default 30)
+unbrowse agent new my-agent            # [limit] [days]: daily limit in $ (default 5), expiry in days (default 30)
 ```
 
-`agent new` derives the key from the root key, authorises it on the chain to pay up to its cap (`main.rs`
+`agent new` derives the key from the root key, lets it pay up to its daily limit once you have signed in (`main.rs`
 `agent_new`, `chain::authorize`), and prints its setup once (`agents.rs` `create`):
 
 ```sh
@@ -23,8 +23,8 @@ export UNBROWSE_NODE=http://127.0.0.1:7788
 export UNBROWSE_AGENT_TOKEN=<token>
 ```
 
-Keep it: the setup isn't shown again, and a lost one means a new key. If authorising fails, the key still works for
-free routes and the node's own.
+Keep it: the setup isn't shown again, and a lost one means a new key. Until the key can pay, it still works for free
+routes and the node's own.
 
 ## 2. Ask
 
@@ -45,11 +45,11 @@ Run the same command again, or with a new value in the query (`?q=serde`), and i
 for in the URL's query: that value becomes the route's input. A route the node already has needs no `--url`;
 `name=value` gives its inputs.
 
-**Nothing waits for you.** Another contributor's route costs its fetch fee in USDC, which the node pays by itself, up
-to the per-fetch maximum (`max_fetch_usdc`, 0.05 USDC by default) and within the agent key's cap per epoch
+**Nothing waits for you.** Another contributor's route costs its fetch fee, which the node pays by itself from its
+balance, up to the per-fetch maximum (`max_fetch_usdc`, $0.05 by default) and within the agent key's daily limit
 (`agents.rs`). A route whose fee is over the maximum is passed over, and the reply's `network_skipped` says so
 ([SHARING.md §3](../SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body)). The only things that ask the
-owner are a card checkout and a page only a person can pass ([the-app.md](the-app.md#what-asks-you)).
+owner are a card checkout and a page only a person can pass ([the-app.md](the-app.md#what-the-node-asks-you)).
 
 ## 3. From an agent
 

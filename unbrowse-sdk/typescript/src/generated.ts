@@ -647,7 +647,7 @@ export interface AgentPrimitives {
       route: string;
       /** The entry to check through: one of the route's entries listed there. */
       entry: string;
-      /** UNB to have staked on the route; 0 takes it off. */
+      /** UNB points to have staked on the route; 0 takes it off. */
       amount: number;
     };
     result: Verified;
