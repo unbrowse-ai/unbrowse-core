@@ -37,7 +37,7 @@ what to do: `as_is` (run it again), `check_first` (ask the site what it holds) o
 
 The node lists the routes it learns by itself (`autolist.rs`), so other nodes can find and use them and pay this node
 the contributor's 55% of each fetch fee, in USDC ([MONEY.md §3](../MONEY.md#3-where-money-flows)). Listing posts
-nothing up front; it costs gas, paid by the node or the sponsor ([MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)).
+nothing up front; it costs gas, paid by the node ([MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)).
 
 | `share_routes` | What is listed |
 |---|---|
@@ -45,8 +45,9 @@ nothing up front; it costs gas, paid by the node or the sponsor ([MONEY.md §2](
 | `all` | every route once it has run successfully, at most 20 a day |
 | `off` | nothing; what is listed stays listed until you delist it |
 
-Never listed, in any mode: a route learned from your own browsing, another contributor's body, one that reaches an
-excluded site, one you kept off or delisted, or one whose body would carry anything of the session
+Nothing is listed before you sign in, and a route learned before your sign-in never is. A route learned from your own
+browsing is listed like any other, as its recipe with placeholders. Never listed, in any mode: another contributor's
+body, one that reaches an excluded site, one you kept off or delisted, or one whose body would carry anything of the session
 (`recipe::of_route`). Set the mode in **Settings**, **Share routes I learn**, or with `unbrowse share used|all|off`;
 `unbrowse share` says where each route stands. List one by hand from **My routes** (List it), or keep one off with
 `unbrowse share route <id> off`. All of it: [SHARING.md §4](../SHARING.md#4-automatic-sharing).
