@@ -1070,8 +1070,13 @@ fn saved_path() -> std::path::PathBuf {
     store::home().join("reports.json")
 }
 
+/// The owner's choice; on when there is none. One a newer node saved reads as off: this node can't tell what it says.
 fn load_saved() -> Saved {
-    std::fs::read_to_string(saved_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Saved { on: true })
+    match unbrowse_files::REPORTS.read_at(&saved_path()) {
+        Ok(Some(s)) => s,
+        Err(r) if r.is_newer() => Saved { on: false },
+        _ => Saved { on: true },
+    }
 }
 
 /// Whether to send: never while telemetry is off; else the environment's say, else the saved choice in a release
@@ -1115,7 +1120,7 @@ pub fn cli(args: &[String]) -> i32 {
         }
         Some(c @ ("on" | "off")) => {
             saved.on = c == "on";
-            match store::write_json(&saved_path(), &saved) {
+            match store::write_json(&saved_path(), &unbrowse_files::REPORTS, &saved) {
                 Ok(()) => {
                     println!("{}", if c == "off" { "bug reports off; a running node stops sending them at once" } else { "bug reports on; a running node takes it at its next start" });
                     0
@@ -1144,7 +1149,7 @@ struct Sent {
 
 /// `reports-state.json`: today's counts, and each problem's last day sent and its issue.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct State {
+pub(crate) struct State {
     day: u64,
     agent: u32,
     node: u32,
@@ -1153,7 +1158,7 @@ struct State {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Queued {
+pub(crate) struct Queued {
     at: u64,
     report: Value,
 }
@@ -1174,7 +1179,7 @@ fn day_of(now: u64) -> u64 {
 }
 
 fn load_state(now: u64) -> State {
-    let mut s: State = store::read_json(&state_path());
+    let mut s: State = store::read_json(&state_path(), &unbrowse_files::REPORTS_STATE);
     if s.day != day_of(now) {
         s.day = day_of(now);
         s.agent = 0;
@@ -1186,14 +1191,14 @@ fn load_state(now: u64) -> State {
 }
 
 fn enqueue(report: &Value, now: u64) {
-    let mut q: Vec<Queued> = store::read_json(&queue_path());
+    let mut q: Vec<Queued> = store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE);
     q.retain(|e| fingerprint(&e.report) != fingerprint(report));
     q.push(Queued { at: now, report: report.clone() });
     if q.len() > QUEUE_MAX {
         let drop = q.len() - QUEUE_MAX;
         q.drain(..drop);
     }
-    let _ = store::write_json(&queue_path(), &q);
+    let _ = store::write_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE, &q);
 }
 
 // ---- sending ----
@@ -1255,7 +1260,7 @@ pub async fn flush(cfg: &Config, now: u64) -> usize {
     }
     let queued: Vec<Queued> = {
         let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
-        store::read_json(&queue_path())
+        store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE)
     };
     let (mut done, mut sent) = (Vec::new(), 0);
     for q in &queued {
@@ -1270,7 +1275,7 @@ pub async fn flush(cfg: &Config, now: u64) -> usize {
                 let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
                 let mut s = load_state(now);
                 s.sent.insert(fp.clone(), Sent { day: day_of(now), issue });
-                let _ = store::write_json(&state_path(), &s);
+                let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
                 done.push(fp);
             }
             Outcome::Refused(_) => done.push(fp),
@@ -1279,9 +1284,9 @@ pub async fn flush(cfg: &Config, now: u64) -> usize {
     }
     // Read again: what was queued while this ran stays.
     let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut q: Vec<Queued> = store::read_json(&queue_path());
+    let mut q: Vec<Queued> = store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE);
     q.retain(|e| !done.contains(&fingerprint(&e.report)));
-    let _ = store::write_json(&queue_path(), &q);
+    let _ = store::write_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE, &q);
     sent
 }
 
@@ -1328,14 +1333,14 @@ pub async fn file(cfg: &Config, report: Value, counts: Counts, source: &'static 
         }
         *used += 1;
         s.sent.insert(fp.clone(), Sent { day: day_of(now), issue: None });
-        let _ = store::write_json(&state_path(), &s);
+        let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
     }
     match send(cfg, &report).await {
         Outcome::Sent { issue, new, reports } => {
             let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
             let mut s = load_state(now);
             s.sent.insert(fp, Sent { day: day_of(now), issue: issue.clone() });
-            let _ = store::write_json(&state_path(), &s);
+            let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
             out["report"] = json!("sent");
             out["new_issue"] = json!(new);
             if let Some(i) = issue {
@@ -1355,7 +1360,7 @@ pub async fn file(cfg: &Config, report: Value, counts: Counts, source: &'static 
             let _g = FILES.lock().unwrap_or_else(|e| e.into_inner());
             let mut s = load_state(now);
             s.sent.remove(&fp);
-            let _ = store::write_json(&state_path(), &s);
+            let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
             out["report"] = json!("refused");
             out["why"] = json!(why);
         }
@@ -1398,7 +1403,7 @@ pub fn by_node(kind: &str, summary: &str, tool: Option<&'static str>, route: Opt
     }
     s.node += 1;
     s.sent.insert(fp, Sent { day: day_of(now), issue: None });
-    let _ = store::write_json(&state_path(), &s);
+    let _ = store::write_json(&state_path(), &unbrowse_files::REPORTS_STATE, &s);
     enqueue(&report, now);
     if let Some(w) = WAKE.get() {
         w.notify_one();
@@ -1745,14 +1750,14 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (url, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/9", "new": true }));
         let on = cfg(&url);
-        store::write_json(&saved_path(), &Saved { on: false }).unwrap();
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: false }).unwrap();
         let (r, c) = wrong_data();
         let reply = rt.block_on(file(&on, r.clone(), c.clone(), "agent", 1_000_000));
         assert_eq!(reply["report"], "off", "{reply}");
         enqueue(&r, 1_000_000);
         assert_eq!(rt.block_on(flush(&on, 1_000_060)), 0, "nothing queued goes either");
         assert!(got.lock().unwrap().is_empty());
-        store::write_json(&saved_path(), &Saved { on: true }).unwrap();
+        store::write_json(&saved_path(), &unbrowse_files::REPORTS, &Saved { on: true }).unwrap();
         assert_eq!(rt.block_on(file(&on, r, c, "agent", 1_000_100))["report"], "sent");
         let _ = std::fs::remove_dir_all(home);
     }
@@ -1851,16 +1856,16 @@ mod tests {
         assert!(reply["why"].as_str().unwrap().contains("sends it later"));
         assert_eq!(reply["scrubbed"]["query"], 1, "the reply shows what was scrubbed");
         typed(&reply);
-        let queued: Vec<Queued> = store::read_json(&queue_path());
+        let queued: Vec<Queued> = store::read_json(&queue_path(), &unbrowse_files::REPORTS_QUEUE);
         assert_eq!(queued.len(), 1);
         // A relay that is down (503) keeps it queued; one that's back takes it and empties the queue.
         let (down, _) = relay(503, json!({ "error": "reports aren't taken yet" }));
         assert_eq!(rt.block_on(flush(&cfg(&down), 1_000_060)), 0);
-        assert_eq!(store::read_json::<Vec<Queued>>(&queue_path()).len(), 1);
+        assert_eq!(store::read_json::<Vec<Queued>>(&queue_path(), &unbrowse_files::REPORTS_QUEUE).len(), 1);
         let (up, got) = relay(201, json!({ "issue": "https://github.com/unbrowse-ai/unbrowse/issues/8", "new": true }));
         assert_eq!(rt.block_on(flush(&cfg(&up), 1_000_120)), 1);
         assert_eq!(got.lock().unwrap()[0], r);
-        assert!(store::read_json::<Vec<Queued>>(&queue_path()).is_empty());
+        assert!(store::read_json::<Vec<Queued>>(&queue_path(), &unbrowse_files::REPORTS_QUEUE).is_empty());
         // Off sends nothing, queued or not.
         let mut off = cfg(&up);
         off.on = false;
@@ -1881,7 +1886,7 @@ mod tests {
         let reply = rt.block_on(file(&cfg(&url), r, c, "agent", 1_000_000));
         assert_eq!((reply["report"].clone(), reply["why"].clone()), (json!("refused"), json!("tool is not an allowed value")));
         typed(&reply);
-        assert!(store::read_json::<Vec<Queued>>(&queue_path()).is_empty());
+        assert!(store::read_json::<Vec<Queued>>(&queue_path(), &unbrowse_files::REPORTS_QUEUE).is_empty());
         let _ = std::fs::remove_dir_all(home);
     }
 

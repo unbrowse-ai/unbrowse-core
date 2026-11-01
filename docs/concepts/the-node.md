@@ -73,7 +73,9 @@ identity, and they share its record, bond and earnings (R1.12, R7.22). See [Iden
   (`LineFailed`). See [Payments and UNB](payments-and-unb.md).
 - One identity, many nodes: each node runs as index 0 of its identity (`peers::INDEX`), so a second node of the same
   owner is a second identity today ([NETWORK.md §13](../NETWORK.md#13-not-built-yet)). Admission already allows up to
-  16 per identity (`crates/net/src/admission.rs`).
+  16 per identity (`crates/net/src/admission.rs`). What the nodes of one wallet do share is the wallet's deposit: each
+  node's agent keys pay from it once the wallet grants them, each up to its own cap (`owner_nodes.rs`,
+  [Identity and the vault](identity-and-vault.md#in-the-code-today)).
 
 **Not built yet.**
 

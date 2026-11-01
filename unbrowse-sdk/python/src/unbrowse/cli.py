@@ -23,14 +23,14 @@ from typing import List, Optional, Tuple
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ("unbrowse-node", "unb", "agent-browser")
 NODE_COMMANDS = {
-    "agent", "auto-stake", "chain", "max-fetch", "network", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
+    "agent", "auto-stake", "chain", "max-fetch", "network", "nodes", "passkey", "reports", "restart", "session", "share", "sign-in", "telemetry", "terms", "update",
     "vault", "wallet",
 }
 WINDOWS = sys.platform == "win32"
 
 USAGE = """usage: unbrowse app | unbrowse start | unbrowse do <goal> [--url <page>] | unbrowse browse <command...> | unbrowse search [words]
        unbrowse call <id> [name=value ...] | unbrowse logins | unbrowse whoami | unbrowse connect
-       unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse max-fetch [usdc] | unbrowse auto-stake [unb]
+       unbrowse agent new | unbrowse vault ... | unbrowse session ... | unbrowse passkey ... | unbrowse wallet ... | unbrowse max-fetch [usdc] | unbrowse auto-stake [on <unb> | off] | unbrowse nodes [grant]
        unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]
        unbrowse skill [dir] | unbrowse where"""
 

@@ -25,7 +25,7 @@ builds, so wall times run high.
 
 | Suite | Where | Command | Result | In CI |
 |---|---|---|---|---|
-| The node | `unbrowse-node/` | `cargo test --workspace --locked` | 564 passed, 36 ignored on 31 October; 1 min 51 s once built | `node` job, macOS |
+| The node | `unbrowse-node/` | `cargo test --workspace --locked` | 655 passed, 39 ignored on 31 October (after roadmap item 9 and the merge of #112) | `node` job, macOS |
 | The node's ignored tests | `unbrowse-node/` | one per process (§3) | the ones run passed | no |
 | The browser engine | `unbrowse-browser/core`, `unbrowse-browser/cli` | `cargo test --locked` | not run here | `engine` job |
 | The contracts | `unbrowse-settlement/` | `forge test` | 312 passed in 10 suites; 14 min 15 s | `settlement` job |
@@ -44,7 +44,7 @@ builds, so wall times run high.
 
 ## 2. The cargo workspaces
 
-**The node** ([`unbrowse-node/Cargo.toml`](../unbrowse-node/Cargo.toml)) is one workspace of four crates. It patches
+**The node** ([`unbrowse-node/Cargo.toml`](../unbrowse-node/Cargo.toml)) is one workspace of five crates. It patches
 `btls-sys` from `vendor/btls-sys`, which isn't committed: `sh scripts/apply-tls-patch.sh` makes it, and needs the
 network the first time.
 
@@ -58,9 +58,10 @@ cargo test -p unbrowse-node-app <filter> # one crate, a name filter
 | Crate | Package | Tests in `src/` | `tests/` | Result |
 |---|---|---:|---|---|
 | `crates/core` | `unbrowse-core` | 21 | `keychain.rs` (1, ignored) | 20 passed, 1 ignored |
-| `crates/learn` | `unbrowse-learn` | 162 | `learn_shop.rs` (3), `replay_shop.rs` (4) | 161 passed, 1 ignored; the shop tests 3 and 4 |
-| `crates/net` | `unbrowse-net` | 37 | `bodies.rs` (3), `budgets.rs` (4), `changes.rs` (2), `liveness.rs` (9), `network.rs` (2), `offline.rs` (7, 1 ignored), `towers.rs` (1) | all passed |
-| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 371 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 335 passed and 33 ignored in `unbrowse-node`, 3 in `unb`, and the 8 CLI tests (31 October, after roadmap item 7 and the merge of `main` at `1521e731`) |
+| `crates/learn` | `unbrowse-learn` | 190 | `learn_shop.rs` (3), `replay_shop.rs` (4) | 188 passed, 2 ignored; the shop tests 3 and 4 |
+| `crates/files` | `unbrowse-files` | 7 | | all passed; its fixtures (`fixtures/`) are read through the node's own types in `app/src/formats.rs` |
+| `crates/net` | `unbrowse-net` | 41 | `bodies.rs` (3), `budgets.rs` (4), `changes.rs` (2), `liveness.rs` (10), `network.rs` (2), `offline.rs` (8, 1 ignored), `towers.rs` (1), `versions.rs` (4: two releases one protocol version apart talk, two apart don't) | all passed |
+| `app` | `unbrowse-node-app` (bins `unbrowse-node`, `unb`) | 385 | `cli_import.rs` (3), `cli_wallet.rs` (5) | 347 passed and 34 ignored in `unbrowse-node` (the file formats' in `formats.rs`), 4 in `unb`, and the 8 CLI tests (31 October, after roadmap item 9 and the merge of `main` at `6c4f7aae`) |
 
 `learn_shop` and `replay_shop` drive the real browser. They find it at `UNBROWSE_BROWSER`, else
 `unbrowse-browser/cli/target/debug/agent-browser` (`crates/learn/tests/common/agent.rs`), and fail without it rather

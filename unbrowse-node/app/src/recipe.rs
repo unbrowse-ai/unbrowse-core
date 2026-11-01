@@ -527,7 +527,7 @@ pub fn into_route(recipe: Recipe, listing: &crate::listing::SignedListing) -> Re
     route.yours = false;
     route.listing = None;
     route.fetched = Some(store::Fetched {
-        entry_id: format!("{:#x}", crate::chain::entry_id(&listing.route_id)),
+        entry_id: format!("{:#x}", listing.entry()),
         route_id: listing.route_id.clone(),
         agent_id: listing.agent_id.clone(),
         content_id: listing.content_id.clone(),
@@ -843,7 +843,7 @@ mod tests {
         assert!(!back.yours && back.listing.is_none() && !back.provisional);
         let f = back.fetched.as_ref().unwrap();
         assert_eq!((f.route_id.as_str(), f.agent_id.as_str(), f.content_id.as_str()), ("r1", "7", listing.content_id.as_str()));
-        assert_eq!(f.entry_id, format!("{:#x}", crate::chain::entry_id("r1")));
+        assert_eq!(f.entry_id, format!("{:#x}", crate::chain::content_entry_id(&listing.content_id)), "the entry its body is paid under");
         assert_ne!(back.id, r.id, "kept beside a route of the node's own for the same call, never over it");
         // A recipe made again from the fetched route is the same body.
         let mut again = back.clone();
