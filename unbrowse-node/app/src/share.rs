@@ -239,7 +239,7 @@ pub struct Dark {
 
 /// One dark entry, as the file keeps it.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct KeptDark {
+pub(crate) struct KeptDark {
     entry: FixedBytes<32>,
     count: u32,
     last: u64,
@@ -249,7 +249,7 @@ impl Dark {
     /// The schedule kept at `path` (`unbrowse_net::load_kept`: small, versioned, bounded, and empty when it doesn't
     /// read), saved there on every change.
     pub fn open(path: std::path::PathBuf) -> Dark {
-        let entries = unbrowse_net::load_kept::<KeptDark>(&path).into_iter().filter(|k| k.count > 0).map(|k| (k.entry, (k.count, k.last))).collect();
+        let entries = unbrowse_net::load_kept::<KeptDark>(&path, &unbrowse_files::DARK_ENTRIES).into_iter().filter(|k| k.count > 0).map(|k| (k.entry, (k.count, k.last))).collect();
         Dark { entries, kept: Some(path) }
     }
 
@@ -278,7 +278,7 @@ impl Dark {
     fn save(&self) {
         let Some(path) = &self.kept else { return };
         let items: Vec<KeptDark> = self.entries.iter().map(|(e, (count, last))| KeptDark { entry: *e, count: *count, last: *last }).collect();
-        unbrowse_net::save_kept(path, &items);
+        unbrowse_net::save_kept(path, &unbrowse_files::DARK_ENTRIES, &items);
     }
 
     /// While `entry` is off the ranking in `epoch`, the epoch it returns in.
@@ -1637,7 +1637,7 @@ mod tests {
         }
 
         fn receipts(&self, epoch: u64) -> Vec<chain::Receipt> {
-            store::read_json(&self.home.join("devnet").join("receipts").join(format!("0-{epoch}.json")))
+            store::read_json(&self.home.join("devnet").join("receipts").join(format!("0-{epoch}.json")), &unbrowse_files::RECEIPTS)
         }
     }
 
@@ -1719,6 +1719,138 @@ mod tests {
 
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Earnings show where they came from, exactly (the owner, 1 Nov 2026). Node x lists a route and verifies y's
+    /// route, and delegates to v, which verifies y's route too; p's agent pays both routes. Then x's earnings read:
+    /// from its routes, 55% of every line on its entry (nobody stakes there, so no pool takes part of it); from
+    /// verifying, what it collected from y's route pool; from delegating, what its delegation to v paid after v's
+    /// commission. Each role's vesting, withdrawable, withdrawn and withheld add up to what it earned, and the roles to
+    /// the wallet's own totals. With UNBROWSE_HOLD_FOR_WINDOW set to a folder, x's owner API stays up for a few
+    /// minutes (UNBROWSE_HOLD_SECS) afterwards with that folder as its home's stand-in (`owner.token`, `settings.json`), so a window can look.
+    /// `cargo test -p unbrowse-node-app earnings_show -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs Anvil"]
+    fn earnings_show_routes_verifying_and_delegating_apart() {
+        let _one = crate::testchain::one_at_a_time_blocking();
+        let scratch = std::env::temp_dir().join(format!("unbrowse-earnings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::env::set_var("UNBROWSE_NETWORK_DIR", scratch.join("network"));
+        std::env::set_var("UNBROWSE_DEVNET_PORT", free_port().to_string());
+        std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
+        let door = free_port();
+        let x = Peer::new(&scratch, "x", door);
+        x.on(|n| async move { n.chain.start().await.expect("chain") });
+        let (y, v, p) = (Peer::new(&scratch, "y", 1), Peer::new(&scratch, "v", 2), Peer::new(&scratch, "p", 3));
+        for peer in [&y, &v, &p] {
+            share_devnet(&x.home, &peer.home);
+            peer.on(|n| async move { n.chain.start().await.expect("the same chain") });
+        }
+        for (peer, route) in [(&x, "route-x"), (&y, "route-y")] {
+            peer.on(move |n| async move {
+                let keys = n.keys.as_ref();
+                chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
+                chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+                chain::list_entry(&n.chain, keys, route, "shop.example", "Search items").await.unwrap();
+            });
+        }
+        let (ex, ey) = (chain::test_entry("route-x"), chain::test_entry("route-y"));
+        let ry = x.on(move |n| async move { chain::entry_route(&n.chain, ey).await.unwrap() });
+        let listing_y = y.on(|n| async move { crate::listing::load_book(&n.chain).listings[0].listing.clone() });
+        // x and v bond, stake on y's route and check it with a paid line of their own; v keeps a 20% commission.
+        let (agent_x, agent_v, agent_p) = (x.caller(), v.caller(), p.caller());
+        for (peer, agent) in [(&x, agent_x.clone()), (&v, agent_v.clone())] {
+            let l = listing_y.clone();
+            peer.on(move |n| async move {
+                let keys = n.keys.as_ref();
+                chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
+                chain::post_bond(&n.chain, keys, chain::BOND_OPEN as f64).await.unwrap();
+                chain::stake_route(&n.chain, keys, &format!("{ry:#x}"), 50_000.0).await.unwrap();
+                let epoch = chain::current_epoch(&n.chain).await.unwrap();
+                chain::add_network_receipt(agent.index, epoch, ey, None, 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+                chain::check_lines(&n.chain, keys, agent.index, epoch, ey, &l).await.unwrap().expect("a check");
+            });
+        }
+        v.on(|n| async move { chain::set_commission(&n.chain, n.keys.as_ref(), 20.0).await.unwrap() });
+        let v_addr = format!("{:#x}", v.me());
+        let va = v_addr.clone();
+        x.on(move |n| async move { chain::delegate(&n.chain, n.keys.as_ref(), &va, 50_000.0).await.unwrap() });
+        x.on(|n| async move { chain::advance_day(&n.chain).await.unwrap() });
+
+        // p's agent pays x's route three times and y's route four times, and claims.
+        let pay = 0.01;
+        let lines_x = 3u64;
+        p.on(move |n| async move {
+            let keys = n.keys.as_ref();
+            let epoch = chain::current_epoch(&n.chain).await.unwrap();
+            for (entry, k) in [(ex, lines_x), (ey, 4)] {
+                for _ in 0..k {
+                    chain::add_network_receipt(agent_p.index, epoch, entry, None, pay, true, 0.0, 100.0, 1_000.0).unwrap();
+                }
+            }
+            chain::claim(&n.chain, keys, agent_p.index, epoch, chain::ClaimWhen::Now).await.unwrap().expect("claimed");
+        });
+        let rk = format!("{ry:#x}");
+        let r2 = rk.clone();
+        v.on(move |n| async move { chain::collect_pool(&n.chain, n.keys.as_ref(), &r2).await.unwrap() });
+        let va = v_addr.clone();
+        let _ = (rk, va);
+        let (before, txs, earned) = x.on(move |n| async move {
+            let keys = n.keys.as_ref();
+            let me = chain::owner_address(keys).unwrap();
+            let before = crate::earnings::of(&n.chain, me).await.unwrap();
+            let txs = crate::earnings::collect_all(&n.chain, keys).await.unwrap();
+            (before, txs, crate::earnings::of(&n.chain, me).await.unwrap())
+        });
+        assert!(before.verifying.uncollected > 0.0 && before.delegating.uncollected > 0.0, "to collect: {before:?}");
+        assert_eq!(before.verifying.earned + before.delegating.earned, 0.0, "nothing collected yet");
+        assert_eq!(txs.len(), 2, "one tap collects the route's pool and the delegation");
+        assert!((earned.verifying.earned - before.verifying.uncollected).abs() < 1e-12 && (earned.delegating.earned - before.delegating.uncollected).abs() < 1e-12, "what was to collect is what was collected");
+        // y's route: four lines of 0.01 put 30% of their 55% in the pool, shared by x's and v's equal stakes; v's
+        // delegators hold 50,000 of its 300,000 bonded and take that share, its new commission waiting the unbonding delay.
+        assert!((earned.verifying.earned - 4.0 * 0.0055 * 0.3 / 2.0).abs() < 1e-12, "verifying {}", earned.verifying.earned);
+        assert!((earned.delegating.earned - 4.0 * 0.0055 * 0.3 / 2.0 * 50_000.0 / 300_000.0).abs() < 1e-12, "delegating {}", earned.delegating.earned);
+        println!("x's earnings: {}", serde_json::to_string_pretty(&earned).unwrap());
+
+        // From its routes: 55% of each line, in whole units, with no pool on its route.
+        let units = x.on(|n| async move { n.chain.deployed().unwrap().fee_units(0.01) });
+        let each = units * alloy::primitives::U256::from(55u8) / alloy::primitives::U256::from(100u8);
+        let want = x.on(move |n| async move { n.chain.deployed().unwrap().usdc_f(each * alloy::primitives::U256::from(lines_x)) });
+        assert!((earned.routes.earned - want).abs() < 1e-12, "routes {} want {want}", earned.routes.earned);
+        assert!(earned.verifying.earned > 0.0, "x collected y's pool");
+        assert!(earned.delegating.earned > 0.0, "x's delegation to v paid");
+        assert_eq!(earned.serving.earned, 0.0, "x served nothing");
+        for (name, l) in [("routes", &earned.routes), ("verifying", &earned.verifying), ("delegating", &earned.delegating)] {
+            let parts = l.vesting + l.withdrawable + l.withdrawn + l.to_bond;
+            assert!((parts - l.earned).abs() < 1e-12, "{name}: {parts} of {}", l.earned);
+            assert_eq!(l.uncollected, 0.0, "{name}: all collected");
+        }
+        let roles = [&earned.routes, &earned.serving, &earned.verifying, &earned.delegating];
+        let vesting: f64 = roles.iter().map(|l| l.vesting).sum();
+        assert!((vesting - earned.vesting).abs() < 1e-12, "the roles' vesting {vesting} is the wallet's {}", earned.vesting);
+        let withdrawable: f64 = roles.iter().map(|l| l.withdrawable).sum();
+        assert!((withdrawable - earned.withdrawable).abs() < 1e-12);
+
+        if let Ok(dir) = std::env::var("UNBROWSE_HOLD_FOR_WINDOW") {
+            let dir = PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("owner.token"), "owner").unwrap();
+            let mut s = x.on(|_| async move { store::load_settings() });
+            s.api_port = door;
+            std::fs::write(dir.join("settings.json"), serde_json::to_string(&s).unwrap()).unwrap();
+            x.on(|n| async move {
+                crate::testchain::sign_in(&n);
+                // A node the window opens on is one that has run before: its key wasn't made this run.
+                let me = crate::identity(&n).unwrap().address;
+                *n.identity.write().unwrap() = Some(Ok(crate::IdentityView { address: me, created: false }));
+                tokio::spawn(async move { crate::api::serve(n, door, "owner".into()).await });
+            });
+            let secs = std::env::var("UNBROWSE_HOLD_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+            println!("x's owner API is on 127.0.0.1:{door} for {secs} seconds");
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// A route this node learned itself is free to its own agents, listed or not (R3.12, R3.34): the node lists it,
@@ -1911,7 +2043,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].passed && (lines[0].amount - 0.5).abs() < 1e-9);
         assert_eq!((lines[0].entry, lines[0].holders.clone()), (Some(chain::test_entry("route-items")), Some(vec![a_addr])));
-        let owed: Vec<chain::PaidLine> = store::read_json(&a.home.join("devnet").join("owed.json"));
+        let owed: Vec<chain::PaidLine> = store::read_json(&a.home.join("devnet").join("owed.json"), &unbrowse_files::OWED);
         assert_eq!(owed.len(), 1, "a received the line");
         assert_eq!((owed[0].entry_id, owed[0].holders.clone(), owed[0].passed, owed[0].payer), (chain::test_entry("route-items"), vec![a_addr], true, b_addr));
 

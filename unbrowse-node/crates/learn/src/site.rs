@@ -183,15 +183,16 @@ impl Site {
     }
 
     fn read_jar(&self, host: &str) -> HashMap<String, String> {
-        std::fs::read_to_string(self.jar_path(host))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        unbrowse_files::JAR.read_at(&self.jar_path(host)).ok().flatten().unwrap_or_default()
     }
 
     fn write_jar(&self, host: &str, jar: &HashMap<String, String>) {
         let _ = std::fs::create_dir_all(&self.jar_root);
-        if let Ok(s) = serde_json::to_string(jar) {
+        // A jar a newer node saved is never written over.
+        if unbrowse_files::JAR.writable(&self.jar_path(host)).is_err() {
+            return;
+        }
+        if let Ok(s) = unbrowse_files::JAR.to_vec(jar) {
             let _ = std::fs::write(self.jar_path(host), s);
         }
     }

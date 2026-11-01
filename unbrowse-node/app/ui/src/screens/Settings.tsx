@@ -139,7 +139,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
   return (
     <Section
       title="Share routes I learn"
-      description="Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing a route costs gas, so the node lists a few at a time and a bounded number a day."
+      description="Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs you nothing: the node signs each listing, and the first payment for it puts it on the chain. It shares a bounded number a day."
     >
       <div className="flex flex-col gap-2">
         <SegmentedControl aria-label="Share routes I learn" value={mode} onValueChange={(v) => save({ share_routes: v as ShareMode, share_notice_seen: true })}>
@@ -159,7 +159,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
             const n = Number(e.target.value.trim());
             if (Number.isInteger(n) && n >= 0 && n !== perDay) save({ list_per_day: n });
           }}
-          hint="Each listing is a few writes on the chain, paid from your node's gas"
+          hint="The most new routes the node shares by itself in a day. Listing sends no transaction."
         />
       )}
       <div className="flex flex-wrap items-center gap-2">
@@ -195,10 +195,16 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
   return (
     <Section
       title="Earn from routes I use"
-      description="Verify routes, earn their fees. Your node backs the routes your agents pay for, by how often they use each, and earns a share of those routes' fees. A route they stop using drops out; its stake cools before it is free. Your own shared routes earn without this switch."
+      description="Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your bond on the line."
     >
+      <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
+        <li>Your node stakes part of your bond on the routes your agents pay for, more on the ones they use most. Stake is bond put on a route.</li>
+        <li>Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, while they keep checking it at least every 4 days.</li>
+        <li>A route your agents stop using drops out; its stake cools for 30 days before it is free again.</li>
+        <li>Your agent may also check routes it doesn't use, spending at most {amount(s.check_budget_usdc ?? 0.1, { decimals: 2 })} USDC a day on checks.</li>
+      </ul>
       <Status status="warn">
-        This puts your bond behind the routes your agents use: a fraud proof on one of their entries can take that stake, and mark this wallet for 90 epochs, burning its pool earnings meanwhile.
+        You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. The wallet is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.
       </Status>
       <ToggleRow
         label="Earn from routes I use"

@@ -59,14 +59,14 @@ pub fn ads() -> Vec<NodeAd> {
     let Ok(dir) = std::fs::read_dir(network_dir()) else { return vec![] };
     dir.flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .map(|e| store::read_json::<NodeAd>(&e.path()))
+        .map(|e| store::read_json::<NodeAd>(&e.path(), &unbrowse_files::NODE_AD))
         .filter(|ad| !ad.address.is_empty())
         .collect()
 }
 
 /// The ad of the node run by this address, if it has one.
 pub fn ad_of(address: &str) -> Option<NodeAd> {
-    let ad: NodeAd = store::read_json(&ad_path(address));
+    let ad: NodeAd = store::read_json(&ad_path(address), &unbrowse_files::NODE_AD);
     Some(ad).filter(|a| !a.address.is_empty())
 }
 
@@ -82,7 +82,7 @@ pub fn advertise(address: &str, port: u16, name: &str) -> Result<(), String> {
         reserve: crate::reserve::poster_on(),
         ..Default::default()
     };
-    store::write_json(&ad_path(&addr), &ad)
+    store::write_json(&ad_path(&addr), &unbrowse_files::NODE_AD, &ad)
 }
 
 /// Adds the node's peer ID and listen addresses to its ad: on Arc, `setMetadata` with `unbrowse.peerId` and
@@ -91,7 +91,7 @@ pub fn advertise_peer(address: &str, peer_id: &str, addrs: &[String]) -> Result<
     let mut ad = ad_of(address).ok_or("advertise the node first")?;
     ad.peer_id = peer_id.into();
     ad.addrs = addrs.to_vec();
-    store::write_json(&ad_path(address), &ad)
+    store::write_json(&ad_path(address), &unbrowse_files::NODE_AD, &ad)
 }
 
 /// Finds a node's HTTP endpoint by its on-chain address. An ad is only a file in a shared folder and an endpoint
@@ -421,7 +421,7 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
 pub const REFUSED_FOR: u64 = 30;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Refused {
+pub(crate) struct Refused {
     why: String,
     until: u64,
 }
@@ -435,9 +435,9 @@ static REFUSED: Mutex<()> = Mutex::new(());
 /// Stops serving `payer` for `REFUSED_FOR` epochs from `now`, saying why.
 pub fn refuse(payer: Address, why: &str, now: u64) {
     let _one = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path());
+    let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
     all.insert(format!("{payer:#x}"), Refused { why: why.into(), until: now + REFUSED_FOR });
-    let _ = store::write_json(&refused_path(), &all);
+    let _ = store::write_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);
     store::log_activity(&store::Activity {
         at: store::now(),
         who: "This node".into(),
@@ -454,7 +454,7 @@ pub fn refuse(payer: Address, why: &str, now: u64) {
 
 /// Why this server refuses `payer` in epoch `now`, while it does.
 pub fn refused(payer: Address, now: u64) -> Option<String> {
-    let all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path());
+    let all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
     all.get(&format!("{payer:#x}")).filter(|r| now < r.until).map(|r| r.why.clone())
 }
 

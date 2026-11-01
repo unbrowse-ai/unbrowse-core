@@ -35,6 +35,7 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
     if (a.store.err(.wallet)) |e| if (!a.store.keychain) look.failText(c, e);
     if (a.err.len > 0 and !a.dialog_open) look.failText(c, a.err.get());
+    renewBanner(a, c);
     const withdraw_ready = w.pending_withdrawal > 0 and w.epoch >= w.withdraw_epoch;
     const unbond_ready = w.bond_unbonding > 0 and w.epoch >= w.bond_unbond_epoch;
     {
@@ -85,16 +86,17 @@ pub fn view(a: *App, c: *ui.Context) void {
         {
             const col = ui.div(c).column().grow().minW(0);
             defer col.end();
-            const p = look.panel(c, "Entry bond", c.print("Join price now {s} UNB", .{fmt.unbd(fa, w.join_price, 0)}));
+            const p = look.panel(c, "Your bond", c.print("Join price now {s} UNB", .{fmt.unbd(fa, w.join_price, 0)}));
             defer p.end();
             look.panelBody(c);
             const b = look.pad(c);
             defer b.end();
             const share: f32 = @floatCast(w.bond_filled / @max(w.bond_target, 1));
             kit.progress(c, share, .{ .status = if (share >= 1.0) .neutral else .warning });
-            ui.text(c, c.print("{s} of {s} UNB bonded. Until the bond reaches its base price, half of each claim is withheld into it.", .{ fmt.unbd(fa, w.bond_filled, 0), fmt.unbd(fa, w.bond_target, 0) }), .{ .size = 13.5, .wrap = true });
+            const staked = if (w.bond_assigned > 0) c.print(", {s} of it staked on routes", .{fmt.unbd(fa, w.bond_assigned, 0)}) else "";
+            ui.text(c, c.print("{s} of {s} UNB bonded{s}.", .{ fmt.unbd(fa, w.bond_filled, 0), fmt.unbd(fa, w.bond_target, 0), staked }), .{ .size = 13.5, .wrap = true });
             if (w.bond_unbonding > 0) look.small(c, c.print("{s} UNB unbonding{s}", .{ fmt.unb(fa, w.bond_unbonding), if (unbond_ready) ", ready now." else c.print(", free from epoch {d}.", .{w.bond_unbond_epoch}) }));
-            look.small(c, "One bond per wallet stands behind every entry you list and route you serve. It never raises what you earn or where you rank; calling routes needs none.");
+            bullets(c, &bond_said);
             const r2 = ui.div(c).row().gap(8);
             defer r2.end();
             if (look.secondary(c, "Post bond", .{})) openMove(a, .bond, w);
@@ -102,8 +104,10 @@ pub fn view(a: *App, c: *ui.Context) void {
             if (unbond_ready and look.primary(c, "Withdraw unbonded UNB", .{ .loading = a.store.isBusy("unbonded") })) a.store.act(.generic, "unbonded", "unbond", "{}");
         }
     }
+    earnings(a, c);
     price(a, c, w);
     keys(a, c);
+    delegation(c);
     {
         const r = ui.div(c).row().wFull().gap(16).itemsStart();
         defer r.end();
@@ -130,6 +134,109 @@ pub fn view(a: *App, c: *ui.Context) void {
         }
     }
     recovery(a, c);
+}
+
+/// The bond, said plainly (spec §74.3: the bond is the UNB a listing wallet locks behind its identity).
+pub const bond_said = [_][]const u8{
+    "Your bond is UNB locked behind your identity. It is what a fraud proof takes, and the only thing it takes.",
+    "You post nothing up front. Until the bond is full, up to half of each payout buys UNB for it; after that you're paid in full.",
+    "It comes back 30 days after you stop listing. Its value moves with UNB's price.",
+    "Wrong data, downtime or a broken route never cost your bond. They cost you picks and ratings.",
+};
+
+/// Delegating, explained: UNB lent to a verifier counts in its bond and shares its route fees.
+pub const delegation_said = [_][]const u8{
+    "Delegate UNB to a verifier and it counts in that verifier's bond, so it can stake more on the routes it checks.",
+    "You share its route fees after its commission, the cut it keeps of its delegators' part. A change of commission waits 30 days.",
+    "You share its risk too: a fraud proof that takes its stake takes delegated UNB with it, in proportion.",
+    "Taking it back waits 30 days. Holding UNB alone earns nothing.",
+};
+
+/// Lines of plain explanation, one a bullet.
+pub fn bullets(c: *ui.Context, lines: []const []const u8) void {
+    const col = ui.div(c).column().wFull().gap(4);
+    defer col.end();
+    for (lines) |l| look.small(c, c.print("•  {s}", .{l}));
+}
+
+/// Where earnings come from, as the web window says it (`SOURCES` in Wallet.tsx).
+const Source = struct { label: []const u8, said: []const u8, always: bool, collects: bool };
+const sources = [_]Source{
+    .{ .label = "From your routes", .said = "55% of each paid fetch of a route you learned, less the 30% of that its verifiers share", .always = true, .collects = false },
+    .{ .label = "From verifying", .said = "Your share of the routes' pools your stake checks, by stake", .always = true, .collects = true },
+    .{ .label = "From delegating", .said = "What your delegations earned, after each verifier's commission", .always = false, .collects = true },
+    .{ .label = "From serving", .said = "Your share of the 5% for serving a route's recipe", .always = false, .collects = false },
+};
+
+const earn_cols = [_]look.Col{
+    .{ .name = "Where from" },
+    .{ .name = "Earned", .w = 84, .end = true },
+    .{ .name = "Vesting", .w = 84, .end = true },
+    .{ .name = "Ready to withdraw", .w = 120, .end = true },
+    .{ .name = "Into your bond", .w = 100, .end = true },
+    .{ .name = "To collect", .w = 84, .end = true },
+    .{ .name = "Held", .w = 72, .end = true },
+};
+
+pub const earnings_note = "In USDC. Every payout vests for 14 days before you can withdraw it, so a fraud proof can still reach a recent one. Until your bond is full, up to half goes into it as UNB. Verifying and delegating earnings wait in their pools until you collect them; held is stake earnings frozen while a fraud vote runs, paid back if the vote spares you.";
+
+/// Earnings by where they came from (the owner, 1 Nov 2026): your own routes, verifying and delegating, each apart, with
+/// what is vesting, ready to withdraw, held with stake a fraud proof froze, and still to collect (`earnings`).
+fn earnings(a: *App, c: *ui.Context) void {
+    const fa = c.alloc();
+    const e = a.store.get(.earnings) orelse types.Earnings{};
+    const lines = [_]types.EarningsLine{ e.routes, e.verifying, e.delegating, e.serving };
+    const to_collect = e.verifying.uncollected + e.delegating.uncollected;
+    const t = look.tableHead(c, "Earnings", c.print("{s} USDC ready, {s} vesting", .{ fmt.usdcd(fa, e.withdrawable, 4), fmt.usdcd(fa, e.vesting, 4) }), &earn_cols);
+    defer t.end();
+    for (sources, lines, 0..) |src, l, i| {
+        if (!src.always and l.earned <= 0 and l.uncollected <= 0) continue;
+        const tr = look.tableRow(c, c.print("earn-{d}", .{i}), false);
+        defer tr.end();
+        {
+            const cell = look.cellBox(c, earn_cols[0]);
+            defer cell.end();
+            look.label(c, src.label);
+            look.small(c, src.said);
+        }
+        const vals = [_]?f64{ l.earned, l.vesting, l.withdrawable, l.to_bond, if (src.collects) l.uncollected else null, l.held };
+        for (vals, 1..) |v, k| {
+            const cell = look.cellBox(c, earn_cols[k]);
+            defer cell.end();
+            if (v) |n| look.figure(c, fmt.usdcd(fa, n, 4), n <= 0) else look.figure(c, "n/a", true);
+        }
+    }
+    look.rule(c);
+    const b = look.pad(c);
+    defer b.end();
+    look.small(c, earnings_note);
+    const r = ui.div(c).row().gap(8);
+    defer r.end();
+    if (look.secondary(c, if (to_collect > 0) c.print("Collect {s} USDC", .{fmt.usdcd(fa, to_collect, 4)}) else "Collect", .{ .disabled = to_collect <= 0, .loading = a.store.isBusy("collect") })) a.store.act(.generic, "collect", "collect_earnings", "{}");
+    if (look.primary(c, "Withdraw ready", .{ .disabled = e.withdrawable <= 0, .loading = a.store.isBusy("vested") })) a.store.act(.generic, "vested", "withdraw_vested", "{}");
+}
+
+/// Delegating to a verifier, explained where the wallet shows the bond.
+fn delegation(c: *ui.Context) void {
+    const p = look.panel(c, "Delegate to a verifier", "");
+    defer p.end();
+    look.panelBody(c);
+    const b = look.pad(c);
+    defer b.end();
+    bullets(c, &delegation_said);
+    look.small(c, "Delegate with the SDK's delegate(wallet, amount), or in the web window's Wallet.");
+}
+
+/// Asked before the wallet's grant to this node's agents runs out (§76.2 item 3): renew it in one step.
+fn renewBanner(a: *App, c: *ui.Context) void {
+    const signed = if (a.store.get(.link_status)) |l| l.owner != null else false;
+    if (!signed) return;
+    const n = a.store.get(.owner_nodes) orelse return;
+    const by = n.renew_by orelse return;
+    const r = ui.div(c).row().wFull().gap(12).itemsCenter();
+    defer r.end();
+    look.status(c, .warn, c.print("Your wallet's grant to this node's agents runs out on {s}. After that they pay from this node's own deposit.", .{fmt.date(c.alloc(), by)}));
+    if (look.primary(c, "Renew", .{ .loading = a.store.isBusy("renew") })) a.store.act(.generic, "renew", "wallet_renew", "{}");
 }
 
 /// The node's own address (the key that signs its writes and pays their gas) and the owner's wallet linked to it,

@@ -56,11 +56,11 @@ fn path() -> std::path::PathBuf {
 }
 
 pub fn load() -> Book {
-    store::read_json(&path())
+    store::read_json(&path(), &unbrowse_files::AUTO_STAKE)
 }
 
 fn save(b: &Book) {
-    let _ = store::write_json(&path(), b);
+    let _ = store::write_json(&path(), &unbrowse_files::AUTO_STAKE, b);
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
