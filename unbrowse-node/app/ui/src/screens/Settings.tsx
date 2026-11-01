@@ -195,10 +195,16 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
   return (
     <Section
       title="Earn from routes I use"
-      description="Verify routes, earn their fees. Your node backs the routes your agents pay for, by how often they use each, and earns a share of those routes' fees. A route they stop using drops out; its stake cools before it is free. Your own shared routes earn without this switch."
+      description="Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your bond on the line."
     >
+      <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
+        <li>Your node stakes part of your bond on the routes your agents pay for, more on the ones they use most. Stake is bond put on a route.</li>
+        <li>Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, while they keep checking it at least every 4 days.</li>
+        <li>A route your agents stop using drops out; its stake cools for 30 days before it is free again.</li>
+        <li>Your agent may also check routes it doesn't use, spending at most {amount(s.check_budget_usdc ?? 0.1, { decimals: 2 })} USDC a day on checks.</li>
+      </ul>
       <Status status="warn">
-        This puts your bond behind the routes your agents use: a fraud proof on one of their entries can take that stake, and mark this wallet for 90 epochs, burning its pool earnings meanwhile.
+        You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. The wallet is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.
       </Status>
       <ToggleRow
         label="Earn from routes I use"
