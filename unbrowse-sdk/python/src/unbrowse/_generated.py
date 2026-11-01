@@ -58,6 +58,15 @@ class AgentSpend(TypedDict):
     cap: float
 
 
+class _AnswerFieldRequired(TypedDict):
+    path: str
+    kind: Literal["text", "long text", "number", "true/false", "money", "link", "date", "list", "object", "empty"]
+
+
+class AnswerField(_AnswerFieldRequired, total=False):
+    example: str
+
+
 class Backed(TypedDict):
     route: str
     entries: List[str]
@@ -133,6 +142,8 @@ class _CallArgsRequired(TypedDict):
 
 class CallArgs(_CallArgsRequired, total=False):
     inputs: Dict[str, str]
+    fields: List[str]
+    """Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. ["items[].rating"]; a path ending in a list or an object brings all of it), or ["*"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need."""
 
 
 class _CallResultRequired(TypedDict):
@@ -149,6 +160,7 @@ class _CallResultRequired(TypedDict):
 
 
 class CallResult(_CallResultRequired, total=False):
+    fields: Optional[Fields]
     ignored_inputs: List[str]
     inputs: List[str]
     network: CallResultNetwork
@@ -266,6 +278,8 @@ class DoArgs(_DoArgsRequired, total=False):
     """Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent."""
     session: str
     """The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session."""
+    fields: List[str]
+    """Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. ["items[].rating"]; a path ending in a list or an object brings all of it), or ["*"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need."""
     browser: Literal["auto", "if_present", "never"]
     """Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it."""
 
@@ -351,6 +365,17 @@ class FetchedFrom(TypedDict):
     content_id: str
     listed_as: str
     fetched_at: int
+
+
+class _FieldsRequired(TypedDict):
+    returned: List[str]
+    more: List[AnswerField]
+    more_total: int
+    whole: bool
+
+
+class Fields(_FieldsRequired, total=False):
+    add: str
 
 
 class FraudCommitted(TypedDict):
@@ -1248,10 +1273,10 @@ ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingExcl
 # Each primitive's route: its method and path, the arguments it takes, and the names `unb` and the SDKs give it.
 PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_search": {"tool": "unbrowse_search", "method": "GET", "path": "/v1/routes", "renamed": [{"http": "q", "tool": "query"}], "args": ["query"], "required": [], "sdk": ["search"], "cli": "search"},
-    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "goal", "inputs", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
+    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
-    "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
+    "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
     "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},
     "unbrowse_verify": {"tool": "unbrowse_verify", "method": "POST", "path": "/v1/verify", "renamed": [], "args": ["amount", "entry", "route"], "required": ["route", "entry", "amount"], "sdk": ["verify"], "cli": "verify"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},

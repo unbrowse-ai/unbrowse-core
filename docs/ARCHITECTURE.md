@@ -331,7 +331,7 @@ a stand-in UNB/USDC pool, the route stakes and the **LeanSettlement** contract; 
 network every node shares the contracts named in its network file (`unbrowse-node/app/networks/<name>.json`), which an
 operator deploys once with `unbrowse-node chain deploy` ([OPERATIONS.md](OPERATIONS.md)). On Arc, Settlement is built on
 Arc's own USDC. On Arc mainnet it is built on UNB's existing pool and token, which the repository's `arc-mainnet.json` doesn't
-name: the operator names them on their own machine (`UNBROWSE_ARC_MAINNET_POOL`, `UNBROWSE_ARC_MAINNET_UNB`), and a
+name: the operator names them on their own machine (`UNBROWSE_ARC_MAINNET_UNB`, and UNB's v4 pool by its key, `UNBROWSE_ARC_MAINNET_V4_*`, which the deploy puts the adapter `V4UnbPool` over), and a
 mainnet deploy refuses to deploy its own (`chain::mainnet_guard`). Fees settle in **USDC**, the one entry bond per wallet
 in **UNB** (spec §41). On a live chain the node's key pays its own gas in Arc's native USDC; there is no sponsor (spec §76).
 A devnet is only ever cheaper. What each write costs, where a fee goes and how a new owner

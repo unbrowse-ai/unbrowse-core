@@ -43,7 +43,11 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
    site's browser, so other agents on the same site never move your page; pass `session` to keep two pages of your
    own apart. A popup or sign-in window your page opens is yours: your next command acts in it. A tab unused for
    30 minutes closes. A script (`eval`) has 30 s; `["eval", "--timeout", "120000", "<js>"]` gives it longer.
-3. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
+3. **Get only the fields you need.** `result.data` holds the fields your goal names and each record's name, not the
+   site's whole answer. `result.fields.more` lists every other field by its path (`items[].rating`, with its kind and
+   a value). Pass the paths you want as `fields` on your next `unbrowse_do` or `unbrowse_call`, or `["*"]` for the
+   whole answer. Ask only for what you need: every field costs tokens.
+4. **Repeat with new values.** `unbrowse_do` with the same goal and new `inputs` (by the names in the route's
    `inputs`), or a new value in the url's query. `unbrowse_call` with a `route_id` does the same when you already
    hold the id; `unbrowse_search` lists what the node knows, and other nodes' routes for a site you name in the query.
 

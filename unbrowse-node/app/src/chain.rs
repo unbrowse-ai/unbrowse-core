@@ -152,6 +152,19 @@ sol!(
     UnbPool,
     "contracts/UnbPool.json"
 );
+sol!(
+    #[sol(rpc)]
+    V4UnbPool,
+    "contracts/V4UnbPool.json"
+);
+sol! {
+    /// What a deploy reads of a Uniswap v4 PoolManager: a word of its storage, to see that a pool's key names a pool
+    /// before the adapter over it is sent.
+    #[sol(rpc)]
+    interface V4Manager {
+        function extsload(bytes32 slot) external view returns (bytes32);
+    }
+}
 sol! {
     /// What the node calls of `Listings` (made by Settlement's own constructor, at `listings()`): the EIP-712 digest a
     /// listing's contributor signs; showing listings at their first claim (`showAndClaim`), which credits an entry to
@@ -411,6 +424,90 @@ fn named_by_env(mut f: NetworkFile, net: &arc::Network, var: impl Fn(&str) -> Op
         }
     }
     Ok(f)
+}
+
+/// A Uniswap v4 pool of UNB against USDC, the one `chain deploy` puts the adapter (`V4UnbPool`) over and builds
+/// Settlement on. Named only on the operator's machine (`v4_pool`), never in a file: its key holds UNB's address.
+#[derive(Clone, Debug, PartialEq)]
+pub struct V4Pool {
+    /// The v4 PoolManager.
+    pub manager: Address,
+    /// The pool key's hook, its fee (0x800000 when the hook sets it), and its tick spacing.
+    pub hook: Address,
+    pub fee: u32,
+    pub tick_spacing: i32,
+    /// What the hook takes of a buy's USDC before the swap, rounded up, in basis points.
+    pub buy_fee_bps: u64,
+    /// The LP fee a buy swaps at, in pips.
+    pub lp_fee: u32,
+}
+
+impl V4Pool {
+    /// The pool's key for `usdc` and `unb`: v4 orders a key's currencies by address.
+    fn key(&self, usdc: Address, unb: Address) -> V4UnbPool::V4PoolKey {
+        let (currency0, currency1) = if usdc < unb { (usdc, unb) } else { (unb, usdc) };
+        V4UnbPool::V4PoolKey {
+            currency0,
+            currency1,
+            fee: alloy::primitives::Uint::<24, 1>::from(self.fee),
+            tickSpacing: alloy::primitives::Signed::<24, 1>::try_from(self.tick_spacing).expect("checked in v4_pool"),
+            hooks: self.hook,
+        }
+    }
+
+    /// Where the manager keeps the pool's first word (v4's `StateLibrary`: `pools` is slot 6), zero when no pool has
+    /// that key.
+    fn state_slot(&self, usdc: Address, unb: Address) -> FixedBytes<32> {
+        use alloy::sol_types::SolValue;
+        let id = keccak256(self.key(usdc, unb).abi_encode());
+        keccak256((id, U256::from(6u64)).abi_encode())
+    }
+}
+
+/// The variables that name a v4 pool (`V4Pool`), each `existing_var(net, …)`: for arc-mainnet
+/// `UNBROWSE_ARC_MAINNET_V4_MANAGER`, `_V4_HOOK`, `_V4_FEE`, `_V4_TICK_SPACING`, `_V4_BUY_FEE_BPS` and `_V4_LP_FEE`.
+pub const V4_VARS: [&str; 6] = ["v4_manager", "v4_hook", "v4_fee", "v4_tick_spacing", "v4_buy_fee_bps", "v4_lp_fee"];
+
+/// The v4 pool the operator's variables name, if they name one: all of `V4_VARS`, or none. Some but not all set, or one
+/// that doesn't read, is refused, so a typo never deploys past the pool it meant.
+pub fn v4_pool(net: &arc::Network, var: impl Fn(&str) -> Option<String>) -> Result<Option<V4Pool>, String> {
+    let got: Vec<(String, Option<String>)> = V4_VARS
+        .iter()
+        .map(|w| {
+            let name = existing_var(net, w);
+            let v = var(&name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            (name, v)
+        })
+        .collect();
+    if got.iter().all(|(_, v)| v.is_none()) {
+        return Ok(None);
+    }
+    let missing: Vec<&str> = got.iter().filter(|(_, v)| v.is_none()).map(|(n, _)| n.as_str()).collect();
+    if !missing.is_empty() {
+        return Err(format!("a v4 pool is named by all of its variables; set {} too", missing.join(", ")));
+    }
+    let val = |i: usize| got[i].1.as_deref().unwrap_or_default();
+    let addr = |i: usize| val(i).parse::<Address>().map_err(|_| format!("{} is set to {:?}, which isn't an address", got[i].0, val(i)));
+    let num = |i: usize, most: i128| -> Result<i128, String> {
+        let v = val(i);
+        let n = match v.strip_prefix("0x") {
+            Some(h) => i128::from_str_radix(h, 16),
+            None => v.parse::<i128>(),
+        };
+        n.ok().filter(|n| *n >= 0 && *n <= most).ok_or_else(|| format!("{} is set to {v:?}, which isn't a number from 0 to {most}", got[i].0))
+    };
+    let spacing = num(3, 32_767)?;
+    if spacing == 0 {
+        return Err(format!("{} is 0; a pool's ticks are spaced by at least 1", got[3].0));
+    }
+    Ok(Some(V4Pool {
+        manager: addr(0)?,
+        hook: addr(1)?,
+        fee: num(2, 0xFF_FFFF)? as u32,
+        tick_spacing: spacing as i32,
+        buy_fee_bps: num(4, 9_999)? as u64,
+        lp_fee: num(5, 999_999)? as u32,
+    }))
 }
 
 fn read_network_file(net: &arc::Network, home: &Path, shipped: &str) -> Result<NetworkFile, String> {
@@ -901,7 +998,7 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), devnet_usdc_decimals()?, None, escrow_wait(None)?).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?).await?;
         store::write_json(&dir().join("deployment.json"), &unbrowse_files::DEPLOYMENT, &d)?;
         *self.deployment.lock().unwrap() = Some(d.clone());
         Ok(d)
@@ -993,7 +1090,15 @@ pub struct PoolSeed {
 /// beside a network's own token is refused: how much of real money goes into it is never assumed. The signer is
 /// Settlement's platform-share recipient and has no other power over it: the pool, the DNSSEC trust anchors
 /// (`ROOT_ANCHORS`) and the escrow wait (`escrow_wait`) are fixed by the deploy.
-async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test_usdc_decimals: u8, seed: Option<PoolSeed>, escrow_wait: u64) -> Result<Deployment, String> {
+async fn deploy_as(
+    signer: PrivateKeySigner,
+    gas: u64,
+    existing: &Existing,
+    v4: Option<&V4Pool>,
+    test_usdc_decimals: u8,
+    seed: Option<PoolSeed>,
+    escrow_wait: u64,
+) -> Result<Deployment, String> {
     let me = signer.address();
     let platform = me;
     let p = paying(signer, gas).await?;
@@ -1003,7 +1108,30 @@ async fn deploy_as(signer: PrivateKeySigner, gas: u64, existing: &Existing, test
         }
         r.contract_address.ok_or_else(|| format!("deploying {what}: no contract address"))
     };
-    let want = named(&p, existing).await?;
+    let mut want = named(&p, existing).await?;
+    // UNB's v4 pool: its key must name a pool on the manager, read before anything is sent, and the adapter over it is
+    // Settlement's pool. The tokens were checked above; the adapter's constructor checks they are the key's pair.
+    if let Some(v) = v4 {
+        let (Some(usdc), Some(unb)) = (want.usdc, want.unb) else {
+            return Err("a v4 pool's key pairs the network's USDC and UNB; name both".into());
+        };
+        let first = V4Manager::new(v.manager, &p).extsload(v.state_slot(usdc, unb)).call().await.map_err(|e| format!("reading the v4 PoolManager at {:#x}: {e}", v.manager))?;
+        if first.is_zero() {
+            return Err(format!("the v4 PoolManager at {:#x} has no pool with that key: check its hook, fee and tick spacing", v.manager));
+        }
+        let adapter = made(
+            "the v4 pool's adapter",
+            &crate::rpc::mined!(
+                V4UnbPool::deploy_builder(&p, v.manager, v.key(usdc, unb), usdc, U256::from(v.buy_fee_bps), alloy::primitives::Uint::<24, 1>::from(v.lp_fee)),
+                "deploy the v4 pool's adapter"
+            ),
+        )?;
+        let reserve = V4UnbPool::new(adapter, &p).reserveUsdc().call().await.map_err(|e| format!("reading the v4 pool's depth: {e}"))?;
+        if reserve.is_zero() {
+            return Err(format!("the v4 pool has no liquidity at its price; Settlement would never swap through it (adapter {adapter:#x})"));
+        }
+        want.pool = Some(adapter);
+    }
     // Fees settle in USDC and the bond in UNB (spec §41). Each is the network's own when its file names it, else the
     // test token, on a live network too until it names one.
     let usdc_decimals = match want.usdc {
@@ -1140,9 +1268,11 @@ async fn named(p: &impl Provider, existing: &Existing) -> Result<Existing, Strin
 
 /// On Arc mainnet a deploy builds on UNB's live token and its existing public pool and never stands up its own, nor a
 /// test USDC (spec §75.4): the stand-ins are for devnets and the testnet. Their addresses come from the operator's own
-/// machine at deploy time, `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`, else read from the pool), or `existing` in
-/// `~/.unbrowse/networks/arc-mainnet.json`, never from the file the build ships, which names neither.
-pub fn mainnet_guard(net: &arc::Network, existing: &Existing, seed: Option<PoolSeed>) -> Result<(), String> {
+/// machine at deploy time, never from the file the build ships, which names neither: either an `IUnbPool` with
+/// `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`, else read from the pool), or `existing` in
+/// `~/.unbrowse/networks/arc-mainnet.json`; or UNB's v4 pool by its key (`v4_pool`, the `_V4_*` variables, with
+/// `_UNB`), which the deploy puts its adapter over.
+pub fn mainnet_guard(net: &arc::Network, existing: &Existing, v4: Option<&V4Pool>, seed: Option<PoolSeed>) -> Result<(), String> {
     if net.chain_id != arc::ARC_MAINNET.chain_id {
         return Ok(());
     }
@@ -1156,16 +1286,34 @@ pub fn mainnet_guard(net: &arc::Network, existing: &Existing, seed: Option<PoolS
     if seed.is_some() {
         return Err(format!("on {} a deploy never seeds a pool of its own: it builds on UNB's existing public pool", net.name));
     }
-    if existing.pool.is_none() {
+    if existing.pool.is_none() && v4.is_none() {
         return Err(format!(
-            "on {} a deploy never deploys its own UNB or pool: name UNB's existing pool (and UNB, else it is read from the pool) with {} and {}, or under `existing` in {}",
+            "on {} a deploy never deploys its own UNB or pool: name UNB's existing pool (and UNB, else it is read from the pool) with {} and {}, or under `existing` in {}; or UNB's v4 pool by its key with {} and {}",
             net.name,
             existing_var(net, "pool"),
             existing_var(net, "unb"),
-            home_network_file(net).display()
+            home_network_file(net).display(),
+            existing_var(net, "unb"),
+            V4_VARS.iter().map(|w| existing_var(net, w)).collect::<Vec<_>>().join(", "),
         ));
     }
     Ok(())
+}
+
+/// What a deploy on a v4 pool needs besides its key: the USDC and UNB the key pairs, and no other pool named beside it.
+fn v4_guard(net: &arc::Network, existing: &Existing, v4: &V4Pool, seed: Option<PoolSeed>) -> Result<(Address, Address), String> {
+    if existing.pool.is_some() {
+        return Err(format!("both a pool ({}) and a v4 pool ({}) are named; Settlement swaps through one", existing_var(net, "pool"), existing_var(net, "v4_manager")));
+    }
+    if seed.is_some() {
+        return Err("a deploy on a v4 pool seeds nothing: the pool is UNB's own".into());
+    }
+    let usdc = existing.usdc.ok_or_else(|| format!("a v4 pool's key pairs UNB with the network's USDC; name it with {}", existing_var(net, "usdc")))?;
+    let unb = existing.unb.ok_or_else(|| format!("a v4 pool's key names UNB; name it with {}", existing_var(net, "unb")))?;
+    if v4.manager == Address::ZERO {
+        return Err(format!("{} is the zero address", existing_var(net, "v4_manager")));
+    }
+    Ok((usdc, unb))
 }
 
 /// Deploys the contracts every node on a live network shares, signed by the owner's key: Settlement, with the owner as
@@ -1183,8 +1331,12 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
             return Err(format!("Settlement is already deployed on {} at {:#x}; a second deployment would split the network", l.net.name, d.settlement));
         }
     }
-    mainnet_guard(l.net, &file.existing, seed)?;
-    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS, &file.existing, 18, seed, escrow_wait(file.escrow_wait)?).await?;
+    let v4 = v4_pool(l.net, |k| std::env::var(k).ok())?;
+    mainnet_guard(l.net, &file.existing, v4.as_ref(), seed)?;
+    if let Some(v) = &v4 {
+        v4_guard(l.net, &file.existing, v, seed)?;
+    }
+    let d = deploy_as(owner_signer(keys)?, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow_wait(file.escrow_wait)?).await?;
     file.network = l.net.name.into();
     file.chain_id = l.net.chain_id;
     file.deployment = Some(d);
@@ -4736,13 +4888,62 @@ mod tests {
         let shipped: NetworkFile = serde_json::from_str(net.file).unwrap();
         assert_eq!((shipped.existing.unb, shipped.existing.pool), (None, None), "the shipped file names neither");
         let arcs = Existing { usdc: Some(net.usdc), ..Default::default() };
-        let e = mainnet_guard(net, &arcs, None).unwrap_err();
+        let e = mainnet_guard(net, &arcs, None, None).unwrap_err();
         assert!(e.contains("never deploys its own UNB or pool") && e.contains("UNBROWSE_ARC_MAINNET_POOL"), "{e}");
         let named = Existing { pool: Some(Address::repeat_byte(7)), ..arcs.clone() };
-        assert!(mainnet_guard(net, &named, None).is_ok(), "the pool named on the operator's machine");
-        assert!(mainnet_guard(net, &named, Some(PoolSeed { usdc: 1.0, unb: 1.0 })).unwrap_err().contains("never seeds a pool"));
-        assert!(mainnet_guard(net, &Existing { usdc: None, ..named.clone() }, None).unwrap_err().contains("Arc's own"), "never a test USDC");
-        assert!(mainnet_guard(&arc::ARC_TESTNET, &Existing::default(), None).is_ok(), "the testnet takes stand-ins");
+        assert!(mainnet_guard(net, &named, None, None).is_ok(), "the pool named on the operator's machine");
+        assert!(mainnet_guard(net, &named, None, Some(PoolSeed { usdc: 1.0, unb: 1.0 })).unwrap_err().contains("never seeds a pool"));
+        assert!(mainnet_guard(net, &Existing { usdc: None, ..named.clone() }, None, None).unwrap_err().contains("Arc's own"), "never a test USDC");
+        assert!(mainnet_guard(&arc::ARC_TESTNET, &Existing::default(), None, None).is_ok(), "the testnet takes stand-ins");
+    }
+
+    /// UNB's v4 pool is named by all six of its variables or none; a partial set, or one that doesn't read, is refused
+    /// with the variable's name. On mainnet the key alone is enough for the guard, with UNB named beside it, and never
+    /// together with an `IUnbPool` or a seed.
+    #[test]
+    fn a_v4_pool_is_named_by_all_its_variables_or_none() {
+        let net = &arc::ARC_MAINNET;
+        let all: std::collections::HashMap<String, String> = [
+            ("v4_manager", format!("{:#x}", Address::repeat_byte(0x11))),
+            ("v4_hook", format!("{:#x}", Address::repeat_byte(0x22))),
+            ("v4_fee", "0x800000".into()),
+            ("v4_tick_spacing", "200".into()),
+            ("v4_buy_fee_bps", "500".into()),
+            ("v4_lp_fee", "0".into()),
+        ]
+        .into_iter()
+        .map(|(w, v)| (existing_var(net, w), v))
+        .collect();
+        assert!(all.contains_key("UNBROWSE_ARC_MAINNET_V4_MANAGER") && all.contains_key("UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS"));
+        assert_eq!(v4_pool(net, |_| None).unwrap(), None, "none set: no v4 pool");
+        let v = v4_pool(net, |k| all.get(k).cloned()).unwrap().expect("all set");
+        assert_eq!(
+            v,
+            V4Pool { manager: Address::repeat_byte(0x11), hook: Address::repeat_byte(0x22), fee: 0x80_0000, tick_spacing: 200, buy_fee_bps: 500, lp_fee: 0 }
+        );
+        let without = |name: &str| v4_pool(net, |k| if k == name { None } else { all.get(k).cloned() }).unwrap_err();
+        assert!(without("UNBROWSE_ARC_MAINNET_V4_HOOK").contains("set UNBROWSE_ARC_MAINNET_V4_HOOK too"));
+        let with = |name: &str, v: &str| v4_pool(net, |k| if k == name { Some(v.to_string()) } else { all.get(k).cloned() });
+        assert!(with("UNBROWSE_ARC_MAINNET_V4_MANAGER", "nope").unwrap_err().contains("isn't an address"));
+        assert!(with("UNBROWSE_ARC_MAINNET_V4_TICK_SPACING", "0").unwrap_err().contains("at least 1"));
+        assert!(with("UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS", "10000").unwrap_err().contains("from 0 to 9999"), "a cut of everything");
+        assert!(with("UNBROWSE_ARC_MAINNET_V4_LP_FEE", "-1").unwrap_err().contains("isn't a number"));
+
+        // The key orders its currencies by address, whichever is UNB.
+        let (lo, hi) = (Address::repeat_byte(0x05), Address::repeat_byte(0x36));
+        for (usdc, unb) in [(hi, lo), (lo, hi)] {
+            let k = v.key(usdc, unb);
+            assert_eq!((k.currency0, k.currency1), (lo, hi));
+        }
+
+        let arcs = Existing { usdc: Some(net.usdc), unb: Some(lo), pool: None };
+        assert!(mainnet_guard(net, &arcs, Some(&v), None).is_ok(), "the v4 key stands for the pool");
+        assert_eq!(v4_guard(net, &arcs, &v, None).unwrap(), (net.usdc, lo));
+        assert!(v4_guard(net, &Existing { unb: None, ..arcs.clone() }, &v, None).unwrap_err().contains("UNBROWSE_ARC_MAINNET_UNB"));
+        assert!(v4_guard(net, &Existing { pool: Some(Address::repeat_byte(7)), ..arcs.clone() }, &v, None).unwrap_err().contains("Settlement swaps through one"));
+        assert!(v4_guard(net, &arcs, &v, Some(PoolSeed { usdc: 1.0, unb: 1.0 })).unwrap_err().contains("seeds nothing"));
+        let e = mainnet_guard(net, &Existing { unb: Some(lo), ..Existing { usdc: Some(net.usdc), ..Default::default() } }, None, None).unwrap_err();
+        assert!(e.contains("UNBROWSE_ARC_MAINNET_V4_MANAGER"), "the refusal names the v4 way too: {e}");
     }
 
     #[test]
@@ -4949,6 +5150,64 @@ mod tests {
         assert!(crate::top_up(&n).await, "the node's own deposit is filled though the wallet grants every key");
         let s = LeanSettlement::new(d.settlement, &p);
         assert_eq!(s.account(me).call().await.unwrap().balance, d.usdc_units(store::DEPOSIT_FLOOR_USDC));
+        forget_live();
+    }
+
+    /// On a copy of Arc mainnet, `chain deploy` with UNB and its v4 pool named on the operator's machine puts the
+    /// adapter over UNB's real pool and builds Settlement on it, and a buy through the adapter pays its quote to the
+    /// unit, through the pool's hook. Every address comes from the environment (`UNBROWSE_ARC_MAINNET_RPC`, `_UNB` and
+    /// the `_V4_*` variables), never from the repo; the test says so and passes without them. Arc's USDC moves the
+    /// native balance through a precompile Anvil lacks, so a 6-decimal stand-in takes its address, holding what the real
+    /// one held for the manager. `cargo test -p unbrowse-node-app a_mainnet_deploy_builds -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs Anvil and Arc mainnet's RPC to fork"]
+    async fn a_mainnet_deploy_builds_settlement_on_unbs_v4_pool() {
+        let net = &arc::ARC_MAINNET;
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let (Some(rpc), Some(unb), Ok(Some(v4))) = (var("UNBROWSE_ARC_MAINNET_RPC"), var(&existing_var(net, "unb")), v4_pool(net, |k| var(k))) else {
+            eprintln!("skipped: set UNBROWSE_ARC_MAINNET_RPC, {} and the {} variables", existing_var(net, "unb"), existing_var(net, "v4_*"));
+            return;
+        };
+        let unb: Address = unb.parse().unwrap();
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("v4-deploy");
+        let anvil = crate::testchain::Anvil::fork(net.chain_id, &rpc).await;
+        let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+        let held = USDC::new(net.usdc, &p).balanceOf(v4.manager).call().await.unwrap();
+        let usdc_owner = stand_in_usdc(&anvil.url(), net.usdc, 6).await;
+        let minter = ProviderBuilder::new().wallet(usdc_owner.clone()).connect_http(anvil.url().parse().unwrap());
+        assert!(USDC::new(net.usdc, &minter).faucet(v4.manager, held).send().await.unwrap().get_receipt().await.unwrap().status());
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-mainnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+
+        let operator = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&operator).unwrap();
+        anvil.fund(owner_address(&operator).unwrap()).await;
+        let Ok(Mode::Live(l)) = chosen() else { panic!("arc-mainnet") };
+        let (_, file) = deploy_shared(&l, &operator, None).await.expect("deployed on UNB's v4 pool");
+        let d = file.deployment.unwrap();
+        assert_eq!((d.usdc, d.usdc_decimals, d.unb), (net.usdc, 6, unb), "Arc's USDC and the live UNB");
+        let s = LeanSettlement::new(d.settlement, &p);
+        assert_eq!(s.pool().call().await.unwrap(), d.pool, "Settlement swaps through the adapter");
+        let a = V4UnbPool::new(d.pool, &p);
+        assert_eq!((a.usdc().call().await.unwrap(), a.unb().call().await.unwrap(), a.manager().call().await.unwrap()), (net.usdc, unb, v4.manager));
+        assert!(a.reserveUsdc().call().await.unwrap() > U256::ZERO, "the pool has depth at its price");
+        assert_eq!(file.existing, network_file(net).unwrap().existing, "the file keeps only what the build ships: no UNB, no pool");
+
+        // A buy of 1 USDC through the adapter, at its quote, from a payer of its own.
+        let payer = PrivateKeySigner::random();
+        anvil.fund(payer.address()).await;
+        assert!(USDC::new(net.usdc, &minter).faucet(payer.address(), U256::from(1_000_000u64)).send().await.unwrap().get_receipt().await.unwrap().status());
+        let pp = ProviderBuilder::new().wallet(payer.clone()).connect_http(anvil.url().parse().unwrap());
+        let quote = a.quoteUnbOut(U256::from(1_000_000u64)).call().await.unwrap();
+        assert!(quote > U256::ZERO);
+        assert!(USDC::new(net.usdc, &pp).approve(d.pool, U256::from(1_000_000u64)).send().await.unwrap().get_receipt().await.unwrap().status());
+        let bought = V4UnbPool::new(d.pool, &pp).swapUsdcForUnb(U256::from(1_000_000u64), quote, payer.address()).send().await.unwrap().get_receipt().await.unwrap();
+        assert!(bought.status(), "the buy went through the hook");
+        println!("the buy took {} gas", bought.gas_used);
+        let got = UNB::new(unb, &p).balanceOf(payer.address()).call().await.unwrap();
+        assert_eq!(got, quote, "the buy paid its quote to the unit");
+        assert_eq!(USDC::new(net.usdc, &p).balanceOf(payer.address()).call().await.unwrap(), U256::ZERO, "and took exactly the USDC named");
+        println!("1 USDC bought {got} UNB-units through the hook (adapter {:#x} on the fork)", d.pool);
         forget_live();
     }
 

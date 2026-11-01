@@ -37,6 +37,11 @@ export type Agent = {
   payers?: unknown[][];
 };
 export type AgentSpend = { index: number; spent: number; cap: number };
+export type AnswerField = {
+  path: string;
+  kind: "text" | "long text" | "number" | "true/false" | "money" | "link" | "date" | "list" | "object" | "empty";
+  example?: string;
+};
 export type Backed = {
   route: string;
   entries: string[];
@@ -81,6 +86,7 @@ export type CallResult = {
   possible_commit: boolean;
   retry: Retry | null;
   truncated: Truncated | null;
+  fields?: Fields | null;
   ignored_inputs?: string[];
   inputs?: string[];
   network?: {
@@ -224,6 +230,7 @@ export type FetchedFrom = {
   listed_as: string;
   fetched_at: number;
 };
+export type Fields = { returned: string[]; more: AnswerField[]; more_total: number; whole: boolean; add?: string };
 export type FraudCommitted = { tx: string; pair: string };
 export type Funding = {
   live: string | null;
@@ -611,6 +618,8 @@ export interface AgentPrimitives {
       inputs?: Record<string, string>;
       /** The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session. */
       session?: string;
+      /** Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. ["items[].rating"]; a path ending in a list or an object brings all of it), or ["*"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need. */
+      fields?: string[];
       /** Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it. */
       browser?: "auto" | "if_present" | "never";
     };
@@ -634,7 +643,12 @@ export interface AgentPrimitives {
     result: { logins: Login[]; cards: Card[] };
   };
   unbrowse_call: {
-    args: { route_id: string; inputs?: Record<string, string> };
+    args: {
+      route_id: string;
+      inputs?: Record<string, string>;
+      /** Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. ["items[].rating"]; a path ending in a list or an object brings all of it), or ["*"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need. */
+      fields?: string[];
+    };
     result: CallResult;
   };
   unbrowse_verify_candidates: {
@@ -698,10 +712,10 @@ export type PrimitiveSpec = {
 
 export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
-  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "goal", "inputs", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
+  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
-  unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
+  unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
   unbrowse_verify_candidates: { tool: "unbrowse_verify_candidates", method: "GET", path: "/v1/verify", renamed: [], args: [], required: [], sdk: ["candidates"], cli: "verify-candidates" },
   unbrowse_verify: { tool: "unbrowse_verify", method: "POST", path: "/v1/verify", renamed: [], args: ["amount", "entry", "route"], required: ["route", "entry", "amount"], sdk: ["verify"], cli: "verify" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },
