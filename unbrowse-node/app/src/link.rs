@@ -54,8 +54,36 @@ fn sites_from(env: Option<&str>, built: Option<&str>) -> Vec<String> {
 /// the page then offers the owner one USDC transfer from their own wallet for it (spec §76). All in the fragment: the
 /// page reads it, and it never reaches a server's log.
 pub fn page(site: &str, node: &str, nonce: &str, fund: Option<u64>) -> String {
+    page_with(site, node, nonce, fund, &[], false)
+}
+
+/// One agent grant the page asks the owner's wallet to send (spec §76.2 item 4): `authorizeAgent(agent, cap, expiry)`
+/// to `settlement` on `chain_id`, the cap in the chain's USDC units. Written into the fragment as
+/// `<chain id>:<settlement>:<agent>:<cap units>:<expiry>`, comma-separated, which the page reads back
+/// (`unbrowse-landing` `src/link/grants.ts`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PageGrant {
+    pub chain_id: u64,
+    pub settlement: String,
+    pub agent: String,
+    pub cap_units: String,
+    pub expiry: u64,
+}
+
+impl PageGrant {
+    fn fragment(&self) -> String {
+        format!("{}:{}:{}:{}:{}", self.chain_id, self.settlement.to_lowercase(), self.agent.to_lowercase(), self.cap_units, self.expiry)
+    }
+}
+
+/// The sign-in page, and with `grants`, the agent grants the owner's wallet sends in the same flow as its signature, so
+/// the node's agents pay from the wallet's deposit at once (§76.2 item 4). With `renew`, the page only sends the
+/// grants: the node is linked already, and the owner renews its keys' grants in one step (§76.2 item 3).
+pub fn page_with(site: &str, node: &str, nonce: &str, fund: Option<u64>, grants: &[PageGrant], renew: bool) -> String {
     let fund = fund.map(|id| format!("&fund={id}")).unwrap_or_default();
-    format!("{site}/link/#node={}&nonce={nonce}{fund}", node.to_lowercase())
+    let grants = if grants.is_empty() { String::new() } else { format!("&grants={}", grants.iter().map(PageGrant::fragment).collect::<Vec<_>>().join(",")) };
+    let renew = if renew { "&renew=1" } else { "" };
+    format!("{site}/link/#node={}&nonce={nonce}{fund}{grants}{renew}", node.to_lowercase())
 }
 
 /// The first site whose sign-in page answers; the first site when none does, so the owner sees why in the browser.
@@ -226,7 +254,9 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
     let fund = needs_funds(node).await.ok().flatten().map(|g| g.chain_id);
     // The relay is the page's own site, so the node waits on the site it opened.
     let site = reachable_site().await;
-    let url = page(&site, &me, &nonce, fund);
+    // The node's live agent keys, for the wallet to grant against its own deposit in the same flow (§76.2 item 4).
+    let grants = crate::owner_nodes::page_grants(node, None).await;
+    let url = page_with(&site, &me, &nonce, fund, &grants, false);
     *waiting() = Waiting { nonce: Some(nonce.clone()), since: Some(Instant::now()), ..Waiting::default() };
     let opened = open(&url).is_ok();
     let n = node.clone();
@@ -248,6 +278,27 @@ pub async fn start(node: St<'_>) -> Result<Value, String> {
         }
     });
     Ok(json!({ "url": url, "opened": opened }))
+}
+
+/// `wallet_renew`: renews, in one step, the owner's wallet's grants to this node's agent keys before they run out
+/// (§76.2 item 3): the sign-in page opened in the owner's browser in its renewal mode, which sends every grant the
+/// node asks for from the wallet in one go, and the same calls for a wallet of the owner's own (`nodes renew`). The
+/// grants keep their expiry: each runs until the key's own, 30 days on, and none is ever made without one.
+pub async fn renew(node: St<'_>) -> Result<Value, String> {
+    let me = crate::identity(node)?.address;
+    let l = signed_in(node).ok_or("sign in first: there is no wallet grant to renew")?;
+    let owner: Address = address(&l.owner)?;
+    let grants = crate::owner_nodes::page_grants(node, Some(owner)).await;
+    let calls = crate::owner_nodes::grant(node).await?.calls;
+    if grants.is_empty() {
+        return Ok(json!({ "url": null, "opened": false, "calls": calls }));
+    }
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
+    let site = reachable_site().await;
+    let url = page_with(&site, &me, &hex::encode(raw), None, &grants, true);
+    let opened = open(&url).is_ok();
+    Ok(json!({ "url": url, "opened": opened, "calls": calls }))
 }
 
 /// What follows a sign-in, by the site or by the owner's own wallet: the node is on the network from now on (R1.35).
@@ -495,6 +546,16 @@ mod tests {
         assert_eq!(short, "https://unbrowse.ai/link/#node=0xabc0000000000000000000000000000000000001&nonce=n1&fund=5042002");
         assert!(!short.split('#').next().unwrap().contains("fund"), "nothing of it before the fragment");
         assert!(!short.contains("sponsor") && !short.contains("grant"));
+    }
+
+    /// The page carries the grants the wallet sends with its signature, or alone to renew, in the fragment only.
+    #[test]
+    fn the_sign_in_page_carries_the_grants_the_wallet_sends() {
+        let g = PageGrant { chain_id: 5042002, settlement: "0xAB00000000000000000000000000000000000001".into(), agent: "0xCD00000000000000000000000000000000000002".into(), cap_units: "5000000".into(), expiry: 1796090401 };
+        let url = page_with("https://unbrowse.ai", "0xEF00000000000000000000000000000000000003", "n1", None, &[g.clone(), PageGrant { agent: "0xcd00000000000000000000000000000000000004".into(), ..g.clone() }], false);
+        assert_eq!(url, "https://unbrowse.ai/link/#node=0xef00000000000000000000000000000000000003&nonce=n1&grants=5042002:0xab00000000000000000000000000000000000001:0xcd00000000000000000000000000000000000002:5000000:1796090401,5042002:0xab00000000000000000000000000000000000001:0xcd00000000000000000000000000000000000004:5000000:1796090401");
+        let renew = page_with("https://unbrowse.ai", "0xEF00000000000000000000000000000000000003", "n2", None, &[g], true);
+        assert!(renew.ends_with("&renew=1") && !renew.split('#').next().unwrap().contains("grants"));
     }
 
     /// Before sign-in the node is local: it joins nothing and writes nothing to the chain, its first agent key working

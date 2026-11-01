@@ -21,6 +21,7 @@ mod listing;
 mod link;
 mod network;
 mod owner_nodes;
+mod earnings;
 mod passkey;
 mod peers;
 mod rank;
@@ -1340,6 +1341,32 @@ fn agent_new(args: &[String]) -> i32 {
     0
 }
 
+/// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`), each with what is vesting,
+/// withdrawable, withdrawn, withheld into the bond, still to collect and held.
+fn earnings_cli() -> i32 {
+    match owner_call("earnings", serde_json::json!({})) {
+        Ok(v) => {
+            let row = |name: &str, l: &serde_json::Value| {
+                let n = |k: &str| l[k].as_f64().unwrap_or(0.0);
+                println!(
+                    "{name:<16} earned {:>10.6}  vesting {:>10.6}  withdrawable {:>10.6}  withdrawn {:>10.6}  to bond {:>10.6}  to collect {:>10.6}  held {:>10.6}",
+                    n("earned"), n("vesting"), n("withdrawable"), n("withdrawn"), n("to_bond"), n("uncollected"), n("held")
+                );
+            };
+            row("from your routes", &v["routes"]);
+            row("from serving", &v["serving"]);
+            row("from verifying", &v["verifying"]);
+            row("from delegating", &v["delegating"]);
+            println!("in all: {} USDC vesting, {} withdrawable (unbrowse-node wallet: withdraw it to your wallet)", v["vesting"], v["withdrawable"]);
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 /// `unbrowse-node nodes [grant]`: one wallet owning several nodes (spec §76.1 item 1.7).
 /// - `nodes`: the owner's wallet, its deposit, and every key it granted, this node's marked;
 /// - `nodes grant`: the calls the owner's wallet sends so this node's agents pay from its deposit, each as a `cast send`
@@ -1350,6 +1377,9 @@ fn nodes_cli(args: &[String]) -> i32 {
             [] => {
                 let n = owner_call("owner_nodes", serde_json::json!({}))?;
                 println!("your wallet {}: {} USDC in its deposit", n["wallet"].as_str().unwrap_or_default(), n["deposit_usdc"]);
+                if let Some(by) = n["renew_by"].as_u64() {
+                    println!("its grant to this node's agents runs out at {by} (unix time): `unbrowse-node nodes renew` renews it in one step");
+                }
                 let keys = n["keys"].as_array().cloned().unwrap_or_default();
                 if keys.is_empty() {
                     println!("it has granted no node's key yet: `unbrowse-node nodes grant` says what to send");
@@ -1373,7 +1403,20 @@ fn nodes_cli(args: &[String]) -> i32 {
                 }
                 println!("\nthen fund the wallet's deposit (Settlement's deposit, from the wallet). The node takes the grants at its next pass, within the hour, or at once when you run `unbrowse-node nodes`; a key already paying this epoch moves at the next.");
             }
-            _ => return Err("usage: unbrowse-node nodes [grant]".into()),
+            ["renew"] => {
+                let r = owner_call("wallet_renew", serde_json::json!({}))?;
+                match r["url"].as_str() {
+                    None => println!("your wallet's grants to this node's keys are current: nothing to renew"),
+                    Some(url) => {
+                        println!("renew in one step at {url}{}", if r["opened"] == true { " (opened in your browser)" } else { "" });
+                        println!("or, from a wallet of your own:");
+                        for c in r["calls"].as_array().cloned().unwrap_or_default() {
+                            println!("cast send {} {} --rpc-url {}", c["to"].as_str().unwrap_or_default(), c["data"].as_str().unwrap_or_default(), chain::url());
+                        }
+                    }
+                }
+            }
+            _ => return Err("usage: unbrowse-node nodes [grant | renew]".into()),
         }
         Ok(())
     })();
@@ -2574,6 +2617,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
         std::process::exit(agent_new(&args[3..]));
+    }
+    if args.get(1).map(String::as_str) == Some("earnings") {
+        std::process::exit(earnings_cli());
     }
     if args.get(1).map(String::as_str) == Some("nodes") {
         std::process::exit(nodes_cli(&args[2..]));

@@ -170,6 +170,23 @@ export type DoResult =
       network_skipped?: NetworkSkipped;
     };
 export type Earning = { budget_unb: number; risk: string };
+export type Earnings = {
+  routes: EarningsLine;
+  serving: EarningsLine;
+  verifying: EarningsLine;
+  delegating: EarningsLine;
+  vesting: number;
+  withdrawable: number;
+};
+export type EarningsLine = {
+  earned: number;
+  vesting: number;
+  withdrawable: number;
+  withdrawn: number;
+  to_bond: number;
+  uncollected: number;
+  held: number;
+};
 export type EntryStanding = {
   id: string;
   contributor: string;
@@ -281,6 +298,7 @@ export type OwnerLink = { owner: string | null; waiting: boolean; error: string 
 export type OwnerNodes = {
   wallet: string;
   deposit_usdc: number;
+  renew_by: number | null;
   keys: {
     agent: string;
     cap_usdc: number;
@@ -530,6 +548,7 @@ export type WalletGrant = {
   deposit_usdc: number;
   calls: { to: string; data: string; what: string }[];
 };
+export type WalletRenew = { url: string | null; opened: boolean; calls: { to: string; data: string; what: string }[] };
 export type Whoami = { agent: string; address: string; node: string };
 
 // ---- the agent API ----
@@ -736,6 +755,10 @@ export interface OwnerCommandTypes {
     args: { wallet: string };
     result: string;
   };
+  collect_earnings: {
+    args: Record<string, never>;
+    result: string[];
+  };
   collect_pool: {
     args: { id: string };
     result: string;
@@ -771,6 +794,10 @@ export interface OwnerCommandTypes {
   earn_from_use: {
     args: { on: boolean; budget_unb?: number | null };
     result: Earning;
+  };
+  earnings: {
+    args: Record<string, never>;
+    result: Earnings;
   };
   entries: {
     args: { site?: string };
@@ -1066,6 +1093,10 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: string;
   };
+  wallet_renew: {
+    args: Record<string, never>;
+    result: WalletRenew;
+  };
   wallet_restore: {
     args: { words: string };
     result: Restored;
@@ -1087,7 +1118,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */
-export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", earn_from_use: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_earnings: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", earn_from_use: "sent", earnings: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", leave: "sent", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_renew: "sent", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1178,6 +1209,11 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"collect_delegation">>("collect_delegation", { wallet });
   }
 
+  /** Collects everything still to collect: what this wallet's stake earned on each route's pool, and what each delegation earned. Each collection vests like a claim. Answers the transactions. */
+  collectEarnings(): Promise<string[]> {
+    return this.command<OwnerResult<"collect_earnings">>("collect_earnings");
+  }
+
   /** Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked. */
   collectPool(id: string): Promise<string> {
     return this.command<OwnerResult<"collect_pool">>("collect_pool", { id });
@@ -1221,6 +1257,11 @@ export abstract class OwnerCommands {
   /** Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks. */
   earnFromUse(on: boolean, budgetUnb?: number | null): Promise<Earning> {
     return this.command<OwnerResult<"earn_from_use">>("earn_from_use", { on, budget_unb: budgetUnb });
+  }
+
+  /** What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, from verifying (route pools) and from delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals. */
+  earnings(): Promise<Earnings> {
+    return this.command<OwnerResult<"earnings">>("earnings");
   }
 
   /** Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's. */
@@ -1551,6 +1592,11 @@ export abstract class OwnerCommands {
   /** The root key as 24 words, for the owner to write down and keep off this machine. */
   walletPhrase(): Promise<string> {
     return this.command<OwnerResult<"wallet_phrase">>("wallet_phrase");
+  }
+
+  /** Renews the owner's wallet's grants to this node's agent keys in one step before they run out (spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and answers its url and the same calls for a wallet of the owner's own. Each grant runs to its key's expiry, 30 days on; none is made without one. */
+  walletRenew(): Promise<WalletRenew> {
+    return this.command<OwnerResult<"wallet_renew">>("wallet_renew");
   }
 
   /** Brings back the root key its 24 words write out, keeping the key it replaces. */
