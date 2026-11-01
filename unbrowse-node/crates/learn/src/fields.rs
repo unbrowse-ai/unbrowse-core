@@ -37,7 +37,10 @@ const MOST_DEFAULTS: usize = 16;
 const RECORDS_READ: usize = 24;
 
 /// The most paths read from one answer.
-const MOST_PATHS: usize = 600;
+const MOST_PATHS: usize = 5000;
+
+/// The longest a value that looks like money is, to be an amount: "S$828" is one, "Start trading with $20" mentions one.
+const SHORT_MONEY: usize = 24;
 
 /// A text this long is a body, not a value to scan: a description, an article, a page's text.
 const LONG_TEXT: usize = 160;
@@ -127,7 +130,7 @@ fn kind_of(v: &Value) -> (&'static str, Option<String>) {
         Value::String(s) => {
             let kind = if s.chars().count() > LONG_TEXT {
                 "long text"
-            } else if goal::money(s) {
+            } else if goal::money(s) && s.chars().count() <= SHORT_MONEY {
                 "money"
             } else if goal::link(s) {
                 "link"
@@ -242,11 +245,39 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
         });
         keep.extend(named.take(2).map(|f| f.path.as_str()));
     }
-    // In the answer's order, each once, at most the default count.
+    // Each once, at most the default count, best first: a field the goal names by its own key that holds an amount
+    // (`priceInfo.price`), then one named by the key above it (`priceHistoryInfo.price1MonthAgo`), then a value that
+    // only looks like money (a banner's "from $10"), then the records' names, then the rest the goal names; each in
+    // the answer's order. A page's state names the goal's words in hundreds of labels before it gets to the price.
+    let amount = |f: &Field| f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
+    let own = |f: &Field, w: &str| name_words(leaf(&f.path)).iter().any(|x| singular(x) == singular(w));
+    let rank = |f: &Field| -> usize {
+        let money_word = wanted.iter().filter(|w| w.shape == Shape::Money);
+        let looked = wanted.iter().any(|w| match w.shape {
+            Shape::Money => f.kind == "money",
+            Shape::Link => f.kind == "link",
+            Shape::Date => f.kind == "date",
+            Shape::Plain => false,
+        });
+        let mut words = money_word.map(|w| w.word.as_str());
+        if amount(f) && wanted.iter().any(|w| w.shape == Shape::Money && own(f, &w.word)) {
+            0
+        } else if amount(f) && words.any(|w| names(&f.path, w)) {
+            1
+        } else if looked {
+            2
+        } else if NAMES.iter().any(|n| name_words(leaf(&f.path)).last().is_some_and(|w| w == n)) {
+            3
+        } else {
+            4
+        }
+    };
+    let mut ranked: Vec<(usize, usize, &str)> = fields.iter().enumerate().filter(|(_, f)| keep.contains(&f.path.as_str())).map(|(i, f)| (rank(f), i, f.path.as_str())).collect();
+    ranked.sort();
     let mut out: Vec<String> = Vec::new();
-    for f in fields {
-        if keep.contains(&f.path.as_str()) && !out.contains(&f.path) {
-            out.push(f.path.clone());
+    for (_, _, p) in ranked {
+        if !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
         }
     }
     out.truncate(MOST_DEFAULTS);
@@ -372,7 +403,9 @@ const ADD: &str = "data holds the fields in returned. To get others, call again 
 pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Value, Shown) {
     let all = paths(answer);
     let small = answer.to_string().len() < WHOLE_UNDER;
-    if small || asked_for.iter().any(|a| a == ALL) || defaults.is_empty() {
+    // A page read off its rendered text (title, text, links, and no state) is its text: trimming it leaves nothing.
+    let rendered = answer.get("text").is_some() && answer.get("title").is_some() && answer.get("state").is_none_or(Value::is_null);
+    if small || rendered || asked_for.iter().any(|a| a == ALL) || defaults.is_empty() {
         return (answer.clone(), Shown { returned: vec![ALL.to_string()], more: Vec::new(), more_total: 0, whole: true, add: None });
     }
     let mut keep: Vec<String> = defaults.to_vec();

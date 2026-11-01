@@ -449,6 +449,9 @@ fn replace_profile(remembered: &str, accepted: &str) {
 /// harvest. An unresolved challenge returns an error, never a partial jar.
 /// Headed browsers remain open for a human handoff until closed by the user;
 /// attached browsers are always left under their original owner's control.
+/// How long past its settle time a walk waits for the page's data calls already sent to answer.
+const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_000);
+
 pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     use crate::cdp::chrome::{launch_chrome, LaunchOptions};
     use crate::cdp::client::CdpClient;
@@ -696,9 +699,17 @@ async fn walk_tab(
     let nudge_every = std::time::Duration::from_millis(1_500);
     let mut next_nudge = tokio::time::Instant::now() + nudge_every;
     let mut nudges = 0;
+    // The page's own data calls still on their way: the walk waits for them past its settle time, up to
+    // `IN_FLIGHT_GRACE`, so a page that asks for its data a moment late is learned from its data, not its shell.
+    let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let grace_until = deadline + IN_FLIGHT_GRACE;
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
+            if !in_flight.is_empty() && now < grace_until {
+                deadline = (now + std::time::Duration::from_millis(250)).min(grace_until);
+                continue;
+            }
             break;
         }
         if opts.browse && nudges < 4 && now >= next_nudge {
@@ -713,6 +724,20 @@ async fn walk_tab(
         let wait_until = if opts.browse && nudges < 4 { deadline.min(next_nudge) } else { deadline };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Ok(msg)) => {
+                if msg.text.contains("\"Network.") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                        let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
+                        match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
+                            "Network.requestWillBeSent" if matches!(v.pointer("/params/type").and_then(|t| t.as_str()), Some("XHR" | "Fetch")) => {
+                                in_flight.insert(id);
+                            }
+                            "Network.loadingFinished" | "Network.loadingFailed" => {
+                                in_flight.remove(&id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if let Some(c) = cast.as_mut() {
                     c.tick();
                     if msg.text.contains("\"Page.screencastFrame\"") {
