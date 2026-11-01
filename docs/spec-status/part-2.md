@@ -36,8 +36,8 @@ R9.12a, R9.13, R9.21, R9.22, R9.23, R11.2). The other 25 are launch, governance,
 
 Annex A: of 123 parameters, 43 match the code, 8 match in part, 5 have another value in the code, 47 have nothing in
 the code yet, 18 are launch or owner decisions the code doesn't hold, and 2 are unknown. Annex C: of the 25 open
-parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports`, `privacy.relay`, `escrow.wait`,
-`escrow.unclaimed`, and as client defaults `rating.payer_weight`, `rating.decay`, `rating.canary_penalty`).
+parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports`, `privacy.relay`, `escrow.wait` (now
+set in the spec too, 14 epochs), `escrow.unclaimed`, and as client defaults `rating.payer_weight`, `rating.decay`, `rating.canary_penalty`).
 
 ### What matters most to an owner
 
@@ -110,7 +110,7 @@ parameters, the code has already settled 8 (`supply.decimals`, `liveness.reports
 | R6.12 | Capacity `K_a = $2.00 + 0.2·V_a` a day; clients skip a wallet over it | client | **not built** | `Bond.capacity` exists and is fuzzed (`testFuzz_capacityIgnoresStake`); nothing calls it, and `api::network_goal` checks no capacity. When built, `V_a` counts the full contributor share of the lines a wallet's entries served, whatever the route pool took (R6.26): the `Claimed` amount, not net of `Pooled` |
 | R6.13 | Capacity reads no price and no stake; the audit and an on-chain refusal are OPEN | client | **not built** | Follows R6.12. `Bond.capacity` takes no stake input |
 | R6.14 | A claim is withdrawable 14 epochs after; vested claims never clawed back; a leaving wallet gets bond and withheld UNB back after 30 epochs; unbond exceeds vest | contract | **built** | `_vest`, `withdrawVested`, `VEST_EPOCHS` 14; the constructor refuses `unbondEpochs <= VEST_EPOCHS`; `leave` unbonds the whole bond, needing no stake left on routes; `test_claim_earningsVestThenWithdraw`, `testFuzz_aWalletThatLeavesGetsBackExactlyWhatItHeld`, `test_pool_assignedBondStaysUntilTakenOff` |
-| R6.15 | Provable fraud: two conflicting signed statements, a body holding a credential, or a skill that calls a website; anyone submits; a node MUST scan a body for secrets before publishing | contract | **built** | (a) `FraudCourt.reveal` takes two listings of one route and version with different bodies, signed by the identity's wallet or a key it granted (`signedFor`), about an entry of the wallet's on the route. (b) `FraudCourt.revealLeak` takes a zero-knowledge proof of the pinned detector's run over the body a signed listing names (`crates/detector`, the SP1 prover). (c) `FraudCourt.revealSkill` takes a skill's body (its SHA-256 is the listing's content id) and the byte where it holds a request's address (spec §76.2 item 7). (b) and (c) share one commitment, reveal and penalty: the contributor's own bond forfeited, its entries on the route taken down (`RouteStakes.forfeitLeak`, R6.36), skills' lines included, and no backer reached (`test/lean/Leak.t.sol`, `test/lean/Granted.t.sol`). The node's part is built: `recipe::of_route` refuses a recording that still carries a credential |
+| R6.15 | Provable fraud: two conflicting signed statements, a body holding a credential, or a skill that calls a website; anyone submits; a node MUST scan a body for secrets before publishing | contract | **built** | (a) `FraudCourt.reveal` takes two listings of one route and version with different bodies, signed by the identity's wallet or a key it granted (`signedFor`), about an entry of the wallet's on the route. (b) `FraudCourt.revealLeak` takes a zero-knowledge proof of the pinned detector's run over the body a signed listing names (`crates/detector`, the SP1 prover). (c) `FraudCourt.revealSkill` takes a skill's body (its SHA-256 is the listing's content id) and the byte where it holds a request's address (spec §76.2 item 7). (b) and (c) share one commitment, reveal and penalty: the contributor's own bond forfeited, its entries on the route taken down (`RouteStakes.forfeitLeak`, R6.36), skills' lines included, and no backer reached (`test/lean/Leak.t.sol`, `test/lean/Granted.t.sol`). The node's part is built: `recipe::of_route` refuses a recording that still carries a credential. A domain witness's false answer is no fraud kind: a re-check takes only its stake (R4.15) |
 | R6.16 | A committed, revealed fraud proof forfeits the whole bond, delegated UNB and every vesting claim; 25% of the own bond to the first commitment revealed, the rest burned | contract | **built** | `FraudCourt.commit`/`reveal`, `RouteStakes.convict`, `LeanSettlement.forfeit`; `test_fraud_forfeitsTheWholeBondAndPaysTheCommittedReporter`, `test_fraud_burnsExitsStillWaitingAndSparesFinishedOnes` |
 | R6.17 | Only a fraud proof forfeits; a vote only releases what a proof froze; forfeits are burned | contract | **built** | `LeanSettlement.forfeit` answers the route stakes alone, which act on a court conviction; `decide` only spares |
 | R6.18 | Bond writes and claim batches MAY be relayed; the relayer is reimbursed in USDC at gas plus 10% | contract | **differs** | No relayer and no account contract (spec §76): each write is sent by the node's own key, and several calls go as one transaction through Arc's Multicall3From where the chain runs it (`rpc::batch`). No reimbursement, no margin |
@@ -229,7 +229,7 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | R10.2 | No UNB minted after genesis | contract | **unknown** | As R9.1 |
 | R10.3 | No owner, no admin keys; nobody changes a split, the site-escrow rules or a contract | contract | **differs** | Splits are constants and there is no upgrade or pause, but `admin` (the deployer) alone binds domains (`bindDomain`), which decides who `claimEscrow` pays, and `platform` (also the deployer) can name another pool at any time (`setPool`). The test tokens are `Ownable` |
 | R10.4 | A refund-right payer pays only for passed uses; a failure costs only the serving share; nobody is paid for one | contract | **differs** | There is no refund right: `_claim` refuses failed lines for every payer, so a failure costs nothing and nothing burns |
-| R10.5 | The website has a share of every detail fee, escrowed until it claims | contract | **built** | `SITE_PCT` 30 into `escrow[domainHash]`, `claimEscrow`; `test_escrow_bindAndClaim`, `test_escrow_aHostsEscrowPaysItsDomainsOwner`. Claiming waits on the admin's binding (R10.3) |
+| R10.5 | The website has a share of every detail fee, escrowed until it claims | contract | **built** | `SITE_PCT` 30 into `escrow[domainHash]`, released by `Domains.releaseEscrow` after a DNSSEC proof or an HTTP binding (`test_escrow_*`, `test_http_aloneNeverReleasesTheBacklog`) |
 | R10.6 | Stake never decides what a node is paid or which entry is picked | contract, client | **built** | `_claim` pays fixed shares whatever the bond (`test_earningsAreTheWalletsWhateverTheBond`); `network_goal` and `rank.rs` read no stake |
 | R10.7 | Team and treasury unlock by time only | contract | **not built** | |
 | R10.8 | The builders part never goes to the pool or Unbrowse | contract | **not built** | |
@@ -400,8 +400,13 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `routes.description_max` | not set | no limit; a signed listing is at most 7 KiB (`peers::MAX_SIGNED_BYTES`) and an agent is shown 300 characters (`api::listed_text`) | n/a |
 | `routes.binding_window` | 30 epochs | | not built |
 | `routes.optout_recheck` | 1 epoch | `unbrowse-learn`'s `robots.rs` evaluates rules; nothing calls it | not built |
-| `routes.site_hosts_max` | 64 | | not built |
-| `escrow.wait` | not set | none: `claimEscrow` pays at once to the bound owner | n/a |
+| `routes.site_hosts_max` | 64 | `Domains.sol` `HOSTS_MAX` 64 | built |
+| `escrow.wait` | 14 epochs | `Domains.sol` `escrowWait`, the deploy's `chain::ESCROW_WAIT` 14 | built |
+| `domain.witnesses`, `domain.majority` | 5, 3 | `Domains.sol` `WITNESSES` 5, `MAJORITY` 3 | built |
+| `domain.commit_window`, `domain.reveal_window` | 1 epoch each | `draw` sets `commitEnd` and `revealEnd` an `epochLength` apart | built |
+| `domain.stake`, `domain.deposit`, `domain.witness_fee`, `domain.recheck` | 10%, 2%, 0.2%, 10% of `bond.floor` | `STAKE_BPS` 1,000, `DEPOSIT_BPS` 200, `FEE_BPS` 20, `RECHECK_BPS` 1,000 | built |
+| `domain.seasoning` | 90 epochs | `SEASONING` 90 | built |
+| `domain.seed_delay`, `domain.max_probes`, `domain.draw_history` | 8 blocks, 64, 8,191 blocks | `SEED_DELAY` 8, `MAX_PROBES` 64, `HISTORY_BLOCKS` 8,191 | built |
 | `escrow.unclaimed` | not set | it stays in Settlement; nothing expires it | n/a |
 
 ## Annex C. Open items against the code
@@ -431,7 +436,6 @@ Nothing of this chapter is in the code: there is no bounty, part, reserve bounty
 | `pool.own_lp` | Nothing |
 | `launch.pilot_length` | Nothing |
 | `routes.description_max` | No limit set; the 7 KiB signed-listing bound caps it in practice |
-| `escrow.wait` | Picked in effect: none |
 | `escrow.unclaimed` | Picked in effect: kept in Settlement for good |
 
 ### C.2 to C.4

@@ -223,7 +223,12 @@ token comes from the deployer's balance. Arc testnet names Arc's USDC, so it nee
 deployer's wallet. On mainnet no pool is seeded: the deploy builds on UNB's existing pool (below).
 
 It deploys, in order: the test USDC and test UNB if the file names none, the stand-in `UnbPool` (minting, approving
-and seeding it), the route stakes, and `LeanSettlement`. Then it prints:
+and seeding it), the leak proof's verifier, the route stakes, the domain proofs (`Domains`, which makes the DNSSEC
+verifier on the root's anchors and holds the escrow wait), and `LeanSettlement`. The route stakes and the domain proofs
+both name the address the key's contract after them will have, and Settlement's constructor refuses either if it names
+another. The escrow wait (`escrow_wait` in the network file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs) is also an
+HTTP binding's challenge window, so a wait of more than 25 epochs (the 30-epoch unbonding less 5) is refused before
+anything is sent. Then it prints:
 
 ```
 deploying Settlement, and the tokens and pool the network's file doesn't name, on <net> (<rpc>) as <address>: its gas is paid from that address
@@ -262,8 +267,10 @@ unbrowse-node chain deploy
 
 The deployer needs real USDC for the gas. Nothing is minted or seeded. Mainnet is not deployed yet.
 
-There is no account contract to deploy (spec §76). Settlement and its route stakes name each other in their
-constructors, so their addresses follow the deployer's nonce, not Arc's CREATE2 factory.
+There is no account contract to deploy (spec §76). Settlement, its route stakes and its domain proofs name each other
+in their constructors, so their addresses follow the deployer's nonce, not Arc's CREATE2 factory. The network file's
+deployment records the domain proofs' address (`domains`); a node reads it, and the escrow wait, from Settlement
+(`chain::usable`).
 
 ### What to copy where afterwards
 
@@ -291,6 +298,20 @@ the pool's seed is 5000"); a second deploy is refused ("a second deployment woul
 test UNB is deployed; on mainnet none is, and the pool's UNB seed left the deployer's balance. A debug build keeps the
 root key at `<home>/devnet/root.key`, a release build in the system keystore (or `<home>/root.key` on headless
 Linux).
+
+### Domain witnesses
+
+Every node with its bond filled to its base is a domain witness by default (R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
+it enlists on `Domains`, and for each request that draws it it fetches the domain's file, commits and reveals its
+answer, with 5,000 UNB of its bond (10% of the floor) on the line per answer, paid 100 UNB per answer. Its gas is the
+node's own. It keeps its rounds in `<chain>/witness-<wallet>.json`.
+
+- **Opt out:** `unbrowse-node domain witness off` (the `witness` setting). From its next pass the node takes itself
+  off the list; answers it already gave stay at stake until their rounds end. `domain witness on` puts it back.
+- **A site owner** proving a domain without DNSSEC: `unbrowse-node domain prove-http <domain>` prints the file to serve
+  at `https://<domain>/.well-known/unbrowse-escrow`; once it is served, `--send` pays the 1,000 UNB deposit and sends the
+  request, and `domain status <domain>` follows it. Keep the file served through the binding's 14-epoch window: a
+  re-check in it that doesn't find the wallet overturns it.
 
 ---
 
