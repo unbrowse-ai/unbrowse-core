@@ -266,7 +266,8 @@ export async function main(argv) {
       if (m.version !== version) throw new Error(`${dist}/manifest.json is for ${m.version}, not ${version}`);
       targets = nextTargets(now, was?.targets, (t) => {
         t.min_version = m.min_version;
-        t.releases[version] = { platforms: m.platforms };
+        // The browser add-on's packages, apart from the node's since the browser became optional; an older release has none.
+        t.releases[version] = { platforms: m.platforms, ...(m.browsers && Object.keys(m.browsers).length && { browsers: m.browsers }) };
         if (!t.channels.stable) t.channels.stable = version;
         else {
           t.channels.canary = version;

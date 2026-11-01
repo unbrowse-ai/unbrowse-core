@@ -9,6 +9,7 @@ from .client import (
     DEFAULT_NODE,
     AuthenticationError,
     BadRequestError,
+    BrowserMissingError,
     ConflictError,
     NodeConnectionError,
     NodeTimeoutError,
@@ -23,7 +24,7 @@ from .client import (
 
 # The familiar name: ``Unbrowse()`` reads UNBROWSE_AGENT_TOKEN and UNBROWSE_NODE, as ``OpenAI()`` reads its key.
 Unbrowse = UnbrowseNode
-from .models import BrowseReply, CallResult, Card, Cut, DoResult, LearnedRoute, Login, NetworkEntry, NetworkSkipped, ReportResult, Reputation, Retry, Route, RouteFailure, RouteInput, SkippedEntry, Truncated, Whoami
+from .models import BrowseReply, CallResult, Capabilities, Card, Cut, DoResult, LearnedRoute, Login, NetworkEntry, NetworkSkipped, ReportResult, Reputation, Retry, Route, RouteFailure, RouteInput, SkippedEntry, Truncated, Whoami
 from .owner import UnbrowseOwner
 
 __version__ = "0.1.0"
@@ -42,6 +43,7 @@ __all__ = [
     "NotFoundError",
     "ConflictError",
     "UnprocessableEntityError",
+    "BrowserMissingError",
     "NodeUnavailableError",
     "NodeConnectionError",
     "NodeTimeoutError",
@@ -62,6 +64,7 @@ __all__ = [
     "LearnedRoute",
     "BrowseReply",
     "Whoami",
+    "Capabilities",
     "ReportResult",
     "Login",
     "Card",

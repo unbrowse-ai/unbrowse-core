@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from unbrowse import (  # noqa: E402
     AuthenticationError,
     BadRequestError,
+    BrowserMissingError,
+    Capabilities,
     ConflictError,
     Cut,
     NodeConnectionError,
@@ -26,6 +28,7 @@ from unbrowse import (  # noqa: E402
     Unbrowse,
     UnbrowseError,
     UnbrowseNode,
+    UnprocessableEntityError,
 )
 
 TOKEN = "agent-token"
@@ -35,13 +38,33 @@ LAST_SITE = {}
 HN = {"id": "hn-search", "site": "hn.algolia.com", "what": "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
 SEND = {"route_id": "send-message", "what": "send a message", "inputs": ["text"], "write": True}
 
+# What a node without its browser answers a goal that needs one (app/src/browsers.rs, `Missing::body`), at the status a
+# browser that couldn't do it always had.
+MISSING = {
+    "error": "this needs the node's browser: the node's browser isn't installed (neither its browser program nor a Chromium). To get it, run `unbrowse browser install` on the node's machine, or set UNBROWSE_BROWSER to the browser program",
+    "code": "browser_missing",
+    "browser": "missing",
+    "missing": ["program", "chromium"],
+    "install": "unbrowse browser install",
+    "fetch": False,
+}
+# A node from before the browser was optional: whoami says nothing of the browser, and a 422 carries no code.
+OLD_TOKEN = "old-node-token"
+
 
 def answer(method, path, query, headers, body):
-    if headers.get("authorization") != f"Bearer {TOKEN}":
+    old = headers.get("authorization") == f"Bearer {OLD_TOKEN}"
+    if headers.get("authorization") != f"Bearer {TOKEN}" and not old:
         return 401, {"error": "unknown, revoked or expired agent key"}
     route = f"{method} {path}"
+    if old:
+        if route == "GET /v1/whoami":
+            return 200, {"agent": "claude", "address": "0xabc", "node": "old-mac"}
+        if route == "POST /v1/do":
+            return 422, {"error": "the walk failed: no Chrome"}
+        return 404, {"error": "no such route"}
     if route == "GET /v1/whoami":
-        return 200, {"agent": "claude", "address": "0xabc", "node": "lewis-mac"}
+        return 200, {"agent": "claude", "address": "0xabc", "node": "lewis-mac", "browser": "missing", "browser_fetch": False}
     if route == "GET /v1/routes":
         q = query.get("q", [""])[0]
         if q == "nothing here":
@@ -71,6 +94,11 @@ def answer(method, path, query, headers, body):
             return 200, {"how": "browse", "site": "hotels.example", "page": "- searchbox [ref=e1]", "why": "no call on the page answers the goal", "network_skipped": skipped}
         if goal == "search stories":
             return 409, {"error": "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean"}
+        # No route does it, so the page is walked: a node without its browser says so, and so does one told never.
+        if goal == "list new arrivals":
+            if body.get("browser") == "never":
+                return 422, dict(MISSING, error="this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let the call use the browser")
+            return 422, MISSING
         if not body.get("url"):
             return 404, {"error": "no route does that yet: give url, a page that does it, and the node learns it"}
         return 200, {"how": "browse", "site": "chat.example.com", "page": '- textbox "Message" [ref=e3]', "why": "no call on the page answers the goal", "next": "drive it with unbrowse_browse"}
@@ -94,6 +122,8 @@ def answer(method, path, query, headers, body):
             "scrubbed": {"query": 1}, "contents": {"kind": body["kind"], "summary": body["summary"], "url": "https://github.com/superdesigndev/treg", "source": "agent"},
         }
     if route == "POST /v1/browse":
+        if body.get("session") == "no-browser":
+            return 422, MISSING
         verb, *rest = body["do"]
         # Like the node, a command naming no site acts on the site its own session browsed last.
         site = urlparse(rest[0]).hostname if verb == "open" else (body["site"] or LAST_SITE.get(body.get("session")) or "last.example")
@@ -160,6 +190,52 @@ class ClientTest(unittest.TestCase):
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         self.assertEqual((who.agent, who.address, who.node), ("claude", "0xabc", "lewis-mac"))
         self.assertEqual(last()["headers"]["authorization"], f"Bearer {TOKEN}")
+
+    def test_whoami_says_whether_the_node_has_its_browser_and_an_older_nodes_reads_as_unknown(self):
+        w = self.node().whoami()
+        self.assertEqual((w.browser, w.browser_fetch), ("missing", False))
+        self.assertEqual(self.node().capabilities(), Capabilities(browser="missing", fetches_browser=False, browser_option=True))
+        old = UnbrowseNode(token=OLD_TOKEN, base_url=self.base)
+        self.assertEqual((old.whoami().browser, old.whoami().browser_fetch), (None, None))
+        self.assertEqual(old.capabilities(), Capabilities(browser="unknown", fetches_browser=False, browser_option=False))
+
+    def test_a_goal_that_needs_the_browser_the_node_lacks_raises_browser_missing_saying_what_and_how(self):
+        with self.assertRaises(BrowserMissingError) as c:
+            self.node().do("list new arrivals", url="https://shop.example/new")
+        e = c.exception
+        self.assertIsInstance(e, UnprocessableEntityError)
+        self.assertEqual((e.code, e.status, e.browser, e.missing, e.install, e.fetches), ("browser_missing", 422, "missing", ["program", "chromium"], "unbrowse browser install", False))
+        self.assertIn("unbrowse browser install", e.message)
+        self.assertNotIn("browser", last()["body"], "auto, the default, isn't sent")
+        # An older node's 422 names no code: it stays the browser's UnprocessableEntityError it always was.
+        with self.assertRaises(UnprocessableEntityError) as c:
+            UnbrowseNode(token=OLD_TOKEN, base_url=self.base).do("list new arrivals", url="https://shop.example/new")
+        self.assertNotIsInstance(c.exception, BrowserMissingError)
+        self.assertEqual(c.exception.code, "unprocessable")
+
+    def test_do_can_keep_a_call_off_the_browser_and_wont_ask_that_of_a_node_that_cant_keep_it(self):
+        self.assertEqual(self.node().do("search HN stories", browser="never").how, "called")
+        self.assertEqual(last()["body"]["browser"], "never")
+        self.node().do("search HN stories", browser="if_present")
+        self.assertEqual(last()["body"]["browser"], "if_present")
+        with self.assertRaises(BrowserMissingError) as c:
+            self.node().do("list new arrivals", url="https://shop.example/new", browser="never")
+        self.assertIn("browser: never", c.exception.message)
+        before = len(SEEN)
+        with self.assertRaises(UnbrowseError) as c:
+            UnbrowseNode(token=OLD_TOKEN, base_url=self.base).do("search HN stories", browser="never")
+        self.assertEqual(c.exception.code, "unsupported")
+        self.assertFalse(any(r["url"].startswith("/v1/do") for r in SEEN[before:]), "nothing was sent to the old node's do")
+        with self.assertRaises(ValueError):
+            self.node().do("search HN stories", browser="sometimes")
+
+    def test_the_browsers_methods_raise_browser_missing_on_a_node_without_it(self):
+        b = self.node().browser(session="no-browser")
+        with self.assertRaises(BrowserMissingError) as c:
+            b.open("https://shop.example/")
+        self.assertEqual(c.exception.install, "unbrowse browser install")
+        with self.assertRaises(BrowserMissingError):
+            b.snapshot()
 
     def test_the_token_never_shows_in_repr(self):
         self.assertNotIn(TOKEN, repr(self.node()))

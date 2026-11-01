@@ -12,7 +12,7 @@ get past when you ask.
 ## Install (once)
 
 `npm install -g unbrowse` (or `pip install unbrowse`) brings everything on macOS, Linux or Windows: the Unbrowse app (the
-window and the node), its browser, `unb`, the SDK and this skill. `unbrowse app` opens the window, which starts the
+window and the node), `unb`, the SDK and this skill. The node's browser comes the first time a goal needs it. `unbrowse app` opens the window, which starts the
 node; `unbrowse start` runs the node without it. `unbrowse do …`, `unbrowse browse …` and the rest are `unb`'s
 commands. With the window open there's nothing to start.
 
@@ -189,6 +189,9 @@ report becomes a public GitHub issue. The node scrubs it and the reply shows exa
 ## When it fails
 
 - `the node is paused by its owner`: wait, or ask the owner.
+- `browser_missing` (`this needs the node's browser`): the goal needs a browser the node doesn't have. Routes, search
+  and calls still work: search for a route that does it. Else tell the user to run `unbrowse browser install`; with
+  `browser: installing` the node is fetching it, so try again in a minute.
 - `no route does that yet: give url`: pass the url of a page that does it.
 - A read that fails is walked again by the node, and learned afresh from `url` if it still fails (`route_failed`
   says which route broke). A call that fails is never charged.

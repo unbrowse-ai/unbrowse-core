@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // `unbrowse`: the one command the package installs. It opens the window and runs the node and its programs, which come
 // in the platform package beside this one (`@unbrowse/darwin-arm64`, `@unbrowse/linux-x64`, `@unbrowse/win32-x64`, …):
-// on a Mac as Unbrowse.app, the window with the node, `unb` and the browser beside it in Contents/MacOS; elsewhere the
-// same four programs in `bin`. They are kept together because each looks for the next beside itself.
+// on a Mac as Unbrowse.app, the window with the node and `unb` beside it in Contents/MacOS; elsewhere the same programs
+// in `bin`. They are kept together because each looks for the next beside itself. The browser is an add-on the node
+// fetches when a goal first needs it, or `unbrowse browser install` fetches now: no install downloads it.
 //
 //   unbrowse app                    open the window (it starts the node when none is running)
 //   unbrowse start                  run the node without the window
+//   unbrowse browser install|status|remove|fetch on|off   the browser add-on: get it, see it, take it away, or let the node fetch it
 //   unbrowse update [channel …]     check for a newer release now; the node restarts into it once idle
 //   unbrowse restart                restart the running node, into the newest release here
 //   unbrowse agent|vault|wallet|passkey|session|share|sign-in|telemetry|max-fetch|auto-stake …   the node's own commands
@@ -23,7 +25,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const PROGRAMS = ["unbrowse-node", "unb", "agent-browser"];
 const NODE_COMMANDS = new Set([
-  "agent", "auto-stake", "chain", "max-fetch", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
+  "agent", "auto-stake", "browser", "chain", "max-fetch", "nodes", "passkey", "reports", "session", "network", "restart", "share", "sign-in", "telemetry", "terms", "update",
   "vault", "wallet",
 ]);
 
@@ -159,7 +161,10 @@ function main(args: string[]): number {
           "       unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +
           "       unbrowse call <id> [name=value …] | unbrowse logins | unbrowse whoami | unbrowse connect\n" +
           "       unbrowse agent new | unbrowse vault … | unbrowse session … | unbrowse passkey … | unbrowse wallet … | unbrowse skill [dir] | unbrowse where\n" +
-          "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]",
+          "       unbrowse share used|all|off|status | unbrowse share route <id> on|off | unbrowse sign-in [--wallet <address>]\n" +
+          "       unbrowse browser [status] | unbrowse browser install [--from <path>] | unbrowse browser remove [--chromium] | unbrowse browser fetch on|off\n" +
+          "The node runs without a browser: search, call and whoami need none. Learning a page or browsing one needs it, and the\n" +
+          "node fetches it then (unless `unbrowse browser fetch off`), or `unbrowse browser install` gets it now.",
       );
       return 0;
     case "where":

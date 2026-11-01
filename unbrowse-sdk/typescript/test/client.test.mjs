@@ -13,6 +13,8 @@ import Default, {
   NodeUnavailableError,
   NodeConnectionError,
   NodeTimeoutError,
+  BrowserMissingError,
+  UnprocessableEntityError,
 } from "../dist/index.js";
 
 const TOKEN = "agent-token";
@@ -22,13 +24,32 @@ let base;
 
 const lastSite = new Map();
 
+// What a node without its browser answers a goal that needs one (app/src/browsers.rs, `Missing::body`), at the status
+// a browser that couldn't do it always had.
+const MISSING = {
+  error: "this needs the node's browser: the node's browser isn't installed (neither its browser program nor a Chromium). To get it, run `unbrowse browser install` on the node's machine, or set UNBROWSE_BROWSER to the browser program",
+  code: "browser_missing",
+  browser: "missing",
+  missing: ["program", "chromium"],
+  install: "unbrowse browser install",
+  fetch: false,
+};
+// A node from before the browser was optional: whoami says nothing of the browser, and a 422 carries no code.
+const OLD_TOKEN = "old-node-token";
+
 function answer(req, body) {
   const url = new URL(req.url, "http://x");
-  if (req.headers.authorization !== `Bearer ${TOKEN}`) return [401, { error: "unknown, revoked or expired agent key" }];
+  const old = req.headers.authorization === `Bearer ${OLD_TOKEN}`;
+  if (req.headers.authorization !== `Bearer ${TOKEN}` && !old) return [401, { error: "unknown, revoked or expired agent key" }];
   const route = `${req.method} ${url.pathname}`;
+  if (old) {
+    if (route === "GET /v1/whoami") return [200, { agent: "claude", address: "0xabc", node: "old-mac" }];
+    if (route === "POST /v1/do") return [422, { error: "the walk failed: no Chrome" }];
+    return [404, { error: "no such route" }];
+  }
   switch (route) {
     case "GET /v1/whoami":
-      return [200, { agent: "claude", address: "0xabc", node: "lewis-mac" }];
+      return [200, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browser_fetch: false }];
     case "GET /v1/routes":
       if (url.searchParams.get("q") === "nothing here") return [200, { routes: [] }];
       if (url.searchParams.get("q") === "flights") {
@@ -53,6 +74,11 @@ function answer(req, body) {
         return [200, { how: "browse", site: "hotels.example", page: "- searchbox [ref=e1]", why: "no call on the page answers the goal", network_skipped: skipped }];
       }
       if (body.goal === "search stories") return [409, { error: "routes on hn.algolia.com, news.example do that: give url, a page of the site you mean" }];
+      // No route does it, so the page is walked: a node without its browser says so, and so does one told never.
+      if (body.goal === "list new arrivals") {
+        if (body.browser === "never") return [422, { ...MISSING, error: "this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let the call use the browser", browser: "missing" }];
+        return [422, MISSING];
+      }
       if (!body.url) return [404, { error: "no route does that yet: give url, a page that does it, and the node learns it" }];
       return [200, { how: "browse", site: "chat.example.com", page: '- textbox "Message" [ref=e3]', why: "no call on the page answers the goal", next: "drive it with unbrowse_browse" }];
     }
@@ -80,6 +106,7 @@ function answer(req, body) {
       }];
     case "POST /v1/browse": {
       const [verb, arg] = body.do;
+      if (body.session === "no-browser") return [422, MISSING];
       // Like the node, a command naming no site acts on the site its own session browsed last.
       const site = verb === "open" ? new URL(arg).hostname : body.site || lastSite.get(body.session) || "last.example";
       lastSite.set(body.session, site);
@@ -126,7 +153,7 @@ test("reads the token and address from the environment", async () => {
   process.env.UNBROWSE_AGENT_TOKEN = TOKEN;
   try {
     const who = await new UnbrowseNode().whoami();
-    assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac" });
+    assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false });
     assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
   } finally {
     delete process.env.UNBROWSE_NODE;
@@ -276,6 +303,50 @@ test("a node too slow to answer times out", async () => {
 
 test("logins are references only", async () => {
   assert.deepEqual(await node().logins(), [{ ref: "vault:example.com:me", site: "example.com" }]);
+});
+
+test("whoami says whether the node has its browser; capabilities reads it, and an older node's as unknown", async () => {
+  assert.deepEqual(await node().whoami(), { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false });
+  assert.deepEqual(await node().capabilities(), { browser: "missing", fetchesBrowser: false, browserOption: true });
+  const old = new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base });
+  assert.deepEqual(await old.whoami(), { agent: "claude", address: "0xabc", node: "old-mac" });
+  assert.deepEqual(await old.capabilities(), { browser: "unknown", fetchesBrowser: false, browserOption: false });
+});
+
+test("a goal that needs the browser the node lacks throws BrowserMissingError, saying what and how", async () => {
+  await assert.rejects(node().do("list new arrivals", { url: "https://shop.example/new" }), (e) => {
+    assert.ok(e instanceof BrowserMissingError && e instanceof UnprocessableEntityError && e instanceof UnbrowseError);
+    assert.equal(e.name, "BrowserMissingError");
+    assert.equal(e.code, "browser_missing");
+    assert.equal(e.status, 422);
+    assert.equal(e.browser, "missing");
+    assert.deepEqual(e.missing, ["program", "chromium"]);
+    assert.equal(e.install, "unbrowse browser install");
+    assert.equal(e.fetches, false);
+    assert.match(e.message, /unbrowse browser install/);
+    return true;
+  });
+  assert.equal(last().body.browser, undefined, "auto, the default, isn't sent");
+  // An older node's 422 names no code: it stays the browser's UnprocessableEntityError it always was.
+  await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).do("list new arrivals", { url: "https://shop.example/new" }), (e) => e instanceof UnprocessableEntityError && !(e instanceof BrowserMissingError) && e.code === "unprocessable");
+});
+
+test("do can keep a call off the browser, and won't ask that of a node that can't keep it", async () => {
+  const r = await node().do("search HN stories", { browser: "never" });
+  assert.equal(r.how, "called");
+  assert.equal(last().body.browser, "never");
+  await node().do("search HN stories", { browser: "if_present" });
+  assert.equal(last().body.browser, "if_present");
+  await assert.rejects(node().do("list new arrivals", { url: "https://shop.example/new", browser: "never" }), (e) => e instanceof BrowserMissingError && /browser: never/.test(e.message));
+  const before = seen.length;
+  await assert.rejects(new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base }).do("search HN stories", { browser: "never" }), (e) => e.code === "unsupported" && /from before/.test(e.message));
+  assert.ok(!seen.slice(before).some((r) => r.url.startsWith("/v1/do")), "nothing was sent to the old node's do");
+});
+
+test("the browser's methods throw BrowserMissingError on a node without it", async () => {
+  const b = node().browser({ session: "no-browser" });
+  await assert.rejects(b.open("https://shop.example/"), (e) => e instanceof BrowserMissingError && e.install === "unbrowse browser install");
+  await assert.rejects(b.snapshot(), BrowserMissingError);
 });
 
 test("a browser asks the owner for what only they can do, and hears how it went", async () => {

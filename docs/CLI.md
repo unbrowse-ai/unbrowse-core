@@ -54,6 +54,7 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | Command | What it does and prints |
 |---|---|
 | `agent new <name> [cap] [days]` | Makes an agent key derived from the root key, with a spending cap per epoch in USDC (default 5, `agent.key_cap`) and an expiry in days (default 30), and authorises it to pay on the chain (`authorizeAgent`, `chain::authorize`). Prints the key's setup once: the `claude mcp add … /mcp --header "Authorization: Bearer <token>"` line, and `export UNBROWSE_NODE=…` and `export UNBROWSE_AGENT_TOKEN=…` for any other agent or `unb`. If authorising fails it says the key works for free routes. The window's "New agent key" starts at 5 an epoch too |
+| `agent token [index]` | Prints the token of a live agent key, alone on its line: `index`, else the key the node made itself. For a program that starts the node and talks to it as that agent (the SDKs' `Unbrowse.start()`); exits 3 while the node hasn't made its first key yet. Reads the root key as `unb connect` does |
 | `agent cap <index> <usdc>` | Under Advanced: what an agent key may spend an epoch, above 0 (`agent_set_cap`). The key the node makes for itself starts at 5; the node keeps the owner's cap at every renewal and grants it on the chain at once. Needs the node running |
 
 ### chain
@@ -87,6 +88,17 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 | `network on` | Joins the peer network as soon as the running node sees it |
 | `network off` | Stays off the peer network from the next start ([NETWORK.md §10](NETWORK.md#10-opting-out)) |
 | `network light` \| `network full` | Light mode on or off from the next start: only asks the network, seeds no fetched body ([NETWORK.md §8](NETWORK.md#8-seeding-light-mode-and-the-dark-set)) |
+
+### browser
+
+The browser add-on ([guides/the-browser.md](guides/the-browser.md)). None of these needs the node running.
+
+| Command | What it does and prints |
+|---|---|
+| `browser [status] [--json]` | `present`, `missing` or `installing`, the browser program and the Chromium in use, and whether the node fetches it when needed; `--json` prints `{state, program, chromium, fetch, missing}` |
+| `browser install [--from <path>]` | Fetches what the browser lacks: the program, from the node's own release checked against its signature (or the program or package tarball at `<path>`), then Chrome for Testing when there's no Chromium. Prints each step |
+| `browser remove [--chromium]` | Removes the program the node installed (`~/.unbrowse/addons/browser`), and with `--chromium` the Chrome for Testing it downloaded; says what stays |
+| `browser fetch [on\|off]` | Whether the node fetches the browser itself the first time a goal needs it (`fetch_browser`, on by default) |
 
 ### update and restart
 
@@ -253,7 +265,7 @@ and both SDKs read that file, so a primitive added fails them until each surface
 
 | HTTP | MCP tool | `unb` | What it does |
 |---|---|---|---|
-| `POST /v1/do` `{goal, url?, inputs?, session?}` | `unbrowse_do` | `do` | Calls the route for the goal; else tries other contributors' listings for the page's site; else walks the page and learns one; else opens it for the agent to drive. The reply's `how` is `called`, `network`, `learned` or `browse` |
+| `POST /v1/do` `{goal, url?, inputs?, session?, browser?}` | `unbrowse_do` | `do` | Calls the route for the goal; else tries other contributors' listings for the page's site; else walks the page and learns one; else opens it for the agent to drive. The reply's `how` is `called`, `network`, `learned` or `browse`. `browser` (`auto`, `if_present`, `never`) says whether it may use the browser; a goal that needs one it can't use answers 422 `browser_missing` ([guides/the-browser.md](guides/the-browser.md#3-browser_missing)) |
 | `POST /v1/browse` `{do, site?, goal?, session?}` | `unbrowse_browse` | `browse` | Drives the node's browser by hand, learning from each step. `["ask_owner", "<what>"]` hands the page to the owner and waits (5 minutes, `--timeout` up to 1800 s). Each session (the MCP client's, else `session`) has its own tab in a site's browser |
 | `GET /v1/routes?q=` | `unbrowse_search` | `search` | This node's routes and other nodes' for the query, ranked together; a network route is `remote: true` with its fee, `over_max` when over the per-fetch maximum, and `checked` when more than one owner answered |
 | `POST /v1/routes/{id}/call` `{inputs}` | `unbrowse_call` | `call` | Calls a route, or another contributor's entry by id, with inputs |
@@ -379,7 +391,7 @@ JPEG. An unknown command is refused.
 | `hands_give_back` | `{site, done?}` | Gives the page back: done, or can't do it |
 | `browsers` | | The browsers found and the one in use |
 | `choose_browser` | `{path}` | Picks one |
-| `download_browser` | | Downloads Chrome for Testing |
+| `download_browser` | | Fetches what the browser lacks: the program from the node's release, and Chrome for Testing when there's no Chromium |
 | `import_session` | `{host}` | `session import <host>` |
 | `update_status` | | The running and newest versions, the channel, and any halt |
 | `update_now` | | `update`: checks now and restarts into a newer release |
@@ -415,7 +427,9 @@ setting where both exist.
 | `UNBROWSE_REPORTS` | `0` or `1`, over `reports.json`; reports are off whenever telemetry is, and a dev build sends only with `1` |
 | `UNBROWSE_REPORTS_URL` | Where bug reports go (the relay's `/v1/reports`) |
 | `UNBROWSE_REGISTRY` | The npm registry updates are read from (`https://registry.npmjs.org`) |
-| `UNBROWSE_BROWSER` | The browser to walk and browse in |
+| `UNBROWSE_BROWSER` | The browser program to browse with, when it is there (else the one beside the node, else the one `browser install` put in `~/.unbrowse/addons/browser`) |
+| `UNBROWSE_SYSTEM_BROWSERS` | `0` keeps the node off the browsers installed here: only the Chrome for Testing it downloaded |
+| `UNBROWSE_PORT` | The port the agent API listens on, over the `api_port` setting (a second node on one machine; a node an SDK starts) |
 | `UNBROWSE_CDP` | A DevTools address for walks to use instead of launching a browser |
 | `UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN` | `unb`'s node and agent token (§4) |
 | `UNBROWSE_WRITE_AGENT_API` | `1` makes the manifest test rewrite `agent-api.json` |
