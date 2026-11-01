@@ -472,6 +472,12 @@ async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment) -> Result
         return Err(Missing::Absent(format!("Settlement on {} proves domains from other trust anchors than the DNS root's; update the network file", net.name)));
     }
     let escrow_wait = s.escrowWait().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's escrow wait on {}: {e}", net.name)))?;
+    // A key's cap is a daily limit because an epoch is a day: a Settlement counting epochs of another length would make
+    // every limit the owner sets, and every "today" the node says, wrong.
+    let epoch_length: u64 = s.epochLength().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's epoch on {}: {e}", net.name)))?;
+    if epoch_length != EPOCH {
+        return Err(Missing::Absent(format!("Settlement on {} counts epochs of {epoch_length} s, not a day; update the network file", net.name)));
+    }
     Ok(Deployment { usdc_decimals, dnssec, escrow_wait, ..d.clone() })
 }
 
@@ -1522,6 +1528,57 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         pricing: store::load_pricing(),
         split: SPLIT,
     })
+}
+
+/// What the Money screen reads of the node's own wallet (`crate::money`), cheaply: no event logs. All USDC but the
+/// security hold, which is UNB.
+#[derive(Clone, Debug, Default)]
+pub struct MoneyParts {
+    /// Settlement's USDC at the node's address.
+    pub held: f64,
+    /// Its deposit, all of it, and what agents can still draw on (less a withdrawal it asked for).
+    pub deposit: f64,
+    pub spendable: f64,
+    /// Of what is held, what the node keeps for its own network fees: where USDC is the chain's gas, at least a claim
+    /// batch's gas or the owner's gas reserve; none where gas is apart (`top_up`).
+    pub keep: f64,
+    /// Earnings vesting, and vested and ready to cash out.
+    pub vesting: f64,
+    pub vested: f64,
+    /// UNB in the bond.
+    pub bond_filled: f64,
+}
+
+pub async fn money_parts(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<MoneyParts, String> {
+    let d = chain.deployed()?;
+    let me = owner_signer(keys)?.address();
+    let p = ProviderBuilder::new().connect_http(url());
+    let s = LeanSettlement::new(d.settlement, &p);
+    let acct = s.account(me).call().await.map_err(|e| e.to_string())?;
+    let held = USDC::new(d.usdc, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+    let spendable = s.spendable(me).call().await.map_err(|e| e.to_string())?;
+    let keep = match chain.network() {
+        Some(net) if gas_is_usdc(net, &d) => {
+            let price = p.get_gas_price().await.map_err(|e| e.to_string())?;
+            store::load_settings().gas_reserve_usdc.max(gas_f(claim_reserve(price)))
+        }
+        _ => 0.0,
+    };
+    Ok(MoneyParts {
+        held: d.usdc_f(held),
+        deposit: d.usdc_f(acct.balance),
+        spendable: d.usdc_f(spendable),
+        keep,
+        vesting: d.usdc_f(s.vestingOf(me).call().await.map_err(|e| e.to_string())?),
+        vested: d.usdc_f(s.vestedOf(me).call().await.map_err(|e| e.to_string())?),
+        bond_filled: unb_f(s.bondOf(me).call().await.map_err(|e| e.to_string())?.filled),
+    })
+}
+
+/// What this node's agents signed for and not yet seen claimed, in every voucher epoch still claimable at `epoch`:
+/// already spent, though the deposit still shows it until the claim (`unclaimed`).
+pub fn signed_unclaimed(epoch: u64) -> f64 {
+    unclaimed(&dir().join("receipts"), epoch).unwrap_or(0.0)
 }
 
 /// What this identity earned, read back from the chain's events: the contributor's share of each claimed line of its
@@ -4935,6 +4992,71 @@ mod tests {
         // Nothing above the reserve is left to move, even toward a higher floor.
         assert_eq!(top_up(&chain, &node, 1.0, 0.25).await.unwrap(), None, "the reserve stays for gas");
         forget_live();
+    }
+
+    /// A new node on a network whose USDC is its gas starts at nothing: Money says how much starts it and where to add
+    /// it. Once that lands at its address, the node registers its identity and deposits from it by itself, and Money
+    /// shows the balance with nothing more needed. The answer is the `Money` the manifest names.
+    /// `cargo test -p unbrowse-node-app an_empty_node_is_told -- --ignored` (needs Anvil).
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn an_empty_node_is_told_what_starts_it_then_registers_deposits_and_shows_its_balance() {
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("money-start");
+        let anvil = crate::testchain::Anvil::start(arc::ARC_TESTNET.chain_id).await;
+        anvil.with_registry().await;
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_CHAIN", "arc-testnet".into()), ("UNBROWSE_RPC", anvil.url())]);
+        let net = &arc::ARC_TESTNET;
+        // Registrations are read from this chain's first block: a fresh Anvil is nowhere near the real one's.
+        store::write_json(&home_network_file(net), &unbrowse_files::NETWORK, &NetworkFile { registry_from: Some(0), ..network_file(net).unwrap() }).unwrap();
+        let circle = stand_in_usdc(&anvil.url(), net.usdc, 6).await;
+        let operator = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&operator).unwrap();
+        anvil.fund(owner_address(&operator).unwrap()).await;
+        mint_stand_in(&anvil.url(), &circle, net.usdc, owner_address(&operator).unwrap(), 1_000.0).await;
+        let Ok(Mode::Live(l)) = chosen() else { panic!("arc-testnet") };
+        let (_, file) = deploy_shared(&l, &operator, Some(PoolSeed { usdc: 1_000.0, unb: 1_000.0 })).await.expect("deployed");
+        assert!(gas_is_usdc(net, &file.deployment.unwrap()));
+
+        let n = crate::testchain::node("money-start");
+        n.chain.start().await.expect("the node on its live chain");
+        crate::agents::ensure_first(n.keys.as_ref(), 0).unwrap();
+        let me = owner_address(n.keys.as_ref()).unwrap();
+        let types = crate::apischema::types();
+        let said = |m: &crate::money::Money| {
+            let v = serde_json::to_value(m).unwrap();
+            crate::apischema::check(&crate::apischema::r("Money"), &v, &types).unwrap_or_else(|e| panic!("money against its type: {e}"));
+            v
+        };
+
+        // Empty: the registration, the deposit floor and the fees it keeps, in one figure.
+        let empty = said(&crate::money::of(&n).await.unwrap());
+        assert_eq!((empty["payments"].as_str(), empty["balance"].as_str()), (Some("open"), Some("0.00")));
+        let need: f64 = empty["needed_to_start"].as_str().unwrap().parse().unwrap();
+        let floor = store::load_settings().deposit_floor_usdc;
+        assert!(need >= link_identity() + floor + store::GAS_RESERVE_USDC - 1e-9, "registration, deposit and fees: {need}");
+        let url = empty["add_funds_url"].as_str().unwrap();
+        assert!(url.contains(&format!("#node={me:#x}&chain={}&min={}&nonce=", net.chain_id, empty["needed_to_start"].as_str().unwrap())), "{url}");
+        assert_eq!((empty["agents"][0]["daily_limit"].as_str(), empty["agents"][0]["spent_today"].as_str()), (Some("5.00"), Some("0.00")));
+
+        // That much lands at its address (Anvil keeps the native gas apart from the stand-in token: both are given).
+        let p = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
+        let _: serde_json::Value = p.raw_request("anvil_setBalance".into(), (me, gas_units(need))).await.unwrap();
+        mint_stand_in(&anvil.url(), &circle, net.usdc, me, need).await;
+        // The node registers its identity (as it joins the network once it can pay) and deposits, by itself.
+        crate::erc8004::ensure(&n.chain, n.keys.as_ref(), "money-start").await.expect("registered from the top-up");
+        assert!(crate::top_up(&n).await, "the top-up deposits");
+        let started = said(&crate::money::of(&n).await.unwrap());
+        assert_eq!(started["needed_to_start"].as_str(), Some("0.00"), "{started}");
+        assert_eq!(started["balance"].as_str().map(|b| b.parse::<f64>().unwrap()), Some(need), "the whole top-up is the balance: {started}");
+        assert_eq!(started["parts"]["deposit"].as_str(), Some("0.50"));
+        assert!(started["available_to_spend"].as_str().unwrap().parse::<f64>().unwrap() >= floor - 1e-9);
+        assert!(crate::erc8004::identity_of(&n.chain, me).await.unwrap().is_some(), "registered");
+        forget_live();
+    }
+
+    fn link_identity() -> f64 {
+        crate::link::IDENTITY_USDC
     }
 
     /// Arc testnet's gas price on 30 October 2026: its 20 gwei base fee floor and a 5 gwei tip.

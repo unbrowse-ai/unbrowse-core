@@ -63,6 +63,23 @@
       ],
       "additionalProperties": false
     },
+    "AddFunds": {
+      "title": "AddFunds",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "opened": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "url",
+        "opened"
+      ],
+      "additionalProperties": false
+    },
     "Agent": {
       "title": "Agent",
       "type": "object",
@@ -1822,6 +1839,134 @@
       "required": [
         "ref",
         "site"
+      ],
+      "additionalProperties": false
+    },
+    "Money": {
+      "title": "Money",
+      "type": "object",
+      "properties": {
+        "balance": {
+          "type": "string"
+        },
+        "available_to_spend": {
+          "type": "string"
+        },
+        "needed_to_start": {
+          "type": "string"
+        },
+        "add_funds_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payments": {
+          "type": "string",
+          "enum": [
+            "test",
+            "open",
+            "not_open",
+            "offline",
+            "starting"
+          ]
+        },
+        "parts": {
+          "type": "object",
+          "properties": {
+            "at_address": {
+              "type": "string"
+            },
+            "kept_for_fees": {
+              "type": "string"
+            },
+            "deposit": {
+              "type": "string"
+            },
+            "account_deposit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "signed": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "at_address",
+            "kept_for_fees",
+            "deposit",
+            "account_deposit",
+            "signed"
+          ],
+          "additionalProperties": false
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "index": {
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "daily_limit": {
+                "type": "string"
+              },
+              "spent_today": {
+                "type": "string"
+              },
+              "pays_from": {
+                "type": "string",
+                "enum": [
+                  "node",
+                  "account"
+                ]
+              }
+            },
+            "required": [
+              "index",
+              "name",
+              "daily_limit",
+              "spent_today",
+              "pays_from"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "earnings": {
+          "type": "object",
+          "properties": {
+            "available": {
+              "type": "string"
+            },
+            "on_hold": {
+              "type": "string"
+            },
+            "security_hold": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "available",
+            "on_hold",
+            "security_hold"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "balance",
+        "available_to_spend",
+        "needed_to_start",
+        "add_funds_url",
+        "payments",
+        "parts",
+        "agents",
+        "earnings"
       ],
       "additionalProperties": false
     },
@@ -4355,6 +4500,23 @@
       }
     },
     {
+      "command": "add_funds",
+      "description": "Opens the page that adds funds to this node in the owner's browser (card, Apple Pay or bank through Circle's Arc Onramp Kit, or USDC sent by hand), at the smallest top-up that starts it. The USDC lands at the node's address and the node deposits it itself. Answers the page and whether it opened.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/AddFunds"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "addFunds",
+        "py": "add_funds"
+      }
+    },
+    {
       "command": "advance_day",
       "description": "Moves the devnet's clock one epoch forward.",
       "input": {
@@ -5461,6 +5623,23 @@
       "sdk": {
         "ts": "markBroken",
         "py": "mark_broken"
+      }
+    },
+    {
+      "command": "money",
+      "description": "Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Money"
+      },
+      "web": "sent",
+      "sdk": {
+        "ts": "money",
+        "py": "money"
       }
     },
     {

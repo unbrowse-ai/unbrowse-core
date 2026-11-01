@@ -172,6 +172,26 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, _| Box::pin(async move { out(link::funding(node).await?) }),
     },
     OwnerCommand {
+        name: "money",
+        description: "Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings.",
+        input: none,
+        returns: || r("Money"),
+        web: Web::Sent,
+        sdk_ts: "money",
+        sdk_py: "money",
+        run: |node, _| Box::pin(async move { out(money::of(node).await?) }),
+    },
+    OwnerCommand {
+        name: "add_funds",
+        description: "Opens the page that adds funds to this node in the owner's browser (card, Apple Pay or bank through Circle's Arc Onramp Kit, or USDC sent by hand), at the smallest top-up that starts it. The USDC lands at the node's address and the node deposits it itself. Answers the page and whether it opened.",
+        input: none,
+        returns: || r("AddFunds"),
+        web: Web::Sent,
+        sdk_ts: "addFunds",
+        sdk_py: "add_funds",
+        run: |node, _| Box::pin(async move { out(link::add_funds(node).await?) }),
+    },
+    OwnerCommand {
         name: "share_status",
         description: "Which routes the node lists by itself, today's listings against the day's cap, and where each route stands.",
         input: none,
@@ -1310,6 +1330,7 @@ mod tests {
     fn what_each_command_answers_is_what_its_schema_says() {
         const UNEXERCISED: &[(&str, &str)] = &[
             ("link_start", "opens the owner's browser and waits on the website"),
+            ("add_funds", "opens the owner's browser; its answer on a chain is checked in chain.rs (an_empty_node_is_told_what_starts_it)"),
             ("unlink", "tells the website, when telemetry is on"),
             ("call_route", "calls the route's site"),
             ("passkey_remove", "needs a passkey, which only a browser makes"),
@@ -1406,6 +1427,7 @@ mod tests {
             ("identity", json!({})),
             ("link_status", json!({})),
             ("funding", json!({})),
+            ("money", json!({})),
             ("share_status", json!({})),
             ("share_route", json!({ "id": "kept", "on": true })),
             ("delist_all", json!({})),
