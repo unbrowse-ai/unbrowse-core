@@ -47,9 +47,12 @@ pub struct Share {
     /// why: an entry that lists one is skipped, never paid for. Its providers served it, so it isn't dark; it is the
     /// body that is bad, and a version never changes (R2.6).
     refused: Mutex<HashMap<String, String>>,
-    /// When a change notice last made the node read the chain for each entry: a notice within `RECHECK_AFTER` of the
-    /// last read is one the read already answered.
+    /// When a change notice last made the node begin reading the chain for each entry: a notice that arrived before
+    /// that read began is one the read answers.
     rechecked: Mutex<HashMap<FixedBytes<32>, Instant>>,
+    /// The entries whose contributor signed a withdrawal of their listing before any claim put them on the chain, with
+    /// the version withdrawn (R2.16): neither run nor fetched again until a later version is listed.
+    withdrawn: Mutex<HashMap<FixedBytes<32>, u64>>,
 }
 
 /// The files the two schedules are kept in, under the node's home.
@@ -74,13 +77,30 @@ impl Share {
         if all.get(&id).is_none_or(|k| k.listing.version <= p.listing.version) {
             all.insert(id, p.clone());
         }
+        // Republishing restores a withdrawn listing (R2.16).
+        let mut withdrawn = self.withdrawn.lock().unwrap_or_else(|e| e.into_inner());
+        if withdrawn.get(&id).is_some_and(|v| *v < p.listing.version) {
+            withdrawn.remove(&id);
+        }
+    }
+
+    /// Whether the contributor withdrew `entry`'s listing, as the version this node read last.
+    pub fn withdrawn(&self, entry: FixedBytes<32>) -> bool {
+        self.withdrawn.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&entry)
+    }
+
+    fn withdraw(&self, entry: FixedBytes<32>, version: u64) {
+        self.withdrawn.lock().unwrap_or_else(|e| e.into_inner()).insert(entry, version);
     }
 
     /// The listings this node checked for the site `page` is on.
     pub fn known_on(&self, page: &str) -> Vec<listing::Proven> {
         let Some(site) = unbrowse_net::site_of(page) else { return vec![] };
         let all = self.listings.lock().unwrap_or_else(|e| e.into_inner());
-        all.values().filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str())).cloned().collect()
+        all.values()
+            .filter(|p| unbrowse_net::site_of(&p.listing.site).as_deref() == Some(site.as_str()) && !self.withdrawn(p.listing.entry()))
+            .cloned()
+            .collect()
     }
 
     /// An entry of route `key` (`chain::route_key`) whose signed listing this node read.
@@ -192,14 +212,7 @@ pub async fn still_listed(node: &Node, route: &store::Route) -> Result<(), NotRu
         }
         Ok(Some(_)) => {
             sut_reachable!("a kept copy of a delisted route was dropped instead of run", &serde_json::json!({ "entry": f.entry_id, "write": route.write }));
-            node.share.forget_live(entry);
-            drop_cached(node, route).await;
-            // The bytes go too, unless they are a body this node lists itself or keeps for another entry.
-            let elsewhere = listing::load_book(&node.chain).listings.iter().any(|k| k.listing.content_id == f.content_id)
-                || store::load_routes().iter().any(|r| r.fetched.as_ref().is_some_and(|o| o.content_id == f.content_id));
-            if !elsewhere {
-                recipe::drop_body(&f.content_id);
-            }
+            drop_kept(node, route, entry).await;
             Err(NotRun::Delisted)
         }
         Err(e) if route.write => {
@@ -207,6 +220,19 @@ pub async fn still_listed(node: &Node, route: &store::Route) -> Result<(), NotRu
             Err(NotRun::Unchecked(e))
         }
         Err(_) => Ok(()),
+    }
+}
+
+/// Drops a kept copy whose entry is delisted, or withdrawn: the route goes, and its bytes too unless they are a body this
+/// node lists itself or keeps for another entry.
+async fn drop_kept(node: &Node, route: &store::Route, entry: FixedBytes<32>) {
+    let Some(f) = &route.fetched else { return };
+    node.share.forget_live(entry);
+    drop_cached(node, route).await;
+    let elsewhere = listing::load_book(&node.chain).listings.iter().any(|k| k.listing.content_id == f.content_id)
+        || store::load_routes().iter().any(|r| r.fetched.as_ref().is_some_and(|o| o.content_id == f.content_id));
+    if !elsewhere {
+        recipe::drop_body(&f.content_id);
     }
 }
 
@@ -733,8 +759,9 @@ pub async fn keep(node: &Node, route: &store::Route, body: &[u8]) -> Result<(), 
 
 // ---- change notices ----
 
-/// How soon after a change notice made the node read the chain for an entry another may make it read again.
-const RECHECK_AFTER: Duration = Duration::from_secs(2);
+/// How long the node remembers when it last began reading the chain for an entry because of a notice. A notice that
+/// arrived before such a read began is one the read answers; one older than this is read again, which only costs a read.
+const RECHECKED_FOR: Duration = Duration::from_secs(60);
 
 /// The sites whose change notices this node watches: those it lists live routes for, so it is on the topic its own
 /// notices go out on; those it keeps another contributor's body for; and those it holds routes for.
@@ -781,8 +808,12 @@ fn notices(kind: ChangeKind, entries: Vec<(String, FixedBytes<32>)>) -> Vec<Chan
 /// nodes that keep or serve them read the chain again now rather than within `LIVE_FOR`. It runs in the background:
 /// a node that hears nothing reads the chain on its own schedule, so a notice that doesn't go out costs only time.
 pub fn announce(node: &Node, kind: ChangeKind, entries: Vec<(String, FixedBytes<32>)>) {
+    publish(node, notices(kind, entries));
+}
+
+/// Publishes notices in the background.
+fn publish(node: &Node, notices: Vec<Change>) {
     let Some(net) = node.net.get().cloned() else { return };
-    let notices = notices(kind, entries);
     tokio::spawn(async move {
         for c in notices {
             let site = c.site.clone();
@@ -791,6 +822,40 @@ pub fn announce(node: &Node, kind: ChangeKind, entries: Vec<(String, FixedBytes<
             }
         }
     });
+}
+
+/// Says on the site's topic that this node delisted the route whose body is `entry`. The notice carries the delist
+/// signed by the key that signed the listing (`listing::sign_withdrawal`): the chain holds the entry only once a claim
+/// has credited it, and until then the signature is the contributor's word that the listing is withdrawn (R2.16).
+pub async fn announce_delist(node: &Node, site: &str, entry: FixedBytes<32>) {
+    let signed = async {
+        let content = listing::load_book(&node.chain).listings.into_iter().find(|k| k.listing.entry() == entry).map(|k| k.listing.content_id).ok_or("no listing of it")?;
+        let lister = listing::lister(&node.chain, node.keys.as_ref(), &node.info.name).await?;
+        let domain = chain::domain(&node.chain.deployed()?);
+        let site = unbrowse_net::site_of(site).ok_or("not a site")?;
+        let mut c = Change::now(&site, ChangeKind::Delisted, vec![format!("{entry:#x}")]);
+        c.signed = vec![listing::sign_withdrawal(&lister.key, &domain, entry, &content, c.at)?];
+        Ok::<_, String>(c)
+    };
+    match signed.await {
+        Ok(c) => publish(node, vec![c]),
+        Err(e) => {
+            eprintln!("peers: couldn't sign the delist of {entry:#x}, so it goes out unsigned: {e}");
+            announce(node, ChangeKind::Delisted, vec![(site.to_string(), entry)]);
+        }
+    }
+}
+
+/// Whether `sig` is the signed withdrawal, at `at`, of the listing this node read for `entry` and keeps the body of:
+/// the key that signed that listing signed it.
+fn withdrawn_by_lister(node: &Node, entry: FixedBytes<32>, content_id: &str, sig: &str, at: u64) -> bool {
+    let Some(p) = node.share.known(entry).filter(|p| p.listing.content_id == content_id) else { return false };
+    let Ok(d) = node.chain.deployed() else { return false };
+    let domain = chain::domain(&d);
+    match (p.listing.signer(&domain), listing::withdrawal_signer(sig, &domain, entry, content_id, at)) {
+        (Ok(lister), Ok(signer)) => lister == signer,
+        _ => false,
+    }
 }
 
 /// Says on their sites' topics that this node's fee changed, which every entry it lists live charges.
@@ -806,22 +871,36 @@ pub fn announce_reprice(node: &Node) {
 /// a copy of or holds. A kept copy whose entry is delisted is dropped (`still_listed`); a held route whose entry is
 /// delisted is released, and one still live takes the fee the chain shows. Whatever the notice says, only what the
 /// chain says changes anything, so a notice for an entry still live, or one this node has nothing of, changes nothing.
-pub async fn on_change(node: &Node, heard: Heard) {
-    let now = Instant::now();
-    for id in &heard.change.entries {
+pub async fn on_change(node: &Node, heard: Heard, arrived: Instant) {
+    for (i, id) in heard.change.entries.iter().enumerate() {
         let Ok(entry) = id.parse::<FixedBytes<32>>() else { continue };
         {
+            // A read of the entry that began after this notice arrived saw the chain as it was after the change the
+            // notice tells of, so it answers this notice too. One that began before it, however recent, didn't: a
+            // second notice soon after a first is a second change, and is read again.
             let mut rechecked = node.share.rechecked.lock().unwrap_or_else(|e| e.into_inner());
-            if rechecked.get(&entry).is_some_and(|at| now.saturating_duration_since(*at) < RECHECK_AFTER) {
+            if rechecked.get(&entry).is_some_and(|began| *began > arrived) {
                 continue;
             }
+            let now = Instant::now();
             rechecked.insert(entry, now);
             if rechecked.len() > unbrowse_net::MAX_KEPT {
-                rechecked.retain(|_, at| now.saturating_duration_since(*at) < RECHECK_AFTER);
+                rechecked.retain(|_, began| now.saturating_duration_since(*began) < RECHECKED_FOR);
             }
         }
+        let withdrawal = heard.change.signed.get(i).filter(|_| heard.change.kind == ChangeKind::Delisted);
         for r in store::load_routes().into_iter().filter(|r| r.fetched.as_ref().is_some_and(|f| f.entry_id.parse::<FixedBytes<32>>().ok() == Some(entry))) {
             node.share.forget_live(entry);
+            // An entry no claim has put on the chain is withdrawn by its contributor's signature alone (R2.16).
+            if let (Some(sig), Some(f)) = (withdrawal, r.fetched.as_ref()) {
+                if matches!(chain::entry_by_hash(&node.chain, entry).await, Ok(None)) && withdrawn_by_lister(node, entry, &f.content_id, sig, heard.change.at) {
+                    let version = node.share.known(entry).map_or(0, |p| p.listing.version);
+                    node.share.withdraw(entry, version);
+                    drop_kept(node, &r, entry).await;
+                    eprintln!("peers: {} withdrew its route {id}, signed by the key that listed it: the copy this node kept is dropped", heard.identity);
+                    continue;
+                }
+            }
             let read = store::Route { write: false, ..r };
             if still_listed(node, &read).await == Err(NotRun::Delisted) {
                 eprintln!("peers: {} said its route {id} is delisted, and the chain agrees: the copy this node kept is dropped", heard.identity);
@@ -861,7 +940,9 @@ pub fn hear_changes(node: Arc<Node>, net: &unbrowse_net::Net) {
     let Some(mut heard) = net.changes() else { return };
     tokio::spawn(async move {
         while let Some(h) = heard.recv().await {
-            on_change(&node, h).await;
+            // Taken off the stream no sooner than it arrived, so a read that began after this began after it came.
+            let arrived = Instant::now();
+            on_change(&node, h, arrived).await;
         }
     });
 }
