@@ -45,6 +45,10 @@ def answer(method, path, query, headers, body):
     # The fake node of test_client.py, and a node with no browser asked to walk a page.
     if path == "/v1/do" and body and body.get("goal") == "read a page" and body.get("url"):
         return 422, {"error": NO_BROWSER}
+    # A node with the browser add-on names the case and says how to get it, or that it is fetching it now.
+    if path == "/v1/do" and body and body.get("goal") in ("learn a page", "learn a page soon") and body.get("url"):
+        state = "missing" if body["goal"] == "learn a page" else "installing"
+        return 422, {"error": "this needs the node's browser", "code": "browser_missing", "browser": state, "missing": ["chromium"], "install": "unbrowse browser install", "fetch": state == "installing"}
     # A tool sends only the arguments the model gave, as MCP does; the node reads one left out as empty (serde's
     # defaults), and the fake reads every one.
     if body is not None and path in ("/v1/do", "/v1/browse"):
@@ -110,6 +114,11 @@ class CoreTest(Server, unittest.TestCase):
         r = run_tool(node, do, {"goal": "read a page", "url": "https://example.com/page"})
         self.assertEqual(r["code"], "browser_missing")
         self.assertIn("still calls the routes the node has", r["hint"])
+        named = run_tool(node, do, {"goal": "learn a page", "url": "https://example.com/page"})
+        self.assertEqual(named["code"], "browser_missing")
+        self.assertIn("`unbrowse browser install` on the node's machine", named["hint"])
+        fetching = run_tool(node, do, {"goal": "learn a page soon", "url": "https://example.com/page"})
+        self.assertIn("fetching its browser now: try again in a minute", fetching["hint"])
         down = UnbrowseNode(token=TOKEN, base_url="http://127.0.0.1:9", timeout=2)
         self.assertEqual(run_tool(down, TOOLS["whoami"], {})["code"], "unreachable")
 

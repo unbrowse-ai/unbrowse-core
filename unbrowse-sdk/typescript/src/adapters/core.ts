@@ -41,18 +41,25 @@ export function chosen(opts: UnbrowseToolsOptions = {}): ToolSpec[] {
 }
 
 // A node without a browser can still call the routes it has and other contributors' routes; only walking a page it
-// hasn't learned needs one.
-// TODO(browser-optional): once that PR lands, match its error's own code (BrowserMissingError) here rather than the
-// node's words.
+// hasn't learned needs one. A node that has the browser add-on names the case itself (`code: "browser_missing"` in its
+// answer, which an SDK that knows the code raises as BrowserMissingError and an older one as a 422) and says how to get
+// the browser (`install`); an older node says it only in its words, which the pattern catches.
 const NO_BROWSER = /has no browser|downloading its browser/i;
-const BROWSER_HINT =
-  "This node has no browser, so it can't walk a page it hasn't learned. unbrowse_do still calls the routes the node has, and routes other contributors list for the site; ask the owner to install Chrome, or to download Chrome for Testing in the Unbrowse app's Settings, for the rest.";
+const STILL = "unbrowse_do still calls the routes the node has, and routes other contributors list for the site";
+
+function browserHint(e: UnbrowseError): string {
+  const said = (e.body ?? {}) as { browser?: unknown; install?: unknown };
+  if (said.browser === "installing") return `The node is fetching its browser now: try again in a minute. Meanwhile ${STILL}.`;
+  if (typeof said.install === "string") return `This node has no browser, so it can't walk a page it hasn't learned. ${STILL}; the owner gets the browser with \`${said.install}\` on the node's machine.`;
+  return `This node has no browser, so it can't walk a page it hasn't learned. ${STILL}; ask the owner to install Chrome, or to download Chrome for Testing in the Unbrowse app's Settings, for the rest.`;
+}
 
 /** A thrown error as the tool's answer, so the model reads what went wrong instead of the run crashing. */
 export function toolError(e: unknown): ToolError {
   if (e instanceof UnbrowseError) {
-    const missing = e.name === "BrowserMissingError" || e.code === "browser_missing" || NO_BROWSER.test(e.message);
-    return { error: e.message, code: missing ? "browser_missing" : e.code, ...(missing && { hint: BROWSER_HINT }) };
+    const named = (e.body as { code?: unknown } | undefined)?.code === "browser_missing";
+    const missing = named || e.name === "BrowserMissingError" || e.code === "browser_missing" || NO_BROWSER.test(e.message);
+    return { error: e.message, code: missing ? "browser_missing" : e.code, ...(missing && { hint: browserHint(e) }) };
   }
   return { error: e instanceof Error ? e.message : String(e), code: "error" };
 }
