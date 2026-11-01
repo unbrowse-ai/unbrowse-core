@@ -28,6 +28,9 @@ export type Agent = {
   revoked: boolean;
   tx: string | null;
   salt?: string;
+  auto?: boolean;
+  cap_set?: boolean;
+  payers?: unknown[][];
 };
 export type AgentSpend = { index: number; spent: number; cap: number };
 export type Backed = {
@@ -166,6 +169,7 @@ export type DoResult =
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
     };
+export type Earning = { budget_unb: number; risk: string };
 export type EntryStanding = {
   id: string;
   contributor: string;
@@ -249,6 +253,7 @@ export type KeptRoute = {
   graph: Record<string, unknown>;
 };
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
+export type KeyBackup = { address: string; backup: string };
 export type LearnedRoute = { route_id: string; what: string; inputs: string[]; write: boolean };
 export type LinkMessage = { message: string; nonce: string; owner: string };
 export type LinkStart = { url: string; opened: boolean };
@@ -272,6 +277,19 @@ export type OwnerCallResult = {
   retry: Retry | null;
 };
 export type OwnerLink = { owner: string | null; waiting: boolean; error: string | null };
+export type OwnerNodes = {
+  wallet: string;
+  deposit_usdc: number;
+  keys: {
+    agent: string;
+    cap_usdc: number;
+    expiry: number;
+    revoked: boolean;
+    spent_usdc: number;
+    this_node: boolean;
+    name: string | null;
+  }[];
+};
 export type Passkey = {
   id: string;
   site: string;
@@ -505,6 +523,12 @@ export type Wallet = {
   pricing: Pricing;
   split: Split;
 };
+export type WalletGrant = {
+  wallet: string;
+  settlement: string;
+  deposit_usdc: number;
+  calls: { to: string; data: string; what: string }[];
+};
 export type Whoami = { agent: string; address: string; node: string };
 
 // ---- the agent API ----
@@ -663,6 +687,10 @@ export interface OwnerCommandTypes {
     args: { index: number };
     result: Agent;
   };
+  agent_set_cap: {
+    args: { index: number; cap_usdc: number };
+    result: Agent;
+  };
   agents_list: {
     args: Record<string, never>;
     result: Agent[];
@@ -738,6 +766,10 @@ export interface OwnerCommandTypes {
   download_browser: {
     args: Record<string, never>;
     result: Browsers;
+  };
+  earn_from_use: {
+    args: { on: boolean; budget_unb?: number | null };
+    result: Earning;
   };
   entries: {
     args: { site?: string };
@@ -826,6 +858,10 @@ export interface OwnerCommandTypes {
   node_info: {
     args: Record<string, never>;
     result: NodeInfo;
+  };
+  owner_nodes: {
+    args: Record<string, never>;
+    result: OwnerNodes;
   };
   passkey_enrol: {
     args: { site: string; cdp?: string | null; minutes?: number | null };
@@ -1009,6 +1045,18 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: Wallet;
   };
+  wallet_export: {
+    args: { passphrase: string };
+    result: KeyBackup;
+  };
+  wallet_grant: {
+    args: Record<string, never>;
+    result: WalletGrant;
+  };
+  wallet_import: {
+    args: { backup: string; passphrase: string };
+    result: Restored;
+  };
   wallet_phrase: {
     args: Record<string, never>;
     result: string;
@@ -1034,7 +1082,7 @@ export type OwnerArgs<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C][
 export type OwnerResult<C extends keyof OwnerCommandTypes> = OwnerCommandTypes[C]["result"];
 
 /** The commands the web window's page may send, and those it sends only once the owner says yes to a question. */
-export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", node_info: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
+export const OWNER_WEB = { activity: "sent", advance_day: "sent", agent_create: "sent", agent_revoke: "sent", agent_set_cap: "asked", agents_list: "sent", agents_spend: "sent", backing: "sent", board: "sent", browsers: "sent", call_route: "sent", chain_status: "sent", check_route: "sent", choose_browser: "sent", claim_now: "sent", collect_delegation: "sent", collect_pool: "sent", delegate: "sent", delegation: "sent", delete_route: "sent", delist_all: "sent", delist_route: "sent", deposit: "sent", download_browser: "sent", earn_from_use: "sent", entries: "sent", faucet: "sent", forget_session: "sent", fraud_close: "sent", fraud_commit: "never", fraud_reveal: "never", funding: "sent", hands: "sent", hands_give_back: "sent", hands_input: "sent", hands_stop: "sent", hands_watch: "sent", hold_route: "sent", identity: "sent", import_session: "never", link_message: "sent", link_start: "sent", link_status: "sent", link_wallet: "sent", list_route: "sent", mark_broken: "sent", node_info: "sent", owner_nodes: "sent", passkey_enrol: "never", passkey_never: "never", passkey_remove: "never", passkey_use: "never", passkeys: "never", post_bond: "sent", register_backers: "sent", release_route: "sent", request_unbond: "sent", request_withdraw: "sent", restart: "sent", routes: "sent", routes_on_chain: "sent", save_settings: "sent", sessions: "sent", set_commission: "sent", set_pricing: "sent", settings: "sent", share_route: "sent", share_status: "sent", sites: "sent", stake_route: "sent", unbond: "sent", undelegate: "sent", unlink: "sent", unstake_route: "sent", update_now: "sent", update_status: "sent", vault_add: "sent", vault_code: "sent", vault_import: "sent", vault_list: "sent", vault_remove: "sent", vault_reveal: "asked", vault_rotate: "sent", vote_commit: "never", vote_reveal: "never", wallet: "sent", wallet_export: "asked", wallet_grant: "sent", wallet_import: "asked", wallet_phrase: "asked", wallet_restore: "asked", withdraw: "sent", withdraw_exit: "sent", withdraw_vested: "sent" } as const satisfies Record<keyof OwnerCommandTypes, "sent" | "asked" | "never">;
 
 /**
  * Every owner command as a typed method, each sending `POST /owner/{command}` through `command`. `UnbrowseOwner`
@@ -1063,6 +1111,11 @@ export abstract class OwnerCommands {
   /** Revokes an agent key here at once, then on the chain. */
   revokeAgent(index: number): Promise<Agent> {
     return this.command<OwnerResult<"agent_revoke">>("agent_revoke", { index });
+  }
+
+  /** Sets what an agent key may spend an epoch, in USDC, under Advanced: the node keeps it at every renewal and grants it on the chain at once. The node's own key starts at 5 USDC an epoch (agent.key_cap). */
+  setAgentCap(index: number, capUsdc: number): Promise<Agent> {
+    return this.command<OwnerResult<"agent_set_cap">>("agent_set_cap", { index, cap_usdc: capUsdc });
   }
 
   /** The agent keys made on this node. */
@@ -1158,6 +1211,11 @@ export abstract class OwnerCommands {
   /** Starts downloading Chrome for Testing for the node; a browser event says when it ends. */
   downloadBrowser(): Promise<Browsers> {
     return this.command<OwnerResult<"download_browser">>("download_browser");
+  }
+
+  /** Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks. */
+  earnFromUse(on: boolean, budgetUnb?: number | null): Promise<Earning> {
+    return this.command<OwnerResult<"earn_from_use">>("earn_from_use", { on, budget_unb: budgetUnb });
   }
 
   /** Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's. */
@@ -1268,6 +1326,11 @@ export abstract class OwnerCommands {
   /** The node's name, its version, the port it answers on and whether it is a dev build. */
   nodeInfo(): Promise<NodeInfo> {
     return this.command<OwnerResult<"node_info">>("node_info");
+  }
+
+  /** The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked. */
+  ownerNodes(): Promise<OwnerNodes> {
+    return this.command<OwnerResult<"owner_nodes">>("owner_nodes");
   }
 
   /** Keeps the next passkey a site makes for some minutes, in the node's browser for it or in another one at a DevTools address. */
@@ -1458,6 +1521,21 @@ export abstract class OwnerCommands {
   /** The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split. */
   wallet(): Promise<Wallet> {
     return this.command<OwnerResult<"wallet">>("wallet");
+  }
+
+  /** An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. */
+  walletExport(passphrase: string): Promise<KeyBackup> {
+    return this.command<OwnerResult<"wallet_export">>("wallet_export", { passphrase });
+  }
+
+  /** One wallet owning several nodes (spec §76.1): the calls the owner's wallet sends so this node's agent keys pay from the wallet's deposit, one authorizeAgent each at the key's cap and expiry, and the wallet's deposit. The node can't send them, since a grant is the wallet's own; once the chain has them, the node's vouchers name the wallet as payer. */
+  walletGrant(): Promise<WalletGrant> {
+    return this.command<OwnerResult<"wallet_grant">>("wallet_grant");
+  }
+
+  /** Brings back the key an encrypted backup holds, opened with its passphrase, on this machine or a new one, keeping the key it replaces. Sign in again after: a sign-in names the key it was made for. */
+  walletImport(backup: string, passphrase: string): Promise<Restored> {
+    return this.command<OwnerResult<"wallet_import">>("wallet_import", { backup, passphrase });
   }
 
   /** The root key as 24 words, for the owner to write down and keep off this machine. */

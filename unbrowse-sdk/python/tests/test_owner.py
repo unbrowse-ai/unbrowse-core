@@ -22,11 +22,21 @@ MANIFEST = Path(__file__).resolve().parents[3] / "unbrowse-node" / "agent-api.js
 
 SETTINGS = {"map_while_browsing": True, "hold_routes": False, "signed_in_calls": True, "paused": False, "api_port": 7788, "storage_gb": 4, "excluded": [], "share_routes": "used"}
 
+def _earn(a):
+    """As the node does: on needs a budget above 0, which it never picks."""
+    budget = a.get("budget_unb")
+    if a["on"] and not (isinstance(budget, (int, float)) and budget > 0):
+        raise Refused(400, "Earn from routes I use needs a budget: the most UNB of your bond the node may stake (budget_unb, above 0).")
+    SETTINGS["auto_stake_unb"] = budget if a["on"] else 0
+    return {"budget_unb": SETTINGS["auto_stake_unb"], "risk": "a fraud proof can take it"}
+
+
 COMMANDS = {
     "node_info": lambda a: {"name": "lewis-mac", "version": "0.1.0", "api_port": 7788, "dev": True},
     "identity": lambda a: {"address": "0x1234567890AbcdEF1234567890aBcdef12345678", "created": False},
     "settings": lambda a: SETTINGS,
     "save_settings": lambda a: a["settings"],
+    "earn_from_use": lambda a: _earn(a),
     "activity": lambda a: [{"at": 1, "who": "claude", "site": "hn.algolia.com", "what": f"limit {a.get('limit', 'none')}", "kind": "call", "result": "passed", "ms": 212, "unb": None, "tx": None, "note": None}],
     "agent_create": lambda a: {"agent": {"index": 3, "name": a["name"], "address": "0xabc", "cap_unb": a["cap_unb"], "expires": 9, "created": 1, "revoked": False, "tx": None}, "setup": "UNBROWSE_AGENT_TOKEN=…"},
     "vault_add": lambda a: {"site": a["site"], "account": a["account"], "kind": a["kind"], "counter": 0, "created": 1, "code": False},
@@ -185,8 +195,17 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(last()["body"], {"settings": dict(s, paused=True)})
         self.assertEqual(o.set_max_fetch(0.2)["max_fetch_usdc"], 0.2)
         self.assertEqual(last()["body"], {"settings": dict(s, max_fetch_usdc=0.2)})
+
+    def test_earn_from_routes_i_use_needs_a_budget_and_the_node_never_picks_one(self):
+        o = self.owner()
+        with self.assertRaises(UnbrowseError) as e:
+            o.earn_from_use(True)
+        self.assertIn("needs a budget", e.exception.message)
+        with self.assertRaises(UnbrowseError):
+            o.set_auto_stake(None)
         self.assertEqual(o.set_auto_stake(5000)["auto_stake_unb"], 5000)
-        self.assertEqual(last()["body"], {"settings": dict(s, auto_stake_unb=5000)})
+        self.assertIn({"on": True, "budget_unb": 5000}, [r["body"] for r in SEEN])
+        self.assertEqual(o.set_auto_stake(0)["auto_stake_unb"], 0)
 
     def test_the_nodes_address_reads_from_its_identity(self):
         self.assertEqual(self.owner().address(), "0x1234567890AbcdEF1234567890aBcdef12345678")
