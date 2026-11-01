@@ -259,11 +259,30 @@ existing public pool, and refuses to deploy its own, to seed a pool, or to stand
 `existing.<usdc|unb|pool>` (`chain::network_file`). The deploy refuses while the shipped `arc-mainnet.json` names
 either.
 
+UNB trades in a Uniswap v4 pool, which has no address of its own: it is a key inside one PoolManager. For that pool,
+name UNB and the pool's key instead of `_POOL`. The deploy reads the key from the manager before sending anything,
+deploys the adapter `V4UnbPool` over it (`unbrowse-settlement/src/lean/V4UnbPool.sol`), and builds Settlement on the
+adapter. All six `_V4_*` variables are needed, or none:
+
 ```sh
-export UNBROWSE_ARC_MAINNET_POOL=<UNB's existing pool on Arc mainnet>
+export UNBROWSE_ARC_MAINNET_UNB=<UNB on Arc mainnet>
+export UNBROWSE_ARC_MAINNET_V4_MANAGER=<the v4 PoolManager>
+export UNBROWSE_ARC_MAINNET_V4_HOOK=<the pool key's hook>
+export UNBROWSE_ARC_MAINNET_V4_FEE=0x800000          # the key's fee: 0x800000 when the hook sets it
+export UNBROWSE_ARC_MAINNET_V4_TICK_SPACING=<the key's tick spacing>
+export UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS=<what the hook takes of a buy's USDC, rounded up, in basis points>
+export UNBROWSE_ARC_MAINNET_V4_LP_FEE=<the LP fee a buy swaps at, in pips>
 unbrowse-node chain arc-mainnet
 unbrowse-node chain deploy
 ```
+
+The adapter's quotes step v4's swap math over the pool's ticks as a view, and are checked to the unit against real
+buys on a fork of Arc mainnet (`V4UnbPool.t.sol`, and `a_mainnet_deploy_builds_settlement_on_unbs_v4_pool`, both
+reading these variables and `UNBROWSE_ARC_MAINNET_RPC`). The hook's buy fee and the LP fee are fixed in the adapter
+at deploy. If the hook later charges more, a buy pays under its quote and Settlement's minimum out refuses it: the
+claim goes on without the swap and no USDC is lost, but no swap goes through until a new deployment. Check both
+against a buy on a fork right before deploying. For a pool that already speaks `IUnbPool`, name it with
+`UNBROWSE_ARC_MAINNET_POOL` instead.
 
 The deployer needs real USDC for the gas. Nothing is minted or seeded. Mainnet is not deployed yet.
 
@@ -507,8 +526,8 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 
 1. Fix npm publishing first (§10), so a mainnet node can be updated.
 2. Fund the deployer with real USDC for the gas.
-3. Set `UNBROWSE_ARC_MAINNET_POOL` (and `UNBROWSE_ARC_MAINNET_UNB`) to UNB's existing pool on the deploying machine,
-   then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
+3. Set `UNBROWSE_ARC_MAINNET_UNB` and the `UNBROWSE_ARC_MAINNET_V4_*` variables to UNB's v4 pool on the deploying
+   machine (§3), check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
    pool or USDC, or to seed a pool (`chain::mainnet_guard`, §3).
 4. Put the printed file in `unbrowse-node/app/networks/arc-mainnet.json`.
 5. Landing: nothing to change for the deploy.

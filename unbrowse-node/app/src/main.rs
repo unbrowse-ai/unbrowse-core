@@ -282,7 +282,7 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     let started = run::CallEvent::start(&route, "You", None);
     node.events.emit("call", &started);
     let frames = api::heal_frames(node, &id);
-    let r = tokio::task::spawn_blocking(move || run::call_watched(route, &inputs, "You", Some(frames))).await.map_err(|e| e.to_string());
+    let r = tokio::task::spawn_blocking(move || run::call_watched(route, &inputs, "You", Some(frames), &[unbrowse_learn::fields::ALL.to_string()])).await.map_err(|e| e.to_string());
     let r = r.and_then(|r| r);
     node.events.emit("call", match &r {
         Ok(res) => started.end(res, None),
@@ -909,7 +909,7 @@ async fn run_check_through_with(node: &Arc<Node>, id: &str, through: alloy::prim
         .ok_or("no agent key to pay with: make one first")?;
     // The entry's signed listing: the check carries it, and the fetch pays at least the price it lists.
     let listed = share::listing_of(node, through).await?;
-    let ran = api::call_entry(node, &a, &entry, inputs, "", true).await.map_err(|(_, m)| m)?;
+    let ran = api::call_entry(node, &a, &entry, inputs, "", true, Vec::new()).await.map_err(|(_, m)| m)?;
     // A use that failed is a failed line, never a check: say so rather than answer a check with nothing claimed.
     if ran["ok"] == serde_json::Value::Bool(false) {
         return Err(format!("the check's call failed, so it checked nothing: {}", ran["error"].as_str().unwrap_or("the route failed")));
@@ -1353,10 +1353,21 @@ async fn board(node: St<'_>) -> Result<Vec<chain::BoardRow>, String> {
 /// `unbrowse-node agent new <name> [cap_unb] [days]`: a key for an agent on a machine where no
 /// one clicks Wallet, made from the same root key and authorised on the chain the same way. Prints the setup once.
 fn agent_new(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: unbrowse-node agent new <name> [cap_usdc, 5 by default] [days]";
     let Some(name) = args.first() else {
-        eprintln!("usage: unbrowse-node agent new <name> [cap_usdc, 5 by default] [days]");
+        eprintln!("{USAGE}");
         return 2;
     };
+    // A word that starts like a flag is one (`--help`), never a key's name: no key is made for it.
+    if name.starts_with('-') {
+        let help = matches!(name.as_str(), "--help" | "-h");
+        if help {
+            println!("{USAGE}");
+        } else {
+            eprintln!("{name} is not a name: {USAGE}");
+        }
+        return if help { 0 } else { 2 };
+    }
     let num = |i: usize, d: f64| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
     let (cap, days) = (num(1, agents::AUTO_CAP_USDC), num(2, 30.0) as u64);
     let keys = match root_store() {
@@ -2770,6 +2781,12 @@ pub async fn top_up(n: &Node) -> bool {
 #[cfg(feature = "antithesis-coverage")]
 use antithesis_instrumentation as _;
 
+/// The words `main` runs a command for, in the order it checks them.
+const NODE_COMMAND_WORDS: [&str; 22] = [
+    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "network", "auto-stake", "max-fetch", "chain",
+    "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "--help",
+];
+
 fn main() {
     // Registers the harness's assertion catalog before anything can reach an assertion.
     #[cfg(feature = "antithesis")]
@@ -2840,6 +2857,21 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("reports") {
         std::process::exit(report::cli(&args[2..]));
+    }
+    // Started with no words, it runs the node. Anything else is a command it doesn't have, or a request for help:
+    // neither starts a node (a second one, behind the one already serving, fights it for the port).
+    if let Some(word) = args.get(1) {
+        let help = matches!(word.as_str(), "--help" | "-h" | "help");
+        let out = format!(
+            "usage: unbrowse-node            run the node (the app starts it)\n       unbrowse-node <command> …  one of: {}\n",
+            NODE_COMMAND_WORDS.join(", ")
+        );
+        if help {
+            print!("{out}");
+            std::process::exit(0);
+        }
+        eprint!("unbrowse-node: no command {word:?}\n{out}");
+        std::process::exit(2);
     }
     // A newer release unpacked here runs instead of this one.
     update::run_newest();

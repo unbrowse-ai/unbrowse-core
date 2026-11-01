@@ -559,6 +559,11 @@ fn browsed(session: &str, site: &str) {
 /// it once no other session has a tab there.
 pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Result<String, String> {
     let (site, opened) = site_for(args, site, session)?;
+    // An ask on a site whose browser has gone has no page for the owner to act on: it would lock every agent out of
+    // the site until it lapsed. Opening the page again ends it (the asker hears no_answer) and starts afresh.
+    if args.first().is_some_and(|c| c == "open") && !crate::hands::held(&site) && cdp_of(&site).is_none() {
+        crate::hands::answer(&site, crate::hands::Answer::NoAnswer);
+    }
     // The owner has the page: it is theirs until they give it back.
     if let Some(why) = crate::hands::busy(&site) {
         return Err(why);
@@ -1677,6 +1682,19 @@ mod tests {
         assert!(refused.contains("waiting on the owner"), "{refused}");
         crate::hands::answer("busy.example", crate::hands::Answer::Done);
         assert_eq!(held.block_on(waiting).unwrap(), crate::hands::Answer::Done);
+    }
+
+    /// An ask left on a site whose browser has gone doesn't lock the site: opening its page again ends the ask.
+    #[test]
+    fn opening_a_closed_site_ends_an_ask_with_no_page() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let waiting = rt.spawn(crate::hands::ask("gone.example", None, "sign in", "agent", std::time::Duration::from_secs(30), None, |_| {}));
+        while !crate::hands::asks().iter().any(|a| a.site == "gone.example") {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = act(&args(&["open", "https://gone.example/"]), Some("gone.example"), "agent", "1:");
+        assert_eq!(rt.block_on(waiting).unwrap(), crate::hands::Answer::NoAnswer);
+        assert!(crate::hands::busy("gone.example").is_none());
     }
 
     #[test]

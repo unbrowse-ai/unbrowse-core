@@ -1,7 +1,7 @@
 //! `unb`: the node from a shell, for agents and scripts. It talks to the node app's local API with an agent's token
 //! (`UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN`, both from the setup the app shows when it makes the key).
 //!
-//!   unb do <goal words...> [--url <page>] [name=value ...]
+//!   unb do <goal words...> [--url <page>] [name=value ...] [--fields <path,path> | --fields '*']
 //!                                           what you want: the route that does it, or one learned from the page
 //!   unb search [words]                      routes this node knows
 //!   unb call <route id> [name=value ...]
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
     // reaches no one, so the token never leaves for it.
     let Some(req) = request(&args) else {
-        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
+        eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb search [words] | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
     let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(330)).build().expect("client");
@@ -99,8 +99,8 @@ fn request(args: &[String]) -> Option<Req> {
         }
         Some("search") => Req::Get("/v1/routes".into(), Some(args[1..].join(" "))),
         Some("do") if args.len() >= 2 => {
-            let (goal, url, inputs) = parts(&args[1..]);
-            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "session": env_session() }))
+            let (goal, url, inputs, fields) = parts(&args[1..]);
+            Req::Post("/v1/do".into(), json!({ "goal": goal.join(" "), "url": url.unwrap_or_default(), "inputs": inputs, "session": env_session(), "fields": fields }))
         }
         Some("report") if args.len() >= 2 => {
             let mut body = serde_json::Map::new();
@@ -127,8 +127,8 @@ fn request(args: &[String]) -> Option<Req> {
             Req::Post("/v1/report".into(), Value::Object(body))
         }
         Some("call") if args.len() >= 2 => {
-            let (_, _, inputs) = parts(&args[2..]);
-            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs }))
+            let (_, _, inputs, fields) = parts(&args[2..]);
+            Req::Post(format!("/v1/routes/{}/call", args[1]), json!({ "inputs": inputs, "fields": fields }))
         }
         _ => return None,
     })
@@ -157,7 +157,8 @@ fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(
     }
 }
 
-/// A command's words: the plain ones (a goal), `--url <page>` and `name=value` inputs. An older script's
+/// A command's words: the plain ones (a goal), `--url <page>`, `name=value` inputs and `--fields <path,path>` (the
+/// answer's fields to get besides the defaults, or `*` for all of it). An older script's
 /// `--pays-usd <dollars>` is read past, never taken for goal words: the node no longer asks what a call pays.
 /// The browsing session `UNB_SESSION` names: each has its own tab of a site's browser on the node, so scripts browsing
 /// the same site at once each keep their own page. None names the key's own.
@@ -165,8 +166,8 @@ fn env_session() -> String {
     std::env::var("UNB_SESSION").unwrap_or_default()
 }
 
-fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>) {
-    let (mut words, mut url, mut inputs) = (Vec::new(), None, serde_json::Map::new());
+fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<String, Value>, Vec<String>) {
+    let (mut words, mut url, mut inputs, mut fields) = (Vec::new(), None, serde_json::Map::new(), Vec::new());
     let mut rest = args.iter();
     while let Some(a) = rest.next() {
         if a == "--pays-usd" {
@@ -174,13 +175,15 @@ fn parts(args: &[String]) -> (Vec<String>, Option<String>, serde_json::Map<Strin
             eprintln!("--pays-usd is no longer used: the node pays a route's fee itself, up to its owner's per-fetch maximum");
         } else if a == "--url" {
             url = rest.next().cloned();
+        } else if a == "--fields" {
+            fields.extend(rest.next().map(|f| f.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>()).unwrap_or_default());
         } else if let Some((k, v)) = a.split_once('=') {
             inputs.insert(k.to_string(), json!(v));
         } else {
             words.push(a.clone());
         }
     }
-    (words, url, inputs)
+    (words, url, inputs, fields)
 }
 
 /// Derive agent `index`'s token from the root key in the Keychain and hand it straight to `claude mcp add`, so the
