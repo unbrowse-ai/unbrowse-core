@@ -22,6 +22,7 @@ mod leak;
 mod learn;
 mod listing;
 mod link;
+mod money;
 mod network;
 mod owner_nodes;
 mod earnings;
@@ -1507,6 +1508,42 @@ fn browser_cli(args: &[String]) -> i32 {
 
 /// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`), each with what is vesting,
 /// withdrawable, withdrawn, withheld into the bond, still to collect and held.
+/// `unbrowse-node money`: the balance in dollars, what agents can spend, what starts the node, each agent's daily
+/// limit, earnings, and where to add funds (`money`).
+fn money_cli() -> i32 {
+    match owner_call("money", serde_json::json!({})) {
+        Ok(v) => {
+            let s = |k: &serde_json::Value| k.as_str().unwrap_or("0.00").to_string();
+            match v["payments"].as_str() {
+                Some("not_open") => println!("Payments aren't open on this network yet."),
+                Some("offline") => println!("Payments offline: the node can't reach the network now; it tries again by itself."),
+                Some("starting") => println!("Starting: the node is still connecting to the network."),
+                _ => {
+                    let test = if v["payments"] == "test" { " (test mode)" } else { "" };
+                    println!("Balance: ${}{test}", s(&v["balance"]));
+                    println!("Available to spend: ${}", s(&v["available_to_spend"]));
+                    if s(&v["needed_to_start"]) != "0.00" {
+                        println!("Add ${} to start.", s(&v["needed_to_start"]));
+                    }
+                }
+            }
+            for a in v["agents"].as_array().into_iter().flatten() {
+                println!("  {}: ${} of a ${} daily limit spent today", a["name"].as_str().unwrap_or_default(), s(&a["spent_today"]), s(&a["daily_limit"]));
+            }
+            let e = &v["earnings"];
+            println!("Earnings: ${} available, ${} on hold; security hold {} UNB points", s(&e["available"]), s(&e["on_hold"]), s(&e["security_hold"]));
+            if let Some(url) = v["add_funds_url"].as_str() {
+                println!("Add funds: {url}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn earnings_cli() -> i32 {
     match owner_call("earnings", serde_json::json!({})) {
         Ok(v) => {
@@ -2659,6 +2696,7 @@ async fn join_peers(n: Arc<Node>, port: u16) {
                 tokio::select! {
                     _ = tokio::time::sleep(backoff(&mut wait)) => {}
                     _ = link::SIGNED_IN.notified() => wait = BOOT_RETRY,
+                    _ = FUNDED.notified() => wait = BOOT_RETRY,
                 }
             }
         }
@@ -2746,6 +2784,10 @@ async fn claim_loop(n: &Arc<Node>) {
     }
 }
 
+/// Woken when the node's own top-up deposits: a node that couldn't pay to register its identity (its first top-up)
+/// tries to join again at once, so the first top-up also registers it.
+pub static FUNDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Moves Settlement's USDC the wallet holds into the deposit while the deposit is below the owner's floor, at most once
 /// a pass, for an owner who holds USDC of their own. Whether it deposited. It does this even while the owner's wallet
 /// grants every key (spec §76.1): a key falls back to the node's own deposit whenever the wallet's can't cover a call
@@ -2756,6 +2798,7 @@ pub async fn top_up(n: &Node) -> bool {
     match chain::top_up(&n.chain, keys, s.deposit_floor_usdc, s.gas_reserve_usdc).await {
         Ok(Some(_)) => {
             let _ = n.events.emit("activity", ());
+            FUNDED.notify_waiters();
             true
         }
         Ok(None) => false,
@@ -2782,6 +2825,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
         std::process::exit(agent_new(&args[3..]));
+    }
+    if args.get(1).map(String::as_str) == Some("money") {
+        std::process::exit(money_cli());
     }
     if args.get(1).map(String::as_str) == Some("earnings") {
         std::process::exit(earnings_cli());

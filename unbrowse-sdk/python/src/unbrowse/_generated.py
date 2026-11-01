@@ -26,6 +26,11 @@ class Activity(TypedDict):
     note: Optional[str]
 
 
+class AddFunds(TypedDict):
+    url: str
+    opened: bool
+
+
 class _AgentRequired(TypedDict):
     index: int
     name: str
@@ -556,6 +561,39 @@ class Login(_LoginRequired, total=False):
 class LoginsResult(TypedDict):
     logins: List[Login]
     cards: List[Card]
+
+
+class Money(TypedDict):
+    balance: str
+    available_to_spend: str
+    needed_to_start: str
+    add_funds_url: Optional[str]
+    payments: Literal["test", "open", "not_open", "offline", "starting"]
+    parts: MoneyParts
+    agents: List[MoneyAgentsItem]
+    earnings: MoneyEarnings
+
+
+class MoneyAgentsItem(TypedDict):
+    index: int
+    name: str
+    daily_limit: str
+    spent_today: str
+    pays_from: Literal["node", "account"]
+
+
+class MoneyEarnings(TypedDict):
+    available: str
+    on_hold: str
+    security_hold: str
+
+
+class MoneyParts(TypedDict):
+    at_address: str
+    kept_for_fees: str
+    deposit: str
+    account_deposit: Optional[str]
+    signed: str
 
 
 class NetworkEntry(TypedDict):
@@ -1247,6 +1285,7 @@ def primitive_request(tool: str, args: Mapping[str, Any]) -> Tuple[str, str, Opt
 # What the web window's page may do with each command: send it, ask the owner first, or never.
 OWNER_WEB: Dict[str, str] = {
     "activity": "sent",
+    "add_funds": "sent",
     "advance_day": "sent",
     "agent_create": "sent",
     "agent_revoke": "sent",
@@ -1295,6 +1334,7 @@ OWNER_WEB: Dict[str, str] = {
     "link_wallet": "sent",
     "list_route": "sent",
     "mark_broken": "sent",
+    "money": "sent",
     "node_info": "sent",
     "owner_nodes": "sent",
     "passkey_enrol": "never",
@@ -1364,6 +1404,10 @@ class OwnerCommands:
     def activity(self, limit: Optional[int] = None) -> List[Activity]:
         """What happened on the node, the latest first: the last 200 lines unless limit says how many."""
         return self.command("activity", _args({}, limit=limit))
+
+    def add_funds(self) -> AddFunds:
+        """Opens the page that adds funds to this node in the owner's browser (card, Apple Pay or bank through Circle's Arc Onramp Kit, or USDC sent by hand), at the smallest top-up that starts it. The USDC lands at the node's address and the node deposits it itself. Answers the page and whether it opened."""
+        return self.command("add_funds")
 
     def advance_day(self) -> None:
         """Moves the devnet's clock one epoch forward."""
@@ -1556,6 +1600,10 @@ class OwnerCommands:
     def mark_broken(self, id: str, version: float) -> str:
         """Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers."""
         return self.command("mark_broken", {"id": id, "version": version})
+
+    def money(self) -> Money:
+        """Everything the Money screen shows, in dollars: one balance (USDC at the node's address, its deposit, and the owner's account deposit while it pays for this node's agents), what agents can spend now, the smallest top-up that starts the node, each agent's daily limit and what it spent today, earnings (available and on hold in USDC, the security hold in UNB points), and the page that adds funds. Sums are decimal strings."""
+        return self.command("money")
 
     def node_info(self) -> NodeInfo:
         """The node's name, its version, the port it answers on and whether it is a dev build."""
