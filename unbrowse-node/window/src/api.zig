@@ -22,6 +22,13 @@ pub const Net = struct {
     /// When the node was last started from here (seconds), so a node that is
     /// slow to come up is not started twice.
     spawned_at: std.atomic.Value(i64) = .init(0),
+    /// Whether the node the window reached was one it found running, not
+    /// one it started: a service's or a terminal's. Whoever started it brings
+    /// it back when it goes; a node started here then would take its port.
+    found: std.atomic.Value(bool) = .init(false),
+    /// When nothing first answered since the node was last reached (seconds;
+    /// 0 while it answers).
+    down_since: std.atomic.Value(i64) = .init(0),
 
     pub fn init(n: *Net, gpa: std.mem.Allocator, io: std.Io, home: []const u8, exe_dir: []const u8) !void {
         n.* = .{
@@ -78,6 +85,7 @@ pub const Net = struct {
                 },
                 error.Failed => return .{ .status = 0, .body = @constCast("The node's answer couldn't be read.") },
             };
+            n.up();
             return r;
         }
     }
@@ -122,10 +130,21 @@ pub const Net = struct {
         return .{ .status = @intFromEnum(res.status), .body = out.written() };
     }
 
+    /// The node answered: it is up, and, if the window never started one,
+    /// it is one the window found running.
+    pub fn up(n: *Net) void {
+        n.down_since.store(0, .release);
+        if (n.spawned_at.load(.acquire) == 0) n.found.store(true, .release);
+    }
+
     /// Starts `unbrowse-node` (beside this program, else on PATH) detached:
-    /// it outlives the window. At most once every ten seconds.
+    /// it outlives the window. At most once every ten seconds, never for a
+    /// node the window found running, and only once nothing has answered for
+    /// a few seconds (`mayStart`).
     pub fn startNode(n: *Net) void {
         const now = std.Io.Clock.real.now(n.io).toSeconds();
+        _ = n.down_since.cmpxchgStrong(0, now, .acq_rel, .acquire);
+        if (!mayStart(n.found.load(.acquire), now - n.down_since.load(.acquire))) return;
         const last = n.spawned_at.load(.acquire);
         if (now - last < 10) return;
         if (n.spawned_at.cmpxchgStrong(last, now, .acq_rel, .acquire) != null) return;
@@ -189,6 +208,7 @@ pub const Net = struct {
         try req.sendBodiless();
         var response = try req.receiveHead(&.{});
         if (response.head.status != .ok) return false;
+        n.up();
         on(ctx, "open", "");
         var tbuf: [64 * 1024]u8 = undefined;
         const r = response.reader(&tbuf);
@@ -217,6 +237,18 @@ pub const Net = struct {
     }
 };
 
+/// How long nothing must answer before the window starts a node: a service
+/// restarting its node has it back within that.
+pub const grace_s: i64 = 3;
+
+/// Whether the window may start a node, nothing having answered for
+/// `down_for_s`: never when the node it reached was one it found running (a
+/// service's or a terminal's; whoever started it brings it back, and a second
+/// node would take its port), and only after `grace_s`.
+pub fn mayStart(found: bool, down_for_s: i64) bool {
+    return !found and down_for_s >= grace_s;
+}
+
 fn field(line: []const u8, comptime name: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, line, name ++ ":")) return null;
     const v = line[name.len + 1 ..];
@@ -232,6 +264,30 @@ pub fn errorText(a: std.mem.Allocator, r: Reply) []const u8 {
     } else |_| {}
     if (r.body.len > 0) return r.body;
     return std.fmt.allocPrint(a, "The node answered {d}.", .{r.status}) catch "The node refused.";
+}
+
+test "a node the window found running is never started by it" {
+    // The window found a node up (a systemd service's), and it went away (`systemctl restart`): the service brings
+    // it back. A node started here would take its port, and the service's would crash-loop on "Address in use".
+    try std.testing.expect(!mayStart(true, 0));
+    try std.testing.expect(!mayStart(true, 3600));
+    // Nothing was running when the window came up: it starts one, once nothing has answered for a few seconds.
+    try std.testing.expect(!mayStart(false, 0));
+    try std.testing.expect(!mayStart(false, grace_s - 1));
+    try std.testing.expect(mayStart(false, grace_s));
+
+    var n: Net = undefined;
+    n.spawned_at = .init(0);
+    n.found = .init(false);
+    n.down_since = .init(5);
+    n.up();
+    try std.testing.expect(n.found.load(.acquire));
+    try std.testing.expectEqual(@as(i64, 0), n.down_since.load(.acquire));
+    // A node the window started itself is its own to start again.
+    n.found = .init(false);
+    n.spawned_at = .init(100);
+    n.up();
+    try std.testing.expect(!n.found.load(.acquire));
 }
 
 test "sse fields" {

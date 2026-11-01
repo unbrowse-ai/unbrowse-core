@@ -178,36 +178,11 @@ pub async fn fill(
         )
         .await?;
 
-    // Select all + delete to clear
-    client
-        .send_command_typed::<_, Value>(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: r#"function() {
-                    this.select && this.select();
-                    this.value = '';
-                    this.dispatchEvent(new Event('input', { bubbles: true }));
-                }"#
-                .to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    // Insert text (keyboard input dispatched at page level, use parent session_id)
-    client
-        .send_command_typed::<_, Value>(
-            "Input.insertText",
-            &InsertTextParams {
-                text: value.to_string(),
-            },
-            Some(session_id),
-        )
-        .await?;
+    // Clear it and type the value with a person's keys, so the page hears what typing makes (keydown, beforeinput,
+    // input, keyup): a framework that binds a field's model or its totals to any of them sees the new value.
+    // Keyboard input is dispatched at page level, so it takes the parent session_id.
+    clear_by_keys(client, session_id, &effective_session_id, &object_id).await?;
+    type_text_into_active_context(client, session_id, value, None).await?;
 
     Ok(())
 }
@@ -296,29 +271,76 @@ pub async fn type_text(
         .await?;
 
     if clear {
-        client
-            .send_command_typed::<_, Value>(
-                "Runtime.callFunctionOn",
-                &CallFunctionOnParams {
-                    function_declaration: r#"function() {
-                        this.select && this.select();
-                        this.value = '';
-                        this.dispatchEvent(new Event('input', { bubbles: true }));
-                    }"#
-                    .to_string(),
-                    object_id: Some(object_id),
-                    arguments: None,
-                    return_by_value: Some(true),
-                    await_promise: Some(false),
-                },
-                Some(&effective_session_id),
-            )
-            .await?;
+        clear_by_keys(client, session_id, &effective_session_id, &object_id).await?;
     }
 
     type_text_into_active_context(client, session_id, text, delay_ms).await
 }
 
+/// Selects what the focused field `object_id` holds and deletes it with Backspace, as a person clears a field. A field
+/// whose text survives the key (a page that refuses it) is cleared through its own value setter, with the input event
+/// deleting makes.
+async fn clear_by_keys(
+    client: &CdpClient,
+    session_id: &str,
+    effective_session_id: &str,
+    object_id: &str,
+) -> Result<(), String> {
+    let held = client
+        .send_command_typed::<_, Value>(
+            "Runtime.callFunctionOn",
+            &CallFunctionOnParams {
+                function_declaration: r#"function() {
+                    if (typeof this.select === 'function') { try { this.select(); } catch (e) {} }
+                    else if (this.isContentEditable) {
+                        const r = document.createRange();
+                        r.selectNodeContents(this);
+                        const s = getSelection();
+                        s.removeAllRanges();
+                        s.addRange(r);
+                    }
+                    return !!('value' in this ? this.value : this.textContent);
+                }"#
+                .to_string(),
+                object_id: Some(object_id.to_string()),
+                arguments: None,
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(effective_session_id),
+        )
+        .await?;
+    if held["result"]["value"].as_bool() != Some(true) {
+        return Ok(());
+    }
+    press_key(client, session_id, "Backspace").await?;
+    client
+        .send_command_typed::<_, Value>(
+            "Runtime.callFunctionOn",
+            &CallFunctionOnParams {
+                function_declaration: r#"function() {
+                    if (!('value' in this) || this.value === '') return;
+                    let p = Object.getPrototypeOf(this), d;
+                    while (p && !(d = Object.getOwnPropertyDescriptor(p, 'value'))) p = Object.getPrototypeOf(p);
+                    if (d && d.set) d.set.call(this, ''); else this.value = '';
+                    this.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
+                }"#
+                .to_string(),
+                object_id: Some(object_id.to_string()),
+                arguments: None,
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(effective_session_id),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Types `text` into whatever has focus, one key per character as a person types: each key's keyDown carries its
+/// text, so the page sees keydown, keypress, beforeinput, input and keyup, the events frameworks bind a field's model
+/// and its handlers to. A character with no key on a US layout (`char_to_key_info` gives it no code) is inserted as
+/// text (`Input.insertText`), which makes beforeinput and input only.
 pub async fn type_text_into_active_context(
     client: &CdpClient,
     session_id: &str,
@@ -328,8 +350,18 @@ pub async fn type_text_into_active_context(
     let delay = delay_ms.unwrap_or(0);
 
     for ch in text.chars() {
-        if matches!(ch, '\n' | '\r' | '\t') {
-            let (key, code, key_code) = char_to_key_info(ch);
+        let (key, code, key_code) = char_to_key_info(ch);
+        if key_code == 0 {
+            client
+                .send_command_typed::<_, Value>(
+                    "Input.insertText",
+                    &InsertTextParams {
+                        text: ch.to_string(),
+                    },
+                    Some(session_id),
+                )
+                .await?;
+        } else {
             let text_str = key_text(&key);
             client
                 .send_command_typed::<_, Value>(
@@ -360,19 +392,6 @@ pub async fn type_text_into_active_context(
                         windows_virtual_key_code: Some(key_code),
                         native_virtual_key_code: Some(key_code),
                         modifiers: None,
-                    },
-                    Some(session_id),
-                )
-                .await?;
-        } else {
-            // VS Code/Electron webviews reject repeated dispatchKeyEvent calls
-            // carrying printable `text`. Insert printable characters directly
-            // and reserve key events for controls like Enter and Tab.
-            client
-                .send_command_typed::<_, Value>(
-                    "Input.insertText",
-                    &InsertTextParams {
-                        text: ch.to_string(),
                     },
                     Some(session_id),
                 )

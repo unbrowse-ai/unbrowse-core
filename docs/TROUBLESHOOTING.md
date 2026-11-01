@@ -55,7 +55,10 @@ installing` means it is fetching it now: try again in a minute. See [guides/the-
 ## The node logs "port 7788: Address already in use"
 
 **Why.** Another node — often an older one still running — already serves `127.0.0.1:7788`. The new one exits; a
-supervisor may restart it every few seconds (watch for a climbing restart counter).
+supervisor may restart it every few seconds (watch for a climbing restart counter). A window from before the fix
+started its own node whenever the one it watched went away, so restarting a service left the window's node holding the
+port: it logs to `~/.unbrowse/node.log` (a service's node logs to the journal), and its parent is the service manager
+(`ps -o ppid`), not the service (`systemctl --user status` doesn't list it).
 
 **Fix.** As above: `pgrep -ax unbrowse-node`, stop the extra ones, keep one. To run two nodes on purpose (testing),
 give each its own `UNBROWSE_HOME` and port.
