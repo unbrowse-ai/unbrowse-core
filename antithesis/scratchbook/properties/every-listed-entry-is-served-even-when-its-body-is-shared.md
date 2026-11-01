@@ -47,7 +47,9 @@ entry, contributor are checked against that entry. A voucher for an entry whose 
 refused ("the voucher pays for an entry this node doesn't serve that body under"). `provide_all` announces each body
 once; `drop_cached` and the delist path keep a body and its record while another entry still serves it.
 
-Test: `share::tests::every_listed_entry_is_served_even_when_its_body_is_shared` (Anvil). Before the fix it failed with
-"route-lookup: the voucher pays for another entry". The fixture's `route-lookup` is a duplicate body of `route-cart`
+Test: `share::tests::a_body_listed_twice_is_one_entry_and_served_under_it` (Anvil). Before the fix it failed with
+"route-lookup: the voucher pays for another entry". Since Settlement v2 entries are bodies' (`Listings.entryIdOf`), so
+two listings of one body are one entry, and the test checks that instead (renamed from
+`every_listed_entry_is_served_even_when_its_body_is_shared`, 1 November 2026). The fixture's `route-lookup` is a duplicate body of `route-cart`
 again, and `parallel_driver_call` calls it (`call_lookup`), with `Sometimes` "an entry whose body another entry also
 lists was paid for and fetched".
