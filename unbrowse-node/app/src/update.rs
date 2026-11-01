@@ -75,6 +75,10 @@ pub struct Manifest {
     pub min_version: String,
     /// By machine (`darwin-arm64`, `linux-x64`, `win32-x64`, …).
     pub platforms: BTreeMap<String, Package>,
+    /// The browser add-on's package for each machine (`@unbrowse/browser-<machine>`), apart from the node's since the
+    /// browser became optional (`browsers.rs`). A release from before has none; a node from before reads past it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub browsers: BTreeMap<String, Package>,
 }
 
 /// A machine's package on npm and the sha512 of its tarball, as npm writes it (`sha512-<base64>`).
@@ -130,6 +134,9 @@ pub struct Targets {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Release {
     pub platforms: BTreeMap<String, Package>,
+    /// The browser add-on's package for each machine, as in the release's manifest ([`Manifest::browsers`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub browsers: BTreeMap<String, Package>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -807,6 +814,77 @@ pub fn check(reg: &str, builtin: &Root, running: &str, machine: &str, versions: 
     Ok(Checked { targets, channel, want: want_now, unpacked: Some((want, dir)) })
 }
 
+/// The browser add-on's package for `machine` in release `version`, fetched and checked: the package the update metadata
+/// names for that release (checked as an update is), else, for a release the metadata no longer names, the one its own
+/// manifest names (in `unbrowse` of that version, signed by the release key `key`). Either way the tarball's bytes are
+/// the ones the release signed for; anything else is refused.
+pub fn browser_tarball(reg: &str, builtin: &Root, key: &str, version: &str, machine: &str, versions: &Path, now: u64) -> Result<Vec<u8>, String> {
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|e| e.to_string())?;
+    let from_metadata = || -> Result<Option<Package>, String> {
+        let latest: Value = serde_json::from_slice(&get(&client, &format!("{reg}/{}/latest", escaped(METADATA_PACKAGE)), MAX_ANSWER)?)
+            .map_err(|e| format!("{METADATA_PACKAGE}: {e}"))?;
+        let v = latest["version"].as_str().ok_or_else(|| format!("npm's {METADATA_PACKAGE} has no version"))?.to_string();
+        let pkg = tarball(&client, reg, METADATA_PACKAGE, &v, None)?;
+        let targets = check_metadata(builtin, &|p| find_file(&pkg, p), versions, now)?;
+        Ok(targets.releases.get(version).and_then(|r| r.browsers.get(machine)).cloned())
+    };
+    let from_manifest = || -> Result<Package, String> {
+        let pkg = tarball(&client, reg, "unbrowse", version, None)?;
+        let m = find_file(&pkg, "manifest.json")?.ok_or_else(|| format!("unbrowse {version} carries no manifest"))?;
+        let sig = find_file(&pkg, "manifest.sig")?.ok_or_else(|| format!("unbrowse {version}'s manifest isn't signed"))?;
+        let m = verify(&m, String::from_utf8_lossy(&sig).trim(), key)?;
+        if m.version != version {
+            return Err(format!("unbrowse {version} carries the manifest of {}", m.version));
+        }
+        m.browsers.get(machine).cloned().ok_or_else(|| format!("release {version} has no browser for {machine}"))
+    };
+    let p = match from_metadata() {
+        Ok(Some(p)) => p,
+        Ok(None) | Err(_) => from_manifest()?,
+    };
+    tarball(&client, reg, &p.name, version, Some(&p.integrity))
+}
+
+/// An install that has the browser keeps it across an update into a release that carries none beside its node (the
+/// browser became an add-on, `browsers.rs`): the new release's browser package, fetched and checked against the
+/// targets, goes where the node keeps its add-on; if that fails, the program this node drives is copied there, so
+/// browsing works after the restart either way. An install with no browser gets none.
+fn carry_browser(reg: &str, targets: &Targets, version: &str, machine: &str, dir: &Path) {
+    let Some(node) = program(dir) else { return };
+    if node.with_file_name(crate::browsers::program_file()).is_file() {
+        return;
+    }
+    let Ok(have) = crate::browse::binary() else { return };
+    if crate::browsers::addon_version().as_deref() == Some(version) {
+        return;
+    }
+    let fetched = targets
+        .releases
+        .get(version)
+        .and_then(|r| r.browsers.get(machine))
+        .ok_or_else(|| format!("{version} names no browser for {machine}"))
+        .and_then(|p| {
+            let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|e| e.to_string())?;
+            tarball(&client, reg, &p.name, version, Some(&p.integrity))
+        })
+        .and_then(|tgz| crate::browsers::put_package(&tgz, version));
+    if let Err(e) = fetched {
+        eprintln!("update: {version}'s browser wasn't fetched ({e}); keeping this one's");
+        if let Err(e) = crate::browsers::put_program(&have, RUNNING) {
+            eprintln!("update: keeping the browser: {e}");
+        }
+    }
+}
+
+/// The browser add-on's package for this machine, of the release this node is.
+pub fn browser_package() -> Result<Vec<u8>, String> {
+    if !released() {
+        return Err("this node was built from source, so no release holds its browser: build it (cargo build --release in unbrowse-browser/cli) and run `unbrowse browser install --from <the program it built>`".into());
+    }
+    let machine = platform().ok_or("there is no released browser for this machine")?;
+    browser_tarball(&registry(), &builtin_root(), RELEASE_KEY, RUNNING, machine, &versions(), now())
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -823,6 +901,9 @@ pub fn check_now(node: Option<&crate::Node>) -> Result<Option<(String, PathBuf)>
     let machine = platform().ok_or("this machine has no released package")?;
     set(|s| s.checking = true);
     let r = check(&registry(), &builtin_root(), RUNNING, machine, &versions(), &place(node));
+    if let Ok(Checked { unpacked: Some((v, dir)), targets, .. }) = &r {
+        carry_browser(&registry(), targets, v, machine, dir);
+    }
     set(|s| {
         s.checking = false;
         match &r {
@@ -1280,7 +1361,7 @@ mod tests {
         let (k, public) = key();
         let builtin = builtin_root_of(&public);
         std::fs::create_dir_all(&home).unwrap();
-        let m = serde_json::to_vec(&Manifest { version: "13.4.0".into(), min_version: "13.1.0".into(), platforms: BTreeMap::new() }).unwrap();
+        let m = serde_json::to_vec(&Manifest { version: "13.4.0".into(), min_version: "13.1.0".into(), platforms: BTreeMap::new(), browsers: BTreeMap::new() }).unwrap();
         store::write_json(&home.join(KEPT), &unbrowse_files::KEPT_MANIFEST, &KeptManifest { manifest: hex::encode(&m), sig: hex::encode(k.sign(&m).to_bytes()) }).unwrap();
         assert_eq!(min_version_in(&builtin, &public, &home).as_deref(), Some("13.1.0"));
         // Targets saying 13.0.0 don't lower what the older release knew.
@@ -1294,6 +1375,81 @@ mod tests {
         // A half-written file beside the kept one changes nothing.
         std::fs::write(home.join(format!("{TRUST}.1.0.tmp")), b"{\"root\":\"7b").unwrap();
         assert_eq!(min_version_in(&builtin, &public, &home).as_deref(), Some("13.4.0"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The browser add-on of the release a node is comes checked: the package the update metadata names for that
+    /// release, else (a release the metadata no longer names) the one the release's own signed manifest names. Bytes
+    /// the release didn't sign, a manifest signed by another key, or a release with no browser are refused.
+    #[test]
+    fn the_browser_is_the_one_the_release_signed() {
+        let home = scratch("browser-pkg");
+        let versions = home.join("versions");
+        let (k, public) = key();
+        let builtin = builtin_root_of(&public);
+        let browser = tgz(&[("package/bin/agent-browser", b"the release's browser", 0o755)]);
+        let tampered = tgz(&[("package/bin/agent-browser", b"someone else's browser", 0o755)]);
+        let entry = json!({ "platforms": {}, "browsers": { "linux-x64": { "name": "@unbrowse/browser-linux-x64", "integrity": integrity(&browser) } } });
+        let files = metadata(&targets_json(1, "13.2.0", None, 0, None, json!({ "13.2.0": entry })), &k, 1, NOW + DAY, &k);
+
+        // Named by the metadata.
+        let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("@unbrowse/browser-linux-x64", "13.2.0", browser.clone())]);
+        assert_eq!(browser_tarball(&reg, &builtin, &public, "13.2.0", "linux-x64", &versions, NOW).unwrap(), browser);
+        let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("@unbrowse/browser-linux-x64", "13.2.0", tampered.clone())]);
+        assert!(browser_tarball(&reg, &builtin, &public, "13.2.0", "linux-x64", &versions, NOW).unwrap_err().contains("isn't the package the release made"));
+
+        // A release the metadata doesn't name: its own manifest, signed by the release key.
+        let manifest = |key: &SigningKey, browsers: Value| {
+            let m = serde_json::to_vec(&json!({ "version": "13.1.0", "min_version": "13.0.0", "platforms": {}, "browsers": browsers })).unwrap();
+            let sig = hex::encode(key.sign(&m).to_bytes());
+            tgz(&[("package/manifest.json", m.as_slice(), 0o644), ("package/manifest.sig", sig.as_bytes(), 0o644)])
+        };
+        let named = json!({ "linux-x64": { "name": "@unbrowse/browser-linux-x64", "integrity": integrity(&browser) } });
+        let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("unbrowse", "13.1.0", manifest(&k, named.clone())), ("@unbrowse/browser-linux-x64", "13.1.0", browser.clone())]);
+        assert_eq!(browser_tarball(&reg, &builtin, &public, "13.1.0", "linux-x64", &versions, NOW).unwrap(), browser);
+        let (other, _) = test_key(9);
+        let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("unbrowse", "13.1.0", manifest(&other, named)), ("@unbrowse/browser-linux-x64", "13.1.0", browser.clone())]);
+        assert!(browser_tarball(&reg, &builtin, &public, "13.1.0", "linux-x64", &versions, NOW).is_err(), "a manifest another key signed");
+        let reg = serve(vec![(METADATA_PACKAGE, "1.0.1", metadata_package(&files)), ("unbrowse", "13.1.0", manifest(&k, json!({})))]);
+        assert!(browser_tarball(&reg, &builtin, &public, "13.1.0", "linux-x64", &versions, NOW).unwrap_err().contains("no browser for linux-x64"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An install with the browser keeps it across an update into a release that carries none beside its node: the
+    /// new release's browser package when the targets name one, else a copy of the program it had. One without the
+    /// browser gets none.
+    #[test]
+    fn an_install_with_the_browser_keeps_it_across_an_update() {
+        let home = store::scratch_home("carry-browser");
+        let dir = home.join("versions/13.2.0");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/unbrowse-node"), b"the new node").unwrap();
+        let browser = tgz(&[(format!("package/bin/{}", crate::browsers::program_file()).as_str(), b"13.2.0's browser", 0o755)]);
+        let entry = json!({ "platforms": {}, "browsers": { "linux-x64": { "name": "@unbrowse/browser-linux-x64", "integrity": integrity(&browser) } } });
+        let targets: Targets = serde_json::from_value(targets_json(1, "13.2.0", None, 0, None, json!({ "13.2.0": entry }))).unwrap();
+        let alone: Targets = serde_json::from_value(targets_json(1, "13.2.0", None, 0, None, json!({ "13.2.0": { "platforms": {} } }))).unwrap();
+        let reg = serve(vec![("@unbrowse/browser-linux-x64", "13.2.0", browser)]);
+        let beside = std::env::current_exe().unwrap().with_file_name(crate::browsers::program_file());
+        if std::env::var_os("UNBROWSE_BROWSER").is_some() || beside.exists() {
+            return;
+        }
+
+        // No browser here (none installed, and the engine's own build counts only when it's there): none is fetched.
+        if crate::browse::binary().is_err() {
+            carry_browser(&reg, &targets, "13.2.0", "linux-x64", &dir);
+            assert!(!crate::browsers::addon_program().exists(), "an install without the browser gets none");
+        }
+        let src = home.join(crate::browsers::program_file());
+        std::fs::write(&src, b"13.1.0's browser").unwrap();
+        crate::browsers::put_program(&src, "13.1.0").unwrap();
+        // The targets name none for the new release: the program it had is kept.
+        carry_browser(&reg, &alone, "13.2.0", "linux-x64", &dir);
+        assert_eq!(std::fs::read(crate::browsers::addon_program()).unwrap(), b"13.1.0's browser");
+        // They name one: it comes checked.
+        crate::browsers::put_program(&src, "13.1.0").unwrap();
+        carry_browser(&reg, &targets, "13.2.0", "linux-x64", &dir);
+        assert_eq!(std::fs::read(crate::browsers::addon_program()).unwrap(), b"13.2.0's browser");
+        assert_eq!(crate::browsers::addon_version().as_deref(), Some("13.2.0"));
         let _ = std::fs::remove_dir_all(&home);
     }
 

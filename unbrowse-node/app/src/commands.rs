@@ -1073,7 +1073,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     // ---- the browser and updates ----
     OwnerCommand {
         name: "browsers",
-        description: "The browser the node walks and browses in, and the Chromium browsers on this machine it could use instead.",
+        description: "The browser the node walks and browses in, the Chromium browsers on this machine it could use instead, its browser program, and whether it has its browser (state) and fetches it when needed (fetch).",
         input: none,
         returns: || r("Browsers"),
         web: Web::Sent,
@@ -1138,7 +1138,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "download_browser",
-        description: "Starts downloading Chrome for Testing for the node; a browser event says when it ends.",
+        description: "Starts fetching what the node's browser lacks: its browser program, from the release the node is, and Chrome for Testing when there's no Chromium; a browser event says when it ends.",
         input: none,
         returns: || r("Browsers"),
         web: Web::Sent,

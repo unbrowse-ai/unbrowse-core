@@ -110,7 +110,22 @@ export type DoOptions = CallOptions & {
   url?: string;
   /** Values by the route's input names. They win over the url's query values. */
   inputs?: Record<string, string | number | boolean>;
+  /**
+   * Whether this may use the node's browser, which only learning a page and driving one need. `"auto"`, the default,
+   * is what the node has always done: the browser when the goal needs it, fetched first when the node lacks it and its
+   * owner lets it. `"if_present"`: only a browser the node has already, never fetched for this call. `"never"`: only a
+   * route, another contributor's route or a plain request. A goal that needs a browser this rules out (or that the
+   * node lacks) throws `BrowserMissingError`. A node from before this option can't honour `"never"`, so the client
+   * refuses to send it there rather than let that node open its browser.
+   */
+  browser?: BrowserUse;
 };
+
+/** How a call may use the node's browser (`DoOptions.browser`). */
+export type BrowserUse = "auto" | "if_present" | "never";
+
+/** The node's browser, as it reports it: `installing` while it fetches it. */
+export type BrowserState = "present" | "missing" | "installing";
 
 /** A route that was tried for the goal and failed, before the node learned from the page afresh. */
 export type RouteFailure = { routeId: string; error: string | null };
@@ -239,6 +254,23 @@ export type Whoami = {
   address: string;
   /** The node's name. */
   node: string;
+  /** Whether the node has its browser. Absent from a node from before the browser was optional. */
+  browser?: BrowserState;
+  /** Whether the node fetches its browser itself the first time a goal needs it. Absent from an older node. */
+  browserFetch?: boolean;
+};
+
+/** What the node can do now (`capabilities()`). */
+export type Capabilities = {
+  /**
+   * The node's browser: `present`, `missing`, `installing`, or `unknown` for a node from before the browser was
+   * optional (which always had one beside it, and fetched Chrome for Testing itself when it had none).
+   */
+  browser: BrowserState | "unknown";
+  /** Whether the node fetches the browser itself the first time a goal needs it. */
+  fetchesBrowser: boolean;
+  /** Whether the node takes `do`'s `browser` option, and so honours `"never"`. */
+  browserOption: boolean;
 };
 
 /** A saved login, offered as a reference. The node never hands out the value. */

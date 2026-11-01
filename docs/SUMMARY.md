@@ -32,6 +32,7 @@
 * [Learn a route while browsing](guides/learn-a-route.md)
 * [Sessions and passwords](guides/sessions-and-passwords.md)
 * [Updates and versions](guides/updates.md)
+* [The browser add-on](guides/the-browser.md)
 * [Troubleshooting](TROUBLESHOOTING.md)
 
 ## Reference

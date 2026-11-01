@@ -197,11 +197,12 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let client = RouteClient::new(route.graph.clone()).with_chrome_transport().with_egress(egress);
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
-        let mut client = client
-            .with_session_store(store::home().join("jars"))
-            .with_browser("in-process")
-            .with_cdp(crate::browse::cdp_of(&root_host))
-            .with_root(&route.root, &target.0, &target.1);
+        let client = client.with_session_store(store::home().join("jars"));
+        // A node with no Chromium calls the route as it is and answers what the site said: there is nothing to heal
+        // it with, and the engine left to pick one would find a browser the owner kept the node off.
+        crate::browsers::apply();
+        let client = if crate::browsers::current().is_some() { client.with_browser("in-process") } else { client };
+        let mut client = client.with_cdp(crate::browse::cdp_of(&root_host)).with_root(&route.root, &target.0, &target.1);
         if let Some(sink) = frames {
             client = client.with_frames(sink);
         }

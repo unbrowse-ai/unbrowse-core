@@ -30,6 +30,9 @@ class Cli(unittest.TestCase):
         self.assertEqual(route(["vault", "import", "export.csv"]), ("unbrowse-node", ["vault", "import", "export.csv"]))
         self.assertEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), ("unbrowse-node", ["session", "import", "github.com", "--from", "cookies.txt"]))
         self.assertEqual(route(["terms", "accept"]), ("unbrowse-node", ["terms", "accept"]))
+        # The browser add-on is the node's to fetch and keep.
+        self.assertEqual(route(["browser", "install"]), ("unbrowse-node", ["browser", "install"]))
+        self.assertEqual(route(["browser", "status"]), ("unbrowse-node", ["browser", "status"]))
         self.assertEqual(route(["network", "off"]), ("unbrowse-node", ["network", "off"]))
         self.assertEqual(route(["share", "all"]), ("unbrowse-node", ["share", "all"]))
         self.assertEqual(route(["sign-in"]), ("unbrowse-node", ["sign-in"]))

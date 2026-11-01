@@ -212,7 +212,9 @@ jobs:
           trap 'hdiutil detach "$mount"' EXIT
           test "$(readlink "$mount/Applications")" = /Applications
           codesign --verify --strict "$mount/Unbrowse.app"
-          for p in unbrowse-window unbrowse-node unb agent-browser; do test -x "$mount/Unbrowse.app/Contents/MacOS/$p"; done
+          for p in unbrowse-window unbrowse-node unb; do test -x "$mount/Unbrowse.app/Contents/MacOS/$p"; done
+          # The browser is an add-on the node fetches when a goal first needs it: the app doesn't carry it.
+          test ! -e "$mount/Unbrowse.app/Contents/MacOS/agent-browser"
           ls -l dist
 
       - if: ${{ !startsWith(matrix.platform, 'darwin') }}
@@ -269,8 +271,12 @@ jobs:
       - name: Pack each machine's programs
         run: |
           sh .github/scripts/pack-platforms.sh "$VERSION" programs dist
-          # Every machine made it into the packages.
-          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do test -f "dist/unbrowse-$p-$VERSION.tgz"; done
+          # Every machine made it into the packages, and each has its browser add-on apart from them.
+          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
+            test -f "dist/unbrowse-$p-$VERSION.tgz"
+            test -f "dist/unbrowse-browser-$p-$VERSION.tgz"
+            if tar -tzf "dist/unbrowse-$p-$VERSION.tgz" | grep -q 'agent-browser'; then echo "::error::@unbrowse/$p carries the browser"; exit 1; fi
+          done
       # The release key is in this step alone, and only for a release of main: a pull request's run never sees it, and
       # the environment keeps it from any other branch's run.
       - name: Sign the manifest
@@ -349,13 +355,17 @@ jobs:
           **On a Mac, download the disk image:** [\`Unbrowse-macos-arm64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Unbrowse-macos-arm64.dmg)
           for Apple silicon, [\`Unbrowse-macos-x64.dmg\`](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Unbrowse-macos-x64.dmg)
           for Intel. Open it and drag Unbrowse onto Applications: the app holds the window, the node, \`unb\` and the
-          browser. $MAC_TRUST
+          browser program the node fetches when a goal first needs it. $MAC_TRUST
 
-          **\`unbrowse\`**, the app, the node, its browser, the agent skill and the client in one package:
+          **\`unbrowse\`**, the app, the node, the agent skill and the client in one package:
           \`npm install -g unbrowse\` (or \`pip install unbrowse-$VERSION-py3-none-<your machine>.whl\` from below), then
           \`unbrowse app\` opens the window and \`unbrowse start\` runs the node without it. npm fetches the programs for
           the machine it installs on: macOS (Apple silicon and Intel), Linux (x64 and arm64, glibc 2.35 or later) and
-          Windows (x64). \`unbrowse-$VERSION-py3-none-any.whl\` is the client alone, for any other machine.
+          Windows (x64). \`unbrowse-$VERSION-py3-none-any.whl\` is the client alone, for any other machine. No install
+          brings a browser or downloads Chrome: the node runs without one, and fetches its browser program
+          (\`@unbrowse/browser-<machine>\`, checked against this release's signature) and, when there's no Chromium,
+          Chrome for Testing the first time a goal needs them. \`unbrowse browser install\` fetches them now, and
+          \`unbrowse browser fetch off\` stops the node fetching them itself.
 
           **The programs alone**, for each machine:
           - macOS: \`Unbrowse-$VERSION-macos-<arch>.dmg\` is the disk image above, \`Unbrowse-$VERSION-macos-<arch>.zip\` the
@@ -366,8 +376,8 @@ jobs:
             \`~/.unbrowse/root.key\`, readable by its user alone.
           - Windows: \`unbrowse-$VERSION-windows-x64.zip\`, the same four programs (\`.exe\`).
 
-          The node browses in Chrome or another Chromium browser on the machine, and downloads Chrome for Testing when
-          there's none. It needs Foundry's Anvil (\`foundryup\`).
+          The node browses in Chrome or another Chromium browser on the machine, and downloads Chrome for Testing when a
+          goal first needs a browser and there's none. It needs Foundry's Anvil (\`foundryup\`).
 
           EOF
           gh release create "v$VERSION" * \

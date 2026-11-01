@@ -1,7 +1,16 @@
 //! Which browser the node walks and browses in. The owner's choice when there is one (`browser.json`), else the
 //! engine's own pick (the Chrome for Testing it downloaded, then a Chrome installed here), else any other Chromium
-//! browser installed here. With none at all, the node downloads Chrome for Testing through the engine
-//! (`agent-browser install`) when it starts.
+//! browser installed here. `UNBROWSE_SYSTEM_BROWSERS=0` keeps the node off the browsers installed here: it uses only
+//! the Chrome for Testing it downloaded.
+//!
+//! The browser is an add-on, never a part of the install: the node runs, searches, calls routes and answers its owner
+//! without one. Two parts make it: the browser program (`agent-browser`, which drives a page by hand) and a Chromium
+//! (which a walk launches through the engine the node links). A walk needs a Chromium; browsing by hand needs both. A
+//! node missing a part answers `browser_missing` ([`Missing`]), never a crash or a hang, and fetches the parts itself
+//! when its owner lets it (`fetch_browser`, on by default); `unbrowse browser install` does the same by hand
+//! ([`install`]). The program comes from the release this node is, checked against the release's signature
+//! (`update::browser_package`); the Chromium is Chrome for Testing, which the program downloads (its `install`
+//! command). Nothing is fetched when the node starts.
 //!
 //! A Chromium browser is read from the program itself, never from a list of names: it opens web links (it handles
 //! `http` and `https`) and carries Chromium, the engine that speaks DevTools. Safari and Firefox open links but
@@ -35,6 +44,12 @@ pub struct View {
     pub found: Vec<Found>,
     pub downloading: bool,
     pub download_error: Option<String>,
+    /// The browser program the node drives pages with, when it has one.
+    pub program: Option<String>,
+    /// The browser as agents see it ([`state`]): `present`, `missing` or `installing`.
+    pub state: &'static str,
+    /// Whether the node fetches the browser itself the first time something needs it (`fetch_browser`).
+    pub fetch: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -46,14 +61,26 @@ fn choice_file() -> PathBuf {
     store::home().join("browser.json")
 }
 
-/// The owner's choice, while that browser is still there.
+/// Whether the node may use the browsers installed on this machine: unless `UNBROWSE_SYSTEM_BROWSERS` is `0`, `off`,
+/// `false` or `no`, for a node that must never drive its owner's own Chrome (a server, a sandbox, a test). Off, it uses
+/// only the Chrome for Testing it downloaded.
+pub fn system_browsers() -> bool {
+    !std::env::var("UNBROWSE_SYSTEM_BROWSERS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The owner's choice, while that browser is still there (with the system's browsers off, only the Chrome for Testing
+/// the node downloaded counts).
 pub fn chosen() -> Option<String> {
     let c: Choice = store::read_json(&choice_file(), &unbrowse_files::BROWSER);
-    c.path.filter(|p| Path::new(p).is_file())
+    let downloaded = unbrowse_learn::mint::downloaded_chromium();
+    c.path.filter(|p| Path::new(p).is_file()).filter(|p| system_browsers() || downloaded.as_deref() == Some(Path::new(p)))
 }
 
 /// The browser the node uses now, if it has one.
 pub fn current() -> Option<String> {
+    if !system_browsers() {
+        return chosen().or_else(|| unbrowse_learn::mint::downloaded_chromium().map(|p| p.display().to_string()));
+    }
     chosen()
         .or_else(|| unbrowse_learn::mint::engine_chromium().map(|p| p.display().to_string()))
         .or_else(|| installed().into_iter().next().map(|f| f.path))
@@ -69,8 +96,11 @@ pub fn found() -> Vec<Found> {
     out
 }
 
-/// The Chromium browsers installed here, by name.
+/// The Chromium browsers installed here, by name: none while the system's browsers are off.
 fn installed() -> Vec<Found> {
+    if !system_browsers() {
+        return Vec::new();
+    }
     let mut out = programs();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.path == b.path);
@@ -257,12 +287,24 @@ struct Download {
 static DOWNLOAD: Mutex<Download> = Mutex::new(Download { running: false, error: None });
 
 pub fn view() -> View {
-    let d = DOWNLOAD.lock().unwrap();
-    View { using: current(), chosen: chosen(), found: found(), downloading: d.running, download_error: d.error.clone() }
+    let (downloading, download_error) = {
+        let d = DOWNLOAD.lock().unwrap();
+        (d.running, d.error.clone())
+    };
+    View {
+        using: current(),
+        chosen: chosen(),
+        found: found(),
+        downloading,
+        download_error,
+        program: crate::browse::binary().ok().map(|p| p.display().to_string()),
+        state: state(),
+        fetch: fetch_allowed(),
+    }
 }
 
-/// Downloads Chrome for Testing through the engine, on its own thread; the window hears `browser` when it starts and
-/// when it ends. A download already running is left to finish.
+/// Fetches what the browser lacks ([`install`]) on its own thread; the window hears `browser` when it starts and when
+/// it ends. A fetch already running is left to finish.
 pub fn download(node: Arc<crate::Node>) {
     {
         let mut d = DOWNLOAD.lock().unwrap();
@@ -273,21 +315,340 @@ pub fn download(node: Arc<crate::Node>) {
     }
     node.events.emit("browser", ());
     std::thread::spawn(move || {
-        let result = crate::browse::binary().and_then(|cli| {
-            let out = std::process::Command::new(cli).arg("install").output().map_err(|e| e.to_string())?;
-            if out.status.success() && unbrowse_learn::mint::downloaded_chromium().is_some() {
-                return Ok(());
-            }
-            let said = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).map(String::from);
-            Err(said.unwrap_or_else(|| "the download ended without a browser".into()))
-        });
-        if let Err(e) = &result {
-            eprintln!("browser: downloading Chrome for Testing failed: {e}");
+        let result = install(None);
+        match &result {
+            Ok(did) => did.iter().for_each(|l| eprintln!("browser: {l}")),
+            Err(e) => eprintln!("browser: fetching the browser failed: {e}"),
         }
         *DOWNLOAD.lock().unwrap() = Download { running: false, error: result.err() };
         apply();
         node.events.emit("browser", ());
     });
+}
+
+// ---- the browser add-on ----
+
+/// The browser program's file name on this machine.
+pub fn program_file() -> String {
+    format!("agent-browser{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Where the node keeps the browser add-on it installed: the program, and `version`, the release it came from (`local`
+/// for one the owner gave it). Under the node's home, so each node has its own.
+pub fn addon_dir() -> PathBuf {
+    store::home().join("addons").join("browser")
+}
+
+/// The browser program the node installed, where it is when it is.
+pub fn addon_program() -> PathBuf {
+    addon_dir().join(program_file())
+}
+
+/// The release the installed browser program came from.
+pub fn addon_version() -> Option<String> {
+    std::fs::read_to_string(addon_dir().join("version")).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Puts the browser program at `src` where the node keeps its add-on, as release `version`'s: copied whole and made
+/// runnable beside it, then moved into place, so a node looking meanwhile finds the one before or this one, never half
+/// of one.
+pub fn put_program(src: &Path, version: &str) -> Result<PathBuf, String> {
+    let dir = addon_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let part = dir.join(format!("{}.partial-{}", program_file(), std::process::id()));
+    std::fs::copy(src, &part).map_err(|e| format!("copying {}: {e}", src.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    let to = addon_program();
+    if let Err(e) = std::fs::rename(&part, &to) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", to.display()));
+    }
+    std::fs::write(dir.join("version"), format!("{version}\n")).map_err(|e| e.to_string())?;
+    Ok(to)
+}
+
+/// The same from a browser package (`@unbrowse/browser-<machine>`, a tarball as npm keeps it): its `bin/agent-browser`.
+pub fn put_package(tgz: &[u8], version: &str) -> Result<PathBuf, String> {
+    let stage = addon_dir().with_file_name(format!("browser.unpack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage);
+    let r = crate::update::unpack(tgz, &stage).and_then(|_| {
+        let program = [stage.join("bin").join(program_file()), stage.join(program_file())]
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| format!("the package holds no {}", program_file()))?;
+        put_program(&program, version)
+    });
+    let _ = std::fs::remove_dir_all(&stage);
+    r
+}
+
+/// Whether `path` is a package tarball rather than the program itself.
+fn is_package(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    name.ends_with(".tgz") || name.ends_with(".tar.gz")
+}
+
+/// That the program at `program` runs on this machine: it says its version.
+fn runs(program: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(program).arg("--version").output().map_err(|e| format!("{} doesn't run here: {e}", program.display()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("{} doesn't run here: it said {}", program.display(), String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// Fetches what the browser lacks and says what it did: the browser program, from `from` (the program itself, or its
+/// package's tarball) when given, else from the release this node is, checked against the release's signature
+/// (`update::browser_package`); then, when the node has no Chromium, Chrome for Testing, which the program downloads.
+/// A program the node has already (beside it, named by `UNBROWSE_BROWSER`, or installed before) is kept unless `from`
+/// names another. Blocking: a download takes a minute or more.
+pub fn install(from: Option<&Path>) -> Result<Vec<String>, String> {
+    let mut did = Vec::new();
+    match from {
+        Some(f) => {
+            let to = if is_package(f) {
+                put_package(&std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?, "local")?
+            } else {
+                put_program(f, "local")?
+            };
+            did.push(format!("the browser program from {} is {}", f.display(), to.display()));
+        }
+        None => match crate::browse::binary() {
+            Ok(p) => did.push(format!("the browser program is here already: {}", p.display())),
+            Err(_) => {
+                let to = put_package(&crate::update::browser_package()?, crate::update::RUNNING)?;
+                did.push(format!("fetched release {}'s browser program: {}", crate::update::RUNNING, to.display()));
+            }
+        },
+    }
+    let program = crate::browse::binary()?;
+    runs(&program)?;
+    if from.is_some() && program != addon_program() {
+        did.push(format!("the node drives {} first (UNBROWSE_BROWSER, or the one beside it)", program.display()));
+    }
+    match current() {
+        Some(c) => did.push(format!("Chromium is here already: {c}")),
+        None => {
+            let out = std::process::Command::new(&program).arg("install").output().map_err(|e| format!("downloading Chrome for Testing: {e}"))?;
+            match unbrowse_learn::mint::downloaded_chromium() {
+                Some(c) if out.status.success() => did.push(format!("downloaded Chrome for Testing: {}", c.display())),
+                _ => {
+                    let said = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| !l.trim().is_empty()).map(String::from);
+                    return Err(format!("downloading Chrome for Testing: {}", said.unwrap_or_else(|| "it ended without a browser".into())));
+                }
+            }
+        }
+    }
+    apply();
+    Ok(did)
+}
+
+/// Takes away the browser program the node installed, and with `chromium` the Chrome for Testing it downloaded too
+/// (which other programs on this machine may share), and says what it did and what stays: a program that came with
+/// the install, or that `UNBROWSE_BROWSER` names, is never the node's to remove, nor a browser installed here.
+pub fn remove(chromium: bool) -> Result<Vec<String>, String> {
+    let mut did = Vec::new();
+    let dir = addon_dir();
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        did.push(format!("removed the browser program the node installed ({})", dir.display()));
+    } else {
+        did.push("the node installed no browser program".into());
+    }
+    if let Ok(p) = crate::browse::binary() {
+        did.push(format!("{} stays: it came with this install, or UNBROWSE_BROWSER names it", p.display()));
+    }
+    if chromium {
+        let cache = agent_browser_core::paths::get_browsers_dir();
+        if unbrowse_learn::mint::downloaded_chromium().is_some() && cache.exists() {
+            std::fs::remove_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+            did.push(format!("removed Chrome for Testing ({})", cache.display()));
+        } else {
+            did.push("the node downloaded no Chrome for Testing".into());
+        }
+    }
+    if let Some(c) = current() {
+        did.push(format!("{c} stays: a Chromium installed on this machine"));
+    }
+    apply();
+    Ok(did)
+}
+
+// ---- what needs the browser ----
+
+/// What needs the browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// A walk: the engine the node links launches a Chromium, with no program of its own.
+    Walk,
+    /// Browsing by hand: the browser program, driving a Chromium.
+    Hands,
+}
+
+/// The parts `need` lacks now: `program`, `chromium`.
+pub fn lacking(need: Need) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if need == Need::Hands && crate::browse::binary().is_err() {
+        out.push("program");
+    }
+    if current().is_none() {
+        out.push("chromium");
+    }
+    out
+}
+
+/// The browser as agents see it: `installing` while the node fetches it, else `present` when it can browse by hand
+/// (and so walk), else `missing`.
+pub fn state() -> &'static str {
+    if DOWNLOAD.lock().unwrap().running {
+        "installing"
+    } else if lacking(Need::Hands).is_empty() {
+        "present"
+    } else {
+        "missing"
+    }
+}
+
+/// Whether the node fetches the browser itself the first time something needs it: the owner's `fetch_browser`.
+pub fn fetch_allowed() -> bool {
+    store::load_settings().fetch_browser
+}
+
+/// How a call may use the browser: `unbrowse_do`'s `browser`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// As the node does by default: the browser when the goal needs it, fetched first when it isn't here and the owner
+    /// lets the node fetch it.
+    Auto,
+    /// The browser only when it is here already: never fetched for this call.
+    IfPresent,
+    /// Never the browser: a route, another contributor's route or a plain request answers, or the call says what it
+    /// would have needed.
+    Never,
+}
+
+impl Use {
+    pub fn parse(s: &str) -> Result<Use, String> {
+        match s.trim() {
+            "" | "auto" => Ok(Use::Auto),
+            "if_present" => Ok(Use::IfPresent),
+            "never" => Ok(Use::Never),
+            other => Err(format!("browser is auto, if_present or never, not {other}")),
+        }
+    }
+}
+
+/// How the owner gets the browser, in every `browser_missing` answer.
+pub const INSTALL: &str = "unbrowse browser install";
+
+/// Why something that needed the browser didn't run: what it lacked and what to do about it. Agents get it as
+/// `{"error", "code": "browser_missing", "browser", "missing", "install", "fetch"}` (`body`), with HTTP 422, the status a
+/// browser that couldn't do it has always had, so a client from before the code still reads it as that.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Missing {
+    pub message: String,
+    /// The parts it lacked (`program`, `chromium`); empty when the call said `browser: never` with the browser here.
+    pub lacking: Vec<&'static str>,
+    /// The browser's [`state`] when it was answered.
+    pub state: &'static str,
+}
+
+/// The error code `Missing` goes by.
+pub const CODE: &str = "browser_missing";
+
+impl Missing {
+    /// What `need` lacks now, said with what to do.
+    pub fn now(need: Need) -> Missing {
+        let lacking = lacking(need);
+        let (running, error) = {
+            let d = DOWNLOAD.lock().unwrap();
+            (d.running, d.error.clone())
+        };
+        let what = match (lacking.contains(&"program"), lacking.contains(&"chromium")) {
+            (true, true) => "the node's browser isn't installed (neither its browser program nor a Chromium)",
+            (true, false) => "the node's browser program isn't installed",
+            _ => "the node has no Chromium browser to walk the page in",
+        };
+        let how = if fetch_allowed() {
+            format!("run `{INSTALL}` on the node's machine, or set UNBROWSE_BROWSER to the browser program")
+        } else {
+            format!("run `{INSTALL}` on the node's machine (or set UNBROWSE_BROWSER to the browser program), or let the node fetch it when it needs it: `unbrowse browser fetch on`")
+        };
+        let message = match (running, error) {
+            (true, _) => format!("this needs the node's browser, which it is fetching now: try again in a minute ({what})"),
+            (false, Some(e)) => format!("this needs the node's browser: {what}, and fetching it failed ({e}). To get it, {how}"),
+            (false, None) => format!("this needs the node's browser: {what}. To get it, {how}"),
+        };
+        Missing { message, lacking, state: if running { "installing" } else { state() } }
+    }
+
+    /// The call said `browser: never`, and the goal needs the browser.
+    fn declined(need: Need) -> Missing {
+        Missing {
+            message: "this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let the call use the browser".into(),
+            lacking: lacking(need),
+            state: state(),
+        }
+    }
+
+    /// The answer an agent gets.
+    pub fn body(&self) -> Value {
+        serde_json::json!({ "error": self.message, "code": CODE, "browser": self.state, "missing": self.lacking, "install": INSTALL, "fetch": fetch_allowed() })
+    }
+}
+
+/// What a call that needs the browser does, given how it may use it, what the browser lacks and whether the owner lets
+/// the node fetch it.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Ready,
+    Fetch,
+    /// `browser_missing`: the browser lacks a part this call may not fetch.
+    Missing,
+    /// `browser_missing`: the call said `browser: never`.
+    Declined,
+}
+
+fn step(how: Use, lacking: &[&str], fetch: bool) -> Step {
+    match how {
+        Use::Never => Step::Declined,
+        _ if lacking.is_empty() => Step::Ready,
+        Use::Auto if fetch => Step::Fetch,
+        _ => Step::Missing,
+    }
+}
+
+/// How long a call waits for the browser the node is fetching for it before answering `browser_missing` with
+/// `installing`: inside the 330 s the SDKs wait for an answer.
+const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// Makes the browser ready for `need`, as `how` allows: fetched first when it lacks a part, `how` is `Auto` and the
+/// owner lets the node fetch it (`fetch_browser`). Blocking: run it off the async threads.
+pub fn ensure(node: &Arc<crate::Node>, need: Need, how: Use) -> Result<(), Missing> {
+    apply();
+    match step(how, &lacking(need), fetch_allowed()) {
+        Step::Ready => return Ok(()),
+        Step::Declined => return Err(Missing::declined(need)),
+        Step::Missing => return Err(Missing::now(need)),
+        Step::Fetch => {}
+    }
+    {
+        download(node.clone());
+        let since = std::time::Instant::now();
+        while DOWNLOAD.lock().unwrap().running && since.elapsed() < FETCH_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        apply();
+        if lacking(need).is_empty() {
+            return Ok(());
+        }
+    }
+    Err(Missing::now(need))
 }
 
 /// The name of the browser at `exe`, as `found` lists it.
@@ -339,12 +700,84 @@ fn base_dir() -> Option<PathBuf> {
     }
 }
 
-/// Why browsing can't start, when the node has no browser.
+/// Why browsing can't start, when the node has no Chromium.
 pub fn missing() -> String {
-    if DOWNLOAD.lock().unwrap().running {
-        "the node is downloading its browser (Chrome for Testing); try again in a minute".into()
-    } else {
-        "the node has no browser: install Chrome, or download Chrome for Testing in the Unbrowse app's Settings".into()
+    Missing::now(Need::Walk).message
+}
+
+#[cfg(test)]
+mod addon_tests {
+    use super::*;
+
+    /// A call that needs the browser uses it when it's here, fetches it only when it may (auto, with the owner's
+    /// leave), answers `browser_missing` otherwise, and never touches it when it said never.
+    #[test]
+    fn a_call_uses_fetches_or_refuses_the_browser_as_it_may() {
+        let none: &[&str] = &[];
+        let lacks: &[&str] = &["program", "chromium"];
+        assert_eq!(step(Use::Auto, none, true), Step::Ready);
+        assert_eq!(step(Use::IfPresent, none, false), Step::Ready);
+        assert_eq!(step(Use::Auto, lacks, true), Step::Fetch);
+        assert_eq!(step(Use::Auto, lacks, false), Step::Missing, "the owner turned fetching off");
+        assert_eq!(step(Use::IfPresent, lacks, true), Step::Missing, "if_present never fetches");
+        assert_eq!(step(Use::Never, none, true), Step::Declined, "never, even with the browser here");
+        assert_eq!(step(Use::Never, lacks, true), Step::Declined);
+        assert_eq!(Use::parse("").unwrap(), Use::Auto);
+        assert_eq!(Use::parse("if_present").unwrap(), Use::IfPresent);
+        assert_eq!(Use::parse("never").unwrap(), Use::Never);
+        assert!(Use::parse("sometimes").unwrap_err().contains("auto, if_present or never"));
+    }
+
+    /// The answer an agent gets says what's missing and how to get it, under its own code.
+    #[test]
+    fn browser_missing_says_what_and_how() {
+        let m = Missing { message: "no browser".into(), lacking: vec!["program", "chromium"], state: "missing" };
+        let b = m.body();
+        assert_eq!(b["code"], CODE);
+        assert_eq!(b["browser"], "missing");
+        assert_eq!(b["missing"], serde_json::json!(["program", "chromium"]));
+        assert_eq!(b["install"], "unbrowse browser install");
+        assert!(b["fetch"].is_boolean());
+    }
+
+    /// The program the node installed is kept under its own home, whole or not at all, with the release it came from,
+    /// from the program itself or its package; the node drives it, and removing it takes only what the node put there.
+    #[test]
+    fn the_installed_program_is_the_one_the_node_drives_until_removed() {
+        let home = store::scratch_home("browser-addon");
+        let src = home.join("from").join(program_file());
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"a browser program").unwrap();
+        let to = put_program(&src, "local").unwrap();
+        assert_eq!(to, addon_program());
+        assert!(to.starts_with(&home));
+        assert_eq!(std::fs::read(&to).unwrap(), b"a browser program");
+        assert_eq!(addon_version().as_deref(), Some("local"));
+        assert!(std::fs::read_dir(addon_dir()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".partial")), "nothing half-written left");
+        if std::env::var_os("UNBROWSE_BROWSER").is_none() && !std::env::current_exe().unwrap().with_file_name(program_file()).exists() {
+            assert_eq!(crate::browse::binary().unwrap(), to, "the node drives the program it installed");
+        }
+
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        let body: &[u8] = b"the release's browser";
+        let mut h = tar::Header::new_gnu();
+        h.set_size(body.len() as u64);
+        h.set_mode(0o755);
+        h.set_cksum();
+        b.append_data(&mut h, format!("package/bin/{}", program_file()), body).unwrap();
+        let tgz = b.into_inner().unwrap().finish().unwrap();
+        put_package(&tgz, "13.7.0").unwrap();
+        assert_eq!(std::fs::read(addon_program()).unwrap(), body);
+        assert_eq!(addon_version().as_deref(), Some("13.7.0"));
+        let empty = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast())).into_inner().unwrap().finish().unwrap();
+        assert!(put_package(&empty, "13.8.0").unwrap_err().contains("holds no"));
+        assert_eq!(addon_version().as_deref(), Some("13.7.0"), "a package without the program changes nothing");
+
+        let said = remove(false).unwrap();
+        assert!(said[0].starts_with("removed the browser program"), "{said:?}");
+        assert!(!addon_dir().exists());
+        assert!(src.exists(), "the program it was given stays");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
 
