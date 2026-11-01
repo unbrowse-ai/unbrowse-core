@@ -31,8 +31,12 @@ pub struct Field {
 /// How many times a rendered page must show a field before it is a list of them, not a stray one.
 pub const FEWEST: usize = 5;
 
-/// The words that join a goal's fields, never fields themselves.
-const JOINS: [&str; 12] = ["and", "or", "the", "its", "their", "each", "all", "with", "for", "plus", "any", "every"];
+/// The words that join a goal's fields or point at the page, never fields themselves: a goal that says "get the
+/// price on this page" asks for a price, not for a `get` or a `this`.
+const JOINS: [&str; 22] = [
+    "and", "or", "the", "its", "their", "each", "all", "with", "for", "plus", "any", "every", "get", "this", "that", "these", "those", "from",
+    "into", "onto", "your", "our",
+];
 
 /// The fields a goal asks for: the words after it says what to give back (`return …`, `with …`, `…: a, b`), or
 /// every word of it when it never says.
@@ -126,10 +130,14 @@ pub fn holding(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
     let asked = asked_words(asked);
     let mut sets: Vec<Vec<&Value>> = Vec::new();
     lists(answer, 0, &mut sets);
+    let mut best = sets.iter().map(|records| held(records, fields, &asked, RECORD_DEPTH)).max_by_key(rank);
+    // The answer as one record is read near its top only: a field is the answer's when it sits a few keys in, and a
+    // config of thousands of settings names every word somewhere deep inside it.
     if answer.is_object() {
-        sets.push(vec![answer]);
+        let one = held_one(answer, fields, &asked);
+        best = [best, Some(one)].into_iter().flatten().max_by_key(rank);
     }
-    sets.iter().map(|records| held(records, fields, &asked)).max_by_key(rank).unwrap_or_else(|| empty(fields))
+    best.unwrap_or_else(|| empty(fields))
 }
 
 /// What a page holds of `fields`, read as the replay reads it (`page::read`: `{title, state, text, links}`): its
@@ -169,6 +177,18 @@ fn rank(h: &Holding) -> (usize, bool, usize, usize) {
     (h.shaped, h.echoes, h.covered.len(), h.records)
 }
 
+/// Whether a value is a list of records: three or more objects, or an object whose members are mostly objects.
+fn records_in(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().filter(|i| i.is_object()).count() >= 3,
+        Value::Object(map) => {
+            let n = map.values().filter(|i| i.is_object()).count();
+            n >= FEWEST && n * 5 >= map.len() * 4
+        }
+        _ => false,
+    }
+}
+
 /// The lists of records in an answer: arrays of three or more objects, and objects whose values are mostly objects
 /// (records keyed by their ids). Only the first few items of a list are searched for lists inside it: those are
 /// each record's own parts, alike from one record to the next.
@@ -195,11 +215,37 @@ fn lists<'a>(v: &'a Value, depth: usize, out: &mut Vec<Vec<&'a Value>>) {
     }
 }
 
+/// The longest a value with the look of a price is, to be one.
+const SHORT: usize = 24;
+
+/// How deep a record of a list is read for its fields, and how deep the answer read as one record is.
+const RECORD_DEPTH: usize = 12;
+const ONE_RECORD_DEPTH: usize = 8;
+
+/// What the answer holds read as one record: its own fields, at any depth up to `ONE_RECORD_DEPTH`, but not the
+/// lists of records inside it, which are read as lists.
+fn held_one(answer: &Value, fields: &[Field], asked: &[String]) -> Holding {
+    let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, lists: false };
+    r.walk(answer, 0, ONE_RECORD_DEPTH);
+    r.text = r.text.to_lowercase();
+    let mut h = empty(fields);
+    for f in fields {
+        if r.carries(f) {
+            h.covered.push(f.word.clone());
+            if f.shape != Shape::Plain {
+                h.shaped += 1;
+            }
+        }
+    }
+    h.records = 1;
+    h
+}
+
 /// What one list holds: a field counts when at least half its records carry it, and the list says back what was
 /// asked when at least half of its records do (a list of three or more; one object saying it back is only the
 /// search repeated).
-fn held(records: &[&Value], fields: &[Field], asked: &[String]) -> Holding {
-    let reads: Vec<Read> = records.iter().map(|r| Read::of(r)).collect();
+fn held(records: &[&Value], fields: &[Field], asked: &[String], depth: usize) -> Holding {
+    let reads: Vec<Read> = records.iter().map(|r| Read::of(r, depth)).collect();
     let half = |n: usize| n * 2 >= reads.len();
     let mut h = empty(fields);
     for f in fields {
@@ -215,38 +261,50 @@ fn held(records: &[&Value], fields: &[Field], asked: &[String]) -> Holding {
     h
 }
 
-/// A record, read once: every key in it (lowercase, letters and digits only), every string it holds, and the shapes
-/// those strings take.
+/// A record, read once: the words of every key in it that holds a value (`last_price_dollars` is last, price,
+/// dollars), every string it holds, and the shapes those strings take. A key whose value is a switch (true, false)
+/// or nothing names a setting, not a field the record carries.
 struct Read {
-    keys: Vec<String>,
+    /// Each key's words, and whether its value is an amount (a number, a figure, money, or an object holding one).
+    keys: Vec<(Vec<String>, bool)>,
     text: String,
     money: bool,
     link: bool,
     date: bool,
+    /// Whether lists of records inside it are read too: a record's own parts are, an answer read as one record's
+    /// lists are not.
+    lists: bool,
 }
 
 impl Read {
-    fn of(record: &Value) -> Self {
-        let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false };
-        r.walk(record, 0);
+    fn of(record: &Value, most: usize) -> Self {
+        let mut r = Read { keys: Vec::new(), text: String::new(), money: false, link: false, date: false, lists: true };
+        r.walk(record, 0, most);
         r.text = r.text.to_lowercase();
         r
     }
 
-    fn walk(&mut self, v: &Value, depth: usize) {
-        if depth > 12 {
+    fn walk(&mut self, v: &Value, depth: usize, most: usize) {
+        if depth > most {
+            return;
+        }
+        if !self.lists && depth > 0 && records_in(v) {
             return;
         }
         match v {
             Value::Object(map) => {
                 for (k, x) in map {
-                    self.keys.push(k.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase());
-                    self.walk(x, depth + 1);
+                    if !x.is_boolean() && !x.is_null() {
+                        self.keys.push((key_words(k), amount(x)));
+                    }
+                    self.walk(x, depth + 1, most);
                 }
             }
-            Value::Array(items) => items.iter().for_each(|x| self.walk(x, depth + 1)),
+            Value::Array(items) => items.iter().for_each(|x| self.walk(x, depth + 1, most)),
             Value::String(s) => {
-                self.money |= money(s);
+                // A price is a short value of its own (`S$828`, `From $4.00`); a sentence that mentions an amount
+                // ("Free for orders over $35") is the site's words about prices.
+                self.money |= money(s) && s.chars().count() <= SHORT;
                 self.link |= link(s);
                 self.date |= date(s);
                 self.text.push_str(s);
@@ -256,10 +314,13 @@ impl Read {
         }
     }
 
-    /// The field by its word in a key (`min_price`, `stargazerCount`, `defaultBranch`), or by its shape in a value.
+    /// The field by a word of a key that starts with it (`min_price`, `stargazerCount` for stars, `defaultBranch`),
+    /// never by letters inside a word (`get` in `target`), or by its shape in a value.
+    /// A field with a look of its own is named by a key only where the key holds such a value: `"price": 24.99` is a
+    /// price, `"price": "Price"` is the word for one (a page's labels).
     fn carries(&self, f: &Field) -> bool {
         let stem = stem(&f.word);
-        self.keys.iter().any(|k| k.contains(stem))
+        self.keys.iter().any(|(k, amount)| (f.shape != Shape::Money || *amount) && k.iter().any(|w| w.starts_with(stem)))
             || match f.shape {
                 Shape::Money => self.money,
                 Shape::Link => self.link,
@@ -267,6 +328,45 @@ impl Read {
                 Shape::Plain => false,
             }
     }
+}
+
+/// Whether a value is an amount: a number, a figure written as text (`"0.5600"`, `"1,299"`), money, a list of
+/// numbers, or an object or list holding one at its first level (`{"amount": 2499, "currency": "USD"}`).
+fn amount(v: &Value) -> bool {
+    fn figure(v: &Value) -> bool {
+        match v {
+            Value::Number(_) => true,
+            Value::String(s) => money(s) || s.trim().replace(',', "").parse::<f64>().is_ok(),
+            _ => false,
+        }
+    }
+    match v {
+        Value::Object(m) => m.values().any(figure),
+        Value::Array(a) => a.iter().take(4).any(|x| figure(x) || x.as_object().is_some_and(|m| m.values().any(figure))),
+        _ => figure(v),
+    }
+}
+
+/// The words of a key's own name: `last_price_dollars` is last, price, dollars; `yesAskDollars` is yes, ask, dollars;
+/// `24hrMax` is 24hr, max.
+pub fn key_words(key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut w = String::new();
+    let mut prev: Option<char> = None;
+    for c in key.chars() {
+        let boundary = !c.is_alphanumeric() || (c.is_uppercase() && prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit()));
+        if boundary && !w.is_empty() {
+            words.push(std::mem::take(&mut w));
+        }
+        if c.is_alphanumeric() {
+            w.extend(c.to_lowercase());
+        }
+        prev = Some(c);
+    }
+    if !w.is_empty() {
+        words.push(w);
+    }
+    words
 }
 
 /// What the caller asked for, each value by its most telling word, its longest: a search for `iphone 15` is said
@@ -438,6 +538,29 @@ mod tests {
         let many = json!({"title": "Shop", "state": null, "text": "Nike\n$4.00\nNike\n$18.00\nNike\n$16.00\nNike\n$7.00\nNike\n$2.00\n", "links": []});
         let h = page_holding(&many, &shop, &["nike".to_string()]);
         assert!(h.has_shapes() && h.echoes, "{h:?}");
+    }
+
+    /// A field is named by a word of a key, never by letters inside one, and a switch names a setting, not a field.
+    #[test]
+    fn keys_name_fields_by_their_words() {
+        let goal = fields("list items with price and title");
+        let not = json!({"items": [{"target": 1, "priceEnabled": true, "subtitles": "x"}, {"target": 2, "priceEnabled": true, "subtitles": "y"}, {"target": 3, "priceEnabled": false, "subtitles": "z"}]});
+        assert!(holding(&not, &goal, &[]).covered.is_empty(), "{:?}", holding(&not, &goal, &[]));
+        let yes = json!({"items": [{"title": "a", "salesPrice": {"numeral": 249}}, {"title": "b", "salesPrice": {"numeral": 99}}, {"title": "c", "salesPrice": {"numeral": 5}}]});
+        assert_eq!(holding(&yes, &goal, &[]).covered, ["price", "title"]);
+        assert_eq!(key_words("last_price_dollars"), ["last", "price", "dollars"]);
+        assert_eq!(key_words("yesAskDollars"), ["yes", "ask", "dollars"]);
+    }
+
+    /// An answer read as one record holds what sits in it, not what its lists of other records hold.
+    #[test]
+    fn one_record_is_read_without_its_lists() {
+        let goal = fields("get the price of a coin");
+        let tags = json!({"code": 0, "data": (0..5).map(|i| json!({"tag": format!("t{i}"), "avg_price_change": 1.5})).collect::<Vec<_>>()});
+        let h = held_one(&tags, &goal, &[]);
+        assert!(h.covered.is_empty(), "{h:?}");
+        let state = json!({"app": {"props": {"ssr": {"detail": {"priceInfo": {"price": "78025.9"}}}}}});
+        assert!(held_one(&state, &goal, &[]).has_shapes());
     }
 
     #[test]

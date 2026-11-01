@@ -155,6 +155,33 @@ class Cut:
 
 
 @dataclass
+class AnswerField:
+    """A field of an answer, by its path (``items[].price``), with the kind of value it holds and one of its values."""
+
+    path: str
+    kind: str
+    example: Optional[str] = None
+
+
+@dataclass
+class AnswerFields:
+    """Which of the answer's fields ``data`` holds (``returned``), and every other one by its path (``more``): pass the
+    paths you want as ``fields`` on your next call, or ``["*"]`` for the whole answer."""
+
+    returned: List[str]
+    more: List[AnswerField]
+    more_total: int
+    whole: bool
+
+    @classmethod
+    def of(cls, d: Any) -> Optional["AnswerFields"]:
+        if not isinstance(d, dict):
+            return None
+        more = [AnswerField(path=str(f.get("path", "")), kind=str(f.get("kind", "")), example=f.get("example") if isinstance(f.get("example"), str) else None) for f in d.get("more") or [] if isinstance(f, dict)]
+        return cls(returned=[str(x) for x in d.get("returned") or []], more=more, more_total=int(d.get("more_total") or 0), whole=d.get("whole") is True)
+
+
+@dataclass
 class Truncated:
     """An answer too big for a reply, cut down: where, how much, and where the whole of it is."""
 
@@ -196,6 +223,8 @@ class CallResult:
     remote: bool = False
     truncated: Optional[Truncated] = None
     """Set when the answer was too big for a reply and was cut down; None when ``data`` is the whole answer."""
+    fields: Optional[AnswerFields] = None
+    """Which of the answer's fields ``data`` holds, and the rest by path; None from a node from before fields."""
 
     @property
     def paid_unb(self) -> Optional[float]:
@@ -219,6 +248,7 @@ class CallResult:
             # the node sends no ``remote`` on a call.
             remote=False,
             truncated=Truncated.of(d.get("truncated")),
+            fields=AnswerFields.of(d.get("fields")),
         )
 
 
