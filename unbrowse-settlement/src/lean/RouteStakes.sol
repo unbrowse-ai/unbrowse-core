@@ -9,6 +9,7 @@ import {Bond} from "./Bond.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {FraudCourt} from "./FraudCourt.sol";
 import {FailureCap} from "./FailureCap.sol";
+import {ISP1Verifier} from "./ISP1Verifier.sol";
 
 /// @dev UNB burns its holder's own balance; a token without `burn` is sent to the burn address instead.
 interface IBurnableUnb {
@@ -137,8 +138,8 @@ contract RouteStakes {
     event Undelegated(address indexed delegator, address indexed wallet, uint256 amount, uint256 shares, uint64 at);
     event ExitWithdrawn(address indexed delegator, address indexed wallet, uint256 amount);
     event CommissionSet(address indexed wallet, uint256 bps, uint64 from);
-    /// @notice `wallet` was convicted of fraud about `entry` on `route`, which opened proof `proof` there; `own` UNB of
-    ///         its own bond and `delegatedBurned` of its vault were forfeited.
+    /// @notice `wallet` was convicted of fraud about `entry` on `route`, which opened proof `proof` there (zero: a leak
+    ///         proof, which opens none); `own` UNB of its own bond and `delegatedBurned` of its vault were forfeited.
     event Convicted(address indexed wallet, bytes32 indexed route, uint32 proof, bytes32 entry, uint256 own, uint256 delegatedBurned);
     /// @notice `wallet` checked `route` through `entry` from payer wallet `payer` (§73.5 item 5).
     event Checked(address indexed wallet, bytes32 indexed route, bytes32 entry, address payer);
@@ -154,11 +155,26 @@ contract RouteStakes {
     error NotYet();
     error BadCommission();
     error NotCourt();
+    error TakenDown();
 
-    constructor(LeanSettlement settlement_, uint64 epochLength_) {
+    /// @notice What leak proofs took down (R6.36), by `takedownKey(leaker, route)`: no line a claim credits to the
+    ///         leaker's entries on that route is ever paid again, even after it bonds again and relists. Other
+    ///         contributors' entries on the route are untouched. Settlement tells the books a line's route and
+    ///         contributor, not its entry, and has no room for a check of its own (EIP-170), so the takedown is keyed
+    ///         by both.
+    mapping(bytes32 => bool) public takenDown;
+
+    /// @notice The key a leak proof's takedown of `contributor`'s entries on `route` is kept under.
+    function takedownKey(address contributor, bytes32 route) public pure returns (bytes32) {
+        return keccak256(abi.encode(contributor, route));
+    }
+
+    /// @param verifier_ The verifier of the leak proof's system (`fraud.proof_system`), and `leakProgram_` the pinned
+    ///        leak program's verifying key, which pins the detector version (`fraud.detector`) it runs.
+    constructor(LeanSettlement settlement_, uint64 epochLength_, ISP1Verifier verifier_, bytes32 leakProgram_) {
         settlement = settlement_;
         epochLength = epochLength_;
-        court = new FraudCourt(this);
+        court = new FraudCourt(this, verifier_, leakProgram_);
         failures = new FailureCap(address(settlement_));
     }
 
@@ -226,6 +242,9 @@ contract RouteStakes {
         onlySettlement
         returns (uint256 took)
     {
+        // The leaker's entries on a route a leak proof took down are paid nothing, so the whole claim fails and the
+        // payer is charged nothing (R6.36).
+        if (takenDown[takedownKey(contributor, route)]) revert TakenDown();
         took = _book.line(route, p, contributor, payer, epoch());
         if (took != 0) emit Pooled(route, took);
         if (payer != contributor && payersOf[contributor] < PAYERS_COUNTED && !_paidBy[contributor][payer]) {
@@ -443,16 +462,37 @@ contract RouteStakes {
         returns (uint32 k, uint256 own)
     {
         uint64 now_ = epoch();
+        uint256 delegatedBurned;
+        (own, delegatedBurned) = _forfeit(w, now_);
+        k = _book.openProof(route, entry, fraudAt, until, own * BACKING_CAP, now_);
+        _mark(w, now_);
+        _settleForfeit(w, delegatedBurned);
+        emit Convicted(w, route, k, entry, own, delegatedBurned);
+    }
+
+    /// @notice The court found that the body credited to `w` as entry `entry` (content entry `content`) on `route`
+    ///         leaks a credential (R6.15 (b)). Forfeits `w`'s bond as `convict` does (R6.16), but opens no proof on the
+    ///         route, so no backer's stake is taken, and marks nobody (R6.33, R6.36). `w`'s entries on `route` are taken
+    ///         down: no later line on them is paid.
+    function forfeitLeak(address w, bytes32 route, bytes32 entry) external onlyCourt returns (uint256 own) {
+        uint256 delegatedBurned;
+        (own, delegatedBurned) = _forfeit(w, epoch());
+        takenDown[takedownKey(w, route)] = true;
+        _settleForfeit(w, delegatedBurned);
+        emit Convicted(w, route, 0, entry, own, delegatedBurned);
+    }
+
+    /// @dev What every fraud proof forfeits of `w` (R6.16): it is recorded on `w`, its route stakes are void, and the UNB
+    ///      delegated to it, in its vault and on its way out, is counted to burn. Returns its own bond and that UNB.
+    function _forfeit(address w, uint64 now_) private returns (uint256 own, uint256 delegatedBurned) {
         uint32 n = frauds[w] + 1;
         frauds[w] = n;
         fraudEpoch[w][n] = now_;
         (uint256 filled,,,, uint256 unbonding, uint64 unbondAt,) = settlement.bondOf(w);
         own = filled + (now_ < unbondAt ? unbonding : 0);
-        // The fraudster's route stakes, all of them.
         _book.forfeitWallet(w);
-        // The UNB delegated to it, in its vault and on its way out.
         Vault storage V = _vaults[w];
-        uint256 delegatedBurned = V.unb;
+        delegatedBurned = V.unb;
         uint64 last = now_ + settlement.unbondEpochs();
         for (uint64 t = now_ + 1; t <= last; ++t) {
             uint256 x = _exitsAt[w][t];
@@ -462,31 +502,17 @@ contract RouteStakes {
             }
         }
         _endVault(w, V);
-        k = _book.openProof(route, entry, fraudAt, until, own * BACKING_CAP, now_);
-        uint256 usdc = due[w] + _burnUsdc + _book.burnUsdc;
-        due[w] = 0;
-        _burnUsdc = 0;
-        _book.burnUsdc = 0;
-        _mark(w, now_);
-        settlement.forfeit(w, 0, address(court), usdc);
-        _burnUnb(delegatedBurned);
-        emit Convicted(w, route, k, entry, own, delegatedBurned);
     }
 
-    /// @notice The court found `w`'s skill calls a website (R6.15 (c), spec §76.2 item 7): as for a credential leak, its
-    ///         own bond is forfeited (filled and still unbonding, and every claim still vesting), `reporter` is paid its
-    ///         share, and its route stakes and pool earnings go with it. No proof opens on a route: its backers are
-    ///         spared, and nobody is marked (§73.5 item 4).
-    function convictAlone(address w, address reporter) external onlyCourt {
-        uint32 n = frauds[w] + 1;
-        frauds[w] = n;
-        fraudEpoch[w][n] = epoch();
-        _book.forfeitWallet(w);
+    /// @dev Has Settlement forfeit `w`'s bond, its claims still vesting and its pool earnings, the reporter's share going
+    ///      to the court, and burns the delegated UNB.
+    function _settleForfeit(address w, uint256 delegatedBurned) private {
         uint256 usdc = due[w] + _burnUsdc + _book.burnUsdc;
         due[w] = 0;
         _burnUsdc = 0;
         _book.burnUsdc = 0;
-        settlement.forfeit(w, 0, reporter, usdc);
+        settlement.forfeit(w, 0, address(court), usdc);
+        _burnUnb(delegatedBurned);
     }
 
     /// @notice The court's decision on proof `k` of `route`: whether the backers it froze are spared (R6.34).

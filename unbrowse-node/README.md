@@ -29,6 +29,8 @@ This README is the node's entry point. The rest is in [`docs/`](../docs/README.m
 | [`crates/learn/`](crates/learn) | The learner: walk a page, trace every value to its source, build and replay the route |
 | [`crates/net/`](crates/net) | The peer network: a Kademlia table keyed by site, who may enter it, where each node sits in it |
 | [`crates/files/`](crates/files) | The format of every file the node writes: its version, and the steps that read an older one forward |
+| [`crates/detector/`](crates/detector) | The pinned credential detector (`unbrowse-detector/1`, R6.36): run before listing and on every fetched body; its patterns and measured false-positive rates are in its README |
+| [`prover/`](prover) | The leak prover, an optional add-on and its own workspace: an SP1 program that proves a body leaks a credential without revealing it, and `unbrowse-leak-prover`, which proves it |
 | [`window/`](window) | The native window, in Zig on [nanoui](https://github.com/justrach/nanoui) |
 | [`scripts/`](scripts) | The TLS patch and macOS dev signing |
 | `design/` | Screen mockups |
@@ -66,6 +68,30 @@ unb connect                             # register agent 0 with Claude Code
 
 Installed from npm or PyPI, the same commands are `unbrowse vault …`, `unbrowse session …`, `unbrowse passkey …` and
 `unbrowse agent …`. Every command, and what it prints: [CLI.md](../docs/CLI.md).
+
+### The leak prover (release builders only)
+
+The node needs nothing to find leaked credentials: the detector is a plain crate, so a node refuses to list a body it
+flags, refuses to run or pay for a fetched one, and acts on takedowns with no extra install. Proving a leak, for the
+reporter's share (R6.15 (b)), takes the leak prover, an add-on the node runs as its own program. A node fetches it only
+when its owner chooses to prove a leak it found ("Prove and report"), and finds it at `UNBROWSE_LEAK_PROVER` or
+`~/.unbrowse/tools/unbrowse-leak-prover`. It never sends a body to a proving service: proving runs on the owner's machine.
+
+`prover/` is its own cargo workspace, outside the node's, so `cargo build` and CI here never need SP1. Only the
+machine that builds releases needs, besides Rust:
+
+- SP1's toolchain, v6.10.0 (`curl -L https://sp1up.succinct.xyz | bash && sp1up`), which builds the program for the zkVM;
+- Go 1.24 or later, which builds SP1's gnark wrapper so the Groth16 proof is made on the machine, without Docker;
+- `protoc`, which SP1's prover types need at build time.
+
+```bash
+cd prover && cargo build --release      # target/release/unbrowse-leak-prover
+target/release/unbrowse-leak-prover vkey # the program's key: must equal program.vkey, which the node pins
+```
+
+A change to the detector or the program changes the key: write the new one to `program.vkey`, which the node deploys
+the court with. SP1's Groth16 circuit artifacts are not shipped either: the prover fetches them into `~/.sp1/circuits`
+the first time it makes a real proof. Sizes, memory and proving time are in [`prover/README.md`](prover/README.md).
 
 Three values are fixed when the node is built (`app/src/build_config.rs`): the chain a fresh install runs on
 (`UNBROWSE_DEFAULT_CHAIN`), the site it signs in through (`UNBROWSE_SITE`) and which routes it shares by itself

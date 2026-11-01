@@ -128,12 +128,14 @@ contract GrantedKeysTest is ListingsBase {
     }
 
     /// Alice lists a body that calls shop.example as a skill (naming no site), and it is paid: the site's share goes to
-    /// her. A proof that the body calls the site forfeits her bond; the reporter is paid a quarter; her backers aren't
-    /// touched.
+    /// her. A proof that the body calls the site forfeits her bond and takes her entries on the route down, so no later
+    /// line of the skill is paid; the reporter that committed first is paid a quarter at the case's close; her backers
+    /// aren't touched. The commitment, the reveal and the penalty are a leak proof's.
     function test_aSkillThatCallsASiteForfeitsItsAuthorsBond() public {
         string memory cid = _skillId();
         bytes32 id = _id(cid);
-        _claimWith(_one(_postBy(ALICE_PK, cid, "")), id, 10 ether);
+        Listings.Shown memory x = _postBy(ALICE_PK, cid, "");
+        _claimWith(_one(x), id, 10 ether);
         (, bytes32 dh,,) = s.entry(id);
         assertEq(dh, bytes32(0), "listed as a skill");
         assertEq(earned(alice), 9 ether, "90% to the author, nothing to the site");
@@ -147,46 +149,68 @@ contract GrantedKeysTest is ListingsBase {
         vm.stopPrank();
         (uint256 bond,,,,,,) = s.bondOf(alice);
         bytes memory body = bytes(SKILL_BODY);
-        // Uncommitted, or too soon: refused.
+        bytes32 key = court.skillOf(sha256(body));
+        vm.prank(reporter);
+        court.commit(court.commitment(key, reporter));
         vm.prank(reporter);
         vm.expectRevert(FraudCourt.TooEarly.selector);
-        court.revealSkill(cid, body, 1);
-        vm.prank(reporter);
-        court.commit(court.skillCommitment(id, reporter));
-        vm.prank(reporter);
-        vm.expectRevert(FraudCourt.TooEarly.selector);
-        court.revealSkill(cid, body, 1);
+        court.revealSkill(x.listing, x.sig, body, 1);
         vm.warp(block.timestamp + EPOCH);
-        // The locator must point at a request's address; the body must be the one the content id names.
+        // The locator must point at a request's address; the body must be the one the listing's content id names; the
+        // listing must be the author's.
         vm.prank(reporter);
         vm.expectRevert(FraudCourt.NotConflicting.selector);
-        court.revealSkill(cid, body, 0);
+        court.revealSkill(x.listing, x.sig, body, 0);
         vm.prank(reporter);
         vm.expectRevert(FraudCourt.NotThisEntry.selector);
-        court.revealSkill(cid, bytes.concat(body, " "), 1);
+        court.revealSkill(x.listing, x.sig, bytes.concat(body, " "), 1);
+        bytes memory stranger = _sig(0xBAD, ls.digest(x.listing));
         vm.prank(reporter);
-        court.revealSkill(cid, body, 1);
-        (uint256 filled,,,,,, bool left) = s.bondOf(alice);
+        vm.expectRevert(FraudCourt.BadSignature.selector);
+        court.revealSkill(x.listing, stranger, body, 1);
+        vm.prank(reporter);
+        court.revealSkill(x.listing, x.sig, body, 1);
+        (uint256 filled,,,,,,) = s.bondOf(alice);
         assertEq(filled, 0, "the author's bond is forfeited");
-        assertTrue(left);
-        assertEq(unb.balanceOf(reporter), bond * 2500 / 10_000, "the reporter's quarter");
+        assertTrue(st.takenDown(st.takedownKey(alice, route)), "her entries on the route are taken down");
         (uint256 staked,,) = st.stakeOf(route, payer);
         assertEq(staked, 5 ether, "backers are spared");
         assertFalse(st.marked(payer));
+        // No later line of the skill is paid, and its payer is charged nothing.
+        (uint256 balance,,) = s.account(payer);
+        Batch memory b = _batch(id, 1 ether);
+        vm.expectRevert(RouteStakes.TakenDown.selector);
+        s.claimBatch(b.vs, b.sigs, b.lines, b.proofs);
+        (uint256 after_,,) = s.account(payer);
+        assertEq(after_, balance, "the payer is charged nothing");
+        // The reporter's quarter is paid at the close.
+        assertEq(unb.balanceOf(reporter), 0);
+        vm.warp(block.timestamp + court.VOTE_EPOCHS() * EPOCH);
+        court.close(key);
+        assertEq(unb.balanceOf(reporter), bond * 2500 / 10_000, "the reporter's quarter");
         vm.prank(reporter);
-        vm.expectRevert(FraudCourt.NotThisEntry.selector);
-        court.revealSkill(cid, body, 1);
+        vm.expectRevert(FraudCourt.Closed_.selector);
+        court.revealSkill(x.listing, x.sig, body, 1);
+    }
+
+    /// A key Alice's wallet granted signed the skill's listing: the proof is against her, as any fraud a granted key
+    /// signed is (R6.15).
+    function test_aSkillListedByAGrantedKeyIsTheWallets() public {
+        string memory cid = _skillId();
+        Listings.Shown memory x = _postBy(NODE_PK, cid, "");
+        _claimWith(_one(x), _id(cid), 10 ether);
+        court.revealSkill(x.listing, x.sig, bytes(SKILL_BODY), 1);
+        (uint256 filled,,,,,,) = s.bondOf(alice);
+        assertEq(filled, 0, "the wallet's bond is forfeited");
+        assertTrue(st.takenDown(st.takedownKey(alice, ls.routeKeyOf("a1b2c3"))));
     }
 
     /// A route, which names its site, is no skill: the proof doesn't reach it.
     function test_aRouteIsNoSkill() public {
         string memory cid = _skillId();
-        _claimWith(_one(_postBy(ALICE_PK, cid, SITE)), _id(cid), 10 ether);
-        vm.prank(reporter);
-        court.commit(court.skillCommitment(_id(cid), reporter));
-        vm.warp(block.timestamp + EPOCH);
-        vm.prank(reporter);
+        Listings.Shown memory x = _postBy(ALICE_PK, cid, SITE);
+        _claimWith(_one(x), _id(cid), 10 ether);
         vm.expectRevert(FraudCourt.NotThisEntry.selector);
-        court.revealSkill(cid, bytes(SKILL_BODY), 1);
+        court.revealSkill(x.listing, x.sig, bytes(SKILL_BODY), 1);
     }
 }

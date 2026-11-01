@@ -8,6 +8,7 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {RouteStakes} from "./RouteStakes.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {Listings} from "./Listings.sol";
+import {ISP1Verifier} from "./ISP1Verifier.sol";
 
 /// @dev UNB burns its holder's own balance; a token without `burn` is sent to the burn address instead.
 interface IBurnableToken {
@@ -29,6 +30,14 @@ interface IBurnableToken {
 ///         were revealed and a majority found it accidental; otherwise the burn stands. A vote never convicts, never
 ///         forfeits and never marks anyone a proof didn't.
 ///
+///         **Leaked credentials (R6.15 (b), R6.36).** `revealLeak` takes a zero-knowledge proof, checked by `verifier`
+///         against the pinned leak program `leakProgram`, that the body whose SHA-256 is a listing's content identifier
+///         matches pattern `k` of detector version `DETECTOR`; the body stays private. It follows the same commitment
+///         rule (commit `commitment(leakOf(digest), submitter)`, reveal `REVEAL_DELAY` later, the earliest commitment
+///         revealed takes the share at `close`). The penalty is the leaker's bond only (`RouteStakes.forfeitLeak`): no
+///         proof is opened on the route, so no backer is frozen or marked, and there is no vote. The entry is taken down
+///         and `Leaked` names the site's domain hash, so its owner and the leaker know to rotate the credential.
+///
 ///         **Who may vote.** A wallet whose filled bond, own and delegated, has been at least its base price for
 ///         `JUROR_EPOCHS` (Settlement starts and ends that time whenever `S_a` crosses `B_a`), with no mark, no stake on
 ///         the route (staked, cooling or frozen), no live entry on it (Settlement counts each wallet's entries per route
@@ -48,7 +57,14 @@ contract FraudCourt {
     /// @notice The reporter's share of the fraudster's own forfeited bond (`fraud.reporter_share`), as Settlement pays it.
     uint256 public constant REPORTER_BPS = 2_500;
 
+    /// @notice The pinned detector's version a leak proof must name (`fraud.detector` = `unbrowse-detector/1`). A new
+    ///         version is a new leak program and a new deployment, so it applies only to listings made under it.
+    uint32 public constant DETECTOR = 1;
+
     RouteStakes public immutable stakes;
+    /// @notice The verifier of the leak proof's system (`fraud.proof_system`: SP1, Groth16) and the leak program's key.
+    ISP1Verifier public immutable verifier;
+    bytes32 public immutable leakProgram;
 
     struct Commit {
         uint64 blockNumber;
@@ -83,6 +99,18 @@ contract FraudCourt {
     event VoteCommitted(bytes32 indexed pair, address indexed juror);
     event VoteRevealed(bytes32 indexed pair, address indexed juror, bool accidental);
     event Closed(bytes32 indexed pair, bool spared, address reporter, uint256 share);
+    /// @notice The body `contentId` names, credited to `leaker` as `entry`, was proven to leak a credential of pattern
+    ///         `pattern` (detector `version`); `domainHash` is its site's. Case `leakOf(digest)` holds the share.
+    event Leaked(
+        bytes32 indexed digest,
+        bytes32 indexed entry,
+        bytes32 indexed domainHash,
+        address leaker,
+        uint32 pattern,
+        uint32 version,
+        address by,
+        bool committed
+    );
 
     error NotConflicting();
     error BadSignature();
@@ -96,9 +124,12 @@ contract FraudCourt {
     error NotACheck();
     error NotThisEntry();
     error BadTerms();
+    error NotThisLeak();
 
-    constructor(RouteStakes stakes_) {
+    constructor(RouteStakes stakes_, ISP1Verifier verifier_, bytes32 leakProgram_) {
         stakes = stakes_;
+        verifier = verifier_;
+        leakProgram = leakProgram_;
     }
 
     function _epoch() private view returns (uint64) {
@@ -186,6 +217,90 @@ contract FraudCourt {
         emit Revealed(pair, w, C.route, msg.sender, committed);
     }
 
+    /// @notice The case id of a leak of the body whose SHA-256 is `digest`.
+    function leakOf(bytes32 digest) public pure returns (bytes32) {
+        return keccak256(abi.encode("unbrowse/leak", digest));
+    }
+
+    /// @notice Reveals a proof that the body listing `l` names leaks a credential (R6.15 (b)). `publicValues` are the
+    ///         leak program's, `abi.encode(bytes32 digest, uint32 k, uint32 v)`, and `proof` the system's proof of them.
+    ///         `l`, signed by the key that speaks for its identity, ties the digest to its contributor: its content id
+    ///         must be `sha256:` and the digest in lowercase hex. The first reveal forfeits the leaker's bond and takes
+    ///         the entry down; a later one, while the case is open, may name an earlier commitment.
+    function revealLeak(
+        Listings.Listing calldata l,
+        bytes calldata sig,
+        bytes calldata publicValues,
+        bytes calldata proof
+    ) external {
+        (bytes32 digest, uint32 k, uint32 v) = abi.decode(publicValues, (bytes32, uint32, uint32));
+        if (v != DETECTOR || k == 0 || keccak256(bytes(l.contentId)) != keccak256(_contentId(digest))) {
+            revert NotThisLeak();
+        }
+        verifier.verifyProof(leakProgram, publicValues, proof);
+        (address w, bytes32 entry, bytes32 domainHash, bool opened, bool committed) = _forfeitAlone(leakOf(digest), l, sig);
+        if (opened) emit Leaked(digest, entry, domainHash, w, k, v, msg.sender, committed);
+    }
+
+    /// @dev What a leak proof (R6.15 (b)) and a skill-calls-a-site proof (R6.15 (c)) share, under the case `key`: `l`,
+    ///      signed by its identity's wallet or a key the wallet granted (`signedFor`), ties the body to its contributor,
+    ///      whose entry for it must be credited and live; the commitment and reveal of R6.16; and the penalty: the
+    ///      contributor's own bond and claims still vesting forfeited, its entries on the route taken down, the reporter
+    ///      paid 25% of the bond at `close`, no backer reached and nobody marked (`RouteStakes.forfeitLeak`). A later
+    ///      reveal while the case is open may name an earlier commitment.
+    function _forfeitAlone(bytes32 key, Listings.Listing calldata l, bytes calldata sig)
+        private
+        returns (address w, bytes32 entry, bytes32 domainHash, bool opened, bool committed)
+    {
+        LeanSettlement s = stakes.settlement();
+        Listings L = s.listings();
+        w = L.walletOf(l.agentId);
+        if (!signedFor(w, L.digest(l), sig, false)) revert BadSignature();
+        Commit memory c = commits[commitment(key, msg.sender)];
+        committed = c.blockNumber != 0;
+        uint64 now_ = _epoch();
+        if (committed && now_ < c.epoch + REVEAL_DELAY) revert TooEarly();
+        Case storage C = cases[key];
+        if (C.fraudster == address(0)) {
+            bytes32 route = L.routeKeyOf(l.routeId);
+            // Every entry is credited from the signed listing its first claim showed (R2.18): the body's own.
+            entry = _theirEntry(s, w, route, L.entryIdOf(l.contentId));
+            if (entry == 0) revert NotTheirEntry();
+            uint256 own = stakes.forfeitLeak(w, route, entry);
+            C.fraudster = w;
+            C.opened = now_;
+            C.route = route;
+            C.share = uint128(own * REPORTER_BPS / 10_000);
+            C.since = committed ? c.blockNumber : uint64(block.number);
+            if (committed) C.reporter = msg.sender;
+            (, domainHash,,) = s.entry(entry);
+            opened = true;
+        } else {
+            if (C.closed) revert Closed_();
+            if (committed && (C.reporter == address(0) || c.blockNumber < C.since)) {
+                C.reporter = msg.sender;
+                C.since = c.blockNumber;
+            }
+        }
+    }
+
+    /// @dev `sha256:` and `digest` in lowercase hex: a content identifier as the node writes one (R2.5).
+    function _contentId(bytes32 digest) private pure returns (bytes memory out) {
+        out = new bytes(71);
+        bytes memory hexits = "0123456789abcdef";
+        out[0] = "s";
+        out[1] = "h";
+        out[2] = "a";
+        out[3] = "2";
+        out[4] = "5";
+        out[5] = "6";
+        out[6] = ":";
+        for (uint256 i; i < 32; ++i) {
+            out[7 + 2 * i] = hexits[uint8(digest[i]) >> 4];
+            out[8 + 2 * i] = hexits[uint8(digest[i]) & 15];
+        }
+    }
+
     /// @dev `id` when it is an entry credited to `w` on `route`, live or `w` not yet convicted; else zero.
     function _theirEntry(LeanSettlement s, address w, bytes32 route, bytes32 id) private view returns (bytes32) {
         (address c,,, bool live) = s.entry(id);
@@ -211,53 +326,36 @@ contract FraudCourt {
 
     // ─────────────────────────────────────────────────────────────── a skill that calls a website (R6.15 (c))
 
-    /// @notice Skills found calling a website, by entry: one conviction each.
-    mapping(bytes32 => bool) public skillConvicted;
+    event SkillCallsSite(bytes32 indexed digest, bytes32 indexed entry, address indexed author, address by, uint256 at);
 
-    event SkillCallsSite(bytes32 indexed entry, address indexed author, address by, uint256 at);
-
-    /// @notice What a submitter commits to before proving that skill `entry` calls a website.
-    function skillCommitment(bytes32 entry, address submitter) public pure returns (bytes32) {
-        return keccak256(abi.encode("unbrowse/skill-calls-site", entry, submitter));
+    /// @notice The case id of a skill, the body whose SHA-256 is `digest`, found calling a website: what a prover
+    ///         commits to (`commitment(skillOf(digest), prover)`) before it reveals.
+    function skillOf(bytes32 digest) public pure returns (bytes32) {
+        return keccak256(abi.encode("unbrowse/skill-calls-site", digest));
     }
 
     /// @notice Proves that a skill calls a website (R6.15 (c), spec §76.2 item 7). A skill is a listing that names no
     ///         site, so its lines pay no site's escrow (R4.13); one whose body sends a request to a site takes the site's
-    ///         share. The proof is the body itself: its SHA-256 is the entry's content identifier, and at byte `at` it
+    ///         share. The proof is the body itself: its SHA-256 is the content identifier `l` names, and at byte `at` it
     ///         holds a request's address, a field `"endpoint":"http` or `"url":"http` as the node writes a route's
     ///         canonical body (`recipe.rs`). Clients run only canonical bodies (`recipe::verify_body`), so a body that
-    ///         hides the field behind escapes is never run. Anyone may prove it, by commitment
-    ///         (`skillCommitment`) at least `REVEAL_DELAY` epochs before, so nobody can take the reporter's share by
-    ///         copying the proof from the mempool. The author's own bond is forfeited, the reporter paid 25% of it, and
-    ///         no backer is reached (`RouteStakes.convictAlone`).
-    function revealSkill(string calldata contentId, bytes calldata body, uint256 at) external {
-        LeanSettlement s = stakes.settlement();
-        bytes32 id = s.listings().entryIdOf(contentId);
-        (address w, bytes32 site,,) = s.entry(id);
-        if (w == address(0) || site != 0 || skillConvicted[id]) revert NotThisEntry();
-        if (keccak256(bytes(contentId)) != keccak256(bytes.concat("sha256:", _hex(sha256(body))))) revert NotThisEntry();
+    ///         hides the field behind escapes is never run. `l` must be a skill's listing (no site). The commitment, the
+    ///         reveal and the penalty are a leak proof's (`_forfeitAlone`): the author's bond, its entries on the route
+    ///         taken down, the reporter's 25% at `close`, and no backer reached.
+    function revealSkill(Listings.Listing calldata l, bytes calldata sig, bytes calldata body, uint256 at) external {
+        bytes32 digest = sha256(body);
+        if (bytes(l.site).length != 0 || keccak256(bytes(l.contentId)) != keccak256(_contentId(digest))) {
+            revert NotThisEntry();
+        }
         if (!_holds(body, at, '"endpoint":"http') && !_holds(body, at, '"url":"http')) revert NotConflicting();
-        Commit memory c = commits[skillCommitment(id, msg.sender)];
-        if (c.blockNumber == 0 || _epoch() < c.epoch + REVEAL_DELAY) revert TooEarly();
-        skillConvicted[id] = true;
-        stakes.convictAlone(w, msg.sender);
-        emit SkillCallsSite(id, w, msg.sender, at);
+        (address w, bytes32 entry,, bool opened,) = _forfeitAlone(skillOf(digest), l, sig);
+        if (opened) emit SkillCallsSite(digest, entry, w, msg.sender, at);
     }
 
     /// @dev Whether `body` holds `what` at byte `at`.
     function _holds(bytes calldata body, uint256 at, bytes memory what) private pure returns (bool) {
         if (at + what.length > body.length) return false;
         return keccak256(body[at:at + what.length]) == keccak256(what);
-    }
-
-    /// @dev A hash in lowercase hex, as content identifiers write it.
-    function _hex(bytes32 h) private pure returns (bytes memory out) {
-        bytes16 digits = "0123456789abcdef";
-        out = new bytes(64);
-        for (uint256 i; i < 32; ++i) {
-            out[2 * i] = digits[uint8(h[i]) >> 4];
-            out[2 * i + 1] = digits[uint8(h[i]) & 15];
-        }
     }
 
     // ─────────────────────────────────────────────────────────────── checks from a fresh payer (§73.5 item 5)
@@ -419,7 +517,8 @@ contract FraudCourt {
     /// @notice Whether `juror` may vote on case `pair` now.
     function isJuror(bytes32 pair, address juror) public view returns (bool) {
         Case storage C = cases[pair];
-        if (C.fraudster == address(0) || juror == C.fraudster) return false;
+        // A leak case (no proof on the route) has no vote: it takes no backer's stake to spare.
+        if (C.fraudster == address(0) || C.proof == 0 || juror == C.fraudster) return false;
         LeanSettlement s = stakes.settlement();
         (,,,,,, bool left) = s.bondOf(juror);
         (uint64 atBase, uint256 entries) = s.jurorOf(juror, C.route);
@@ -471,7 +570,7 @@ contract FraudCourt {
         C.closed = true;
         uint64 broken = brokenAt[C.broken];
         bool spared = (broken != 0 && broken < C.since) || (C.votes >= QUORUM && 2 * uint256(C.accidental) > C.votes);
-        stakes.decide(C.route, C.proof, spared);
+        if (C.proof != 0) stakes.decide(C.route, C.proof, spared);
         IERC20 unb = stakes.settlement().unb();
         uint256 share = C.share;
         if (share != 0) {

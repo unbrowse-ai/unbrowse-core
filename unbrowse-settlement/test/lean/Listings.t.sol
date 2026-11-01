@@ -70,6 +70,12 @@ abstract contract ListingsBase is Test {
         return IIdentityRegistry(address(0));
     }
 
+    /// The route stakes Settlement is made with, as the deployer's next contract but one; their court checks leak
+    /// proofs with SP1's mock verifier unless a suite names another.
+    function _stakes() internal virtual returns (RouteStakes) {
+        return stakesFor(address(this), EPOCH);
+    }
+
     function setUp() public virtual {
         vm.warp(TestZone.T);
         vm.roll(100);
@@ -81,7 +87,7 @@ abstract contract ListingsBase is Test {
         usdc.approve(address(pool), type(uint256).max);
         unb.approve(address(pool), type(uint256).max);
         pool.addLiquidity(SEED, SEED, 0, address(this));
-        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, TestZone.anchors(), 14, _registry(), stakesFor(address(this), EPOCH));
+        s = new LeanSettlement(usdc, unb, EPOCH, BOND_FLOOR, BOND_OPEN, UNBOND, platform, pool, TestZone.anchors(), 14, _registry(), _stakes());
         ls = s.listings();
         agent = vm.addr(AGENT_PK);
         alice = vm.addr(ALICE_PK);
