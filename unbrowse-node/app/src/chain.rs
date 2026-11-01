@@ -3490,12 +3490,13 @@ impl ClaimGas {
 
 /// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
-/// it). One contributor whose bond is full and one server, each line counted by the free-failure cap
-/// (`FailureCap.count`): 274,292 gas for 1 line, 785,316 for 10 and 2,539,498 for 40 (58,700 a line past the
-/// twentieth). Ten contributors and one server: 1,535,830 for 10 lines, some 83,400 for each wallet past the first
-/// two (1 November 2026, on Settlement v2; the model sits 1% to 3% above each). An earner's very first claim writes its storage fresh and costs about 270,000 more,
-/// once ever; the model leaves that out, and the write's own estimate, checked as it is sent, shrinks a batch that
-/// can't pay for it (`claim`). A first claim that shows a listing (`showAndClaim`) costs more again, once a body.
+/// it). One contributor whose bond is short, so each claim makes its swap, and one server, each line counted by the
+/// free-failure cap (`FailureCap.count`): 274,292 gas for 1 line, 785,316 for 10 and 2,539,498 for 40 (58,700 a line
+/// past the twentieth). Ten contributors and one server: 1,535,830 for 10 lines, some 83,400 for each wallet past the
+/// first two (1 November 2026, on Settlement v2; the model sits 1% to 3% above each). An earner's very first claim
+/// writes its storage fresh and costs about 270,000 more, once ever; the model leaves that out, and the write's own
+/// estimate, checked as it is sent, shrinks a batch that can't pay for it (`claim`). A first claim that shows a
+/// listing (`showAndClaim`) costs more again, once a body.
 pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 52_000, line: 58_800, earner: 84_000 };
 
 /// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
@@ -5173,7 +5174,8 @@ mod tests {
         assert!(s.burnBuffer().call().await.unwrap() > U256::ZERO, "the claims' burn share waits in the buffer for burnBatch");
 
         // A network whose file names its pool builds Settlement on it: the tokens are the pool's, and nothing but
-        // the leak verifier, the route stakes and Settlement are deployed. One that names a token the pool doesn't trade is refused before anything is sent.
+        // the leak verifier, the route stakes and Settlement are deployed. One that names a token the pool doesn't trade
+        // is refused before anything is sent.
         let mut named = network_file(net).unwrap();
         named.deployment = None;
         named.existing = Existing { usdc: Some(d.unb), unb: None, pool: Some(d.pool) };
