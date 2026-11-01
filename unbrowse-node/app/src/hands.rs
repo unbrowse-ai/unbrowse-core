@@ -145,6 +145,75 @@ pub async fn ask(site: &str, tab: Option<&str>, why: &str, agent: &str, wait: Du
     tokio::time::timeout(wait, rx).await.ok().and_then(Result::ok).unwrap_or(Answer::NoAnswer)
 }
 
+/// How long an ask waits for the owner's window to come up, once it has been opened, before saying the owner can't
+/// be reached.
+pub const WINDOW_WAIT: Duration = Duration::from_secs(20);
+
+/// An ask must reach the owner, and it reaches them in a window watching the node's events (`GET /owner/events`: the
+/// native window or the web one). With none watching (`watchers`), the window is opened (`open`) and given `wait` to
+/// connect. When none can be opened or none connects, the ask is refused at once, saying so, instead of waiting for an
+/// answer nobody can give.
+pub async fn reach_owner(watchers: impl Fn() -> usize, open: impl FnOnce() -> Result<(), String>, wait: Duration) -> Result<(), String> {
+    if watchers() > 0 {
+        return Ok(());
+    }
+    let why = match open() {
+        Ok(()) => {
+            let until = Instant::now() + wait;
+            while Instant::now() < until {
+                if watchers() > 0 {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            format!("the window was opened but didn't connect within {} s", wait.as_secs())
+        }
+        Err(e) => format!("it couldn't be opened here ({e})"),
+    };
+    Err(format!(
+        "the owner can't see this: no Unbrowse window is open, and {why}. Nothing was asked. The owner can open the window (`unbrowse-window`, or `unbrowse app`) and you ask again; or tell the user what you need them to do."
+    ))
+}
+
+/// Opens the owner's window, `unbrowse-window`: the one beside this program, else the one on the PATH. The window is
+/// the owner's, not the node's: it runs in its own process group (and, under a service manager, its own scope), so
+/// stopping or restarting the node leaves it open, and it isn't told it runs under the node's service.
+pub fn open_window() -> Result<(), String> {
+    if cfg!(test) {
+        return Err("a test opens no window".into());
+    }
+    let name = if cfg!(windows) { "unbrowse-window.exe" } else { "unbrowse-window" };
+    let beside = std::env::current_exe().ok().map(|e| e.with_file_name(name)).filter(|p| p.exists());
+    let program = beside.unwrap_or_else(|| std::path::PathBuf::from(name));
+    // Under systemd the node's service stops every process in its group, so the window gets a scope of its own.
+    let scoped = std::env::var_os("INVOCATION_ID").is_some() && which("systemd-run");
+    let mut c = if scoped {
+        let mut c = std::process::Command::new("systemd-run");
+        c.args(["--user", "--scope", "--quiet", "--collect", "--"]).arg(&program);
+        c
+    } else {
+        std::process::Command::new(&program)
+    };
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c.env_remove("INVOCATION_ID").env_remove("JOURNAL_STREAM");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    let mut child = c.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
+    // Reaped when it exits, so a window closed never lingers as a zombie of the node's.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Whether `program` is on the PATH.
+fn which(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(program).is_file()))
+}
+
 /// Answers every ask waiting on `site`; returns how many there were.
 pub fn answer(site: &str, how: Answer) -> usize {
     let mut asks = ASKS.lock().unwrap();
@@ -802,6 +871,44 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(150), "it waited the whole time");
         assert!(!asks().iter().any(|a| a.site == "late.example"), "a lapsed ask leaves the list");
         assert!(busy("late.example").is_none(), "and the page is the agents' again");
+    }
+
+    /// An ask reaches the owner or says at once that it can't: a window already watching takes it; with none, the
+    /// window is opened and the ask goes on once it connects; one that can't be opened, or never connects, refuses the
+    /// ask saying why, instead of a wait nobody can answer.
+    #[tokio::test]
+    async fn an_ask_reaches_the_owner_or_says_it_cant() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let opened = AtomicUsize::new(0);
+        let open = || {
+            opened.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        assert_eq!(reach_owner(|| 1, open, Duration::from_secs(5)).await, Ok(()));
+        assert_eq!(opened.load(Ordering::SeqCst), 0, "a window watching: nothing is opened");
+
+        let started = Instant::now();
+        let refused = reach_owner(|| 0, || Err("no unbrowse-window here".into()), Duration::from_secs(5)).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "a window that can't open refuses at once, not after the wait");
+        assert!(refused.contains("no Unbrowse window is open") && refused.contains("no unbrowse-window here"), "{refused}");
+        assert!(refused.contains("Nothing was asked"), "{refused}");
+
+        let watching = Arc::new(AtomicUsize::new(0));
+        let w = watching.clone();
+        let comes_up = || {
+            let w = w.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                w.store(1, Ordering::SeqCst);
+            });
+            Ok(())
+        };
+        let seen = watching.clone();
+        assert_eq!(reach_owner(move || seen.load(Ordering::SeqCst), comes_up, Duration::from_secs(5)).await, Ok(()), "the window opened and connected");
+
+        let refused = reach_owner(|| 0, || Ok(()), Duration::from_millis(300)).await.unwrap_err();
+        assert!(refused.contains("didn't connect"), "{refused}");
+        assert!(open_window().is_err(), "a test opens no window");
     }
 
     #[tokio::test]
