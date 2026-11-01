@@ -139,7 +139,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
   return (
     <Section
       title="Share routes I learn"
-      description="Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing a route costs gas, so the node lists a few at a time and a bounded number a day."
+      description="Other nodes fetch a route you list and pay its fee; your agents' sessions never go with it. Listing costs you nothing: the node signs each listing, and the first payment for it puts it on the chain. It shares a bounded number a day."
     >
       <div className="flex flex-col gap-2">
         <SegmentedControl aria-label="Share routes I learn" value={mode} onValueChange={(v) => save({ share_routes: v as ShareMode, share_notice_seen: true })}>
@@ -159,7 +159,7 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
             const n = Number(e.target.value.trim());
             if (Number.isInteger(n) && n >= 0 && n !== perDay) save({ list_per_day: n });
           }}
-          hint="Each listing is a few writes on the chain, paid from your node's gas"
+          hint="The most new routes the node shares by itself in a day. Listing sends no transaction."
         />
       )}
       <div className="flex flex-wrap items-center gap-2">
@@ -171,30 +171,69 @@ function ShareSection({ settings: s, save }: { settings: SettingsData; save: (pa
   );
 }
 
-/** The one earning switch (spec §74, §75.3): "Earn from routes I use" turns on verifying by use. Sharing your own
- *  routes earns with no switch; this is the step that puts part of the bond at risk, so the risk is said before it is
- *  turned on. On, it starts at the whole bond as the budget (`auto_stake_unb`), which the owner sets below it; the
- *  node stakes only from bond that is free. */
+/** The one earning switch (spec §74, §75.3, §76.1 item 3): "Earn from routes I use" turns on verifying by use. Sharing
+ *  your own routes earns with no switch; this is the step that puts part of the bond at risk, so the risk is said
+ *  before it is turned on. The budget starts at 0 and the node never picks one: turning the switch on asks for it, and
+ *  nothing is saved until the owner gives a budget above 0 (`earn_from_use`). The node stakes only from bond that is
+ *  free. */
 function EarnSection({ settings: s, save }: { settings: SettingsData; save: (patch: Partial<SettingsData>) => Promise<void> }) {
   const w = useLive<WalletData>("wallet", undefined, 30000);
+  const act = useAction();
   const budget = s.auto_stake_unb ?? 0;
   const on = budget > 0;
-  // The default budget: the bond's target, so stake follows the bond as payouts fill it.
-  const whole = Math.max(w.data?.bond_target ?? 0, w.data?.bond_filled ?? 0);
+  const [asking, setAsking] = useState(false);
+  const [typed, setTyped] = useState("");
+  const bond = Math.max(w.data?.bond_target ?? 0, w.data?.bond_filled ?? 0);
+  const n = Number(typed.trim());
+  const ok = typed.trim() !== "" && Number.isFinite(n) && n > 0;
+  const turnOn = async () => {
+    if (!ok) return;
+    if (!(await act.run("earn", "earn_from_use", { on: true, budget_unb: n }))) return;
+    setAsking(false);
+    await save({ auto_stake_unb: n });
+  };
   return (
     <Section
       title="Earn from routes I use"
-      description="Verify routes, earn their fees. Your node backs the routes your agents pay for, by how often they use each, and earns a share of those routes' fees. A route they stop using drops out; its stake cools before it is free. Your own shared routes earn without this switch."
+      description="Verify routes, earn their fees. Your own shared routes earn without this switch; this is the one that puts part of your bond on the line."
     >
+      <ul className="flex list-disc flex-col gap-1 ps-5 type-body-sm text-text-2">
+        <li>Your node stakes part of your bond on the routes your agents pay for, more on the ones they use most. Stake is bond put on a route.</li>
+        <li>Every paid use is a check of that exact recipe. A route's verifiers share 30% of what its learner earns, by stake, while they keep checking it at least every 4 days.</li>
+        <li>A route your agents stop using drops out; its stake cools for 30 days before it is free again.</li>
+        <li>Your agent may also check routes it doesn't use, spending at most {amount(s.check_budget_usdc ?? 0.1, { decimals: 2 })} USDC a day on checks.</li>
+      </ul>
       <Status status="warn">
-        This puts your bond behind the routes your agents use: a fraud proof on one of their entries can take that stake, and mark this wallet for 90 epochs, burning its pool earnings meanwhile.
+        You answer for recipes you checked. If one is proven fraud, your stake on that route can be taken, and all its backers together lose at most 10 times the fraudster's own bond. The wallet is marked for 90 days, and its pool earnings meanwhile are burned. A broken or slow route never costs stake; only fraud does.
       </Status>
       <ToggleRow
         label="Earn from routes I use"
-        hint={on ? `On: stakes up to ${amount(budget, { decimals: 0 })} UNB of your bond` : whole > 0 ? `Off. On stakes up to your whole bond, ${amount(whole, { decimals: 0 })} UNB, as it fills` : "Off. Your bond fills from your first payouts; then this can stake it"}
-        checked={on}
-        onChange={(v) => save({ auto_stake_unb: v ? Math.max(whole, 1) : 0 })}
+        hint={on ? `On: stakes up to ${amount(budget, { decimals: 0 })} UNB of your bond` : "Off. Turning it on asks for a budget: the most of your bond to stake. It starts at 0, and the node never picks one."}
+        checked={on || asking}
+        onChange={(v) => {
+          if (v) setAsking(true);
+          else {
+            setAsking(false);
+            void act.run("earn", "earn_from_use", { on: false }).then((r) => r && save({ auto_stake_unb: 0 }));
+          }
+        }}
       />
+      {asking && !on && (
+        <div className="flex items-end gap-2">
+          <Field
+            className="flex-1"
+            label="Your budget: most of your bond to stake"
+            suffix="UNB"
+            inputMode="numeric"
+            autoFocus
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && void turnOn()}
+            hint={bond > 0 ? `Your bond is ${amount(bond, { decimals: 0 })} UNB. The node stakes up to your budget, from bond that is free.` : "Your bond fills from your first payouts; the node stakes up to your budget from it as it fills."}
+          />
+          <Button disabled={!ok} onClick={() => void turnOn()}>Turn on</Button>
+        </div>
+      )}
       {on && (
         <Field
           label="Most of your bond to stake"
@@ -203,12 +242,13 @@ function EarnSection({ settings: s, save }: { settings: SettingsData; save: (pat
           defaultValue={String(budget)}
           key={budget}
           onBlur={(e) => {
-            const n = Number(e.target.value.trim());
-            if (Number.isFinite(n) && n >= 0 && n !== budget) save({ auto_stake_unb: n });
+            const v = Number(e.target.value.trim());
+            if (Number.isFinite(v) && v >= 0 && v !== budget) void act.run("earn", "earn_from_use", { on: v > 0, budget_unb: v > 0 ? v : null }).then((r) => r && save({ auto_stake_unb: v }));
           }}
           hint="Your budget for verifying: the node stakes up to this much, from bond that is free. 0 turns it off."
         />
       )}
+      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
     </Section>
   );
 }

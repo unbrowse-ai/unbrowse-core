@@ -66,6 +66,8 @@ stored; when it doesn't, the key is kept in `~/.unbrowse/root.key` (readable by 
 
 - **If you saved the 24-word recovery phrase:** back up `~/.unbrowse`, then restore —
   `unbrowse-node wallet restore` and paste the words (they're read from standard input, never from the command line).
+- **If you exported an encrypted backup:** `unbrowse-node wallet import <file>`, with the node stopped, and type its
+  passphrase.
 - **If you didn't:** the old key is gone. Back up `~/.unbrowse` (`cp -a ~/.unbrowse ~/.unbrowse.bak`), remove the
   keyring entry (service `network.unbrowse.node`, username `root-key`: `secret-tool clear service
   network.unbrowse.node username root-key`), and start fresh. Logins imported into the old vault were sealed under the old key; import them again from

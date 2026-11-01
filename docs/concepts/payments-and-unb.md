@@ -16,6 +16,10 @@ node that served the body, **5%** to the platform, and **5%** buys UNB and destr
 stake counting on the route, the entry gets all 55% (R6.25). Search is free, running a
 route is free, and nothing is converted on the payment path: no price feed sits on it (R3.29, R3.34).
 
+The windows explain the bond, verifying and delegating where their controls are (Wallet: Your bond, Delegate to a
+verifier; Settings: Earn from routes I use), and show earnings by source: from your routes, from verifying and from
+delegating ([MONEY.md](../MONEY.md)).
+
 Payments are off chain until claimed. The owner deposits USDC and authorises each agent key with a cap per epoch and an
 expiry. Each paid fetch adds a line to the agent's running **voucher**, a message its key signs. Each payee later
 **claims** its line on chain, with a Merkle proof, and is paid from the payer's deposit at once (R3.13, R3.22). An epoch

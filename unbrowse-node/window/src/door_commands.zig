@@ -21,6 +21,7 @@ pub const sent = [_][]const u8{
     "choose_browser",
     "claim_now",
     "collect_delegation",
+    "collect_earnings",
     "collect_pool",
     "delegate",
     "delegation",
@@ -29,6 +30,8 @@ pub const sent = [_][]const u8{
     "delist_route",
     "deposit",
     "download_browser",
+    "earn_from_use",
+    "earnings",
     "entries",
     "faucet",
     "forget_session",
@@ -49,6 +52,7 @@ pub const sent = [_][]const u8{
     "list_route",
     "mark_broken",
     "node_info",
+    "owner_nodes",
     "post_bond",
     "register_backers",
     "release_route",
@@ -79,6 +83,8 @@ pub const sent = [_][]const u8{
     "vault_remove",
     "vault_rotate",
     "wallet",
+    "wallet_grant",
+    "wallet_renew",
     "withdraw",
     "withdraw_exit",
     "withdraw_vested",
@@ -87,7 +93,10 @@ pub const sent = [_][]const u8{
 /// The commands that hand the page a secret, or put a new key in the node's
 /// place, with the question the owner answers first.
 pub const asked = [_]struct { []const u8, []const u8 }{
+    .{ "agent_set_cap", "Change what this agent key may spend an epoch?" },
     .{ "vault_reveal", "Show this saved password in the window?" },
+    .{ "wallet_export", "Export an encrypted backup of this node's key?" },
+    .{ "wallet_import", "Replace this node's key with the one in this backup?" },
     .{ "wallet_phrase", "Show your recovery phrase in the window?" },
     .{ "wallet_restore", "Replace this node's key with the one from these words?" },
 };

@@ -33,13 +33,57 @@ pub struct Agent {
     /// Made by the node itself (`ensure_first`), not by the owner: the node renews its expiry (`keep_granted`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    /// The owner set this key's cap (`set_cap`, under Advanced). A key the node made itself whose cap the owner never
+    /// set takes the default (`AUTO_CAP_USDC`) at each renewal, so a node made when the default was higher comes down
+    /// to it at its next renewal and keeps working until then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cap_set: bool,
+    /// Whose deposit the key's vouchers draw on, from which voucher epoch: `(epoch, Some(wallet))` once the owner's
+    /// wallet granted this key (`authorizeAgent` sent from the wallet, spec §76.1 item 1.7), so several nodes signed in
+    /// with one wallet share its deposit, each with its own key and cap; `(epoch, None)` back to the node's own wallet.
+    /// Empty: the node's own, as every key before. A stream already begun in an epoch keeps the payer it began under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payers: Vec<(u64, Option<String>)>,
+}
+
+impl Agent {
+    /// The wallet whose deposit this key pays from in voucher epoch `epoch`, when it isn't the node's own.
+    pub fn payer_at(&self, epoch: u64) -> Option<alloy::primitives::Address> {
+        self.payers.iter().rev().find(|(from, _)| *from <= epoch).and_then(|(_, w)| w.as_deref()?.parse().ok())
+    }
+
+    /// The wallet it pays from from here on, when it isn't the node's own.
+    pub fn pays_from(&self) -> Option<alloy::primitives::Address> {
+        self.payers.last().and_then(|(_, w)| w.as_deref()?.parse().ok())
+    }
+}
+
+/// The wallet agent `index`'s vouchers for `epoch` draw on, when it isn't the node's own (`Agent::payer_at`).
+pub fn payer_at(index: u32, epoch: u64) -> Option<alloy::primitives::Address> {
+    list().into_iter().find(|a| a.index == index).and_then(|a| a.payer_at(epoch))
+}
+
+/// Has key `index` pay from `wallet` (or the node's own wallet, `None`) from voucher epoch `from` on. A stream already
+/// begun keeps its payer: `from` is the next epoch when the key has lines in the current one.
+pub fn set_payer(index: u32, from: u64, wallet: Option<alloy::primitives::Address>) -> Result<(), String> {
+    let _held = Held::take()?;
+    let mut all = list_strict()?;
+    let a = all.iter_mut().find(|a| a.index == index).ok_or("no such agent")?;
+    if a.pays_from() == wallet {
+        return Ok(());
+    }
+    a.payers.retain(|(e, _)| *e < from);
+    a.payers.push((from, wallet.map(|w| w.to_checksum(None))));
+    save(&all)
 }
 
 /// The first agent key's name, made by the node itself on its first run (`ensure_first`).
 pub const FIRST: &str = "Your agents";
-/// What a key the node makes for itself may spend, in USDC a voucher epoch, and how long it lasts before the node renews
-/// it: the window's own defaults for a new key. What the node pays for one fetch is still bounded by `max_fetch_usdc`.
-pub const AUTO_CAP_USDC: f64 = 100.0;
+/// What a key the node makes for itself may spend, in USDC a voucher epoch (`agent.key_cap`, spec §76.1 item 2: 100
+/// fetches at the default per-fetch maximum, so a stolen node spends at most that), and how long it lasts before the
+/// node renews it. The owner can raise it under Advanced (`set_cap`). What the node pays for one fetch is still bounded
+/// by `max_fetch_usdc`.
+pub const AUTO_CAP_USDC: f64 = 5.0;
 pub const AUTO_DAYS: u64 = 30;
 /// A key's grant is renewed when it has less than this left.
 pub const RENEW_BEFORE_SECS: u64 = 7 * 86_400;
@@ -110,6 +154,8 @@ pub fn create(keys: &dyn KeyStore, name: &str, cap_unb: f64, days: u64, port: u1
         tx: None,
         salt: Some(hex::encode(salt)),
         auto: false,
+        cap_set: false,
+        payers: vec![],
     };
     all.push(agent.clone());
     save(&all)?;
@@ -150,23 +196,28 @@ pub fn ensure_first(keys: &dyn KeyStore, port: u16) -> Result<Option<Agent>, Str
     Ok(Some(Agent { auto: true, ..agent }))
 }
 
-/// What `keep_granted` does for each live key, given its grant as the chain has it (`chain`, `(cap, expiry)` in USDC and
-/// unix seconds, `None` where it has none): the key, the expiry it now has (a key the node made itself is renewed
-/// before it runs out), and whether that grant must be written to the chain (it has none, or a lower cap or an
-/// earlier expiry). A key past its expiry that the node didn't make is left to lapse.
-pub fn to_grant(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<(f64, u64)>, now: u64) -> Vec<(Agent, u64, bool)> {
+/// What `keep_granted` does for each live key, given its grant as the chain has it (`chain`: `Some(None)` where it has
+/// none, `Some(Some((cap, expiry)))` in USDC and unix seconds, `None` where the chain couldn't be read): the key with
+/// the cap and expiry it now has, and whether that grant must be written to the chain (it has none, another cap, or an
+/// earlier expiry). A key the node made itself is renewed before it runs out, and at renewal takes the default cap
+/// unless the owner set one (`cap_set`). A key past its expiry that the node didn't make is left to lapse. A key whose
+/// grant couldn't be read is renewed here but not written: it is looked at again on the next pass.
+pub fn to_grant(all: &[Agent], chain: &dyn Fn(&Agent) -> Option<Option<(f64, u64)>>, now: u64) -> Vec<(Agent, bool)> {
     let mut out = Vec::new();
     for a in all.iter().filter(|a| !a.revoked) {
-        let expires = if a.auto && a.expires < now + RENEW_BEFORE_SECS { now + AUTO_DAYS * 86_400 } else { a.expires };
+        let renew = a.auto && a.expires < now + RENEW_BEFORE_SECS;
+        let expires = if renew { now + AUTO_DAYS * 86_400 } else { a.expires };
         if expires <= now {
             continue;
         }
+        let cap = if renew && !a.cap_set { AUTO_CAP_USDC } else { a.cap_unb };
         let write = match chain(a) {
-            None => true,
-            Some((cap, exp)) => cap + 1e-9 < a.cap_unb || (exp != 0 && exp < expires),
+            None => false,
+            Some(None) => true,
+            Some(Some((have, exp))) => (have - cap).abs() > 1e-9 || (exp != 0 && exp < expires),
         };
-        if write || expires != a.expires {
-            out.push((a.clone(), expires, write));
+        if write || expires != a.expires || cap != a.cap_unb {
+            out.push((Agent { expires, cap_unb: cap, ..a.clone() }, write));
         }
     }
     out
@@ -182,38 +233,71 @@ pub async fn keep_granted(node: &std::sync::Arc<crate::Node>) {
     let mut grants = std::collections::HashMap::new();
     if online {
         for a in all.iter().filter(|a| !a.revoked) {
-            match crate::chain::agent_grant(&node.chain, keys, a.index).await {
-                Ok(g) => {
-                    grants.insert(a.index, g);
-                }
-                // A chain that didn't answer: this key is looked at again on the next pass.
-                Err(_) => {
-                    grants.insert(a.index, Some((f64::MAX, 0)));
-                }
+            // A chain that didn't answer: this key is looked at again on the next pass.
+            if let Ok(g) = crate::chain::agent_grant(&node.chain, keys, a.index).await {
+                grants.insert(a.index, g);
             }
         }
     }
-    let chain = |a: &Agent| if online { grants.get(&a.index).copied().flatten() } else { Some((a.cap_unb, 0)) };
-    for (a, expires, write) in to_grant(&all, &chain, store::now()) {
-        if expires != a.expires {
-            set_expiry(a.index, expires);
+    let chain = |a: &Agent| if online { grants.get(&a.index).copied() } else { Some(Some((a.cap_unb, 0))) };
+    let was: std::collections::HashMap<u32, Agent> = all.iter().map(|a| (a.index, a.clone())).collect();
+    for (a, write) in to_grant(&all, &chain, store::now()) {
+        if was.get(&a.index).is_some_and(|w| w.expires != a.expires || w.cap_unb != a.cap_unb) {
+            set_terms(a.index, a.cap_unb, a.expires);
         }
         if online && write {
-            match crate::chain::authorize(&node.chain, keys, a.index, a.cap_unb, expires).await {
+            match crate::chain::authorize(&node.chain, keys, a.index, a.cap_unb, a.expires).await {
                 Ok(tx) => set_tx(a.index, &tx),
                 Err(e) => eprintln!("agent keys: granting {}'s on the chain: {e}", a.name),
             }
         }
     }
+    // Which payer each key names: the owner's wallet while it grants the key itself (spec §76.1 item 1.7).
+    if online {
+        crate::owner_nodes::follow(node).await;
+    }
 }
 
-fn set_expiry(index: u32, expires: u64) {
+fn set_terms(index: u32, cap: f64, expires: u64) {
     let Ok(_held) = Held::take() else { return };
     let Ok(mut all) = list_strict() else { return };
     for a in all.iter_mut().filter(|a| a.index == index && !a.revoked) {
         a.expires = expires;
+        a.cap_unb = cap;
     }
     let _ = save(&all);
+}
+
+/// The owner sets what agent key `index` may spend an epoch, in USDC (under Advanced: `unbrowse-node agent cap`, the
+/// SDK's `setAgentCap`, the window's key settings). From here the node keeps that cap at every renewal, and grants it
+/// on the chain at its next pass (`keep_granted`). A cap is a sum of USDC above zero: 0 would grant nothing, and
+/// revoking is how a key is stopped.
+pub fn set_cap(index: u32, cap_usdc: f64) -> Result<Agent, String> {
+    if !(cap_usdc.is_finite() && cap_usdc > 0.0) {
+        return Err("a key's cap is a sum of USDC an epoch above zero; revoke the key to stop it".into());
+    }
+    let held = Held::take()?;
+    let mut all = list_strict()?;
+    let a = all.iter_mut().find(|a| a.index == index && !a.revoked).ok_or("no live agent key with that index")?;
+    let before = a.cap_unb;
+    a.cap_unb = cap_usdc;
+    a.cap_set = true;
+    let out = a.clone();
+    save(&all)?;
+    drop(held);
+    store::log_activity(&Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: "This node".into(),
+        what: format!("Set {}'s cap", out.name),
+        kind: "key".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(format!("{before} to {cap_usdc} USDC an epoch; granted on the chain at the node's next pass")),
+    });
+    Ok(out)
 }
 
 pub fn set_tx(index: u32, tx: &str) {
@@ -290,33 +374,67 @@ mod tests {
     }
 
     /// Which grants are written: a local node renews its own key's expiry and writes nothing; signed in, every live
-    /// key the chain has no grant for, or an older one, is granted, and one the owner let lapse is left.
+    /// key the chain has no grant for, another cap, or an earlier expiry is granted, and one the owner let lapse is left.
     #[test]
     fn grants_are_written_where_the_chain_lacks_them_and_the_nodes_own_key_is_renewed() {
         let now = 1_000_000;
         let day = 86_400;
-        let mine = Agent { index: 0, name: "mine".into(), address: String::new(), cap_unb: 100.0, expires: now + 2 * day, created: 0, revoked: false, tx: None, salt: None, auto: true };
-        let theirs = Agent { index: 1, name: "theirs".into(), expires: now + 20 * day, auto: false, ..mine.clone() };
+        let mine = Agent { index: 0, name: "mine".into(), address: String::new(), cap_unb: AUTO_CAP_USDC, expires: now + 2 * day, created: 0, revoked: false, tx: None, salt: None, auto: true, cap_set: false, payers: vec![] };
+        let theirs = Agent { index: 1, name: "theirs".into(), expires: now + 20 * day, auto: false, cap_unb: 10.0, ..mine.clone() };
         let lapsed = Agent { index: 2, name: "lapsed".into(), expires: now - 1, auto: false, ..mine.clone() };
         let gone = Agent { index: 3, name: "gone".into(), revoked: true, ..theirs.clone() };
         let all = [mine.clone(), theirs.clone(), lapsed, gone];
+        let seen = |out: Vec<(Agent, bool)>| out.into_iter().map(|(a, w)| (a.index, a.expires, w)).collect::<Vec<_>>();
 
         // Local: the chain is the record itself, so nothing is written; the node's own key is renewed.
-        let local = |a: &Agent| Some((a.cap_unb, 0));
-        let out = to_grant(&all, &local, now);
-        assert_eq!(out.iter().map(|(a, e, w)| (a.index, *e, *w)).collect::<Vec<_>>(), [(0, now + AUTO_DAYS * day, false)]);
+        let local = |a: &Agent| Some(Some((a.cap_unb, 0)));
+        assert_eq!(seen(to_grant(&all, &local, now)), [(0, now + AUTO_DAYS * day, false)]);
 
         // Signed in, the chain holding no grant: both live keys are granted, at the expiry each has here.
-        let none = |_: &Agent| None;
-        let out = to_grant(&all, &none, now);
-        assert_eq!(out.iter().map(|(a, e, w)| (a.index, *e, *w)).collect::<Vec<_>>(), [(0, now + AUTO_DAYS * day, true), (1, now + 20 * day, true)]);
+        let none = |_: &Agent| Some(None);
+        assert_eq!(seen(to_grant(&all, &none, now)), [(0, now + AUTO_DAYS * day, true), (1, now + 20 * day, true)]);
 
         // The chain current: nothing to write but the renewal, which the chain then lacks.
-        let current = |a: &Agent| Some((a.cap_unb, a.expires));
-        let out = to_grant(&[theirs.clone()], &current, now);
-        assert!(out.is_empty(), "the owner's key is current");
-        let lower = |a: &Agent| Some((a.cap_unb / 2.0, a.expires));
-        assert_eq!(to_grant(&[theirs], &lower, now).len(), 1, "a lower cap on the chain is raised");
+        let current = |a: &Agent| Some(Some((a.cap_unb, a.expires)));
+        assert!(to_grant(&[theirs.clone()], &current, now).is_empty(), "the owner's key is current");
+        let lower = |a: &Agent| Some(Some((a.cap_unb / 2.0, a.expires)));
+        assert_eq!(to_grant(&[theirs.clone()], &lower, now).len(), 1, "a lower cap on the chain is raised");
+
+        // A chain that couldn't be read writes nothing, and never takes an unknown grant for a different one.
+        let unread = |_: &Agent| None;
+        assert_eq!(seen(to_grant(&all, &unread, now)), [(0, now + AUTO_DAYS * day, false)]);
+    }
+
+    /// The automatic key's cap is 5 USDC an epoch (`agent.key_cap`, spec §76.1 item 2). A node made when it was 100 keeps
+    /// working at 100 until its key's next renewal, which takes the new default, unless the owner set the cap: then the
+    /// renewal keeps the owner's. The owner's cap is a sum above zero, and the chain is told at the next pass.
+    #[test]
+    fn the_automatic_key_is_capped_at_five_and_an_older_cap_comes_down_at_renewal() {
+        assert_eq!(AUTO_CAP_USDC, 5.0);
+        let now = 1_000_000;
+        let day = 86_400;
+        let old = Agent { index: 0, name: FIRST.into(), address: String::new(), cap_unb: 100.0, expires: now + 20 * day, created: 0, revoked: false, tx: None, salt: None, auto: true, cap_set: false, payers: vec![] };
+        let chain = |_: &Agent| Some(Some((100.0, now + 20 * day)));
+        assert!(to_grant(&[old.clone()], &chain, now).is_empty(), "before its renewal an older key keeps its cap and works");
+        let due = Agent { expires: now + day, ..old.clone() };
+        let chain = |_: &Agent| Some(Some((100.0, now + day)));
+        let out = to_grant(&[due.clone()], &chain, now);
+        assert_eq!(out.iter().map(|(a, w)| (a.cap_unb, a.expires, *w)).collect::<Vec<_>>(), [(AUTO_CAP_USDC, now + AUTO_DAYS * day, true)], "renewed at the new default, and written");
+        let raised = Agent { cap_unb: 50.0, cap_set: true, ..due };
+        let out = to_grant(&[raised], &chain, now);
+        assert_eq!(out[0].0.cap_unb, 50.0, "a cap the owner set is kept at renewal");
+
+        let _home = store::scratch_home("agents-cap");
+        let keys = keys();
+        let a = ensure_first(&keys, 7788).unwrap().unwrap();
+        assert_eq!(a.cap_unb, AUTO_CAP_USDC, "a fresh node's first key");
+        assert!(set_cap(a.index, 0.0).is_err() && set_cap(a.index, f64::NAN).is_err(), "a cap is above zero");
+        assert!(set_cap(9, 20.0).is_err(), "no such key");
+        let up = set_cap(a.index, 20.0).unwrap();
+        assert_eq!((up.cap_unb, up.cap_set), (20.0, true));
+        assert_eq!(list()[0].cap_unb, 20.0);
+        let chain = |_: &Agent| Some(Some((AUTO_CAP_USDC, up.expires)));
+        assert!(to_grant(&list(), &chain, store::now())[0].1, "the raised cap is written to the chain");
     }
 
     /// A revoked key's token never passes again, even once its index is handed out a second time (its record lost).
