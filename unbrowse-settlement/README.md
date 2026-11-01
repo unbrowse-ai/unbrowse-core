@@ -743,7 +743,7 @@ figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) 
 
 The node doesn't compile Solidity. It embeds the forge artifacts of the five deployable contracts, copied into
 [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `RouteStakes.json`, `UNB.json`,
-`USDC.json` and `UnbPool.json`. `FixedDNSSEC` needs no artifact of its own: Settlement's creation code makes
+`USDC.json`, `UnbPool.json` and `V4UnbPool.json`, the adapter a mainnet deploy puts over UNB's v4 pool. `FixedDNSSEC` needs no artifact of its own: Settlement's creation code makes
 it, and the node reads its `anchors()` through a one-function interface. `chain.rs` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
 
@@ -752,7 +752,7 @@ After changing a contract, rebuild and copy the artifacts:
 ```sh
 cd unbrowse-settlement && forge build
 for c in lean/LeanSettlement.sol:LeanSettlement lean/RouteStakes.sol:RouteStakes lean/UNB.sol:UNB lean/USDC.sol:USDC \
-         lean/Pool.sol:UnbPool; do
+         lean/Pool.sol:UnbPool lean/V4UnbPool.sol:V4UnbPool; do
   cp "out/$(basename ${c%%:*})/${c##*:}.json" ../unbrowse-node/app/contracts/
 done
 ```
