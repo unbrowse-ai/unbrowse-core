@@ -83,21 +83,19 @@ A value already on chain isn't written again. A devnet that forks nothing has no
 
 | Action | Call | Gas (measured) | ≈ USDC | When |
 |---|---|---:|---:|---|
-| Set the starting fee | `setFee(0.01)` | 45,380 | 0.0011 | Node, before the first listing, if the fee is zero (`main.rs` `list_route`, `STARTING_FEE`) |
-| List the first route | `listEntry` (joins the network) | 182,951 | 0.0046 | `list_route`: the owner today; automatic sharing (§4) |
-| List a later route | `listEntry` | 108,442 | 0.0027 | the same |
-| Post the listing root | `postRoot(root)` | 46,653 | 0.0012 | Node, inside every `list_route` (`listing::publish`) |
-| **First route listed** | setFee + listEntry + postRoot | **274,984** | **0.0069** | |
-| **Each later route** | listEntry + postRoot | **155,095** | **0.0039** | |
-| Delist | `delistEntry` | 26,588 | 0.0007 | Owner (`delist_route`) |
-| List again after delisting | `listEntry` + `postRoot` | 114,873 | 0.0029 | Owner |
+| List a route | none: a signed listing, kept and spread (R2.15) | 0 | 0 | `list_route`: the owner; automatic sharing (§4) |
+| Post the listing root | `postRoot(root)`, any number of listings | 46,675 | 0.0012 | The reserve's poster, once an interval (R2.20); the node itself only when it knows no poster (`listing::publish`) |
+| A body's first claim, showing its listing | `Listings.showAndClaim` | 579,396 (one line, a server named) | 0.0145 | Whoever claims the body's first line: its payee, or the payer's backstop (R3.22). The first credits the entry and joins its contributor |
+| Delist a credited entry | `delistEntry` | 34,618 | 0.0009 | Owner (`delist_route`); a listing no claim has shown is withdrawn between nodes, at no cost |
+| Relist after delisting | `relistEntry` | 58,379 | 0.0015 | Owner (`list_route` of a delisted body) |
+| Set the starting fee (optional) | `setFee(0.01)` | 45,424 | 0.0011 | Only a wallet that wants an on-chain fee; a listing lists its own price |
 | Auto-reprice | `setFee(next)` | 28,292 | 0.0007 | Node, at most once an epoch, when auto pricing is on (the default) and a route is listed (`main.rs` `reprice`) |
 | Set the fee by hand | `setFee` | 28,292–45,380 | ≤ 0.0011 | Owner (`set_pricing`) |
-| Hold another's route | `holdRoute` | 46,208 | 0.0012 | Node, each minute, when `hold_routes` is on (off by default), up to `storage_gb ÷ 64 KB` routes (`peers::hold_tick`) |
+| Hold another's route | `RouteStakes.holdRoute` | 45,891 | 0.0011 | Node, each minute, when `hold_routes` is on (off by default), up to `storage_gb ÷ 64 KB` routes (`peers::hold_tick`) |
 | Release a hold | `releaseHold` | 24,783 | 0.0006 | Node, when `hold_routes` is turned off or light mode is on; owner (`hold_route`) |
 
-Listing posts no bond up front (`listEntry` takes none). The first listing joins the network, which fixes the wallet's
-bond base price (§3).
+Listing posts no bond up front. The body's first claim joins the network, which fixes the wallet's bond base price
+(§3).
 
 ### Paying for others' routes
 
@@ -299,7 +297,7 @@ collect is `stakeOf(...).earned` and `positionOf(...).earned`; held is `frozenOf
 collects every pool and delegation with something in it.
 | All fees together | the deposit | `deposit`, `request_withdraw` |
 | Its own fee | auto pricing: up a tenth after a busier epoch, down after a quieter one, between floor 0.0001 and ceiling 1.0 USDC | `set_pricing` (fee, auto, floor, ceiling) |
-| Gas for identity writes, claims, repricing, holds, automatic listing | what the node holds; each write is sent only if the node can pay its own estimate, and a deposit always leaves the gas for a full claim batch (§2) | Topping up gas (§5); when the node claims (`claim_gas_share`) |
+| Gas for identity writes, claims, repricing and holds (listing needs none, §4) | what the node holds; each write is sent only if the node can pay its own estimate, and a deposit always leaves the gas for a full claim batch (§2) | Topping up gas (§5); when the node claims (`claim_gas_share`) |
 
 **The currencies are fixed per deployment.** Fees are USDC and the bond is UNB (spec §41): on Arc mainnet, Arc's USDC
 and Unbrowse's own UNB (§6). The contract holds both
@@ -311,7 +309,12 @@ can name another, so a real pool comes with a new deployment. Settlement never l
 
 ## 4. Sharing routes, and what a day of it costs
 
-Each listing costs gas (§2), so automatic sharing spends where it pays. `share_routes` has three modes:
+Listing writes nothing to the chain (R2.15). The node signs the listing, with its price in the listing's terms, and
+keeps it. A root holding its leaf comes from the reserve's poster, which posts one an interval over every leaf sent to
+it (R2.20, `reserve.rs`), or from the node's own `postRoot` when it knows no poster; the listing spreads once the root
+is on chain. The chain learns of the listing at its first claim, which carries it (`Listings.showAndClaim`) and
+credits the body's entry to its contributor. A wallet with no gas lists, and is paid by the payer's backstop claim
+(R3.22). `share_routes` has three modes:
 
 - **`used`** (the default): the node lists only routes its agents keep using. A route has to have run successfully on
   3 different days, or 5 times (`DAYS_EARNED`, `RUNS_EARNED`). The most used go first, at most 5 listings a day.
@@ -321,19 +324,22 @@ Each listing costs gas (§2), so automatic sharing spends where it pays. `share_
 
 In every mode a route is listed at most 2 per minute's pass (`PER_TICK`). It is never listed if the owner set it
 `share: false`, if it reaches an excluded site, or if its body would carry anything of the session. The owner can set
-a different daily number (`list_per_day`).
+a different daily number (`list_per_day`). It no longer bounds gas, since listing costs none: it bounds how many routes
+the node publishes for others in a day, so what the owner shares grows at a pace they can review (R2.8, R2.14a).
 
-**What a listing costs.** The first route is 274,984 gas (0.0069 USDC). Each later one is 155,095 gas (0.0039 USDC),
-a `listEntry` and a `postRoot`.
+**What a listing costs.** Nothing, per listing. A root covers any number of listings: 46,675 gas (0.0012 USDC) when
+the node posts its own, and nothing when the reserve's poster posts it. The body's first claim carries the listing,
+about 130,000 gas more than a plain claim once (`settlement-gas.sh`: 579,396 for a body's first line against 270,963
+for a later one), paid by whoever sends it, out of what the claim pays.
 
 | Mode | A day at the cap | A typical day (assumed) |
 |---|---|---|
-| `used` | 5 listings: 775,475 gas, **0.019 USDC** | 1–2 routes earn their listing: 0.004–0.008 USDC |
-| `all` | 20 listings: 3,101,900 gas, **0.078 USDC** | 10 new routes learned: 0.039 USDC |
+| `used` | 5 listings: nothing with the reserve's poster, one root (0.0012 USDC) without | the same |
+| `all` | 20 listings: the same | the same |
 | `off` | 0 | 0 |
 
-The day at the cap is measured. The typical day is an assumption about how many routes a node learns. Add up to
-0.0007 USDC a day for auto-repricing once anything is listed.
+Add up to 0.0007 USDC a day for auto-repricing once anything is listed, for a wallet that sets its fee on chain; a
+wallet that never does prices by its listings.
 
 **What a day's claims cost the payer.** A day of light use: an agent makes 20 paid fetches spread over the day, at
 0.01 USDC each, 0.20 USDC in all.
