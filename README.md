@@ -113,7 +113,7 @@ claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Aut
 # Any other MCP client, or the CLI
 export UNBROWSE_NODE=http://127.0.0.1:7788
 export UNBROWSE_AGENT_TOKEN=<token>
-unbrowse connect                        # registers agent 0 with Claude Code for you
+unbrowse connect                        # starts the node if needed, registers your first agent with Claude Code
 ```
 
 The node serves MCP at `POST /mcp` and the same actions over HTTP on `127.0.0.1:7788`
