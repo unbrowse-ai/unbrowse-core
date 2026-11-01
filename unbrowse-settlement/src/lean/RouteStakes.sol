@@ -473,6 +473,22 @@ contract RouteStakes {
         emit Convicted(w, route, k, entry, own, delegatedBurned);
     }
 
+    /// @notice The court found `w`'s skill calls a website (R6.15 (c), spec §76.2 item 7): as for a credential leak, its
+    ///         own bond is forfeited (filled and still unbonding, and every claim still vesting), `reporter` is paid its
+    ///         share, and its route stakes and pool earnings go with it. No proof opens on a route: its backers are
+    ///         spared, and nobody is marked (§73.5 item 4).
+    function convictAlone(address w, address reporter) external onlyCourt {
+        uint32 n = frauds[w] + 1;
+        frauds[w] = n;
+        fraudEpoch[w][n] = epoch();
+        _book.forfeitWallet(w);
+        uint256 usdc = due[w] + _burnUsdc + _book.burnUsdc;
+        due[w] = 0;
+        _burnUsdc = 0;
+        _book.burnUsdc = 0;
+        settlement.forfeit(w, 0, reporter, usdc);
+    }
+
     /// @notice The court's decision on proof `k` of `route`: whether the backers it froze are spared (R6.34).
     function decide(bytes32 route, uint32 k, bool spared) external onlyCourt {
         _book.decide(route, k, spared);

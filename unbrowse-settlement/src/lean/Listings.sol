@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {FraudCourt} from "./FraudCourt.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
@@ -172,7 +171,8 @@ contract Listings {
         bytes32 d = digest(l);
         if (rootOf(leafOf(d), x.index, x.proof) != x.root) revert BadProof();
         address wallet = walletOf(l.agentId);
-        if (!SignatureChecker.isValidSignatureNow(wallet, d, x.sig)) revert BadSignature();
+        // The wallet's own signature, or a key it granted, live now (R2.14, `FraudCourt.signedFor`).
+        if (!settlement.stakes().court().signedFor(wallet, d, x.sig, true)) revert BadSignature();
         _place[id] = Place(at, leaf);
         // A listing that names no site is a skill's (R2.14, R4.9): its entry has no domain, no escrow and no route
         // pool, and its lines split to its author, the platform and the burn.

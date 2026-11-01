@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {RouteStakes} from "./RouteStakes.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {Listings} from "./Listings.sol";
@@ -148,7 +149,8 @@ contract FraudCourt {
         address w = L.walletOf(a.agentId);
         bytes32 da = L.digest(a);
         bytes32 db = L.digest(b);
-        if (!SignatureChecker.isValidSignatureNow(w, da, sigA) || !SignatureChecker.isValidSignatureNow(w, db, sigB)) {
+        // Signed by the identity's wallet or a key it granted: a fraud a granted key signed is the wallet's (R6.15).
+        if (!signedFor(w, da, sigA, false) || !signedFor(w, db, sigB, false)) {
             revert BadSignature();
         }
         bytes32 pair = pairOf(da, db);
@@ -192,6 +194,72 @@ contract FraudCourt {
         return id;
     }
 
+    /// @notice Whether `sig` over `digest` speaks for `wallet` (R2.14, spec §76.2 item 1): the wallet's own signature (an
+    ///         EOA's, or ERC-1271 for one with code), or one by an agent key the wallet granted in Settlement
+    ///         (`authorizeAgent`), so several nodes under one wallet list for its one identity. With `live`, the grant
+    ///         must be authorised, unexpired and unrevoked now, as a listing's first claim requires; without it, any
+    ///         grant the wallet ever made, as a fraud proof requires (R6.15: a fraud a granted key signed is the
+    ///         wallet's, and revoking the key afterwards doesn't undo it).
+    function signedFor(address wallet, bytes32 digest_, bytes calldata sig, bool live) public view returns (bool) {
+        if (SignatureChecker.isValidSignatureNow(wallet, digest_, sig)) return true;
+        (address k, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest_, sig);
+        if (err != ECDSA.RecoverError.NoError) return false;
+        (uint256 cap, uint64 expiry, bool revoked,) = stakes.settlement().agentOf(wallet, k);
+        if (cap == 0) return false;
+        return !live || (!revoked && (expiry == 0 || expiry > block.timestamp));
+    }
+
+    // ─────────────────────────────────────────────────────────────── a skill that calls a website (R6.15 (c))
+
+    /// @notice Skills found calling a website, by entry: one conviction each.
+    mapping(bytes32 => bool) public skillConvicted;
+
+    event SkillCallsSite(bytes32 indexed entry, address indexed author, address by, uint256 at);
+
+    /// @notice What a submitter commits to before proving that skill `entry` calls a website.
+    function skillCommitment(bytes32 entry, address submitter) public pure returns (bytes32) {
+        return keccak256(abi.encode("unbrowse/skill-calls-site", entry, submitter));
+    }
+
+    /// @notice Proves that a skill calls a website (R6.15 (c), spec §76.2 item 7). A skill is a listing that names no
+    ///         site, so its lines pay no site's escrow (R4.13); one whose body sends a request to a site takes the site's
+    ///         share. The proof is the body itself: its SHA-256 is the entry's content identifier, and at byte `at` it
+    ///         holds a request's address, a field `"endpoint":"http` or `"url":"http` as the node writes a route's
+    ///         canonical body (`recipe.rs`). Clients run only canonical bodies (`recipe::verify_body`), so a body that
+    ///         hides the field behind escapes is never run. Anyone may prove it, by commitment
+    ///         (`skillCommitment`) at least `REVEAL_DELAY` epochs before, so nobody can take the reporter's share by
+    ///         copying the proof from the mempool. The author's own bond is forfeited, the reporter paid 25% of it, and
+    ///         no backer is reached (`RouteStakes.convictAlone`).
+    function revealSkill(string calldata contentId, bytes calldata body, uint256 at) external {
+        LeanSettlement s = stakes.settlement();
+        bytes32 id = s.listings().entryIdOf(contentId);
+        (address w, bytes32 site,,) = s.entry(id);
+        if (w == address(0) || site != 0 || skillConvicted[id]) revert NotThisEntry();
+        if (keccak256(bytes(contentId)) != keccak256(bytes.concat("sha256:", _hex(sha256(body))))) revert NotThisEntry();
+        if (!_holds(body, at, '"endpoint":"http') && !_holds(body, at, '"url":"http')) revert NotConflicting();
+        Commit memory c = commits[skillCommitment(id, msg.sender)];
+        if (c.blockNumber == 0 || _epoch() < c.epoch + REVEAL_DELAY) revert TooEarly();
+        skillConvicted[id] = true;
+        stakes.convictAlone(w, msg.sender);
+        emit SkillCallsSite(id, w, msg.sender, at);
+    }
+
+    /// @dev Whether `body` holds `what` at byte `at`.
+    function _holds(bytes calldata body, uint256 at, bytes memory what) private pure returns (bool) {
+        if (at + what.length > body.length) return false;
+        return keccak256(body[at:at + what.length]) == keccak256(what);
+    }
+
+    /// @dev A hash in lowercase hex, as content identifiers write it.
+    function _hex(bytes32 h) private pure returns (bytes memory out) {
+        bytes16 digits = "0123456789abcdef";
+        out = new bytes(64);
+        for (uint256 i; i < 32; ++i) {
+            out[2 * i] = digits[uint8(h[i]) >> 4];
+            out[2 * i + 1] = digits[uint8(h[i]) & 15];
+        }
+    }
+
     // ─────────────────────────────────────────────────────────────── checks from a fresh payer (§73.5 item 5)
 
     /// @notice A check (R6.29): the payer, the caller, claims its own passed line, which pays the payees exactly as any
@@ -211,9 +279,14 @@ contract FraudCourt {
         bytes calldata listingSig,
         bytes calldata terms
     ) external {
-        if (msg.sender != v.payer) revert NotThePayer();
-        if (!SignatureChecker.isValidSignatureNow(staker, stakes.payerDigest(staker, v.payer), stakerSig)) {
-            revert BadSignature();
+        // A line paid from a wallet's deposit is that wallet's check, whichever key it granted signed the voucher, and
+        // anyone may submit it: nothing links the line to another staker (spec §76.2 item 2). A check for another
+        // staker is linked only by the payer, who sends it, carrying the staker's signature (§73.5 item 5).
+        if (staker != v.payer) {
+            if (msg.sender != v.payer) revert NotThePayer();
+            if (!SignatureChecker.isValidSignatureNow(staker, stakes.payerDigest(staker, v.payer), stakerSig)) {
+                revert BadSignature();
+            }
         }
         LeanSettlement s = stakes.settlement();
         (address contributor, bytes32 domainHash,,) = s.entry(l.entryId);
@@ -300,7 +373,7 @@ contract FraudCourt {
         if (L.entryIdOf(l.contentId) != entryId && L.routeKeyOf(l.routeId) != entryId) return 0;
         if (keccak256(terms) != l.terms) return 1;
         (address c,,,) = s.entry(entryId);
-        if (c == address(0) || L.walletOf(l.agentId) != c || !SignatureChecker.isValidSignatureNow(c, L.digest(l), sig)) {
+        if (c == address(0) || L.walletOf(l.agentId) != c || !signedFor(c, L.digest(l), sig, false)) {
             return 2;
         }
         return 3;
