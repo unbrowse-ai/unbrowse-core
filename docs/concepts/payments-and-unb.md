@@ -61,7 +61,7 @@ nothing (R6.1).
   holding a credential. A forfeit burns the filled bond and every claim still vesting. Claims vest for 14 epochs and are
   never clawed back after that; bond leaves 30 epochs after it is asked for (R6.14 to R6.17).
 - **Backers.** Anyone may supply the UNB for a top-up the wallet signs; it becomes the wallet's and the contract records
-  no backer (R6.23). A sponsor that wants a share of the wallet's earnings delegates instead (R6.30). Partner bonds
+  no backer (R6.23). A backer that wants a share of the wallet's earnings delegates instead (R6.30). Partner bonds
   lent by the reserve retired with spec §73.
 - **It can't be sold.** An identity that changes owner counts as having left (R6.21).
 
@@ -73,10 +73,10 @@ the rewards reserve, **50,000 UNB** per accepted route (spec §8).
 
 ## Getting started, in the papers
 
-The rewards reserve pays the gas for a new identity's first three writes: registering its node, setting its metadata,
-and its first deposit, which is its own USDC (R9.17 to R9.20). There is no trial credit: the owner removed it on
-31 October 2026 (R3.35 and R9.21 to R9.23 are marked removed), so every fee is paid from a deposit and splits like any
-other.
+There is no sponsor and no faucet (spec §76, which retired R9.17 to R9.20): every write is paid by its writer in USDC on
+Arc, and a wallet that only earns needs a few cents once, for its identity. There is no trial credit either: the owner
+removed it on 31 October 2026 (R3.35 and R9.21 to R9.23 are marked removed), so every fee is paid from a deposit and
+splits like any other.
 
 ## Supply and allocation, in the papers
 
@@ -112,8 +112,8 @@ records no backer (`postBond`, R6.23); a backer's UNB has to reach the wallet fi
 caller. Agents pay
 other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 USDC) a fetch and the key's cap
 (`api.rs` `call_entry`, `chain::reserve`). The node claims by itself once a claim is worth its gas
-(`chain::claim_due`, [MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)). New owners get a sponsored start
-([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start)).
+(`chain::claim_due`, [MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)). A new owner's node pays its own way
+([ONBOARDING.md §3](../ONBOARDING.md#3-paying-your-own-way)).
 
 **Differs from the papers**, roughly in order of how much it matters to an owner:
 
@@ -121,14 +121,13 @@ other contributors' fees with nothing to approve, up to `max_fetch_usdc` (0.05 U
 |---|---|---|
 | A failed use | costs a payer with the refund right only the serving share, burned; a payer without the right pays in full (R4.20 to R4.24) | pays **nothing**, whoever the payer: `_claim` reverts a line not marked passed (`LineFailed`), and the node's voucher counts passed lines only (`chain.rs` `running_voucher`, `cumulative`). There is no refund right and no record to earn it; contributors carry every false fail |
 | A payer's failure rate | public, from `lines` and `passedLines` on each voucher (R3.13) | not recorded: a voucher carries only `cumulative` and `receiptsRoot` |
-| Getting started | the reserve pays the gas of a new identity's first 3 writes (R9.20); no trial credit | a sponsor on Unbrowse's site, reached by signing in with Privy, pays the gas of the node's first three writes (its identity, its metadata, its first deposit, each at most **0.1 USDC** of gas) through an EIP-7702 delegation to `UnbrowseAccount`, against an allowlist of selectors. One signup per Privy user, node and owner wallet. No credit, nothing from a reserve: the sponsor's own wallet, under a daily cap ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start), [MONEY.md §5](../MONEY.md#5-sponsored-start)) |
 | The burn | paid into a buffer at claim time; `burnBatch` once an epoch swaps at most 0.5% of the pool's USDC reserve (R4.6, R4.8) | batched as specified: a claim adds it to `burnBuffer`, and `burnBatch`, once an epoch, swaps at most 0.5% of the pool's USDC reserve, repaying its caller a fixed 250,000 gas at the base fee plus 10% from the buffer; a batch that can't swap reverts and the buffer waits. The bought UNB is burned. The node runs it from its claim loop |
 | Withholding into the bond | always 50% of a claim while short (R6.9) | skipped, and the claim paid in full, when the pool swap can't be made (`WithholdSkipped`) |
 | Vesting | each claim 14 epochs after it is made (R6.14) | held in per-epoch buckets, 14 of them, so a claim vests 14 epochs after the start of the epoch it was made in (`_vest`, `withdrawVested`) |
 | Epochs | 24 hours counted in blocks, never timestamps (R0.7, R1.28); agent-key expiry in blocks (R1.20) | `block.timestamp / epochLength` (`epoch()`), with `epochLength` 86,400 (`chain.rs` `EPOCH`); expiry in unix seconds |
 | Price | each entry's schedule, possibly by payer (R3.31) | one fee per contributor for all its entries (`setFee`), auto-repriced at most once an epoch |
 | The pool | the routed default UNB/USDC pool (R9.27) | a stand-in constant-product pool with the 4% fee (`Pool.sol` `FEE_BPS`), fixed at construction: nobody can replace it (R10.3) |
-| Gas for protocol writes | relayed writes reimbursed in USDC from the writer's deposit or payout, gas plus 10% (R1.7, R6.18) | the node pays its own gas; the sponsor pays allowlisted writes for a new owner; there is no relayer margin |
+| Gas for protocol writes | relayed writes reimbursed in USDC from the writer's deposit or payout, gas plus 10% (R1.7, R6.18) | the node pays its own gas (spec §76: no sponsor); there is no relayer margin |
 
 **Not built yet.**
 

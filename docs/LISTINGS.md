@@ -158,8 +158,7 @@ None of this is built in the node yet. The node still lists with `listEntry`. In
    way. A delisted listing before its first claim is known by its signed withdrawal (step 6), not by the chain.
 5. **The first claim carries the listing.** `chain::claim_owed` and `claim_now` batch lines; for each line whose
    entry has no contributor on chain, the claimer attaches that content's `Proven` (its own, from the book, or the
-   one it fetched the body under) and sends `Listings.showAndClaim` instead of `claimBatch`. Add `showAndClaim` to the
-   sponsor's allowlist (`sponsor.rs`), next to `claimBatch`. A claimer that holds an earlier listing than the credited
+   one it fetched the body under) and sends `Listings.showAndClaim` instead of `claimBatch`. A claimer that holds an earlier listing than the credited
    one (a later copy took the credit) sends `correctCredit` first.
 6. **Signed withdrawal.** Delisting before a first claim writes nothing: the contributor signs a withdrawal of its
    listing (a typed `Withdraw { contentId, agentId, version }` under the same domain) and spreads it like a listing;
@@ -167,7 +166,7 @@ None of this is built in the node yet. The node still lists with `listEntry`. In
    reading the chain see it. `share::still_listed` reads both.
 7. **Listing without gas** (`main.rs` `list_route`, `autolist`). Drop `listEntry` and the pre-listing `setFee` from
    `list_route`: sign, keep, post the root (R2.19), provide. Set the starting fee lazily, before the node's first
-   claim. `autolist::blocked` and `sponsored` stop asking about `listEntry`'s gas: automatic sharing then spends one
+   claim. `autolist::blocked` stops asking about `listEntry`'s gas: automatic sharing then spends one
    `postRoot` per pass for any number of routes, or nothing when it waits for the reserve's root (R2.20).
 8. **Gossip.** Listings already spread on the peer network (`peers.rs`, the listings protocol, NETWORK.md §5) with
    their root and proof. The wire type gains the leaf index; withdrawals ride the same protocol.

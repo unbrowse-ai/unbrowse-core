@@ -9,7 +9,6 @@ import {LeanSettlement} from "../src/lean/LeanSettlement.sol";
 import {RouteStakes} from "../src/lean/RouteStakes.sol";
 import {ISP1Verifier, SP1MockVerifier} from "../src/lean/ISP1Verifier.sol";
 import {IIdentityRegistry} from "../src/lean/Listings.sol";
-import {UnbrowseAccount} from "../src/lean/UnbrowseAccount.sol";
 
 /// @notice Deploys the test USDC and UNB, a stand-in UNB/USDC pool seeded from the deployer's faucets, the route
 ///         stakes' books naming the Settlement deployed straight after them, the lean Settlement (spec §27) on that pool, with its DNSSEC verifier on the IANA root anchors, and the EIP-7702
@@ -40,7 +39,7 @@ contract DeployLean is Script {
 
     function run()
         external
-        returns (USDC usdc, UNB unb, UnbPool pool, LeanSettlement settlement, UnbrowseAccount delegate)
+        returns (USDC usdc, UNB unb, UnbPool pool, LeanSettlement settlement)
     {
         vm.startBroadcast();
         usdc = new USDC(USDC_DECIMALS);
@@ -71,7 +70,6 @@ contract DeployLean is Script {
             usdc, unb, EPOCH_LENGTH, BOND_FLOOR, BOND_OPEN, UNBOND_EPOCHS, msg.sender, pool, ROOT_ANCHORS, ESCROW_WAIT,
             IIdentityRegistry(vm.envOr("IDENTITY_REGISTRY", address(0))), stakes
         );
-        delegate = new UnbrowseAccount();
         vm.stopBroadcast();
         console.log("USDC:", address(usdc));
         console.log("UNB:", address(unb));
@@ -80,6 +78,5 @@ contract DeployLean is Script {
         console.log("LeanSettlement:", address(settlement));
         console.log("Listings:", address(settlement.listings()));
         console.log("RouteStakes:", address(settlement.stakes()));
-        console.log("UnbrowseAccount:", address(delegate));
     }
 }

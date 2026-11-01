@@ -13,7 +13,6 @@ import {UnbPool} from "../../src/lean/Pool.sol";
 import {IUnbPool} from "../../src/lean/IUnbPool.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {TestUNB} from "../utils/TestUNB.sol";
-import {UnbrowseAccount} from "../../src/lean/UnbrowseAccount.sol";
 import {FixedDNSSEC} from "../../src/lean/dnssec/FixedDNSSEC.sol";
 import {RSASHA256Algorithm} from "@ensdomains/dnssec-oracle/algorithms/RSASHA256Algorithm.sol";
 import {P256SHA256Algorithm} from "@ensdomains/dnssec-oracle/algorithms/P256SHA256Algorithm.sol";
@@ -2342,40 +2341,6 @@ contract LeanSettlementTest is Test {
     }
 
     // ─────────────────────────────────────────── a sponsored start (R9.20)
-
-    /// A node with no gas of its own, delegated to UnbrowseAccount: a sponsor submits what its key signed, and every
-    /// write lands as the node's own, so it deposits, lists, prices, posts a root and authorises its agent key.
-    function test_aDelegatedNodeWritesWithNoGasOfItsOwn() public {
-        uint256 nodePk = 0x7702;
-        uint256 agentPk2 = 0x7703;
-        address node = vm.addr(nodePk);
-        vm.signAndAttachDelegation(address(new UnbrowseAccount()), nodePk);
-        assertEq(node.balance, 0);
-        usdc.faucet(node, usd(5 ether));
-
-        bytes32 entry = keccak256("sponsored-entry");
-        UnbrowseAccount.Call[] memory calls = new UnbrowseAccount.Call[](6);
-        calls[0] = UnbrowseAccount.Call(address(usdc), 0, abi.encodeCall(IERC20.approve, (address(s), usd(5 ether))));
-        calls[1] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.deposit, (usd(5 ether))));
-        calls[2] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.setFee, (usd(0.01 ether))));
-        calls[3] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.listEntry, (entry, "sponsored.example", "a route")));
-        calls[4] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.postRoot, (keccak256("root"))));
-        calls[5] = UnbrowseAccount.Call(address(s), 0, abi.encodeCall(LeanSettlement.authorizeAgent, (vm.addr(agentPk2), usd(10 ether), 0)));
-        uint256 deadline = block.timestamp + 60;
-        UnbrowseAccount acct = UnbrowseAccount(payable(node));
-        (uint8 v, bytes32 r, bytes32 ss) = vm.sign(nodePk, acct.executeDigest(calls, acct.nonce(), deadline));
-        vm.prank(relayer);
-        acct.execute(calls, deadline, abi.encodePacked(r, ss, v));
-
-        (address contributor_,,, bool live) = s.entry(entry);
-        assertEq(contributor_, node, "the listing is the node's, not the sponsor's");
-        assertTrue(live);
-        assertEq(s.feeOf(node), usd(0.01 ether));
-        assertEq(s.spendable(node), usd(5 ether));
-        (uint256 cap,,,) = s.agentOf(node, vm.addr(agentPk2));
-        assertEq(cap, usd(10 ether));
-        assertEq(node.balance, 0, "the node spent no gas");
-    }
 
     // ─────────────────────────────────────────── the route pools (R6.24 to R6.27)
 

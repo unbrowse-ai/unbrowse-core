@@ -16,7 +16,7 @@ whole system is in [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) §8.
 - [3. Bond, the bond arithmetic](#3-bond-the-bond-arithmetic)
 - [3a. RouteStakes, RoutePool and FraudCourt: verifiers, delegation and fraud](#3a-routestakes-routepool-and-fraudcourt-verifiers-delegation-and-fraud)
 - [4. IUnbPool and UnbPool](#4-iunbpool-and-unbpool)
-- [5. UnbrowseAccount](#5-unbrowseaccount)
+- [5. No account contract](#5-no-account-contract)
 - [6. UNB](#6-unb)
 - [7. USDC](#7-usdc)
 - [8. Invariants](#8-invariants)
@@ -43,7 +43,6 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | `RoutePool` | [`src/lean/RoutePool.sol`](src/lean/RoutePool.sol) | a library: the route pools' books, checks and lapse buckets, the warm-up, cooling, and the backing freeze | inlined into `RouteStakes` |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the six calls Settlement makes of a UNB/USDC pool | (an interface) |
 | `UnbPool` | [`src/lean/Pool.sol`](src/lean/Pool.sol) | a stand-in constant-product pool with a 4% fee | unless the network file names a pool |
-| `UnbrowseAccount` | [`src/lean/UnbrowseAccount.sol`](src/lean/UnbrowseAccount.sol) | the EIP-7702 delegate a node's key points at, so a sponsor can pay for writes the key signed | always |
 | `UNB` | [`src/lean/UNB.sol`](src/lean/UNB.sol) | a test UNB with an owner-only faucet | unless the network file names a UNB |
 | `USDC` | [`src/lean/USDC.sol`](src/lean/USDC.sol) | a test USDC with an owner-only faucet and decimals set at deploy | unless the network file names a USDC |
 
@@ -54,15 +53,13 @@ builds only the pool, the route stakes, Settlement and the delegate.
 
 ```mermaid
 flowchart LR
-    node["Node's key<br/>(an EOA, delegated)"] -->|"deposit, list, claim, bond, collect"| S["LeanSettlement"]
+    node["Node's key<br/>(an EOA)"] -->|"deposit, claim, show, bond, collect"| S["LeanSettlement"]
     node -->|"stakeOn, unstakeFrom, delegate, register, unfreeze"| RS["RouteStakes"]
     node -->|"commit, reveal, vote, check"| FC["FraudCourt<br/>(made by RouteStakes)"]
     S -->|"line, collect"| RS
     RS -->|"bondOf, track, forfeit"| S
     FC -->|"convict, decide, checkFor"| RS
     FC -->|"claimBatch (a fresh payer's check)"| S
-    sponsor["Sponsor"] -->|"execute, signed by the key"| acct["UnbrowseAccount code<br/>running at the node's address"]
-    acct -->|"the same calls, as the node"| S
     S -->|"verifyRRSet (domain proofs)"| dnssec["FixedDNSSEC<br/>(made by Settlement)"]
     S -->|"poolBuy: USDC in, UNB out"| pool["UNB/USDC pool<br/>(IUnbPool)"]
     S -->|"holds"| usdc["USDC<br/>(fees, escrow, vesting, burn buffer)"]
@@ -277,8 +274,8 @@ A server needs no `holdRoute` record to be paid.
 
 There is none: the owner removed it on 31 October 2026, with `grantCredit`, `creditOf`, the eligibility deposit and the
 `credit` mark on lines (the spec marks R3.35 and R9.21 to R9.23 removed). Every line draws on the payer's own deposit
-and splits like any other. A new node's start is the gas of its first three writes, paid by a sponsor through
-`UnbrowseAccount` (§5), and the sponsor sends Settlement nothing.
+and splits like any other. There is no sponsor either (spec §76): every write is paid by its writer in USDC on
+Arc.
 
 ### Withholding through the pool
 
@@ -594,42 +591,11 @@ A deploy that stands one up seeds it: a devnet with 1,000,000 of each (`POOL_SEE
 
 ---
 
-## 5. UnbrowseAccount
+## 5. No account contract
 
-[`src/lean/UnbrowseAccount.sol`](src/lean/UnbrowseAccount.sol) is the code a node's own key (an EOA) delegates to with
-EIP-7702, so someone else can pay the gas of a batch the key signed. The key keeps its address, so its ERC-8004
-identity, its Settlement record and every receipt it signed stay the same. One is deployed per network, beside
-Settlement, and serves every node: it holds no state of its own and names no other contract.
-
-**State.** Only the nonce, in the account's own storage at the ERC-7201 slot of `unbrowse.account.v1`
-(`0x90dede60…46fa00`), so it can't collide with what an earlier delegate left there.
-
-| Function | Who may call | What it does |
-|---|---|---|
-| `execute(calls, deadline, signature)` | anyone | runs `calls` in order as the account, when the account's own key signed exactly them at the current nonce and `deadline` hasn't passed. Spends the nonce before the first call, emits `Executed(nonce)` |
-| `execute(calls)` | the account itself | runs `calls` with no signature, for a transaction the key sends to its own address |
-| `nonce()` | view | the nonce the next signed `execute` must carry |
-| `executeDigest(calls, nonce, deadline)` | view | the EIP-712 digest of `Execute(Call[] calls,uint256 nonce,uint256 deadline)` with `Call(address to,uint256 value,bytes data)` |
-| `domainSeparator()` | view | `{name: "UnbrowseAccount", version: "1", chainId, verifyingContract: the account}`, computed on every call |
-| `isValidSignature(hash, signature)` | view | ERC-1271: valid when the account's own key signed `hash` |
-| `onERC721Received`, `onERC1155Received`, `onERC1155BatchReceived`, `receive()` | anyone | accepts tokens and the native coin |
-| `supportsInterface(id)` | pure | ERC-165, the ERC-721 receiver and the ERC-1155 receiver |
-
-Signatures are OpenZeppelin's `tryRecoverCalldata`: low `s` only, `v` 27 or 28. The first call that reverts reverts the
-whole batch with that call's reason. Errors: `Expired`, `BadSignature`, `NotSelf`.
-
-The receivers matter: once the key has code, the ERC-8004 registry's `register` mints the identity to it with a safe
-mint, which would revert without `onERC721Received`.
-
-What a sponsor will pay for is decided off chain, by the sponsor (the landing site's worker, `worker/sponsor.js`). The
-account checks only that the key asked for it. Its tests are
-[`test/lean/UnbrowseAccount.t.sol`](test/lean/UnbrowseAccount.t.sol): replay, re-entry, another key, another chain,
-another account, an expired deadline, the high-`s` form, call order and values, the first revert's reason, the self
-path, the namespaced slot, ERC-1271 and receiving.
-
-Decimals: none. It moves no tokens itself.
-
----
+There was one, `UnbrowseAccount`, an EIP-7702 delegate whose only job was letting a sponsor pay the gas of writes a
+node's key signed. With the sponsor removed (spec §76) it is gone too. A node's key is a plain EOA, and it batches its
+own writes through Arc's Multicall3From, which keeps the key as each call's sender (`rpc::batch`).
 
 ## 6. UNB
 
@@ -720,7 +686,6 @@ forge test --match-path 'test/lean/*' --gas-report
 | `RoutePoolTest` | `test/lean/RoutePool.t.sol` | the route pools' books on their own: checks and lapses fuzzed against a model that pays every claim to every counted stake by a loop (with idle stretches of 1,000 epochs), bounded gas on a route idle 1,000 or 1,000,000 epochs, self-paid and unpriced lines, cooling, the backing freeze scoped to the fraudulent entry, the cap pro rata, and void records |
 | `ListingsFraudTest`, `ListingsVoteTest` | `test/lean/Listings.t.sol` | convictions through the court: commit and reveal, the reporter's share, a zero-bond self-report, backers reached only through the entry, sparing by `markBroken`, marks, self-reporting never profits, exits, fresh-payer checks; and the jurors' vote with twenty eligible jurors |
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
-| `UnbrowseAccountTest` | `test/lean/UnbrowseAccount.t.sol` | the delegate (§5) |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
 | `SettlementTest`, `EpochGateTest` | `test/Settlement.t.sol`, `test/EpochGate.t.sol` | the Phase 1 contract (§11) |
 
@@ -740,7 +705,6 @@ send each write in the shape the node sends it, printing every receipt's `gasUse
 |---|---|---|
 | `bash unbrowse-settlement/script/gas/settlement-gas.sh` | plain local Anvil, port 8599 | the deploy, every Settlement, pool and token write; `USDC_DECIMALS=6` runs it on a 6-decimal test USDC |
 | `bash unbrowse-settlement/script/gas/identity-gas.sh` | local Anvil forking Arc testnet, port 8598 | the six ERC-8004 identity writes, against the real registry's code |
-| `bash unbrowse-settlement/script/gas/sponsored-gas.sh` | local Anvil at Prague forking Arc testnet, port 8597 | the delegation, the first deposit, and each node write relayed through `UnbrowseAccount` beside the same write sent directly |
 
 The forks only read code and state from Arc testnet's public RPC. Every transaction goes to the local fork. The
 figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) §8.
@@ -749,9 +713,9 @@ figures, and the node-side claim test, are in [docs/MONEY.md](../docs/MONEY.md) 
 
 ## 10. How the node carries the contracts
 
-The node doesn't compile Solidity. It embeds the forge artifacts of the six deployable contracts, copied into
+The node doesn't compile Solidity. It embeds the forge artifacts of the five deployable contracts, copied into
 [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement.json`, `RouteStakes.json`, `UNB.json`,
-`USDC.json`, `UnbPool.json` and `UnbrowseAccount.json`. `FixedDNSSEC` needs no artifact of its own: Settlement's creation code makes
+`USDC.json` and `UnbPool.json`. `FixedDNSSEC` needs no artifact of its own: Settlement's creation code makes
 it, and the node reads its `anchors()` through a one-function interface. `chain.rs` turns each into typed bindings with alloy's `sol!` macro, ABI and
 bytecode included, so the node can deploy and call them.
 
@@ -760,12 +724,12 @@ After changing a contract, rebuild and copy the artifacts:
 ```sh
 cd unbrowse-settlement && forge build
 for c in lean/LeanSettlement.sol:LeanSettlement lean/RouteStakes.sol:RouteStakes lean/UNB.sol:UNB lean/USDC.sol:USDC \
-         lean/Pool.sol:UnbPool lean/UnbrowseAccount.sol:UnbrowseAccount; do
+         lean/Pool.sol:UnbPool; do
   cp "out/$(basename ${c%%:*})/${c##*:}.json" ../unbrowse-node/app/contracts/
 done
 ```
 
-On 31 October 2026 the six embedded artifacts were copied from a fresh `forge build` for the route pools (spec §71). The landing site's
+On 31 October 2026 the embedded artifacts were copied from a fresh `forge build` for the route pools (spec §71). The landing site's
 worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landing), copied from the same directory.
 
 `chain::deploy_as` deploys them in this order, signed by one key that becomes `platform` and nothing more:
@@ -774,8 +738,7 @@ worker tests carry their own copy (`test/fixtures/contracts/` in unbrowse-landin
 2. the test UNB, unless it names one;
 3. a stand-in `UnbPool`, unless it names a pool, then mints what it can, approves and seeds it (`addLiquidity`);
 4. `RouteStakes`, naming the address the key's next contract will have;
-5. `LeanSettlement`, whose constructor makes `FixedDNSSEC` on `ROOT_ANCHORS` and checks the route stakes name it;
-6. `UnbrowseAccount`.
+5. `LeanSettlement`, whose constructor makes `FixedDNSSEC` on `ROOT_ANCHORS` and checks the route stakes name it.
 
 A deployment records a hash of the contracts' code (`Deployment.code`, `chain::code_hash`). When the embedded
 contracts change, a devnet deploys new ones by itself (`Devnet` start, `chain.rs`). On a live network a node refuses a
@@ -811,7 +774,7 @@ The node neither deploys nor calls it, and nothing in the lean contracts depends
 - Leaving in one write with stake on routes (R6.27): `leave` refuses while stake is assigned, so a wallet takes its stake
   off each route first. Stopping every route stake inside `leave` would need a loop over the wallet's routes, or a lazy
   void that keeps crediting a left wallet until someone clears it.
-- Relayed writes paid in UNB (spec §24.3). The sponsor pays relayed gas in native USDC instead.
+- Relayed writes paid in UNB (spec §24.3). There is no relayer or sponsor: every write is its writer's, in USDC (spec §76).
 
 ## Licence
 

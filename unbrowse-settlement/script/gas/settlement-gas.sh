@@ -71,7 +71,6 @@ NEXT=$(cast compute-address --nonce $(( $(cast nonce --rpc-url $RPC $A0) + 1 )) 
 STAKES=$(create "deploy RouteStakes (naming the next contract)" RouteStakes "constructor(address,uint64)" $NEXT 86400)
 SET=$(create "deploy LeanSettlement (and its DNSSEC verifier)" LeanSettlement "constructor(address,address,uint64,uint256,uint256,uint64,address,address,bytes,uint64,address,address)" $USDC $UNB 86400 50000$E18 250000$E18 30 $A0 $POOL $ANCHORS 14 0x0000000000000000000000000000000000000000 $STAKES)
 [ "$(echo $SET | tr A-F a-f)" = "$(echo $NEXT | tr A-F a-f)" ] || { echo "Settlement isn't where the route stakes expect it" >&2; exit 1; }
-DELEGATE=$(create "deploy the account delegate (UnbrowseAccount)" UnbrowseAccount)
 
 row "== a new contributor's first writes (owner key) ==" ""
 entry() { cast keccak "unbrowse/entry/$1"; }
