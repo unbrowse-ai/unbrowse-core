@@ -5,7 +5,6 @@ import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
-import {UnbrowseAccount} from "../../src/lean/UnbrowseAccount.sol";
 import {IUnbPool} from "../../src/lean/IUnbPool.sol";
 import {IIdentityRegistry} from "../../src/lean/Listings.sol";
 import {stakesFor} from "../utils/Stakes.sol";
@@ -98,19 +97,6 @@ contract DepositWithAuthorizationTest is Test {
     function test_aZeroDepositIsRefused() public {
         vm.expectRevert(LeanSettlement.ZeroAmount.selector);
         s.depositWithAuthorization(payer, payer, 0, block.timestamp + 60, bytes32(0), "");
-    }
-
-    /// A node's key delegated by EIP-7702 to UnbrowseAccount has code, so USDC asks it by ERC-1271, and the account
-    /// answers for what its own key signed: the delegated key deposits the same way.
-    function test_aDelegatedKeyDepositsByItsOwnSignature() public {
-        UnbrowseAccount impl = new UnbrowseAccount();
-        vm.signAndAttachDelegation(address(impl), PAYER_PK);
-        assertGt(payer.code.length, 0);
-        bytes32 salt = keccak256("7702");
-        bytes memory sig = _sign(PAYER_PK, payer, 2e6, block.timestamp + 600, _nonce(payer, salt));
-        s.depositWithAuthorization(payer, payer, 2e6, block.timestamp + 600, salt, sig);
-        (uint256 balance,,) = s.account(payer);
-        assertEq(balance, 2e6);
     }
 
     /// The stand-in signs under the domain Arc's USDC uses ("USDC", version "2"), so the node's signing is the same.

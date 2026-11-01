@@ -49,8 +49,8 @@ Already done in the same spirit:
   - A node hands each closed epoch's signed vouchers and lines to one or more watchtowers.
   - A watchtower claims whatever is still unclaimed when the window is about to close, and does nothing otherwise.
   - Every node can act as a watchtower for its peers, and holds what it was handed in a bounded store.
-  - The site's sponsor service is the default watchtower. It pays the gas from the sponsor wallet only in that last
-    stretch before the window closes.
+  - The site's own tower is the default watchtower. It pays the gas from its own wallet only in that last stretch
+    before the window closes.
   - The payer's own node keeps claiming first, as it does now (`chain::claim_due`). The watchtower is the backstop.
   - A watchtower can only cause a claim to be made. It can't redirect a payment or change a line, because the
     contract checks the signatures and pays the lines' own payees.
@@ -58,7 +58,7 @@ Already done in the same spirit:
   - `chain.rs`: export and import of a stream's signed vouchers and lines.
   - New `watchtower.rs`: hold, schedule and claim.
   - A new request-response protocol, `/unbrowse/tower/1`.
-  - The landing sponsor gets a `/tower/v1` endpoint.
+  - The landing site gets a `/tower/v1` endpoint.
 - **Done when:**
   - On Anvil, the payer's node is stopped after its calls, and its lines are claimed by a watchtower before the window
     closes, with the payees paid.

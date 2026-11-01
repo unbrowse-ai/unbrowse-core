@@ -74,7 +74,7 @@ export function Welcome({ onDone }: { onDone: () => void }) {
           </Step>
         </ol>
 
-        <Advanced description="Your node's key, chain and sponsored start">
+        <Advanced description="Your node's key, its USDC and the chain">
           <ol className="flex max-w-(--measure) flex-col gap-6">
             <Step n="Node key" status={id.error ? "fail" : id.data ? "ok" : "running"} word={id.error ? "Failed" : id.data ? "Created" : "Creating"}>
               {id.error ? (
@@ -177,57 +177,24 @@ function SignIn() {
   );
 }
 
-/** On a live chain where the node's key can't pay its gas: the same sign-in, signing the owner up with the site's
- *  sponsor. The sponsor pays the gas of the node's first three writes (its identity, its metadata, its first deposit,
- *  made from USDC the owner sends it). Everything after the three writes is the node's own gas. No USDC is sent to the
- *  owner. */
+/** On a live chain, what the node's own key needs: its writes are its own, paid in USDC on Arc, which is also the gas
+ *  (no sponsor, spec §76). A node that only earns needs a few cents once, for its identity; a node whose agents pay
+ *  others keeps a deposit too. Said plainly, with the address to send it to. */
 function StartFunds() {
   const funding = useLive<Funding>("funding", undefined, 10000);
-  const link = useLive<OwnerLink>("link_status");
-  const act = useAction();
-  const [started, setStarted] = useState<LinkStart | null>(null);
   const f = funding.data;
-  const funds = link.data?.funds;
-  const on = funds === "arrived" || f?.sponsor?.delegated === true;
-  if (!f?.live || (!f.short && !on)) return null;
-  const start = async () => {
-    const r = await act.run<LinkStart>("funds", "link_start");
-    if (r) setStarted(r);
-    link.reload();
-  };
-  if (on || !f.short) {
-    const s = f.sponsor;
-    const send = s?.fund_usdc ?? 0;
-    return (
-      <Step n="Sponsored start" status="ok" word="On">
-        <p className="type-body text-text-2">
-          The network pays the gas of your node's first three writes: registering its identity, setting its metadata, and its first deposit.
-          {s && <> {s.writes_left} of {s.writes} left.</>} After those your node pays its own gas, from USDC you send it.
-        </p>
-        {send > 0 && (
-          <p className="type-body text-text-2">
-            Send about {send.toFixed(2)} USDC of your own to this node's address on {f.live}. The node deposits {s?.deposit_floor_usdc} USDC of it by itself as
-            the deposit your agents' calls are paid from, and keeps the rest for gas. It is your money and stays yours; you can withdraw it.
-          </p>
-        )}
-        <NodeAddress />
-      </Step>
-    );
-  }
+  if (!f?.live) return null;
+  const send = f.fund_usdc ?? 0;
+  const ok = !f.short && send === 0;
   return (
-    <Step n="Sponsored start" status={funds === "waiting" || link.data?.waiting ? "running" : funds === "timed_out" ? "fail" : "idle"} word={funds === "waiting" ? "Setting up" : link.data?.waiting ? "Waiting for you" : funds === "timed_out" ? "Not set up" : "Needed"}>
+    <Step n="USDC for your node" status={ok ? "ok" : "warn"} word={ok ? "Enough" : "Needed"}>
       <p className="type-body text-text-2">
-        Your node runs on {f.live} and needs gas to register its identity, which it doesn't have. Sign up with Privy in your browser and the network pays the
-        gas of its first three writes: registering it, setting its metadata, and its first deposit, made from USDC of your own that you send it and
-        kept as your call deposit. No USDC is sent to you. One sign-up per person and per node.
+        Your node pays for what it writes on {f.live} in USDC, which is also the gas there. If it only earns, it needs about {f.identity_usdc ?? 0.05} USDC once,
+        to register its identity; listing routes costs nothing. If your agents pay for other people's routes, it keeps a deposit of {f.deposit_floor_usdc} USDC
+        too{send > 0 ? `: send about ${send.toFixed(2)} USDC` : ""}. Send USDC on {f.live} to this address, or from another chain through Circle's CCTP or Gateway.
       </p>
+      {f.short && <p className="type-body text-text-2">{f.short.why}</p>}
       <NodeAddress />
-      {funds === "timed_out" && <p className="type-body text-fail-text">{link.data?.error ?? "Sponsored actions weren't set up in 10 minutes. The sign-in page said why."}</p>}
-      {started && !started.opened && <p className="type-body text-text-2">The browser didn't open: go to <code className="type-code-sm break-all text-text-1">{started.url}</code></p>}
-      {act.error && <p className="type-body text-fail-text">{act.error}</p>}
-      <div>
-        <Button variant="secondary" onClick={start} pending={act.busy !== null}>Get started: sign up for sponsored actions</Button>
-      </div>
     </Step>
   );
 }

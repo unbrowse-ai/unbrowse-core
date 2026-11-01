@@ -15,11 +15,11 @@ The sidebar, in order (`window/src/app.zig` `screen_labels`; the web window's `a
 
 | Screen | What it holds | Code |
 |---|---|---|
-| **Node** | The node at a glance: its city (each site a building, each route a door, a light from the agent to the door on each call), what it earned, the agent's eye on the current walk, what it does and what it learned while you browsed. On a live chain, the sponsored start ([ONBOARDING.md §3](../ONBOARDING.md#3-the-sponsored-start)) | `screens/overview.zig`, `city.zig`, `eye.zig`; `Overview.tsx` |
+| **Node** | The node at a glance: its city (each site a building, each route a door, a light from the agent to the door on each call), what it earned, the agent's eye on the current walk, what it does and what it learned while you browsed. On a live chain, the USDC the node's key needs ("USDC for your node", [ONBOARDING.md §3](../ONBOARDING.md#3-paying-your-own-way)) | `screens/overview.zig`, `city.zig`, `eye.zig`; `Overview.tsx` |
 | **Live** | A walk as it happens: the browser's pictures, the calls weighed against the goal and the one kept, with what picked it; a heal's re-walk too. Native window only | `screens/live.zig`, `kept.zig` |
-| **Browser** | The node's browsers, one per site agents use. Click and type on the live picture to sign in, enter a code or pass a check; approve a card payment an agent asked for | `screens/hands.zig`; `Browser.tsx` |
+| **Browser** | The node's browsers, one per site agents use. Click and type on the live picture to sign in, enter a code or pass a check | `screens/hands.zig`; `Browser.tsx` |
 | **My routes** | Every route this node knows, with its inputs, last call and standing (`Not listed`, `Listed, held here`, …). Try one, list one, delete one | `screens/routes.zig`; `Routes.tsx` |
-| **Wallet** | The node's address and linked owner, deposit, earnings and the UNB bond; deposit, withdraw, withdraw vested, post or unbond bond; your fee; the recovery phrase and restore; the **agent keys** (New agent key, Revoke). On a devnet, test tokens and Advance a day | `screens/wallet.zig`; `Wallet.tsx` |
+| **Wallet** | The node's address and linked owner, deposit, earnings and the UNB bond; deposit, withdraw, withdraw vested, post or unbond bond; your fee; the recovery phrase and restore; the **agent keys** (New agent key, Revoke). On a devnet, test tokens and Advance a day. The web window keeps the address, identity, agent keys, bond and recovery phrase under Advanced | `screens/wallet.zig`; `Wallet.tsx` |
 | **Vault** | Logins (add, rotate, remove, a one-time code key, import passwords) and the live sessions on this node (import a site's session, forget one) | `screens/vault.zig`; `Vault.tsx` |
 | **Agent access** | The agents that can reach this node, each key's cap per epoch and expiry, and how an agent connects, with example requests to copy | `screens/access.zig`; `Access.tsx` |
 | **Activity** | Every call, walk and chain write, with its result and transaction. Export it as CSV | `screens/activity.zig`; `Activity.tsx` |
@@ -28,17 +28,17 @@ The sidebar, in order (`window/src/app.zig` `screen_labels`; the web window's `a
 
 The web window opens on **Welcome** for a new key or new terms (`Welcome.tsx`), and has no Live screen.
 
-## What asks you
+## What the node asks you
 
-Agents never wait for you over a fee: the node pays another contributor's fee itself, up to the per-fetch maximum,
-and each agent key stays within its cap (`agents.rs`, `api.rs` `call_entry`). The window brings itself forward and
-asks only for these (`api.rs`, `hands.rs`):
+The node asks you for no confirmation (R1.31). Agents never wait for you over a fee: the node pays another
+contributor's fee itself, up to the per-fetch maximum, and each agent key stays within its cap (`agents.rs`, `api.rs`
+`call_entry`). A card goes into a checkout, or with a route that pays by card, with no prompt: what to ask you first is
+the agent's call, and the activity log names the card and the page. The window brings itself forward only when an
+agent asks for your hands (`api.rs` `ask_owner`, `hands.rs`):
 
 | What | When | How long it waits |
 |---|---|---|
-| A card payment | an agent's first card fill on a checkout page (`approve_checkout`): one approval covers that card on that site for 10 minutes (`browse::CARD_GRANT_SECS`) | 5 minutes (`hands::ASK_WAIT`); no answer declines |
-| A route that pays with a card | every call of it (`approve_route_payment`), showing the card, the site, what the route does and the values it sends | 5 minutes |
-| A page only you can pass | an agent's `ask_owner` (a sign-in the vault has no login for, a two-step code, a check that wants a person): the page shows on Browser | 5 minutes, or the agent's `--timeout` up to 1800 seconds |
+| A page only you can pass | an agent's `ask_owner` (a sign-in the vault has no login for, a two-step code, a check that wants a person): the page shows on Browser | 5 minutes (`hands::ASK_WAIT`), or the agent's `--timeout` up to 1800 seconds |
 
 What you type on a page you take is never shown to the agent ([unbrowse-node/README.md](../../unbrowse-node/README.md#the-owners-hands-on-a-page)).
 

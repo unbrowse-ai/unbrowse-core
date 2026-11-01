@@ -55,11 +55,6 @@ fn variant(tag: &str, values: &[&str], mut properties: Value, required: &[&str],
     }
 }
 
-/// What the node keeps on the sponsored start a sign-in asked for: being set up, set up, or not in time.
-fn funds() -> Value {
-    json!({ "type": ["string", "null"], "enum": ["waiting", "arrived", "timed_out", null] })
-}
-
 /// The named types, sorted by name, each with its name as `title`.
 pub fn types() -> Map<String, Value> {
     let s = || json!({ "type": "string" });
@@ -155,19 +150,15 @@ pub fn types() -> Map<String, Value> {
         ),
         // ---- the owner's commands ----
         ("Identity", all(json!({ "address": s(), "created": yes() }))),
-        ("OwnerLink", all(json!({ "owner": s_null(), "waiting": yes(), "error": s_null(), "sponsor": int_null(), "funds": funds() }))),
-        ("LinkStart", all(json!({ "url": s(), "opened": yes(), "sponsor": int_null() }))),
+        ("OwnerLink", all(json!({ "owner": s_null(), "waiting": yes(), "error": s_null() }))),
+        ("LinkStart", all(json!({ "url": s(), "opened": yes() }))),
         ("LinkMessage", all(json!({ "message": s(), "nonce": s(), "owner": s() }))),
         ("GasShort", all(json!({ "have": num(), "need": num(), "why": s(), "chain_id": int() }))),
         (
-            "SponsorStatus",
-            all(json!({ "site": s(), "enabled": yes(), "delegated": yes(), "signed_up": { "type": ["boolean", "null"] }, "writes": int(),
-                "writes_used": int(), "writes_left": int(), "left": { "type": "array", "items": one_of(&["identity", "metadata", "deposit"]) },
-                "deposit_floor_usdc": num(), "deposited_usdc": num_null(), "fund_usdc": num_null(), "refused": s_null(), "error": s_null() })),
-        ),
-        (
             "Funding",
-            all(json!({ "live": s_null(), "short": or_null(r("GasShort")), "funds": funds(), "site": s(), "address": s(), "sponsor": or_null(r("SponsorStatus")) })),
+            all(json!({ "live": s_null(), "short": or_null(r("GasShort")), "site": s(), "address": s(), "identity_usdc": num_null(),
+                "deposit_floor_usdc": num(), "deposited_usdc": num_null(), "fund_usdc": num_null(),
+                "other_chains": or_null(all(json!({ "cctp_domain": int(), "cctp_messenger": s(), "gateway_minter": s() }))) })),
         ),
         ("ShareMode", one_of(&["used", "all", "off"])),
         (
@@ -363,6 +354,7 @@ pub fn settings(taking: bool) -> Value {
         "share_routes": if taking { json!({ "anyOf": [r("ShareMode"), yes] }) } else { r("ShareMode") },
         "share_notice_seen": yes,
         "share_previewed": yes,
+        "share_preview_told": { "type": ["integer", "null"] },
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "auto_update": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
@@ -546,8 +538,9 @@ mod tests {
         let t = Map::new();
         assert!(check(&one_of(&["a", "b"]), &json!("a"), &t).is_ok());
         assert!(check(&one_of(&["a", "b"]), &json!("c"), &t).is_err());
-        assert!(check(&funds(), &json!(null), &t).is_ok());
-        assert!(check(&funds(), &json!("later"), &t).is_err());
+        let nullable = json!({ "type": ["string", "null"], "enum": ["a", null] });
+        assert!(check(&nullable, &json!(null), &t).is_ok());
+        assert!(check(&nullable, &json!("later"), &t).is_err());
     }
 
     #[test]
