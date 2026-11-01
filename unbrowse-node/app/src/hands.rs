@@ -403,7 +403,14 @@ pub async fn watch(site: &str, events: &Events) -> Result<Value, String> {
     client
         .send_command(
             "Page.startScreencast",
-            Some(json!({ "format": "jpeg", "quality": QUALITY, "maxWidth": MAX_WIDTH, "maxHeight": MAX_WIDTH, "everyNthFrame": 1 })),
+            // In a format the owner's window on this machine can draw (`screencast::FORMAT`): PNG off a Mac.
+            Some({
+                let mut p = screencast::encoding(QUALITY);
+                p["maxWidth"] = MAX_WIDTH.into();
+                p["maxHeight"] = MAX_WIDTH.into();
+                p["everyNthFrame"] = 1.into();
+                p
+            }),
             Some(&session),
         )
         .await?;
