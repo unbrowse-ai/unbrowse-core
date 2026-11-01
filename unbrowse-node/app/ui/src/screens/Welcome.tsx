@@ -87,8 +87,8 @@ export function Welcome({ onDone }: { onDone: () => void }) {
               )}
             </Step>
             <StartFunds />
-            <Step n="Backup key" status="idle" word="Not built yet">
-              <p className="type-body text-text-2">Your root key lives in this Mac's Keychain. Exporting it as a backup key, shown once in a system dialog, comes next; until then, keep this Mac's Keychain backed up.</p>
+            <Step n="Backup key" status="idle" word="Wallet, Advanced">
+              <p className="type-body text-text-2">Your node's key lives in this Mac's Keychain. Export an encrypted backup of it from Wallet, Advanced, "Back up this node's key", and keep the file and its passphrase off this Mac.</p>
             </Step>
             <Step n="Local chain" status={node.chain.data?.up ? "ok" : node.chain.data?.error ? "fail" : "running"} word={node.chain.data?.up ? "Running" : node.chain.data?.error ? "Failed" : "Starting"}>
               <p className="type-body text-text-2">

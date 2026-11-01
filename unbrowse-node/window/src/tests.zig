@@ -184,7 +184,7 @@ test "a new agent key's setup is shown once and wiped on close" {
     var arena = scratch();
     defer arena.deinit();
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1500 });
     defer t.deinit();
     a.go(.wallet);
     t.settle(1);
@@ -252,7 +252,7 @@ test "the recovery phrase is shown on ask and wiped on hide; a restore says what
     var arena = scratch();
     defer arena.deinit();
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 1900 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 2800 });
     defer t.deinit();
     a.go(.wallet);
     t.settle(1);
@@ -574,7 +574,7 @@ test "settings choose the browser; an import says what it kept and what to delet
         "{\"name\":\"Brave\",\"path\":\"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\",\"downloaded\":false}],\"downloading\":false,\"download_error\":null}");
     var t: ui.Tester = undefined;
     // Tall enough for every section down to the browser's, sharing's included.
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1900 });
     defer t.deinit();
     a.store.put(.update_status, "{\"running\":\"13.1.0\",\"enabled\":true,\"latest\":\"13.2.0\",\"min_version\":\"13.0.0\",\"outdated\":false,\"checking\":false,\"ready\":\"13.2.0\",\"error\":null}");
     a.go(.settings);
@@ -786,7 +786,7 @@ test "a node that isn't signed in offers Sign in, which opens the website's sign
     load(a);
     a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1400 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2200 });
     defer t.deinit();
     t.settle(1);
     try std.testing.expect(t.hasText("Sign in to the network"));
@@ -841,4 +841,139 @@ test "Earn from routes I use starts at 0 and goes on only with a budget the owne
     t.settle(1);
     try t.clickText("Turn off");
     try std.testing.expectEqualStrings("earn_from_use {\"on\":false,\"budget_unb\":null}", a.store.lastLog());
+}
+
+const earnings_some = "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
+    "\"serving\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
+    "\"verifying\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0.0033,\"held\":0}," ++
+    "\"delegating\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0},\"vesting\":0.0165,\"withdrawable\":0}";
+
+test "earnings show your routes, verifying and delegating apart, and one tap collects what waits in the pools" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.earnings, earnings_some);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
+    defer t.deinit();
+    a.go(.wallet);
+    a.store.put(.earnings, earnings_some);
+    t.settle(1);
+    try std.testing.expect(t.hasText("From your routes"));
+    try std.testing.expect(t.hasText("From verifying"));
+    try std.testing.expect(!t.hasText("From delegating"));
+    try std.testing.expect(!t.hasText("From serving"));
+    try std.testing.expect(t.hasText("0.0165"));
+    try std.testing.expect(t.containsText("Every payout vests for 14 days"));
+    try t.clickText("Collect 0.0033 USDC");
+    try std.testing.expectEqualStrings("collect_earnings {}", a.store.lastLog());
+    // Collected, and a delegation that paid: its row shows; nothing to collect now.
+    a.store.put(.earnings, "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165},\"verifying\":{\"earned\":0.0033,\"vesting\":0.0033},\"delegating\":{\"earned\":0.00055,\"vesting\":0.00055},\"vesting\":0.02035,\"withdrawable\":0}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("From delegating"));
+    try std.testing.expect(t.hasText("0.0006") or t.hasText("0.0005"));
+    const before = a.store.log.items.len;
+    _ = t.clickText("Collect") catch {};
+    try std.testing.expectEqual(before, a.store.log.items.len);
+}
+
+test "the bond, verifying and delegating are explained where their controls are" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
+    defer t.deinit();
+    a.go(.wallet);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Your bond"));
+    try std.testing.expect(t.containsText("Your bond is UNB locked behind your identity."));
+    try std.testing.expect(t.containsText("It comes back 30 days after you stop listing."));
+    try std.testing.expect(t.hasText("Delegate to a verifier"));
+    try std.testing.expect(t.containsText("You share its route fees after its commission"));
+    try std.testing.expect(t.containsText("a fraud proof that takes its stake takes delegated UNB with it"));
+    a.store.put(.settings, "{\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0,\"check_budget_usdc\":0.25}");
+    a.go(.settings);
+    t.settle(1);
+    try std.testing.expect(t.containsText("Stake is bond put on a route."));
+    try std.testing.expect(t.containsText("share 30% of what its learner earns"));
+    try std.testing.expect(t.containsText("spending at most 0.25 USDC a day on checks"));
+    try std.testing.expect(t.containsText("all its backers together lose at most 10 times the fraudster's own bond"));
+}
+
+test "before the wallet's grant runs out the wallet asks to renew it in one step" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
+    a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":1796090401}");
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
+    defer t.deinit();
+    a.go(.wallet);
+    a.store.put(.link_status, "{\"owner\":null,\"waiting\":false,\"error\":null}");
+    a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":1796090401}");
+    t.settle(1);
+    try std.testing.expect(!t.containsText("runs out on"));
+    a.store.put(.link_status, "{\"owner\":\"0xfeedfacefeedfacefeedfacefeedfacefeedface\",\"waiting\":false,\"error\":null}");
+    t.settle(1);
+    try std.testing.expect(t.containsText("Your wallet's grant to this node's agents runs out on"));
+    try std.testing.expect(t.containsText("After that they pay from this node's own deposit."));
+    try t.clickText("Renew");
+    try std.testing.expectEqualStrings("wallet_renew {}", a.store.lastLog());
+    a.store.put(.owner_nodes, "{\"wallet\":\"0xfeed\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":null}");
+    t.settle(1);
+    try std.testing.expect(!t.containsText("runs out on"));
+}
+
+/// The node's own answers, when UNB_CANNED_DIR names a folder of them (`<resource>.json`), in place of the canned ones.
+fn loadReal(a: *App) void {
+    const dir = std.c.getenv("UNB_CANNED_DIR") orelse return;
+    inline for (.{ .wallet, .earnings, .owner_nodes, .settings, .link_status, .identity, .chain_status, .agents_list, .agents_spend, .funding }) |r| {
+        var buf: [512]u8 = undefined;
+        if (std.fmt.bufPrint(&buf, "{s}/{s}.json", .{ std.mem.span(dir), @tagName(r) })) |path| {
+            if (std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 20))) |bytes| {
+                defer std.testing.allocator.free(bytes);
+                a.store.put(r, bytes);
+            } else |_| {}
+        } else |_| {}
+    }
+}
+
+const real_earnings = "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
+    "\"serving\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
+    "\"verifying\":{\"earned\":0.0033,\"vesting\":0.0033,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
+    "\"delegating\":{\"earned\":0.00055,\"vesting\":0.00055,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0},\"vesting\":0.02035,\"withdrawable\":0}";
+
+test "the wallet's earnings and the verifying explanation, as a node answers them (snapped with UNB_SNAP_DIR)" {
+    const a = try std.testing.allocator.create(App);
+    defer std.testing.allocator.destroy(a);
+    a.init(std.testing.allocator, null, null);
+    defer a.deinit();
+    load(a);
+    a.store.put(.earnings, real_earnings);
+    a.store.put(.link_status, "{\"owner\":\"0x7c6db736a3cf25060d6139455b24e5fdba6a7871\",\"waiting\":false,\"error\":null}");
+    a.store.put(.owner_nodes, "{\"wallet\":\"0x7C6db736A3cF25060d6139455B24E5FDbA6a7871\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":null}");
+    loadReal(a);
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 1600 });
+    defer t.deinit();
+    a.go(.wallet);
+    a.store.put(.earnings, real_earnings);
+    loadReal(a);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Earnings"));
+    try std.testing.expect(t.hasText("From your routes"));
+    snap(&t, "wallet-earnings");
+    a.go(.settings);
+    loadReal(a);
+    t.settle(1);
+    try std.testing.expect(t.hasText("Earn from routes I use"));
+    snap(&t, "settings-verifying");
 }
