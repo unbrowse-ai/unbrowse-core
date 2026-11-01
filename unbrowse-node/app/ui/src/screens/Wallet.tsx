@@ -186,7 +186,7 @@ export function Wallet() {
         <PanelBody className="p-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="type-label font-medium text-text-1 data">{d && d.fee > 0 ? `${amount(d.fee, { decimals: 3 })} USDC a fetch, for every route you list` : "No fee yet: set one to list routes"}</span>
+              <span className="type-label font-medium text-text-1 data">{d && d.fee > 0 ? `${amount(d.fee, { decimals: 3 })} USDC a fetch, for every route you list` : "No fee set on the chain: each listing carries its own price"}</span>
               <span className="type-body-sm text-text-2">
                 {d?.pricing.auto
                   ? `Each new epoch the fee moves up a tenth if more paid fetches came than the epoch before, down if fewer or none. Last epoch: ${count(d.pricing.lines)} paid fetches.`

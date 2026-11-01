@@ -218,6 +218,47 @@ A route learned from that sign-in keeps the reference as its secret input, so `d
 the vault with no browser. You can pass a reference yourself for a route's secret input on the login's own site;
 any other input refuses it (`forbidden`).
 
+## Agent frameworks
+
+An agent built on LangChain or the OpenAI Agents SDK gets the node's tools as its framework's own tool objects. Each has
+the MCP server's name, description and input schema, so a framework agent sees what an MCP client sees.
+`unbrowse_tools(node=None, include=None)` gives `unbrowse_do`, `unbrowse_search`, `unbrowse_call`, `unbrowse_logins` and
+`unbrowse_whoami`; `include` picks others, such as `[*DEFAULT_TOOLS, "browse"]` for pages that need clicks or typing.
+`node` defaults to `Unbrowse()`.
+
+| Framework | Module | Gives | Install |
+|---|---|---|---|
+| LangChain | `unbrowse.adapters.langchain` | `StructuredTool`s for `create_agent` or `bind_tools` | `pip install "unbrowse[langchain]"` |
+| OpenAI Agents | `unbrowse.adapters.openai_agents` | `FunctionTool`s for `Agent(tools=...)` | `pip install "unbrowse[openai-agents]"` |
+
+The frameworks are optional extras, so `pip install unbrowse` installs neither. They need Python 3.10 or later. A tool
+answers what the MCP server would, as JSON text: the node's answer, or `{"error", "code"}` when a call fails, so the
+model reads what went wrong and the run doesn't crash. A node without a browser answers `"code": "browser_missing"` with
+a hint; it can still call the routes it has.
+
+```python
+# pip install "unbrowse[langchain]" langchain langchain-openai
+from langchain.agents import create_agent
+from langchain_openai import ChatOpenAI
+from unbrowse.adapters.langchain import unbrowse_tools
+
+agent = create_agent(ChatOpenAI(model="gpt-5-mini"), tools=unbrowse_tools())
+question = "What are the top Hacker News stories about Rust? https://hn.algolia.com/api/v1/search?query=rust answers it."
+print(agent.invoke({"messages": [{"role": "user", "content": question}]})["messages"][-1].content)
+```
+
+```python
+# pip install "unbrowse[openai-agents]"
+from agents import Agent, Runner
+from unbrowse.adapters.openai_agents import unbrowse_tools
+
+agent = Agent(name="HN reader", instructions="Answer from websites with Unbrowse.", tools=unbrowse_tools())
+print(Runner.run_sync(agent, "What are the top Hacker News stories about Rust?").final_output)
+```
+
+[`unbrowse-sdk/examples/`](../examples) has each one ready to run; `UNBROWSE_STUB_MODEL=1` runs it with a scripted model
+that calls no model API.
+
 ## MCP
 
 The node is also an MCP server (Streamable HTTP) with tools `unbrowse_do`, `unbrowse_browse`, `unbrowse_search` and
@@ -315,10 +356,11 @@ Each method is one request to the node's agent API, authenticated with `Authoriz
 
 ```bash
 python3 -m unittest discover -s tests   # against fake nodes that answer in the API's shapes
+pip install -e ".[langchain,openai-agents]"   # Python 3.10+: the adapters' tests skip a framework that isn't installed
 ```
 
-`src/unbrowse/_generated.py` is written from the node's `agent-api.json` by `../codegen/generate.py`: never edit it by
-hand, rerun the generator.
+`src/unbrowse/_generated.py` and `src/unbrowse/adapters/_tools.py` are written from the node's `agent-api.json` by
+`../codegen/generate.py`: never edit them by hand, rerun the generator.
 
 ## Licence
 

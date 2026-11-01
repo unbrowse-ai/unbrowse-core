@@ -1765,10 +1765,11 @@ pub(crate) async fn answer_http(p: &'static Primitive, node: Arc<Node>, headers:
     reply(run_primitive(p, &node, &a, Value::Object(args), p.path).await)
 }
 
-/// The node's whole API as a file: each agent primitive's tool, route, arguments and answer, and the SDK methods and
-/// `unb` command that reach it; each owner command's arguments, answer, whether the web window may send it, and its SDK
-/// methods; and the named types those answers are made of. Written to `agent-api.json`, which the other surfaces'
-/// tests read and their code is made from.
+/// The node's whole API as a file: each agent primitive's tool, its description as MCP lists it, route, arguments and
+/// answer, and the SDK methods and `unb` command that reach it; each owner command's arguments, answer, whether the web
+/// window may send it, and its SDK methods; and the named types those answers are made of. Written to `agent-api.json`,
+/// which the other surfaces' tests read and their code is made from (the SDKs' framework tools take their descriptions
+/// from it).
 // Read by the manifest test, which writes agent-api.json; nothing in the running node needs it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn manifest() -> Value {
@@ -1782,7 +1783,7 @@ pub(crate) fn manifest() -> Value {
             let schema = (p.schema)();
             let mut args: Vec<&String> = schema["properties"].as_object().map(|o| o.keys().collect()).unwrap_or_default();
             args.sort();
-            json!({ "tool": p.tool, "method": p.method, "path": p.path, "renamed": p.renamed.iter().map(|(h, t)| json!({ "http": h, "tool": t })).collect::<Vec<_>>(),
+            json!({ "tool": p.tool, "description": p.description, "method": p.method, "path": p.path, "renamed": p.renamed.iter().map(|(h, t)| json!({ "http": h, "tool": t })).collect::<Vec<_>>(),
                 "args": args, "required": schema["required"].as_array().cloned().unwrap_or_default(), "sdk": p.sdk, "cli": p.cli,
                 "input": schema, "returns": (p.returns)() })
         }).collect::<Vec<_>>(),
