@@ -124,8 +124,8 @@ pub async fn follow(node: St<'_>) {
     // Asked once for each grant that is about to run out: renew it in one step (§76.2 item 3).
     if let Some(e) = renew_due(node, w).await {
         let told = store::home().join("renew-told.json");
-        if store::read_json::<u64>(&told) != e {
-            let _ = store::write_json(&told, &e);
+        if store::read_json::<u64>(&told, &unbrowse_files::RENEW_TOLD) != e {
+            let _ = store::write_json(&told, &unbrowse_files::RENEW_TOLD, &e);
             store::log_activity(&store::Activity {
                 at: store::now(),
                 who: "This node".into(),
