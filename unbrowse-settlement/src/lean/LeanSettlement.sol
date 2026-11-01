@@ -13,8 +13,9 @@ import {RouteStakes} from "./RouteStakes.sol";
 import {IUnbPool} from "./IUnbPool.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 import {Listings, IIdentityRegistry} from "./Listings.sol";
+import {FailureCap} from "./FailureCap.sol";
 
-/// @dev The EIP-3009 pull USDC has on Arc (Circle's FiatTokenV2_2), in its `bytes` form: an account with code (a smart
+/// @dev The EIP-3009 pull USDC has on Arc (FiatTokenV2_2), in its `bytes` form: an account with code (a smart
 ///      wallet) answers by ERC-1271, any other by ECDSA.
 interface IERC3009 {
     function receiveWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, bytes calldata signature) external;
@@ -65,14 +66,18 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── types
 
-    /// @notice A running voucher, signed by the agent key. `cumulative` only grows within an
-    ///         epoch and `receiptsRoot` covers every receipt line so far, so the latest voucher
-    ///         proves every line before it.
+    /// @notice A running voucher, signed by the agent key (R3.13). `cumulative` only grows within an epoch and
+    ///         `receiptsRoot` covers every receipt line so far, so the latest voucher proves every line before it.
+    ///         `cumulative` totals every line's amount, failed lines included, since a failed line past the free-failure
+    ///         cap is charged like a passed one (R4.22). `lines` counts every line so far and `passedLines` the passed
+    ///         ones: the counts the cap is judged by (R4.21).
     struct Voucher {
         address payer;
         address agent;
         uint64 epoch;
         uint256 cumulative;
+        uint64 lines;
+        uint64 passedLines;
         bytes32 receiptsRoot;
     }
 
@@ -170,8 +175,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── constants
 
-    bytes32 public constant VOUCHER_TYPEHASH =
-        keccak256("Voucher(address payer,address agent,uint64 epoch,uint256 cumulative,bytes32 receiptsRoot)");
+    bytes32 public constant VOUCHER_TYPEHASH = keccak256(
+        "Voucher(address payer,address agent,uint64 epoch,uint256 cumulative,uint64 lines,uint64 passedLines,bytes32 receiptsRoot)"
+    );
 
     /// @notice A payer's withdrawal waits this many epochs, so it cannot leave ahead of what
     ///         its agents signed (§27.1 step 5).
@@ -192,6 +198,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     uint256 private constant SITE_PCT = 30;
     uint256 private constant PLATFORM_PCT = 5;
     uint256 private constant HOLDERS_PCT = 5;
+    /// @dev A skill line (R4.9, R4.10): 90% to the skill's author, 5% to the platform (`PLATFORM_PCT`), the rest burned,
+    ///      at least 5% (`fees.skill_author`, `fees.skill_platform`, `fees.skill_burn`). No site escrow (R4.13), no
+    ///      server share and no route pool.
+    uint256 private constant SKILL_AUTHOR_PCT = 90;
     /// @notice Where burned value goes when it can't be destroyed: out of circulation, no key.
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
     /// @notice The most a swap's own size may cost it against the pool's price, in basis points. The guard reads no
@@ -268,6 +278,10 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         contract feeds its pools. It isn't made here because this contract's creation code, which already carries
     ///         `Listings` and the DNSSEC verifier, would pass EIP-3860's 49,152 bytes.
     RouteStakes public immutable stakes;
+    /// @notice The free-failure cap claims are judged by (R4.20 to R4.25): made by the route stakes' constructor for this
+    ///         contract (`RouteStakes.failures`), which alone writes to it, in claims. Its `failFree` and
+    ///         `chargeableFailures` say whether a payer's failed line is free.
+    FailureCap public immutable failures;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
     uint256 public burnBuffer;
@@ -318,7 +332,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     mapping(bytes32 => uint256) private _onRoute;
     /// @notice Each node's detail fee in USDC: one price for every entry it contributes.
     mapping(address => uint256) public feeOf;
-    mapping(address => mapping(bytes32 => bool)) public holding;
 
     mapping(bytes32 => uint256) public escrow;
     /// @dev domain hash => the wallet its DNSSEC proof named (R4.14).
@@ -354,14 +367,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     event Left(address indexed identity, uint256 released, uint64 availableAt);
     event Unbonded(address indexed identity, uint256 amount);
     event BondPriceClosed(uint64 indexed epoch, uint256 price);
-    event EntryListed(
-        bytes32 indexed entryId, address indexed contributor, string domain, string description
-    );
     event FeeSet(address indexed contributor, uint256 fee);
     event EntryDelisted(bytes32 indexed entryId, address indexed contributor, uint64 releaseAt);
     event Released(address indexed identity, bytes32 indexed id, uint256 amount);
-    event HoldStarted(address indexed holder, bytes32 indexed routeId);
-    event HoldReleased(address indexed holder, bytes32 indexed routeId, uint64 releaseAt);
     event Claimed(
         address indexed payer, address indexed agent, bytes32 indexed entryId, uint256 amount, uint256 index
     );
@@ -388,12 +396,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     error NotAuthorized();
     error BadParam();
     error AboveFilled();
-    error EntryTaken();
     error EntryNotLive();
     error UnknownEntry();
     error NotContributor();
-    error AlreadyHolding();
-    error NotHolding();
     error ZeroAddress();
     error DomainUnproven();
     error NotJoined();
@@ -464,6 +469,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         listings = new Listings(this, identity_);
         if (address(stakes_.settlement()) != address(this) || stakes_.epochLength() != epochLength_) revert WrongStakes();
         stakes = stakes_;
+        failures = stakes_.failures();
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -762,14 +768,16 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     ///         `unbondEpochs` from now, whatever its base price. Claims still vesting go on vesting
     ///         and vested ones stay withdrawable. Nothing of its join stays: listing again is a new join, at the price
     ///         of that epoch (R6.10). The bond waits longer than any claim vests, so a fraud proof made late still finds
-    ///         it (R6.16, not built). Stake still assigned to a route must be taken off first (`unstakeFrom`), so what it
-    ///         earned there until then stays its own (`StakeAssigned`).
+    ///         it (R6.16). Stake still counting on a route, or frozen by a proof, must be taken off first (`unstakeFrom`),
+    ///         so what it earned there until then stays its own (`StakeAssigned`). Stake taken off and still cooling may
+    ///         stay (R6.24): it cools for `unbondEpochs` from when it was taken off, so it is free no later than the bond
+    ///         comes back, and a proof about its route reaches it in the bond's unbonding until then.
     function leave() external {
         _accrue();
         _foldBase(msg.sender);
         BondState storage b = _bond[msg.sender];
         if (!b.joined && b.filled == 0) revert NotJoined();
-        if (stakes.assigned(msg.sender) != 0) revert StakeAssigned();
+        if (stakes.assigned(msg.sender) != stakes.cooling(msg.sender)) revert StakeAssigned();
         uint256 out = b.filled;
         b.filled = 0;
         b.unbonding += out;
@@ -1063,28 +1071,22 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         e.tenure = _bond[who].tenure;
     }
 
-    /// @notice Lists an entry in the live set, the legacy way: one write per listing, kept while nodes move to listings
-    ///         shown at first claim (`listings`). The first lister of an id is its contributor and joins the network here,
-    ///         fixing its base price (R6.10); only that contributor can relist after delisting. Listing posts no bond
-    ///         up front (R6.8). The domain is kept in its canonical form (`canonicalDomain`), so every spelling of one
-    ///         host accrues to the same escrow; the event is the registry (§25.3). The entry's route is its own id: the
-    ///         node lists a route under `keccak256("unbrowse/entry/" ‖ routeId)`, the key `Listings.routeKeyOf` gives.
-    function listEntry(bytes32 entryId, string calldata domain, string calldata description) external {
-        Entry storage e = _entries[entryId];
-        if (_isLive(e)) revert EntryTaken();
-        if (e.contributor != address(0) && e.contributor != msg.sender) revert EntryTaken();
-        bytes memory name = _canon(domain);
-        _list(e, msg.sender);
-        _count(msg.sender, _routeOf(e, entryId), true);
-        e.domainHash = keccak256(name);
-        emit EntryListed(entryId, msg.sender, string(name), description);
-    }
-
     /// @notice Sets the caller's detail fee in USDC, for every entry it contributes at once.
     ///         Vouchers carry their own amounts; this is the published price clients charge at.
     function setFee(uint256 fee) external {
         feeOf[msg.sender] = fee;
         emit FeeSet(msg.sender, fee);
+    }
+
+    /// @notice Puts the caller's own entry back in the live set after it delisted it or left (R2.16: republishing
+    ///         restores a withdrawn listing). A wallet that left joins again here, at this epoch's price (R6.10). An entry
+    ///         is first listed by the claim that shows its signed listing (`listings`); nothing else writes one.
+    function relistEntry(bytes32 entryId) external {
+        Entry storage e = _entries[entryId];
+        if (e.contributor != msg.sender) revert NotContributor();
+        if (_isLive(e)) revert EntryNotLive();
+        _list(e, msg.sender);
+        _count(msg.sender, _routeOf(e, entryId), true);
     }
 
     /// @notice Takes the entry out of the live set. Its one bond stands behind every entry, so delisting unbonds
@@ -1208,24 +1210,6 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         return _rootBlock[root];
     }
 
-    // ─────────────────────────────────────────────────────────────── holding
-
-    /// @notice Records that the caller serves a route. The serving 5% pays the node a line names as its server,
-    ///         record or not (R4.3, R7.3: a seeder needs no record to serve), so holding decides no payout; it is a
-    ///         public note of what a node serves. Holding locks nothing: one bond per wallet stands behind all of it.
-    function holdRoute(bytes32 routeId) external {
-        if (holding[msg.sender][routeId]) revert AlreadyHolding();
-        holding[msg.sender][routeId] = true;
-        emit HoldStarted(msg.sender, routeId);
-    }
-
-    /// @notice Stops serving a route.
-    function releaseHold(bytes32 routeId) external {
-        if (!holding[msg.sender][routeId]) revert NotHolding();
-        holding[msg.sender][routeId] = false;
-        emit HoldReleased(msg.sender, routeId, 0);
-    }
-
     // ─────────────────────────────────────────────────────────────── domains
 
     /// @dev A domain's canonical form, as every spelling of one host is kept: the verifier's `canonicalDomain` (lowercase
@@ -1295,7 +1279,11 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
     /// @notice The EIP-712 digest the agent signs, for off-chain code to check its hashing.
     function voucherDigest(Voucher calldata v) public view returns (bytes32) {
         return _hashTypedDataV4(
-            keccak256(abi.encode(VOUCHER_TYPEHASH, v.payer, v.agent, v.epoch, v.cumulative, v.receiptsRoot))
+            keccak256(
+                abi.encode(
+                    VOUCHER_TYPEHASH, v.payer, v.agent, v.epoch, v.cumulative, v.lines, v.passedLines, v.receiptsRoot
+                )
+            )
         );
     }
 
@@ -1361,13 +1349,15 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
 
     function _claim(Voucher calldata v, Line calldata line, bytes32[] calldata proof, Owed memory o) private {
         _accrue();
-        if (!line.passed) revert LineFailed();
         bytes32 leaf = lineLeaf(line);
         if (!MerkleProof.verifyCalldata(proof, v.receiptsRoot, leaf)) revert BadProof();
 
         bytes32 key = keccak256(abi.encode(v.payer, v.agent, v.epoch, leaf));
         if (spentLine[key]) revert LineSpent();
         spentLine[key] = true;
+        // Counts the voucher's lines, and lets a failed line through only past its payer's cap (R4.20, R4.22): within
+        // it this reverts LineFailed, so a free failure takes nothing from the deposit or the key's cap.
+        failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed);
 
         uint256 amount = line.amount;
         uint256 claimed = _claimed[v.payer][v.agent][v.epoch] + amount;
@@ -1387,29 +1377,41 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         a.balance -= amount;
         if (a.pending > a.balance) a.pending = a.balance;
 
-        // The site's share accrues to its domain's escrow, or, once the domain's wallet is proven and its wait is over,
-        // is paid to that wallet directly (R4.14). A wallet the transfer can't reach leaves it in escrow instead, so no
-        // site can stop a claim.
-        uint256 site = amount * SITE_PCT / 100;
-        Site storage st = _sites[e.domainHash];
-        if (
-            site == 0 || st.wallet == address(0) || epoch() < st.since + escrowWait
-                || !usdc.trySafeTransfer(st.wallet, site)
-        ) escrow[e.domainHash] += site;
         uint256 platformCut = amount * PLATFORM_PCT / 100;
         if (platformCut != 0) usdc.safeTransfer(platform, platformCut);
-        uint256 paidHolders = _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, o);
-        // The contributor share splits between the serving entry and its route's pool (R6.25): the pool takes its 30%
-        // only while stake counts on the route, and otherwise the entry is paid it too. The line may be a check on the
-        // route for the entry's contributor and for the payer (R6.27, R6.29), whoever submits it; the route stakes judge.
-        uint256 toContributor = amount * CONTRIB_PCT / 100;
-        bytes32 route = _routeOf(e, line.entryId);
-        uint256 pooled = stakes.line(route, Bond.poolPart(toContributor), contributor, v.payer);
-        if (toContributor > pooled) _earn(contributor, toContributor - pooled, o);
+        uint256 toContributor;
+        uint256 paid; // the site's share and the servers'
+        if (e.domainHash == 0) {
+            // A skill: its listing names no site (`Listings`). Its author takes 90%, the platform 5%, and the burn the
+            // rest (R4.9); nothing to a site's escrow (R4.13), a server or a route's pool (R4.10).
+            toContributor = amount * SKILL_AUTHOR_PCT / 100;
+            _earn(contributor, toContributor, o);
+        } else {
+            // The site's share accrues to its domain's escrow, or, once the domain's wallet is proven and its wait is
+            // over, is paid to that wallet directly (R4.14). A wallet the transfer can't reach leaves it in escrow
+            // instead, so no site can stop a claim.
+            uint256 site = amount * SITE_PCT / 100;
+            Site storage st = _sites[e.domainHash];
+            if (
+                site == 0 || st.wallet == address(0) || epoch() < st.since + escrowWait
+                    || !usdc.trySafeTransfer(st.wallet, site)
+            ) escrow[e.domainHash] += site;
+            paid = site + _payHolders(v, line.holders, amount * HOLDERS_PCT / 100, o);
+            // The contributor share splits between the serving entry and its route's pool (R6.25): the pool takes its
+            // 30% only while stake counts on the route, and otherwise the entry is paid it too. A passed line may be a
+            // check on the route for the entry's contributor and for the payer (R6.27, R6.29), whoever submits it; the
+            // route stakes judge. A failed line past the cap pays the same way but is never a check (R6.27): it goes to
+            // the books as the contributor's own.
+            toContributor = amount * CONTRIB_PCT / 100;
+            bytes32 route = _routeOf(e, line.entryId);
+            uint256 pooled =
+                stakes.line(route, Bond.poolPart(toContributor), contributor, line.passed ? v.payer : contributor);
+            if (toContributor > pooled) _earn(contributor, toContributor - pooled, o);
+        }
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
-        // so the five shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves). It joins the burn
-        // buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.
-        o.burn += amount - site - platformCut - paidHolders - toContributor;
+        // so the shares always sum to the fee exactly (formal/UnbEconomy.lean, split_conserves, call_split_conserves).
+        // It joins the burn buffer with the rest of the call's, once, and `burnBatch` buys UNB with it and burns that.
+        o.burn += amount - paid - platformCut - toContributor;
 
         emit Claimed(v.payer, v.agent, line.entryId, amount, line.index);
     }

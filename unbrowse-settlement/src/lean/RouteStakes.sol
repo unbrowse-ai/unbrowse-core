@@ -8,6 +8,7 @@ import {RoutePool} from "./RoutePool.sol";
 import {Bond} from "./Bond.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {FraudCourt} from "./FraudCourt.sol";
+import {FailureCap} from "./FailureCap.sol";
 
 /// @dev UNB burns its holder's own balance; a token without `burn` is sent to the burn address instead.
 interface IBurnableUnb {
@@ -74,6 +75,10 @@ contract RouteStakes {
     /// @notice Where fraud proofs are committed, revealed and voted on (R6.16, R6.34). Made by this contract's
     ///         constructor, and the only caller of `convict` and `decide`.
     FraudCourt public immutable court;
+    /// @notice The free-failure cap Settlement's claims are judged by (R4.20 to R4.25), made by this contract's
+    ///         constructor for the Settlement it names, which takes it as its own (`LeanSettlement.failures`): here only
+    ///         because Settlement's creation code has no room left under EIP-3860.
+    FailureCap public immutable failures;
 
     RoutePool.Book private _book;
 
@@ -154,6 +159,7 @@ contract RouteStakes {
         settlement = settlement_;
         epochLength = epochLength_;
         court = new FraudCourt(this);
+        failures = new FailureCap(address(settlement_));
     }
 
     modifier onlyCourt() {
