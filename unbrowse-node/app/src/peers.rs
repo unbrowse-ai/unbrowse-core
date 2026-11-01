@@ -384,7 +384,11 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
         cfg.announce = announced(&std::env::var("UNBROWSE_ANNOUNCE").unwrap_or_default());
     } else {
         // The devnet's nodes share one machine: they listen on loopback and every address they listen on is reachable.
-        cfg.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().map_err(|e| format!("{e}"))?];
+        // A node listens where it listened last, here as on a live network (`peer_port`): the peers that knew it hold
+        // its address until they find it silent, and the table hands a peer's last address out even after it refuses,
+        // so one that came back on a new port would go unfound by every peer that hadn't met it again.
+        let port = tokio::task::spawn_blocking(peer_port).await.map_err(|e| e.to_string())??;
+        cfg.listen = vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().map_err(|e| format!("{e}"))?];
         cfg.announce_listen = true;
     }
     let identity_name = identity.clone();

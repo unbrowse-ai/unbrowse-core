@@ -1224,7 +1224,7 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
     peers::listings_changed().await;
     // The nodes that keep a copy or serve the site hear of it in seconds, and read the chain again.
     if let Some(e) = entry {
-        share::announce(node, unbrowse_net::ChangeKind::Delisted, vec![(route.site.clone(), e)]);
+        share::announce_delist(node, &route.site, e).await;
     }
     let _ = node.events.emit("activity", ());
     Ok(route)
