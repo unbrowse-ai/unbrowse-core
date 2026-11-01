@@ -36,7 +36,8 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 ## Install
 
 Install the latest [release](https://github.com/unbrowse-ai/unbrowse-core/releases). A release build keeps itself up to
-date; every install needs Foundry's Anvil (`foundryup`), since the node runs a local chain for payments.
+date and runs on Arc testnet, so it needs no chain of its own. Foundry's Anvil (`foundryup`) is needed only for the
+local devnet: the default of a build from source, or a node whose `chain` setting is `devnet`.
 
 - **Any machine with Node 20.3+:** `npm install -g unbrowse`, then `unbrowse app` opens the window (or `unbrowse start`
   runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
