@@ -10,11 +10,13 @@
 //! - **The deposit.** A voucher names its payer, and Settlement and every server check the agent against that payer's
 //!   grant and deposit. So a key the wallet granted pays from the wallet's deposit, which the owner funds and withdraws
 //!   from the wallet itself.
-//! - **Not the identity.** Listings are signed by the wallet that holds the ERC-8004 identity (`Listings`), and a node
-//!   doesn't hold the owner's key. So each node keeps listing, serving and earning under its own identity; sharing the
-//!   wallet's identity for those needs a contract change (a listing signer the identity's holder delegates).
-//! - **Not checks.** The court takes a check only from its line's payer (§73.6 item 5), so lines the wallet pays count
-//!   as no check of the node's own stake (`chain::check_lines` leaves them to the ordinary claim).
+//! - **The identity** (spec §76.2 item 1). A key the wallet granted signs listings for the wallet's one ERC-8004
+//!   identity while its grant is live (`Listings` checks it at the listing's first claim), so every node under the
+//!   wallet lists, serves and earns under that identity, and its entries and earnings are the wallet's
+//!   (`listing::lister`). A fraud one of its keys signs is the wallet's too (R6.15).
+//! - **Checks** (spec §76.2 item 2). The wallet stakes, and a line paid from its deposit is its check, whichever of its
+//!   keys signed the voucher: the node sends the check (`chain::check_lines`) naming the wallet as staker, with no
+//!   signature of the wallet's, since nothing links the line to another staker.
 //!
 //! Peers that don't run this lose nothing: an old node keeps paying from its own deposit, and an old server checks the
 //! wallet's grant and deposit as it checks any payer's. *(contract for the grant and the deposit; client for which payer
