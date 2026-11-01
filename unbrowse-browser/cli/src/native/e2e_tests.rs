@@ -5572,6 +5572,95 @@ async fn e2e_click_reports_covering_overlay() {
     assert_success(&resp);
 }
 
+/// The text of the element `selector` names.
+async fn text_of(state: &mut DaemonState, selector: &str) -> String {
+    let resp = execute_command(&json!({ "id": "t", "action": "gettext", "selector": selector }), state).await;
+    assert_success(&resp);
+    get_data(&resp)["text"].as_str().unwrap_or_default().to_string()
+}
+
+/// A part of the target's own control drawn over it (a ripple or icon over a
+/// styled checkbox's input, the shown value over a select's input) is where a
+/// person clicks that control, so it is not a cover. A cover whose nearest
+/// common wrapper with the target holds another control still is.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_part_of_the_targets_own_control_is_not_a_cover() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // Built from the two controls a Vuetify form refused: a checkbox whose
+    // input sits under its ripple, and a select whose input sits under the
+    // paragraph showing its value. Each wrapper takes the click itself.
+    let html = r#"
+        <html>
+        <body>
+            <div id="cb-wrap" style="position:relative;width:24px;height:24px"
+                onclick="var i=document.getElementById('cb');i.checked=!i.checked;document.getElementById('result').textContent='cb:'+i.checked">
+                <input id="cb" type="checkbox" role="checkbox" style="position:absolute;inset:0;opacity:0;margin:0">
+                <div class="selection-controls__ripple" style="position:absolute;inset:-12px;z-index:1;border-radius:50%"></div>
+            </div>
+            <div id="sel-wrap" role="button" style="position:relative;width:200px;height:32px;margin-top:20px"
+                onclick="document.getElementById('result').textContent='menu open'">
+                <div class="select__selections" style="position:relative;width:200px;height:32px">
+                    <p class="address-type-text" style="position:absolute;inset:0;margin:0;z-index:1">Registered office</p>
+                    <input id="sel" readonly style="width:200px;height:32px">
+                </div>
+            </div>
+            <div id="card" style="position:relative;width:200px;height:40px;margin-top:20px">
+                <button id="under" onclick="document.getElementById('result').textContent='under'">Under</button>
+                <div id="mask" style="position:absolute;inset:0;z-index:1">
+                    <button id="other" style="position:absolute;right:0;bottom:0">Other</button>
+                </div>
+            </div>
+            <div id="result">idle</div>
+        </body>
+        </html>
+    "#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "click", "selector": "#cb" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#result").await, "cb:true");
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "click", "selector": "#sel" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(text_of(&mut state, "#result").await, "menu open");
+
+    let resp = execute_command(
+        &json!({ "id": "5", "action": "click", "selector": "#under" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "a cover holding another control is a cover: {resp}");
+    let error = resp["error"].as_str().unwrap_or_default();
+    assert!(error.contains("covered by <div#mask>"), "unexpected covered-click error: {error}");
+    assert_eq!(text_of(&mut state, "#result").await, "menu open");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 // ---------------------------------------------------------------------------
 // Profile cookie persistence across restarts
 // ---------------------------------------------------------------------------

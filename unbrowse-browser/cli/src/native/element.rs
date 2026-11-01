@@ -922,7 +922,8 @@ fn build_count_elements_js(selector: &str) -> String {
 /// on `el` (or something that activates it). Relations that count as "lands
 /// on el": shadow-including ancestors/descendants in either direction, and
 /// label/control association (custom checkboxes hide the input under a styled
-/// sibling inside the same label).
+/// sibling inside the same label), and a cover inside the target's own
+/// control: the nearest element holding both holds no other control.
 const BLOCKER_AT_JS: &str = r#"(doc, el, x, y) => {
     // Descend from the given document through same-origin iframes so a point
     // over a frame resolves to the element inside it, in that frame's space.
@@ -943,6 +944,25 @@ const BLOCKER_AT_JS: &str = r#"(doc, el, x, y) => {
     if (hitLabel && (hitLabel.control === el || hitLabel.contains(el))) return null;
     const elLabel = el.closest ? el.closest('label') : null;
     if (elLabel && elLabel.contains(hit)) return null;
+    // A covering element that is part of the target's own control (a ripple or
+    // icon over a styled checkbox's input, the shown value over a select's
+    // input) is where a person clicks that control: the nearest element
+    // holding both holds no other control, so the click can only mean this
+    // one. The page itself (body, html) is never one control's wrapper.
+    const mine = new Set();
+    for (let n = el; n; n = up(n)) mine.add(n);
+    let common = null;
+    for (let n = hit; n; n = up(n)) { if (mine.has(n)) { common = n; break; } }
+    const page = common && common.ownerDocument &&
+        (common === common.ownerDocument.body || common === common.ownerDocument.documentElement);
+    if (common && !page && common.querySelectorAll) {
+        const CONTROL = 'a[href],button,input:not([type=hidden]),select,textarea,summary,' +
+            '[contenteditable]:not([contenteditable=false]),[tabindex]:not([tabindex="-1"]),' +
+            '[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=menuitem],' +
+            '[role=option],[role=tab],[role=combobox],[role=textbox],[role=slider],[role=spinbutton],[role=listbox]';
+        const other = [...common.querySelectorAll(CONTROL)].some((c) => c !== el && !el.contains(c) && !c.contains(el));
+        if (!other) return null;
+    }
     let desc = hit.tagName.toLowerCase();
     if (hit.id) desc += '#' + hit.id;
     else if (typeof hit.className === 'string' && hit.className.trim())
