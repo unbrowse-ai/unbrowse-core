@@ -363,6 +363,16 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, _| Box::pin(async move { out(owner_nodes::grant(node).await?) }),
     },
     OwnerCommand {
+        name: "wallet_renew",
+        description: "Renews the owner's wallet's grants to this node's agent keys in one step before they run out (spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and answers its url and the same calls for a wallet of the owner's own. Each grant runs to its key's expiry, 30 days on; none is made without one.",
+        input: none,
+        returns: || r("WalletRenew"),
+        web: Web::Sent,
+        sdk_ts: "walletRenew",
+        sdk_py: "wallet_renew",
+        run: |node, _| Box::pin(async move { out(link::renew(node).await?) }),
+    },
+    OwnerCommand {
         name: "owner_nodes",
         description: "The owner's wallet, its deposit, and every agent key it granted, on this node and its others: each spends from the one deposit up to its own cap, and this node's are marked.",
         input: none,
@@ -693,6 +703,32 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "checkRoute",
         sdk_py: "check_route",
         run: |node, a| Box::pin(async move { out(check_route(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "earnings",
+        description: "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, from verifying (route pools) and from delegating, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+        input: none,
+        returns: || r("Earnings"),
+        web: Web::Sent,
+        sdk_ts: "earnings",
+        sdk_py: "earnings",
+        run: |node, _| Box::pin(async move { out(earnings::of(&node.chain, chain::owner_address(node.key()?)?).await?) }),
+    },
+    OwnerCommand {
+        name: "collect_earnings",
+        description: "Collects everything still to collect: what this wallet's stake earned on each route's pool, and what each delegation earned. Each collection vests like a claim. Answers the transactions.",
+        input: none,
+        returns: || list(s()),
+        web: Web::Sent,
+        sdk_ts: "collectEarnings",
+        sdk_py: "collect_earnings",
+        run: |node, _| {
+            Box::pin(async move {
+                let txs = earnings::collect_all(&node.chain, node.key()?).await?;
+                let _ = node.events.emit("activity", ());
+                out(txs)
+            })
+        },
     },
     OwnerCommand {
         name: "earn_from_use",
@@ -1284,6 +1320,9 @@ mod tests {
             ("check_route", "pays for a route on the chain"),
             ("backing", "reads the chain"),
             ("wallet_grant", "reads the chain"),
+            ("earnings", "reads the chain"),
+            ("collect_earnings", "writes to the chain"),
+            ("wallet_renew", "opens the owner's browser"),
             ("owner_nodes", "reads the chain"),
             ("delegate", "writes to the chain"),
             ("undelegate", "writes to the chain"),

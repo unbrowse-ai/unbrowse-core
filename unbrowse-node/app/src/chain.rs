@@ -1772,7 +1772,7 @@ pub async fn request_unbond(chain: &Chain, keys: &(dyn KeyStore + Sync), amount:
 }
 
 /// The route stakes' books of this deployment (R6.24 to R6.27), from Settlement.
-async fn stakes_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
+pub(crate) async fn stakes_of(p: &impl Provider, d: &Deployment) -> Result<Address, String> {
     LeanSettlement::new(d.settlement, p).stakes().call().await.map_err(|e| e.to_string())
 }
 
@@ -2006,7 +2006,7 @@ pub async fn undelegate(chain: &Chain, keys: &(dyn KeyStore + Sync), wallet: &st
 }
 
 /// The routes `wallet` ever staked on, from its `Staked` events: where a trim may have to take stake off.
-async fn staked_routes(p: &impl Provider, stakes: Address, from: u64, wallet: Address) -> Result<Vec<FixedBytes<32>>, String> {
+pub(crate) async fn staked_routes(p: &impl Provider, stakes: Address, from: u64, wallet: Address) -> Result<Vec<FixedBytes<32>>, String> {
     use alloy::sol_types::SolEvent;
     let f = alloy::rpc::types::Filter::new().address(stakes).event_signature(RouteStakes::Staked::SIGNATURE_HASH).topic1(wallet.into_word());
     let mut out = Vec::new();
@@ -2657,6 +2657,10 @@ pub fn payer_of(keys: &(dyn KeyStore + Sync), index: u32, epoch: u64) -> Result<
 /// Settlement. The node can't send it, since a grant is the payer's own (`msg.sender`).
 pub fn authorize_call(chain: &Chain, agent: Address, cap: f64, expiry: u64) -> Result<(Address, alloy::primitives::Bytes), String> {
     use alloy::sol_types::SolCall;
+    // A wallet's grant always runs out (§76.2 item 3): the owner renews it, never grants a key for good.
+    if expiry == 0 {
+        return Err("a wallet's grant needs an expiry".into());
+    }
     let d = chain.deployed()?;
     let call = LeanSettlement::authorizeAgentCall { agent, capPerEpoch: d.usdc_units(cap), expiry };
     Ok((d.settlement, call.abi_encode().into()))
