@@ -103,6 +103,11 @@ impl Events {
         let _ = self.0.send((event.to_string(), serde_json::to_value(payload).unwrap_or(Value::Null)));
     }
 
+    /// How many watch the node's events now (`GET /owner/events`): the owner's windows, native or web.
+    pub fn watchers(&self) -> usize {
+        self.0.receiver_count()
+    }
+
     /// The same, also written to the log in a dev build, so a run can be checked headless.
     pub fn tell<T: serde::Serialize>(&self, event: &str, payload: &T) {
         if crate::DEV {
@@ -502,6 +507,12 @@ async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, ses
     if crate::hands::asks().iter().any(|x| x.site == on) {
         return Err((StatusCode::CONFLICT, format!("{on}'s page is already waiting on the owner")));
     }
+    // The ask must reach the owner: a window watching the node shows it. With none, one is opened; when none comes,
+    // the agent hears so now, not after a wait nobody can answer.
+    let watching = node.events.clone();
+    crate::hands::reach_owner(move || watching.watchers(), crate::hands::open_window, crate::hands::WINDOW_WAIT)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     store::log_activity(&store::Activity {
         at: store::now(),
         who: a.name.clone(),
@@ -557,6 +568,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
     let found: Vec<&store::Route> =
         reads_only(routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect(), &goal);
+    // A read of a page that a route was learned on, in other words: that route, when the two goals share what they ask
+    // for. Its answer is checked against this goal before it is handed back (`holds_goal`).
+    let reworded = found.is_empty() && !url.is_empty() && read_only_goal(&goal);
+    let found = if reworded { page_routes(&routes, &goal, &url) } else { found };
     // Without a url, the names of the agent's inputs say which of the routes for the goal it means: those that take
     // every one of them.
     let found = match url.is_empty() && !body.inputs.is_empty() {
@@ -579,6 +594,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         tried.extend(route.fetched.as_ref().map(|f| f.entry_id.clone()));
         let inputs = inputs_for(&route, &url, body.inputs.clone());
         match do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await {
+            // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
+            Ok(r) if reworded && r["ok"].as_bool() == Some(true) && !holds_goal(&r["data"], &goal) => {
+                failed = Some(json!({ "route_id": route.id, "error": "its answer doesn't hold what this goal asks for, so the page is learned for it" }))
+            }
             Ok(r) if r["ok"].as_bool() == Some(true) || route.write || url.is_empty() => {
                 return Ok(json!({ "how": "called", "route": route_json(&route), "result": r }));
             }
@@ -814,6 +833,32 @@ fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a 
         .filter(|r| !said.is_empty() && (goal_words(&r.what) == said || r.fetched.as_ref().is_some_and(|f| goal_words(&f.listed_as) == said)))
         .filter(|r| on.as_ref().is_none_or(|s| route_matches_site(r, s)))
         .collect()
+}
+
+/// The routes learned on the page `url` names (`fits`), for a read goal worded another way: those whose goal shares
+/// one of this goal's fields (`goal::fields`: "get live bitcoin price" and "get live coin price in USD" share price),
+/// most shared first. Writes never answer a read.
+fn page_routes<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<&'a store::Route> {
+    let asked: std::collections::BTreeSet<String> = unbrowse_learn::goal::fields(goal).into_iter().map(|f| f.word).collect();
+    let mut found: Vec<(usize, &store::Route)> = routes
+        .iter()
+        .filter(|r| !r.write && r.fetched.is_none() && fits(r, url))
+        .map(|r| (unbrowse_learn::goal::fields(&r.what).into_iter().filter(|f| asked.contains(&f.word)).count(), r))
+        .filter(|(shared, _)| *shared > 0)
+        .collect();
+    found.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Whether a call's data holds what `goal` asks for that has a look of its own (a price, a link, a day).
+fn holds_goal(data: &Value, goal: &str) -> bool {
+    let fields = unbrowse_learn::goal::fields(goal);
+    let state = data.get("state").filter(|s| !s.is_null());
+    let page = data.get("text").is_some() && data.get("title").is_some();
+    if page {
+        return unbrowse_learn::goal::page_holding(data, &fields, &[]).has_shapes() || state.is_some_and(|s| unbrowse_learn::goal::holding(s, &fields, &[]).has_shapes());
+    }
+    unbrowse_learn::goal::holding(data, &fields, &[]).has_shapes()
 }
 
 pub(crate) fn goal_words(s: &str) -> std::collections::BTreeSet<String> {
@@ -2020,6 +2065,15 @@ struct FrameQuery {
     walk: String,
 }
 
+/// What a picture is, read from its own first bytes: a PNG (`screencast::FORMAT` off a Mac), else a JPEG.
+fn picture_type(pic: &[u8]) -> &'static str {
+    if pic.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
+}
+
 /// `GET /owner/frame?walk=…`: the latest picture of a walk (the newest walk's without one), as a JPEG.
 async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Query(q): Query<FrameQuery>) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -2028,7 +2082,7 @@ async fn owner_frame(State(door): State<Door>, headers: HeaderMap, Query(q): Que
     }
     // The pictures of a page the owner is watching to take over (`hands:<site>`), else a walk's.
     match crate::hands::frame(&q.walk).or_else(|| door.node.walks.1.get(&q.walk)) {
-        Some(jpeg) => ([(axum::http::header::CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "no-store")], jpeg).into_response(),
+        Some(pic) => ([(axum::http::header::CONTENT_TYPE, picture_type(&pic)), (axum::http::header::CACHE_CONTROL, "no-store")], pic).into_response(),
         None => refuse(StatusCode::NOT_FOUND, "no picture of that walk").into_response(),
     }
 }
@@ -2149,6 +2203,13 @@ async fn counted(req: axum::extract::Request, next: axum::middleware::Next) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.
+    #[test]
+    fn a_picture_is_served_as_what_it_is() {
+        assert_eq!(picture_type(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"), "image/png");
+        assert_eq!(picture_type(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
+    }
 
     /// A node without its browser answers what needs it with `browser_missing`, over HTTP and MCP alike: 422, the
     /// status a browser that couldn't do it always had, with the code, what it lacks and how to get it, and no wait.
@@ -2318,6 +2379,27 @@ mod tests {
         assert_eq!(by_api.len(), 1, "a direct call on the API host finds it too");
         let other = routes_for(&routes, "search hacker news stories", "https://example.com/");
         assert!(other.is_empty(), "another site does not");
+    }
+
+    /// A read of the page a route was learned on, worded another way, finds that route when the two goals ask for the
+    /// same thing; a goal for something else on the page, or a write, doesn't.
+    #[test]
+    fn a_page_finds_its_route_whatever_the_goal_is_called() {
+        let mut price = route("p", "ex.example", "get live coin price in USD", &[]);
+        price.root = "https://ex.example/prices/bitcoin".into();
+        let mut news = route("n", "ex.example", "list coin news headlines", &[]);
+        news.root = "https://ex.example/prices/bitcoin".into();
+        let mut buy = route("b", "ex.example", "buy coin at market price", &[]);
+        buy.root = "https://ex.example/prices/bitcoin".into();
+        buy.write = true;
+        let routes = vec![news, price, buy];
+        let ids = |goal: &str| page_routes(&routes, goal, "https://ex.example/prices/bitcoin").iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids("get live bitcoin price"), ["p"]);
+        assert!(ids("read the order book depth").is_empty());
+        assert!(page_routes(&routes, "get live bitcoin price", "https://other.example/prices/bitcoin").is_empty());
+        // Its answer must hold what the new goal asks for.
+        assert!(holds_goal(&json!({"symbol": "BTCUSD", "price": "77950.10"}), "get live bitcoin price"));
+        assert!(!holds_goal(&json!({"headlines": [{"title": "a"}, {"title": "b"}, {"title": "c"}]}), "get live bitcoin price"));
     }
 
     #[test]
