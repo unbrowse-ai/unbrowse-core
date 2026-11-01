@@ -686,13 +686,13 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "check_route",
-        description: "Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse.",
-        input: route_id,
+        description: "Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2).",
+        input: || args(json!({ "id": s(), "inputs": { "type": ["object", "null"], "additionalProperties": s() } }), &["id"]),
         returns: || r("Checked"),
         web: Web::Sent,
         sdk_ts: "checkRoute",
         sdk_py: "check_route",
-        run: |node, a| Box::pin(async move { out(check_route(node, arg(a, "id")?).await?) }),
+        run: |node, a| Box::pin(async move { out(check_route(node, arg(a, "id")?, arg::<Option<_>>(a, "inputs")?.unwrap_or_default()).await?) }),
     },
     OwnerCommand {
         name: "earn_from_use",

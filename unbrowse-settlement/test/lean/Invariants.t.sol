@@ -155,7 +155,7 @@ contract SettlementHandler is Test {
             vm.prank(wallets[i]);
             s.setFee(ONE);
             _show(i);
-            Listings L = s.listings();
+            RouteStakes L = s.stakes();
             for (uint256 h = 3; h < 5; ++h) {
                 vm.prank(wallets[h]);
                 L.holdRoute(ids[i]);

@@ -258,7 +258,7 @@ contract LeanSettlementTest is Test {
     }
 
     function _hold(address who, bytes32 id) internal {
-        Listings L = s.listings();
+        RouteStakes L = s.stakes();
         vm.prank(who);
         L.holdRoute(id);
     }
@@ -1234,7 +1234,7 @@ contract LeanSettlementTest is Test {
 
     /// A hold record decides no payout: a node that released its hold is still paid for a line naming it.
     function test_servingShare_aReleasedHoldStillPaysTheNamedServer() public {
-        Listings L = s.listings();
+        RouteStakes L = s.stakes();
         vm.prank(holder2);
         L.releaseHold(ENTRY_A);
         Signed memory x = _signed();
@@ -1756,12 +1756,12 @@ contract LeanSettlementTest is Test {
 
     function test_holding_needsNoBond() public {
         // Holding locks nothing (R6.3): a holder serves as many routes as it likes.
-        Listings L = s.listings();
+        RouteStakes L = s.stakes();
         assertTrue(L.holding(holder1, ENTRY_A));
         _hold(holder1, ENTRY_B);
         assertTrue(L.holding(holder1, ENTRY_B));
         vm.prank(holder1);
-        vm.expectRevert(Listings.AlreadyHolding.selector);
+        vm.expectRevert(RouteStakes.AlreadyHolding.selector);
         L.holdRoute(ENTRY_A);
     }
 
@@ -1846,7 +1846,7 @@ contract LeanSettlementTest is Test {
     }
 
     function test_releaseHold() public {
-        Listings L = s.listings();
+        RouteStakes L = s.stakes();
         vm.prank(holder1);
         L.releaseHold(ENTRY_A);
         assertFalse(L.holding(holder1, ENTRY_A));
@@ -1854,7 +1854,7 @@ contract LeanSettlementTest is Test {
         _hold(holder1, ENTRY_B);
         assertTrue(L.holding(holder1, ENTRY_B));
         vm.prank(holder1);
-        vm.expectRevert(Listings.NotHolding.selector);
+        vm.expectRevert(RouteStakes.NotHolding.selector);
         L.releaseHold(ENTRY_A);
     }
 

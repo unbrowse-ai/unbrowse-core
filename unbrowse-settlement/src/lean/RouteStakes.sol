@@ -546,6 +546,33 @@ contract RouteStakes {
         }
     }
 
+    // ─────────────────────────────────────────────────────────────── holding
+
+    /// @notice A public note that a node serves an entry (R7.3): it decides no payout and locks nothing. The serving 5%
+    ///         pays the node a line names as its server, note or not. Kept here, beside the stakes on
+    ///         routes, for room in Settlement's creation code.
+    mapping(address => mapping(bytes32 => bool)) public holding;
+
+    event HoldStarted(address indexed holder, bytes32 indexed routeId);
+    event HoldReleased(address indexed holder, bytes32 indexed routeId, uint64 releaseAt);
+
+    error AlreadyHolding();
+    error NotHolding();
+
+    /// @notice Notes that the caller serves an entry.
+    function holdRoute(bytes32 routeId) external {
+        if (holding[msg.sender][routeId]) revert AlreadyHolding();
+        holding[msg.sender][routeId] = true;
+        emit HoldStarted(msg.sender, routeId);
+    }
+
+    /// @notice Stops the note.
+    function releaseHold(bytes32 routeId) external {
+        if (!holding[msg.sender][routeId]) revert NotHolding();
+        holding[msg.sender][routeId] = false;
+        emit HoldReleased(msg.sender, routeId, 0);
+    }
+
     // ─────────────────────────────────────────────────────────────── reading
 
     /// @notice What `wallet` has locked on routes: stake assigned plus stake taken off and still cooling.

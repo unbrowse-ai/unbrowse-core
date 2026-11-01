@@ -190,33 +190,6 @@ contract Listings {
         return (contributor, p.rootBlock, p.leaf);
     }
 
-    // ─────────────────────────────────────────────────────────────── holding
-
-    /// @notice A public note that a node serves an entry (R7.3): it decides no payout and locks nothing. The serving 5%
-    ///         pays the node a line names as its server, note or not. Kept here, beside the listings, for room in
-    ///         Settlement.
-    mapping(address => mapping(bytes32 => bool)) public holding;
-
-    event HoldStarted(address indexed holder, bytes32 indexed routeId);
-    event HoldReleased(address indexed holder, bytes32 indexed routeId, uint64 releaseAt);
-
-    error AlreadyHolding();
-    error NotHolding();
-
-    /// @notice Notes that the caller serves an entry.
-    function holdRoute(bytes32 routeId) external {
-        if (holding[msg.sender][routeId]) revert AlreadyHolding();
-        holding[msg.sender][routeId] = true;
-        emit HoldStarted(msg.sender, routeId);
-    }
-
-    /// @notice Stops the note.
-    function releaseHold(bytes32 routeId) external {
-        if (!holding[msg.sender][routeId]) revert NotHolding();
-        holding[msg.sender][routeId] = false;
-        emit HoldReleased(msg.sender, routeId, 0);
-    }
-
     // ─────────────────────────────────────────────────────────────── what a listing is, on chain
 
     /// @notice The entry id a content id is paid under: receipt lines name it.
