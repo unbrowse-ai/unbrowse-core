@@ -18,7 +18,7 @@ commands. With the window open there's nothing to start.
 
 ## Connect (once)
 
-The owner makes your key in the app (Wallet, New agent key) and gives you its setup:
+The owner makes your key in the app (Money, Add agent) and gives you its setup:
 
 ```sh
 claude mcp add --transport http unbrowse http://127.0.0.1:7788/mcp --header "Authorization: Bearer <token>"
@@ -50,9 +50,10 @@ export UNBROWSE_NODE=http://127.0.0.1:7788 UNBROWSE_AGENT_TOKEN=<token>
 The same goal words find the same route, so keep using the words you started with. If routes on two sites do the
 goal, the node asks for `url` to say which.
 
-Nothing waits for the owner. Another contributor's route costs its fetch fee in USDC, which the node pays by itself,
-once, up to the owner's per-fetch maximum; a route over it is skipped (`network_skipped` in an `unbrowse_do` reply,
-`over_max` in a search) and calling it is refused, naming both. A write that fails is never retried for you: read
+Nothing waits for the owner. Another contributor's route costs its fetch fee, which the node pays by itself from its
+balance, once, up to the owner's per-fetch maximum; a route over it is skipped (`network_skipped` in an `unbrowse_do` reply,
+`over_max` in a search) and calling it is refused, naming both. A fee your daily limit or the balance couldn't cover
+comes back in `payment_refused`, with what the owner can do. A write that fails is never retried for you: read
 `result.retry` (`as_is`, `check_first`, `never`) before sending it again.
 
 ## Logins
@@ -195,5 +196,6 @@ report becomes a public GitHub issue. The node scrubs it and the reply shows exa
 - `no route does that yet: give url`: pass the url of a page that does it.
 - A read that fails is walked again by the node, and learned afresh from `url` if it still fails (`route_failed`
   says which route broke). A call that fails is never charged.
-- `this agent key isn't authorised to pay`: the route is listed (paid) and your key has no cap on the chain yet;
-  ask the owner.
+- `this agent can't pay for routes yet`: the route is listed (paid) and your key isn't set up to pay yet (that happens
+  once the owner signs in and adds funds); ask the owner. `payment_refused` in a `do` reply says the same of a route
+  the node passed over: its fee was past your daily limit, or the balance couldn't cover it.

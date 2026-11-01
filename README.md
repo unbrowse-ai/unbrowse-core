@@ -27,8 +27,8 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 | Change the code | The [repository map](#whats-here), then the `README.md` in the directory you are touching |
 | Understand the idea | [docs/concepts/](docs/concepts/why-unbrowse.md): the concepts in plain words, from the papers, each ending with what the code does today and where it differs |
 | Read the design | [papers/](papers/README.md): the whitepaper, the economy, selection and the protocol specification, which is normative for the design |
-| Understand how it works | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the whole system with diagrams — pipeline, keys, peer network, on-chain settlement; [AGENTS.md](AGENTS.md) for the pattern and rules |
-| Know what it costs, and where fees go | [docs/MONEY.md](docs/MONEY.md): every action that needs gas or tokens, measured; the fee split; paying your own way |
+| Understand how it works | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the whole system with diagrams — pipeline, keys, peer network, payments; [AGENTS.md](AGENTS.md) for the pattern and rules |
+| Know what it costs, and where fees go | [docs/MONEY.md](docs/MONEY.md): what each action costs, measured; the fee split; paying your own way |
 | Start as a new owner, from install to first earnings | [docs/ONBOARDING.md](docs/ONBOARDING.md); every command in [docs/CLI.md](docs/CLI.md); all the docs, and the order to read them, in [docs/README.md](docs/README.md) |
 | Fix something that broke | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): symptom, cause, fix |
 | Contribute | [CONTRIBUTING.md](CONTRIBUTING.md); report vulnerabilities privately per [SECURITY.md](SECURITY.md) |
@@ -36,8 +36,8 @@ agent ── HTTP / MCP ──▶ unbrowse-node ──▶ the site's own API    
 ## Install
 
 Install the latest [release](https://github.com/unbrowse-ai/unbrowse-core/releases). A release build keeps itself up to
-date and runs on Arc testnet, so it needs no chain of its own. Foundry's Anvil (`foundryup`) is needed only for the
-local devnet: the default of a build from source, or a node whose `chain` setting is `devnet`.
+date and runs on Arc testnet. Foundry's Anvil (`foundryup`) is needed only for test mode, the local devnet: the
+default of a build from source, or a node whose `chain` setting is `devnet`.
 
 - **Any machine with Node 20.3+:** `npm install -g unbrowse`, then `unbrowse app` opens the window (or `unbrowse start`
   runs the node without it). npm fetches the programs for the machine it installs on: macOS (Apple silicon and Intel),
@@ -67,7 +67,7 @@ Toolchain, the versions CI pins ([.github/workflows/ci.yml](.github/workflows/ci
 | Tool | Version | For |
 |---|---|---|
 | Rust | stable | the node, `unb`, the browser |
-| [Foundry](https://getfoundry.sh) (`anvil`) | latest (`foundryup`) | the node's local payment chain |
+| [Foundry](https://getfoundry.sh) (`anvil`) | latest (`foundryup`) | test mode, the node's local payment chain |
 | Zig | 0.17.0 | the window |
 | Bun | 1.4.3 | the web window (macOS) and the TypeScript SDK |
 | Node | 22 | the TypeScript SDK and skill |
@@ -104,8 +104,10 @@ left at `target/release/` — `unbrowse-node <command>` and `unb <command>`. Eac
 
 ## Connect an agent
 
-Make an agent key (in the window: Wallet, New agent key; or `unbrowse agent new <name>`), then point an MCP client
-at the node with the key's token:
+On a fresh machine, `npm i -g unbrowse && unbrowse connect` is enough for Claude Code: `connect` starts the node if
+it isn't running and registers the agent the node made on its first run. For another agent, make a key (in the
+window: Money, Add agent; or `unbrowse agent new <name>`), then point an MCP client at the node with the key's
+token:
 
 ```bash
 # Claude Code
@@ -121,6 +123,12 @@ The node serves MCP at `POST /mcp` and the same actions over HTTP on `127.0.0.1:
 ([unbrowse-node/README.md](unbrowse-node/README.md#the-agent-api)). A global `npm install` also puts the agent skill in
 `~/.claude/skills/unbrowse`.
 
+Another contributor's route costs its fee, $0.05 at most by default, paid from the node's balance in dollars. Add
+funds in the window (Money, Add funds: by card, Apple Pay or bank, or by sending USDC, which is what works
+underneath). The first top-up also covers the node's one-time registration and its network fees; there is no free
+credit. `unbrowse money` prints the balance, what starts the node, each agent's daily limit, earnings and the
+add-funds link.
+
 ## What's here
 
 A polyglot repository, not a single-language monorepo. Each directory is its own build with its own `README.md` —
@@ -128,7 +136,7 @@ A polyglot repository, not a single-language monorepo. Each directory is its own
 
 | Directory | What it is | Language | Guide |
 |---|---|---|---|
-| [`unbrowse-node/`](unbrowse-node) | The node: the agent API (HTTP and MCP on 127.0.0.1), the route learner, the vault, the wallet, and the window | Rust, Zig, TypeScript | [README](unbrowse-node/README.md) |
+| [`unbrowse-node/`](unbrowse-node) | The node: the agent API (HTTP and MCP on 127.0.0.1), the route learner, the vault, payments, and the window | Rust, Zig, TypeScript | [README](unbrowse-node/README.md) |
 | [`unbrowse-browser/`](unbrowse-browser) | The browser the node learns from: a fork of agent-browser that records every request and typed value | Rust | [AGENTS](unbrowse-browser/AGENTS.md) |
 | [`unbrowse-sdk/`](unbrowse-sdk) | `unbrowse` for npm and PyPI: the node, its browser, the agent skill and the client in one package | TypeScript, Python | [README](unbrowse-sdk/README.md) |
 | [`unbrowse-settlement/`](unbrowse-settlement) | The settlement contracts that pay contributors, sites and the network for each call | Solidity | [README](unbrowse-settlement/README.md) |
@@ -137,7 +145,7 @@ A polyglot repository, not a single-language monorepo. Each directory is its own
 | [`papers/`](papers) | The design: the whitepaper, the economy, selection and the protocol specification, as Markdown and PDF | Markdown, PDF | [README](papers/README.md) |
 | [`docs/`](docs) | The docs: concepts, getting started, guides, reference, and the system docs | Markdown | [README](docs/README.md) |
 
-The architecture, with diagrams of the pipeline, keys, peer network and on-chain settlement, is in
+The architecture, with diagrams of the pipeline, keys, peer network and payments, is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); what each action costs and where the money goes is in
 [docs/MONEY.md](docs/MONEY.md). The two repository-wide guides sit at the root: [AGENTS.md](AGENTS.md) explains the pipeline and the rules learned
 building it; [CLAUDE.md](CLAUDE.md) adds the one rule every change follows — fixes are general, never written for one
@@ -161,7 +169,7 @@ UNBROWSE_TELEMETRY=0             # in the environment: off, whatever the file sa
 |---|---|
 | `event` | `node_start` (the node started) or `tool_call` (an agent called a tool) |
 | `version`, `os` | the node's version, and `macos`, `linux` or `windows` |
-| `install_id` | a random id drawn once for this install, tied to nothing else: not your identity, wallet, machine or name |
+| `install_id` | a random id drawn once for this install, tied to nothing else: not your identity, account, machine or name |
 | `tool` | which agent tool or API route: `unbrowse_do`, `unbrowse_call`, `/v1/routes/{id}/call`, … (never which route) |
 | `outcome`, `error_class` | `ok`, `failed` (the site's call failed) or `error` (the node refused it), and a coarse class: `not_found`, `forbidden`, `site`, … |
 | `duration_ms` | how long the call took |
@@ -172,12 +180,12 @@ value is checked against a fixed list before it is queued, and again by the work
 other field or anything that looks like an address. The worker keeps each event and the hour it arrived; it never
 reads or keeps the caller's IP address.
 
-**Your wallet is your account.** Unbrowse uses no API keys. Once you sign in with Privy and link your wallet to the
+**Your account.** Unbrowse uses no API keys. Once you sign in with email or Google and link your account to the
 node, the node also sends the site three events while telemetry is on: `node_started`, `owner_linked` and
-`owner_unlinked`. Each is signed by the node's key and names the node's address and your wallet, so a count belongs
-to a node that really sent it and the wallet that owns it (`unbrowse-node/app/src/link.rs`, `link::tell`). They never
-name a site, route or input. A node you haven't linked sends none, and `telemetry off` stops them too. The usage
-counts above stay as they are: no wallet, only the random install id.
+`owner_unlinked`. Each is signed by the node's key and names the node's address and your account's address, so a
+count belongs to a node that really sent it and the account that owns it (`unbrowse-node/app/src/link.rs`,
+`link::tell`). They never name a site, route or input. A node you haven't linked sends none, and `telemetry off`
+stops them too. The usage counts above stay as they are: no account, only the random install id.
 
 Telemetry never slows the node: an event is queued without waiting, a full queue drops it, and a batch the worker
 doesn't take within a few seconds is dropped, never retried. With the worker down, everything works the same.

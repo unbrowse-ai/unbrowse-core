@@ -34,7 +34,7 @@ fn main() -> ExitCode {
         return connect(&base, args.get(1).and_then(|i| i.parse().ok()));
     }
     let Ok(token) = std::env::var("UNBROWSE_AGENT_TOKEN") else {
-        eprintln!("set UNBROWSE_AGENT_TOKEN: make an agent key in the Unbrowse app (Wallet, New agent key)");
+        eprintln!("set UNBROWSE_AGENT_TOKEN, or run `unbrowse connect`: add an agent in the Unbrowse app (Money, Agents) to get its setup");
         return ExitCode::from(2);
     };
     // What the command asks for, worked out before anything is sent: a command unb doesn't know says its usage and
