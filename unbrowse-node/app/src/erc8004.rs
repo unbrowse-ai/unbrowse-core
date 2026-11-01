@@ -128,6 +128,12 @@ pub async fn ensure(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
 /// The identity `owner` registered and still holds, with the block it was registered in and that block's hash, if
 /// there is one: the first such, from its `Registered` event. The registry is an ERC-721, so an owner holding none is
 /// told by its balance without reading any events.
+/// The identity `owner` holds on this chain's registry, if any, as its decimal `agentId`.
+pub async fn identity_of(chain: &chain::Chain, owner: Address) -> Result<Option<String>, String> {
+    let Some(net) = registry_of(chain) else { return Ok(None) };
+    Ok(held_by(net.identity, owner, chain.registry_from()?).await?.map(|(id, _, _)| id.to_string()))
+}
+
 async fn held_by(registry: Address, owner: Address, from: u64) -> Result<Option<(U256, u64, B256)>, String> {
     let p = provider();
     let reg = IdentityRegistry::new(registry, &p);

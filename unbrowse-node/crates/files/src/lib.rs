@@ -295,6 +295,9 @@ pub const DEPLOYMENT: Format = fields("deployment", "<chain>/deployment.json");
 pub const NETWORK: Format = fields("network", "networks/<network>.json");
 pub const RECEIPTS: Format = items("receipts", "<chain>/receipts/<agent>-<epoch>.json");
 pub const OWED: Format = items("owed", "<chain>/owed.json");
+/// The payers a server stopped serving, and why: signed failure counts that contradict its lines, or an overdue
+/// backstop claim (spec §76.2 items 5 and 9).
+pub const REFUSED_PAYERS: Format = items("refused-payers", "<chain>/refused-payers.json");
 pub const WATCHING: Format = items("watching", "<chain>/watching.json");
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
 pub const ERC8004: Format = fields("erc8004", "erc8004-<owner>.json");
@@ -345,6 +348,7 @@ pub const ALL: &[&Format] = &[
     &NETWORK,
     &RECEIPTS,
     &OWED,
+    &REFUSED_PAYERS,
     &WATCHING,
     &HANDED,
     &ERC8004,

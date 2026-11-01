@@ -99,9 +99,12 @@ a new devnet or another network starts with none. Listing the same body again ch
 
 1. Refuse the owner's own routes and another contributor's bodies; compile the body (`of_route`), refusing what can't
    be shared, before anything is written.
-2. If the route has no live entry yet: set the node's fee to the starting fee (0.01 USDC, `STARTING_FEE`) if it has
-   none, then `listEntry(entryId, domain, description)`.
-3. `listing::publish`: sign, keep, post the root.
+2. `listing::publish`: sign (under the owner's wallet's identity when the node holds a key the wallet granted, spec
+   §76.2 item 1), price it in its terms (the on-chain fee if the wallet set one, else `STARTING_FEE`), keep it, and put
+   it under a root: the reserve's poster's (R2.20) or the node's own `postRoot`. Nothing is written to the chain for the
+   listing itself; the body's first claim shows it (`showAndClaim`). A delisted body credited to this wallet is
+   relisted (`relistEntry`).
+3. Spread it only once its root is on chain (R2.19).
 4. Provide the site's key and the body's key ([NETWORK.md §4](NETWORK.md#4-site-keys-and-provider-records)).
 
 **Reading one** (`listing::verify`, R2.15). A node keeps a listing another node sent only when:
@@ -207,9 +210,11 @@ runs with no confirmation from the node (R1.31): what to ask its user is the age
 
 ## 4. Automatic sharing
 
-The node lists the routes it learns by itself, so others can fetch them and pay their fee (`autolist.rs`). Each
-listing costs gas ([MONEY.md §4](MONEY.md#4-sharing-routes-and-what-a-day-of-it-costs)), so `share_routes` decides
-which:
+The node lists the routes it learns by itself, so others can fetch them and pay their fee (`autolist.rs`). A listing
+writes nothing to the chain: the node signs it, a root holding it comes from the reserve's poster or the node's own
+`postRoot`, and the first claim shows it ([MONEY.md §4](MONEY.md#4-sharing-routes-and-what-a-day-of-it-costs),
+[LISTINGS.md](LISTINGS.md)). `share_routes` decides which routes, and `list_per_day` how many a day, so what the owner
+shares grows at a pace they can review:
 
 | Mode | Lists | A day, unless the owner sets `list_per_day` |
 |---|---|---|

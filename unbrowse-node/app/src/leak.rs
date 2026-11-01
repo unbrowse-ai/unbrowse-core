@@ -7,8 +7,9 @@
 //! - **Prove.** A finding is proven in zero knowledge by the leak prover (`unbrowse-leak-prover`, an SP1 program):
 //!   the body is its private input, and its public values are the body's SHA-256, the pattern and the detector
 //!   version. The node commits to the proof, waits out the reveal delay, and reveals it to the fraud court.
-//! - **Take down.** On a `Leaked` event the node stops serving and seeding the body, drops it, withdraws its provider
-//!   record, and never pays for the entry again.
+//! - **Take down.** On a `Leaked` event, or a `SkillCallsSite` one (a skill proven to call a website, R6.15 (c), which
+//!   takes its author's entries on the route down the same way), the node stops serving and seeding the body, drops
+//!   it, withdraws its provider record, and never pays for the entry again.
 
 
 use std::collections::BTreeSet;
@@ -316,7 +317,7 @@ pub async fn take_down(node: &Node, content_id: &str, ev: &chain::LeakEvent) {
     let mut l = load();
     let fresh = l.taken_down.insert(content_id.to_string());
     save(&l);
-    node.share.set_aside(content_id, "proven to leak a credential: taken down");
+    node.share.set_aside(content_id, if ev.skill { "a skill proven to call a website: taken down" } else { "proven to leak a credential: taken down" });
     recipe::drop_body(content_id);
     if let Some(net) = node.net.get() {
         let _ = net.stop_providing_body(content_id).await;
@@ -335,7 +336,11 @@ pub async fn take_down(node: &Node, content_id: &str, ev: &chain::LeakEvent) {
             });
         }
     }
-    if fresh {
+    if fresh && ev.skill {
+        let mine = chain::owner_address(node.keys.as_ref()).ok() == Some(ev.leaker);
+        let what = if mine { "It was this node's own listing: list the workflow as a route of its site instead" } else { "Its author's bond was forfeited" };
+        note("Took down a skill proven to call a website".into(), "done", Some(what.into()), &site);
+    } else if fresh {
         let mine = chain::owner_address(node.keys.as_ref()).ok() == Some(ev.leaker);
         let rotate = if mine { "It was this node's own listing: rotate the credential now, and list a clean body" } else { "Its site's owner and the leaker were told on chain, by domain hash, to rotate it" };
         note(format!("Took down a route body proven to leak a credential (pattern {})", ev.pattern), "done", Some(rotate.into()), &site);
@@ -674,6 +679,7 @@ mod tests {
             pattern: 5,
             by: alloy::primitives::Address::ZERO,
             block: 1,
+            skill: false,
         };
         take_down(&node, &content_id, &ev).await;
         assert!(taken_down(&content_id));

@@ -322,6 +322,17 @@ fn spend(agent: Address, nonce: FixedBytes<32>, voucher_epoch: u64, epoch: u64) 
 pub async fn verify_body_voucher(chain: &chain::Chain, v: &BodyVoucher, entry_id: FixedBytes<32>, content_id: &str, fee: U256) -> Result<(), String> {
     let d = chain.deployed()?;
     check_body_voucher(v, &d, entry_id, content_id, fee)?;
+    let now = chain::current_epoch(chain).await?;
+    // A payer this server stopped serving (R3.22, R4.21, spec §76.2 items 5 and 9). *(client)*: a server isn't paid for
+    // a free failure, nor by a payer that skips its backstop, so it gains by refusing.
+    if let Some(why) = refused(v.payer, now) {
+        return Err(format!("this server doesn't serve {:#x}: {why}", v.payer));
+    }
+    if let Some(why) = chain::backstop_overdue(chain, v.payer).await? {
+        let why = format!("its backstop claim is overdue: {why}");
+        refuse(v.payer, &why, now);
+        return Err(format!("this server doesn't serve {:#x}: {why}", v.payer));
+    }
     chain::check_agent(chain, v.payer, v.agent).await?;
     if chain::spendable(chain, v.payer).await? < v.amount {
         return Err("the payer's deposit doesn't cover the fee".into());
@@ -384,20 +395,88 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     }
     // A failed line is kept too: past its payer's free-failure cap it pays as a passed one (R4.22), and the claim
     // loop tries it only then (`chain::claim_owed`).
+    if let Some(why) = contradicts(paid, &chain::owed_of(v.payer)) {
+        refuse(v.payer, &why, epoch);
+        return Err(format!("this server doesn't serve {:#x} any more: {why}", v.payer));
+    }
     let me = chain::owner_address(keys)?;
+    let wallet = crate::listing::lister_wallet(chain, keys).await?;
     // The line must pay a listing of this node's: credited to it and live, or one no claim has credited yet, which this
     // node holds in its book and serves at its listed price (R2.18, spec §76 item 2).
     let own = crate::listing::load_book(chain).of_entry(l.entryId).ok_or("the line pays no listing of this node")?;
     match chain::entry_by_hash(chain, l.entryId).await? {
-        Some((contributor, e)) if contributor == me && e.live => {}
+        Some((contributor, e)) if (contributor == me || contributor == wallet) && e.live => {}
         None => {}
         _ => return Err("the line pays no live entry of this node".into()),
     }
-    let (fee, units) = crate::listing::price(chain, me, &own.listing).await?;
+    let by = crate::listing::identity_key(chain, &own.listing.agent_id).await?;
+    let (fee, units) = crate::listing::price(chain, by, &own.listing).await?;
     if l.amount < units {
         return Err(format!("the line pays {} USDC, under the fee of {fee}", d.usdc_f(l.amount)));
     }
     chain::owe(paid.clone(), || take_served(me, v.payer, v.agent, l.entryId))
+}
+
+/// How long a server refuses a payer it caught (`refuse`): the free-failure window, `refund.window`.
+pub const REFUSED_FOR: u64 = 30;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Refused {
+    why: String,
+    until: u64,
+}
+
+fn refused_path() -> PathBuf {
+    chain::dir().join("refused-payers.json")
+}
+
+static REFUSED: Mutex<()> = Mutex::new(());
+
+/// Stops serving `payer` for `REFUSED_FOR` epochs from `now`, saying why.
+pub fn refuse(payer: Address, why: &str, now: u64) {
+    let _one = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
+    all.insert(format!("{payer:#x}"), Refused { why: why.into(), until: now + REFUSED_FOR });
+    let _ = store::write_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS, &all);
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "This node".into(),
+        site: String::new(),
+        what: format!("Stopped serving {payer:#x}"),
+        kind: "body".into(),
+        result: "refused".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some(format!("{why}; until epoch {}", now + REFUSED_FOR)),
+    });
+}
+
+/// Why this server refuses `payer` in epoch `now`, while it does.
+pub fn refused(payer: Address, now: u64) -> Option<String> {
+    let all: std::collections::BTreeMap<String, Refused> = store::read_json(&refused_path(), &unbrowse_files::REFUSED_PAYERS);
+    all.get(&format!("{payer:#x}")).filter(|r| now < r.until).map(|r| r.why.clone())
+}
+
+/// Whether the counts `paid`'s voucher signs contradict the lines of the same stream this server already holds
+/// (R4.21, spec §76.2 item 5): it counts fewer lines than the highest index it holds, or fewer failed lines than this
+/// server holds failed below its count. The counts are the payer's own word and the chain can't check them; a server
+/// that holds the lines can.
+pub fn contradicts(paid: &chain::PaidLine, held: &[chain::PaidLine]) -> Option<String> {
+    let same = |o: &&chain::PaidLine| (o.agent, o.epoch) == (paid.agent, paid.epoch);
+    let lines = paid.lines;
+    let failed_signed = paid.lines.saturating_sub(paid.passed_lines);
+    let mut stream: Vec<&chain::PaidLine> = held.iter().filter(same).filter(|o| o.index != paid.index).collect();
+    stream.push(paid);
+    let top = stream.iter().map(|o| o.index).max().unwrap_or_default();
+    if U256::from(lines) <= top {
+        return Some(format!("its voucher counts {lines} lines, and this server holds line {top} of it"));
+    }
+    let failed_held = stream.iter().filter(|o| !o.passed && o.index < U256::from(lines)).count() as u64;
+    if failed_held > failed_signed {
+        return Some(format!("its voucher counts {failed_signed} failed lines, and this server holds {failed_held} failed lines of it"));
+    }
+    None
 }
 
 /// Whether a voucher for epoch `voucher` can be claimed in epoch `now`: in its own epoch or the one after.
@@ -538,6 +617,36 @@ mod tests {
         assert!(!take_served(other, v.payer, v.agent, v.entry_id), "another node served it");
         assert!(take_served(me, v.payer, v.agent, v.entry_id));
         assert!(!take_served(me, v.payer, v.agent, v.entry_id), "one line per served body");
+    }
+
+    /// A server catches a payer whose signed failure counts contradict the lines it holds (R4.21, spec §76.2 item 5):
+    /// fewer lines than the highest it holds, or fewer failures than it holds failed. Honest counts pass.
+    #[test]
+    fn signed_counts_that_contradict_the_servers_lines_are_caught() {
+        let line = |index: u64, passed: bool, lines: u64, passed_lines: u64| chain::PaidLine {
+            payer: Address::repeat_byte(1),
+            agent: Address::repeat_byte(2),
+            epoch: 9,
+            cumulative: U256::ZERO,
+            lines,
+            passed_lines,
+            receipts_root: FixedBytes::ZERO,
+            signature: Default::default(),
+            index: U256::from(index),
+            entry_id: FixedBytes::ZERO,
+            amount: U256::ZERO,
+            passed,
+            holders: vec![],
+            proof: vec![],
+        };
+        let held = vec![line(0, false, 1, 0), line(1, false, 2, 0)];
+        assert_eq!(contradicts(&line(2, true, 3, 1), &held), None, "three lines, two failed: honest");
+        assert!(contradicts(&line(2, true, 3, 3), &held).unwrap().contains("2 failed lines"), "it says none failed");
+        assert!(contradicts(&line(2, true, 2, 1), &held).unwrap().contains("counts 2 lines"), "it counts too few lines");
+        let mut other = line(0, true, 1, 1);
+        other.agent = Address::repeat_byte(3);
+        assert_eq!(contradicts(&other, &held), None, "another stream's lines say nothing");
+        assert!(contradicts(&line(0, false, 1, 1), &[]).is_some(), "its own failed line, counted passed");
     }
 
     #[test]
