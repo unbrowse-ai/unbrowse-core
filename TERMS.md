@@ -1,6 +1,6 @@
 # Terms of Service
 
-Version 2026-10-29. Effective 29 October 2026.
+Version 2026-11-01. Effective 1 November 2026.
 
 These terms are between you and Unbrowse AI Pte. Ltd. (UEN 202425961N, Singapore) ("Unbrowse", "we"). They cover
 your use of the Unbrowse node, its window, CLI and SDK (the "Software"), and the peer network and settlement contracts
@@ -39,12 +39,21 @@ node learns, shares, serves, requests, or receives. In particular, you agree tha
 - You are responsible for the security of your machine, your root key, your wallet, and your agents' keys. Lost keys
   cannot be recovered by us.
 
-## 3. Tokens, payments, and the chain
+## 3. Payments, UNB, and the chain
 
-The Network settles payments between nodes in UNB through smart contracts on public blockchains. Transactions are
-public, final, and cannot be reversed by us. UNB is a unit for paying for routes on the Network. It is not an
-investment, security, deposit, or promise of any return, and we make no promise about its value. Test chains and test
-tokens have no value. You are responsible for any taxes on what you earn or pay.
+Fees on the Network are priced in US dollars and paid in USDC, a stablecoin issued by Circle, through smart contracts
+on the Arc blockchain. Transactions are public, final, and cannot be reversed by us. Unbrowse does not hold your USDC:
+it stays at your node's address, or in your node's deposit in those contracts, under your node's key.
+
+If you add funds by card or bank transfer, you buy USDC from the third-party provider named on the payment page, under
+that provider's terms and identity checks. Unbrowse is not the seller and does not receive that money.
+
+Fees for routes are paid in USDC, not in UNB. UNB backs the routes a node lists, as a bond that can be returned when
+the node leaves and can be forfeited under the Network's fraud rules. Until a contributor's bond is full, part of what
+it earns may be converted into UNB to fill it. The Software may show UNB as "UNB points". UNB is not an investment,
+security, deposit, or promise of any return, and we make no promise about its value; the value of UNB, and of a bond
+held in it, can change. Test chains and test tokens have no value. You are responsible for any taxes on what you earn
+or pay.
 
 ## 4. Content complaints
 
