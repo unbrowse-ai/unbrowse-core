@@ -189,6 +189,11 @@ fn names(path: &str, word: &str) -> bool {
     keys(inside).iter().any(|k| name_words(k).iter().any(|w| singular(w) == want))
 }
 
+/// Whether a field's own key is a price of the moment by its words (`tick.close`, `bestBid`, `last`).
+fn traded(path: &str) -> bool {
+    name_words(leaf(path)).iter().any(|w| goal::TRADED.contains(&w.as_str()))
+}
+
 fn singular(w: &str) -> &str {
     match w.strip_suffix('s') {
         Some(s) if s.chars().count() >= 3 && !s.ends_with('s') => s,
@@ -207,7 +212,8 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
     let mut keep: Vec<&str> = Vec::new();
     // The goal's own fields: named by a key, or shown by a look of their own.
     for f in &usable {
-        let by_name = wanted.iter().any(|w| names(&f.path, &w.word));
+        let figure = f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
+        let by_name = wanted.iter().any(|w| names(&f.path, &w.word) || (w.now && figure && traded(&f.path)));
         let by_look = wanted.iter().any(|w| match w.shape {
             Shape::Money => f.kind == "money",
             Shape::Link => f.kind == "link",
@@ -260,7 +266,10 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
             Shape::Plain => false,
         });
         let mut words = money_word.map(|w| w.word.as_str());
-        if amount(f) && wanted.iter().any(|w| w.shape == Shape::Money && own(f, &w.word)) {
+        // A price asked for as it is now: the key's own figure of the moment first, a figure over a span after.
+        let span = |f: &Field| wanted.iter().any(|w| w.now) && goal::over_a_span(&name_words(leaf(&f.path)));
+        let now = |f: &Field| wanted.iter().any(|w| w.now) && traded(&f.path);
+        if amount(f) && !span(f) && (now(f) || wanted.iter().any(|w| w.shape == Shape::Money && own(f, &w.word))) {
             0
         } else if amount(f) && words.any(|w| names(&f.path, w)) {
             1
@@ -420,6 +429,25 @@ pub fn about(answer: &Value, subject: &[String]) -> Value {
     }
 }
 
+/// The most figures a page read's text hands back by default.
+const MOST_FIGURES: usize = 8;
+
+/// The lines of a page's text that are figures with a look of money, each after the line before it (its label).
+fn figures(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if out.len() >= MOST_FIGURES {
+            break;
+        }
+        if goal::money(l) && l.chars().count() <= SHORT_MONEY {
+            let label = if i > 0 && !goal::money(lines[i - 1]) && lines[i - 1].chars().count() <= 60 { format!("{}: ", lines[i - 1]) } else { String::new() };
+            out.push(format!("{label}{l}"));
+        }
+    }
+    out.join("\n")
+}
+
 /// The part of `answer` a call hands back: the whole of it when it is small or `asked_for` holds `*`; else the
 /// route's `defaults` and the fields the caller added in `asked_for`. A path the caller added that the answer
 /// doesn't hold is kept anyway: the next answer may hold it.
@@ -438,7 +466,15 @@ pub fn shown(answer: &Value, defaults: &[String], asked_for: &[String]) -> (Valu
             keep.push(a.to_string());
         }
     }
-    let kept = project(answer, &keep);
+    let mut kept = project(answer, &keep);
+    // A page read keeps its text's figures, each beside the line that names it ("XRP Price: $1.24467"): its state
+    // may round them (a FAQ's "$1.25").
+    if let (Some(text), Value::Object(o)) = (answer.get("text").and_then(Value::as_str).filter(|_| answer.get("title").is_some()), &mut kept) {
+        let figures = figures(text);
+        if !keep.iter().any(|k| k == "text") && !figures.is_empty() {
+            o.insert("text".into(), Value::String(figures));
+        }
+    }
     let covered = |p: &str| keep.iter().any(|k| p == k || p.starts_with(&format!("{k}.")) || p.starts_with(&format!("{k}[]")) || p.starts_with(&format!("{k}{{}}")));
     let lists: Vec<&str> = keep.iter().map(|k| records_of(k)).collect();
     let mut more: Vec<Field> = all.into_iter().filter(|f| !covered(&f.path) && f.kind != "empty").collect();
